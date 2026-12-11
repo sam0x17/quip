@@ -39,6 +39,7 @@ mod shell;
 mod steps;
 mod transfer;
 mod tree;
+mod trust;
 
 use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
@@ -179,6 +180,7 @@ pub(crate) async fn run(
     if let Some(snapshot) = startup_settings {
         app.apply_startup_settings(snapshot);
     }
+    app.refresh_security();
     app.theme = ThemeController::new(
         registry,
         setting,
@@ -535,6 +537,8 @@ struct App {
     /// A command refused for a missing directory, sent again once the
     /// chat chosen for it is shown.
     directory_resend: Option<directory::Resend>,
+    /// Project trust: the question, `/trust` and the chat's latest view.
+    trust: trust::Trust,
     editor: Editor,
     transcript: Transcript,
     /// The history page the transcript was built from, oldest first. `/debug` writes it.
@@ -699,6 +703,7 @@ impl Default for App {
             directory_startup: false,
             launch_end: None,
             directory_resend: None,
+            trust: trust::Trust::default(),
             editor: Editor::new(),
             transcript: {
                 let mut transcript = Transcript::new();
@@ -847,6 +852,16 @@ impl App {
         self.transcript.set_theme(TranscriptTheme::current());
     }
 
+    /// Reads `[security]` so its notice toggles apply from the next prompt,
+    /// as the runtime applies them from the next model request.
+    fn refresh_security(&mut self) {
+        if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths)
+            && let Some(security) = source.security(paths)
+        {
+            self.transcript.set_security(security);
+        }
+    }
+
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
         self.saved_hide_thinking = Some(appearance.hide_thinking);
         self.thinking = !appearance.hide_thinking;
@@ -956,6 +971,7 @@ impl App {
             self.update_theme();
         }
         if outcome.close {
+            self.refresh_security();
             let message = safe_text(&outcome.message);
             // "Apply saved settings / reload resources" reloads as `/reload`
             // does; any other save reads the chat's resources again quietly.
@@ -1135,7 +1151,7 @@ impl App {
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
-                if self.directory_prompt.is_some() {
+                if self.directory_prompt.is_some() || self.trust_open() {
                     // The selector ignores pasted text.
                     return (false, had_hint);
                 }
@@ -1595,6 +1611,11 @@ impl App {
                 }
             }
             Update::Reloaded { session_id, result } => self.reload_answered(session_id, result),
+            update @ (Update::TrustQuestion { .. }
+            | Update::TrustAnswered(_)
+            | Update::TrustDialog { .. }
+            | Update::TrustSaved { .. }
+            | Update::Trust { .. }) => self.trust_update(update),
             Update::McpSession { session_id, update } => self.mcp_update(session_id, update),
             Update::ExtensionCommands { session_id, result } => {
                 if self
@@ -2194,6 +2215,7 @@ impl App {
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
+        self.refresh_security();
         let text = self.editor.text().to_owned();
         if text.trim().is_empty() {
             return false;
@@ -2382,6 +2404,11 @@ impl App {
                 }
             }
             "/settings" => self.open_settings(),
+            "/trust" => {
+                if !self.open_trust(actions) {
+                    return false;
+                }
+            }
             "/probe" => {
                 self.settings = None;
                 self.models.modal = None;

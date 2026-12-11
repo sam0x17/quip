@@ -153,6 +153,12 @@ pub trait Source: Send + Sync {
         Ok(None)
     }
 
+    /// `[security]` as settings.toml has it now; `None` when it cannot be
+    /// read, which keeps the transcript's current choice.
+    fn security(&self, _paths: &RuntimePaths) -> Option<quip_types::SecurityPreferences> {
+        None
+    }
+
     /// The source revision of the running Quip build, when its installation
     /// records one (a Cargo Git install tracking the official repository).
     fn source_revision(&self, _paths: &RuntimePaths) -> Option<String> {

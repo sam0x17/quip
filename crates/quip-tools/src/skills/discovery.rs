@@ -26,12 +26,17 @@ const MAX_COMPARED_DEPTH: usize = 16;
 
 /// Extra paths take precedence, then the user roots, then Codex, Claude,
 /// installed Claude plugins, then the chat's project roots, so a project
-/// cannot shadow a user's skill, and last the skills shipped with Quip.
+/// cannot shadow a user's skill, and last the skills shipped with Quip. With
+/// [`SkillPaths::project_first`], for a folder a trust decision trusts, the
+/// project roots come first instead, and the rest keep their order.
 /// Duplicate names and aliases keep their first entry. A later file with the
 /// same name is reported as a collision unless it is a copy of the skill that
 /// loaded: the same bytes, from the same plugin, and for a `SKILL.md` a
-/// directory with the same files, by name and size. Results are deterministic
-/// for a stable directory tree and settings snapshot.
+/// directory with the same files, by name and size. A project skill counts as
+/// a copy only when the project roots come first, so a folder no trust
+/// decision trusts has each of its skills that another root's skill of the
+/// same name replaces reported. Results are deterministic for a stable
+/// directory tree and settings snapshot.
 pub fn discover(
     paths: &SkillPaths,
     settings: &SkillSettings,
@@ -80,22 +85,7 @@ pub fn discover_with_cancellation(
             "too many configured skill paths or disabled names",
         ));
     }
-    let mut walker = Walker {
-        catalog,
-        settings,
-        limits,
-        directories: BTreeMap::new(),
-        files: BTreeSet::new(),
-        names: BTreeMap::new(),
-        entries: 0,
-        path_bytes: 0,
-        index_bytes: 2, // JSON array brackets, even for an empty catalog.
-        compared: 0,
-        compared_entries: 0,
-        exhausted: false,
-        project: None,
-        cancellation,
-    };
+    let mut walker = Walker::new(catalog, settings, limits, cancellation);
     let mut roots = Vec::new();
     for path in &settings.additional_dirs {
         super::check_cancelled(cancellation)?;
@@ -156,6 +146,22 @@ pub fn discover_with_cancellation(
     if roots.len() + usize::from(builtin.is_some()) > limits.max_roots {
         return Err(SkillError::Configuration("too many total skill roots"));
     }
+    // The skills shipped with Quip are searched last but always keep their
+    // entries in the model's skill index: the room they take is set aside
+    // before any other root is walked, so the other skills reach the index
+    // and skill count limits first, in search order.
+    if let Some(root) = &builtin {
+        walker.reserved = reservation(root, &walker.catalog, settings, limits, cancellation)?;
+    }
+    // Project roots are bounded by their own share of the walker limits and
+    // by the ancestors searched, not by `max_roots`.
+    let projects = match &paths.cwd {
+        Some(cwd) if settings.project => project_roots(cwd, &user, cancellation)?,
+        _ => Vec::new(),
+    };
+    if paths.project_first {
+        walker.visit_projects(&projects, true)?;
+    }
     for root in &roots {
         super::check_cancelled(cancellation)?;
         if walker.exhausted {
@@ -163,29 +169,17 @@ pub fn discover_with_cancellation(
         }
         walker.visit_root(root);
     }
-    // Project roots are bounded by their own share of the walker limits and
-    // by the ancestors searched, not by `max_roots`.
-    if settings.project
-        && let Some(cwd) = &paths.cwd
-    {
-        let projects = project_roots(cwd, &user, cancellation)?;
-        walker.project = Some(ProjectUse::default());
-        for root in &projects {
-            super::check_cancelled(cancellation)?;
-            if walker.stopped() {
-                break;
-            }
-            walker.visit_root(root);
-        }
-        walker.project = None;
+    if !paths.project_first {
+        walker.visit_projects(&projects, false)?;
     }
     // The skills shipped with Quip come after every other root, so a skill of
-    // any other source with the same name replaces one.
+    // any other source with the same name replaces one. The room set aside
+    // for them is theirs even when a limit stopped the other roots.
     if let Some(root) = &builtin {
         super::check_cancelled(cancellation)?;
-        if !walker.exhausted {
-            walker.visit_root(root);
-        }
+        walker.reserved = Reserved::default();
+        walker.exhausted = false;
+        walker.visit_root(root);
     }
     super::check_cancelled(cancellation)?;
     Ok(walker.catalog)
@@ -314,15 +308,62 @@ fn project_roots(
     Ok(kept)
 }
 
+/// The room in the model's skill index, and the skill count, set aside for
+/// the built-in skills while the other roots are walked.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reserved {
+    skills: usize,
+    index_bytes: usize,
+}
+
+/// What the built-in skills under `root` take of the skill count and the
+/// model's skill index when they load: each entry and the comma before it.
+/// A skill that would not fit in the index by itself, or that the settings
+/// disable, is not counted.
+fn reservation(
+    root: &Root,
+    catalog: &SkillCatalog,
+    settings: &SkillSettings,
+    limits: &DiscoveryLimits,
+    cancellation: &AtomicBool,
+) -> Result<Reserved, SkillError> {
+    let empty = SkillCatalog {
+        skills: Vec::new(),
+        diagnostics: Vec::new(),
+        omitted_diagnostics: 0,
+        paths: catalog.paths.clone(),
+        limits: catalog.limits.clone(),
+    };
+    let mut scratch = Walker::new(empty, settings, limits, cancellation);
+    scratch.visit_root(root);
+    super::check_cancelled(cancellation)?;
+    let skills = scratch.catalog.skills.len();
+    Ok(Reserved {
+        skills,
+        // The brackets the scratch index started with, less one: a comma
+        // before the first built-in entry.
+        index_bytes: if skills == 0 {
+            0
+        } else {
+            scratch.index_bytes - 1
+        },
+    })
+}
+
 /// What project roots have used of their share of the walker limits: a
 /// quarter of each, so the global roots keep three quarters whatever the
-/// order.
+/// order. When the project roots come first they get a quarter of the
+/// model's skill index too; after the other roots they take what is left of
+/// it, as the index fills in search order.
 #[derive(Default)]
 struct ProjectUse {
     skills: usize,
     entries: usize,
     directories: usize,
     path_bytes: usize,
+    index_bytes: usize,
+    /// Whether the project roots come first, ahead of every other root.
+    first: bool,
     exhausted: bool,
 }
 
@@ -351,7 +392,36 @@ struct Walker<'a> {
     exhausted: bool,
     /// Set while project roots are walked.
     project: Option<ProjectUse>,
+    /// Set aside for the built-in skills while other skills load.
+    reserved: Reserved,
     cancellation: &'a AtomicBool,
+}
+
+impl<'a> Walker<'a> {
+    fn new(
+        catalog: SkillCatalog,
+        settings: &'a SkillSettings,
+        limits: &'a DiscoveryLimits,
+        cancellation: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            catalog,
+            settings,
+            limits,
+            directories: BTreeMap::new(),
+            files: BTreeSet::new(),
+            names: BTreeMap::new(),
+            entries: 0,
+            path_bytes: 0,
+            index_bytes: 2, // JSON array brackets, even for an empty catalog.
+            compared: 0,
+            compared_entries: 0,
+            exhausted: false,
+            project: None,
+            reserved: Reserved::default(),
+            cancellation,
+        }
+    }
 }
 
 impl Walker<'_> {
@@ -371,26 +441,46 @@ impl Walker<'_> {
         }
     }
 
+    /// Stops the walk at a limit: while project roots are walked only them,
+    /// so the roots searched after them still load, and otherwise every root.
     fn exhaust(&mut self, path: &Path, message: &'static str) {
-        self.exhausted = true;
+        match &mut self.project {
+            Some(project) => project.exhausted = true,
+            None => self.exhausted = true,
+        }
         self.warn(path, message);
     }
 
-    /// Whether the skill file at `path`, found under `plugin_root`, is a
-    /// copy of the loaded skill named `name`: from the same plugin, if any,
-    /// with the same bytes, and for a `SKILL.md`, whose directory the skill's
-    /// references resolve against, in a directory whose entries match the
-    /// loaded one's by name, kind and size, hidden entries aside. The same
-    /// file reached by another path never gets here, since each file is read
-    /// once. Only a copy of the same length is read, within
-    /// [`COMPARED_SKILL_FILES`] skill files and
+    /// Whether the skill file at `path`, found in `source` under
+    /// `plugin_root`, is a copy of the loaded skill named `name`: from the
+    /// same plugin, if any, with the same bytes, and for a `SKILL.md`, whose
+    /// directory the skill's references resolve against, in a directory
+    /// whose entries match the loaded one's by name, kind and size, hidden
+    /// entries aside. The same file reached by another path never gets here,
+    /// since each file is read once. Only a copy of the same length is read,
+    /// within [`COMPARED_SKILL_FILES`] skill files and
     /// [`DiscoveryLimits::max_entries`] listed entries for the whole
     /// discovery; a copy past them, or one that cannot be read, counts as
-    /// different.
-    fn same_as_loaded(&mut self, name: &str, path: &Path, plugin_root: Option<&Path>) -> bool {
+    /// different. A project skill counts as a copy, or as the skill a copy
+    /// matches, only when the project roots come first, for a folder a trust
+    /// decision trusts; any other folder's project skills are always
+    /// reported. Either way the skill that loaded is the first one found.
+    fn same_as_loaded(
+        &mut self,
+        name: &str,
+        path: &Path,
+        source: &SkillSource,
+        plugin_root: Option<&Path>,
+    ) -> bool {
         let Some(loaded) = self.catalog.skills.iter().find(|skill| skill.name == name) else {
             return false;
         };
+        let untrusted = |source: &SkillSource| {
+            !self.catalog.paths.project_first && matches!(source, SkillSource::Project { .. })
+        };
+        if untrusted(source) || untrusted(&loaded.source) {
+            return false;
+        }
         if loaded.plugin_root.as_deref() != plugin_root {
             return false;
         }
@@ -431,14 +521,6 @@ impl Walker<'_> {
         same
     }
 
-    /// Stops the project roots, and only them.
-    fn exhaust_project(&mut self, path: &Path) {
-        if let Some(project) = &mut self.project {
-            project.exhausted = true;
-        }
-        self.warn(path, PROJECT_LIMIT);
-    }
-
     /// Whether traversal of the current root must stop.
     fn stopped(&self) -> bool {
         self.exhausted
@@ -451,8 +533,8 @@ impl Walker<'_> {
 
     /// Charges `amount` against a limit of which `used` is spent and, while
     /// project roots are walked, against their quarter of it, which
-    /// `project` selects. Running out of the quarter stops only the project
-    /// roots.
+    /// `project` selects. Running out of either while project roots are
+    /// walked stops only them.
     fn charge(
         &mut self,
         path: &Path,
@@ -467,7 +549,7 @@ impl Walker<'_> {
         if let Some(share) = &mut self.project {
             let spent = project(share);
             if amount > quarter(limit).saturating_sub(*spent) {
-                self.exhaust_project(path);
+                self.exhaust(path, PROJECT_LIMIT);
                 return false;
             }
             *spent += amount;
@@ -513,6 +595,27 @@ impl Walker<'_> {
         true
     }
 
+    /// Walks the chat's project roots within their share of the limits.
+    /// Reaching a limit, their share or what is left of a limit, stops only
+    /// the project roots, so roots searched before or after them are not
+    /// starved, whichever comes first. `first` when they come before every
+    /// other root.
+    fn visit_projects(&mut self, roots: &[Root], first: bool) -> Result<(), SkillError> {
+        self.project = Some(ProjectUse {
+            first,
+            ..ProjectUse::default()
+        });
+        for root in roots {
+            super::check_cancelled(self.cancellation)?;
+            if self.stopped() {
+                break;
+            }
+            self.visit_root(root);
+        }
+        self.project = None;
+        Ok(())
+    }
+
     fn visit_root(&mut self, root: &Root) {
         match root.collection {
             Collection::Quip => {
@@ -546,8 +649,8 @@ impl Walker<'_> {
             return;
         }
         let identity = (meta.dev(), meta.ino());
-        let seen_depth = self.directories.get(&identity);
-        if seen_depth.is_some_and(|seen| *seen <= depth) {
+        let seen_depth = self.directories.get(&identity).copied();
+        if seen_depth.is_some_and(|seen| seen <= depth) {
             return;
         }
         if seen_depth.is_none() && !self.charge_directory(directory) {
@@ -557,6 +660,27 @@ impl Walker<'_> {
             return;
         }
         self.directories.insert(identity, depth);
+        self.collect_listing(directory, root, rules, depth);
+        if self.stopped() {
+            // A limit cut the directory's walk short. Once the project roots
+            // stop, a root searched after them that reaches the directory
+            // walks it again for what they left out.
+            match seen_depth {
+                Some(seen) => self.directories.insert(identity, seen),
+                None => self.directories.remove(&identity),
+            };
+        }
+    }
+
+    /// Collects `directory`, which [`collect`](Self::collect) has charged
+    /// and recorded at `depth`.
+    fn collect_listing(
+        &mut self,
+        directory: &Path,
+        root: &Root,
+        rules: &mut IgnoreRules,
+        depth: usize,
+    ) {
         if let Err((path, message)) =
             rules.enter(directory, &mut |path, message| self.warn(path, message))
         {
@@ -799,7 +923,7 @@ impl Walker<'_> {
             // and a byte-for-byte copy of the skill that loaded, such as the
             // same skill installed for two tools, changes nothing.
             if *source != SkillSource::Builtin
-                && !self.same_as_loaded(&metadata.name, &path, plugin_root)
+                && !self.same_as_loaded(&metadata.name, &path, source, plugin_root)
             {
                 let collision = SkillCollision {
                     winner,
@@ -813,20 +937,6 @@ impl Walker<'_> {
             }
             return Ok(());
         }
-        // The skill limits count skills that load, so a file that is not a
-        // skill, a disabled skill or a duplicate never reports them.
-        if self.catalog.skills.len() >= self.limits.max_skills {
-            self.exhaust(origin, "skill count limit reached");
-            return Ok(());
-        }
-        if self
-            .project
-            .as_ref()
-            .is_some_and(|project| project.skills >= quarter(self.limits.max_skills))
-        {
-            self.exhaust_project(origin);
-            return Ok(());
-        }
         let descriptor = SkillDescriptor {
             name: metadata.name,
             description: metadata.description,
@@ -838,24 +948,80 @@ impl Walker<'_> {
             fingerprint,
             header_digest,
         };
+        // The skill limits count skills that load, so a file that is not a
+        // skill, a disabled skill or a duplicate never reports them.
+        if !self.admit(&descriptor) {
+            // A skill a limit leaves out is not taken as seen, so a root
+            // searched after the stopped project roots that reaches the same
+            // file still loads it.
+            self.files.remove(&identity);
+            return Ok(());
+        }
+        self.names
+            .insert(descriptor.name.clone(), descriptor.origin.clone());
+        self.catalog.skills.push(descriptor);
+        Ok(())
+    }
+
+    /// Charges a skill about to load against the skill count and the model's
+    /// skill index, and while project roots are walked against their share of
+    /// them. `false`, once the walk is stopped, for a skill a limit leaves
+    /// out.
+    fn admit(&mut self, descriptor: &SkillDescriptor) -> bool {
+        let origin = &descriptor.origin;
+        // The built-in skills, which load last, use the room set aside for
+        // them; every other skill leaves it.
+        let reserved = if descriptor.source == SkillSource::Builtin {
+            Reserved::default()
+        } else {
+            self.reserved
+        };
+        if self.catalog.skills.len() + reserved.skills >= self.limits.max_skills {
+            self.exhaust(origin, "skill count limit reached");
+            return false;
+        }
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| project.skills >= quarter(self.limits.max_skills))
+        {
+            self.exhaust(origin, PROJECT_LIMIT);
+            return false;
+        }
         let separator = usize::from(!self.catalog.skills.is_empty());
         let available = self
             .limits
             .max_index_bytes
             .saturating_sub(self.index_bytes)
-            .saturating_sub(separator);
-        let Some(bytes) = json_size(&descriptor, available) else {
-            self.exhaust(origin, "skill metadata index byte limit reached");
-            return Ok(());
+            .saturating_sub(separator)
+            .saturating_sub(reserved.index_bytes);
+        // Project roots that come first take at most a quarter of the index,
+        // so the roots after them keep three quarters of it.
+        let share = self
+            .project
+            .as_ref()
+            .filter(|project| project.first)
+            .map(|project| {
+                quarter(self.limits.max_index_bytes)
+                    .saturating_sub(project.index_bytes)
+                    .saturating_sub(separator)
+            });
+        let room = share.map_or(available, |share| share.min(available));
+        let Some(bytes) = json_size(descriptor, room) else {
+            let message = if room < available {
+                PROJECT_LIMIT
+            } else {
+                "skill metadata index byte limit reached"
+            };
+            self.exhaust(origin, message);
+            return false;
         };
         self.index_bytes += bytes + separator;
-        self.names
-            .insert(descriptor.name.clone(), descriptor.origin.clone());
-        self.catalog.skills.push(descriptor);
         if let Some(project) = &mut self.project {
             project.skills += 1;
+            project.index_bytes += bytes + separator;
         }
-        Ok(())
+        true
     }
 }
 

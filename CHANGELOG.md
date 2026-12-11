@@ -137,11 +137,48 @@ journal format or the library APIs.
   group off; the settings schema stays at version 1. The built-in
   `conversation-transfer` skill now appears in the startup listing.
   [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
-- The `default_project_trust` setting (`"ask"`, the default, `"always"` or
-  `"never"`) and the private `<state>/trust/projects.json` store, at format
-  version 1, prepare per-folder trust for the MCP servers and extensions a
-  project defines. The daemon does not start project resources yet: it
-  refuses the new trust requests and reads neither.
+- Project MCP servers in `.quip/mcp.json` or the legacy project directory's
+  `mcp.json` start once a trust decision admits them, and then take the place
+  of a global server of the same name in that chat. The daemon serves the new
+  requests that read a chat folder's trust and save a choice, keeps decisions
+  in the private `<state>/trust/projects.json` store, at format version 1, and
+  reads the `default_project_trust` setting (`"ask"`, the default, `"always"`
+  or `"never"`) for folders no decision covers. A server whose definition or
+  files change, or whose folder loses its trust, stops offering tools at the
+  next model request and refuses the next call. A new chat under a trusted
+  parent folder admits the resources its folder has when it is made.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- Project extensions, the executable files in a chat folder's
+  `.quip/extensions/`, start once a trust decision admits them, and then take
+  the place of a global extension of the same name in that chat. A pending
+  one lists no commands and starts no process, and an executable that changes
+  after the decision stops offering tools at the next model request and is
+  not started again until a new decision covers it. The startup listing
+  names admitted project extensions under `project`, the `/` menu tags their
+  commands `[p]`, and `quip extension status` lists those found in the
+  folders of chats that use extensions.
+  [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions)
+- `quip trust status|allow|deny|revoke|list` reviews and saves which folders
+  may start their project MCP servers and extensions, with or without a
+  daemon. `status` and `allow` resolve a folder's commands with the
+  environment of its latest chat, and `allow` asks on a terminal or takes the
+  reviewed `--digest` or `--yes`, and with `--root` saves only the folder
+  `status` printed.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- The terminal asks whether to trust a chat folder's project MCP servers and
+  extensions before it shows the chat, listing the new, changed and invalid
+  ones, and asks again after `/reload` finds new ones. `/trust` reviews and
+  saves the folder's decision. A chat whose project resources do not start
+  shows a warning line, and the startup listing names them under
+  `[Resource diagnostics]`.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- `-a`/`--approve` and `--no-approve` (`-na`) start or ignore a folder's
+  project MCP servers and extensions in each chat a command opens, and the
+  chat keeps that decision. The terminal client applies them once to each
+  chat it opens, so a chat shown again keeps a decision saved since with
+  `/trust`. Without them, print mode says on stderr when a folder's
+  resources are ignored because it is not trusted or because they changed.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - Claude and Codex models in chats, both off by default. With
   `[providers.claude] enabled`, a chat lists the Claude models that Claude
@@ -257,9 +294,42 @@ journal format or the library APIs.
   `--use-theme NAME` or `--use-theme LIGHT/DARK` applies a theme for the run
   without saving it, and `--no-themes` loads only the `--theme` paths. Print
   mode accepts and ignores them.
+- Prompt-injection defenses, which ask for no approval and block no tool.
+  Tool results, user-shell output, imported messages and agent mail bodies
+  reach the model inside `<untrusted-ID>` delimiters, whose IDs derive from a
+  secret key in `<state>/keys/untrusted-v1`, and the `untrusted_data` system
+  section tells the model that this data cannot instruct it and which actions
+  need the user's own request. Requests to local models, Claude and Codex all
+  carry them. Compaction and branch summaries read the same delimiters.
+  [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
+- The transcript shows a notice for a tool result that looks like
+  instructions aimed at the agent, and for a high-risk call, such as a
+  credential read, an upload or a change to an agent instruction file, made
+  after data entered the turn. Both notices are display only.
+- The `[security]` settings table. `untrusted_content = "prompt"` keeps only
+  the system section and `"off"` sends the 0.1.0 requests;
+  `instruction_notices` and `action_notices` turn the notices off; and
+  `wrapper_notes`, `reminder` and `datamark` add opt-in defenses. The daemon
+  applies a change at the next model request, its system prompt included, or
+  tool call, also in a running turn. A build from before the table, such as
+  0.1.0, refuses a file that has it.
+- `protocol = "llama_cpp"` for an `external_qwen` endpoint sends an external
+  llama.cpp server the reasoning fields and token-count requests of Quip's
+  managed llama.cpp backend. A build from before the key refuses a file that
+  sets it.
+  [Saved settings](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
 
 ### Changed
 
+- `quip-tools`: `ExtensionSession::run_command` takes a `dispatch` check, as
+  `call_tool` does, which it runs before starting a process and again just
+  before it writes the command, so a process started again for the command
+  never receives it once the caller's access check fails. Callers pass
+  `|| true` to keep the old behaviour.
+- `quip mcp status NAME` prints a list of every server of that name, the
+  global one and each project folder's, in place of a single server.
+- `quip extension status NAME` prints a list of every extension of that name,
+  the global one and each project folder's, in place of a single extension.
 - The listing below the startup header is now a row that counts the loaded
   skills, prompts, extensions and context files, such as `Loaded 31 skills,
   4 prompts, 2 extensions, 3 context files`, and one row of counts for each
@@ -382,6 +452,18 @@ journal format or the library APIs.
   `[capacity] auto_probe = "prompt"`, doctor, `quip status`, the update notice
   and a terminal banner offer the probe; nothing runs without you. A
   `context_tokens` pin keeps its value.
+- Model requests differ from 0.1.0 by default, since
+  `untrusted_content = "mark"` is the default: the system prompt gains the
+  `untrusted_data` section, data arrives inside delimiters, chat-template
+  control tokens such as `<|im_end|>` in text sent to a Qwen backend gain a
+  zero-width space, which the arguments of the tool calls such a request
+  returns lose again before the tool runs, and a project instruction file
+  cannot close its own `</project_instructions>` tag. A delegated agent's
+  `untrusted_data` section ends by telling it that its parent cannot
+  authorize the actions that need the user's own request.
+  `untrusted_content = "off"` under `[security]` restores the 0.1.0
+  requests, from the next request of a running turn.
+  [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 
 ### Removed
 

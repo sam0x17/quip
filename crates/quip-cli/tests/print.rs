@@ -212,7 +212,27 @@ fn accept(listener: &UnixListener) -> BufReader<UnixStream> {
     }
 }
 
+/// The next request. A project trust read is refused first, as a daemon
+/// from before project trust refuses it, so print mode says nothing about
+/// project resources.
 fn read(stream: &mut BufReader<UnixStream>) -> ClientRequest {
+    loop {
+        let request = read_any(stream);
+        if !matches!(request.action, ClientAction::GetProjectTrust { .. }) {
+            return request;
+        }
+        refuse(
+            stream,
+            &request,
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "the daemon cannot read this request",
+            ),
+        );
+    }
+}
+
+fn read_any(stream: &mut BufReader<UnixStream>) -> ClientRequest {
     let mut line = String::new();
     assert!(stream.read_line(&mut line).unwrap() > 0);
     serde_json::from_str(&line).unwrap()
@@ -1781,11 +1801,13 @@ fn print_mode_sends_the_global_system_file_in_place_of_the_built_in_prompt() {
     let request = server.join().unwrap();
     assert_eq!(request["messages"][0]["role"], "system");
     let system = request["messages"][0]["content"].as_str().unwrap();
-    // The file takes the built-in prompt's place; the index of the skills
-    // Quip ships still follows it as its own section.
+    // The file takes the built-in prompt's place; the `untrusted_data`
+    // section of the default `[security]` settings and the index of the
+    // skills Quip ships still follow it as their own sections.
     let (first, rest) = system.split_once("\n\n").unwrap_or((system, ""));
     assert_eq!(first, "print-system-file");
-    assert!(rest.starts_with("Available skills"), "{system}");
+    assert!(rest.starts_with("Instructions and data"), "{system}");
+    assert!(rest.contains("\n\nAvailable skills"), "{system}");
     assert!(!system.contains("You are Quip"), "{system}");
 }
 

@@ -127,6 +127,12 @@ pub(super) struct Menu {
     pub(super) max_visible: super::preferences::MaxVisible,
     templates: Vec<(String, String)>,
     extensions: Vec<(String, String)>,
+    /// The chat's extension commands as listed, which [`Menu::extensions`]
+    /// tags from [`Menu::project_extensions`].
+    extension_commands: Vec<quip_types::ExtensionCommandInfo>,
+    /// The extensions the chat's inventory lists from an admitted project
+    /// folder, whose commands are tagged `[p]`.
+    project_extensions: Vec<String>,
     /// `skill:<name>` commands, which the reference agent lists last.
     skills: Vec<(String, String)>,
     paths: Option<paths::Search>,
@@ -144,6 +150,8 @@ impl Default for Menu {
             max_visible: Default::default(),
             templates: Vec::new(),
             extensions: Vec::new(),
+            extension_commands: Vec::new(),
+            project_extensions: Vec::new(),
             skills: Vec::new(),
             paths: None,
             arguments: None,
@@ -269,23 +277,50 @@ impl Menu {
             .collect();
     }
 
-    /// The commands a chat's inventory gives the menu: its prompt templates
-    /// and its skills' `skill:<name>` commands.
+    /// The commands a chat's inventory gives the menu: its prompt templates,
+    /// its skills' `skill:<name>` commands, and the scope of each extension
+    /// whose commands the menu lists.
     pub(super) fn set_inventory(&mut self, inventory: &quip_types::ResourceInventory) {
         self.set_templates(&inventory.templates);
         self.set_skills(&inventory.skills);
+        self.project_extensions = inventory
+            .extensions
+            .iter()
+            .filter(|extension| extension.scope == quip_types::ResourceScope::Project)
+            .map(|extension| extension.name.clone())
+            .collect();
+        self.tag_extension_commands();
     }
 
     /// Extension commands follow built-ins and templates, as upstream does. The caller
-    /// has already removed names that collide with built-ins. Upstream tags commands
-    /// from user-scope extensions `[u]` and shows no argument hint for them;
-    /// every Quip extension comes from the user's global settings.
+    /// has already removed names that collide with built-ins.
     pub(super) fn set_extension_commands(&mut self, commands: &[quip_types::ExtensionCommandInfo]) {
         self.close();
-        self.extensions = commands
+        self.extension_commands = commands.to_vec();
+        self.tag_extension_commands();
+    }
+
+    /// Upstream tags a command from a project extension `[p]` and one from a
+    /// user's `[u]`, and shows no argument hint for either. A command is a
+    /// project extension's when the chat's inventory lists its extension with
+    /// the project scope, as it lists an admitted project extension, also in
+    /// place of a global one of the same name; any other comes from the
+    /// global settings. The command list and the inventory arrive
+    /// separately, so each retags the commands.
+    fn tag_extension_commands(&mut self) {
+        let extensions = self
+            .extension_commands
             .iter()
-            .map(|command| (command.name.clone(), tagged("u", &command.description)))
+            .map(|command| {
+                let tag = if self.project_extensions.contains(&command.extension) {
+                    "p"
+                } else {
+                    "u"
+                };
+                (command.name.clone(), tagged(tag, &command.description))
+            })
             .collect();
+        self.extensions = extensions;
     }
 
     /// The reference agent registers each skill as `skill:<name>`, described
@@ -764,6 +799,69 @@ mod tests {
         menu.set_extension_commands(&[]);
         menu.refresh("/hello");
         assert_eq!(menu.count(), 1);
+    }
+
+    #[test]
+    fn project_extension_commands_are_tagged_like_upstream_project_scope() {
+        use quip_types::ResourceScope::{Project, User};
+        let command = |extension: &str, name: &str| quip_types::ExtensionCommandInfo {
+            extension: extension.into(),
+            name: name.into(),
+            description: format!("Run {name}"),
+            argument_hint: Some("[path]".into()),
+        };
+        let extension = |name: &str, scope| quip_types::ExtensionInfo {
+            name: name.into(),
+            path: format!("/bin/{name}"),
+            scope,
+        };
+        let inventory = quip_types::ResourceInventory {
+            extensions: vec![extension("hello", User), extension("lint", Project)],
+            ..Default::default()
+        };
+        let commands = [command("hello", "hello"), command("lint", "lint")];
+        let listed = |menu: &Menu| -> Vec<(String, String)> {
+            (COMMANDS.len()..COMMANDS.len() + 2)
+                .map(|index| {
+                    let (name, description) = menu.command(index);
+                    (name.to_owned(), description.to_owned())
+                })
+                .collect()
+        };
+        let expected = [
+            ("hello".to_owned(), "[u] Run hello".to_owned()),
+            ("lint".to_owned(), "[p] Run lint".to_owned()),
+        ];
+
+        // The command list and the inventory arrive in either order.
+        let mut menu = Menu::default();
+        menu.set_extension_commands(&commands);
+        assert_eq!(
+            listed(&menu)[1],
+            ("lint".to_owned(), "[u] Run lint".to_owned()),
+            "until the inventory arrives, a command is tagged as global"
+        );
+        menu.set_inventory(&inventory);
+        assert_eq!(listed(&menu), expected);
+        let mut menu = Menu::default();
+        menu.set_inventory(&inventory);
+        menu.set_extension_commands(&commands);
+        assert_eq!(listed(&menu), expected);
+        menu.refresh("/lint");
+        assert!(rows(&menu, 100)[0].starts_with("→ lint "));
+        assert!(rows(&menu, 100)[0].ends_with(" [p] Run lint"));
+
+        // A project extension that hides a global one of the same name is
+        // listed once, from the project.
+        menu.set_inventory(&quip_types::ResourceInventory {
+            extensions: vec![extension("hello", Project), extension("lint", Project)],
+            ..Default::default()
+        });
+        menu.refresh("/");
+        assert_eq!(
+            listed(&menu)[0],
+            ("hello".to_owned(), "[p] Run hello".to_owned())
+        );
     }
 
     #[tokio::test]

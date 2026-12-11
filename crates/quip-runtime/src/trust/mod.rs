@@ -7,19 +7,22 @@
 //! binds to each definition as written and to the identity of every file the
 //! launch opens. This module records those
 //! identities, saves decisions in `<state>/trust/projects.json` and resolves
-//! them for a chat. The daemon does not read project definitions or saved
-//! decisions yet, and it refuses the protocol's trust requests.
+//! them for a chat. The daemon serves the protocol's trust requests, records
+//! a new chat's baseline and starts the project MCP servers and extensions a
+//! decision admits.
 
 mod evaluate;
 mod identity;
 mod mcp_config;
 mod scan;
+mod service;
 mod store;
 
 pub use evaluate::{
     BaselineChat, BaselineOutcome, ChoiceChat, ChoiceOutcome, EvaluatedEntry, Evaluation,
-    apply_choice, baseline_diagnostic, baseline_new_chat, child_directory, evaluate,
-    evaluate_child, evaluate_directory, folder_decision,
+    FolderChoice, FolderOutcome, apply_choice, baseline_diagnostic, baseline_new_chat,
+    child_directory, evaluate, evaluate_child, evaluate_directory, folder_decision, revoke_grant,
+    save_folder_choice,
 };
 pub use identity::{FileRef, IdentityCache};
 pub use scan::{
@@ -32,18 +35,11 @@ pub use store::{
     Record, STORE_VERSION, Snapshot, StoreFile, TrustError, TrustStore,
 };
 
-use quip_types::{ErrorCode, ProtocolError};
+pub use service::tool_environment;
+pub(crate) use service::{GrantCell, ProjectTrust, TrustContext, TurnScan, creates_chat};
+
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
-
-/// The daemon's answer to `GetProjectTrust` and `SetProjectTrust` until it
-/// evaluates project trust. No project resource starts in the meantime.
-pub(crate) fn not_available() -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::InvalidRequest,
-        "project trust is not available in this daemon yet",
-    )
-}
 
 /// What a project resource starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

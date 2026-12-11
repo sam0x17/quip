@@ -45,6 +45,7 @@ fn setup(model: Option<&str>, thinking: Option<ThinkingLevel>, name: Option<&str
             thinking,
         },
         name: name.map(Into::into),
+        approve: None,
     }
 }
 

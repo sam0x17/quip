@@ -182,6 +182,8 @@ fn a_stdio_server_resolves_its_executable_and_referenced_files() {
         )
     );
     let resolved = resolved(&scan, "mcp/notes");
+    // A command with a `/` is not looked up in `PATH`.
+    assert_eq!(resolved.bare_command, None);
     assert_eq!(
         resolved.executable,
         Some(FileRef {
@@ -298,6 +300,7 @@ fn a_bare_command_is_found_only_in_absolute_path_entries() {
     let scan = fixture.scan();
     let found = resolved(&scan, "mcp/t");
     assert_eq!(stdio(found).0, system);
+    assert_eq!(found.bare_command.as_deref(), Some("tool"));
     assert_eq!(
         found.executable.as_ref().unwrap().path,
         PathRef::Absolute(system.to_str().unwrap().into())

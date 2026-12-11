@@ -207,6 +207,10 @@ pub struct ResolvedEntry {
     pub referenced_digest: String,
     /// Digest of the kind, id, source, definition digest and file records.
     pub entry_digest: String,
+    /// The command as written, for a stdio server whose command is a bare
+    /// name that the captured `PATH` resolved. Another `PATH` can resolve it
+    /// to another file, which changes the entry.
+    pub bare_command: Option<String>,
     pub launch: ProjectLaunch,
 }
 
@@ -487,7 +491,8 @@ impl Scanner<'_> {
             return Err(format!("working directory {shown} is not a directory"));
         }
         let command = PathBuf::from(tilde(&stdio.command)?);
-        let executable = if command.as_os_str().as_encoded_bytes().contains(&b'/') {
+        let bare = !command.as_os_str().as_encoded_bytes().contains(&b'/');
+        let executable = if !bare {
             let executable = normal(&cwd.join(&command));
             if !executable_file(&executable) {
                 return Err(format!(
@@ -541,7 +546,7 @@ impl Scanner<'_> {
             .map(|file| FileRef::new(file, self.base))
             .collect::<Result<Vec<_>, NotUtf8>>()
             .map_err(|error| error.to_string())?;
-        Ok(resolved(
+        let mut entry = resolved(
             id,
             Definition {
                 kind: ResourceKind::McpStdio,
@@ -556,7 +561,9 @@ impl Scanner<'_> {
             Some(executable),
             referenced,
             ProjectLaunch::Mcp(endpoint),
-        ))
+        );
+        entry.bare_command = bare.then(|| stdio.command.clone());
+        Ok(entry)
     }
 
     fn http(&self, id: &str, name: &str, source: &str, url: &str) -> Result<ResolvedEntry, String> {
@@ -773,6 +780,7 @@ fn resolved(
         executable,
         referenced,
         entry_digest,
+        bare_command: None,
         launch,
     }
 }

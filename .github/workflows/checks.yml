@@ -375,9 +375,9 @@ jobs:
           # path-only development dependencies, which Cargo strips when packaging.
           harnesses = {"quip-test-support", "quip-bench"}
 
-          # Every crate is published to crates.io except the example extension
-          # and the test harnesses.
-          unpublished = {"quip-hello-extension"} | harnesses
+          # Every crate is published to crates.io except the example extension,
+          # the prompt-injection evaluation harness and the test harnesses.
+          unpublished = {"quip-hello-extension", "quip-inject-eval"} | harnesses
           assert unpublished <= set(local), "an unpublished package is missing"
           # quip-cli's crates.io page is the repository README.
           readmes = {"quip-cli": "../../README.md"}

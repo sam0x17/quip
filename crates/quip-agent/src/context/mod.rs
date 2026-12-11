@@ -18,6 +18,7 @@ mod system;
 pub use estimate::{ContextEstimator, ExternalChatState, ExternalEstimator, LocalEstimator};
 pub use groups::MessageGroup;
 pub use mail::whole_mail;
+pub(crate) use native::is_quip_custom_kind;
 pub use native::{
     NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
 };

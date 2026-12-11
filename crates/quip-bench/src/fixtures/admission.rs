@@ -10,6 +10,12 @@
 //! active tokens plus the fixed costs must stay at least
 //! [`MARGIN_PERCENT`]% below the automatic compaction trigger of the window
 //! the scenario passes with `--context-tokens` (see [`window`]).
+//!
+//! The check measures the unmarked request. It prepares it with
+//! `RequestOptions::default()`, which puts no delimiters around data, and the
+//! fixture's system prompt has no `untrusted_data` section, while the
+//! daemon's default `[security]` (`untrusted_content = "mark"`) adds both. So
+//! the margin does not include the default defenses' overhead.
 
 use crate::{
     Error,

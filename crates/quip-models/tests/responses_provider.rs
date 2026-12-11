@@ -281,6 +281,7 @@ async fn the_synthetic_conversation_matches_its_golden() {
                 media_type: "image/png".into(),
                 bytes: png(),
             }],
+            image_frame: None,
         },
         RequestMessage::system("The user switched to the main branch."),
     ]);
@@ -398,11 +399,13 @@ async fn images_match_their_golden_and_a_text_model_refuses_them() {
             images: vec![ImageSource::DataUrl(
                 "data:image/jpeg;base64,/9j/4AAQ".into(),
             )],
+            image_frame: None,
         },
         RequestMessage::Tool {
             call_id: "call_2".into(),
             content: "no image here".into(),
             images: Vec::new(),
+            image_frame: None,
         },
     ]);
     let captured = capture_drained(&fake, &provider, conversation.clone()).await;

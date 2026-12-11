@@ -642,14 +642,32 @@ fn a_check_removes_the_temporary_home_an_interrupted_check_left() {
     )
     .unwrap();
 
-    let mut child = fixture
-        .command(&env)
+    // A launcher that ignores SIGINT, such as a shell running the tests in
+    // the background, passes that on to its children, so the check starts
+    // through perl, which sets SIGINT back to its default before it execs
+    // the CLI in the same process: it ends on Ctrl-C as one a terminal
+    // started does.
+    let quip = fixture.command(&env);
+    let mut command = ProcessCommand::new("perl");
+    command
+        .env_clear()
+        .envs(
+            quip.get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .current_dir(quip.get_current_dir().unwrap())
+        .stdin(Stdio::null())
+        .args([
+            "-e",
+            "$SIG{INT} = 'DEFAULT'; exec { $ARGV[0] } @ARGV or die \"exec: $!\\n\"",
+        ])
+        .arg(quip.get_program())
+        .args(quip.get_args())
         .args(["provider", "check", "claude"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .unwrap();
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !mark.exists() {
         assert!(

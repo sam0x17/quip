@@ -102,7 +102,10 @@ pub mod update_queue;
 pub use browser::LightpandaConfig;
 pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc, reconciliation, refused_unread};
+pub use client::{
+    Client, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc, reconciliation,
+    refused_unread,
+};
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
 pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};
@@ -118,10 +121,11 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 #[cfg(feature = "server")]
 pub use settings::{
     APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
-    CapacitySettings, CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings,
-    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION,
-    Settings, SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
-    SettingsStamp, SettingsStore, SkillPreferences, applied_state,
+    CapacitySettings, CredentialMode, ExecutionSettings, ExternalProtocol, ExternalQwenSettings,
+    LiveSettings, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings,
+    SETTINGS_SCHEMA_VERSION, Settings, SettingsBaseline, SettingsChange, SettingsError,
+    SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    applied_state,
 };
 #[cfg(feature = "server")]
 pub use state::{RebindChange, RebindOptions, RebindReport, StateGuard};

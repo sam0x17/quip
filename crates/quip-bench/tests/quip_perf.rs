@@ -1126,10 +1126,13 @@ fn a_live_run_sizes_active_n_from_the_daemons_count_of_its_context() {
     // The tokenizer counts the request 10% more densely. The nominal side
     // is the fixture's nominal active tokens, the prompt and the admission
     // check's estimate of the system prompt and tool schemas (two tokens
-    // per five bytes), which together come to a few percent less than the
-    // request's own nominal tokens, so the ratio lands a little above 1.10
-    // (1.137 at seed 1).
-    assert!((1.10..=1.17).contains(&ratio), "{live:?}");
+    // per five bytes), which together come to less than the request's own
+    // nominal tokens: the daemon's request also carries the delimiters that
+    // `[security]`'s default `untrusted_content = "mark"` puts around each
+    // tool result, and the `untrusted_data` system section, neither of
+    // which the fixture's journal holds. So the ratio lands above 1.10
+    // (1.223 at seed 1).
+    assert!((1.10..=1.26).contains(&ratio), "{live:?}");
     // The trigger of a 65,536-token window is 49,152; the measured turn
     // adds at most a prompt and a 1,024-token answer.
     assert!(counted + 1_024 + 64 <= 49_152, "{live:?}");

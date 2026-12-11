@@ -83,6 +83,12 @@ pub struct SkillPaths {
     /// The root of the skills shipped with Quip, as [`materialize_builtin`]
     /// wrote it. Searched last, so any other skill with the same name wins.
     pub builtin: Option<PathBuf>,
+    /// Search the project roots before every other root, so that a project
+    /// skill replaces another skill of the same name, as for a folder that a
+    /// trust decision trusts. Otherwise they are searched after the user,
+    /// Codex, Claude and plugin roots, so that a project cannot replace a
+    /// user's skill. Set by [`with_project_first`](Self::with_project_first).
+    pub project_first: bool,
 }
 
 impl SkillPaths {
@@ -96,6 +102,7 @@ impl SkillPaths {
             quip_config: None,
             compat_agent: None,
             builtin: None,
+            project_first: false,
         }
     }
 
@@ -117,6 +124,14 @@ impl SkillPaths {
     /// The same paths, also searching the built-in skill root.
     pub fn with_builtin(mut self, root: impl Into<PathBuf>) -> Self {
         self.builtin = Some(root.into());
+        self
+    }
+
+    /// The same paths, searching the project roots first when `first` is
+    /// set, for a chat whose folder a trust decision trusts, and otherwise
+    /// after the user, Codex, Claude and plugin roots.
+    pub fn with_project_first(mut self, first: bool) -> Self {
+        self.project_first = first;
         self
     }
 

@@ -452,7 +452,7 @@ async fn disabled_extension_is_refused_without_starting() {
     let outcome = run(&mut client, &session, "Ada").await;
     assert_eq!(
         outcome.failure.as_deref(),
-        Some("no extensions are enabled in global settings")
+        Some("extension is disabled or not configured")
     );
     let [status] = &statuses(&mut client).await[..] else {
         panic!("expected one extension");
@@ -698,7 +698,7 @@ async fn deleted_chats_start_no_extension_processes() {
 
 /// A shell extension whose tool and command report the label in its
 /// environment, its process ID and its working directory.
-const REPORTER: &str = r#"
+pub(super) const REPORTER: &str = r#"
 report() { printf 'label=%s pid=%s cwd=%s' "$QUIP_LABEL" "$$" "$(pwd -P)"; }
 while IFS= read -r line; do
     field=${line#*\"id\":}
@@ -718,9 +718,9 @@ while IFS= read -r line; do
 done
 "#;
 
-const REPORT: &str = "ext__reporter__report";
+pub(super) const REPORT: &str = "ext__reporter__report";
 
-fn configure_reporter(fixture: &Fixture) {
+pub(super) fn configure_reporter(fixture: &Fixture) {
     let mut extension = ExtensionSettings::new("/bin/sh");
     extension.enabled = true;
     extension.args = vec!["-c".into(), REPORTER.into()];
@@ -732,7 +732,7 @@ fn configure_reporter(fixture: &Fixture) {
         .unwrap();
 }
 
-fn labelled(label: &str) -> Vec<(OsString, OsString)> {
+pub(super) fn labelled(label: &str) -> Vec<(OsString, OsString)> {
     vec![
         ("SHELL".into(), "/bin/sh".into()),
         ("PATH".into(), "/usr/bin:/bin".into()),
@@ -740,7 +740,7 @@ fn labelled(label: &str) -> Vec<(OsString, OsString)> {
     ]
 }
 
-fn report_command(session: &Session) -> ClientAction {
+pub(super) fn report_command(session: &Session) -> ClientAction {
     ClientAction::RunExtensionCommand(Box::new(ExtensionCommandRequest {
         session_id: session.id,
         extension: "reporter".into(),
@@ -773,7 +773,7 @@ fn tool_report(tool: &ToolInvocation) -> String {
         .collect()
 }
 
-fn reported_pid(report: &str) -> &str {
+pub(super) fn reported_pid(report: &str) -> &str {
     report
         .split_once(" pid=")
         .and_then(|(_, rest)| rest.split_once(' '))

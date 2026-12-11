@@ -452,6 +452,41 @@ fn a_trust_directory_or_lock_readable_by_others_is_refused_with_its_path() {
 }
 
 #[test]
+fn a_change_to_the_trust_directorys_mode_shows_at_the_next_read() {
+    let (state, store) = new_store();
+    store
+        .update(&unknown, |change| {
+            change.set_record("/x", true, DecidedBy::Cli, None);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.snapshot().problem, None);
+    let directory = state.path().join("trust");
+    let file = fs::metadata(store.path()).unwrap();
+
+    // The file is unchanged, and the same reader, as a running daemon's, sees
+    // the directory readable by others at once and keeps the decisions it
+    // read.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let snapshot = store.snapshot();
+    let problem = snapshot.problem.as_deref().unwrap();
+    assert!(problem.contains("private"), "{problem}");
+    assert!(!snapshot.unreadable);
+    assert!(snapshot.file.records["/x"].trusted);
+    let unchanged = fs::metadata(store.path()).unwrap();
+    assert_eq!(
+        (unchanged.ino(), unchanged.mtime(), unchanged.mtime_nsec()),
+        (file.ino(), file.mtime(), file.mtime_nsec())
+    );
+
+    // Private again, the store is usable at the next read.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.problem, None);
+    assert!(snapshot.file.records["/x"].trusted);
+}
+
+#[test]
 fn readers_keep_the_last_good_decisions_when_the_file_turns_invalid() {
     let (_state, store) = new_store();
     store
@@ -733,55 +768,79 @@ fn grants_of_missing_chats_and_moved_folders_are_collected() {
 }
 
 #[test]
-fn trusted_grants_are_evicted_archived_first_and_untrusted_ones_never() {
+fn a_full_store_evicts_the_oldest_grants_that_admit_nothing_and_never_trusted_ones() {
     let (_state, store) = new_store();
     let mut file = file_with(10);
+    // `/held` was trusted before its chat's grant, `/late` after it.
+    file.records
+        .insert("/held".into(), record(true, 1, DecidedBy::Tui));
+    file.records
+        .insert("/late".into(), record(true, 9, DecidedBy::Tui));
     let mut archived = BTreeSet::new();
     let mut ids = Vec::new();
     for index in 0..MAX_GRANTS {
         let id = SessionId::new();
         ids.push(id);
-        // Two trusted archived grants, three trusted live grants, one
-        // untrusted archived grant and the rest untrusted live. Least
-        // recently used: the higher index.
-        let trusted = index < 4 || index == 7;
-        if index < 2 || index == 5 {
+        // The lower the index, the older. Grants 0 to 2 are trusted, 0 of an
+        // archived chat. Grant 3 keeps `/held`'s trusted decision off in its
+        // chat; grant 4 was made before `/late`'s decision, which replaced
+        // it. The rest admit nothing in a folder without a decision.
+        let (root, trusted) = match index {
+            0..=2 => ("/p", true),
+            3 => ("/held", false),
+            4 => ("/late", false),
+            _ => ("/p", false),
+        };
+        if index == 0 {
             archived.insert(id);
         }
         file.sessions
-            .insert(id, test_grant("/p", trusted, 1, 1_000 - index as u64));
+            .insert(id, test_grant(root, trusted, 5, 1 + index as u64));
     }
     plant(&store, &file);
     let presence = move |id: SessionId| ChatPresence::Present {
         archived: archived.contains(&id),
         root: None,
     };
-    let add = |store: &TrustStore| {
+    let add = |store: &TrustStore, trusted: bool| {
         store.update(&presence, |change| {
-            change.set_grant(SessionId::new(), "/p", false, None);
+            change.set_grant(SessionId::new(), "/p", trusted, None);
             Ok(())
         })
     };
-    // Archived first, the least recently used of them first.
-    add(&store).unwrap();
-    let sessions = store.snapshot().file.sessions.clone();
-    assert_eq!(sessions.len(), MAX_GRANTS);
-    assert!(!sessions.contains_key(&ids[1]) && sessions.contains_key(&ids[0]));
-    add(&store).unwrap();
-    assert!(!store.snapshot().file.sessions.contains_key(&ids[0]));
-    // Then trusted live grants, least recently used first: 7, 3, 2.
-    for victim in [7, 3, 2] {
-        add(&store).unwrap();
+    // The oldest grant that admits nothing goes first, whatever the new
+    // grant is: 4, whose folder's decision already replaced it, then 5 and
+    // 6. The older trusted grants and grant 3 stay.
+    for (victim, trusted) in [(4, false), (5, true), (6, false)] {
+        add(&store, trusted).unwrap();
+        let sessions = store.snapshot().file.sessions.clone();
+        assert_eq!(sessions.len(), MAX_GRANTS);
+        assert!(!sessions.contains_key(&ids[victim]), "{victim}");
         assert!(
-            !store.snapshot().file.sessions.contains_key(&ids[victim]),
+            ids[..4].iter().all(|id| sessions.contains_key(id)),
             "{victim}"
         );
     }
-    // Only untrusted grants are left, the archived chat's included: the
-    // folder's record or decision might admit what it disables.
-    assert!(store.snapshot().file.sessions.contains_key(&ids[5]));
+
+    // A store full of trusted grants and grants that keep a trusted folder
+    // off refuses another grant and is left as it is.
+    let (_state, store) = new_store();
+    let mut file = file_with(10);
+    file.records
+        .insert("/held".into(), record(true, 1, DecidedBy::Tui));
+    for index in 0..MAX_GRANTS {
+        let grant = if index % 2 == 0 {
+            test_grant("/p", true, 5, index as u64)
+        } else {
+            test_grant("/held", false, 5, index as u64)
+        };
+        file.sessions.insert(SessionId::new(), grant);
+    }
+    plant(&store, &file);
     let before = fs::read(store.path()).unwrap();
-    assert_eq!(add(&store).unwrap_err(), TrustError::StoreFull);
+    for trusted in [false, true] {
+        assert_eq!(add(&store, trusted).unwrap_err(), TrustError::StoreFull);
+    }
     assert_eq!(
         TrustError::StoreFull.to_string(),
         "trust store is full; remove decisions with quip trust revoke (see quip trust list)"
@@ -835,36 +894,22 @@ fn derived_records_are_evicted_oldest_first_and_explicit_ones_never() {
 }
 
 #[test]
-fn the_byte_budget_evicts_archived_grants_then_trusted_grants_then_derived_records() {
+fn the_byte_budget_evicts_grants_that_admit_nothing_then_derived_records() {
     let big = || Some(manifest(8, 64));
     let mut file = file_with(100);
-    let mut presence = BTreeMap::new();
-    let [
-        archived_old,
-        archived_new,
-        trusted_old,
-        trusted_new,
-        untrusted,
-        untrusted_archived,
-    ] = std::array::from_fn(|_| SessionId::new());
-    for (id, trusted, archived, used) in [
-        (archived_old, true, true, 1),
-        (archived_new, true, true, 2),
-        (trusted_old, true, false, 3),
-        (trusted_new, true, false, 4),
-        (untrusted, false, false, 0),
-        (untrusted_archived, false, true, 0),
+    let [trusted_old, trusted_new, untrusted_old, untrusted_new, held] =
+        std::array::from_fn(|_| SessionId::new());
+    for (id, root, trusted, used) in [
+        (trusted_old, "/q", true, 1),
+        (trusted_new, "/q", true, 2),
+        (untrusted_old, "/q", false, 3),
+        (untrusted_new, "/q", false, 4),
+        // Made after `/p`'s trusted decision, which it keeps off.
+        (held, "/p", false, 0),
     ] {
-        let mut grant = test_grant("/p", trusted, 1, used);
+        let mut grant = test_grant(root, trusted, 5, used);
         grant.approved = big().filter(|_| trusted);
         file.sessions.insert(id, grant);
-        presence.insert(
-            id,
-            ChatPresence::Present {
-                archived,
-                root: None,
-            },
-        );
     }
     file.records
         .insert("/p".into(), record(true, 1, DecidedBy::Tui));
@@ -878,41 +923,29 @@ fn the_byte_budget_evicts_archived_grants_then_trusted_grants_then_derived_recor
     let full = encode(&file).len();
     let item = serde_json::to_vec(&manifest(8, 64)).unwrap().len();
 
-    // Room for all but about one item: the least recently used archived
-    // grant goes.
+    // One byte too many: the oldest grant that admits nothing goes.
     let mut trimmed = file.clone();
-    fit(&mut trimmed, &presence, &kept, full - item / 2).unwrap();
-    assert!(!trimmed.sessions.contains_key(&archived_old));
-    assert!(trimmed.sessions.contains_key(&archived_new));
+    fit(&mut trimmed, &kept, full - 1).unwrap();
+    assert!(!trimmed.sessions.contains_key(&untrusted_old));
+    assert_eq!(trimmed.sessions.len(), 4);
     assert_eq!(trimmed.records.len(), 3);
 
-    // Room for all but about three items: both archived grants, then the
-    // least recently used trusted live grant.
+    // Room for all but about half an item: both such grants, then the
+    // oldest derived record, never the one this write set.
     let mut trimmed = file.clone();
-    fit(&mut trimmed, &presence, &kept, full - item * 2 - item / 2).unwrap();
+    let bytes = fit(&mut trimmed, &kept, full - item / 2).unwrap();
     assert_eq!(
         trimmed.sessions.keys().copied().collect::<BTreeSet<_>>(),
-        BTreeSet::from([trusted_new, untrusted, untrusted_archived])
-    );
-    assert_eq!(trimmed.records.len(), 3);
-
-    // Then derived records, oldest first, never the one this write set.
-    let mut trimmed = file.clone();
-    let bytes = fit(&mut trimmed, &presence, &kept, full - item * 4 - item / 2).unwrap();
-    assert_eq!(
-        trimmed.sessions.keys().copied().collect::<BTreeSet<_>>(),
-        BTreeSet::from([untrusted, untrusted_archived])
+        BTreeSet::from([trusted_old, trusted_new, held])
     );
     assert!(!trimmed.records.contains_key("/p/old"));
     assert!(trimmed.records.contains_key("/p/new"));
     assert_eq!(bytes, encode(&trimmed));
 
-    // Explicit records, untrusted grants and what this write set stay.
+    // Explicit records, trusted grants, a grant that keeps a trusted
+    // folder off and what this write set stay.
     let mut trimmed = file.clone();
-    assert_eq!(
-        fit(&mut trimmed, &presence, &kept, 100),
-        Err(TrustError::StoreFull)
-    );
+    assert_eq!(fit(&mut trimmed, &kept, 100), Err(TrustError::StoreFull));
 }
 
 #[test]
@@ -1070,6 +1103,14 @@ fn errors_map_to_protocol_codes() {
     assert_eq!(code(TrustError::Child), ErrorCode::InvalidRequest);
     assert_eq!(code(TrustError::TooMany), ErrorCode::InvalidRequest);
     assert_eq!(code(TrustError::StoreFull), ErrorCode::Internal);
+    assert_eq!(
+        code(TrustError::NoDecision("/p".into())),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        TrustError::NoDecision("a folder above /p".into()).to_string(),
+        "no trust decision is saved for a folder above /p"
+    );
     assert_eq!(
         ProtocolError::from(TrustError::Conflict).message,
         "project resources changed; review them again"

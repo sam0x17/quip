@@ -429,6 +429,7 @@ async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
             thinking: Some(ThinkingLevel::High),
         },
         name: Some("Foo".into()),
+        approve: None,
     };
     let refused = Err(ProtocolError {
         code: ErrorCode::NotFound,

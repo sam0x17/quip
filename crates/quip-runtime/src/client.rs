@@ -174,15 +174,48 @@ pub fn reconciliation(succeeded: bool) -> ToolOutcome {
     }
 }
 
-/// Proxies bounded newline-framed requests without mixing diagnostics into stdout.
+/// Set in the environment of the processes a chat's tools start. The
+/// commands that save the user's own decisions refuse to run where it is set.
+pub const TOOL_PROCESS_VARIABLE: &str = "QUIP_TOOL_PROCESS";
+
+/// Why a project trust decision is refused in a process a chat's tool
+/// started.
+pub const TOOL_PROCESS_TRUST_REFUSAL: &str =
+    "project trust is the user's decision; run quip trust from your own terminal";
+
+/// Proxies bounded newline-framed requests without mixing diagnostics into
+/// stdout. In a process a chat's tool started, a request that saves a
+/// project trust decision is refused here and never reaches the daemon.
 pub async fn proxy_rpc(
     client: &mut Client,
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
 ) -> Result<()> {
+    let tool_process = std::env::var_os(TOOL_PROCESS_VARIABLE).is_some();
+    proxy_frames(client, reader, writer, tool_process).await
+}
+
+async fn proxy_frames(
+    client: &mut Client,
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    tool_process: bool,
+) -> Result<()> {
     while let Some(frame) = framing::read_frame(reader).await? {
         let request: ClientRequest = serde_json::from_slice(&frame)?;
-        let response = client.exchange(request).await?;
+        let response = if tool_process && matches!(request.action, ClientAction::SetProjectTrust(_))
+        {
+            ServerResponse {
+                version: PROTOCOL_VERSION,
+                request_id: request.request_id,
+                result: Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    TOOL_PROCESS_TRUST_REFUSAL,
+                )),
+            }
+        } else {
+            client.exchange(request).await?
+        };
         framing::write_frame(writer, &response).await?;
     }
     Ok(())
@@ -269,6 +302,103 @@ mod tests {
         // A newer daemon cannot be fixed by restarting it.
         let newer = mismatch(PROTOCOL_VERSION + 1).await;
         assert!(!newer.to_string().contains("quip restart"), "{newer}");
+    }
+
+    /// Proxies one SetProjectTrust frame and one GetProjectTrust frame to a
+    /// daemon that answers every request it reads with NotFound naming its
+    /// action. Returns the proxied responses.
+    async fn proxy_trust_frames(tool_process: bool) -> Vec<ServerResponse> {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            while let Some(frame) = framing::read_frame(&mut stream).await.unwrap() {
+                let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
+                let action = match request.action {
+                    ClientAction::SetProjectTrust(_) => "set",
+                    ClientAction::GetProjectTrust { .. } => "get",
+                    _ => "other",
+                };
+                let response = ServerResponse {
+                    version: PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    result: Err(ProtocolError::new(ErrorCode::NotFound, action)),
+                };
+                framing::write_frame(stream.get_mut(), &response)
+                    .await
+                    .unwrap();
+            }
+        });
+        let session_id = SessionId::new();
+        let mut input = Vec::new();
+        for action in [
+            ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
+                session_id,
+                choice: ProjectTrustChoice::Trust,
+                root: "/work".into(),
+                expected_manifest_digest: "sha256:0".into(),
+            })),
+            ClientAction::GetProjectTrust { session_id },
+        ] {
+            let request = ClientRequest {
+                version: PROTOCOL_VERSION,
+                request_id: CommandId::new(),
+                action,
+            };
+            input.extend(serde_json::to_vec(&request).unwrap());
+            input.push(b'\n');
+        }
+        let mut client = Client::connect(&paths).await.unwrap();
+        let mut output = Vec::new();
+        proxy_frames(
+            &mut client,
+            &mut input.as_slice(),
+            &mut output,
+            tool_process,
+        )
+        .await
+        .unwrap();
+        drop(client);
+        daemon.await.unwrap();
+        output
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rpc_from_a_tool_process_refuses_trust_decisions_without_asking_the_daemon() {
+        let messages = |responses: Vec<ServerResponse>| -> Vec<(ErrorCode, String)> {
+            responses
+                .into_iter()
+                .map(|response| {
+                    let error = response.result.unwrap_err();
+                    (error.code, error.message)
+                })
+                .collect()
+        };
+        assert_eq!(
+            messages(proxy_trust_frames(true).await),
+            [
+                (
+                    ErrorCode::InvalidRequest,
+                    TOOL_PROCESS_TRUST_REFUSAL.to_owned()
+                ),
+                (ErrorCode::NotFound, "get".to_owned()),
+            ]
+        );
+        assert_eq!(
+            messages(proxy_trust_frames(false).await),
+            [
+                (ErrorCode::NotFound, "set".to_owned()),
+                (ErrorCode::NotFound, "get".to_owned()),
+            ]
+        );
     }
 
     #[test]

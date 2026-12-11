@@ -312,8 +312,11 @@ async fn a_daemon_without_a_settings_baseline_reports_no_live_settings() {
     daemon.stop().await;
 }
 
+/// Whether `request` asks for a summary, whose system prompt ends with the
+/// data clause under the default `[security]` settings.
 fn summarizes(request: &Value) -> bool {
-    system(request) == quip_agent::compaction::SUMMARY_SYSTEM
+    use quip_agent::compaction::{SUMMARY_DATA_CLAUSE, SUMMARY_SYSTEM};
+    system(request) == format!("{SUMMARY_SYSTEM}{SUMMARY_DATA_CLAUSE}")
 }
 
 fn answer(text: &str) -> String {
@@ -904,6 +907,7 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
             thinking: None,
         },
         name: None,
+        approve: None,
     };
     let shown = |state: &ChatModelState| {
         (

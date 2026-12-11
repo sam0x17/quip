@@ -185,6 +185,7 @@ fn listing<'a>(
     Listing {
         inventory,
         extension_issues: issues,
+        trust: &NO_TRUST,
         client,
         cwd: Some(Path::new(CWD)),
         home: Some(Path::new(HOME)),
@@ -709,6 +710,7 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
         Listing {
             inventory: &inventory,
             extension_issues: &[],
+            trust: &NO_TRUST,
             client: &NO_CLIENT,
             cwd: Some(Path::new("/w")),
             home: Some(Path::new(HOME)),
@@ -819,6 +821,137 @@ fn quip_sections_follow_the_daemon_diagnostics_in_order() {
     assert_eq!(lines[heading].spans[0].style, role("warning"));
     assert_eq!(lines[heading + 1].spans[0].style, role("error"));
     assert_eq!(lines[heading + 2].spans[0].style, role("error"));
+}
+
+/// Project resources that do not start, the folder's own problems and an
+/// unreadable trust store follow the context files' warnings: collapsed, as
+/// a row of their own that counts them, and expanded, in full under
+/// `[Resource diagnostics]`.
+#[test]
+fn resource_diagnostics_name_the_project_resources_that_do_not_start() {
+    let inventory = ResourceInventory {
+        instructions: vec!["/home/u/proj/AGENTS.md".into()],
+        context_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/home/u/proj/AGENTS.md"),
+            "resource exceeds its byte limit",
+        )],
+        ..Default::default()
+    };
+    let trust = TrustListing {
+        lines: vec![
+            ".quip/mcp.json notes: ignored until trusted (/trust)".to_owned(),
+            ".quip/mcp.json lint: ignored until trusted (/trust)".to_owned(),
+            ".quip/extensions/fmt fmt: ignored until trusted (/trust)".to_owned(),
+            ".quip/mcp.json docs: define authenticated servers in ~/.quip/settings.toml".to_owned(),
+            "saved trust decisions cannot be read: fixture".to_owned(),
+        ],
+        ignored: vec![("MCP server", 2), ("extension", 1)],
+        problems: 2,
+    };
+    let rows = Listing {
+        trust: &trust,
+        ..listing(&inventory, &[], &NO_CLIENT)
+    }
+    .rows(100, true);
+    assert_eq!(
+        text(&rows)[text(&rows)
+            .iter()
+            .position(|row| row == "[Resource diagnostics]")
+            .unwrap()..],
+        [
+            "[Resource diagnostics]",
+            "  ~/proj/AGENTS.md",
+            "    resource exceeds its byte limit",
+            "  .quip/mcp.json notes: ignored until trusted (/trust)",
+            "  .quip/mcp.json lint: ignored until trusted (/trust)",
+            "  .quip/extensions/fmt fmt: ignored until trusted (/trust)",
+            "  .quip/mcp.json docs: define authenticated servers in ~/.quip/settings.toml",
+            "  saved trust decisions cannot be read: fixture",
+            "",
+        ]
+    );
+    let heading = text(&rows)
+        .iter()
+        .position(|row| row == "[Resource diagnostics]")
+        .unwrap();
+    assert_eq!(rows[heading].spans[0].style, role("warning"));
+    assert_eq!(rows[heading + 3].spans[0].style, role("warning"));
+
+    // Collapsed, the context file's warning keeps its row, and the trust
+    // gets one that counts what does not start, by kind, and its problems.
+    // A quiet startup shows it too.
+    for quiet in [false, true] {
+        let rows = Listing {
+            trust: &trust,
+            quiet,
+            ..listing(&inventory, &[], &NO_CLIENT)
+        }
+        .rows(140, false);
+        let expected = [
+            " Loaded 1 context file",
+            " 1 problem loading context files or settings",
+            " Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust) · \
+             2 project trust problems · ctrl+o for details",
+            "",
+        ];
+        assert_eq!(text(&rows), expected[usize::from(quiet)..], "{quiet}");
+        let row = &rows[2 - usize::from(quiet)];
+        assert!(
+            row.spans
+                .iter()
+                .filter(|span| !span.content.trim().is_empty() && span.content != " · ")
+                .take(4)
+                .all(|span| span.style == role("warning")),
+            "{row:?}"
+        );
+    }
+    // Only resources that wait for trust, or only problems, and at 80
+    // columns the row breaks between its counts.
+    let waiting = TrustListing {
+        problems: 0,
+        ..trust.clone()
+    };
+    assert_eq!(
+        text(
+            &Listing {
+                trust: &waiting,
+                quiet: true,
+                ..listing(&ResourceInventory::default(), &[], &NO_CLIENT)
+            }
+            .rows(80, false)
+        ),
+        [
+            " Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust)",
+            " ctrl+o for details",
+            "",
+        ]
+    );
+    let problems = TrustListing {
+        ignored: Vec::new(),
+        problems: 1,
+        ..trust.clone()
+    };
+    assert_eq!(
+        text(
+            &Listing {
+                trust: &problems,
+                quiet: true,
+                ..listing(&ResourceInventory::default(), &[], &NO_CLIENT)
+            }
+            .rows(80, false)
+        ),
+        [" 1 project trust problem · ctrl+o for details", ""]
+    );
+    // Nothing to report adds no row.
+    assert!(
+        Listing {
+            quiet: true,
+            ..listing(&ResourceInventory::default(), &[], &NO_CLIENT)
+        }
+        .rows(80, false)
+        .is_empty()
+    );
 }
 
 /// `quip theme check` prints the `[Theme conflicts]` rows a chat's listing
@@ -1352,6 +1485,7 @@ fn listing_follows_the_header_and_ctrl_o() {
     let path = Listing {
         inventory: &app.resources,
         extension_issues: &[],
+        trust: &NO_TRUST,
         client: &NO_CLIENT,
         cwd: None,
         home: std::env::var_os("HOME")

@@ -76,6 +76,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         patches: Default::default(),
         agent_names: Default::default(),
         directory: Default::default(),
+        trust: Default::default(),
     }
 }
 
@@ -547,6 +548,42 @@ async fn reply_session_name(
     session.id = id;
     session.name = name.into();
     reply(stream, &request, ServerResult::Session(session)).await;
+}
+
+/// A chat folder that defines no project resources: nothing to ask or warn.
+pub(super) fn quiet_trust(session_id: SessionId) -> ServerResult {
+    ServerResult::ProjectTrust(Box::new(ProjectTrustView {
+        session_id,
+        root: "/".into(),
+        parent: None,
+        saved: None,
+        session_grant: None,
+        folder: FolderDecision {
+            trusted: true,
+            source: DecisionSource::Undecided,
+        },
+        effective_trusted: true,
+        child_of: None,
+        policy: DefaultProjectTrust::Ask,
+        prompt: None,
+        manifest_digest: "sha256:empty".into(),
+        resources: Vec::new(),
+        omitted_resources: 0,
+        diagnostics: Vec::new(),
+        store_problem: None,
+    }))
+}
+
+/// Answers the trust read of an attach, after the bind and the launch
+/// flags, with a folder that has nothing to decide.
+pub(super) async fn answer_trust(stream: &mut BufReader<tokio::net::UnixStream>, id: SessionId) {
+    let request = read_request(stream).await;
+    assert!(
+        matches!(request.action, ClientAction::GetProjectTrust { session_id } if session_id == id),
+        "expected the attach's trust read, got {:?}",
+        request.action
+    );
+    reply(stream, &request, quiet_trust(id)).await;
 }
 
 async fn read_request(stream: &mut BufReader<tokio::net::UnixStream>) -> ClientRequest {
@@ -1024,14 +1061,15 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             let mut stream = BufReader::new(stream);
             // The inventory is read on its own connection, which this
             // fixture never answers.
-            for step in 0..6 {
+            for step in 0..7 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action, step) {
                     (ClientAction::BindSession { .. }, 0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
-                    (ClientAction::GetBranch { .. }, 1) => ServerResult::Branch(branch.clone()),
-                    (ClientAction::ReadBranch { .. }, 2) => ServerResult::Nodes(Vec::new()),
-                    (ClientAction::GetActiveRun { .. }, 3) => ServerResult::ActiveRun(None),
-                    (ClientAction::GetChatModels { session_id }, 4) if *session_id == id => ServerResult::ChatModels(ChatModelState {
+                    (ClientAction::GetProjectTrust { .. }, 1) => quiet_trust(id),
+                    (ClientAction::GetBranch { .. }, 2) => ServerResult::Branch(branch.clone()),
+                    (ClientAction::ReadBranch { .. }, 3) => ServerResult::Nodes(Vec::new()),
+                    (ClientAction::GetActiveRun { .. }, 4) => ServerResult::ActiveRun(None),
+                    (ClientAction::GetChatModels { session_id }, 5) if *session_id == id => ServerResult::ChatModels(ChatModelState {
                         session_id: id,
                         preferences: ChatModelPreferences::default(),
                         models: Vec::new(),
@@ -1050,7 +1088,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         switch_thinking: Default::default(),
                         providers: Vec::new(),
                     }),
-                    (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+                    (ClientAction::GetQueuedInputs { .. }, 6) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
                 };
                 reply(&mut stream, &request, result).await;
@@ -6062,6 +6100,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                     ]));
                     reply(&mut stream, &write, ServerResult::ChatModels(launch_chat_models(id, 4))).await;
                 }
+                answer_trust(&mut stream, id).await;
                 for step in 0..5 {
                     let request = read_request(&mut stream).await;
                     let result = match (&request.action, step) {
@@ -6087,6 +6126,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                 thinking: Some(ThinkingLevel::Minimal),
             },
             name: None,
+            approve: None,
         });
         worker.attach(id).await.unwrap();
         assert!(worker.launch_setup.is_none());
@@ -6124,6 +6164,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
             assert!(matches!(write.action, ClientAction::SetChatModels(_)));
             reply_result(&mut stream, &write, Err(ProtocolError::new(ErrorCode::InvalidRequest, "fixture refusal"))).await;
             // The chat still opens on the same connection.
+            answer_trust(&mut stream, id).await;
             let request = read_request(&mut stream).await;
             assert!(matches!(request.action, ClientAction::GetBranch { .. }));
             reply(&mut stream, &request, ServerResult::Branch(branch)).await;
@@ -6143,6 +6184,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
                 thinking: None,
             },
             name: None,
+            approve: None,
         });
         // The fixture stops answering after the chat is shown.
         let _ = worker.attach(id).await;
@@ -6168,12 +6210,24 @@ fn launch_model_setup() -> PreparedSetup {
             thinking: None,
         },
         name: None,
+        approve: None,
     }
 }
 
-/// Answers the requests that show a bound chat after its launch flags. The
-/// inventory is read on a connection of its own, which is never answered.
+/// Answers the requests that show a bound chat after its launch flags: its
+/// trust, then its history and state. The inventory is read on a connection
+/// of its own, which is never answered.
 async fn answer_attach(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    branch: &Branch,
+) {
+    answer_trust(stream, id).await;
+    answer_shown(stream, id, branch).await;
+}
+
+/// Answers the requests that show a bound chat whose trust step passed.
+pub(super) async fn answer_shown(
     stream: &mut BufReader<tokio::net::UnixStream>,
     id: SessionId,
     branch: &Branch,
@@ -6327,6 +6381,7 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
                 )),
             )
             .await;
+            answer_trust(&mut stream, id).await;
             let request = read_request(&mut stream).await;
             assert!(matches!(request.action, ClientAction::GetBranch { .. }));
             drop(stream);
@@ -6683,6 +6738,9 @@ mod names;
 
 #[path = "network/patches_tests.rs"]
 mod patches;
+
+#[path = "network/trust_tests.rs"]
+mod project_trust;
 
 /// The chats a fake daemon serves while a missing directory is answered,
 /// and the refusals it gives the next commands, in order.

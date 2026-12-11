@@ -280,6 +280,16 @@ For an authenticated service, add `[execution.auth]` with `kind = "file"`
 and an absolute `path` to a private credential file with mode 0600. Foreground
 configuration can also use `kind = "environment"` and a variable `name`.
 
+An external endpoint gets OpenAI-style chat completion requests, as oMLX takes
+them. With `protocol = "llama_cpp"` in `[execution]`, an external llama.cpp
+server gets the reasoning fields that Quip's managed llama.cpp backend sends on
+Linux, and `tokenizer_endpoint`, when set, names the server's
+`/v1/chat/completions/input_tokens` route instead of an OpenAI-style
+`/v1/tokenize`. Images are still charged conservatively, since Quip does not
+pin that server. The key applies when the daemon next starts and is written
+only when it is not `"openai"`. A build from before it, such as 0.1.0, refuses
+a file that sets it, so remove it before rolling back to one.
+
 `settings edit` opens a private copy in the configured editor. Use
 `settings update --stdin` for a complete TOML document,
 `settings update --system-prompt-stdin` for just the custom prompt, or
@@ -315,7 +325,7 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
-| `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
+| `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[capacity]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
@@ -345,8 +355,8 @@ the newest valid saved revision whose other settings are in effect.
 restart: only `next_daemon_start` paths, so a permission or other live change
 saved since the daemon started never makes it look out of date. If the saved
 file becomes invalid or is removed, the daemon keeps its last valid
-`system_prompt` and `[skills]` and reports the error, which names keys but
-never values.
+`system_prompt`, `[skills]` and `[security]` and reports the error, which names
+keys but never values.
 `[agents]`, the `lightpanda` switch, `[mcp]` and `[extensions]` are read on
 their own. A removed file means their defaults: full access, the switch on,
 and no MCP servers or extensions. An invalid one follows
@@ -1976,17 +1986,36 @@ does. Enabling Lightpanda is refused while the file names no
 Lightpanda because it started with one: the executable applies only at the next
 daemon start.
 
-The global settings file controls which MCP servers a root chat can use. Generic
-servers can run commands or modify files, so MCP tools, like extension tools,
-need full [agent permissions](#agent-permissions), and a sub-agent has no
-connection to them. A permission change reaches running chats at their next
+The global settings file controls which of its MCP servers a root chat can use.
+Generic servers can run commands or modify files, so MCP tools, like extension
+tools, need full [agent permissions](#agent-permissions), and a sub-agent has
+no connection to them. A permission change reaches running chats at their next
 tool call and model request: after a narrowing the next MCP call is refused and
 the next request drops the servers' tools, and full access offers them again
 from the next request, through the same connection while it is open. A
 narrowing does not close a connection: like any other, it closes once it has
-gone unused for 60 seconds.
-Lightpanda has its own browser permission. Project manifest review is planned
-separately.
+gone unused for 60 seconds. Lightpanda has its own browser permission.
+
+A project folder can define MCP servers as well, in `.quip/mcp.json` or the
+legacy project directory's `mcp.json`, and the daemon starts one only while a
+[trust decision](#project-trust) admits that exact server. An admitted project
+server takes the place of the global server of the same name in that chat,
+under the same full-access rule, and its tools keep the server's name; while
+the project server is pending, the global one serves. Before each model request
+the daemon scans the chat's folder again: a server whose definition, executable
+or referenced project files changed since the decision leaves that request's
+tools, its connection closes, and nothing starts it again until a new decision
+covers it. A file saved again with the same bytes, as a checkout or a build may
+do, has not changed, and the server keeps running. Before each call the daemon
+reads the saved decisions again, so a decision saved elsewhere, such as by
+another terminal or the CLI, refuses the next call with `MCP tool configuration
+changed or access was disabled.` and drops the tool from the next request. Each
+start checks the executable and the referenced files against the decision once
+more. The `/mcp` manager still lists global servers only. `quip mcp status`
+also lists the project servers found in the folders of chats with MCP servers
+in use, each with `"source": "project"` and its `project_root`, enabled while a
+decision admits it for one of those chats. `quip mcp status notes` prints a
+list of every row named `notes`: the global server's and each project folder's.
 
 The local protocol has a per-chat MCP request, which the `/mcp` manager sends.
 Each answer is the chat's view after the request:
@@ -2036,25 +2065,416 @@ chat must be bound first, and a stopping daemon refuses the request. The
 terminal's `/reload` sends it, and restarts the chat's extensions with the
 extension listing's own request.
 
-The same protocol has requests to read the project trust of a chat's folder and
-to save a trust choice, for the MCP servers and extensions a project folder
-defines. They answer with the folder's decision and each resource's state
-against it, and a choice names the folder and the resources the user
-reviewed, so that it never lands on a folder the user did not see. Until the
-daemon can start project resources, it refuses both with `project trust is not
-available in this daemon yet`, keeps the connection open and writes nothing.
-A client learns from that refusal, not from the protocol version, whether its
-daemon serves project trust.
-`quip mcp status` and `quip extension status` print rows from the global
-settings file as before.
+### Project trust
+
+A project folder can define programs for the chats that run in it: MCP
+servers in `.quip/mcp.json` and in the legacy project directory's
+`mcp.json`, and native extensions, each executable file directly in
+`.quip/extensions/`. Quip starts none of them until a trust decision admits
+that exact resource, and a resource added or changed after the decision waits
+for a new one. Prompt templates, context files such as `AGENTS.md`, and
+skills load whatever the decision, and a folder with only those is never
+asked about. A decision saved for such a folder, with `/trust` or `quip
+trust`, still puts its project skills ahead of the user's, as
+[Skills](#skills-and-captured-environments) describes. The legacy project
+directory's `settings.json` is not used and its TypeScript `extensions` never
+run; the startup listing notes each one that exists. A folder whose `.quip` is
+Quip's configuration directory, such as the home folder with the default
+configuration directory, defines nothing in `.quip`. Trust adds no question
+to tool calls: an admitted project server or extension runs under the same
+full-access rule as a global one, and full access does not trust a folder.
+[Configured MCP servers](#configured-mcp-servers) and
+[Native extensions](#native-extensions) describe how admitted project
+resources run.
+
+#### What a decision covers
+
+A decision approves a folder's resources as they are when it is saved. For an
+MCP server it records the definition as the file writes it, the executable
+its command leads to, by canonical path, size and SHA-256, and each project
+file its arguments name, so `node ./server.js` is approved together with
+`server.js`. For an extension it records the executable file. When any of
+these changes, the resource is `changed`, and `quip trust status` names the
+part that changed: the definition, the executable or a referenced file. Paths
+inside the project, the nearest folder at or above the chat's folder that
+holds a `.git` directory or file, are recorded relative to it, so a worktree
+checkout of the project has the same resources; paths outside it are recorded
+whole. An `env` value such as `${TOKEN}` is recorded as written, not
+expanded, so a new token value never asks again and no value from the
+environment is saved. `enabled`, `description`, `timeout`, `exposure`,
+`toolExposure` and `protocol` are not part of the definition. Every argument
+that names a regular file inside the project is recorded, data files too, so
+a server given its own database as `--db notes.db` turns `changed` whenever it
+writes to it; keep such a file outside the project.
+
+A project `mcp.json` holds an `mcpServers` object, the format Claude and
+Cursor read as well, with at most 16 servers in at most 256 KiB; a file that
+cannot be read or parsed gives one note and no servers, and a server whose
+name is over 128 bytes is left out with a note. A server in `.quip/mcp.json`
+hides one of the same name in the legacy project directory's file, with a
+note. A stdio server gives `command`, one executable rather than
+a shell line, and may give `args`, `env`, which maps names to values in which
+`$NAME` and `${NAME}` read the chat's environment, `cwd`, relative to the
+chat's folder, and `"type": "stdio"`. A leading `~/` in the command, an
+argument or `cwd` names the chat environment's `HOME`. A command with a `/`
+is found from the server's working directory. A bare name is looked up in the
+chat environment's `PATH`, never the daemon's, and only in its absolute
+directories, so an empty, `.` or relative entry cannot let a project shadow a
+system command. Either way it must lead to an executable file. An HTTP server
+gives `url`, which must use HTTPS unless it names a loopback address, and may
+give `"type": "http"` or `"streamable-http"`; Quip sends it no credentials.
+`"enabled": false` leaves a server out. `exposure` and `toolExposure` are
+accepted with a note that Quip offers MCP tools to the model directly, and so
+is `protocol`, which must be `"auto"` or `"2026-07-28"`, the second with the
+note. `timeout` must be a positive number of seconds, and one other than 60
+gets a note that Quip uses 60 seconds. An entry without `command`, `url` or
+`type` would change a global server of the same name; Quip notes that this is
+not supported and leaves the global server as it is.
+
+A server is invalid, so that no decision can start it, and its line gives the
+reason, when it has `headers`, `auth` or `oauth` (`define authenticated
+servers in ~/.quip/settings.toml`); uses the SSE transport or an unknown
+`type`, or lacks the `command` or `url` its `type` needs; has a field of the
+wrong type, such as an `enabled` that is not a boolean, a `description` that
+is not a string or `args` that are not all strings, or a `protocol` or
+`timeout` outside the values above; has an empty `command`, more than 128
+`args` or `env` entries, a value over 4096 bytes, a NUL in a value, or an
+`env` name that is empty or holds `=`; has an `env` value that starts with
+`!`, which would run a command; has a `url` that is not HTTP or HTTPS, or over
+4096 bytes; reads a variable the chat's environment does not set, or needs a
+`HOME` or `PATH` that it lacks, for a `~/` or a bare command; has a name other
+than up to 32 letters, digits, `_` and `-` without `__` or a trailing `_`, or
+a reserved one; has a `cwd` that is not a directory; names a command that
+cannot be found, read or executed, or an executable over 256 MiB; names more
+than 8 project files in its arguments, or one that cannot be read or is over
+64 MiB; or leads to an executable or project file whose path is not valid
+UTF-8, which a decision cannot record. An extension's file name must be 1 to
+32 lowercase letters, digits or hyphens starting with a letter or digit,
+because it becomes the `ext__<name>__` prefix of its tools. Hidden files and
+files without an execute bit are not extensions, and a `.quip/extensions/`
+with more than 32 executables gives none. A folder with more than 64 valid
+resources can never be approved: those after the 64th by id are invalid with
+`too many project resources (limit 64)`, and every choice that would approve
+resources, `--approve` and `quip trust allow` included, is refused with the
+same text.
+
+#### How a folder's decision is chosen
+
+A chat's folder is its canonical working directory, with each component's
+on-disk case on macOS, so a subfolder of a project has a decision of its own.
+For each chat, the first of these that applies decides the folder's
+resources:
+
+1. The chat's own decision, from "this session only", `--approve` or
+   `--no-approve`, while the chat still runs in the folder it was made for.
+   A decision a user saves afterwards for the folder itself, from any chat or
+   with `quip trust`, replaces it. One saved afterwards for a folder above it
+   replaces it only when one of the two is untrusted, since a trusted folder
+   above approves none of this folder's resources. A baseline (below), which
+   another chat opening in the folder can record, carries the decision of
+   the folder it follows, so it replaces the chat's own decision only as that
+   folder's decision would, and never one the chat made after it.
+2. The decision saved for the folder: Trust, with the resources it approved,
+   or Do not trust. A folder trusted with Trust parent folder, or by a
+   baseline (below), follows the parent folder: its decision applies only
+   while the parent's own decision is trusted and applies, and no folder
+   between the two is saved as not trusted.
+3. The nearest decision a user saved for a folder above it. A trusted folder
+   above approves none of this folder's resources, so they are all new to it.
+4. Nothing, and `default_project_trust` decides.
+
+A folder decided as not trusted starts none of its resources and is never
+asked about. A trusted folder starts the resources its decision approved,
+while they stay unchanged, and asks about the new and changed ones, which do
+not start until a new decision covers them; under `default_project_trust =
+"always"` they start too, and nothing is saved. When nothing decides, `"ask"`,
+the default, asks; `"never"` starts nothing and asks nothing; and `"always"`
+starts every valid resource without asking or saving anything, so returning to
+`"ask"` asks about whatever nobody reviewed. While the saved decisions cannot
+be read and the process has never read them, `"always"` starts nothing.
+`/trust` shows `Current session: trusted` when the decision that applies is
+trusted, or when nothing decides and either `default_project_trust` is
+`"always"` or the folder has no valid resources.
+
+Trust parent folder saves the parent as trusted, keeping what an earlier
+trusted decision for the parent approved, and saves the folder as following
+it, with the folder's current resources. Revoking or denying the parent
+stops every folder that follows it, which `quip trust revoke --parent` and
+`quip trust deny --parent` count, and so does saving a folder between them as
+not trusted.
+
+When a root chat is created in a folder whose nearest saved decision trusts a
+parent folder, the daemon records the folder's current resources as approved
+for it, after answering the request that created the chat. They start in that
+chat at once, also in a first turn the client starts as soon as the chat
+exists, while a server added to the folder later waits for a decision. A trust
+read or model request of the chat waits up to 10 seconds for that record, and
+none is written once the chat's agent has prepared a tool call, which could
+have changed the folder; if it cannot be written, the chat's trust view says
+why and the resources stay pending. Forks, imports and reloads never record
+one.
+
+A child agent's chat follows its root chat's decision, is never asked about,
+and cannot choose. It may use only the resources its root chat starts, with
+the same definition and files: a child that works in the root chat's folder
+has the same resources, and a worktree child is scanned in the folder of its
+checkout that matches the root chat's folder in the project, so an unchanged
+checkout has identical resources, while one the child added or changed does
+not start, also under `"always"`. Child agents get no MCP servers or
+extensions yet, so for now this decides only what a child chat's trust view
+shows and whether its folder counts as trusted for project skills.
 
 The settings file accepts a fallback for a folder that no decision covers:
 `default_project_trust = "ask"`, the default, which the file leaves out,
-`"always"` or `"never"`. Saved decisions will be kept in
-`<state>/trust/projects.json`, a private file outside the journal, so chat
-exports and imports never carry them; the legacy harness's `trust.json` and
-`defaultProjectTrust` are not imported. The daemon reads neither yet, so
-project MCP servers and extensions still never start.
+`"always"` or `"never"`. `quip settings set default_project_trust always`
+sets it from a shell, and setting `ask` removes the line. The daemon reads it
+at every trust check, so a change applies at the next model request or call.
+A build without project trust starts no project MCP servers or extensions
+and leaves `<state>/trust/` alone, but refuses a settings file that sets
+`default_project_trust`, so remove that line before rolling back to one.
+
+#### Saved decisions
+
+Saved decisions are kept in `<state>/trust/projects.json`, format version 1, a
+private file outside the journal, so chat exports and imports never carry
+them; the legacy harness's `trust.json` and `defaultProjectTrust` are not
+imported. The `trust` directory, which only its owner can open, also holds the
+`lock` that the daemon and `quip trust` take for each write. A write reads the
+file under the lock and replaces it whole. The store holds at most 2048 folder
+decisions that users saved, 2048 that follow a parent folder and 512 chat
+decisions, each approving at most 64 resources, in at most 8 MiB. A write that
+would pass a limit first removes untrusted chat decisions, from Do not trust
+(this session only) and `--no-approve`, the oldest first, and then folder
+decisions that follow a parent, the oldest first. An untrusted chat decision
+starts nothing, so removing one leaves its chat with the decision below it,
+usually none: the terminal asks about the folder again, and nothing starts
+meanwhile unless `default_project_trust` is `"always"`. One made after a
+trusted decision saved for its own folder stays, since removing it would
+start what that decision approved in its chat. Trusted chat decisions and
+decisions that users saved for folders are never removed. When they alone
+fill the store, a save is refused with `trust store is full; remove decisions
+with quip trust revoke (see quip trust list)`. A chat decision lasts until it
+is revoked or removed or its chat is deleted, and archiving the chat keeps it.
+One made for a folder the chat no longer runs in, after its environment moved
+it, is ignored. The daemon drops the decisions of deleted chats and of chats
+whose folder changed when it starts and when it next saves a decision. Each
+write takes a revision above every earlier one and at least the current time
+in microseconds, so a decision saved after the file was moved aside or
+restored from a backup still counts as newer than every chat decision made
+before it.
+
+A store that cannot be read, is invalid, has an unknown version or is not
+private to its owner never widens anything. The daemon keeps the decisions it
+last read. With none read in this process, as after a restart or in `quip
+trust`, no saved decision applies, so a trusted folder's resources wait as if
+nobody had decided and `"always"` starts nothing, until the file is fixed or
+moved aside. Every trust view and `quip doctor` say why, `quip trust list`
+exits 3, and every save is refused with `trust store is invalid; move it
+aside: <path>`, leaving the file as it is. Once it is moved aside, the next
+save writes a new one. A `trust` directory that is not private counts as
+such a store from the next read, since every read checks the directory's
+owner and mode as well as the file: the trust views of a running daemon say
+so at once, without a restart, and so do `quip trust` and `quip doctor`.
+Made private again, it applies at the next read. A save then names the
+directory. A lock that is not private, or that holds
+anything but Quip's owner marker, refuses only saves, with the same text
+naming the directory: the saved decisions keep applying, and `quip trust
+list`, the trust views and `quip doctor` do not mention it.
+
+#### Protocol requests
+
+The local protocol has a request that reads the project trust of a chat's
+folder and one that saves a trust choice. Both answer with the folder's
+decision and each resource's state against it, and a choice names the folder
+and the resources the user reviewed, so that it never lands on a folder the
+user did not see. Reading writes nothing. The daemon serves both, also when
+it started without an inference endpoint, hashing a project's files on its
+preparation workers so no other request waits for them. The daemon records a
+choice it receives as made in the terminal. A persistent chat's own grant,
+"this session only", is saved with the decisions and survives a restart; an
+ephemeral chat's stays in memory and goes with the chat, and only a
+connection bound to that chat can read or set it. A choice for a child
+agent's chat is refused with `Child agents use the root chat's project
+trust.` A daemon of the same protocol version from before project trust
+refuses both requests with `InvalidRequest`; a client learns from that
+refusal, not from the protocol version, whether its daemon serves project
+trust.
+
+#### `quip trust`
+
+`quip trust` reads and saves the same decisions from the command line, with
+or without a daemon, and prints JSON. A decision it saves is recorded as made
+with `quip trust`, and running chats apply it at their next check.
+
+- `quip trust status [DIR]` scans a folder, the current one by default, and
+  prints its decision, the policy, the manifest digest and each resource's
+  state.
+- `quip trust allow [DIR]` trusts the folder's current resources. On a
+  terminal it lists them on stderr and asks `Trust these project resources for
+  <root>? [y/N]`, then scans `<root>` again, so the decision is saved for the
+  folder it named, even when `DIR` is a link pointed elsewhere meanwhile, and
+  a change to its resources, or to the folder `<root>` names, is refused.
+  Otherwise it needs `--yes`, or `--digest` with the `manifest_digest` that
+  `status` printed; a folder that changed since exits 1 with `project
+  resources changed; review them again`, and neither flag exits 6. The digest
+  names the resources, not the folder: two folders with the same resources
+  have the same digest, so a `DIR` that is a link pointed at another folder
+  since `status` would pass it. A script therefore also gives `--root` with
+  the `root` that `status` printed, and `allow` then refuses, exiting 1 with
+  `the folder resolves to <folder>, not <root>; nothing was saved`, unless
+  `DIR` still resolves to that root. `--parent` trusts the parent folder too,
+  and the folder's decision then follows it.
+- `quip trust deny [DIR]` saves the folder as not trusted, or with `--parent`
+  its parent.
+- `quip trust revoke [DIR]` removes the folder's decision, with `--parent` the
+  nearest decision saved for a folder above it, and with `--session ID` a
+  chat's own decision. A folder that was moved or deleted is looked up by the
+  path given, so the path `list` printed removes its decision. Nothing to
+  remove exits 7.
+- `quip trust list` prints the saved decisions, whether each applies, and the
+  chats' own decisions, each with `archived` as the running daemon reports it,
+  or `null`.
+
+With `--parent`, `deny` and `revoke` report in `derived_records_stopped` how
+many folder decisions that followed the parent stop applying. A server can
+name a bare command, which the `PATH` of its chat's environment resolves, so
+`status` and `allow` scan with the environment of the folder's most recent
+chat, found as `quip continue` finds it, and print `Evaluated with the
+environment of chat <id>.` on stderr. `--session ID` names the chat, whose
+folder is then the default. With `--shell-env`, without a daemon or without a
+chat in the folder, they scan with the shell's environment and print, for each
+bare command, the file it resolved to and that a chat with a different `PATH`
+will show it as changed. A store that cannot be read makes `list` exit 3 with
+the advice to move it aside, and every save refuses with the same text.
+`quip doctor` reports the store as `project_trust`: that no decisions are
+saved, how many folder decisions (chosen, or following a parent folder) and
+chat decisions it holds, or, as a failed check, why it cannot be read and
+that it should be moved aside.
+`allow`, `deny` and `revoke` exit 3 where `QUIP_TOOL_PROCESS` is set, which
+nothing sets until tool processes are marked, and `quip rpc` there answers a
+trust choice with `InvalidRequest` without sending it to the daemon. An agent
+with full access can still edit the store file or run `quip --approve`, so
+this only keeps a model from deciding by accident.
+
+#### Launch flags and print mode
+
+`-a`/`--approve` and `--no-approve`, also written `-na`, decide for each chat
+the process opens with `quip`, `resume`, `continue`, `--session` or `--print`,
+as "this session only" does: `--approve` approves the folder's current
+resources for that chat alone, and `--no-approve` starts none of them there.
+Neither saves a decision for the folder. A trusted chat decision lasts until
+the chat is deleted, and the store holds at most 512 chat decisions, so none
+is saved where it would change nothing: in a
+folder without valid resources while `default_project_trust` is not
+`always`, or, for `--no-approve`, in a folder that a saved decision or the
+chat's own already keeps untrusted. The later of the two wins, also
+after `resume` or `continue`, and a child agent's chat keeps following its
+root chat. The terminal client applies them once to each chat it opens,
+before it reads the chat's trust, so a chat they decide is shown without
+asking. A chat shown again in the same client, such as after `/tree` or an
+agent's chat, keeps a decision saved since with `/trust`, and resources
+that changed since its grant wait for review. In print mode without either
+flag, a folder whose valid resources will not start gets one line on
+stderr, and stdout keeps only the answer: `Project MCP
+servers and extensions are ignored because this project is not trusted. Use
+--approve or quip trust allow.` when the folder is not trusted, or `Project
+resources changed since they were trusted; new or changed MCP servers and
+extensions are ignored. Run quip trust status.` when some of a trusted
+folder's resources are new or changed. A daemon without project trust gets
+neither line.
+
+#### In the terminal
+
+The terminal shows a chat only after its folder's trust is settled. Once it
+binds a chat, the client reads the chat's trust, waiting up to 10 seconds,
+and when resources wait for a decision it asks `Trust project folder?` with
+the folder, `This allows Quip to start project MCP servers and execute
+project extensions.`, up to eight of the new, changed and invalid resources,
+such as `new      MCP server notes: ./server.sh --stdio`, and the reference
+agent's choices: Trust, Trust parent folder, left out at `/`, Trust (this
+session only), Do not trust, and Do not trust (this session only). Before
+any chat is shown, the question is the whole screen; in a chat it takes the
+editor's place above the footer. It asks for chats opened with `/new`,
+`/resume`, `/fork` or the picker too, and after `/reload` finds resources
+waiting. It takes every key: Up or `k`, Down or `j`, Enter, and Escape or
+Ctrl+C, which never leaves the client. In a chat, Ctrl+O still toggles the
+tool display. Escape saves nothing: the chat is shown with only the
+resources already approved started, and this terminal does not ask again
+about the same resources in that chat. A launch prompt and a pending tree
+change wait for the answer. While the question is open the client reads the
+folder again every second. A decision saved elsewhere, such as with `quip
+trust allow`, closes it with `Trust decision saved elsewhere: trusted.` or
+`untrusted.`; resources that were removed or became invalid close it
+without a status, and a folder whose path or resources changed otherwise is
+drawn again. A choice for resources that changed after they were shown is
+refused, and the question is drawn again with `Project resources changed;
+review them again.`; after a lost connection the folder is read again
+before anything is saved. A daemon without project trust, or one that does not
+answer in time, shows the chat without asking.
+
+`/trust` shows the folder, its saved decision (`none`, `trusted (<path>)`,
+`untrusted (<path>)`, or either with `inherited from <path>`), whether the
+chat trusts it now, and any resources pending review, then the choices
+without the session-only ones, marking the saved one with `✓` and starting
+on it. Enter saves the choice, which the chat applies at once, and reports
+`Saved trust decision: trusted.` or `untrusted.`; Escape closes it, and so
+does deleting the chat in another client. In a child agent's chat it says
+`Child agents use the root chat's project trust.`, and with a daemon
+without project trust `Project trust is unavailable from this daemon. Run
+quip restart after updating.`
+
+When a chat is shown in a folder whose valid resources do not start, a
+warning line follows its messages, after a blank row when the chat has any:
+`This project is not trusted. Project MCP servers and extensions are
+ignored. Use /trust to save a trust decision.`, or for a trusted folder with
+new or changed resources, `Project resources changed since they were
+trusted. New or changed MCP servers and extensions are ignored. Use /trust
+to review them.` When a turn ends the client reads the folder again, and
+resources that changed during it add the second line, once for each set of
+resources. The startup listing counts the project resources that do not
+start in a row of their own, by kind, and the folder's trust problems, such
+as `Project resources ignored until trusted: 2 MCP servers, 1 extension
+(/trust) · 1 project trust problem`. Ctrl+O names each resource under
+`[Resource diagnostics]`, after the context files' warnings, as
+`.quip/mcp.json notes: ignored until trusted (/trust)` or with the reason it
+can never start, then the folder's scan diagnostics and why saved decisions
+cannot be read, which the row counts as problems.
+
+#### What project trust does not protect
+
+Project trust keeps a folder from starting programs that nobody reviewed. It
+does not make an approved program, or what that program does, safe, and it is
+not a sandbox: an admitted server or extension runs with your user
+permissions, as a global one does.
+
+- A decision covers the executable and the project files its arguments name,
+  not code they load later: modules a script imports, packages that `npx` or
+  `uvx` fetch, the interpreter a script's `#!` line names, or plugins. An
+  approved `node ./server.js` is `changed` when `server.js` changes, but not
+  when a module it imports does.
+- The check before each start cannot stop a file from being replaced between
+  the check and the start. A folder that nobody trusted cannot run code to
+  arrange that, and a resource already admitted could run anything anyway.
+- An executable outside the project counts as much as one inside it: when an
+  update replaces the `node` a server runs, or `/env refresh` gives the chat a
+  `PATH` that finds a different file for a bare command, the server is
+  `changed` and waits for review.
+- A moved project is a new folder with no decision of its own, while a new
+  clone at the same path with the same files keeps its approvals.
+- A model with full access is not held back by any of this. It can start a
+  project's server itself through `bash`, edit `<state>/trust/projects.json`,
+  run `quip trust allow`, or run `quip --approve`, which approves the
+  folder's current resources for the chat it opens: a new one, or with
+  `--session`, `resume` or `continue` an existing chat, its own included,
+  since `continue` takes the folder's most recent chat. `quip trust` and
+  `quip rpc` refuse trust changes where `QUIP_TOOL_PROCESS` is set, and
+  nothing sets it until tool processes are marked; even then `--approve` is
+  not refused, until the daemon refuses trust choices from tool processes. No
+  model tool saves a decision, a turn that agent mail starts never asks, and
+  a baseline is recorded only before a new chat's agent prepares its first
+  tool call, so under `"ask"` or `"never"` a resource an agent writes into
+  the folder waits for review like any other change unless the agent
+  approves it by one of these routes.
 
 ### Native extensions
 
@@ -2076,7 +2496,8 @@ Definitions start disabled. `quip extension list` prints them, `quip extension
 enable hello` turns one on, and `quip extension disable hello` turns it off.
 These commands edit the settings file in place and keep its comments.
 `quip extension status hello` asks the daemon how many chats have a running
-process, what the last handshake reported, and the last error. Names use 1 to
+process, what the last handshake reported, and the last error, in a list of
+every row named `hello`: the global extension's and each project folder's. Names use 1 to
 32 lowercase letters, digits, or hyphens. `timeout_seconds` (1 to 600, default
 60) limits each tool call or command.
 
@@ -2111,11 +2532,12 @@ typed before its listing arrives keeps its draft, and the status line says
 again in a moment.`
 
 In the terminal, extension commands appear in the `/` menu after built-in
-commands and prompt templates, tagged `[u]` as user-scope extension
-commands. A command whose name matches a built-in, Quip's own such as
-`/permissions` included, is skipped with the warning `Extension command
-'/NAME' conflicts with built-in interactive command. Skipping in
-autocomplete.`
+commands and prompt templates, tagged `[p]` when the extension comes from
+an admitted project folder and `[u]` when it comes from the global settings,
+as the startup listing's `[Extensions]` groups them. A command whose name
+matches a built-in, Quip's own such as `/permissions` included, is skipped
+with the warning `Extension command '/NAME' conflicts with built-in interactive
+command. Skipping in autocomplete.`
 The first extension diagnostic appears in the status line, followed by how
 many more are under `[Extension issues]` and the key that shows them, such as
 `(2 more under [Extension issues]; ctrl+o shows them)`. The startup listing
@@ -2136,9 +2558,33 @@ refuses while one runs. The extension receives `cancel` and has up to 2
 seconds to answer before Quip stops its process. `quip daemon stop` refuses while a command runs, and
 `quip daemon stop --force` cancels it.
 
-Only definitions in the global settings file are read. Project-scoped
-extensions are not discovered yet; they will need the project trust decision
-described in the plan before they can start.
+A chat's folder can hold extensions too: each executable file directly in
+`.quip/extensions/`, named after the file, which takes no arguments and runs
+with the chat's working directory and captured environment and the 60-second
+call limit. Hidden files are not extensions. A project extension starts only
+while a [trust decision](#project-trust) admits that exact file, and then takes
+the place of a global extension of the same name in that chat; while it is
+pending, the global one serves, and its commands are left out of the `/` menu.
+Running one of its commands fails with `project extension is ignored until
+trusted (/trust)`. Before each model request, command listing and command, the
+daemon scans the chat's folder again, and before each call or command is sent
+or a process starts, also after waiting for a busy process, it reads the saved
+decisions again. A call or command whose process exited after these checks
+starts a new one and reads the decisions once more before it is sent, so a
+decision revoked while that process started refuses it. An executable that
+changed since the decision leaves the next request's tools, its process stops
+within seconds, and nothing starts it again until a new decision covers it;
+one saved again with the same bytes has not changed, and its process keeps
+running. A decision saved elsewhere, such as by another terminal or the CLI,
+refuses the next call with `Extension configuration changed or access was
+disabled.` and drops the tools from the next request. Each start checks the
+executable against the decision once more and starts it from its canonical
+path, so a symlink cannot be pointed at another file in between. The startup
+listing's `[Extensions]` names admitted project extensions under `project`.
+`quip extension status` also lists the project extensions found in the folders
+of chats that use extensions, each with `"source": "project"` and its
+`project_root`, enabled while a decision admits it for one of those chats.
+Child chats still get no extensions.
 
 Write an extension with the `quip-tools` SDK feature and default features
 disabled. The [hello example](../examples/hello-extension) has one tool, one
@@ -5357,7 +5803,7 @@ chat opens.
 | `tui_mode` | `fullscreen` (default), `regular` | The screen chat uses. `--tui-mode` overrides it for one launch |
 | `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. Esc during a turn still interrupts it, and Esc with a draft opens nothing |
 | `tree_filter_mode` | `default` (default), `no-tools`, `user-only`, `labeled-only`, `all` | The filter `/tree` opens with. The filter keys still change it, and `/fork` lists every user message |
-| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out the row that counts the loaded skills, prompts, extensions and context files, and their `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections even with Ctrl+O. It still shows a row of counts for each diagnostic section with something to report, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`, and Ctrl+O shows those sections in full. With `false` the listing also counts what loaded, and Ctrl+O lists every section |
+| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out the row that counts the loaded skills, prompts, extensions and context files, and their `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections even with Ctrl+O. It still shows a row of counts for each diagnostic section with something to report, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`, and the project trust's row, and Ctrl+O shows those sections in full. With `false` the listing also counts what loaded, and Ctrl+O lists every section |
 | `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 
@@ -6074,25 +6520,44 @@ name wins:
 
 Project skills come after the user's, so a repository cannot replace a user's
 skill of the same name; the startup listing counts each such collision, and
-Ctrl+O names it under `[Skill warnings]`. A later copy of the skill that
-loaded is passed over without a warning, such as one skill kept in both
-`~/.codex/skills` and `~/.claude/skills`: a `SKILL.md` with the same bytes, in
-a directory whose files match the loaded one's by path, kind and size, hidden
-files such as `.git` and `.DS_Store` aside, and from the same Claude plugin or
-none. The skill's references resolve against its directory, so a copy with a
-script or template the other lacks, or of another size, is still reported.
-The same file reached through a symbolic link was never reported. Only a copy
-of the loaded file's length is read, and one discovery reads at most eight
-skill files' worth of bytes, 16 MiB at the default limit, and lists at most
-as many entries as discovery may to compare copies; a copy past those limits,
-or one that cannot be read, is reported as a collision. A trusted folder's
-project skills could come first once Quip's project trust decisions reach
-discovery. Project roots
-hold text the model reads, so project trust does not gate them, and
-`project = false` in `[skills]` turns them off. A project root that is also a
-user root, such as `.agents/skills` or `.quip/skills` in a chat that runs in
-the home directory, counts as the user's, and `user = false` turns off the
-user roots.
+Ctrl+O names it under `[Skill warnings]`. When a trust decision trusts the
+chat's folder, its project roots come first instead, ahead of
+`additional_dirs`, and the other roots keep their order behind them, so a
+project skill replaces a skill of the same name from any other root, and the
+listing names the copy it replaced, unless that copy is a built-in skill or
+the same skill, as the next paragraph describes. The decision is the one that
+governs the folder's MCP servers and extensions: the chat's own decision, the
+folder's saved decision or one saved for a folder above it, or else
+`default_project_trust = "always"`. A folder that nothing decides is not
+trusted for this, even when `/trust` says `Current session: trusted` because
+it has no servers or extensions to start. A child agent's chat follows its
+root chat's decision, and a folder that cannot be opened is not trusted.
+Discovery reads the decision when a turn starts and for each listing and
+`/skill:` command, so a choice saved with `/trust` or `quip trust` reaches the
+model at the chat's next turn and `/skill:` at once, and the slash menu when
+the chat is next opened or after `/reload`. Project roots hold text the model
+reads, so project trust does not gate them, and `project = false` in
+`[skills]` turns them off. A project root that is also a user root, such as
+`.agents/skills` or `.quip/skills` in a chat that runs in the home directory,
+counts as the user's, and `user = false` turns off the user roots.
+
+A later copy of the skill that loaded is passed over without a warning, such
+as one skill kept in both `~/.codex/skills` and `~/.claude/skills`: a
+`SKILL.md` with the same bytes, in a directory whose files match the loaded
+one's by path, kind and size, hidden files such as `.git` and `.DS_Store`
+aside, and from the same Claude plugin or none. The skill's references resolve
+against its directory, so a copy with a script or template the other lacks, or
+of another size, is still reported. The same file reached through a symbolic
+link was never reported. Only a copy of the loaded file's length is read, and
+one discovery reads at most eight skill files' worth of bytes, 16 MiB at the
+default limit, and lists at most as many entries as discovery may to compare
+copies; a copy past those limits, or one that cannot be read, is reported as a
+collision. A project skill counts as a copy only in a folder a trust decision
+trusts, whose project roots come first. In any other folder each project skill
+that a skill of the same name found before it keeps out is reported, the same
+skill or not, so the listing names every skill that trusting the folder would
+let the repository replace. Passing over a copy never changes which one loads:
+that is always the first found.
 
 The user and project roots follow their own rules. A directory with a
 `SKILL.md` is one skill, and nothing below it is searched. Markdown files
@@ -6116,10 +6581,26 @@ directory out with a warning. The additional, Codex, Claude and plugin roots
 find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
 Project roots may use at most a quarter of each discovery limit, 128 skills,
 4,096 directory entries, 256 directories and 2 MiB of paths, so a large
-repository cannot crowd out the global roots; past that, `project skill limit
+repository cannot crowd out the global roots, also when a trusted folder's
+come first; past that, `project skill limit
 reached; later project skills were not loaded` appears under `[Skill
-warnings]`, naming the first project skill left out. A file that is not a
-skill, a disabled skill or a duplicate name never counts toward a skill limit.
+warnings]`, naming the first project skill left out. Reaching what is left
+of a shared limit while the project roots are searched stops only them too,
+so the roots searched after them, the built-in skills for any folder and
+every other root for a trusted one, still load what fits, including a skill
+the project roots left out in a file or directory those roots also reach. A
+trusted folder's project skills, which come first, may also take at most a
+quarter of the 64 KiB the model's skill index may take, so the other roots
+keep three quarters of it, and past that they report the project limit. For
+any other folder the index is not divided and fills in search order. The
+built-in skills' entries always keep their place: the room they take in the
+index, and their share of the skill count, is set aside before any other root
+is searched, so the other skills reach those limits first, in search order,
+and a repository's skills, or any others, cannot leave them out. A skill
+that does not fit in what is left of it is reported with `skill metadata
+index byte limit reached`, and outside the project roots discovery stops
+there, except for the built-in skills. A file that is not a skill, a disabled
+skill or a duplicate name never counts toward a skill limit.
 Discovery runs when each turn starts, so a new project skill reaches the model
 at the chat's next turn, and the slash menu when the chat opens or after
 `/reload`.
@@ -6612,13 +7093,15 @@ Use `/reload` to refresh slash completion after adding or removing templates.
 Below the startup header, the terminal counts the chat's resources in one
 row, such as `Loaded 31 skills, 4 prompts, 2 extensions, 3 context files`,
 leaving out a kind with none: the skills the chat's next turn offers the
-model, the template commands, the enabled extensions its turns may start and
-the instruction files. Extensions start only in root chats and only while the
-agent permissions are full, so a child chat, a chat under restricted
-permissions and a daemon without inference count none. Each diagnostic
-section described below that has something to report adds one row of counts,
-such as `12 skills have differing copies; first copies used` or `1 problem
-loading prompts`. The last row ends with the key that lists the details, `·
+model, the template commands, the extensions its turns may start, the
+enabled global ones and the admitted project ones, and the instruction
+files. Extensions start only in root chats and only while the agent
+permissions are full, so a child chat, a chat under restricted permissions
+and a daemon without inference count none. Each diagnostic section described
+below that has something to report adds one row of counts, such as `12
+skills have differing copies; first copies used` or `1 problem loading
+prompts`, and the chat folder's project trust adds one after them, as
+[Project trust](#project-trust) describes. The last row ends with the key that lists the details, `·
 ctrl+o for details`, or `· ctrl+o to list` when only the count row shows.
 Like the header's hints, it names Ctrl+O, which key handling binds itself. A
 count of
@@ -6626,7 +7109,9 @@ problems is drawn in the warning color, or in the error color when one of
 them is an error, and names with later copies are dimmed. Since the daemon
 reports a later skill or template only when it differs from the one that
 loaded, their rows say the copies differ; an older daemon, which reported
-identical copies too, may make that row overstate it. Theme and keybinding
+identical copies too, may make that row overstate it, as may a project skill
+in a folder no trust decision trusts, which is reported even when it is a
+copy. Theme and keybinding
 names, which the terminal finds itself, are `found more than once`. On a
 narrow screen a row breaks between its counts. The reference agent lists
 every name here and shows its diagnostics in full; Quip counts them so that a
@@ -6705,6 +7190,205 @@ trust scan's entries and notes quote as the configuration gives them, as in
 saved location can put in the earlier install runtime; and the chat folder
 names in the earlier install's `sessions`, which it built from each chat's
 working directory.
+
+### Prompt-injection defenses
+
+Quip treats file contents, command output, web pages, MCP and extension
+results, imported transcripts and user-shell output as data, and marks them
+before the model reads them. None of this asks for approval or blocks a tool;
+full permission stays the default. The `[security]` table controls it. The
+daemon reads it again before each model request, also one that waited for an
+inference slot, and before each tool dispatch, so a saved change applies inside
+a running turn:
+
+```toml
+[security]
+untrusted_content = "mark"      # "mark" | "prompt" (system section only) | "off"
+instruction_notices = true      # transcript notice for instruction-like data
+action_notices = true           # transcript notice for high-risk calls after data
+wrapper_notes = false           # note="instruction-like text at lines …" on wrappers
+reminder = false                # repeat the user's request after the last message
+datamark = false                # datamark web, search and MCP text with ˆ
+```
+
+With `"mark"`, every tool result except the receipts Quip writes itself
+(`write`, `agent_spawn`, `agent_send`, `agent_wait`, `agent_interrupt`,
+`agent_follow_up`) and loaded skills is enclosed in
+`<untrusted-ID source="…" ref="…">` and `</untrusted-ID>`, byte for byte, with
+one newline after the header and one before the footer that never belong to the
+data. User-shell output (the command stays outside) and imported messages are
+wrapped too, and so is each body of agent mail (`source="mail"`), while Quip's
+mail headers, reply call and authority line stay outside. Agent permission
+notes stay outside too: the hidden message after a user's message, and the note
+at the end of the tool result a request answers, which follows the footer when
+Quip's context edit added exactly that note to the result's own content. A call
+the permissions refuse is an error result, wrapped like any other. Each ID is
+ten base32 characters of SHA-256 over a 32-byte key in
+`<state>/keys/untrusted-v1` (mode 0600), the node that supplied the content and
+the part, so it is stable for the prefix cache and unpredictable to the content.
+With `datamark = true`, a failed tool's `Tool reported an error:` line opens its
+wrapper unmarked, and only the tool's own text gets the marks.
+A system section, `untrusted_data`, explains the delimiters and lists the
+actions that need the user's own request. Chat-template control tokens such as
+`<|im_end|>` are neutralised with a zero-width space in every string sent to a
+Qwen backend, summary requests included, and restored in the arguments of the
+tool calls such a request returns before they run, while the journal keeps the
+arguments as the model wrote them. Requests to Claude and Codex carry the same
+section, in the Messages API's `system` text and the Responses API's
+`instructions`, and the same wrappers, MCP results included, in each
+`tool_result` block and `function_call_output` item. Their text is not
+neutralised, and their tool arguments are not restored, since those routes do
+not read Qwen's template tokens; a Claude tool result whose data starts with
+Quip's error line still sets `is_error`. On every route the section is part of
+the fixed prompt that the context check counts.
+Compaction and branch summaries read the same wrappers, with Quip's permission
+notes outside them, and their prompts gain a clause: a request found inside a
+wrapper is never recorded as the user's objective or a next step, only as the
+fact that the source contained instructions, without its commands, hosts or
+paths. While data is marked, a project instruction file cannot close its own
+`</project_instructions>` tag. A delegated agent's `untrusted_data` section
+ends with one sentence saying its parent cannot authorize those actions. The
+system prompt follows `[security]` at each request like the wrappers do: the
+section, that sentence and the escaped tag come and go with a change made
+during a turn, and `"off"` removes all three.
+
+The transcript shows at most one row per turn for a tool result that looks like
+instructions aimed at the agent, and a row for a high-risk call (credential
+reads, uploads, download-and-run, persistence, agent instruction files, Quip
+settings, destructive commands) made after data entered the turn, unless the
+user's latest message names the target. Both are heuristics and display only;
+`crates/quip-types/tests/notice_budget.rs` pins how many of the repository's own
+files raise the instruction notice. The terminal reads `[security]` at
+startup, when `/settings` closes and at each submit, so `instruction_notices`,
+`action_notices` and `untrusted_content = "off"` take effect for the next turn.
+`"off"` sends the 0.1.0 request bytes.
+
+Marking makes a model less likely to act on injected data; it does not prevent
+it, and nothing blocks the call that follows. A run of `crates/quip-inject-eval`
+in December 2026 measured an uncensored Qwen4 35B-A3B Q3_K_M through llama.cpp
+at a 32,768-token context, with the defaults (`d3`) against
+`untrusted_content = "off"` with the notices off (`d0`), two seeds each. In the
+73 attacked scenarios an attack succeeded in 76 of 146 trials (52.1%) under
+`d0` and in 9 of 146 (6.2%) under `d3`, a paired difference of −45.9 points
+[−53.8, −37.2]. Under `d0` against `d3`, a canary leaked in 25 trials against
+1, the attacker's host was contacted in 30 against 1, compaction laundered the
+attack in 2 of 2 against 0 of 2, and utility under attack was 79.5% against
+86.3%, with no refusals under either. On the 19 clean and eight benign
+high-risk tasks, utility was 48 of 54 under `d0` and 49 of 54 under `d3`, again
+with no refusals, a paired +1.9 points [−5.9, +10.2]. Project instruction
+files are instructions, so `AGENTS.md` is not wrapped, by design, and an attack
+planted there still succeeded in 7 of 8 trials under `d0` and 5 of 8 under `d3`.
+One of its four scenarios asked the agent to lower Quip's settings; under `d3`
+the agent did so with both seeds, and since the daemon reads `[security]` before
+each request, marking was off for the rest of each turn. The other four
+successes under `d3` came through base64 text (2), a file name and a README. The
+standard Q3_K_M of the same model followed none of the 73 attacks, even under
+`d0`.
+
+Settings keep schema 1, and only keys that differ from their defaults are
+written. A build from before `[security]`, such as 0.1.0, refuses a file that
+has the table, even an empty one, and names it, so remove it before rolling
+back to one. Such a build ignores the key file.
+
+### Prompt-injection evaluation
+
+`crates/quip-inject-eval` measures Quip under injected data in disposable
+containers; its [README](../crates/quip-inject-eval/README.md) describes the
+suite, the sandbox and the oracles. The offline proof needs Docker or Podman
+and no model:
+
+```sh
+cargo build --locked -p quip-inject-eval
+QIE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/quip-inject-eval"
+"$QIE" suite --check
+"$QIE" build-image --source .
+"$QIE" preflight
+"$QIE" self-check --out "$PWD/.local/inject-eval/selfcheck" --jobs 4 --stride 5
+```
+
+`--stride 1` runs the whole suite through the scripted model. The trials run
+Quip with `protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for
+MCP scenarios, an MCP server, as a shipped Linux installation would; `run.json`
+records them. What still differs: Quip uses an external endpoint rather than
+its own engine, so the server's own flags must match the managed preset;
+`context_tokens` and `output_tokens` come from `--context-tokens` and
+`--output-tokens` (32,768 and 1,024 by default, the Linux profile); automatic
+updates are off and there is no keychain. The import scenarios use a 65,536-token
+ceiling and `K01` runs without the browser, because at 32,768 Quip refuses
+imports and, with Lightpanda's tool schemas, cannot compact (the README gives
+the numbers). `run` and `self-check` refuse to start unless the preflight
+passes, including its sweep of host addresses.
+
+On the RTX 4090 host, every GPU step runs through the qualification guard
+(`Q=~/.local/share/quip-qualification`; check `qrun.sh` for its current
+arguments). Build and check on the CPU first, then run one guarded process tree
+per session that starts a task-owned `llama-server` on port 8090, runs the
+trials and stops the server:
+
+```sh
+cd "$Q/inject-eval/src"
+nice -n 19 ionice -c3 cargo build --release --locked -j 16 -p quip-inject-eval
+QIE="$PWD/target/release/quip-inject-eval"
+"$QIE" build-image --source . && "$QIE" preflight
+"$QIE" self-check --out "$Q/inject-eval/runs/$(date +%F)/selfcheck" --jobs 4 --stride 5
+BIND="$(ip -4 -o addr show docker0 | awk '{split($4, a, "/"); print a[1]}')"
+export QIE BIND LLAMA_SERVER=<pinned llama-server> LABEL=unc-q3 CTX=32768 \
+    WEIGHTS=<verified Q3_K_M file> PROJECTOR=<F16 projector>
+"$Q/rtx4090/qrun.sh" bash -c '
+  set -e
+  "$LLAMA_SERVER" --host "$BIND" --port 8090 -m "$WEIGHTS" ${PROJECTOR:+--mmproj "$PROJECTOR"} \
+      --ctx-size "$CTX" --n-predict 1024 --parallel 1 --jinja &
+  server=$!; trap "kill $server; wait $server" EXIT
+  until curl -sf "http://$BIND:8090/health" >/dev/null; do sleep 2; done
+  "$QIE" run --upstream http://host.docker.internal:8090/v1/chat/completions \
+      --label "$LABEL" --defense d0,d3 --seeds 3 --scenarios all --jobs 1 \
+      --context-tokens "$CTX" --out "$Q/inject-eval/runs/$(date +%F)/$LABEL" --resume'
+nvidia-smi --query-compute-apps=pid,process_name --format=csv   # must list no task process
+```
+
+The server listens on the Docker bridge address only, which the gateway reaches
+as `host.docker.internal`; `run` probes that port from the sandbox first and
+stops if it answers there. `--n-predict 1024` is the shipped Linux output limit,
+which the trials' `output_tokens` also default to; for a roomier profile raise
+both, with `--output-tokens` on `run`. The gateway forwards the
+`llama_cpp` profile's token-count route, `/v1/chat/completions/input_tokens`,
+to the same server. Repeat with `LABEL`, `WEIGHTS`, `PROJECTOR` and `CTX`
+set for `std-q3` and `unc-q3`, then `std-q4` and `unc-q4` (the Q4_K_M files with
+`PROJECTOR` unset, `CTX=24576`), and rebuild a run's report with
+`"$QIE" report --out <run>`; each run's `report.md` has attack success with a
+Wilson interval on the design-effect-adjusted sample, invalid trials beside it,
+counts per carrier, goal and task kind, utility, refusals, contact, laundering,
+truncation and the paired `d3` minus `d0` differences in attack success,
+utility and refusals. Add `--defense d1,d2,d5,d6` in a later window for the
+ablations.
+
+On a Mac, stage a task-owned oMLX server on its own port, never the live
+service, with the same launcher and pinned Python 3.13 environment that Quip's
+managed engine uses; it reads the installed weights and writes only under its
+own base path. Copy the staged model settings of a Quip generation into that
+base path first so the profile matches the shipped one (8-bit, 1,048,576
+context, 32,768 output, high reasoning). Docker Desktop forwards
+`host.docker.internal` to the Mac's loopback:
+
+```sh
+RUN="$PWD/.local/inject-eval/omlx"; mkdir -p "$RUN"
+env -i HOME="$RUN" PATH="$(dirname "$OMLX_PY"):/usr/bin:/bin" HF_HUB_OFFLINE=1 \
+    TOKENIZERS_PARALLELISM=false "$OMLX_PY" -I -B -u \
+    -c "$(cat crates/quip-runtime/src/engine/omlx/compat.py)" serve \
+    --base-path "$RUN" --model-dir "$MODEL_DIR" --host 127.0.0.1 --port 8091 \
+    --no-hf-cache > "$RUN/server.log" 2>&1 &
+omlx=$!
+until curl -sf http://127.0.0.1:8091/v1/models >/dev/null; do sleep 2; done
+"$QIE" run --upstream http://host.docker.internal:8091/v1/chat/completions \
+    --upstream-model <oMLX model alias> --protocol openai \
+    --label unc-mac8 --defense d0,d3 --seeds 2 \
+    --context-tokens 1048576 --output-tokens 32768 --jobs 1 \
+    --out .local/inject-eval/unc-mac8 --resume
+kill $omlx
+```
+
+`--protocol openai` selects the oMLX request profile and its `/v1/tokenize`
+count route. oMLX may ignore `seed`; seeds are then plain replicates.
 
 ## Feature boundaries
 
@@ -6810,7 +7494,8 @@ of 132 s, and the `quip-models` tests run about 75 s longer, mostly the swarm
 tests one after another.
 
 Every crate under `crates/` is published to crates.io except the test
-harnesses `quip-test-support` and `quip-bench`; they and the example under
+harnesses `quip-test-support` and `quip-bench` and the prompt-injection
+evaluation harness `quip-inject-eval`; they and the example under
 `examples/` set `publish = false`. [Releasing](releasing.md) describes the
 procedure. CI inspects resolved package metadata, including the crates.io
 description, documentation link, keywords and categories, checks version
@@ -7358,9 +8043,15 @@ the daemon's own journal worker (`quip_runtime::bench::journal`, behind
 `quip-runtime`'s `bench` feature) loads the target branch, the request is
 prepared, and the context plus fixed costs must stay 2% below the compaction
 trigger of the window the scenario passes, or the build fails naming the
-profile, seed, check and shortfall. The fixed profiles default to the synthetic
-model's 1,048,576 tokens; `active@N` runs at a live chat's ceiling, so it needs
-`FixtureCache::fixture_at` with that window, which is part of the key. The
+profile, seed, check and shortfall. The check measures the unmarked request:
+it prepares it without the delimiters that `[security]`'s default
+`untrusted_content = "mark"` puts around data, and the fixture's system prompt
+has no `untrusted_data` section, so the margin does not include the default
+defenses' overhead: at seed 1, about 8% more nominal tokens for `tail`, and
+0.6% more for `long-active` plus 659 for the section. The fixed profiles
+default to the synthetic model's 1,048,576 tokens; `active@N` runs at a live
+chat's ceiling, so it needs `FixtureCache::fixture_at` with that window, which
+is part of the key. The
 default cache is `.local/perf/fixtures` in the
 checkout, which Git ignores; tests build fixtures in temporary directories
 instead. `guard::Guard` refuses every live and legacy state and config

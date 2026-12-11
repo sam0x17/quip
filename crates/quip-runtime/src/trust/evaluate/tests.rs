@@ -1393,6 +1393,191 @@ fn resources_past_the_manifest_limit_never_start_and_cannot_be_approved() {
     );
 }
 
+impl Fixture {
+    /// A `quip trust` choice for the folder.
+    fn save(&self, choice: FolderChoice<'_>) -> Result<FolderOutcome, TrustError> {
+        save_folder_choice(&self.store, choice, Decider::Cli, &unknown)
+    }
+
+    fn allow(&self, scan: &ProjectScan, parent: bool) -> Result<FolderOutcome, TrustError> {
+        self.save(FolderChoice::Allow {
+            scan,
+            parent,
+            expected_root: scan.discovery_root.to_str().unwrap(),
+            expected_manifest_digest: &scan.manifest_digest,
+        })
+    }
+}
+
+#[test]
+fn quip_trust_saves_and_removes_folder_decisions_without_a_chat() {
+    let fixture = Fixture::with_project();
+    let root = fixture.root_text();
+    let top = fixture.top.to_str().unwrap().to_owned();
+    let scan = fixture.scan();
+
+    // A stale review writes nothing, and neither does a review of another
+    // folder with the same resources, or a crowded folder.
+    let stale = fixture.save(FolderChoice::Allow {
+        scan: &scan,
+        parent: false,
+        expected_root: &root,
+        expected_manifest_digest: "sha256:stale",
+    });
+    assert_eq!(stale, Err(TrustError::Conflict));
+    for parent in [false, true] {
+        let elsewhere = fixture.save(FolderChoice::Allow {
+            scan: &scan,
+            parent,
+            expected_root: &top,
+            expected_manifest_digest: &scan.manifest_digest,
+        });
+        assert_eq!(elsewhere, Err(TrustError::Conflict));
+    }
+    let crowded = crowded(&scan);
+    assert_eq!(fixture.allow(&crowded, false), Err(TrustError::TooMany));
+    assert_eq!(fixture.store_bytes(), None);
+
+    // Allow saves the folder's record with its current resources.
+    let allowed = fixture.allow(&scan, false).unwrap();
+    assert_eq!(allowed.saved.len(), 1);
+    let (path, record) = &allowed.saved[0];
+    assert_eq!(path, &root);
+    assert!(record.trusted && record.decided_by == DecidedBy::Cli);
+    assert_eq!(record.approved, Some(ApprovedManifest::of(&scan)));
+    assert_eq!(record.revision, allowed.revision);
+    assert_eq!((allowed.removed, allowed.derived_stopped), (None, 0));
+    assert_eq!(state(&fixture.ask(), NOTES), APPROVED);
+
+    // Deny saves it as not trusted; revoke removes it.
+    let denied = fixture
+        .save(FolderChoice::Deny {
+            root: &root,
+            parent: false,
+        })
+        .unwrap();
+    assert_eq!(denied.saved[0].0, root);
+    assert!(!denied.saved[0].1.trusted && denied.saved[0].1.approved.is_none());
+    assert_eq!(state(&fixture.ask(), NOTES), DISABLED);
+    let revoked = fixture
+        .save(FolderChoice::Revoke {
+            root: &root,
+            parent: false,
+        })
+        .unwrap();
+    assert_eq!(revoked.removed.as_ref().map(|(path, _)| path), Some(&root));
+    assert!(revoked.saved.is_empty());
+    let evaluation = fixture.ask();
+    assert_eq!(state(&evaluation, NOTES), NEW);
+    assert_eq!(evaluation.prompt, Some(TrustPromptReason::FirstSeen));
+    let bytes = fixture.store_bytes();
+    assert_eq!(
+        fixture.save(FolderChoice::Revoke {
+            root: &root,
+            parent: false,
+        }),
+        Err(TrustError::NoDecision(root.clone()))
+    );
+    assert_eq!(fixture.store_bytes(), bytes);
+
+    // Allow with `parent` trusts the parent folder, and the folder's record
+    // follows it with the folder's resources.
+    let allowed = fixture.allow(&scan, true).unwrap();
+    let saved: Vec<_> = allowed
+        .saved
+        .iter()
+        .map(|(path, record)| {
+            (
+                path.as_str(),
+                record.trusted,
+                record.decided_by.clone(),
+                record.approved.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            (top.as_str(), true, DecidedBy::Cli, false),
+            (root.as_str(), true, DecidedBy::Parent(top.clone()), true),
+        ]
+    );
+    assert_eq!(fixture.ask().saved, saved_decision_inherited(&fixture.top));
+    assert_eq!(state(&fixture.ask(), NOTES), APPROVED);
+
+    // Revoking the parent's record stops the folder's record applying, and
+    // says so; so does denying the parent.
+    let revoked = fixture
+        .save(FolderChoice::Revoke {
+            root: &root,
+            parent: true,
+        })
+        .unwrap();
+    assert_eq!(revoked.removed.as_ref().map(|(path, _)| path), Some(&top));
+    assert_eq!(revoked.derived_stopped, 1);
+    assert_eq!(state(&fixture.ask(), NOTES), NEW);
+    fixture.allow(&scan, true).unwrap();
+    let denied = fixture
+        .save(FolderChoice::Deny {
+            root: &root,
+            parent: true,
+        })
+        .unwrap();
+    assert_eq!(denied.saved[0].0, top);
+    assert!(!denied.saved[0].1.trusted);
+    assert_eq!(denied.derived_stopped, 1);
+    assert_eq!(state(&fixture.ask(), NOTES), DISABLED);
+
+    // With no explicit record above, there is nothing to revoke.
+    fixture
+        .save(FolderChoice::Revoke {
+            root: &root,
+            parent: true,
+        })
+        .unwrap();
+    assert_eq!(
+        fixture.save(FolderChoice::Revoke {
+            root: &root,
+            parent: true,
+        }),
+        Err(TrustError::NoDecision(format!("a folder above {root}")))
+    );
+    assert_eq!(
+        fixture.save(FolderChoice::Deny {
+            root: "/",
+            parent: true,
+        }),
+        Err(TrustError::NoParent("/".into()))
+    );
+}
+
+fn saved_decision_inherited(path: &Path) -> Option<SavedTrustDecision> {
+    saved(path, true, true)
+}
+
+#[test]
+fn a_folder_decision_from_quip_trust_replaces_older_grants_and_a_grant_can_be_revoked() {
+    let fixture = Fixture::with_project();
+    let session = SessionId::new();
+    let grant = |fixture: &Fixture| fixture.store.snapshot().grant(session).cloned();
+    fixture.choose(session, ProjectTrustChoice::UntrustSession);
+    let scan = fixture.scan();
+    fixture.allow(&scan, false).unwrap();
+    let evaluation = fixture.evaluate(grant(&fixture).as_ref(), DefaultProjectTrust::Ask);
+    assert_eq!(state(&evaluation, NOTES), APPROVED);
+    assert_eq!(evaluation.session_grant, Some(false));
+
+    // Revoking the grant leaves the chat to its folder's decision.
+    let (removed, revision) = revoke_grant(&fixture.store, session, &unknown).unwrap();
+    assert!(!removed.trusted);
+    assert_eq!(revision, fixture.store.snapshot().file.revision);
+    assert_eq!(grant(&fixture), None);
+    assert_eq!(
+        revoke_grant(&fixture.store, session, &unknown),
+        Err(TrustError::NoDecision(format!("chat {session}")))
+    );
+}
+
 #[test]
 fn an_unreadable_store_admits_nothing_under_always() {
     let fixture = Fixture::with_project();
@@ -1491,8 +1676,8 @@ fn a_new_chat_under_a_trusted_parent_records_its_baseline() {
     fixture.record(&fixture.top, true, None);
     let session = SessionId::new();
     let scan = fixture.scan();
-    let baseline = |chat: BaselineChat<'_>, runs: &dyn Fn() -> bool| {
-        baseline_new_chat(&fixture.store, &chat, runs, &unknown).unwrap()
+    let baseline = |chat: BaselineChat<'_>, acted: &dyn Fn() -> bool| {
+        baseline_new_chat(&fixture.store, &chat, acted, &unknown).unwrap()
     };
     let chat = BaselineChat {
         session_id: session,
@@ -1537,8 +1722,8 @@ fn a_new_chat_under_a_trusted_parent_records_its_baseline() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Skip {
     Child,
-    Runs,
-    RunStartedBeforeTheLock,
+    Acted,
+    ActedBeforeTheLock,
     TooMany,
     OwnRecord,
     UntrustedParent,
@@ -1552,8 +1737,8 @@ enum Skip {
 fn a_baseline_is_skipped_unless_every_condition_holds() {
     for case in [
         Skip::Child,
-        Skip::Runs,
-        Skip::RunStartedBeforeTheLock,
+        Skip::Acted,
+        Skip::ActedBeforeTheLock,
         Skip::TooMany,
         Skip::OwnRecord,
         Skip::UntrustedParent,
@@ -1594,25 +1779,25 @@ fn a_baseline_is_skipped_unless_every_condition_holds() {
             scan: &scan,
             ephemeral_grant: (case == Skip::EphemeralGrant).then_some(&ephemeral),
         };
-        // The second check, under the lock, sees a run that started after
-        // the first.
+        // The second check, under the lock, sees a tool call the chat's
+        // agent prepared after the first.
         let checks = Cell::new(0);
-        let has_runs = || {
+        let has_acted = || {
             checks.set(checks.get() + 1);
             match case {
-                Skip::Runs => true,
-                Skip::RunStartedBeforeTheLock => checks.get() > 1,
+                Skip::Acted => true,
+                Skip::ActedBeforeTheLock => checks.get() > 1,
                 _ => false,
             }
         };
         let before = fixture.store_bytes();
         assert_eq!(
-            baseline_new_chat(&fixture.store, &chat, &has_runs, &unknown).unwrap(),
+            baseline_new_chat(&fixture.store, &chat, &has_acted, &unknown).unwrap(),
             BaselineOutcome::Skipped,
             "{case:?}"
         );
         assert_eq!(fixture.store_bytes(), before, "{case:?}");
-        if case == Skip::RunStartedBeforeTheLock {
+        if case == Skip::ActedBeforeTheLock {
             assert_eq!(checks.get(), 2);
         }
     }

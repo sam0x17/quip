@@ -1,8 +1,9 @@
 //! The loaded-resources listing, drawn between the startup header and the
 //! transcript. Collapsed, it is a few rows: one that counts the skills,
-//! prompts, extensions and context files that loaded, and one per diagnostic
-//! section that counts its problems, so a long listing never pushes the
-//! header off the screen. Ctrl+O, which expands the header, draws the
+//! prompts, extensions and context files that loaded, one per diagnostic
+//! section that counts its problems, and one that counts the project
+//! resources that do not start until trusted, so a long listing never pushes
+//! the header off the screen. Ctrl+O, which expands the header, draws the
 //! sections in full as the reference agent 1.8.0 draws them
 //! (`interactive-mode.js` `showLoadedResources`, `formatScopeGroups` and
 //! `formatDiagnostics`), with the name of a skill or extension that its path
@@ -96,6 +97,30 @@ pub(crate) struct ClientResources {
     pub(crate) diagnostics: Vec<ClientDiagnostic>,
 }
 
+/// The attached chat's project trust, as the listing shows it after the
+/// context files' warnings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TrustListing {
+    /// Expanded, under `[Resource diagnostics]`: a line for each project
+    /// resource that does not start, then the folder's own problems and why
+    /// saved decisions cannot be read.
+    pub(super) lines: Vec<String>,
+    /// The valid project resources that do not start until a trust decision
+    /// admits them, by kind: the kind's name, such as `MCP server`, and how
+    /// many, leaving out a kind with none.
+    pub(super) ignored: Vec<(&'static str, usize)>,
+    /// The project resources that can never start, the folder's own problems
+    /// and saved decisions that cannot be read.
+    pub(super) problems: usize,
+}
+
+/// No project trust to show, as outside a chat.
+pub(super) static NO_TRUST: TrustListing = TrustListing {
+    lines: Vec::new(),
+    ignored: Vec::new(),
+    problems: 0,
+};
+
 impl App {
     /// The listing for the attached chat, after the header's last blank row.
     pub(super) fn loaded_resources(&mut self, width: u16) -> &[Line<'static>] {
@@ -105,9 +130,11 @@ impl App {
         // Found as the daemon finds it, from this terminal's environment,
         // which the chat's snapshot captured.
         let agent = crate::presentation::compat_agent_dir(|name| std::env::var_os(name));
+        let trust = self.trust_listing();
         let listing = Listing {
             inventory: &self.resources,
             extension_issues: &self.extension_issues,
+            trust: &trust,
             client: &self.client_resources,
             cwd: self
                 .session
@@ -148,6 +175,7 @@ struct Drawn {
     agent: Option<PathBuf>,
     quiet: bool,
     extension_issues: Vec<String>,
+    trust: TrustListing,
     client: ClientResources,
     inventory: ResourceInventory,
 }
@@ -164,6 +192,7 @@ impl ListingCache {
                 && drawn.agent.as_deref() == listing.agent
                 && drawn.quiet == listing.quiet
                 && drawn.extension_issues == listing.extension_issues
+                && drawn.trust == *listing.trust
                 && drawn.client == *listing.client
                 && drawn.inventory == *listing.inventory
         });
@@ -178,6 +207,7 @@ impl ListingCache {
                 agent: listing.agent.map(Path::to_path_buf),
                 quiet: listing.quiet,
                 extension_issues: listing.extension_issues.to_vec(),
+                trust: listing.trust.clone(),
                 client: listing.client.clone(),
                 inventory: listing.inventory.clone(),
             });
@@ -195,6 +225,10 @@ struct Listing<'a> {
     inventory: &'a ResourceInventory,
     /// Sanitized extension diagnostics, which carry no path or severity.
     extension_issues: &'a [String],
+    /// The project resources that do not start and the folder's trust
+    /// problems: a row of counts, collapsed, and expanded, lines that
+    /// `[Resource diagnostics]` lists after the context files' warnings.
+    trust: &'a TrustListing,
     client: &'a ClientResources,
     /// The chat's working directory, against which a relative compatible
     /// agent directory is resolved. From a daemon that sends no template
@@ -263,6 +297,7 @@ impl ThemeText<'_> {
         Listing {
             inventory,
             extension_issues: &[],
+            trust: &NO_TRUST,
             client,
             cwd: self.cwd,
             home: self.home,
@@ -301,8 +336,8 @@ impl Listing<'_> {
 
     /// The collapsed listing: a row that counts what loaded, which a quiet
     /// startup leaves out, then a row for each diagnostic section with its
-    /// counts, the last row ending with the key that expands them, and a
-    /// blank row after them.
+    /// counts and one for the project trust, the last row ending with the
+    /// key that expands them, and a blank row after them.
     fn summary(&self, out: &mut Rows) {
         let inventory = self.inventory;
         // Skills the daemon left out of a long inventory still loaded.
@@ -349,6 +384,7 @@ impl Listing<'_> {
                 .iter()
                 .filter_map(Section::counts),
         );
+        rows.extend(self.trust_counts());
         let what = if rows.len() > listed {
             "for details"
         } else {
@@ -442,16 +478,49 @@ impl Listing<'_> {
         // quiet.
         let sources = self.sources();
         for section in self.diagnostic_sections() {
-            let lines = match section.entries {
+            let mut lines = match section.entries {
                 Entries::Structured(diagnostics) => sources.diagnostics(diagnostics.into_iter()),
                 Entries::Plain(diagnostics) | Entries::Legacy(diagnostics) => {
                     self.plain(diagnostics)
                 }
             };
+            lines.extend(self.plain(section.after));
             if !lines.is_empty() {
                 out.section(section.title, role("warning"), lines);
             }
         }
+    }
+
+    /// The project trust's collapsed row, or `None` when it has nothing to
+    /// report, in the warning color: how many project resources of each
+    /// kind do not start until a trust decision admits them, with the
+    /// command that makes one, and how many trust problems there are.
+    fn trust_counts(&self) -> Option<Vec<Unit>> {
+        let trust = self.trust;
+        let style = role("warning");
+        let mut units: Vec<Unit> = Vec::new();
+        let last = trust.ignored.len().saturating_sub(1);
+        for (index, (noun, count)) in trust.ignored.iter().enumerate() {
+            let count = counted(*count, noun);
+            let (joint, text) = match index {
+                0 => (
+                    "",
+                    format!("Project resources ignored until trusted: {count}"),
+                ),
+                _ => (" ", count),
+            };
+            let comma = if index < last { "," } else { "" };
+            units.push((joint, Span::styled(format!("{text}{comma}"), style)));
+        }
+        if !units.is_empty() {
+            units.push((" ", Span::styled("(/trust)", style)));
+        }
+        if trust.problems > 0 {
+            let joint = if units.is_empty() { "" } else { " · " };
+            let text = counted(trust.problems, "project trust problem");
+            units.push((joint, Span::styled(text, style)));
+        }
+        (!units.is_empty()).then_some(units)
     }
 
     /// The diagnostic sections, in the order they are drawn: the reference
@@ -472,8 +541,10 @@ impl Listing<'_> {
         let legacy =
             inventory.prompt_diagnostics.is_empty() && inventory.context_diagnostics.is_empty();
         // The daemon reports a later copy of a skill or template only when
-        // it differs from the one that loaded; the terminal reports every
-        // theme or keybinding name it finds again.
+        // it differs from the one that loaded, or for a skill, when either
+        // is a project's in a folder no trust decision trusts, which the row
+        // counts as differing too; the terminal reports every theme or
+        // keybinding name it finds again.
         let differing = |one, many| Copies {
             one,
             many,
@@ -490,41 +561,48 @@ impl Listing<'_> {
                 loading: "skills",
                 copies: differing("skill", "skills"),
                 entries: Entries::Structured(inventory.skill_diagnostics.iter().collect()),
+                after: &[],
             },
             Section {
                 title: "[Prompt conflicts]",
                 loading: "prompts",
                 copies: differing("prompt", "prompts"),
                 entries: Entries::Structured(inventory.prompt_diagnostics.iter().collect()),
+                after: &[],
             },
             Section {
                 title: "[Extension issues]",
                 loading: "extensions",
                 copies: repeated("extension", "extensions"),
                 entries: Entries::Plain(self.extension_issues),
+                after: &[],
             },
             Section {
                 title: "[Theme conflicts]",
                 loading: "themes",
                 copies: repeated("theme", "themes"),
                 entries: client(ClientSection::ThemeConflicts),
+                after: &[],
             },
             Section {
                 title: "[Keybinding issues]",
                 loading: "keybindings",
                 copies: repeated("keybinding", "keybindings"),
                 entries: client(ClientSection::KeybindingIssues),
+                after: &[],
             },
-            // Quip's own section for context file and settings warnings. A
-            // daemon that predates the structured lists sends them, with
-            // prompt warnings, only as `<path>: <message>` strings, and
-            // reports every later template of a loaded name.
+            // Quip's own section for context file and settings warnings,
+            // then the project trust's lines. A daemon that predates the
+            // structured lists sends the warnings, with prompt warnings,
+            // only as `<path>: <message>` strings, and reports every later
+            // template of a loaded name.
             if legacy {
                 Section {
                     title: "[Resource diagnostics]",
                     loading: "prompts, context files or settings",
                     copies: repeated("prompt", "prompts"),
                     entries: Entries::Legacy(&inventory.diagnostics),
+                    after: &self.trust.lines,
                 }
             } else {
                 Section {
@@ -532,6 +610,7 @@ impl Listing<'_> {
                     loading: "context files or settings",
                     copies: repeated("context file", "context files"),
                     entries: Entries::Structured(inventory.context_diagnostics.iter().collect()),
+                    after: &self.trust.lines,
                 }
             },
         ]
@@ -716,6 +795,10 @@ struct Section<'a> {
     /// How its collapsed row counts names found more than once.
     copies: Copies,
     entries: Entries<'a>,
+    /// Lines drawn after the entries, expanded, which its collapsed row
+    /// leaves to a row of their own: `[Resource diagnostics]`'s project
+    /// trust lines.
+    after: &'a [String],
 }
 
 /// How a collapsed row counts names found more than once: `1 <one> <verb>`
