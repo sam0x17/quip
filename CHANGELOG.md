@@ -33,9 +33,23 @@ journal format or the library APIs.
 - A goal whose work needs a permission that the settings turned off blocks on
   it instead of using up its attempts, and resumes by itself once the
   permission is turned on.
+- When Hugging Face cannot be reached or refuses a model download,
+  `quip model download`, `quip setup` and `/settings` continue from the
+  Pirate Face BitTorrent swarm, after a privacy notice and, on a terminal, a
+  five-second countdown that Ctrl-C ends before any swarm contact. Files are
+  matched to Quip's own pinned SHA-256 values and verified before they are
+  installed, nothing is seeded afterwards, and no Hugging Face token or user
+  identifier is sent to Pirate Face. The new `pirate_face_fallback` setting
+  (default `true`) turns it off. A model Pirate Face does not mirror exits 7,
+  a licence-gated listing 3, and no reachable source or no peers 8.
+  [Model downloads and the Pirate Face fallback](https://github.com/sam0x17/quip/blob/main/docs/development.md#model-downloads-and-the-pirate-face-fallback)
 
 ### Changed
 
+- Verified downloads (models, Lightpanda and backend files) retry DNS
+  failures once and connection failures, timeouts, cut transfers and HTTP 5xx
+  up to three times, and a transport error names its cause and host. Download
+  progress shows sizes in decimal units (GB, MB/s).
 - A change to the agent permissions, from `/permissions`,
   `quip settings permissions`, `/settings` or an editor, reaches running
   chats, goals and sub-agents without a restart: the next tool call is checked
