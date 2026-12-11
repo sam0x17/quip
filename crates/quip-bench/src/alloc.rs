@@ -19,12 +19,14 @@
 
 use crate::{
     Error,
-    daemon::harness_command,
+    daemon::{DaemonProcess, harness_command},
+    fixtures::Fixture,
     guard::Guard,
     synth::{SplitMix64, corpus},
 };
 use quip_agent::{bridge::RequestOptions, executor::load_context};
 use quip_runtime::{Client, RuntimePaths};
+use quip_test_support::dirs::RuntimeDirs;
 use quip_tui::bench::{HeadlessChat, Hooks, Marks, attach_headless, open_headless};
 use quip_types::{
     BranchId, ClientAction, Command, CommandRequest, Message, NodeId, NodePayload, Role, Run,
@@ -273,6 +275,24 @@ impl Measurement {
 /// receives the same nodes from both; one that reads the whole history
 /// receives more from the longer one, however little memory that costs.
 pub fn check_scaling(short: &Measurement, long: &Measurement) -> Result<(), String> {
+    check_history(short, long)?;
+    let scenario = short.scenario;
+    let (Some(short_peak), Some(long_peak)) = (short.peak, long.peak) else {
+        return Err(format!("{scenario}: a window was masked by its setup"));
+    };
+    if long_peak > short_peak + SCALING_ALLOWANCE {
+        return Err(format!(
+            "{scenario}: the longer history's client peaked at {long_peak} bytes, \
+             more than {short_peak} + {SCALING_ALLOWANCE}"
+        ));
+    }
+    Ok(())
+}
+
+/// The history half of [`check_scaling`]: that `long`, the same scenario on
+/// a longer history, received no more nodes than `short` and at most
+/// [`HISTORY_ALLOWANCE`] more bytes of them.
+pub fn check_history(short: &Measurement, long: &Measurement) -> Result<(), String> {
     let scenario = short.scenario;
     if long.scenario != scenario {
         return Err(format!(
@@ -285,15 +305,6 @@ pub fn check_scaling(short: &Measurement, long: &Measurement) -> Result<(), Stri
             "{scenario}: the longer history's client received {} nodes ({} bytes), \
              the shorter one's {} ({} bytes)",
             long.nodes, long.node_bytes, short.nodes, short.node_bytes
-        ));
-    }
-    let (Some(short_peak), Some(long_peak)) = (short.peak, long.peak) else {
-        return Err(format!("{scenario}: a window was masked by its setup"));
-    };
-    if long_peak > short_peak + SCALING_ALLOWANCE {
-        return Err(format!(
-            "{scenario}: the longer history's client peaked at {long_peak} bytes, \
-             more than {short_peak} + {SCALING_ALLOWANCE}"
         ));
     }
     Ok(())
@@ -812,6 +823,39 @@ pub fn run_probe(
             String::from_utf8_lossy(&output.stderr)
         ))),
     }
+}
+
+/// Runs `scenario` against a fresh copy of `fixture`: through a
+/// [`DaemonProcess`] of its own on one, or for `load_context` on a copy no
+/// daemon serves. Every probe starts from the fixture as built, so the
+/// append of one scenario does not reach the next.
+pub fn measure(
+    quip_perf: &Path,
+    fixture: &Fixture,
+    scenario: Scenario,
+) -> Result<Measurement, Error> {
+    let target = &fixture.manifest.target;
+    if !scenario.needs_daemon() {
+        let dirs = RuntimeDirs::new("alloc");
+        fixture.copy_state(&dirs.state)?;
+        let paths = RuntimePaths::new(&dirs.state, &dirs.config)?;
+        let options = ProbeOptions::new(paths, target.session_id, target.marker.clone());
+        return run_probe(quip_perf, scenario, &options);
+    }
+    let daemon = DaemonProcess::start(quip_perf, fixture)?;
+    let options = ProbeOptions::new(
+        daemon.paths().clone(),
+        target.session_id,
+        target.marker.clone(),
+    );
+    let measurement = run_probe(quip_perf, scenario, &options)?;
+    let status = daemon.stop()?;
+    if !status.success() {
+        return Err(Error::Fixture(format!(
+            "quip-perf __daemon exited with {status} after {scenario}"
+        )));
+    }
+    Ok(measurement)
 }
 
 /// Checks the probe's paths, outside live installations. When the scenario

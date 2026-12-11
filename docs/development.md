@@ -2703,7 +2703,10 @@ same before it starts the probe. `tests/alloc_scaling.rs` runs each probe agains
 1 MiB above `tail` (budgets B4 and B4a), and their client may receive no more
 history nodes than `tail`'s and at most 1 KiB more of them as JSON
 (`Marks::nodes` and `node_bytes` of the headless client), with the totals
-printed, and the other scenarios must each raise the peak on `tail`:
+printed, and the other scenarios must each raise the peak on `tail`. A
+full run's allocation pass (`scenarios::allocation`, below) reports the
+same comparisons on `medium`, `long` and `xl`, and the test runs that pass
+on `tail` and `small` through `scenarios::run`:
 
 ```sh
 cargo test -p quip-bench --test alloc_scaling --locked -- --nocapture
@@ -2771,7 +2774,21 @@ Every case also reports `check.<case>`, the count of:
   (`output_chunks` and `output_bytes` beside each `rss.*` result) is the
   untraced cases' idle redraw measure. The traced pass below counts frames.
 
-After the cases, a traced pass (`scenarios::traced`) runs a daemon and one
+After the cases, a full run's allocation pass (`scenarios::allocation`)
+runs every `__alloc-probe` scenario once on `medium`, `long` and `xl`
+(`export_html` on `long` only), each against a `__daemon` of its own on a
+fresh copy (`alloc::measure`). It reports each scenario's window peak as
+`alloc.attach_client_peak.<fixture>` (B4),
+`alloc.render_scaling.<append|resize|preview>.<fixture>` (B4a) or
+`alloc.<scenario>_peak.<fixture>`, with the window's total, retained bytes,
+frames and history nodes beside it; `alloc.attach_client_total.<fixture>`;
+and for `long` and `xl`, `alloc.attach_client_total_ratio.<fixture>` (B4t,
+at most 1.10). `long`'s and `xl`'s B4 and B4a peaks have a budget of
+`medium`'s plus 1 MiB. `check.alloc` counts probes that failed or were
+masked and a longer history whose client received more history than
+`medium`'s. The probes write `samples/alloc.jsonl`.
+
+Then a traced pass (`scenarios::traced`) runs a daemon and one
 terminal per fixture (smoke: `tail` and `small`; full: `medium`, `long` and
 `xl`) with `QUIP_PERF_TRACE` naming `trace/<fixture>/` in the run directory.
 Each attaches with `quip resume`, waits for 2 s of quiet, sits through an
@@ -2801,12 +2818,14 @@ A run's directory, `<out>/<report id>/`, holds:
 - the screen of each failed sample, in `samples/<case>-<sample>.screen.txt`
   (`--keep-screens` keeps every sample's screen);
 - a redacted tail of each daemon's log, under `logs/`;
+- the allocation pass's probes, in `samples/alloc.jsonl`;
 - the traced pass's trace files, under `trace/<fixture>/`, and its frames,
   idle frames, attach figures and turn timing in `samples/trace.jsonl`.
 
 `--only <ID>,...` runs only the named cases, or every case under an ID
-prefix (`attach`, `keystroke.idle_burst`), and the traced pass only when it
-names `trace` (`--only trace` runs only the pass). `run --samples <N>` caps
+prefix (`attach`, `keystroke.idle_burst`), the allocation pass only when it
+names `alloc`, and the traced pass only when it names `trace` (`--only
+trace` runs only that pass). `run --samples <N>` caps
 each case's samples and the traced pass's keys. Either option makes a full
 run unqualified.
 `quip-perf help smoke` and `quip-perf help run` list the options. The unit

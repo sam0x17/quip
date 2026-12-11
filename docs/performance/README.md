@@ -393,6 +393,21 @@ built with `cargo build -p quip-cli --locked`:
 | `host@20` | `attach.continue`, `attach.in_tui_switch` (30 each) |
 | `host-heavy` | `attach.continue_deep`, `attach.picker_open`, `attach.picker_select` (30 each); `keystroke.picker_search` (100) |
 
+Full mode then runs the allocation pass: every `__alloc-probe` scenario
+once on `medium`, `long` and `xl`, and `export_html` on `long`, each against
+a `__daemon` of its own on a fresh copy of the fixture. `medium` is `S` and
+the others `L`: `alloc.attach_client_peak.<fixture>` (B4) and
+`alloc.render_scaling.<append|resize|preview>.<fixture>` (B4a) on `long` and
+`xl` have a budget of `medium`'s peak plus 1 MiB, and
+`alloc.attach_client_total_ratio.<fixture>` (B4t) one of 1.10.
+`alloc.attach_client_total.<fixture>` and the peaks of `tree_open`,
+`picker_open`, `export_html` and `load_context`
+(`alloc.<scenario>_peak.<fixture>`) are compared only with the baseline.
+`check.alloc` counts probes that failed or were masked, and a longer
+history whose client received more history nodes than `medium`'s, or more
+than 1 KiB more of them. CI gates `tail` against `small` in
+`tests/alloc_scaling.rs` instead, so smoke runs no allocation pass.
+
 Both then run the traced pass (see Tracing under Methodology): smoke on
 `tail` and `small`, full mode on `medium`, `long` and `xl`.
 
@@ -409,12 +424,14 @@ most 2 ms). Both commands write
 `<OUT>/<report id>/` (default `.local/perf/` in the checkout) with
 `report.json`, `report.md`, `samples/<case>.jsonl`, the screen of every
 failed sample (all of them with `--keep-screens`), a redacted tail of each
-daemon's log under `logs/`, and the traced pass's files under
+daemon's log under `logs/`, the allocation pass's probes in
+`samples/alloc.jsonl`, and the traced pass's files under
 `trace/<fixture>/` with its frames, attach figures and turn timing in
 `samples/trace.jsonl`. They print the summary and every failure. With
 `--check` they exit 1 when a gated result fails. `--only <ID>[,<ID>...]`
-runs only those cases, or every case under an ID prefix, and the traced pass
-only when the list names `trace`. `run --samples <N>` takes at most N
+runs only those cases, or every case under an ID prefix, the allocation
+pass only when the list names `alloc`, and the traced pass only when it
+names `trace`. `run --samples <N>` takes at most N
 samples and one warm-up per case, and N keys in the traced pass. Either
 option makes a full run unqualified.
 

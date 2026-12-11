@@ -110,8 +110,10 @@ Usage: quip-perf run --mode <MODE> --quip-bin <PATH> [OPTIONS]
 Runs the terminal scenarios of <MODE> against <PATH>. full measures every
 attach (B1), keystroke (B2) and idle (B3) scenario on long, a 20-session host
 and host-heavy, with 40x12 variants and 30 wakes of a coordinated child by
-user mail on long that are only reported, then a traced pass on medium, long
-and xl for frame times (B2f), idle frames and attach requests (B4i), and on
+user mail on long that are only reported, then an allocation pass that
+probes what a client allocates to attach and render on medium, long and xl
+(B4, B4a, B4t), then a traced pass on medium, long and xl for frame times
+(B2f), idle frames and attach requests (B4i), and on
 long-active for the timing breakdown of a turn, with its residual and
 request agreement; build quip with cargo build --release --locked -p
 quip-cli.
@@ -130,7 +132,8 @@ Options:
       --check                    Exit 1 when a check, budget or baseline fails
       --keep-screens             Save every sample's screen, not only failures
       --only <ID>[,<ID>...]      Run only these cases (an ID or its prefix;
-                                 trace for the traced pass)
+                                 alloc for the allocation pass, trace for
+                                 the traced pass)
       --samples <N>              At most N samples and one warm-up per case,
                                  and N keys in the traced pass; a full run
                                  with fewer samples is unqualified

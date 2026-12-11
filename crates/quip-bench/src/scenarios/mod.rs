@@ -14,11 +14,16 @@
 //! ([`live`]) runs its turns over the socket on a bench whose daemon talks to
 //! a real engine through the recording proxy.
 //!
+//! A full run also runs the [`allocation`] pass, which measures what a
+//! client allocates to attach and render (B4, B4a, B4t) on fixtures whose
+//! histories grow.
+//!
 //! Besides its measurements each case reports a `check.<case>` count: the
 //! predicates that timed out, terminals that were not restored, clients that
 //! exited badly and turns that did not finish. Checks are deterministic, so
 //! they gate in smoke runs too, where timings are only recorded.
 
+pub mod allocation;
 mod attach;
 mod bench;
 mod idle;
@@ -28,6 +33,7 @@ mod mail;
 mod timing;
 mod traced;
 
+pub use allocation::{ALLOCATION, Allocation};
 pub use bench::{Auth, Bench, BenchOptions, Engine, TuiMode, Upstream, file_label, log_tail};
 pub use mail::WAKE_CLAIM_BOUND_MS;
 pub use traced::Traced;
@@ -209,7 +215,10 @@ impl Group {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub groups: Vec<Group>,
-    /// The traced pass, after the groups; `--only trace` selects it.
+    /// The allocation pass, after the groups; `--only alloc` selects it.
+    pub allocation: Option<Allocation>,
+    /// The traced pass, after the allocation pass; `--only trace` selects
+    /// it.
     pub traced: Option<Traced>,
 }
 
@@ -249,6 +258,7 @@ impl Plan {
                     cases: vec![Case::new("attach.picker_open", Kind::PickerOpen, 1, 3)],
                 },
             ],
+            allocation: None,
             traced: Some(Traced::smoke()),
         }
     }
@@ -306,6 +316,7 @@ impl Plan {
                     ],
                 },
             ],
+            allocation: Some(Allocation::full()),
             traced: Some(Traced::full()),
         }
     }
@@ -319,20 +330,26 @@ impl Plan {
     }
 
     /// Only the cases whose ID equals or starts with one of `only` (followed
-    /// by a `.`), and no empty groups; the traced pass only when `only`
-    /// names [`TRACED`]. Every entry must match a case or the pass.
+    /// by a `.`), and no empty groups; the allocation pass only when `only`
+    /// names [`ALLOCATION`], and the traced pass only when it names
+    /// [`TRACED`]. Every entry must match a case or a pass.
     pub fn only(mut self, only: &[String]) -> Result<Self, String> {
         if only.is_empty() {
             return Ok(self);
         }
         let traced = only.iter().any(|wanted| wanted == TRACED);
+        let allocation = only.iter().any(|wanted| wanted == ALLOCATION);
         let only: Vec<String> = only
             .iter()
             .filter(|wanted| *wanted != TRACED || self.traced.is_none())
+            .filter(|wanted| *wanted != ALLOCATION || self.allocation.is_none())
             .cloned()
             .collect();
         if !traced {
             self.traced = None;
+        }
+        if !allocation {
+            self.allocation = None;
         }
         let only = only.as_slice();
         let selected = |id: &str| {
@@ -611,6 +628,21 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
             }
         }
     }
+    let mut allocation_ran = false;
+    if refused.is_none()
+        && let Some(allocation) = &options.plan.allocation
+    {
+        refused = allocation::run(
+            allocation,
+            &cache,
+            options.seed,
+            &options.quip_perf,
+            &recorder,
+            &mut report,
+            &mut measured,
+        )?;
+        allocation_ran = refused.is_none();
+    }
     let mut traced_ran = false;
     if refused.is_none()
         && let Some(traced) = &options.plan.traced
@@ -639,12 +671,19 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
                 .cases()
                 .filter(|case| !ran.contains(&case.id.as_str()))
                 .count();
-            let traced = if options.plan.traced.is_some() && !traced_ran {
-                " and the traced pass did not finish"
-            } else {
-                ""
+            let mut passes = Vec::new();
+            if options.plan.allocation.is_some() && !allocation_ran {
+                passes.push("allocation");
+            }
+            if options.plan.traced.is_some() && !traced_ran {
+                passes.push("traced");
+            }
+            let passes = match passes.as_slice() {
+                [] => String::new(),
+                [pass] => format!(" and the {pass} pass did not finish"),
+                _ => format!(" and the {} passes did not finish", passes.join(" and ")),
             };
-            Some(format!("{change}; {skipped} cases did not run{traced}"))
+            Some(format!("{change}; {skipped} cases did not run{passes}"))
         }
         None => measured.changed_since_start(),
     };
@@ -1027,6 +1066,32 @@ mod tests {
         assert_eq!(without.traced, None);
         // Selecting it twice, or after it was dropped, is an unknown case.
         assert!(without.only(&[TRACED.into()]).is_err());
+    }
+
+    #[test]
+    fn the_allocation_pass_runs_in_full_mode_and_only_when_selected() {
+        // CI's alloc_scaling test gates tail against small; smoke adds none.
+        assert_eq!(Plan::smoke().allocation, None);
+        assert!(Plan::smoke().only(&[ALLOCATION.into()]).is_err());
+        let full = Plan::full();
+        assert_eq!(full.allocation, Some(Allocation::full()));
+        assert_eq!(
+            Allocation::full().profiles,
+            [Profile::Medium, Profile::Long, Profile::Xl]
+        );
+
+        let only = full.clone().only(&[ALLOCATION.into()]).unwrap();
+        assert!(only.groups.is_empty());
+        assert_eq!(only.traced, None);
+        assert_eq!(only.allocation, Some(Allocation::full()));
+        let passes = full
+            .clone()
+            .only(&[ALLOCATION.into(), TRACED.into()])
+            .unwrap();
+        assert!(passes.allocation.is_some() && passes.traced.is_some());
+        let without = full.only(&[TRACED.into()]).unwrap();
+        assert_eq!(without.allocation, None);
+        assert!(without.only(&[ALLOCATION.into()]).is_err());
     }
 
     fn ids(cases: &[Case]) -> Vec<&str> {

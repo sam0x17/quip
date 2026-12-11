@@ -139,6 +139,16 @@ pub struct Bench {
     _root: tempfile::TempDir,
 }
 
+/// `profile`'s fixture at `seed` from `cache`, admitted against the
+/// daemon's default context when its scenarios run turns.
+pub(crate) fn fixture(cache: &FixtureCache, profile: Profile, seed: u64) -> Result<Fixture, Error> {
+    if admission::runs_turns(profile) {
+        cache.fixture_at(profile, seed, MODEL_CONTEXT_TOKENS)
+    } else {
+        cache.fixture(profile, seed)
+    }
+}
+
 impl Bench {
     /// Copies `profile`'s fixture from `cache` and starts its daemon, with a
     /// `HOME` unless `home` is false.
@@ -148,12 +158,12 @@ impl Bench {
         options: &BenchOptions,
         home: bool,
     ) -> Result<Self, Error> {
-        let fixture = if admission::runs_turns(profile) {
-            cache.fixture_at(profile, options.seed, MODEL_CONTEXT_TOKENS)?
-        } else {
-            cache.fixture(profile, options.seed)?
-        };
-        Self::start_on(fixture, profile, options, home)
+        Self::start_on(
+            fixture(cache, profile, options.seed)?,
+            profile,
+            options,
+            home,
+        )
     }
 
     /// [`start`](Self::start) on a fixture the caller built, such as an

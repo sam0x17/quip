@@ -4,7 +4,8 @@
 //! `small` may hold at most 1 MiB more than one of `tail`, and may receive
 //! no more of the history than one of `tail` does. Each scenario
 //! runs in a `quip-perf __alloc-probe` process against a `quip-perf
-//! __daemon` of its own, so only the client is counted.
+//! __daemon` of its own, so only the client is counted. A full run's
+//! allocation pass reports the same comparisons as results.
 
 use quip_bench::{
     Error,
@@ -12,10 +13,12 @@ use quip_bench::{
     daemon::{DaemonProcess, harness_command},
     fixtures::{Fixture, FixtureCache},
     guard::{Guard, HARNESS_MARKER},
+    report::{Mode, Status},
+    scenarios::{self, Allocation, Plan, RunOptions, allocation::TOTAL_RATIO_BUDGET},
     synth::Profile,
 };
 use quip_runtime::{Client, RuntimePaths};
-use quip_test_support::dirs::RuntimeDirs;
+use quip_test_support::pty::Replies;
 use quip_types::{Branch, ClientAction, ServerResult, SessionId};
 use std::path::Path;
 
@@ -46,27 +49,8 @@ fn cache() -> Cache {
     Cache { _root: root, cache }
 }
 
-/// Runs `scenario` against a fresh daemon on a copy of `fixture`: every
-/// probe starts from the fixture as built, so the append of one scenario
-/// does not reach the next.
 fn measure(fixture: &Fixture, scenario: Scenario) -> Measurement {
-    let target = &fixture.manifest.target;
-    if !scenario.needs_daemon() {
-        let dirs = RuntimeDirs::new("alloc");
-        fixture.copy_state(&dirs.state).unwrap();
-        let paths = quip_runtime::RuntimePaths::new(&dirs.state, &dirs.config).unwrap();
-        let options = ProbeOptions::new(paths, target.session_id, target.marker.clone());
-        return alloc::run_probe(quip_perf(), scenario, &options).unwrap();
-    }
-    let daemon = DaemonProcess::start(quip_perf(), fixture).unwrap();
-    let options = ProbeOptions::new(
-        daemon.paths().clone(),
-        target.session_id,
-        target.marker.clone(),
-    );
-    let measurement = alloc::run_probe(quip_perf(), scenario, &options).unwrap();
-    assert!(daemon.stop().unwrap().success());
-    measurement
+    alloc::measure(quip_perf(), fixture, scenario).unwrap()
 }
 
 fn describe(profile: &str, measured: &Measurement) -> String {
@@ -131,6 +115,96 @@ fn the_other_scenarios_raise_the_peak_they_measure() {
         assert!(!measured.masked, "{measured:?}");
         assert!(measured.peak.is_some_and(|peak| peak > 0), "{measured:?}");
         assert!(measured.total > 0, "{measured:?}");
+    }
+}
+
+#[test]
+fn a_run_reports_each_fixture_against_the_shortest_history() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let allocation = Allocation {
+        profiles: vec![Profile::Tail, Profile::Small],
+        scenarios: vec![
+            Scenario::Attach,
+            Scenario::RenderAppend,
+            Scenario::ExportHtml,
+            Scenario::LoadContext,
+        ],
+        export: Profile::Small,
+    };
+    let outcome = scenarios::run(&RunOptions {
+        mode: Mode::Smoke,
+        plan: Plan {
+            groups: Vec::new(),
+            allocation: Some(allocation.clone()),
+            traced: None,
+        },
+        // Only hashed: the pass runs quip-perf alone.
+        quip_bin: quip_perf().to_path_buf(),
+        quip_perf: quip_perf().to_path_buf(),
+        out: base.join("out"),
+        fixture_cache: base.join("fixtures"),
+        profile_id: "alloc-test".into(),
+        seed: 1,
+        replies: Replies::Dark,
+        command: vec!["quip-perf".into()],
+        checkout: None,
+        unqualified: Vec::new(),
+        keep_screens: false,
+    })
+    .unwrap();
+    assert_eq!(outcome.refused, None);
+    let report = &outcome.report;
+    let result = |id: &str| {
+        report
+            .results
+            .iter()
+            .find(|result| result.id == id)
+            .unwrap_or_else(|| panic!("no {id}: {:#?}", report.results))
+    };
+    assert_eq!(result("check.alloc").max, Some(0.0), "{}", report.notes);
+    let fixtures: Vec<&str> = report
+        .environment
+        .fixtures
+        .iter()
+        .map(|fixture| fixture.profile.as_str())
+        .collect();
+    assert_eq!(fixtures, ["tail", "small"]);
+    // B4 and B4a gate small against tail, in smoke runs as well.
+    for scenario in ["attach_client_peak", "render_scaling.append"] {
+        let short = result(&format!("alloc.{scenario}.tail"));
+        let long = result(&format!("alloc.{scenario}.small"));
+        assert_eq!(short.budget, None);
+        assert_eq!(
+            long.budget,
+            Some(short.max.unwrap() + SCALING_ALLOWANCE as f64)
+        );
+        assert_eq!(long.status, Status::Pass, "{long:?}");
+        assert_eq!(long.breakdown["nodes"], short.breakdown["nodes"]);
+    }
+    let ratio = result("alloc.attach_client_total_ratio.small");
+    assert_eq!(ratio.budget, Some(TOTAL_RATIO_BUDGET));
+    assert!(ratio.max.is_some_and(|ratio| ratio > 0.0), "{ratio:?}");
+    for id in [
+        "alloc.attach_client_total.tail",
+        "alloc.export_html_peak.small",
+        "alloc.load_context_peak.tail",
+        "alloc.load_context_peak.small",
+    ] {
+        assert!(result(id).max.is_some_and(|value| value > 0.0), "{id}");
+        assert_eq!(result(id).status, Status::Info, "{id}");
+    }
+    assert!(
+        !report
+            .results
+            .iter()
+            .any(|result| result.id == "alloc.export_html_peak.tail")
+    );
+    let samples = std::fs::read_to_string(outcome.directory.join("samples/alloc.jsonl")).unwrap();
+    assert_eq!(samples.lines().count(), allocation.probes().len());
+    for line in samples.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(row["measurement"]["peak"].as_u64().is_some(), "{row}");
     }
 }
 
