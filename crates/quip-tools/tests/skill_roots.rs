@@ -932,6 +932,97 @@ fn a_trusted_folders_project_skills_take_at_most_a_quarter_of_the_index() {
 }
 
 #[test]
+fn a_root_after_a_trusted_folders_project_roots_loads_what_they_left_out() {
+    let roots = Roots::new();
+    let project = roots.cwd.join(".agents/skills");
+    for index in 0..200 {
+        roots.skill(
+            project.join(format!("s{index:03}/SKILL.md")),
+            &format!("p{index:03}"),
+        );
+    }
+    // An extra path that is also a project root loads every skill in it,
+    // whichever comes first.
+    let settings = SkillSettings {
+        additional_dirs: vec![project.clone()],
+        ..SkillSettings::default()
+    };
+    let untrusted = roots.catalog(&settings);
+    assert_eq!(untrusted.skills.len(), 200);
+    assert!(
+        untrusted.diagnostics.is_empty(),
+        "{:?}",
+        untrusted.diagnostics
+    );
+    let trusted = discover(
+        &roots.paths().with_project_first(true),
+        &settings,
+        &DiscoveryLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(names(&trusted), names(&untrusted));
+    assert!(
+        trusted.skills[..128]
+            .iter()
+            .all(|skill| matches!(skill.source, SkillSource::Project { .. }))
+    );
+    assert!(
+        trusted.skills[128..]
+            .iter()
+            .all(|skill| skill.source == SkillSource::Additional)
+    );
+    assert_eq!(
+        warnings(&trusted),
+        [(project.join("s128/SKILL.md"), PROJECT_LIMIT)]
+    );
+}
+
+#[test]
+fn a_global_skill_linked_from_past_a_trusted_folders_quarter_still_loads() {
+    // The first project skill past the quarter is a Codex skill's file, or
+    // its directory, through a symbolic link. The project roots leave it
+    // out, and the Codex root still loads it.
+    for linked_directory in [false, true] {
+        let roots = Roots::new();
+        let project = roots.cwd.join(".agents/skills");
+        for index in 0..128 {
+            roots.skill(
+                project.join(format!("s{index:03}/SKILL.md")),
+                &format!("p{index:03}"),
+            );
+        }
+        let review = roots.skill(
+            roots.home.join(".codex/skills/zz-review/SKILL.md"),
+            "zz-review",
+        );
+        let link = project.join("zz-link/SKILL.md");
+        if linked_directory {
+            symlink(review.parent().unwrap(), link.parent().unwrap()).unwrap();
+        } else {
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&review, &link).unwrap();
+        }
+        let untrusted = roots.catalog(&SkillSettings::default());
+        assert_eq!(untrusted.skills[0].name, "zz-review");
+        assert_eq!(untrusted.skills.len(), 129);
+        let trusted = discover(
+            &roots.paths().with_project_first(true),
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            trusted.skills.len(),
+            129,
+            "linked directory: {linked_directory}"
+        );
+        assert_eq!(trusted.skills[128].name, "zz-review");
+        assert_eq!(trusted.skills[128].source, SkillSource::Codex);
+        assert_eq!(warnings(&trusted), [(link, PROJECT_LIMIT)]);
+    }
+}
+
+#[test]
 fn only_a_skill_that_would_load_reaches_a_skill_limit() {
     let roots = Roots::new();
     let project = roots.cwd.join(".agents/skills");

@@ -493,8 +493,8 @@ impl Walker<'_> {
             return;
         }
         let identity = (meta.dev(), meta.ino());
-        let seen_depth = self.directories.get(&identity);
-        if seen_depth.is_some_and(|seen| *seen <= depth) {
+        let seen_depth = self.directories.get(&identity).copied();
+        if seen_depth.is_some_and(|seen| seen <= depth) {
             return;
         }
         if seen_depth.is_none() && !self.charge_directory(directory) {
@@ -504,6 +504,27 @@ impl Walker<'_> {
             return;
         }
         self.directories.insert(identity, depth);
+        self.collect_listing(directory, root, rules, depth);
+        if self.stopped() {
+            // A limit cut the directory's walk short. Once the project roots
+            // stop, a root searched after them that reaches the directory
+            // walks it again for what they left out.
+            match seen_depth {
+                Some(seen) => self.directories.insert(identity, seen),
+                None => self.directories.remove(&identity),
+            };
+        }
+    }
+
+    /// Collects `directory`, which [`collect`](Self::collect) has charged
+    /// and recorded at `depth`.
+    fn collect_listing(
+        &mut self,
+        directory: &Path,
+        root: &Root,
+        rules: &mut IgnoreRules,
+        depth: usize,
+    ) {
         if let Err((path, message)) =
             rules.enter(directory, &mut |path, message| self.warn(path, message))
         {
@@ -770,6 +791,10 @@ impl Walker<'_> {
         // The skill limits count skills that load, so a file that is not a
         // skill, a disabled skill or a duplicate never reports them.
         if !self.admit(&descriptor) {
+            // A skill a limit leaves out is not taken as seen, so a root
+            // searched after the stopped project roots that reaches the same
+            // file still loads it.
+            self.files.remove(&identity);
             return Ok(());
         }
         self.names

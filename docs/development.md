@@ -4469,15 +4469,16 @@ reached; later project skills were not loaded` appears under `[Skill
 warnings]`, naming the first project skill left out. Reaching what is left
 of a shared limit while the project roots are searched stops only them too,
 so the roots searched after them, the built-in skills for any folder and
-every other root for a trusted one, still load what fits. A trusted
-folder's project skills, which come first, may also take at most a quarter
-of the 64 KiB the model's skill index may take, so the other roots keep three
-quarters of it, and past that they report the project limit. For any other
-folder the index is not divided and fills in search order. A skill that does
-not fit in what is left of it is reported with `skill metadata index byte
-limit reached`, and outside the project roots discovery stops there. A file
-that is not a skill, a disabled skill or a duplicate name never counts toward
-a skill limit.
+every other root for a trusted one, still load what fits, including a skill
+the project roots left out in a file or directory those roots also reach. A
+trusted folder's project skills, which come first, may also take at most a
+quarter of the 64 KiB the model's skill index may take, so the other roots
+keep three quarters of it, and past that they report the project limit. For
+any other folder the index is not divided and fills in search order. A skill
+that does not fit in what is left of it is reported with `skill metadata
+index byte limit reached`, and outside the project roots discovery stops
+there. A file that is not a skill, a disabled skill or a duplicate name
+never counts toward a skill limit.
 Discovery runs when each turn starts, so a new project skill reaches the model
 at the chat's next turn, and the slash menu when the chat opens or after
 `/reload`.
