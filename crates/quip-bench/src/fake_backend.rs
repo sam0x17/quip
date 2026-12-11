@@ -79,6 +79,10 @@ pub struct BackendConfig {
     /// The `max_model_len` the tokenizer reports: the context window the
     /// scenario's daemon is started with.
     pub context_tokens: u64,
+    /// The tokenizer counts this percentage of a request's nominal tokens,
+    /// rounded up: 100 by default, more to stand in for a real tokenizer that
+    /// counts the synthetic mix more densely than bytes divided by four.
+    pub count_percent: u64,
 }
 
 impl Default for BackendConfig {
@@ -92,6 +96,7 @@ impl Default for BackendConfig {
             ),
             chunking: Chunking::Events,
             context_tokens: MODEL_CONTEXT_TOKENS,
+            count_percent: 100,
         }
     }
 }
@@ -397,7 +402,10 @@ impl State {
                 if !body["messages"].is_array() {
                     return Err("the token-count request has no messages".into());
                 }
-                let count = nominal_request_tokens(&body);
+                let count = nominal_request_tokens(&body)
+                    .saturating_mul(self.config.count_percent)
+                    .div_ceil(100)
+                    .max(1);
                 let reply = count_reply(count, self.config.context_tokens);
                 (reply, Plan::Tokenize { count })
             }
@@ -789,6 +797,23 @@ mod tests {
         assert_eq!(record.tokens, Some(104));
         assert!(record.deltas.is_empty());
         assert!(record.last_byte.is_some());
+        backend.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_tokenizer_can_count_more_densely_than_nominal() {
+        let backend = FakeBackend::start(BackendConfig {
+            count_percent: 110,
+            ..BackendConfig::default()
+        })
+        .await;
+        let client = client(&backend);
+        let count = client
+            .count_tokens(&request(&"x".repeat(401)))
+            .await
+            .unwrap();
+        // 104 nominal tokens, at 110% and rounded up.
+        assert_eq!(count.input_tokens, 115);
         backend.finish().await.unwrap();
     }
 
