@@ -1229,9 +1229,10 @@ bare command, the file it resolved to and that a chat with a different `PATH`
 will show it as changed. A store that cannot be read makes `list` exit 3 with
 the advice to move it aside, and every save refuses with the same text.
 `allow`, `deny` and `revoke` exit 3 where `QUIP_TOOL_PROCESS` is set, which
-nothing sets until tool processes are marked; an agent with full access can
-still edit the store file, so this only keeps a model from deciding by
-accident.
+nothing sets until tool processes are marked, and `quip rpc` there answers a
+trust choice with `InvalidRequest` without sending it to the daemon. An agent
+with full access can still edit the store file, so this only keeps a model
+from deciding by accident.
 
 ### Native extensions
 

@@ -494,3 +494,85 @@ fn quip_trust_refuses_to_change_decisions_from_a_tools_process() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fixture.json(&["trust", "list"])["records"], json!([]));
 }
+
+/// Sends `actions` through `quip rpc` and returns the daemon's or the
+/// proxy's answers.
+fn rpc(
+    fixture: &Fixture,
+    tool_process: bool,
+    actions: Vec<quip_types::ClientAction>,
+) -> Vec<quip_types::ServerResponse> {
+    use std::io::Write;
+    let mut input = Vec::new();
+    for action in actions {
+        let request = quip_types::ClientRequest {
+            version: quip_types::PROTOCOL_VERSION,
+            request_id: quip_types::CommandId::new(),
+            action,
+        };
+        input.extend(serde_json::to_vec(&request).unwrap());
+        input.push(b'\n');
+    }
+    let mut command = fixture.command();
+    if tool_process {
+        command.env("QUIP_TOOL_PROCESS", "1");
+    }
+    let mut child = command
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    output
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn quip_rpc_from_a_tools_process_refuses_trust_choices_but_reads_trust() {
+    use quip_types::{
+        ClientAction, ErrorCode, ProjectTrustChoice, ProjectTrustUpdate, ServerResult, SessionId,
+    };
+    let fixture = Fixture::new();
+    write_project(&fixture.path("work"));
+    let _daemon = fixture.daemon(&[]);
+    let chat: SessionId = fixture
+        .chat(&fixture.path("work"), SHELL_PATH)
+        .parse()
+        .unwrap();
+    let status = fixture.json(&["trust", "status"]);
+    let choose = || {
+        ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
+            session_id: chat,
+            choice: ProjectTrustChoice::TrustSession,
+            root: status["root"].as_str().unwrap().into(),
+            expected_manifest_digest: status["manifest_digest"].as_str().unwrap().into(),
+        }))
+    };
+    let read = || ClientAction::GetProjectTrust { session_id: chat };
+    let grant = |response: &quip_types::ServerResponse| match &response.result {
+        Ok(ServerResult::ProjectTrust(view)) => view.session_grant,
+        other => panic!("not a trust view: {other:?}"),
+    };
+
+    let answers = rpc(&fixture, true, vec![choose(), read()]);
+    assert_eq!(answers.len(), 2);
+    let refused = answers[0].result.as_ref().unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        refused.message,
+        "project trust is the user's decision; run quip trust from your own terminal"
+    );
+    assert_eq!(grant(&answers[1]), None);
+    assert_eq!(fixture.json(&["trust", "list"])["grants"], json!([]));
+
+    let answers = rpc(&fixture, false, vec![choose(), read()]);
+    assert_eq!(grant(&answers[0]), Some(true));
+    assert_eq!(grant(&answers[1]), Some(true));
+}
