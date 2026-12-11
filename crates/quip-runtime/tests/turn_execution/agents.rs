@@ -163,13 +163,13 @@ fn assert_model_mail(request: &Value, body: &str, origin: AgentMailOrigin) {
     );
 }
 
-/// The messages of a format 2 mail node's text: each one's record, which
+/// The messages of a format 3 mail node's text: each one's record, which
 /// has no body, beside its body. An answer run's framing opens the mail and
 /// the record of the batch is its last line.
 fn mail_entries(content: &str) -> Vec<(Value, String)> {
     let (text, json) = content.rsplit_once('\n').expect("mail has a JSON record");
     let record: Value = serde_json::from_str(json).unwrap();
-    assert_eq!(record["format"], 2, "{content}");
+    assert_eq!(record["format"], 3, "{content}");
     // Each message is its numbered header, how to reply, then its body
     // indented by three spaces.
     let mut entries: Vec<Vec<&str>> = Vec::new();
@@ -1579,7 +1579,7 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
         }
     }
     let question = question.unwrap();
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = &question.to_string()[28..];
     match parent_turns.as_slice() {
         ["wait", "refused", "close"] => {
             assert_eq!(
@@ -1817,7 +1817,7 @@ async fn parent_woken_to_answer(configuration: (usize, usize)) {
     }
     let child_id = child.unwrap();
     let (question, body) = notice.expect("the parent is woken to answer");
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = &question.to_string()[28..];
     assert!(
         body["messages"].to_string().contains(&format!(
             "Question {short} from Agent is still unanswered. Agent is waiting for your answer, and you are waiting for Agent, so neither of you would run again. Reply with agent_send {{\\\"recipient\\\": \\\"{child_id}\\\", \\\"kind\\\": \\\"answer\\\", \\\"reply_to\\\": \\\"{question}\\\", \\\"body\\\": \\\"...\\\"}}."

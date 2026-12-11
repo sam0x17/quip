@@ -591,7 +591,7 @@ async fn a_paused_chat_shows_its_held_job_exit() {
     let note = &shown.unread[0];
     assert_eq!((note.from, note.to), (root.id, root.id));
     assert_eq!(note.origin, AgentMailOrigin::System);
-    let short = job.id.to_string().chars().take(8).collect::<String>();
+    let short = &job.id.to_string()[28..];
     assert!(
         note.preview.starts_with(&format!(
             "Background job {short} failed with exit code 7: echo building;"

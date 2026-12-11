@@ -150,7 +150,7 @@ fn second_answer_is_refused_with_the_first() {
             )
             .unwrap_err(),
     );
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = short_id(question);
     assert_eq!(
         text,
         format!(
@@ -201,7 +201,7 @@ fn envelopes_list_what_each_side_owes_and_awaits() {
         .mail_envelope(root, &items, 60_002)
         .unwrap()
         .unwrap();
-    assert_eq!(envelope.format, 2);
+    assert_eq!(envelope.format, 3);
     assert_eq!(envelope.staged_at, 60_002);
     assert_eq!(
         envelope.owed,
@@ -303,8 +303,8 @@ fn the_side_the_user_acted_as_gets_one_quiet_copy() {
         })
     );
     assert_eq!((copy.item.mail.from, copy.item.mail.to), (root, root));
-    let short: String = answer.context.id.to_string().chars().take(8).collect();
-    let asked: String = question.to_string().chars().take(8).collect();
+    let short = short_id(answer.context.id);
+    let asked = short_id(question);
     assert_eq!(
         copy.item.mail.body,
         format!(
@@ -491,7 +491,7 @@ fn a_timed_out_answer_wait_releases_its_question() {
         notice.context.as_ref().unwrap().event,
         Some(MailEvent::WaitTimedOut { wait })
     );
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = short_id(question);
     assert_eq!(
         notice.item.mail.body,
         format!(
@@ -831,7 +831,7 @@ fn reminders_are_due_twice_then_stop() {
             notice: 1,
         })
     );
-    let short: String = question.context.id.to_string().chars().take(8).collect();
+    let short = short_id(question.context.id);
     assert!(
         first.item.mail.body.starts_with(&format!(
             "Reminder: Parent chat has waited 5 min for your answer to question {short}."

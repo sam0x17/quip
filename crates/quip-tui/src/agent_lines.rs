@@ -197,7 +197,7 @@ pub(crate) fn traffic_line(
         names
             .get(&id)
             .cloned()
-            .unwrap_or_else(|| id.to_string().chars().take(8).collect())
+            .unwrap_or_else(|| crate::agents::short(id))
     };
     let origin = item.context.as_ref().map(|context| context.origin);
     let from = match origin {
@@ -396,6 +396,37 @@ mod tests {
         assert_eq!(
             pending(&three, 0)[2],
             "↳ 3 open questions, listed by /agents inbox; /agents reply <agent|id> <answer>"
+        );
+    }
+
+    #[test]
+    fn traffic_names_an_unnamed_session_by_the_random_end_of_its_id() {
+        // Two sessions made in the same minute: their IDs share the first
+        // eight characters, which are the time.
+        let (chat, stranger) = (SessionId::new(), SessionId::new());
+        let id = MailId::new();
+        let item = AgentInboxItem {
+            item: MailItem {
+                sequence: 1,
+                mail: AgentMail {
+                    id,
+                    from: stranger,
+                    to: chat,
+                    reply_to: None,
+                    kind: MailKind::Update,
+                    body: "Done.".into(),
+                    attachments: Vec::new(),
+                },
+            },
+            context: Some(AgentMailContext::new(id, id, AgentMailOrigin::Agent)),
+            accepted_at: None,
+            state: None,
+        };
+        let names = [(chat, "Parent chat".to_owned())].into_iter().collect();
+        let stranger = stranger.to_string();
+        assert_eq!(
+            traffic_line(&item, chat, &names),
+            format!("{} -> Parent chat: Done. (update)", &stranger[28..])
         );
     }
 
