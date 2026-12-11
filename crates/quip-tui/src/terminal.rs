@@ -390,7 +390,7 @@ impl TerminalGuard {
         // `switch_layout` kept a regular document on the main screen. The
         // exit lines replace it there, as Pi's `stopInteractiveTui` returns
         // to the regular layout and renders over its saved state.
-        let kept = self.mode == TerminalMode::Fullscreen && !self.previous_inline.is_empty();
+        let kept = self.mode == TerminalMode::Fullscreen && !self.inline.previous.is_empty();
         if kept {
             self.activate_regular()?;
         }

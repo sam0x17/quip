@@ -618,6 +618,7 @@ impl App {
                 0,
                 &self.resources,
                 &self.extension_issues,
+                self.preferences.quiet_startup,
             );
             for (line, row) in surface.document.iter_mut().zip(rows) {
                 *line = row;

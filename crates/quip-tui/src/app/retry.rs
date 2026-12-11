@@ -26,26 +26,6 @@ pub(super) struct RetryEnd {
     message: String,
 }
 
-/// The wall clock the countdown reads. The daemon and the client share a
-/// host, so the daemon's `scheduled_at` is comparable with it.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) enum Clock {
-    #[default]
-    System,
-    #[cfg(test)]
-    Fixed(TimestampMs),
-}
-
-impl Clock {
-    fn now_ms(self) -> TimestampMs {
-        match self {
-            Self::System => quip_runtime::now_ms(),
-            #[cfg(test)]
-            Self::Fixed(now) => now,
-        }
-    }
-}
-
 /// The backoff a waiting run sleeps through, with its delay and start.
 fn scheduled(run: &Run) -> Option<(&ModelRetry, u64, TimestampMs)> {
     if run.state != RunState::Waiting {
@@ -104,6 +84,8 @@ impl App {
     /// Pi's `RetryStatusIndicator` text while the attached run backs off.
     pub(super) fn retry_progress(&self) -> Option<String> {
         let (retry, delay_ms, scheduled_at) = scheduled(self.run.as_ref()?)?;
+        // The countdown reads the wall clock. The daemon and the client share
+        // a host, so the daemon's `scheduled_at` is comparable with it.
         let seconds = seconds_left(delay_ms, scheduled_at, self.clock.now_ms());
         Some(format!(
             "Retrying ({}/{}) in {seconds}s... ({INTERRUPT_KEY_LABEL} to cancel)",
@@ -165,6 +147,15 @@ impl App {
 mod tests {
     use super::super::tests::{attached, running};
     use super::*;
+    use crate::app::render::Clock;
+
+    /// A stopped clock at `now_ms`, in Unix milliseconds.
+    fn at(now_ms: TimestampMs) -> Clock {
+        Clock::Fixed {
+            since_start: std::time::Duration::ZERO,
+            now_ms,
+        }
+    }
     use crate::network::{PickerRow, Update};
     use quip_types::{RunId, TransientCause, TurnPhase, TurnPreview};
     use ratatui::text::Line;
@@ -227,7 +218,7 @@ mod tests {
         let run = running(&app);
         app.update(Update::Run(Some(backoff(&run, 1, 2000))));
         for (elapsed, seconds) in [(0, 2), (999, 2), (1000, 1), (1999, 1), (2000, 0), (9000, 0)] {
-            app.clock = Clock::Fixed(SCHEDULED_AT + elapsed);
+            app.clock = at(SCHEDULED_AT + elapsed);
             let text = progress_text(&mut app).unwrap();
             assert!(
                 text.ends_with(&format!(
@@ -238,7 +229,7 @@ mod tests {
         }
         app.update(Update::Run(Some(backoff(&run, 2, 2500))));
         for (elapsed, seconds) in [(0, 3), (1000, 2), (2000, 1)] {
-            app.clock = Clock::Fixed(SCHEDULED_AT + elapsed);
+            app.clock = at(SCHEDULED_AT + elapsed);
             let text = progress_text(&mut app).unwrap();
             assert!(
                 text.ends_with(&format!(
@@ -248,7 +239,7 @@ mod tests {
             );
         }
         // A clock behind the daemon's shows the whole delay.
-        app.clock = Clock::Fixed(SCHEDULED_AT - 5_000);
+        app.clock = at(SCHEDULED_AT - 5_000);
         assert!(progress_text(&mut app).unwrap().contains("in 3s..."));
     }
 
@@ -257,7 +248,7 @@ mod tests {
         let mut app = attached();
         let run = running(&app);
         app.update(Update::Run(Some(backoff(&run, 1, 2000))));
-        app.clock = Clock::Fixed(SCHEDULED_AT);
+        app.clock = at(SCHEDULED_AT);
         let row = progress(&mut app).unwrap();
         let spans: Vec<_> = row
             .spans
@@ -281,7 +272,7 @@ mod tests {
     fn requesting_or_unrecorded_runs_show_working_and_compaction_keeps_its_row() {
         let mut app = attached();
         let run = running(&app);
-        app.clock = Clock::Fixed(SCHEDULED_AT);
+        app.clock = at(SCHEDULED_AT);
         app.update(Update::Run(Some(run.clone())));
         assert!(progress_text(&mut app).unwrap().ends_with("Working"));
         let requesting = Run {
@@ -313,6 +304,9 @@ mod tests {
             tools: Vec::new(),
             usage: Default::default(),
             truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
         }));
         assert!(
             progress_text(&mut app)
@@ -338,7 +332,7 @@ mod tests {
     fn final_retry_failure_is_noticed_once_when_watched() {
         let mut app = attached();
         let run = running(&app);
-        app.clock = Clock::Fixed(SCHEDULED_AT);
+        app.clock = at(SCHEDULED_AT);
 
         // A watched backoff that ends blocked after two retries.
         app.update(Update::Run(Some(backoff(&run, 2, 4000))));
@@ -456,6 +450,8 @@ mod tests {
             branch,
             nodes: nodes.to_vec(),
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
     }
 
@@ -612,6 +608,8 @@ mod tests {
             branch: existing.branch.clone().unwrap(),
             nodes: Vec::new(),
             run: Some(run.clone()),
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         app.update(Update::Run(Some(run)));
         assert!(errors(&mut app).is_empty());
