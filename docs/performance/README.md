@@ -625,8 +625,9 @@ round.
 
 The `search` and `tui` groups drive `quip-tui`'s headless client (its `bench`
 feature) at 120x40 with no terminal and no daemon. Their history is the
-newest page an attach reads, 100 nodes of the shared tail, so it is the same
-for every profile; the picker entries, tree entries, draft and repository are
+newest page an attach reads, 100 nodes of the shared tail, with the display
+facts the daemon gives for its tool calls, so it is the same for every
+profile; the picker entries, tree entries, draft and repository are
 generated. The transcript search cases instead index a saturated window: the
 same chat with a page of 100 generated prompts and answers of 17 KiB each, so
 every node's preview is cut at the client's 16 KiB and the rendered rows

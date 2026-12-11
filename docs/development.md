@@ -4641,8 +4641,12 @@ refuses them as its parent's does. The client is
 terminal client's own state and drawing over ratatui's `TestBackend`, and
 `attach_headless` runs the client's real network worker against a daemon,
 drawing a frame for each update and calling hooks just before the worker
-binds the chat and after each frame. The feature adds no dependency, so the
-TUI boundary is unchanged; only `quip-bench` turns it on.
+binds the chat and after each frame. It handles an update and draws a frame
+through the same two `App` methods as the terminal client's run loop
+(`worker_update` and `draw_tick`), so a step added there reaches the
+benchmarks too; in regular mode it writes each frame to a terminal state
+that discards the output. The feature adds no dependency, so the TUI
+boundary is unchanged; only `quip-bench` turns it on.
 
 `quip-perf __alloc-probe <SCENARIO> --state-dir <DIR> --config-dir <DIR>
 --session <ID>` counts its own allocations with `cap`'s allocator (the
