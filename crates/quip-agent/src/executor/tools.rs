@@ -437,15 +437,35 @@ impl Executor {
 
 /// Structured content too large for the journal record moves to a blob.
 /// The record keeps the wait marker and the small facts clients draw the
-/// call from: display facts, the exit code, wall time and uncertainty.
+/// call from, which the journal's tool summaries read: display facts, the
+/// exit code, wall time, uncertainty, whether Quip stopped the command at
+/// its timeout or output limit, and the status and job of a command that
+/// moved into a background job.
 fn moved_details(structured: &serde_json::Value, source: BlobRef) -> serde_json::Value {
+    /// The longest string fact kept; a job ID is 36 bytes.
+    const MAX_FACT_BYTES: usize = 64;
     let mut details = serde_json::json!({"details_blob": source});
     preserve_wait_marker(structured, &mut details);
-    for key in ["exit_code", "wall_time_seconds", "outcome_unknown"] {
+    for key in [
+        "exit_code",
+        "wall_time_seconds",
+        "outcome_unknown",
+        "timed_out",
+        "output_limit",
+    ] {
         if let Some(value) = structured
             .get(key)
             .filter(|value| value.is_number() || value.is_boolean())
         {
+            details[key] = value.clone();
+        }
+    }
+    for key in ["status", "job"] {
+        if let Some(value) = structured.get(key).filter(|value| {
+            value
+                .as_str()
+                .is_some_and(|text| text.len() <= MAX_FACT_BYTES)
+        }) {
             details[key] = value.clone();
         }
     }
@@ -610,6 +630,8 @@ mod tests {
             "exit_code": 1,
             "wall_time_seconds": 3.25,
             "outcome_unknown": false,
+            "timed_out": true,
+            "output_limit": false,
             "agent_wait_registered": true,
             "display": {"lines": 61, "added": 6, "removed": 4, "hunks": 2, "created": true},
         });
@@ -621,12 +643,37 @@ mod tests {
                 "exit_code": 1,
                 "wall_time_seconds": 3.25,
                 "outcome_unknown": false,
+                "timed_out": true,
+                "output_limit": false,
                 "display": {"lines": 61, "added": 6, "removed": 4, "hunks": 2, "created": true},
+            })
+        );
+        // A command that moved into a background job keeps its status and
+        // job, so its summary still says it is running.
+        let job = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let detached = json!({
+            "status": "detached",
+            "job": job,
+            "pid": 4242,
+            "output_so_far": "x".repeat(40_000),
+            "outcome_unknown": false,
+        });
+        assert_eq!(
+            moved_details(&detached, source.clone()),
+            json!({
+                "details_blob": source,
+                "status": "detached",
+                "job": job,
+                "outcome_unknown": false,
             })
         );
         let oversized = json!({
             "exit_code": "1",
             "outcome_unknown": null,
+            "timed_out": "yes",
+            "output_limit": [true],
+            "status": "x".repeat(65),
+            "job": 7,
             "display": {"note": "x".repeat(MAX_TOOL_DISPLAY_BYTES)},
         });
         assert_eq!(
