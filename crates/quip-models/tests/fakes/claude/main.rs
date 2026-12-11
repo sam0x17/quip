@@ -64,7 +64,7 @@
 //! | `slow_init` | waits `FAKE_CLAUDE_DELAY_MS` (default 30 s) before any stdout |
 //! | `hang_after_stop` | after `message_stop` prints nothing more and never exits |
 //! | `stderr_flood` | prints about 1 MiB to stderr before `system/init` |
-//! | `stderr_secret` | prints `$ANTHROPIC_API_KEY` to stderr twice, the second time across byte 512, and exits 1 before any stdout |
+//! | `stderr_secret` | prints `$FAKE_CLAUDE_ECHO`, else `$ANTHROPIC_API_KEY`, to stderr twice, the second time across byte 512, and exits 1 before any stdout |
 //! | `mcp_tools_call` | asks nothing, as with an allow rule: after `message_stop` sends `tools/call` for each call and waits for answers that never come |
 //! | `late_asks` | asks only after `message_stop`, 100 ms later |
 //! | `second_message_start` | after `message_stop` starts streaming a second message |
@@ -212,8 +212,12 @@ fn main() {
         "crash_before_init" => fail(1, "fake claude: crashed before init"),
         "stderr_secret" => {
             // As a failing client might print its credential: once whole,
-            // once starting just before the transport's 512-byte cut.
-            let key = env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+            // once starting just before the transport's 512-byte cut. With
+            // `FAKE_CLAUDE_ECHO`, that value instead, as a credential from
+            // Claude Code's own settings would be.
+            let key = env::var("FAKE_CLAUDE_ECHO")
+                .or_else(|_| env::var("ANTHROPIC_API_KEY"))
+                .unwrap_or_default();
             let first = format!("fake claude: auth failed for {key}\n");
             let filler = "x".repeat(500_usize.saturating_sub(first.len() + 1));
             fail(1, &format!("{first}{filler} {key}"))

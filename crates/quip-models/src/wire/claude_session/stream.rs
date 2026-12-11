@@ -160,6 +160,8 @@ pub struct ClaudeSessionStream {
     error_reported: bool,
     /// The chat's snapshot, whose credentials are scrubbed from errors.
     snapshot: Arc<EnvView>,
+    /// The resolution's scrubber, applied after the snapshot's.
+    resolution: Option<ProviderScrub>,
     limits: StreamLimits,
     grace: Duration,
 }
@@ -177,11 +179,23 @@ impl fmt::Debug for ClaudeSessionStream {
     }
 }
 
-/// The mapper's scrubber for this snapshot: its credential values and the
-/// credential shapes.
-pub(crate) fn snapshot_scrub(snapshot: &Arc<EnvView>) -> ProviderScrub {
+/// A step's scrubber (CT §8.1): the snapshot's credential values and the
+/// credential shapes, then the resolution's scrubber, which also knows the
+/// values the snapshot doesn't, such as a token in the env block of Claude
+/// Code's settings.
+pub(crate) fn step_scrub(
+    snapshot: &Arc<EnvView>,
+    resolution: Option<&ProviderScrub>,
+) -> ProviderScrub {
     let snapshot = Arc::clone(snapshot);
-    ProviderScrub::new(move |text| Scrubber::from_env(&snapshot).scrub(text))
+    let resolution = resolution.cloned();
+    ProviderScrub::new(move |text| {
+        let text = Scrubber::from_env(&snapshot).scrub(text);
+        match &resolution {
+            Some(resolution) => resolution.scrub(&text),
+            None => text,
+        }
+    })
 }
 
 impl ClaudeSessionStream {
@@ -189,7 +203,7 @@ impl ClaudeSessionStream {
         process: StepProcess,
         mapper: EventMapper,
         server: McpServer,
-        snapshot: Arc<EnvView>,
+        (snapshot, resolution): (Arc<EnvView>, Option<ProviderScrub>),
         limits: StreamLimits,
         grace: Duration,
     ) -> Self {
@@ -210,6 +224,7 @@ impl ClaudeSessionStream {
             failure: None,
             error_reported: false,
             snapshot,
+            resolution,
             limits,
             grace,
         }
@@ -322,10 +337,14 @@ impl ClaudeSessionStream {
         self.report.stream_events > 0
     }
 
+    fn scrub(&self) -> ProviderScrub {
+        step_scrub(&self.snapshot, self.resolution.as_ref())
+    }
+
     /// Fails the step: drops the process, which kills the group, removes the
     /// step directory and reaps the leader in the background.
     fn fail(&mut self, mut error: ModelError) {
-        let scrubber = Scrubber::from_env(&self.snapshot);
+        let scrubber = self.scrub();
         error.message = scrubber.scrub(&error.message);
         error.provider_code = error
             .provider_code
@@ -600,7 +619,12 @@ impl ClaudeSessionStream {
             return Err(error);
         }
         let stderr = exit
-            .map(|exit| exit.stderr(&Scrubber::from_env(&self.snapshot)))
+            .map(|exit| {
+                exit.stderr_with(
+                    &Scrubber::from_env(&self.snapshot),
+                    self.resolution.as_ref(),
+                )
+            })
             .unwrap_or_default();
         let detail = |summary: &str| {
             let stderr = stderr.trim();
@@ -640,7 +664,7 @@ impl ClaudeSessionStream {
             .and_then(|result| result.status)
             .or(frame.and_then(|frame| frame.status));
         let started = self.started();
-        let scrub = snapshot_scrub(&self.snapshot);
+        let scrub = self.scrub();
         if let Some(status) = status {
             let body = json!({"type": "error", "error": {
                 "type": result.and_then(|result| result.error_type.clone()),

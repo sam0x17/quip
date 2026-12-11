@@ -37,6 +37,7 @@ use super::{
     command::{Audit, Controls, Overlay, Profile, StepArgs, args, control_variables, environment},
     step::{ClaudeSessionHost, MAX_SOCKET_PATH, StepDir, socket_path_len},
 };
+use crate::wire::common::ProviderScrub;
 use quip_external_config::{EnvView, claude::transport::SettingSources, scrub::Scrubber};
 use quip_external_session::claude::write::RenderedSession;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
@@ -407,11 +408,21 @@ impl StepExit {
     /// The start of standard error, scrubbed with `scrubber` and cut to
     /// [`MAX_STDERR`] bytes. Never logged unscrubbed.
     pub fn stderr(&self, scrubber: &Scrubber<'_>) -> String {
+        self.stderr_with(scrubber, None)
+    }
+
+    /// [`Self::stderr`], scrubbed with `also` too, such as a resolution's
+    /// scrubber that knows values the snapshot's doesn't, before the cut.
+    pub fn stderr_with(&self, scrubber: &Scrubber<'_>, also: Option<&ProviderScrub>) -> String {
         let text = String::from_utf8_lossy(&self.stderr);
         let text = if self.stderr_cut {
             scrubber.scrub_cut(&text)
         } else {
             scrubber.scrub(&text)
+        };
+        let text = match also {
+            Some(also) => also.scrub(&text),
+            None => text,
         };
         let mut end = text.len().min(MAX_STDERR);
         while !text.is_char_boundary(end) {

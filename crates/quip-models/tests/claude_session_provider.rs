@@ -27,7 +27,9 @@ use quip_models::{
     ModelEvent, ModelProvider, RequestMessage, ToolCall, TransientCause,
     external::http::EndpointKey,
     wire::{
-        anthropic::{AnthropicProvider, AnthropicSettings, model::ModelTraits},
+        anthropic::{
+            AnthropicProvider, AnthropicSettings, error::ProviderScrub, model::ModelTraits,
+        },
         claude_session::{
             ClaudeSessionHost, ClaudeSessionProvider, ClaudeSessionSettings, ClaudeSessionStream,
             Drift, KillReason, Limits, Profile, StepReport, find_claude, protocol::DENY_MESSAGE,
@@ -1044,6 +1046,91 @@ async fn a_claude_that_exits_early_fails_with_its_scrubbed_standard_error() {
         error.message
     );
     assert_eq!(step.text, "Nine");
+    rig.no_steps_left().await;
+}
+
+/// A credential only the resolution knows, such as a gateway token in the
+/// env block of Claude Code's user settings, which the snapshot doesn't
+/// name, is scrubbed from every error a step reports by the resolution's
+/// scrubber: Claude Code's standard error, an API error's text, and an
+/// error event mid-stream. Without that scrubber the snapshot's lets it
+/// through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_only_the_resolution_knows_is_scrubbed_from_errors() {
+    let rig = Rig::new().await;
+    let token = Sentinel::new();
+    let provider = |scenario: &str, scrubbed: bool| {
+        rig.provider_with(scenario, |settings| {
+            let snapshot = (*settings.snapshot)
+                .clone()
+                .with("FAKE_CLAUDE_ECHO", token.as_str());
+            settings.snapshot = Arc::new(snapshot);
+            let known = token.as_str().to_owned();
+            settings.scrub = scrubbed
+                .then(|| ProviderScrub::new(move |text| text.replace(&known, "<redacted>")));
+        })
+    };
+    let api_error = || {
+        anthropic::error(
+            400,
+            "invalid_request_error",
+            &format!("the gateway refused {}", token.as_str()),
+        )
+    };
+    let error_event = || {
+        let mut frames = vec![message_start("msg_error")];
+        frames.extend(text_block(0, "Nine"));
+        frames.push(SseFrame::event(
+            "error",
+            json!({"type": "error", "error": {"type": "api_error",
+                "message": format!("upstream refused {}", token.as_str())}}),
+        ));
+        Scripted::sse(frames)
+    };
+    let leaked = |error: &ModelError| {
+        token
+            .fragments()
+            .iter()
+            .any(|fragment| format!("{error:?} {error}").contains(fragment))
+    };
+
+    let error = step_error(&provider("stderr_secret", false)).await;
+    assert!(leaked(&error), "the snapshot's scrubber doesn't know it");
+    let error = step_error(&provider("stderr_secret", true)).await;
+    assert!(
+        error.message.contains("auth failed for <redacted>"),
+        "{}",
+        error.message
+    );
+    token.assert_absent("standard error", format!("{error:?} {error}"));
+
+    rig.fake.push(api_error());
+    let step = run_step(&provider("text", false), conversation()).await;
+    assert!(leaked(step.result.as_ref().unwrap_err()));
+    rig.fake.push(api_error());
+    let step = run_step(&provider("text", true), conversation()).await;
+    let error = step.result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(
+        error.message.contains("the gateway refused <redacted>"),
+        "{}",
+        error.message
+    );
+    token.assert_absent("an API error", format!("{error:?} {error}"));
+
+    rig.fake.push(error_event());
+    let step = run_step(&provider("text", false), conversation()).await;
+    assert!(leaked(step.result.as_ref().unwrap_err()));
+    rig.fake.push(error_event());
+    let step = run_step(&provider("text", true), conversation()).await;
+    let error = step.result.unwrap_err();
+    assert_eq!(step.text, "Nine");
+    assert!(
+        error.message.contains("upstream refused <redacted>"),
+        "{}",
+        error.message
+    );
+    token.assert_absent("an error event", format!("{error:?} {error}"));
     rig.no_steps_left().await;
 }
 

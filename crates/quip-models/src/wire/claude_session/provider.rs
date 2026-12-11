@@ -17,7 +17,7 @@ use super::{
     StepError,
     encode::{SessionPlan, encode},
     protocol::{self, McpServer},
-    stream::{ClaudeSessionStream, snapshot_scrub, step_error},
+    stream::{ClaudeSessionStream, step_error, step_scrub},
 };
 use crate::{
     CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TransientCause,
@@ -25,6 +25,7 @@ use crate::{
     vision::ImageTokenProfile,
     wire::anthropic::{
         UNKNOWN_API_WINDOW,
+        error::ProviderScrub,
         memory::SealMemory,
         model::{ModelTraits, Thinking},
         sse::EventMapper,
@@ -64,6 +65,14 @@ pub struct ClaudeSessionSettings {
     /// The chat's environment snapshot. Its credential values are scrubbed
     /// from every error.
     pub snapshot: Arc<EnvView>,
+    /// The resolution's scrubber (CT §8.1), applied after the snapshot's
+    /// to every error, the mapper's provider text and standard error. It
+    /// knows what the snapshot doesn't: the credentials in the env blocks
+    /// of Claude Code's settings, which a step loading user settings hands
+    /// to `claude`, and a credential command's values. Milestone T3 fills
+    /// it from the route's resolution; without it only the snapshot's
+    /// values and the credential shapes are scrubbed.
+    pub scrub: Option<ProviderScrub>,
     /// The calibrated Claude Code version the session lines record.
     pub version: Option<String>,
     /// The calibrated context lines that open each session (CT §4.3).
@@ -106,6 +115,7 @@ impl ClaudeSessionSettings {
             cleanup_period_days: None,
             enabled_plugins: Vec::new(),
             snapshot,
+            scrub: None,
             version: None,
             pinned: Vec::new(),
             endpoint,
@@ -127,6 +137,7 @@ impl fmt::Debug for ClaudeSessionSettings {
             .field("profile", &self.profile)
             .field("setting_sources", &self.setting_sources)
             .field("audit", &self.audit)
+            .field("scrub", &self.scrub.is_some())
             .field("version", &self.version)
             .field("pinned", &self.pinned.len())
             .field("endpoint", &self.endpoint)
@@ -137,11 +148,11 @@ impl fmt::Debug for ClaudeSessionSettings {
 }
 
 /// Streams Claude through Claude Code, one `claude -p` per request. Clones
-/// share the host's directories.
+/// share the host's directories and the settings.
 #[derive(Clone)]
 pub struct ClaudeSessionProvider {
     host: ClaudeSessionHost,
-    settings: ClaudeSessionSettings,
+    settings: Arc<ClaudeSessionSettings>,
 }
 
 impl fmt::Debug for ClaudeSessionProvider {
@@ -155,15 +166,15 @@ impl fmt::Debug for ClaudeSessionProvider {
 
 impl ClaudeSessionProvider {
     pub fn new(host: ClaudeSessionHost, settings: ClaudeSessionSettings) -> Self {
-        Self { host, settings }
+        Self {
+            host,
+            settings: Arc::new(settings),
+        }
     }
 
     /// The same host with other per-route settings.
     pub fn with_settings(&self, settings: ClaudeSessionSettings) -> Self {
-        Self {
-            host: self.host.clone(),
-            settings,
-        }
+        Self::new(self.host.clone(), settings)
     }
 
     pub fn settings(&self) -> &ClaudeSessionSettings {
@@ -295,12 +306,12 @@ impl ClaudeSessionProvider {
             settings.endpoint.clone(),
             settings.limits.clone(),
         )
-        .with_scrub(snapshot_scrub(&settings.snapshot));
+        .with_scrub(step_scrub(&settings.snapshot, settings.scrub.as_ref()));
         Ok(ClaudeSessionStream::new(
             process,
             mapper,
             McpServer::new(&encoded.tools),
-            Arc::clone(&settings.snapshot),
+            (Arc::clone(&settings.snapshot), settings.scrub.clone()),
             settings.limits.clone(),
             settings.post_stop_grace,
         ))
