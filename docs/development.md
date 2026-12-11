@@ -2849,9 +2849,11 @@ carries it to the blocking thread a tool runs on. The hooks are narrow on
 purpose: a `perf::span` timer, or `perf::time` and `perf::timed` around one
 call, in `executor/{mod,journal,model,retry,tools}.rs`. `generate` polls the
 provider's stream through its timer, which sums the executor's own time in
-those polls and in preview publishing into a `stream_cpu` child. A timer
-dropped before it finishes, by a cancelled or failed request or a dropped
-future, records its span as incomplete. The wrappers that await work
+those polls and in preview publishing into a `stream_cpu` child. A span is
+incomplete when its work did not succeed: `perf::timed` and `perf::run`
+mark an `Err` result, and a timer dropped before it finishes, by a cancelled
+request, an early return from a failure or a dropped future, marks its span
+too. The wrappers that await work
 (`perf::timed`, `perf::run`, `Handoff::scope` and `Timer::poll`) take a
 closure that starts it, so they hold the future it returns once, in place: a
 wrapper that took the future itself would hold it twice, and a test in
@@ -2863,8 +2865,9 @@ tool round always records it, a place in `TURN_KINDS`.
 The units run with the crates' tests. `perf_execution::spans_follow_each_run`
 reruns the executor test binary for one ignored test, which installs a
 recording sink and runs a tool round with token counting, a retried 503, a
-capacity compaction, a cancelled and a dropped stream, and checks each run's
-kinds, order, nesting and incomplete spans. `span_allocations` counts
+capacity compaction, a cancelled and a dropped stream and a failed commit,
+and checks each run's kinds, order, nesting and incomplete spans.
+`span_allocations` counts
 allocations around every hook with no sink installed:
 
 ```sh

@@ -324,6 +324,28 @@ async fn recorded_spans() {
     );
     drop(server);
 
+    // Work that returns an error ends its span incomplete, as a run that
+    // fails ends its root.
+    let failed = perf::run(Kind::Run, || async {
+        perf::timed(Kind::Commit, || async { Ok::<_, &str>(()) }).await?;
+        perf::timed(Kind::Commit, || async { Err::<(), _>("refused") }).await
+    })
+    .await;
+    assert_eq!(failed, Err("refused"));
+    let spans = sink.take();
+    check(&spans);
+    assert_eq!(
+        spans
+            .iter()
+            .map(|span| (span.kind, span.parent, span.incomplete))
+            .collect::<Vec<_>>(),
+        [
+            (Kind::Run, None, true),
+            (Kind::Commit, Some(1), false),
+            (Kind::Commit, Some(1), true)
+        ]
+    );
+
     // Outside a run a span has no run and no parent.
     let timer = perf::span(Kind::Commit);
     assert!(timer.is_recorded());

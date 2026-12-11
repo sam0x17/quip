@@ -264,7 +264,8 @@ pub struct Span {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<u64>,
     pub dur_us: u64,
-    /// The span ended before its work did: cancelled, failed or dropped.
+    /// The span's work did not succeed: it returned an error, was cancelled
+    /// or was dropped before it finished.
     #[serde(default, skip_serializing_if = "is_false")]
     pub incomplete: bool,
     /// A count, per kind: projected messages, stream events, polls.

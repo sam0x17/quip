@@ -10,9 +10,10 @@
 //! span started within it carries the run's number, its own number in start
 //! order and the number of the innermost span that was open when it began.
 //! Work moved to another task keeps its run through a [`Handoff`]. A span is
-//! recorded when it ends; one that ends without finishing (cancelled, failed,
-//! or dropped with its future) is marked incomplete. Spans carry kinds,
-//! times, counts and sizes, never content, names or IDs.
+//! recorded when it ends. It is incomplete when its work did not succeed:
+//! the work returned an error, was cancelled, or was dropped before it
+//! finished, as when the executor returns early from a failure. Spans carry
+//! kinds, times, counts and sizes, never content, names or IDs.
 //!
 //! The wrappers that await work ([`timed`], [`run`], [`Handoff::scope`] and
 //! [`Timer::poll`]) take a closure that starts the work and await the future
@@ -164,8 +165,8 @@ pub struct Span {
     pub parent: Option<u64>,
     pub start: Instant,
     pub end: Instant,
-    /// The span ended before its work did: it was cancelled, it failed, or
-    /// its future was dropped.
+    /// The span's work did not succeed: it returned an error, was
+    /// cancelled, or was dropped before it finished.
     pub incomplete: bool,
     /// A count, per [`Kind`].
     pub items: u64,
@@ -205,19 +206,26 @@ pub fn time<T>(kind: Kind, work: impl FnOnce() -> T) -> T {
     output
 }
 
-/// Awaits the work `start` begins as a span of `kind`. Dropped before it
-/// returns, the span is incomplete.
-pub async fn timed<F: Future>(kind: Kind, start: impl FnOnce() -> F) -> F::Output {
+/// Awaits the work `start` begins as a span of `kind`. The span is
+/// incomplete when the work returns an error or is dropped before it
+/// returns.
+pub async fn timed<F, T, E>(kind: Kind, start: impl FnOnce() -> F) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
     let timer = span(kind);
     let output = start().await;
-    timer.finish();
+    timer.end(output.is_ok());
     output
 }
 
 /// Awaits the work `start` begins as a new run, under a root span of `kind`:
 /// `Run` for an execution, `BranchSummary` or `Compaction` for the runtime's
-/// summaries.
-pub async fn run<F: Future>(kind: Kind, start: impl FnOnce() -> F) -> F::Output {
+/// summaries. The root is incomplete as a [`timed`] span is.
+pub async fn run<F, T, E>(kind: Kind, start: impl FnOnce() -> F) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
     if sink().is_none() {
         return start().await;
     }

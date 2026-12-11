@@ -157,12 +157,12 @@ impl Executor {
                         .execute(&name, arguments, &context, worker_cancellation)
                         .await
                 };
-                execute_span.finish();
+                execute_span.end(result.is_ok());
                 let settle_span = perf::span(perf::Kind::ToolSettle);
                 let outcome = owner
                     .finish_tool(lease, &mut worker_branch, tool, result)
                     .await;
-                settle_span.finish();
+                settle_span.end(outcome.is_ok());
                 (worker_branch, outcome)
             }))
         });
