@@ -740,7 +740,12 @@ impl App {
             if let Some(appearance) = appearance {
                 self.apply_appearance(appearance);
             }
-            self.notice(safe_text(&outcome.message));
+            // "Apply saved settings / reload resources" reloads as `/reload` does.
+            if outcome.reload {
+                self.reload_after_apply(actions, safe_text(&outcome.message));
+            } else {
+                self.notice(safe_text(&outcome.message));
+            }
             // A theme chosen in the panel applies at once and ends `--use-theme`, as Pi's
             // `onThemeChange` does. A save that chose none leaves the theme alone, as Pi
             // re-applies it only from there; `sync_theme_preview` ends the panel's preview.

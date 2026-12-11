@@ -257,6 +257,10 @@ daemons apply saved `next_daemon_start` changes on restart. External inference u
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
 
+When the draft has no changes, the row above **Close** reads **Apply saved
+settings / reload resources**. It applies the saved settings and then reloads
+as `/reload` does, with the panel's message above the reload's own line.
+
 `quip doctor` checks local setup and prints the saved settings revision,
 the revision loaded by the daemon, whether later saves are in effect or which
 paths wait for a restart, service and socket status, and the

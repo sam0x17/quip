@@ -83,6 +83,9 @@ pub(super) struct Reload {
     /// The daemon's answer, once it arrived.
     daemon: Option<Result<ResourceInventory, String>>,
     client: Client,
+    /// The settings panel's message when its "Apply saved settings / reload resources" started
+    /// this reload. It shows once the reload has cleared the earlier notices.
+    notice: Option<String>,
 }
 
 /// The terminal's half.
@@ -126,8 +129,28 @@ impl App {
             session_id,
             daemon: None,
             client,
+            notice: None,
         });
         true
+    }
+
+    /// The settings panel's "Apply saved settings / reload resources" applied the saved
+    /// settings: run `/reload`'s path, with the panel's `message` shown where the reload
+    /// leaves it, or at once when no reload starts.
+    pub(super) fn reload_after_apply(&mut self, actions: &mpsc::Sender<Action>, message: String) {
+        if self.reload_refusal().is_some() {
+            // The refusal answers the reload that follows the panel's message.
+            self.notice(message);
+            self.start_reload(actions);
+            return;
+        }
+        if self.reload.is_none() && !self.start_reload(actions) {
+            self.notice(message);
+            return;
+        }
+        if let Some(reload) = &mut self.reload {
+            reload.notice = Some(message);
+        }
     }
 
     /// `/reload` while a command's receipt is pending. Pi's refusals need no receipt, so they
@@ -217,6 +240,9 @@ impl App {
         };
         let inventory = match reload.daemon {
             Some(Err(message)) => {
+                if let Some(notice) = reload.notice {
+                    self.notice(notice);
+                }
                 self.transcript
                     .add_error(format!("Error: Reload failed: {message}"));
                 self.scroll.scroll_to_end();
@@ -230,6 +256,9 @@ impl App {
         // its choice, so Pi reads that choice back; this terminal's Ctrl+T does not save, so
         // its choice stays unless the saved one changed since it was last applied.
         self.transcript.clear_notices();
+        if let Some(notice) = reload.notice {
+            self.notice(notice);
+        }
         if let Some(client) = client {
             if let Some(appearance) = &client.appearance
                 && self.saved_hide_thinking != Some(appearance.hide_thinking)

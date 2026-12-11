@@ -10,7 +10,7 @@ use crate::{
 use crossterm::event::{KeyCode, KeyModifiers};
 use quip_types::{PromptTemplateInfo, RunLease, TokenUsage, TurnPreview};
 use ratatui::style::Color;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, path::Path, time::Duration};
 
 /// A theme file copying Pi's dark theme, named `name`, with its own accent.
 fn theme_file(dir: &Path, name: &str, accent: &str) {
@@ -426,6 +426,52 @@ fn a_reload_of_a_chat_left_meanwhile_ends_without_a_message() {
     assert!(lines(&mut app).is_empty());
 }
 
+#[tokio::test]
+async fn apply_saved_settings_reloads_as_reload_does() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    app.transcript.add_notice("Earlier notice".into(), false);
+    app.settings = Some(super::super::settings::test_modal());
+    // "Apply saved settings / reload resources", with no change in the draft.
+    for _ in 0..12 {
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    }
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.settings.is_some() {
+            app.poll_settings(&tx);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the save finishes");
+    assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+    assert!(app.reloading());
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(ResourceInventory::default()),
+    });
+    assert!(app.poll_reload());
+    // The panel's message stays after the reload's rebuild, before its status.
+    assert_eq!(
+        lines(&mut app),
+        ["Settings saved. Application pending.", RELOADED]
+    );
+
+    // While a response streams, the panel's message is followed by Pi's refusal.
+    app.run = Some(running(&app));
+    app.reload_after_apply(&tx, "Shared settings applied.".into());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        lines(&mut app)[2..],
+        [
+            "Shared settings applied.",
+            "Warning: Wait for the current response to finish before reloading.",
+        ]
+    );
+}
+
 #[test]
 fn a_failed_request_keeps_the_draft_and_starts_no_reload() {
     let (tx, _rx) = mpsc::channel(1);
@@ -435,4 +481,7 @@ fn a_failed_request_keeps_the_draft_and_starts_no_reload() {
     assert_eq!(app.editor.text(), "/reload");
     assert!(!app.reloading());
     assert_eq!(app.status, "Client queue is busy; try again shortly.");
+    // The panel's message still shows.
+    app.reload_after_apply(&tx, "Shared settings applied.".into());
+    assert_eq!(lines(&mut app), ["Shared settings applied."]);
 }
