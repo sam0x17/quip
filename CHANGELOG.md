@@ -33,6 +33,35 @@ journal format or the library APIs.
 - A goal whose work needs a permission that the settings turned off blocks on
   it instead of using up its attempts, and resumes by itself once the
   permission is turned on.
+- `quip probe`, and `/probe` in chat, measure the largest context the managed
+  engine holds on this host, with recall checked at each size, and save it as
+  a capacity receipt. `--dry-run` keeps the result as a candidate that
+  `--apply RUN` installs later; `--status`, `--cancel` and `--unpin` report,
+  stop a run and remove pins earlier setups wrote. Setup runs the probe
+  unless a measurement already matches or `--skip-probe` is given, and
+  `quip doctor --probe` runs it before the report.
+  [Saved settings and capacity](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
+- Capacity receipts under `capacity/` in the state directory, one per host,
+  backend build, model, weights and instance count. A managed engine applies
+  the matching receipt each time it launches, so a new measurement takes
+  effect at the next engine start. `/session`, `/model`, `quip status` and
+  doctor name the ceiling in use and why it has that value, and the daemon
+  holds the ceiling below a receipt that keeps meeting capacity errors.
+- A `[capacity]` settings table: `auto_probe` (`prompt`, the default, `idle`
+  or `off`) says whether a missing or stale receipt is only reported or also
+  measured once the daemon has been idle for 10 minutes, and
+  `allow_partial_offload`, on managed llama.cpp, keeps a load that spilled
+  part of the model to the CPU. Both apply when the daemon next starts.
+  Builds before the table refuse a file that has it; `quip daemon rollback`
+  names the commands that remove it.
+- `quip --version` and doctor's `version` check name the source commit, as in
+  `quip 0.1.0 (7a1ba8403e19)`. A build from crates.io has no Git checkout and
+  says `unknown` unless the packager sets `QUIP_BUILD_COMMIT`.
+- Doctor's `engine` check reads the `inference-engine` intent file with the
+  daemon's own parser: an engine `quip engine stop` left stopped is a warning
+  that names `quip engine start`, and a file the daemon would refuse fails
+  with the daemon's error. Its `capacity` check replaces the `context` check
+  and reports the receipt, its health and the automatic probe.
 
 ### Changed
 
@@ -55,6 +84,16 @@ journal format or the library APIs.
   [Problems in settings.toml](https://github.com/sam0x17/quip/blob/main/docs/development.md#problems-in-settingstoml)
 - Your own `!` and `!!` commands no longer check the agent permissions, as in
   Pi: you are the one running them.
+- On Linux, Quip asks llama.cpp for every layer on the GPU with its fit logic
+  off, so a model and context that do not fit fail to load instead of
+  quietly moving tensors to the CPU and running slower.
+  `[capacity] allow_partial_offload` brings the spill back for those who
+  want it.
+- An unmeasured Mac's automatic context is now a conservative fallback,
+  262,144 tokens with 128 GiB of unified memory or more and 131,072 below,
+  instead of the model's 1,048,576, which a 128 GiB Mac cannot hold. A chat
+  above the fallback compacts at its next turn until `quip probe` measures
+  the Mac; a `context_tokens` pin keeps its value.
 
 ### Fixed
 

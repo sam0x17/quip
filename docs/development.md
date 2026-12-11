@@ -364,7 +364,7 @@ exits with the probe's status when the checks pass. With `--json`, the probe's
 `probe:` lines go to standard error, so standard output holds only the report.
 
 The doctor's first check, `version`, and `quip --version` name the build the
-same way: `quip 0.1.0-alpha.1 (7a1ba8403e19)`, the release and the source
+same way: `quip 0.1.0 (7a1ba8403e19)`, the release and the source
 commit shortened to 12 characters. A packager can set `QUIP_BUILD_COMMIT`
 when building; a build outside a Git checkout without it says `unknown`. The
 JSON report carries the same value in `commit`. With a managed backend, the
