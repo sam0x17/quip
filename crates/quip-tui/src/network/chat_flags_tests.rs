@@ -1,0 +1,491 @@
+//! The chat flags apply again to each root chat that a user's choice opens
+//! after the launch chat, all but the name, and each warning they give is
+//! shown once per process.
+
+use super::*;
+
+const MODEL: &str = "qwen4-standard";
+
+/// `--model qwen4-standard`, with `tools` and `name`.
+fn flags(tools: Option<ToolFlags>, name: Option<&str>) -> PreparedSetup {
+    PreparedSetup {
+        models: chat_setup::ModelChoice {
+            model: Some(MODEL.into()),
+            thinking: None,
+        },
+        name: name.map(Into::into),
+        tools,
+    }
+}
+
+fn model_write() -> String {
+    format!("SetChatModels {:?}", ChatModelChange::Model(MODEL.into()))
+}
+
+fn kept(id: SessionId) -> String {
+    format!(
+        "This chat keeps its saved tool selection: --no-tools. Run quip session tools {id} --reset to clear it."
+    )
+}
+
+/// A client started with `setup` whose launch chat is shown, and the daemon
+/// that serves it and the other chats.
+struct FlagsCase {
+    directory: tempfile::TempDir,
+    worker: Worker,
+    updates: mpsc::Receiver<Update>,
+    seen: mpsc::UnboundedReceiver<ClientAction>,
+    daemon: SharedDaemon,
+    launch: Session,
+}
+
+async fn flags_case(
+    setup: PreparedSetup,
+    others: &[(Session, Branch)],
+    saved: &[(SessionId, ToolFlags)],
+) -> FlagsCase {
+    let (directory, paths, listener) = fixture();
+    let here = canonical(directory.path());
+    let (launch, branch) = new_chat(SessionId::new(), BranchId::new(), &here, "launch");
+    let daemon = SharedDaemon::default();
+    {
+        let mut daemon = daemon.lock().unwrap();
+        daemon.chats.push((launch.clone(), branch));
+        daemon.chats.extend_from_slice(others);
+        daemon.tools.extend_from_slice(saved);
+    }
+    let seen = serve_directory(listener, daemon.clone());
+    let mut worker = worker(paths);
+    let (updates, rx) = mpsc::channel(256);
+    worker.updates = updates;
+    worker.chat_flags = chat_flags::ChatFlags::launch(setup);
+    worker.attach(launch.id).await.unwrap();
+    let mut case = FlagsCase {
+        directory,
+        worker,
+        updates: rx,
+        seen,
+        daemon,
+        launch,
+    };
+    let updates = drain(&mut case.updates);
+    assert!(shown(&updates).is_some(), "the launch chat is shown");
+    drain_seen(&mut case.seen);
+    case
+}
+
+impl FlagsCase {
+    async fn run(&mut self, action: Action) -> (Vec<Update>, Vec<ClientAction>) {
+        self.worker.handle(action).await.unwrap();
+        (drain(&mut self.updates), drain_seen(&mut self.seen))
+    }
+
+    /// The chat and its active branch as the daemon holds them now.
+    fn chat(&self, id: SessionId) -> (Session, Branch) {
+        self.daemon
+            .lock()
+            .unwrap()
+            .chats
+            .iter()
+            .find(|(session, _)| session.id == id)
+            .cloned()
+            .unwrap()
+    }
+
+    fn save_tools(&self, id: SessionId, flags: ToolFlags) {
+        let mut daemon = self.daemon.lock().unwrap();
+        daemon.tools.retain(|(chat, _)| *chat != id);
+        daemon.tools.push((id, flags));
+    }
+}
+
+fn root(cwd: &str, name: &str) -> (Session, Branch) {
+    new_chat(SessionId::new(), BranchId::new(), cwd, name)
+}
+
+/// What the client asked of the chat `id` to apply the flags: the reads of
+/// its tool selection and its tool, model and name writes, in order.
+fn flag_requests(seen: &[ClientAction], id: SessionId) -> Vec<String> {
+    seen.iter()
+        .filter_map(|action| match action {
+            ClientAction::GetChatTools { session_id } if *session_id == id => {
+                Some("GetChatTools".to_owned())
+            }
+            ClientAction::SetChatModels(update) if update.session_id == id => {
+                Some(format!("SetChatModels {:?}", update.change))
+            }
+            ClientAction::Execute(command) => match &command.command {
+                Command::SetChatTools {
+                    session_id, flags, ..
+                } if *session_id == id => Some(format!("SetChatTools {}", flags.describe())),
+                Command::RenameSession {
+                    session_id, name, ..
+                } if *session_id == id => Some(format!("RenameSession {name}")),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ID of the chat the client created or forked.
+fn made(seen: &[ClientAction]) -> SessionId {
+    seen.iter()
+        .find_map(|action| match action {
+            ClientAction::Execute(command) => match &command.command {
+                Command::CreateSession { id, .. } | Command::ForkSession { id, .. } => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a chat was made")
+}
+
+/// The warning lines after the chat `id` is shown, which must be the chat
+/// shown. Any other refusal fails the test.
+fn warnings_after(updates: &[Update], id: SessionId) -> Vec<String> {
+    let mut attached = None;
+    let mut warnings = Vec::new();
+    for update in updates {
+        match update {
+            Update::Attached { session, .. } => attached = Some(session.id),
+            Update::Warning(message) => {
+                assert_eq!(attached, Some(id), "{message} comes after the chat");
+                warnings.push(message.clone());
+            }
+            Update::Error { message, .. } => panic!("unexpected error: {message}"),
+            Update::ChatFlagsFailed(message) => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(attached, Some(id), "the chat is shown");
+    warnings
+}
+
+/// `/resume ID` of a root chat after the launch chat gives it the tool and
+/// model flags, with the warning for the different selection it had saved,
+/// and leaves its name, which only the launch chat gets.
+#[tokio::test]
+async fn a_root_chat_resumed_after_the_launch_chat_gets_the_flags_but_not_the_name() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let other = root("/", "other");
+        let id = other.0.id;
+        let mut case = flags_case(
+            flags(Some(no_tools()), Some("launch name")),
+            &[other],
+            &[(id, exclude_foo())],
+        )
+        .await;
+        let launch = case.launch.id;
+        assert_eq!(
+            case.daemon.lock().unwrap().renames,
+            [(launch, "launch name".to_owned())]
+        );
+
+        let (updates, seen) = case.run(Action::Attach(id)).await;
+        assert_eq!(
+            flag_requests(&seen, id),
+            [
+                "GetChatTools".to_owned(),
+                "SetChatTools --no-tools".to_owned(),
+                model_write()
+            ]
+        );
+        assert_eq!(warnings_after(&updates, id), [REPLACED_FOO]);
+        assert_eq!(case.daemon.lock().unwrap().renames.len(), 1);
+
+        // Choosing it again finds the flags saved and writes nothing.
+        case.save_tools(id, no_tools());
+        let (updates, seen) = case.run(Action::Attach(id)).await;
+        assert_eq!(
+            flag_requests(&seen, id),
+            ["GetChatTools".to_owned(), model_write()]
+        );
+        assert!(warnings_after(&updates, id).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+/// A sub-agent chat chosen in the picker keeps its own tools and model.
+#[tokio::test]
+async fn a_sub_agent_chat_chosen_after_the_launch_chat_keeps_its_own_flags() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = flags_case(flags(Some(no_tools()), None), &[], &[]).await;
+        let (mut child, branch) = root("/", "child");
+        child.parent_id = Some(case.launch.id);
+        child.root_id = case.launch.id;
+        let id = child.id;
+        case.daemon.lock().unwrap().chats.push((child, branch));
+        case.save_tools(id, exclude_foo());
+
+        let (updates, seen) = case.run(Action::Attach(id)).await;
+        assert!(flag_requests(&seen, id).is_empty(), "{seen:?}");
+        assert!(warnings_after(&updates, id).is_empty());
+        // Only the launch chat got the model flag.
+        assert_eq!(case.daemon.lock().unwrap().model_changes.len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+/// `/new` creates its chat with the tool flags, in the command that creates
+/// it, so only the model flags are written after it.
+#[tokio::test]
+async fn a_new_chat_is_created_with_the_tool_flags_and_gets_the_model_flags() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = flags_case(flags(Some(no_tools()), Some("launch name")), &[], &[]).await;
+        let cwd = case.directory.path().to_owned();
+        let (updates, seen) = case.run(Action::New { cwd, prompt: None }).await;
+        let id = made(&seen);
+        assert!(seen.iter().any(|action| matches!(
+            action,
+            ClientAction::Execute(command) if matches!(
+                &command.command,
+                Command::CreateSession { tools: Some(tools), .. } if *tools == no_tools()
+            )
+        )));
+        assert_eq!(flag_requests(&seen, id), [model_write()]);
+        assert!(warnings_after(&updates, id).is_empty());
+        assert_eq!(case.daemon.lock().unwrap().renames.len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+/// `/clone` and `/fork` copy the source chat's own selection, which the
+/// tool flags then replace, with the warning that names it.
+#[tokio::test]
+async fn forks_and_clones_get_the_tool_flags_with_a_warning_for_the_copied_selection() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = flags_case(flags(Some(no_tools()), None), &[], &[]).await;
+        // Another client changed the shown chat's selection.
+        case.save_tools(case.launch.id, exclude_foo());
+        let (session, branch) = case.chat(case.launch.id);
+        let (updates, seen) = case
+            .run(Action::ApplyTree {
+                session,
+                branch,
+                mutation: TreeMutation::Clone,
+            })
+            .await;
+        let clone = made(&seen);
+        assert_eq!(
+            flag_requests(&seen, clone),
+            [
+                "GetChatTools".to_owned(),
+                "SetChatTools --no-tools".to_owned(),
+                model_write()
+            ]
+        );
+        assert_eq!(warnings_after(&updates, clone), [REPLACED_FOO]);
+
+        let bar = ToolFlags {
+            exclude: vec!["bar".into()],
+            ..ToolFlags::default()
+        };
+        case.save_tools(clone, bar);
+        let (session, branch) = case.chat(clone);
+        let (updates, seen) = case
+            .run(Action::ApplyTree {
+                session,
+                branch,
+                mutation: TreeMutation::Fork(NodeId::new()),
+            })
+            .await;
+        let fork = made(&seen);
+        assert_eq!(
+            flag_requests(&seen, fork),
+            [
+                "GetChatTools".to_owned(),
+                "SetChatTools --no-tools".to_owned(),
+                model_write()
+            ]
+        );
+        assert_eq!(
+            warnings_after(&updates, fork),
+            ["Saved tool selection for this chat replaced: --exclude-tools bar \u{2192} --no-tools"]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// A warning with the text of one already shown is not shown again, also
+/// when the chat it names is opened again or another chat gets the same
+/// replacement.
+#[tokio::test]
+async fn each_warning_the_flags_give_is_shown_once_per_process() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Without chat flags, each restricted chat names its own selection.
+        let (first, second) = (root("/", "first"), root("/", "second"));
+        let (one, two) = (first.0.id, second.0.id);
+        let mut case = flags_case(
+            PreparedSetup::default(),
+            &[first, second],
+            &[(one, no_tools()), (two, no_tools())],
+        )
+        .await;
+        let launch = case.launch.id;
+        let (updates, _) = case.run(Action::Attach(one)).await;
+        assert_eq!(warnings_after(&updates, one), [kept(one)]);
+        let (updates, _) = case.run(Action::Attach(launch)).await;
+        assert!(warnings_after(&updates, launch).is_empty());
+        let (updates, seen) = case.run(Action::Attach(one)).await;
+        assert_eq!(flag_requests(&seen, one), ["GetChatTools"]);
+        assert!(warnings_after(&updates, one).is_empty());
+        let (updates, _) = case.run(Action::Attach(two)).await;
+        assert_eq!(warnings_after(&updates, two), [kept(two)]);
+
+        // With them, a second chat whose same selection is replaced writes
+        // the flags without a second line.
+        let (first, second) = (root("/", "first"), root("/", "second"));
+        let (one, two) = (first.0.id, second.0.id);
+        let mut case = flags_case(
+            flags(Some(no_tools()), None),
+            &[first, second],
+            &[(one, exclude_foo()), (two, exclude_foo())],
+        )
+        .await;
+        let (updates, _) = case.run(Action::Attach(one)).await;
+        assert_eq!(warnings_after(&updates, one), [REPLACED_FOO]);
+        let (updates, seen) = case.run(Action::Attach(two)).await;
+        assert!(flag_requests(&seen, two).contains(&"SetChatTools --no-tools".to_owned()));
+        assert!(warnings_after(&updates, two).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+/// A model flag the daemon refuses for a later chat leaves that chat open
+/// with the tool flags that applied: the replacement's warning comes first,
+/// then an error line, and the status keeps no error.
+#[tokio::test]
+async fn a_flag_refused_for_a_later_chat_is_an_error_line_and_the_chat_stays_open() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let other = root("/", "other");
+        let id = other.0.id;
+        let mut case = flags_case(
+            flags(Some(no_tools()), None),
+            &[other],
+            &[(id, exclude_foo())],
+        )
+        .await;
+        case.daemon.lock().unwrap().models_refusal = Some(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            "fixture refusal",
+        ));
+        let (updates, _) = case.run(Action::Attach(id)).await;
+        let lines: Vec<String> = updates
+            .iter()
+            .filter_map(|update| match update {
+                Update::Attached { session, .. } => Some(format!("attached {}", session.id)),
+                Update::Warning(message) => Some(format!("warning {message}")),
+                Update::ChatFlagsFailed(message) => Some(format!("failed {message}")),
+                Update::Error { message, .. } => Some(format!("error {message}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("attached {id}"),
+                format!("warning {REPLACED_FOO}"),
+                "failed InvalidRequest: fixture refusal".to_owned(),
+            ]
+        );
+        assert_eq!(case.worker.attached.as_ref().map(|chat| chat.id), Some(id));
+        assert!(
+            case.daemon
+                .lock()
+                .unwrap()
+                .tools
+                .contains(&(id, no_tools()))
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// A chat chosen with `/resume` whose directory is gone gets no flags; the
+/// fork the user's answer makes in another directory gets them instead.
+#[tokio::test]
+async fn the_fork_made_for_a_resumed_chat_whose_directory_is_gone_gets_the_flags() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = flags_case(flags(Some(no_tools()), None), &[], &[]).await;
+        let gone_path = case.directory.path().join("gone").display().to_string();
+        let gone = root(&gone_path, "old work");
+        let gone_id = gone.0.id;
+        case.daemon.lock().unwrap().chats.push(gone);
+        let (updates, seen) = case.run(Action::Attach(gone_id)).await;
+        assert!(flag_requests(&seen, gone_id).is_empty());
+        let Some(Update::DirectoryMissing(question)) = updates
+            .into_iter()
+            .find(|update| matches!(update, Update::DirectoryMissing(_)))
+        else {
+            panic!("expected a directory question");
+        };
+        let (updates, seen) = case
+            .run(Action::AnswerDirectory {
+                question,
+                choice: DirectoryChoice::Fork,
+            })
+            .await;
+        let fork = made(&seen);
+        assert_eq!(
+            flag_requests(&seen, fork),
+            [
+                "GetChatTools".to_owned(),
+                "SetChatTools --no-tools".to_owned(),
+                model_write()
+            ]
+        );
+        assert!(flag_requests(&seen, gone_id).is_empty());
+        assert!(warnings_after(&updates, fork).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+/// `/import` opens the chat it made, or found made before, with the flags,
+/// so a restricted imported chat names the selection it keeps.
+#[tokio::test]
+async fn an_imported_chat_gets_the_chat_flags() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        let file = directory.path().join("chat.jsonl");
+        std::fs::write(&file, b"{}\n").unwrap();
+        let (imported, branch) = session();
+        let id = imported.id;
+        let (closed, _) = mpsc::unbounded_channel();
+        let server = serve_imports(
+            listener,
+            vec![(imported.clone(), branch)],
+            Default::default(),
+            preview(None, "/"),
+            imported,
+            closed,
+        );
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        // The launch chat was shown already.
+        worker.chat_flags = chat_flags::ChatFlags::default();
+        worker
+            .handle(Action::Import {
+                path: file,
+                display: "chat.jsonl".into(),
+            })
+            .await
+            .unwrap();
+        let updates = drain(&mut rx);
+        assert_eq!(warnings_after(&updates, id), [kept(id)]);
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Update::Transferred(message) if message == "Session imported from: chat.jsonl"
+        )));
+        server.abort();
+    })
+    .await
+    .unwrap();
+}

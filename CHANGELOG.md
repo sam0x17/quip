@@ -45,8 +45,11 @@ journal format or the library APIs.
   `--continue` or `resume` with tool flags replaces it, and without them the
   chat keeps it. Print mode warns on stderr when it replaces a different
   saved selection or keeps one, and the terminal shows the same warnings
-  after the chat, also when no chat flag is given. A `--tools` list that
-  mixes names with `+name` or `-name` entries exits 1 before any chat opens.
+  after the chat, also when no chat flag is given, each text once. The
+  terminal applies the chat flags, all but `--name`, to each root chat that
+  `/new`, `/fork`, `/clone`, `/resume`, the picker or `/import` opens after
+  the launch chat. A `--tools` list that mixes names with `+name` or `-name`
+  entries exits 1 before any chat opens.
   [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 - `quip session tools CHAT_ID` prints a chat's saved tool selection as JSON,
   with the selections of the ancestors that cap it. `--tools`,

@@ -869,8 +869,22 @@ refusal. The terminal shows the same warnings as `Warning:` lines in the
 warning color once the chat and its history are shown, before a launch prompt
 is sent or a refused launch flag's error, also when the chat is shown only
 after a reconnection and when the command line gave no chat flag at all, and
-creates its launch chat with the selection. The flags change only the chat the
-process opens first, as the model flags do.
+creates its launch chat with the selection.
+
+The terminal applies the chat flags again, all but `--name`, to each root chat
+the user opens after the launch chat: the chat `/new` creates, which gets the
+tool selection in the command that creates it, the copy `/fork` or `/clone`
+makes, which starts with the source chat's own selection, a chat chosen with
+`/resume` or in the picker, a chat `/import` makes or finds imported before,
+and the fork or empty chat that the question about a missing directory makes
+for one of those. So `quip -nt` keeps every chat it opens without tools, and
+`quip --model ID` gives each the model, as the launch chat has. Each such chat
+gets the same warnings, but a warning whose text was already shown in the
+process is not shown again, so reopening a restricted chat names its
+selection once. A sub-agent chat chosen in the picker, and any chat the agents
+panel or a `/tree` move opens, keeps its own selection and model. When a flag
+does not apply to such a chat, the chat stays open with the flags that did,
+and an `Error:` line in the error color says why.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip
@@ -3410,7 +3424,10 @@ takes Pi's levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
 current model. A level is clamped to the levels the model offers. The last of
 each flag wins, including after `resume` or `continue`. The flags apply to the
 chat that `quip`, `resume`, `continue`, `--session` or `--print` opens, or to
-the first chat chosen in the picker, as one saved change. An unknown model,
+the first chat chosen in the picker, as one saved change, and the terminal
+applies them again to each root chat that `/new`, `/fork`, `/clone`,
+`/resume`, the picker or `/import` opens later (see
+[Saved tool selections](#saved-tool-selections)). An unknown model,
 or `--provider` without `--model`, prints Pi's error and exits 1 before the
 terminal changes or piped input is read. An invalid level prints Pi's warning
 and is ignored. Other subcommands refuse the flags. `quip daemon run --model`

@@ -1523,6 +1523,9 @@ impl App {
             }
             Update::StatusNotice(message) => self.directory_notice(message),
             Update::Warning(message) => self.transcript.add_warning(message),
+            Update::ChatFlagsFailed(message) => {
+                self.transcript.add_error(format!("Error: {message}"));
+            }
             Update::Environment(report) => self.show_environment(*report),
             Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
@@ -3520,6 +3523,39 @@ mod tests {
         assert_eq!(app.editor.text(), "another draft");
         app.editor.history_previous();
         assert_eq!(app.editor.text(), text);
+    }
+
+    /// The chat flags' warnings, and the error for a flag that did not
+    /// apply to a chat opened after the launch chat, are lines after the
+    /// chat in the warning and error colors, not the status.
+    #[test]
+    fn chat_flag_warnings_and_failures_are_lines_after_the_chat() {
+        let mut app = attached();
+        let status = app.status.clone();
+        app.update(Update::Warning(
+            "This chat keeps its saved tool selection: --no-tools.".into(),
+        ));
+        app.update(Update::ChatFlagsFailed(
+            "InvalidRequest: fixture refusal".into(),
+        ));
+        assert_eq!(app.status, status);
+        let rows = app.transcript.rows(80).to_vec();
+        let row = |text: &str| {
+            rows.iter()
+                .find(|row| row.to_string().trim() == text)
+                .unwrap_or_else(|| panic!("{text:?} was not drawn"))
+                .clone()
+        };
+        let color = |row: &ratatui::text::Line<'_>| {
+            row.spans
+                .iter()
+                .find(|span| !span.content.trim().is_empty())
+                .map(|span| row.style.patch(span.style).fg)
+        };
+        let warning = row("Warning: This chat keeps its saved tool selection: --no-tools.");
+        let error = row("Error: InvalidRequest: fixture refusal");
+        assert_eq!(color(&warning), Some(role("warning").fg));
+        assert_eq!(color(&error), Some(role("error").fg));
     }
 
     #[test]

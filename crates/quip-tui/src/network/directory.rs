@@ -624,6 +624,7 @@ impl Worker {
             }
         };
         self.directory.notice = (!question.startup).then_some((id, notice));
+        self.chat_flags.replaced(question.session_id, id);
         self.attach(id).await
     }
 

@@ -48,8 +48,10 @@ pub struct Launch {
     pub mode: LaunchMode,
     /// The chat flags, resolved before the terminal starts. The first chat
     /// the client shows gets them: the new, resumed or continued chat, or
-    /// the one chosen in the picker. Default flags still apply, so a chat
-    /// that keeps a saved tool selection says so.
+    /// the one chosen in the picker. Each root chat that `/new`, `/fork`,
+    /// `/clone`, `/resume`, the picker or `/import` opens later gets them
+    /// again, all but the name. Default flags still apply, so a chat that
+    /// keeps a saved tool selection says so.
     pub setup: PreparedSetup,
 }
 

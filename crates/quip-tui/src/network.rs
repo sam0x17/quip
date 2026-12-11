@@ -352,9 +352,12 @@ pub(crate) enum Update {
     DirectoryMissing(Box<DirectoryQuestion>),
     /// Pi's status line after the chat a choice opened is shown.
     StatusNotice(String),
-    /// A warning line, such as a saved tool selection the launch flags
+    /// A warning line, such as a saved tool selection the chat flags
     /// replaced, shown after the chat it concerns.
     Warning(String),
+    /// The chat flags did not all apply to a chat opened after the launch
+    /// chat, which stays open; the message says why, for an error line.
+    ChatFlagsFailed(String),
     /// No choice could be made. In a chat the message is the status; at
     /// launch the client exits 1 and prints it in red, as Pi does.
     DirectoryFailed {
@@ -862,6 +865,7 @@ impl Worker {
                 };
                 // A file imported before returns its chat, which may since
                 // have been deleted; the refusal says how to restore it.
+                self.chat_flags.chosen(receipt.session.id);
                 let update = match self.attach(receipt.session.id).await {
                     Ok(()) => Update::Transferred(done),
                     Err(error) => Update::TransferFailed(format!("{done}. {error}")),
@@ -1004,7 +1008,11 @@ impl Worker {
                 });
                 self.finish_pending().await?;
             }
-            Action::Attach(id) => self.attach(id).await?,
+            // `/resume ID` or a picker choice.
+            Action::Attach(id) => {
+                self.chat_flags.chosen(id);
+                self.attach(id).await?;
+            }
             Action::AnswerDirectory { question, choice } => {
                 self.answer_directory(*question, choice).await?;
             }
@@ -1706,6 +1714,9 @@ impl Worker {
                 self.deleted(session).await?;
             }
             (After::Tree { mutation, draft }, CommandResult::Session(session)) => {
+                if matches!(mutation, TreeMutation::Fork(_) | TreeMutation::Clone) {
+                    self.chat_flags.chosen(session.id);
+                }
                 self.deferred_tree = Some((session.id, mutation, draft));
                 self.attach(session.id).await?;
             }
@@ -1830,7 +1841,11 @@ impl Worker {
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
         let flags_error = match self.chat_flags.application(&session) {
-            Some(application) => self.apply_chat_flags(id, application).await.err(),
+            Some(application) => self
+                .apply_chat_flags(id, application)
+                .await
+                .err()
+                .map(|error| (application, error)),
             None => None,
         };
         self.leave_extension_command(Some(id));
@@ -1871,7 +1886,7 @@ impl Worker {
         for warning in warnings {
             self.emit(Update::Warning(warning)).await;
         }
-        if let Some(error) = flags_error {
+        if let Some((application, error)) = flags_error {
             // As in Pi, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.
             match self
@@ -1882,7 +1897,10 @@ impl Worker {
                     self.stage_launch_prompt(id, &prompt).await;
                     self.error(error, Some(prompt.text)).await;
                 }
-                None => self.error(error, None).await,
+                None if application.launch => self.error(error, None).await,
+                // A later chat stays open with the flags that did apply,
+                // and the error line says which did not.
+                None => self.emit(Update::ChatFlagsFailed(error.to_string())).await,
             }
         }
         self.chat_model_state = None;

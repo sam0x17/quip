@@ -2,21 +2,27 @@
 //! `--thinking`, `--name` and the tool flags, resolved once before the
 //! terminal starts.
 //!
-//! The launch chat, the first chat the client shows, gets all of them, on
-//! the connection that bound it and before it is shown, so its first chat
-//! model state already has the flags' model and level. The flags apply even
-//! when the command line gave none, because a chat opened without tool
-//! flags keeps its saved tool selection and says so when that selection
-//! restricts it.
+//! The launch chat, the first chat the client shows, gets all of them. Each
+//! root chat that `/new`, `/fork`, `/clone`, `/resume`, a picker choice or
+//! `/import` opens later gets them again, all but the name, so every chat the
+//! user opens runs with the tools, model and level the command line asked
+//! for. A sub-agent chat opened from the picker, and any chat the agents
+//! panel or a `/tree` move opens, keeps its own. The flags apply on the
+//! connection that bound the chat and before it is shown, so its first chat
+//! model state already has the flags' model and level. They apply even when
+//! the command line gave none, because a chat opened without tool flags
+//! keeps its saved tool selection and says so when that selection restricts
+//! it.
 //!
 //! What applying the flags reports waits with its chat until the chat is
-//! shown, and then appears as warning lines after the history.
+//! shown, and then appears as warning lines after the history. A warning
+//! with the text of one already shown in this process is not shown again.
 
 use super::{TuiError, Worker};
 use quip_runtime::RuntimeError;
 use quip_runtime::chat_setup::{self, ChatOrigin, PreparedSetup};
 use quip_types::{Session, SessionId, ToolFlags};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 /// Applying the flags reads and writes the chat's tool selection and
 /// models, rereading and retrying each once after another client's change.
@@ -41,6 +47,8 @@ pub(super) struct ChatFlags {
     /// them again when it is retried and finds nothing more to report, so the
     /// warnings wait here until the chat is shown.
     pub(super) held: Option<(SessionId, Vec<String>)>,
+    /// The text of every warning shown, so that each is shown once.
+    pub(super) reported: HashSet<String>,
 }
 
 /// The chat the flags apply to next.
@@ -49,6 +57,9 @@ pub(super) enum Target {
     /// The launch chat: the first chat the client shows, whichever it is,
     /// sub-agent chats included. It alone gets the name.
     Launch,
+    /// A chat the user chose to open after the launch chat. Only a root
+    /// chat gets the flags.
+    Chosen(SessionId),
 }
 
 /// How the flags apply to a bound chat.
@@ -70,19 +81,35 @@ impl ChatFlags {
         }
     }
 
-    /// The tool selection a chat this client creates gets in the command
-    /// that creates it, while the flags have yet to apply to the launch
-    /// chat.
+    /// The tool selection a chat this client creates for the launch or for
+    /// `/new` gets in the command that creates it.
     pub(super) fn creation_tools(&self) -> Option<ToolFlags> {
-        self.target
-            .is_some()
-            .then(|| self.setup.tools.clone())
-            .flatten()
+        self.setup.tools.clone()
     }
 
-    /// The client created the chat `id` with [`ChatFlags::creation_tools`].
+    /// The user chose to open the chat `id`: `/resume`, a picker choice, or
+    /// the chat `/fork`, `/clone` or `/import` made. Until the launch chat
+    /// is shown, the chosen chat is the launch chat.
+    pub(super) fn chosen(&mut self, id: SessionId) {
+        if self.target != Some(Target::Launch) {
+            self.target = Some(Target::Chosen(id));
+        }
+    }
+
+    /// The client created the chat `id` with [`ChatFlags::creation_tools`],
+    /// for the launch or for `/new`, and opens it.
     pub(super) fn created(&mut self, id: SessionId) {
         self.created = Some(id);
+        self.chosen(id);
+    }
+
+    /// The chat `from`, whose directory is gone, was replaced by the chat
+    /// `to` that the user's answer made in another directory, so the flags
+    /// meant for `from` apply to `to`.
+    pub(super) fn replaced(&mut self, from: SessionId, to: SessionId) {
+        if self.target == Some(Target::Chosen(from)) {
+            self.target = Some(Target::Chosen(to));
+        }
     }
 
     /// How the flags apply to the bound chat `session`, or `None` when they
@@ -90,6 +117,8 @@ impl ChatFlags {
     pub(super) fn application(&self, session: &Session) -> Option<Application> {
         let launch = match self.target? {
             Target::Launch => true,
+            Target::Chosen(id) if id == session.id && session.parent_id.is_none() => false,
+            Target::Chosen(_) => return None,
         };
         let origin = if self.created == Some(session.id) {
             ChatOrigin::Created
@@ -117,15 +146,18 @@ impl ChatFlags {
 
     /// The chat `session_id` is shown, so the flags are done with it, and
     /// with any chat they were meant for and that was not shown. Returns
-    /// the warnings to show after it.
+    /// the warnings to show after it, without those shown before.
     pub(super) fn shown(&mut self, session_id: SessionId) -> Vec<String> {
         self.target = None;
         self.created = None;
-        self.held
+        let mut warnings = self
+            .held
             .take()
             .filter(|(owner, _)| *owner == session_id)
             .map(|(_, warnings)| warnings)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        warnings.retain(|warning| self.reported.insert(warning.clone()));
+        warnings
     }
 }
 

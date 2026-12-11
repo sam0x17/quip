@@ -2051,6 +2051,22 @@ fn serve_imports(
                         ClientAction::ListExtensionCommands { .. } => Ok(
                             ServerResult::ExtensionCommands(ExtensionCommandList::default()),
                         ),
+                        // The imported chat keeps a saved selection.
+                        ClientAction::GetChatTools { session_id } => {
+                            let flags = if *session_id == imported.id {
+                                no_tools()
+                            } else {
+                                ToolFlags::default()
+                            };
+                            Ok(ServerResult::ChatTools(ChatToolsState {
+                                session_id: *session_id,
+                                record: ToolFlagRecord {
+                                    revision: u64::from(!flags.is_default()),
+                                    flags,
+                                },
+                                ancestors: Vec::new(),
+                            }))
+                        }
                         ClientAction::SessionTransfer(action) => {
                             staging = true;
                             Ok(ServerResult::SessionTransfer(Box::new(match &**action {
@@ -4501,8 +4517,12 @@ mod names;
 #[path = "network/patches_tests.rs"]
 mod patches;
 
-/// The chats a fake daemon serves while a missing directory is answered,
-/// and the refusals it gives the next commands, in order.
+#[path = "network/chat_flags_tests.rs"]
+mod chat_flags_tests;
+
+/// The chats a fake daemon serves while a missing directory is answered or
+/// the chat flags apply, and the refusals it gives the next commands, in
+/// order.
 #[derive(Default)]
 struct DirectoryDaemon {
     chats: Vec<(Session, Branch)>,
@@ -4517,6 +4537,12 @@ struct DirectoryDaemon {
     tools: Vec<(SessionId, ToolFlags)>,
     /// The refusal the next tool selection read gets.
     tools_refusal: Option<ProtocolError>,
+    /// Each chat model change, in order.
+    model_changes: Vec<(SessionId, ChatModelChange)>,
+    /// The refusal the next chat model change gets.
+    models_refusal: Option<ProtocolError>,
+    /// Each rename, in order.
+    renames: Vec<(SessionId, String)>,
 }
 
 type SharedDaemon = std::sync::Arc<std::sync::Mutex<DirectoryDaemon>>;
@@ -4575,6 +4601,41 @@ impl DirectoryDaemon {
             ClientAction::ReadBranch { .. } => Ok(ServerResult::Nodes(Vec::new())),
             ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
             ClientAction::GetQueuedInputs { .. } => Ok(ServerResult::QueuedInputs(Vec::new())),
+            ClientAction::GetSessionResources { .. } => {
+                Ok(ServerResult::SessionResources(Default::default()))
+            }
+            ClientAction::ListExtensionCommands { .. } => Ok(ServerResult::ExtensionCommands(
+                ExtensionCommandList::default(),
+            )),
+            ClientAction::GetSessionNode {
+                session_id,
+                node_id,
+            } => {
+                let (_, branch) = chat(&self.chats, *session_id).ok_or_else(missing)?;
+                Ok(ServerResult::SessionNode(Box::new(ConversationNode {
+                    id: *node_id,
+                    session_id: *session_id,
+                    branch_id: branch.id,
+                    parent: None,
+                    payload: NodePayload::Message(Message::text(Role::Assistant, "earlier")),
+                    created_at: 1,
+                })))
+            }
+            ClientAction::GetChatModels { session_id } => {
+                chat(&self.chats, *session_id).ok_or_else(missing)?;
+                Ok(ServerResult::ChatModels(launch_chat_models(*session_id, 1)))
+            }
+            ClientAction::SetChatModels(update) => {
+                if let Some(refusal) = self.models_refusal.take() {
+                    return Err(refusal);
+                }
+                self.model_changes
+                    .push((update.session_id, update.change.clone()));
+                Ok(ServerResult::ChatModels(launch_chat_models(
+                    update.session_id,
+                    2,
+                )))
+            }
             ClientAction::GetChatTools { session_id } => {
                 if let Some(refusal) = self.tools_refusal.take() {
                     return Err(refusal);
@@ -4673,7 +4734,31 @@ impl DirectoryDaemon {
                     let (session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;
                     return Ok(command_receipt(command, CommandResult::Session(session)));
                 }
-                let (id, branch_id, cwd, name, environment) = match &command.command {
+                if let Command::SetChatTools {
+                    session_id, flags, ..
+                } = &command.command
+                {
+                    chat(&self.chats, *session_id).ok_or_else(missing)?;
+                    self.tools.retain(|(id, _)| id != session_id);
+                    self.tools.push((*session_id, flags.clone()));
+                    return Ok(command_receipt(
+                        command,
+                        CommandResult::ChatTools(ToolFlagRecord {
+                            revision: 2,
+                            flags: flags.clone(),
+                        }),
+                    ));
+                }
+                if let Command::RenameSession {
+                    session_id, name, ..
+                } = &command.command
+                {
+                    let (mut session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;
+                    self.renames.push((*session_id, name.clone()));
+                    session.name = name.clone();
+                    return Ok(command_receipt(command, CommandResult::Session(session)));
+                }
+                let (id, branch_id, cwd, name, environment, tools) = match &command.command {
                     Command::ForkSession {
                         source_session_id,
                         id,
@@ -4684,12 +4769,19 @@ impl DirectoryDaemon {
                     } => {
                         let (source, _) =
                             chat(&self.chats, *source_session_id).ok_or_else(missing)?;
+                        // A fork keeps the source chat's own selection.
+                        let tools = self
+                            .tools
+                            .iter()
+                            .find(|(id, _)| id == source_session_id)
+                            .map(|(_, flags)| flags.clone());
                         (
                             *id,
                             *branch_id,
-                            cwd.clone().unwrap(),
+                            cwd.clone().unwrap_or(source.cwd),
                             source.name,
                             *environment,
+                            tools,
                         )
                     }
                     Command::CreateSession {
@@ -4698,13 +4790,24 @@ impl DirectoryDaemon {
                         cwd,
                         name,
                         environment,
+                        tools,
                         ..
-                    } => (*id, *branch_id, cwd.clone(), name.clone(), *environment),
+                    } => (
+                        *id,
+                        *branch_id,
+                        cwd.clone(),
+                        name.clone(),
+                        *environment,
+                        tools.clone(),
+                    ),
                     _ => return Err(missing()),
                 };
                 let (mut session, branch) = new_chat(id, branch_id, &cwd, &name);
                 session.environment = environment;
                 self.chats.push((session.clone(), branch));
+                if let Some(tools) = tools {
+                    self.tools.push((id, tools));
+                }
                 Ok(command_receipt(command, CommandResult::Session(session)))
             }
             _ => Err(missing()),
