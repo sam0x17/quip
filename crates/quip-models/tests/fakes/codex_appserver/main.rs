@@ -33,7 +33,10 @@
 //! records it in place of sending it upstream, and plays the scenario's
 //! response. Tool calls become `item/tool/call` requests that it holds
 //! until answered or interrupted; it counts the answers, and counts as
-//! executed by Codex every call that names no declared dynamic tool.
+//! executed by Codex every call that names no declared dynamic tool, which
+//! it answers itself, as Codex does. Like Codex, it samples again within the
+//! turn once every call has an output and none is held, or after a response
+//! that ends with `end_turn: false`.
 //! Notifications honour each connection's opt-outs by exact name.
 
 mod scenario;
@@ -988,6 +991,7 @@ fn sample(state: &mut State, thread_id: &str) {
                "input": input}),
     );
     let response = state.scenario.respond(number, &declared, state.next_turn);
+    let follow_up = response.follow_up;
     let mut calls = Vec::new();
     for output in response.outputs {
         match output {
@@ -1042,6 +1046,7 @@ fn sample(state: &mut State, thread_id: &str) {
         json!({"turnId": turn_id, "tokenUsage": {"total": usage, "last": usage}}),
     );
     let mut pending = Vec::new();
+    let mut answered = Vec::new();
     for call in calls {
         let namespace = call["namespace"].as_str().unwrap_or_default();
         let name = call["name"].as_str().unwrap_or_default();
@@ -1050,8 +1055,18 @@ fn sample(state: &mut State, thread_id: &str) {
             .iter()
             .any(|(known, tool)| known == namespace && tool == name);
         if !declared {
-            // Not a dynamic tool: Codex would handle the call itself.
+            // Not a dynamic tool: Codex handles the call itself, running a
+            // tool of its own or answering that the tool doesn't exist
+            // (`core/src/tools/registry.rs`), and records the output.
             state.bump("codex_tool_executions");
+            let output = if namespace.is_empty() {
+                format!("ran {name}")
+            } else {
+                format!("unsupported call: {namespace}.{name}")
+            };
+            answered.push(
+                json!({"type": "function_call_output", "call_id": call_id, "output": output}),
+            );
             continue;
         }
         let request = state.next_request;
@@ -1078,7 +1093,22 @@ fn sample(state: &mut State, thread_id: &str) {
         }
         pending.push((request, call_id));
     }
-    if pending.is_empty() {
+    for output in answered.iter().cloned() {
+        let output = normalize(state, output);
+        if let Some(thread) = state.threads.get_mut(thread_id) {
+            thread.history.push(output.clone());
+        }
+        state.notify_thread(
+            thread_id,
+            "rawResponseItem/completed",
+            json!({"turnId": turn_id, "item": output}),
+        );
+    }
+    if pending.is_empty() && (follow_up || !answered.is_empty()) {
+        // Codex samples again within the turn, asking no one: after
+        // `end_turn: false`, or once every call has its output.
+        sample(state, thread_id);
+    } else if pending.is_empty() {
         end_turn(state, thread_id, "completed");
     } else if let Some(turn) = state
         .threads

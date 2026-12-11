@@ -26,12 +26,26 @@
 //! `item/tool/call` request that follows is only the handle Codex waits on
 //! for the answer: the step holds it and never answers it (CP §7). Once the
 //! response is complete the step waits, at most [`SETTLE`], for a handle per
-//! call, or for `turn/completed` when there are no calls, then ends and
-//! releases the thread: its open turn is interrupted, which makes Codex
-//! settle the held calls itself without sampling again, and the thread is
-//! unsubscribed. A call outside the `quip` namespace means the purity
-//! controls failed; it reaches Quip's loop as an unknown tool and is counted
-//! ([`CodexPipeStream::foreign_calls`]).
+//! call to a tool Quip declared, or for `turn/completed` when there are no
+//! calls, then ends and releases the thread: its open turn is interrupted,
+//! which makes Codex settle the held calls itself without sampling again,
+//! and the thread is unsubscribed. A call outside the `quip` namespace means
+//! the purity controls failed; it reaches Quip's loop as an unknown tool and
+//! is counted ([`CodexPipeStream::foreign_calls`]). A `quip` call to a tool
+//! Quip never declared reaches the loop under its own name, which the loop
+//! answers as an unknown tool, and is counted too
+//! ([`CodexPipeStream::undeclared_calls`]). Codex sends no handle for either
+//! kind: it answers them itself and samples again unless another call is
+//! held, so a response whose calls are all of these kinds ends the step at
+//! once.
+//!
+//! **Requests Quip didn't ask for.** Codex samples again within the turn
+//! without asking Quip when a response ends with `end_turn: false` or is
+//! cut off, or after answering a call itself. Any sign of that on the step's
+//! turn once the response is complete, such as a delta, an output item that
+//! isn't one of Codex's records, another `rawResponse/completed` or a handle
+//! for a call the response didn't make, ends the step at once with the first
+//! response, and is recorded ([`CodexPipeStream::sampled_again`]).
 
 use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
@@ -45,7 +59,7 @@ use quip_codex_pipe::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     sync::Arc,
     time::Duration,
@@ -81,19 +95,36 @@ enum Kind {
 
 /// Maps one step's notifications onto Responses events (see the module
 /// table).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Adapter {
     next_index: u64,
     /// Output items by Codex's item id.
     by_id: HashMap<String, (u64, Kind)>,
     /// Items started by deltas whose raw item hasn't arrived, oldest first.
     open: VecDeque<(u64, Kind)>,
-    /// The call ids of the response's `quip` calls, in order.
+    /// The names of the tools Quip declared for the step.
+    declared: HashSet<String>,
+    /// The call ids of the response's `quip` calls to declared tools, in
+    /// order: the calls whose handles the step waits for.
     calls: Vec<String>,
     foreign: usize,
+    undeclared: usize,
 }
 
 impl Adapter {
+    /// An adapter for a step whose request declared the tools `declared`.
+    pub(crate) fn new(declared: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            next_index: 0,
+            by_id: HashMap::new(),
+            open: VecDeque::new(),
+            declared: declared.into_iter().collect(),
+            calls: Vec::new(),
+            foreign: 0,
+            undeclared: 0,
+        }
+    }
+
     fn index(&mut self) -> u64 {
         let index = self.next_index;
         self.next_index += 1;
@@ -166,9 +197,7 @@ impl Adapter {
             }
             "reasoning" => self.done(object, Kind::Reasoning),
             "function_call" => self.call(object),
-            // Codex's own records in the thread: a user or developer message
-            // (such as `<turn_aborted>`) and a cancelled call's output.
-            "message" | "function_call_output" => Vec::new(),
+            _ if is_codex_record(item) => Vec::new(),
             // Anything else goes to the mapper, which fails on a tool item
             // Quip never declared and counts the rest as unknown.
             _ => {
@@ -204,10 +233,13 @@ impl Adapter {
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
         let namespace = item.get("namespace").and_then(Value::as_str);
         let name = if namespace == Some(NAMESPACE) {
-            if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
+            let name = decode_name(name).into_owned();
+            if !self.declared.contains(&name) {
+                self.undeclared += 1;
+            } else if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
                 self.calls.push(call_id.to_owned());
             }
-            decode_name(name).into_owned()
+            name
         } else {
             self.foreign += 1;
             foreign_name(namespace, name)
@@ -233,6 +265,18 @@ impl Adapter {
             );
         }
         json!({"type": "response.completed", "response": response})
+    }
+}
+
+/// Whether a raw item is one of Codex's own records in the thread rather
+/// than model output: a user or developer message (such as `<turn_aborted>`)
+/// or a call's output, which Codex records for a call it cancelled or
+/// answered itself.
+fn is_codex_record(item: &Value) -> bool {
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call_output") => true,
+        Some("message") => item.get("role").and_then(Value::as_str) != Some("assistant"),
+        _ => false,
     }
 }
 
@@ -280,6 +324,7 @@ pub struct CodexPipeStream {
     event_count: usize,
     held: Vec<HeldCall>,
     echoes: usize,
+    sampled_again: bool,
 }
 
 impl fmt::Debug for CodexPipeStream {
@@ -295,6 +340,9 @@ impl fmt::Debug for CodexPipeStream {
 }
 
 impl CodexPipeStream {
+    /// The stream of the turn `turn_id` on `route`'s thread, for a request
+    /// that declared the tools `declared`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         connection: Arc<Connection>,
         route: ThreadEvents,
@@ -303,13 +351,14 @@ impl CodexPipeStream {
         limits: StreamLimits,
         queued: VecDeque<ThreadEvent>,
         echoes: usize,
+        declared: impl IntoIterator<Item = String>,
     ) -> Self {
         Self {
             _connection: connection,
             thread_id: route.thread_id().clone(),
             route: Some(route),
             turn_id,
-            adapter: Adapter::default(),
+            adapter: Adapter::new(declared),
             mapper,
             limits,
             events: VecDeque::new(),
@@ -321,6 +370,7 @@ impl CodexPipeStream {
             event_count: 0,
             held: Vec::new(),
             echoes,
+            sampled_again: false,
         }
     }
 
@@ -344,6 +394,21 @@ impl CodexPipeStream {
     /// that the purity controls failed (CP §7).
     pub fn foreign_calls(&self) -> usize {
         self.adapter.foreign
+    }
+
+    /// How many `quip` calls named a tool Quip didn't declare. Codex answers
+    /// those itself, and samples again unless another call is held.
+    pub fn undeclared_calls(&self) -> usize {
+        self.adapter.undeclared
+    }
+
+    /// Whether Codex was seen starting another model request on the step's
+    /// turn after the response completed: a request Quip didn't ask for,
+    /// whose output it discarded (CP §12.1's request-count invariant). The
+    /// step stops listening at the first sign, so this is only whether one
+    /// was seen.
+    pub fn sampled_again(&self) -> bool {
+        self.sampled_again
     }
 
     /// How many pre-flight echoes arrived (CP §12.1).
@@ -401,11 +466,14 @@ impl CodexPipeStream {
         self.failure = Some(error);
     }
 
-    /// Ends the step with `response` and releases the thread.
+    /// Ends the step with `response` and releases the thread. Only the
+    /// handles of the response's own calls stay held.
     fn finish(&mut self, response: AssistantResponse) {
         self.route = None;
         self.queued.clear();
         self.state = State::Done;
+        let calls = &self.adapter.calls;
+        self.held.retain(|held| calls.contains(&held.call_id));
         self.result = Some(response);
     }
 
@@ -483,8 +551,17 @@ impl CodexPipeStream {
     }
 
     fn hold(&mut self, call: HandleCall) {
-        if call.turn_id != self.turn_id || self.held.iter().any(|held| held.call_id == call.call_id)
+        if call.turn_id != self.turn_id {
+            return;
+        }
+        if matches!(self.state, State::Settling { .. })
+            && !self.adapter.calls.contains(&call.call_id)
         {
+            // A call the complete response didn't make: another response's.
+            self.extra_request();
+            return;
+        }
+        if self.held.iter().any(|held| held.call_id == call.call_id) {
             return;
         }
         self.held.push(HeldCall {
@@ -495,15 +572,21 @@ impl CodexPipeStream {
         self.settle_if_ready();
     }
 
+    /// Whether a notification for `turn_id` is the step's; an echo is
+    /// counted instead.
     fn ours(&mut self, turn_id: &TurnId) -> bool {
         if turn_id.as_str() == ECHO_TURN {
             self.echoes += 1;
             return false;
         }
-        *turn_id == self.turn_id && matches!(self.state, State::Streaming)
+        *turn_id == self.turn_id
     }
 
     fn notification(&mut self, note: ThreadNotification) {
+        if matches!(self.state, State::Settling { .. }) {
+            self.settling(note);
+            return;
+        }
         let events = match note {
             ThreadNotification::AgentMessageDelta {
                 turn_id,
@@ -543,34 +626,24 @@ impl CodexPipeStream {
                 error,
                 will_retry,
             } if turn_id == self.turn_id && !will_retry => {
-                if matches!(self.state, State::Streaming) {
-                    let started = self.mapper.has_output();
-                    self.fail(turn_error(&error, started));
-                }
+                let started = self.mapper.has_output();
+                self.fail(turn_error(&error, started));
                 return;
             }
             ThreadNotification::McpServerStartup { .. } => {
-                if matches!(self.state, State::Streaming) {
-                    self.fail(purity("an MCP server started for the thread"));
-                }
+                self.fail(purity("an MCP server started for the thread"));
                 return;
             }
             ThreadNotification::ThreadClosed => {
-                if matches!(self.state, State::Settling { .. }) {
-                    self.settle_now();
-                } else {
-                    let started = self.mapper.has_output();
-                    self.fail(closed(started));
-                }
+                let started = self.mapper.has_output();
+                self.fail(closed(started));
                 return;
             }
             ThreadNotification::Malformed { method } => {
-                if matches!(self.state, State::Streaming) {
-                    self.fail(ModelError::new(
-                        ErrorKind::Protocol,
-                        format!("Codex sent a {method} notification that didn't parse"),
-                    ));
-                }
+                self.fail(ModelError::new(
+                    ErrorKind::Protocol,
+                    format!("Codex sent a {method} notification that didn't parse"),
+                ));
                 return;
             }
             // Another turn's events, the echoes, retried errors (C2 decides
@@ -584,7 +657,7 @@ impl CodexPipeStream {
                 return;
             }
         }
-        if self.mapper.is_complete() && matches!(self.state, State::Streaming) {
+        if self.mapper.is_complete() {
             match self.mapper.finish() {
                 Ok(response) => {
                     self.state = State::Settling {
@@ -598,6 +671,45 @@ impl CodexPipeStream {
         }
     }
 
+    /// A notification once the response is complete. The turn's end, its
+    /// final error or the thread's end settles the step; any sign that
+    /// Codex sampled again on the turn settles it too, and is recorded.
+    fn settling(&mut self, note: ThreadNotification) {
+        let again = match note {
+            ThreadNotification::AgentMessageDelta { turn_id, .. }
+            | ThreadNotification::ReasoningSummaryDelta { turn_id, .. }
+            | ThreadNotification::ReasoningTextDelta { turn_id, .. }
+            | ThreadNotification::RawResponseCompleted { turn_id, .. } => self.ours(&turn_id),
+            ThreadNotification::RawItemCompleted { turn_id, item } => {
+                self.ours(&turn_id) && !is_codex_record(&item)
+            }
+            ThreadNotification::TurnCompleted { turn_id, .. }
+            | ThreadNotification::Error {
+                turn_id,
+                will_retry: false,
+                ..
+            } if turn_id == self.turn_id => {
+                self.settle_now();
+                return;
+            }
+            ThreadNotification::ThreadClosed => {
+                self.settle_now();
+                return;
+            }
+            _ => false,
+        };
+        if again {
+            self.extra_request();
+        }
+    }
+
+    /// Records that Codex sampled again on the turn, and ends the step with
+    /// the complete response.
+    fn extra_request(&mut self) {
+        self.sampled_again = true;
+        self.settle_now();
+    }
+
     fn map(&mut self, event: &Value) -> Result<()> {
         let events = self.mapper.on_event(event)?;
         self.events.extend(events);
@@ -605,13 +717,6 @@ impl CodexPipeStream {
     }
 
     fn turn_completed(&mut self, status: TurnStatus, error: Option<TurnError>) {
-        if matches!(self.state, State::Settling { .. }) {
-            self.settle_now();
-            return;
-        }
-        if !matches!(self.state, State::Streaming) {
-            return;
-        }
         let started = self.mapper.has_output();
         let failure = match (status, error) {
             (_, Some(error)) => turn_error(&error, started),
@@ -628,8 +733,9 @@ impl CodexPipeStream {
         self.fail(failure);
     }
 
-    /// Ends a complete step once every `quip` call has its handle, or, with
-    /// no calls, once the turn completed.
+    /// Ends a complete step once every call to a declared tool has its
+    /// handle: at once when the response's calls are all foreign or
+    /// undeclared. Without calls, the turn's end settles it.
     fn settle_if_ready(&mut self) {
         let State::Settling { response, .. } = &self.state else {
             return;
@@ -729,6 +835,10 @@ mod tests {
         )
     }
 
+    fn adapter(declared: &[&str]) -> Adapter {
+        Adapter::new(declared.iter().map(|name| (*name).to_owned()))
+    }
+
     fn run(mapper: &mut EventMapper, events: Vec<Value>) -> Vec<ModelEvent> {
         let mut out = Vec::new();
         for event in events {
@@ -739,7 +849,7 @@ mod tests {
 
     #[test]
     fn deltas_and_raw_items_assemble_the_response_in_order() {
-        let mut adapter = Adapter::default();
+        let mut adapter = adapter(&["read", "mcp__docs__search"]);
         let mut mapper = mapper();
         let mut events = Vec::new();
         let mut feed = |mapped: Vec<Value>, mapper: &mut EventMapper| {
@@ -845,7 +955,7 @@ mod tests {
 
     #[test]
     fn a_raw_item_without_its_deltas_id_takes_the_oldest_open_item() {
-        let mut adapter = Adapter::default();
+        let mut adapter = adapter(&["read"]);
         let mut mapper = mapper();
         let mut events = adapter.agent_delta("delta-id", "Hello");
         events.extend(adapter.raw_item(&json!({
@@ -861,7 +971,7 @@ mod tests {
 
     #[test]
     fn a_message_without_deltas_takes_its_text_from_the_raw_item() {
-        let mut adapter = Adapter::default();
+        let mut adapter = adapter(&["read"]);
         let mut mapper = mapper();
         let mut events = adapter.reasoning_delta("rs_1", "raw thought");
         events.extend(adapter.raw_item(&json!({
@@ -879,7 +989,7 @@ mod tests {
 
     #[test]
     fn calls_outside_the_quip_namespace_are_unknown_tools() {
-        let mut adapter = Adapter::default();
+        let mut adapter = adapter(&["read"]);
         let mut mapper = mapper();
         let mut events = adapter.raw_item(&json!({
             "type": "function_call", "name": "shell", "arguments": "{}", "call_id": "call_x",
@@ -906,9 +1016,60 @@ mod tests {
         );
     }
 
+    /// Codex answers a `quip` call to a tool Quip never declared itself and
+    /// sends no handle for it, so the step doesn't wait for one. The loop
+    /// gets the call under its own name and answers it as an unknown tool.
+    #[test]
+    fn quip_calls_to_undeclared_tools_are_counted_and_not_awaited() {
+        let mut adapter = adapter(&["read"]);
+        let mut mapper = mapper();
+        let mut events = Vec::new();
+        for (call, name) in [
+            ("call_1", "read"),
+            ("call_2", "nope"),
+            ("call_3", "mcp-x__y"),
+        ] {
+            events.extend(adapter.raw_item(&json!({
+                "type": "function_call", "name": name, "namespace": "quip",
+                "arguments": "{}", "call_id": call,
+            })));
+        }
+        events.push(Adapter::completed(None));
+        run(&mut mapper, events);
+        let response = mapper.finish().unwrap();
+        assert_eq!(adapter.calls, ["call_1"]);
+        assert_eq!(adapter.undeclared, 2);
+        assert_eq!(adapter.foreign, 0);
+        let names: Vec<_> = response
+            .tool_calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect();
+        assert_eq!(names, ["read", "nope", "mcp__x__y"]);
+    }
+
+    #[test]
+    fn codex_records_are_not_model_output() {
+        for (item, record) in [
+            (
+                json!({"type": "function_call_output", "call_id": "c"}),
+                true,
+            ),
+            (json!({"type": "message", "role": "user"}), true),
+            (json!({"type": "message", "role": "developer"}), true),
+            (json!({"type": "message"}), true),
+            (json!({"type": "message", "role": "assistant"}), false),
+            (json!({"type": "reasoning"}), false),
+            (json!({"type": "function_call"}), false),
+            (json!({"type": "compaction"}), false),
+        ] {
+            assert_eq!(is_codex_record(&item), record, "{item}");
+        }
+    }
+
     #[test]
     fn a_tool_item_quip_never_declared_fails_the_stream() {
-        let mut adapter = Adapter::default();
+        let mut adapter = adapter(&["read"]);
         let mut mapper = mapper();
         let events = adapter.raw_item(&json!({"type": "local_shell_call", "call_id": "x"}));
         let error = mapper.on_event(&events[0]).unwrap_err();

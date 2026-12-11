@@ -312,6 +312,7 @@ impl CodexPipeProvider {
             return Err(unlisted(&self.settings.model));
         }
         let mut projected = self.project(&request)?;
+        let declared: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
         if projected.items.len() > MAX_INPUT_ITEMS {
             return Err(ModelError {
                 provider_code: Some("too_many_input_items".into()),
@@ -395,6 +396,7 @@ impl CodexPipeProvider {
             self.settings.limits.clone(),
             queued,
             echoes,
+            declared,
         ))
     }
 }

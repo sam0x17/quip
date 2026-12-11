@@ -14,7 +14,7 @@ use quip_models::{
     ModelProvider, RequestMessage, ToolCall,
     wire::codex_pipe::{
         CHUNK_BYTES, CodexPipe, CodexPipeProvider, CodexPipeSettings, CodexPipeStream,
-        INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, PURITY, PureCatalog, foreign_name,
+        INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, PURITY, PureCatalog, SETTLE, foreign_name,
     },
 };
 use quip_types::{SealFamily, SealKind, ToolDefinition};
@@ -273,6 +273,7 @@ async fn a_text_step_streams_and_completes_on_one_connection() {
     // injected item.
     assert_eq!(stream.echoes(), 3);
     assert!(stream.held_calls().is_empty());
+    assert!(!stream.sampled_again());
     let thread = stream.thread_id().clone();
     let response = stream.into_result().unwrap();
     assert_eq!(response.text, "Hello from Codex.");
@@ -350,6 +351,8 @@ async fn parallel_tool_calls_are_held_and_never_answered() {
         .collect();
     assert_eq!(held, ["call_1_1", "call_1_2"]);
     assert_eq!(stream.foreign_calls(), 0);
+    assert_eq!(stream.undeclared_calls(), 0);
+    assert!(!stream.sampled_again());
     let turn = stream.turn_id().clone();
     let thread = stream.thread_id().clone();
     let response = stream.into_result().unwrap();
@@ -672,6 +675,100 @@ async fn a_call_outside_quips_namespace_reaches_the_loop_as_unknown() {
     assert_eq!(record["codex_tool_executions"], 1);
     assert_eq!(record["violations"], json!([]));
     assert_eq!(len(&record, "tool_requests"), 0);
+    // Codex samples again with the call's output; the step had already
+    // ended, at the first response.
+    assert_eq!(len(&record, "requests"), 2);
+}
+
+/// Codex answers a `quip` call to a tool Quip never declared itself, sends
+/// no handle for it, and samples again at once. The step doesn't wait for a
+/// handle: it ends as soon as the response completes, and the loop answers
+/// the call as an unknown tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_to_an_undeclared_tool_ends_the_step_at_once() {
+    let mut fake = Fake::start("undeclared_tool");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let started = Instant::now();
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert!(started.elapsed() < SETTLE, "{:?}", started.elapsed());
+    assert_eq!(error, None);
+    assert_eq!(stream.undeclared_calls(), 1);
+    assert_eq!(stream.foreign_calls(), 0);
+    assert!(stream.held_calls().is_empty());
+    let response = stream.into_result().unwrap();
+    let names: Vec<&str> = response
+        .tool_calls
+        .iter()
+        .map(|call| call.name.as_str())
+        .collect();
+    assert_eq!(names, ["nope"]);
+    let record = fake.released(1).await;
+    assert_eq!(record["violations"], json!([]));
+    assert_eq!(len(&record, "tool_requests"), 0);
+    assert_eq!(record["tool_answers"], json!([]));
+    // Codex's own follow-up went out before the release could stop it.
+    let requests = record["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    let last = requests[1]["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["output"], "unsupported call: quip.nope");
+}
+
+/// With a declared call held, Codex waits for it after answering the
+/// undeclared one itself; the step waits for the declared call's handle
+/// only, and nothing more is sampled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mixed_response_holds_only_the_declared_call() {
+    let mut fake = Fake::start("mixed_undeclared_tool");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let started = Instant::now();
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert!(started.elapsed() < SETTLE, "{:?}", started.elapsed());
+    assert_eq!(error, None);
+    let held: Vec<&str> = stream
+        .held_calls()
+        .iter()
+        .map(|call| call.call_id.as_str())
+        .collect();
+    assert_eq!(held, ["call_1_1"]);
+    assert_eq!(stream.undeclared_calls(), 1);
+    assert!(!stream.sampled_again());
+    let response = stream.into_result().unwrap();
+    let names: Vec<&str> = response
+        .tool_calls
+        .iter()
+        .map(|call| call.name.as_str())
+        .collect();
+    assert_eq!(names, ["read", "nope"]);
+    let record = fake
+        .record_when(|record| len(record, "interrupts") == 1 && len(record, "loaded_threads") == 0)
+        .await;
+    assert_eq!(record["violations"], json!([]));
+    assert_eq!(record["tool_answers"], json!([]));
+    assert_eq!(len(&record, "requests"), 1);
+}
+
+/// A response that ends with `end_turn: false` makes Codex sample again
+/// within the turn without asking Quip. The step ends at the first sign of
+/// it, with the first response, and records it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_codex_makes_on_its_own_ends_the_step_and_is_recorded() {
+    let mut fake = Fake::start("follow_up");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let started = Instant::now();
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert!(started.elapsed() < SETTLE, "{:?}", started.elapsed());
+    assert_eq!(error, None);
+    assert_eq!(texts(&events), ["First answer."]);
+    assert!(stream.sampled_again());
+    let response = stream.into_result().unwrap();
+    assert_eq!(response.text, "First answer.");
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    let record = fake.released(1).await;
+    no_violations(&record);
+    assert_eq!(len(&record, "requests"), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -13,8 +13,18 @@ pub enum Scenario {
     /// Reasoning, text and two parallel calls to the first two declared
     /// tools; after their answers, a text answer.
     ToolCalls,
-    /// A call to a tool of Codex's own, which Codex executes itself.
+    /// A call to a tool of Codex's own, which Codex executes itself before
+    /// sampling again.
     CodexTool,
+    /// A `quip` call to a tool the thread didn't declare, which Codex
+    /// answers itself before sampling again.
+    UndeclaredTool,
+    /// A call to the first declared tool and a `quip` call to an undeclared
+    /// one: Codex answers the second itself and waits for the first.
+    MixedUndeclaredTool,
+    /// A text answer that ends with `end_turn: false`, so Codex samples
+    /// again within the turn without asking anyone.
+    FollowUp,
     /// `thread/start` answers with a writable sandbox.
     ThreadStartDrift,
     /// An MCP server reports starting for the thread right after
@@ -29,6 +39,9 @@ impl Scenario {
             "reasoning" => Self::Reasoning,
             "tool_calls" => Self::ToolCalls,
             "codex_tool" => Self::CodexTool,
+            "undeclared_tool" => Self::UndeclaredTool,
+            "mixed_undeclared_tool" => Self::MixedUndeclaredTool,
+            "follow_up" => Self::FollowUp,
             "thread_start_drift" => Self::ThreadStartDrift,
             "mcp_startup_status" => Self::McpStartupStatus,
             _ => return None,
@@ -97,6 +110,29 @@ impl Scenario {
                     "arguments": json!({"command": ["true"]}).to_string(),
                 })));
             }
+            (Self::UndeclaredTool | Self::MixedUndeclaredTool, 0) => {
+                if self == Self::MixedUndeclaredTool
+                    && let Some((namespace, name)) = declared.first()
+                {
+                    response.outputs.push(Output::Item(json!({
+                        "type": "function_call", "id": format!("fc_fake_{tag}_1"),
+                        "call_id": format!("call_{tag}_1"), "name": name,
+                        "namespace": namespace, "arguments": json!({"n": 1}).to_string(),
+                    })));
+                }
+                response.outputs.push(Output::Item(json!({
+                    "type": "function_call", "id": format!("fc_fake_{tag}_nope"),
+                    "call_id": format!("call_{tag}_nope"), "name": "nope",
+                    "namespace": "quip", "arguments": "{}",
+                })));
+            }
+            (Self::FollowUp, 0) => {
+                response.text(&format!("msg_fake_{tag}"), &["First answer."]);
+                response.follow_up = true;
+            }
+            (Self::FollowUp, _) => {
+                response.text(&format!("msg_fake_{tag}_{number}"), &["Unasked."]);
+            }
             _ => response.text(
                 &format!("msg_fake_{tag}_{number}"),
                 &["Hello", " from Codex."],
@@ -110,12 +146,15 @@ impl Scenario {
 pub struct Response {
     pub outputs: Vec<Output>,
     pub usage: Value,
+    /// `end_turn: false`: Codex samples again once the response completes.
+    pub follow_up: bool,
 }
 
 impl Default for Response {
     fn default() -> Self {
         Self {
             outputs: Vec::new(),
+            follow_up: false,
             usage: json!({"totalTokens": 140, "inputTokens": 120, "cachedInputTokens": 64,
                           "outputTokens": 20, "reasoningOutputTokens": 5}),
         }
