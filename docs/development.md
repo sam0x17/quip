@@ -451,9 +451,9 @@ the run or the file was edited since the terminal started or last ran
 Opening the panel keeps the theme shown rather than previewing the file's, so
 it never undoes `--use-theme` or applies a hand edit by itself. Saving a theme
 chosen in the submenu, even the saved one, applies it and ends `--use-theme`,
-as in the reference agent. The read-only **Keybindings** row reads `defaults`:
-key handling does not read a keybinding file yet, and the row will name the
-file in use and how many issues it has once it does.
+as in the reference agent. The read-only **Keybindings** row reads `defaults`
+for now, even when the terminal loaded a keybinding file; a later batch will
+make it name the file in use and how many issues it has.
 
 The panel also lists the settings that new turns and goal recovery read.
 **Context policy** shows `automatic compaction` or `compaction off` and opens a
