@@ -65,6 +65,8 @@ fn worker(paths: RuntimePaths) -> Worker {
         unread_images: Default::default(),
         clipboard: Default::default(),
         extensions: Default::default(),
+        mcp: Default::default(),
+        resources: Default::default(),
         viewing_older: false,
         staged_import: None,
         tool_summaries: Default::default(),
@@ -431,7 +433,12 @@ async fn reply_to_template(
     body: &str,
 ) {
     let request = read_request(stream).await;
-    let ClientAction::ExpandPromptTemplate { session_id, input } = &request.action else {
+    let ClientAction::ExpandPromptTemplate {
+        session_id,
+        input,
+        templates_only: false,
+    } = &request.action
+    else {
         panic!("expected a template expansion");
     };
     assert_eq!(*session_id, session);
@@ -932,7 +939,9 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             drop(stream);
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
-            for step in 0..7 {
+            // The inventory is read on its own connection, which this
+            // fixture never answers.
+            for step in 0..6 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action, step) {
                     (ClientAction::BindSession { .. }, 0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
@@ -953,8 +962,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         context_hint: String::new(),
                         default_thinking: None,
                     }),
-                    (ClientAction::GetSessionResources { .. }, 5) => ServerResult::SessionResources(Default::default()),
-                    (ClientAction::GetQueuedInputs { .. }, 6) => ServerResult::QueuedInputs(Vec::new()),
+                    (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
                 };
                 reply(&mut stream, &request, result).await;
@@ -1700,6 +1708,795 @@ async fn extension_commands_bind_their_own_connection_and_refuse_a_changed_chat(
     .unwrap();
 }
 
+/// Each request a fake daemon received, by the connection it came on, the
+/// first accepted being 0.
+type Seen = mpsc::UnboundedReceiver<(usize, ClientAction)>;
+
+/// How long [`serve_slow_inventory`] takes for a chat's inventory and
+/// reload: past the worker's two-second request cycle.
+const SLOW: Duration = Duration::from_millis(2500);
+
+/// A daemon that answers a chat's inventory and reload after `delay`, and
+/// lists the chat's extension commands at once. Like the real daemon with
+/// an idle ephemeral chat, it binds the chat only on the first connection,
+/// which opened it.
+fn serve_slow_inventory(
+    listener: UnixListener,
+    session: &Session,
+    ephemeral: bool,
+    inventory: &ResourceInventory,
+) -> (tokio::task::JoinHandle<()>, Seen) {
+    serve_resources(listener, session, ephemeral, inventory, SLOW)
+}
+
+fn serve_resources(
+    listener: UnixListener,
+    session: &Session,
+    ephemeral: bool,
+    inventory: &ResourceInventory,
+    delay: Duration,
+) -> (tokio::task::JoinHandle<()>, Seen) {
+    serve_answers(
+        listener,
+        session,
+        inventory,
+        Answers {
+            ephemeral,
+            read_delay: delay,
+            reload_delay: delay,
+            ..Answers::default()
+        },
+    )
+}
+
+/// How [`serve_answers`] answers.
+#[derive(Clone, Default)]
+struct Answers {
+    ephemeral: bool,
+    /// Whether a connection other than the first may bind the chat, as the
+    /// daemon lets one while an ephemeral chat runs a turn.
+    bind_any: bool,
+    bind_delay: Duration,
+    read_delay: Duration,
+    reload_delay: Duration,
+    /// The daemon's refusal of a reload, if it refuses.
+    reload_refusal: Option<ProtocolError>,
+}
+
+fn serve_answers(
+    listener: UnixListener,
+    session: &Session,
+    inventory: &ResourceInventory,
+    answers: Answers,
+) -> (tokio::task::JoinHandle<()>, Seen) {
+    let (seen, requests) = mpsc::unbounded_channel();
+    let (session, inventory) = (session.clone(), inventory.clone());
+    let id = session.id;
+    let server = tokio::spawn(async move {
+        for connection in 0usize..16 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (session, inventory, seen, answers) = (
+                session.clone(),
+                inventory.clone(),
+                seen.clone(),
+                answers.clone(),
+            );
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                    let _ = seen.send((connection, request.action.clone()));
+                    let result = match &request.action {
+                        ClientAction::BindSession { session_id }
+                            if *session_id == id && (connection == 0 || answers.bind_any) =>
+                        {
+                            tokio::time::sleep(answers.bind_delay).await;
+                            Ok(ServerResult::BoundSession {
+                                session: session.clone(),
+                                ephemeral: answers.ephemeral,
+                            })
+                        }
+                        ClientAction::BindSession { session_id } => Err(ProtocolError::new(
+                            ErrorCode::NotFound,
+                            format!("session {session_id} was not found"),
+                        )),
+                        ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
+                        ClientAction::GetSessionResources { session_id } if *session_id == id => {
+                            tokio::time::sleep(answers.read_delay).await;
+                            Ok(ServerResult::SessionResources(inventory.clone()))
+                        }
+                        ClientAction::ReloadSessionResources { session_id }
+                            if *session_id == id =>
+                        {
+                            tokio::time::sleep(answers.reload_delay).await;
+                            match &answers.reload_refusal {
+                                Some(refusal) => Err(refusal.clone()),
+                                None => {
+                                    Ok(ServerResult::ResourcesReloaded(Box::new(ResourceReload {
+                                        inventory: inventory.clone(),
+                                        mcp: McpReload::Restarted,
+                                        settings: Default::default(),
+                                    })))
+                                }
+                            }
+                        }
+                        ClientAction::ListExtensionCommands {
+                            session_id,
+                            reload: true,
+                        } if *session_id == id => Ok(ServerResult::ExtensionCommands(
+                            ExtensionCommandList::default(),
+                        )),
+                        other => panic!("unexpected request {other:?}"),
+                    };
+                    let response = ServerResponse {
+                        version: PROTOCOL_VERSION,
+                        request_id: request.request_id,
+                        result,
+                    };
+                    let mut bytes = serde_json::to_vec(&response).unwrap();
+                    bytes.push(b'\n');
+                    // A replaced read has closed its connection.
+                    let _ = stream.get_mut().write_all(&bytes).await;
+                }
+            });
+        }
+    });
+    (server, requests)
+}
+
+fn drain_requests(requests: &mut Seen) -> Vec<(usize, ClientAction)> {
+    let mut seen = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        seen.push(request);
+    }
+    seen
+}
+
+#[tokio::test]
+async fn a_slow_inventory_arrives_on_its_own_connection_while_the_worker_keeps_answering() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_slow_inventory(listener, &session, false, &inventory);
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(matches!(worker.ask(active_run.clone()).await, Ok(ServerResult::ActiveRun(None))));
+
+        // A newer read replaces an older one, also while a chat command
+        // waits for its receipt.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        let started = Instant::now();
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        // The worker keeps answering while the inventory is read.
+        assert!(matches!(worker.ask(active_run.clone()).await, Ok(ServerResult::ActiveRun(None))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Resources { session_id, inventory: received })
+                if session_id == id && received == inventory
+        ));
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert!(worker.ask(active_run).await.is_ok());
+        // Nothing else arrives from the replaced read.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err());
+        server.abort();
+
+        let seen = drain_requests(&mut requests);
+        let worker_requests: Vec<_> = seen.iter().filter(|(connection, _)| *connection == 0).collect();
+        assert_eq!(worker_requests.len(), 3, "{seen:?}");
+        assert!(worker_requests.iter().all(
+            |(_, action)| matches!(action, ClientAction::GetActiveRun { session_id } if *session_id == id)
+        ));
+        // Each read asked on a connection of its own, without binding.
+        let reads: Vec<_> = seen.iter().filter(|(connection, _)| *connection > 0).collect();
+        assert!(!reads.is_empty());
+        assert!(reads.iter().all(
+            |(_, action)| matches!(action, ClientAction::GetSessionResources { session_id } if *session_id == id)
+        ), "{seen:?}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_ephemeral_inventory_arrives_on_the_connection_that_keeps_the_chat_bound() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_slow_inventory(listener, &session, true, &inventory);
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(matches!(
+            worker.ask(active_run.clone()).await,
+            Ok(ServerResult::ActiveRun(None))
+        ));
+
+        // The read waits past the worker's usual two seconds without
+        // dropping the connection that keeps the chat.
+        let started = Instant::now();
+        worker.read_resources(id).await;
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::Resources { session_id, inventory: received })
+                if session_id == id && received == inventory
+        ));
+        assert!(matches!(
+            worker.ask(active_run).await,
+            Ok(ServerResult::ActiveRun(None))
+        ));
+        server.abort();
+
+        // One connection, bound once, carried everything.
+        let seen = drain_requests(&mut requests);
+        let actions: Vec<_> = seen
+            .iter()
+            .map(|(connection, action)| {
+                assert_eq!(*connection, 0, "{seen:?}");
+                action
+            })
+            .collect();
+        assert!(
+            matches!(
+                actions[..],
+                [
+                    ClientAction::BindSession { session_id: bound },
+                    ClientAction::GetActiveRun { .. },
+                    ClientAction::GetSessionResources { session_id: read },
+                    ClientAction::GetActiveRun { .. },
+                ] if *bound == id && *read == id
+            ),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// The next update other than an extension command list, which a reload
+/// also asks for.
+async fn next_resource_update(rx: &mut mpsc::Receiver<Update>) -> Update {
+    loop {
+        match rx.recv().await {
+            Some(Update::ExtensionCommands { .. }) => {}
+            Some(update) => return update,
+            None => panic!("the worker stopped"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reload_runs_on_its_own_connection_while_the_worker_keeps_answering() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_slow_inventory(listener, &session, false, &inventory);
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(matches!(
+            worker.ask(active_run.clone()).await,
+            Ok(ServerResult::ActiveRun(None))
+        ));
+
+        // It does not wait for a chat command's receipt.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        let started = Instant::now();
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            worker.ask(active_run.clone()).await,
+            Ok(ServerResult::ActiveRun(None))
+        ));
+        // The extensions are listed again with a restart.
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommands { session_id, result: Ok(_) }) if session_id == id
+        ));
+        let Some(Update::Reloaded {
+            session_id,
+            result: Ok(reload),
+        }) = rx.recv().await
+        else {
+            panic!("expected the reload's answer");
+        };
+        assert_eq!(session_id, id);
+        assert_eq!(
+            reload,
+            ResourceReload {
+                inventory: inventory.clone(),
+                mcp: McpReload::Restarted,
+                settings: Default::default(),
+            }
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err());
+        assert!(worker.ask(active_run).await.is_ok());
+        server.abort();
+
+        let seen = drain_requests(&mut requests);
+        assert!(
+            seen.iter()
+                .filter(|(connection, _)| *connection == 0)
+                .all(|(_, action)| matches!(action, ClientAction::GetActiveRun { .. })),
+            "{seen:?}"
+        );
+        // The reload and the listing each asked on a connection of their
+        // own, without binding.
+        let side: Vec<_> = seen
+            .iter()
+            .filter(|(connection, _)| *connection > 0)
+            .map(|(_, action)| action)
+            .collect();
+        assert!(side.iter().any(|action| matches!(
+            action,
+            ClientAction::ReloadSessionResources { session_id } if *session_id == id
+        )));
+        assert!(side.iter().any(|action| matches!(
+            action,
+            ClientAction::ListExtensionCommands { session_id, reload: true } if *session_id == id
+        )));
+        assert!(
+            side.iter()
+                .all(|action| !matches!(action, ClientAction::BindSession { .. })),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reload_that_times_out_fails_and_leaves_the_worker_connection_open() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (server, mut requests) = serve_resources(
+            listener,
+            &session,
+            false,
+            &ResourceInventory::default(),
+            Duration::from_secs(3600),
+        );
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.resources.set_timeout(Duration::from_millis(300));
+        worker.attached = Some(session.clone());
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(worker.ask(active_run.clone()).await.is_ok());
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Err(message) }
+                if session_id == id && message == resources::RELOAD_TIMED_OUT
+        ));
+        assert_eq!(
+            resources::RELOAD_TIMED_OUT,
+            "the daemon did not answer within 30 seconds"
+        );
+        // The worker's connection, which would keep an ephemeral chat, was
+        // never used for it and still answers.
+        assert!(worker.ask(active_run).await.is_ok());
+        server.abort();
+        let seen = drain_requests(&mut requests);
+        let worker_requests: Vec<_> = seen
+            .iter()
+            .filter(|(connection, _)| *connection == 0)
+            .collect();
+        assert_eq!(worker_requests.len(), 2, "{seen:?}");
+    })
+    .await
+    .unwrap();
+}
+
+/// A worker attached to `session`, which is persistent until a test says
+/// otherwise, and the updates it sends.
+fn resource_worker(paths: RuntimePaths, session: &Session) -> (Worker, mpsc::Receiver<Update>) {
+    let mut worker = worker(paths);
+    let (updates, rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(session.clone());
+    (worker, rx)
+}
+
+#[tokio::test]
+async fn a_read_that_a_failed_reload_overtook_still_arrives() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, _requests) = serve_answers(
+            listener,
+            &session,
+            &inventory,
+            Answers {
+                read_delay: Duration::from_millis(400),
+                reload_refusal: Some(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "busy: the daemon is stopping",
+                )),
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        // As when /reload follows the read at attach, or the one after a
+        // /settings save.
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Err(message) }
+                if session_id == id && message == "the daemon is stopping"
+        ));
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Resources { session_id, inventory: received }
+                if session_id == id && received == inventory
+        ));
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// Reads and then reloads a persistent chat's resources with a daemon that
+/// answers the read after `read` and the reload after `reload`, and names
+/// the read's and the reload's updates in the order they arrived.
+async fn read_then_reload(read: Duration, reload: Duration) -> Vec<&'static str> {
+    let (_directory, paths, listener) = fixture();
+    let (session, _) = session();
+    let id = session.id;
+    let (server, _requests) = serve_answers(
+        listener,
+        &session,
+        &ResourceInventory::default(),
+        Answers {
+            read_delay: read,
+            reload_delay: reload,
+            ..Answers::default()
+        },
+    );
+    let (mut worker, mut rx) = resource_worker(paths, &session);
+    worker.handle(Action::ReadResources(id)).await.unwrap();
+    worker.handle(Action::Reload(id)).await.unwrap();
+    tokio::time::sleep(read.max(reload) + Duration::from_millis(400)).await;
+    server.abort();
+    let mut updates = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        updates.push(match update {
+            Update::ExtensionCommands { .. } => continue,
+            Update::Resources { session_id, .. } if session_id == id => "inventory",
+            Update::Reloaded {
+                session_id,
+                result: Ok(_),
+            } if session_id == id => "reloaded",
+            _ => "other",
+        });
+    }
+    updates
+}
+
+#[tokio::test]
+async fn a_read_never_replaces_the_inventory_of_a_reload_that_overtook_it() {
+    assert_eq!(
+        read_then_reload(Duration::from_millis(600), Duration::from_millis(100)).await,
+        ["reloaded"]
+    );
+    // A read that finishes first arrives before the reload's answer.
+    assert_eq!(
+        read_then_reload(Duration::from_millis(100), Duration::from_millis(400)).await,
+        ["inventory", "reloaded"]
+    );
+}
+
+/// A running turn in `session`.
+fn running_run(session: &Session) -> Run {
+    Run {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        epoch: 1,
+        state: RunState::Running,
+        reason: None,
+        pause_requested: false,
+        pause_reason: None,
+        final_response: Default::default(),
+        model_retry: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_own() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_answers(
+            listener,
+            &session,
+            &inventory,
+            Answers {
+                ephemeral: true,
+                bind_any: true,
+                read_delay: SLOW,
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        worker.private_scope = Some(id);
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(worker.ask(active_run.clone()).await.is_ok());
+        worker.run = Some(running_run(&session));
+
+        // The worker keeps polling the turn while the inventory is read.
+        let started = Instant::now();
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        assert!(worker.ask(active_run).await.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Resources { session_id, inventory: received }
+                if session_id == id && received == inventory
+        ));
+        server.abort();
+
+        let seen = drain_requests(&mut requests);
+        let read_on = seen
+            .iter()
+            .find(|(_, action)| matches!(action, ClientAction::GetSessionResources { .. }))
+            .map(|(connection, _)| *connection)
+            .unwrap();
+        assert_ne!(read_on, 0, "{seen:?}");
+        let side: Vec<_> = seen
+            .iter()
+            .filter(|(connection, _)| *connection == read_on)
+            .map(|(_, action)| action)
+            .collect();
+        assert!(
+            matches!(
+                side[..],
+                [
+                    ClientAction::BindSession { session_id: bound },
+                    ClientAction::GetSessionResources { session_id: read },
+                ] if *bound == id && *read == id
+            ),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_ephemeral_read_uses_the_worker_connection_when_the_turn_ended_meanwhile() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        // The daemon refuses a second connection's binding: the turn the
+        // worker last saw has ended.
+        let (server, mut requests) = serve_answers(
+            listener,
+            &session,
+            &inventory,
+            Answers {
+                ephemeral: true,
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        worker.private_scope = Some(id);
+        assert!(
+            worker
+                .ask(ClientAction::GetActiveRun { session_id: id })
+                .await
+                .is_ok()
+        );
+        worker.run = Some(running_run(&session));
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::Resources { session_id, inventory: received })
+                if session_id == id && received == inventory
+        ));
+        server.abort();
+        let seen = drain_requests(&mut requests);
+        assert!(
+            seen.iter().any(|(connection, action)| *connection == 0
+                && matches!(action, ClientAction::GetSessionResources { .. })),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_ephemeral_reload_names_the_30_second_wait_only_when_the_reply_took_it() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        // Binding the reopened connection takes past its two seconds.
+        let (server, _requests) = serve_answers(
+            listener,
+            &session,
+            &ResourceInventory::default(),
+            Answers {
+                ephemeral: true,
+                bind_delay: Duration::from_secs(3600),
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        worker.private_scope = Some(id);
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Err(message) }
+                if session_id == id && message == "daemon response timed out; reconnecting"
+        ));
+        server.abort();
+
+        // A reply that takes the whole wait does, and closes the
+        // connection, since the reply may still come.
+        let (_directory, paths, listener) = fixture();
+        let (server, _requests) = serve_answers(
+            listener,
+            &session,
+            &ResourceInventory::default(),
+            Answers {
+                ephemeral: true,
+                reload_delay: Duration::from_secs(3600),
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        worker.private_scope = Some(id);
+        worker.resources.set_timeout(Duration::from_millis(300));
+        assert!(
+            worker
+                .ask(ClientAction::GetActiveRun { session_id: id })
+                .await
+                .is_ok()
+        );
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Err(message) }
+                if session_id == id && message == resources::RELOAD_TIMED_OUT
+        ));
+        assert!(worker.client.is_none());
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_ephemeral_reload_answers_on_the_connection_that_keeps_the_chat_bound() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_slow_inventory(listener, &session, true, &inventory);
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(worker.ask(active_run.clone()).await.is_ok());
+
+        let started = Instant::now();
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Ok(reload) }
+                if session_id == id && reload.inventory == inventory
+        ));
+        assert!(worker.ask(active_run).await.is_ok());
+        server.abort();
+
+        // The worker's connection, bound once, carried the reload.
+        let seen = drain_requests(&mut requests);
+        let worker_requests: Vec<_> = seen
+            .iter()
+            .filter(|(connection, _)| *connection == 0)
+            .map(|(_, action)| action)
+            .collect();
+        assert!(
+            matches!(
+                worker_requests[..],
+                [
+                    ClientAction::BindSession { session_id: bound },
+                    ClientAction::GetActiveRun { .. },
+                    ClientAction::ReloadSessionResources { session_id: reloaded },
+                    ClientAction::GetActiveRun { .. },
+                ] if *bound == id && *reloaded == id
+            ),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().all(|(connection, action)| *connection == 0
+                || !matches!(action, ClientAction::ReloadSessionResources { .. })),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reload_for_a_chat_no_longer_open_is_answered_at_once() {
+    let (_directory, paths, _listener) = fixture();
+    let (session, _) = session();
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.handle(Action::Reload(session.id)).await.unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Update::Reloaded { session_id, result: Err(message) })
+            if session_id == session.id && message == "the chat is no longer open"
+    ));
+}
+
 #[tokio::test]
 async fn cancelling_an_extension_command_closes_its_connection() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -2200,6 +2997,1298 @@ async fn a_remote_delete_discards_a_staged_import() {
         assert!(worker.attached.is_none());
         assert_eq!(closed.recv().await, Some(()));
         server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+fn mcp_view(session_id: SessionId, state: McpConnectionState) -> Box<McpSessionView> {
+    Box::new(McpSessionView {
+        session_id,
+        settings_path: "/cfg/settings.toml".into(),
+        notices: Vec::new(),
+        restriction: None,
+        servers: vec![McpServerView {
+            server: McpServerRef::Configured("notes".into()),
+            name: "notes".into(),
+            scope: McpServerScope::Global,
+            source: "/cfg/settings.toml".into(),
+            override_source: None,
+            transport: Some(McpTransport::Stdio),
+            target: "/opt/notes".into(),
+            enabled: true,
+            state,
+            attempt: 1,
+            tools: Vec::new(),
+            tools_omitted: 0,
+        }],
+    })
+}
+
+/// The next MCP view update, unboxed.
+async fn mcp_update(
+    rx: &mut mpsc::Receiver<Update>,
+    id: SessionId,
+) -> Result<McpSessionView, String> {
+    match rx.recv().await {
+        Some(Update::McpSession {
+            session_id,
+            update: McpUpdate::View(view),
+        }) if session_id == id => view.map(|view| *view),
+        _ => panic!("expected an MCP view update"),
+    }
+}
+
+#[tokio::test]
+async fn the_mcp_manager_polls_on_its_own_bound_connection_while_it_is_open() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let server = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                // An ephemeral chat's view is reachable only after binding.
+                let bind = read_request(&mut stream).await;
+                assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
+                reply(&mut stream, &bind, ServerResult::BoundSession { session, ephemeral: true }).await;
+                let mut connecting = true;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        seen_tx.send(None).unwrap();
+                        return;
+                    }
+                    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                    let ClientAction::Mcp(mcp) = &request.action else {
+                        panic!("unexpected request {:?}", request.action);
+                    };
+                    assert_eq!(mcp.session_id, id);
+                    seen_tx.send(Some((mcp.action.clone(), Instant::now()))).unwrap();
+                    let state = if std::mem::take(&mut connecting) {
+                        McpConnectionState::Connecting
+                    } else {
+                        McpConnectionState::Connected
+                    };
+                    reply(&mut stream, &request, ServerResult::McpSession(mcp_view(id, state))).await;
+                }
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        // A pending chat command receipt does not hold the manager up.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        let (open, closed) = oneshot::channel::<()>();
+        worker.handle(Action::McpPanel { session_id: id, closed }).await.unwrap();
+        let (opened, opened_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(opened, McpSessionAction::View { connect: true, keepalive: true });
+        assert_eq!(
+            mcp_update(&mut rx, id).await.unwrap().servers[0].state,
+            McpConnectionState::Connecting
+        );
+        // A connecting server is polled four times a second.
+        let (poll, polled_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, McpSessionAction::View { connect: false, keepalive: true });
+        let interval = polled_at - opened_at;
+        assert!((Duration::from_millis(200)..Duration::from_millis(1500)).contains(&interval), "{interval:?}");
+        assert_eq!(
+            mcp_update(&mut rx, id).await.unwrap().servers[0].state,
+            McpConnectionState::Connected
+        );
+        // Otherwise every two seconds.
+        let (poll, idle_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, McpSessionAction::View { connect: false, keepalive: true });
+        let interval = idle_at - polled_at;
+        assert!((Duration::from_millis(1900)..Duration::from_secs(4)).contains(&interval), "{interval:?}");
+        mcp_update(&mut rx, id).await.unwrap();
+        let reconnect = McpSessionAction::Reconnect {
+            server: McpServerRef::Configured("notes".into()),
+            expected_attempt: Some(1),
+        };
+        worker
+            .handle(Action::McpControl(McpSessionRequest { session_id: id, action: reconnect.clone() }))
+            .await
+            .unwrap();
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, reconnect);
+        mcp_update(&mut rx, id).await.unwrap();
+        // Closing the manager drops its sender, which stops the polling with
+        // no action, but keeps the connection.
+        drop(open);
+        assert!(tokio::time::timeout(Duration::from_millis(2500), seen.recv()).await.is_err());
+        // Opening it again connects and polls again.
+        let (_open, closed) = oneshot::channel::<()>();
+        worker.handle(Action::McpPanel { session_id: id, closed }).await.unwrap();
+        let (reopened, reopened_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(reopened, McpSessionAction::View { connect: true, keepalive: true });
+        mcp_update(&mut rx, id).await.unwrap();
+        let (poll, polled_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, McpSessionAction::View { connect: false, keepalive: true });
+        assert!(polled_at - reopened_at >= Duration::from_millis(1900));
+        mcp_update(&mut rx, id).await.unwrap();
+        // Leaving the chat closes it.
+        worker.forget_attached();
+        assert_eq!(seen.recv().await, Some(None));
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_mcp_manager_reports_a_lost_daemon_and_reconnects_at_its_next_poll() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (closed_tx, closed) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            // The daemon answers once, while a server connects, and goes away.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            reply(&mut stream, &request, ServerResult::McpSession(mcp_view(id, McpConnectionState::Connecting))).await;
+            drop(stream);
+            // A new daemon answers the next poll.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(&request.action, ClientAction::Mcp(mcp) if mcp.action == McpSessionAction::View { connect: false, keepalive: true }));
+            reply(&mut stream, &request, ServerResult::McpSession(mcp_view(id, McpConnectionState::Connected))).await;
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            closed_tx.send(()).unwrap();
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        // A chat that is not attached gets no watch.
+        let (_open, panel_closed) = oneshot::channel::<()>();
+        worker.handle(Action::McpPanel { session_id: id, closed: panel_closed }).await.unwrap();
+        assert!(worker.mcp.is_idle());
+        worker.attached = Some(session.clone());
+        let (_open, panel_closed) = oneshot::channel::<()>();
+        worker.handle(Action::McpPanel { session_id: id, closed: panel_closed }).await.unwrap();
+        mcp_update(&mut rx, id).await.unwrap();
+        assert_eq!(mcp_update(&mut rx, id).await, Err(MCP_LOST.to_owned()));
+        assert_eq!(
+            mcp_update(&mut rx, id).await.unwrap().servers[0].state,
+            McpConnectionState::Connected
+        );
+        // Attaching another chat ends the watch and its connection.
+        worker.leave_mcp(Some(SessionId::new()));
+        closed.await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A settings host that records each switch, taking `delay` over the first,
+/// and refuses the servers named in `refuse`.
+struct SwitchHost {
+    calls: std::sync::Mutex<Vec<(McpServerRef, bool)>>,
+    delay: Duration,
+    refuse: &'static [&'static str],
+}
+
+impl crate::settings::Source for SwitchHost {
+    fn open(&self, _paths: &RuntimePaths) -> Result<crate::settings::Snapshot, String> {
+        Err("not opened in this test".into())
+    }
+
+    fn set_mcp_enabled(
+        &self,
+        _paths: &RuntimePaths,
+        server: &McpServerRef,
+        enabled: bool,
+    ) -> Result<Revision, String> {
+        if self.calls.lock().unwrap().is_empty() {
+            std::thread::sleep(self.delay);
+        }
+        self.calls.lock().unwrap().push((server.clone(), enabled));
+        match server {
+            McpServerRef::Configured(name) if self.refuse.contains(&name.as_str()) => {
+                Err("conflict: another client saved first".into())
+            }
+            _ => Ok(5),
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_switches_save_in_order_then_apply_and_a_failure_reaches_a_closed_manager() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                let ClientAction::Mcp(mcp) = &request.action else {
+                    panic!("unexpected request {:?}", request.action);
+                };
+                seen_tx.send(mcp.action.clone()).unwrap();
+                reply(
+                    &mut stream,
+                    &request,
+                    ServerResult::McpSession(mcp_view(id, McpConnectionState::Connected)),
+                )
+                .await;
+            }
+        });
+        let host = std::sync::Arc::new(SwitchHost {
+            calls: Default::default(),
+            delay: Duration::from_millis(300),
+            refuse: &["broken"],
+        });
+        let switch = |name: &str, enabled| {
+            Action::McpSwitch(McpSwitch {
+                session_id: id,
+                server: McpServerRef::Configured(name.into()),
+                name: name.into(),
+                enabled,
+                settings_path: "/cfg/settings.toml".into(),
+                source: host.clone(),
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        let (open, closed) = oneshot::channel::<()>();
+        worker
+            .handle(Action::McpPanel {
+                session_id: id,
+                closed,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.recv().await.unwrap(),
+            McpSessionAction::View {
+                connect: true,
+                keepalive: true
+            }
+        );
+        mcp_update(&mut rx, id).await.unwrap();
+        // The second switch arrives while the first is still saving, and the
+        // manager closes before either finishes.
+        worker.handle(switch("off", true)).await.unwrap();
+        worker.handle(switch("notes", false)).await.unwrap();
+        worker.handle(switch("broken", true)).await.unwrap();
+        drop(open);
+        // Each saved switch is applied to the chat, in order.
+        for name in ["off", "notes"] {
+            assert_eq!(
+                seen.recv().await.unwrap(),
+                McpSessionAction::Sync {
+                    server: McpServerRef::Configured(name.into())
+                }
+            );
+        }
+        // The refused switch is reported, with nothing to apply; the views
+        // after the two applied ones may arrive before or after it.
+        let mut views = 0;
+        let mut failures = Vec::new();
+        while views + failures.len() < 3 {
+            match rx.recv().await {
+                Some(Update::McpSession { session_id, update }) if session_id == id => match update
+                {
+                    McpUpdate::View(view) => {
+                        view.unwrap();
+                        views += 1;
+                    }
+                    failed => failures.push(failed),
+                },
+                _ => panic!("expected an MCP update"),
+            }
+        }
+        assert_eq!(
+            failures,
+            [McpUpdate::SwitchFailed {
+                name: "broken".into(),
+                message:
+                    "Could not update /cfg/settings.toml: conflict: another client saved first"
+                        .into(),
+            }]
+        );
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                (McpServerRef::Configured("off".into()), true),
+                (McpServerRef::Configured("notes".into()), false),
+                (McpServerRef::Configured("broken".into()), true),
+            ]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), seen.recv())
+                .await
+                .is_err()
+        );
+        // A switch outlives the chat's watch: leaving the chat still saves
+        // it, with no chat to apply it to.
+        let last = switch("later", true);
+        worker.handle(last).await.unwrap();
+        worker.forget_attached();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host.calls.lock().unwrap().len() < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+type McpAnswer = Result<Box<McpSessionView>, ProtocolError>;
+
+/// A daemon that answers each MCP request on one connection with `answer`,
+/// given the request's index and action. It reports each action with the
+/// time it arrived, and `None` once the connection closes.
+fn mcp_daemon(
+    listener: UnixListener,
+    mut answer: impl FnMut(usize, &McpSessionAction) -> McpAnswer + Send + 'static,
+) -> (
+    tokio::task::JoinHandle<()>,
+    mpsc::UnboundedReceiver<Option<(McpSessionAction, Instant)>>,
+) {
+    let (seen_tx, seen) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        for index in 0.. {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                let _ = seen_tx.send(None);
+                return;
+            }
+            let request: ClientRequest = serde_json::from_str(&line).unwrap();
+            let ClientAction::Mcp(mcp) = &request.action else {
+                panic!("unexpected request {:?}", request.action);
+            };
+            let _ = seen_tx.send(Some((mcp.action.clone(), Instant::now())));
+            let result = answer(index, &mcp.action).map(ServerResult::McpSession);
+            reply_result(&mut stream, &request, result).await;
+        }
+    });
+    (server, seen)
+}
+
+/// The next MCP update for `id`.
+async fn mcp_next(rx: &mut mpsc::Receiver<Update>, id: SessionId) -> McpUpdate {
+    match rx.recv().await {
+        Some(Update::McpSession { session_id, update }) if session_id == id => update,
+        _ => panic!("expected an MCP update"),
+    }
+}
+
+/// The view of one server in `state`, with the given connect attempt.
+fn mcp_row(id: SessionId, state: McpConnectionState, attempt: u64) -> Box<McpSessionView> {
+    let mut view = mcp_view(id, state);
+    view.servers[0].attempt = attempt;
+    view
+}
+
+const POLL: McpSessionAction = McpSessionAction::View {
+    connect: false,
+    keepalive: true,
+};
+const CONNECT: McpSessionAction = McpSessionAction::View {
+    connect: true,
+    keepalive: true,
+};
+
+#[test]
+fn the_mcp_watch_keeps_its_cadences() {
+    assert_eq!(
+        mcp::Cadence::default(),
+        mcp::Cadence {
+            connecting: Duration::from_millis(250),
+            idle: Duration::from_secs(2),
+            keepalive: Duration::from_secs(20),
+            settle: Duration::from_secs(30),
+            reconnect: Duration::from_secs(35),
+        }
+    );
+}
+
+#[tokio::test]
+async fn attaching_a_chat_connects_its_servers_reports_once_they_settle_and_keeps_them_open() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (server, mut seen) = mcp_daemon(listener, move |index, _| {
+            Ok(mcp_row(
+                id,
+                if index == 0 {
+                    McpConnectionState::Connecting
+                } else {
+                    McpConnectionState::Failed {
+                        error: "spawn ENOENT".into(),
+                    }
+                },
+                1,
+            ))
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.mcp.set_cadence(mcp::Cadence {
+            keepalive: Duration::from_millis(700),
+            ..Default::default()
+        });
+        worker.attached = Some(session.clone());
+        worker.mcp_attached(id);
+        // The chat's servers connect, and their view is asked for four
+        // times a second until none connects.
+        let (first, attached_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(first, CONNECT);
+        let (poll, polled_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, POLL);
+        let interval = polled_at - attached_at;
+        assert!(
+            (Duration::from_millis(200)..Duration::from_millis(1500)).contains(&interval),
+            "{interval:?}"
+        );
+        let McpUpdate::View(Ok(connecting)) = mcp_next(&mut rx, id).await else {
+            panic!("expected a view");
+        };
+        assert_eq!(connecting.servers[0].state, McpConnectionState::Connecting);
+        let McpUpdate::View(Ok(failed)) = mcp_next(&mut rx, id).await else {
+            panic!("expected a view");
+        };
+        // The settled view is reported once.
+        assert_eq!(mcp_next(&mut rx, id).await, McpUpdate::Settled(failed));
+        // Attaching the same chat again, as a tree change does, starts
+        // nothing new; the chat's sessions are kept open at the keepalive
+        // cadence, without another report.
+        worker.mcp_attached(id);
+        let mut previous = polled_at;
+        for _ in 0..2 {
+            let (keepalive, kept_at) = seen.recv().await.unwrap().unwrap();
+            assert_eq!(keepalive, POLL);
+            let interval = kept_at - previous;
+            assert!(
+                (Duration::from_millis(650)..Duration::from_secs(3)).contains(&interval),
+                "{interval:?}"
+            );
+            assert!(matches!(
+                mcp_next(&mut rx, id).await,
+                McpUpdate::View(Ok(_))
+            ));
+            previous = kept_at;
+        }
+        assert!(rx.try_recv().is_err());
+        // Leaving the chat ends the watch and its connection.
+        worker.leave_mcp(Some(SessionId::new()));
+        while let Some(Some((action, _))) = seen.recv().await {
+            assert_eq!(action, POLL);
+        }
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reload_connects_the_chats_servers_again_and_reports_once_they_settle() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        // A connect finds the server connecting; it has failed by the poll.
+        let (server, mut seen) = mcp_daemon(listener, move |_, action| {
+            Ok(mcp_row(
+                id,
+                if *action == CONNECT {
+                    McpConnectionState::Connecting
+                } else {
+                    McpConnectionState::Failed {
+                        error: "spawn ENOENT".into(),
+                    }
+                },
+                1,
+            ))
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.mcp_attached(id);
+        for round in 0..2 {
+            for expected in [CONNECT, POLL] {
+                assert_eq!(seen.recv().await.unwrap().unwrap().0, expected);
+            }
+            assert!(matches!(
+                mcp_next(&mut rx, id).await,
+                McpUpdate::View(Ok(_))
+            ));
+            let McpUpdate::View(Ok(failed)) = mcp_next(&mut rx, id).await else {
+                panic!("expected a view");
+            };
+            assert_eq!(mcp_next(&mut rx, id).await, McpUpdate::Settled(failed));
+            if round == 0 {
+                // A reload starts the attach sequence again, also while a
+                // chat command waits for its receipt.
+                worker.pending = Some(Pending {
+                    action: ClientAction::GetDisplayProfile,
+                    after: After::RunControl,
+                });
+                worker.handle(Action::McpReloaded(id)).await.unwrap();
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        worker.leave_mcp(None);
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_attach_report_connects_until_a_view_succeeds_and_waits_at_most_its_bound() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        // The daemon refuses the first connect, then a server keeps
+        // connecting.
+        let (server, mut seen) = mcp_daemon(listener, move |index, _| {
+            if index == 0 {
+                Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "busy: the daemon is starting",
+                ))
+            } else {
+                Ok(mcp_row(id, McpConnectionState::Connecting, 1))
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.mcp.set_cadence(mcp::Cadence {
+            settle: Duration::from_millis(900),
+            keepalive: Duration::from_secs(60),
+            ..Default::default()
+        });
+        worker.attached = Some(session.clone());
+        worker.private_scope = None;
+        worker.mcp_attached(id);
+        let (first, attached_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(first, CONNECT);
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::View(Err("the daemon is starting".into()))
+        );
+        // A refused connect is asked for again, and the polls after the
+        // first answered one only look.
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, CONNECT);
+        let settled = loop {
+            match mcp_next(&mut rx, id).await {
+                McpUpdate::View(view) => assert_eq!(
+                    view.unwrap().servers[0].state,
+                    McpConnectionState::Connecting
+                ),
+                McpUpdate::Settled(view) => break view,
+                other => panic!("unexpected update {other:?}"),
+            }
+        };
+        let waited = attached_at.elapsed();
+        assert!(
+            (Duration::from_millis(850)..Duration::from_secs(3)).contains(&waited),
+            "{waited:?}"
+        );
+        assert_eq!(settled.servers[0].state, McpConnectionState::Connecting);
+        let mut polls = 0;
+        while let Ok(request) = seen.try_recv() {
+            assert_eq!(request.unwrap().0, POLL);
+            polls += 1;
+        }
+        assert!(polls >= 2, "{polls}");
+        // After the report, only the keepalive asks again.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(700), seen.recv())
+                .await
+                .is_err()
+        );
+        worker.leave_mcp(None);
+        assert_eq!(seen.recv().await, Some(None));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_subcommands_wait_for_the_attach_connects_and_reconnects_for_their_attempt() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let notes = McpServerRef::Configured("notes".into());
+        let failed = move |attempt| {
+            mcp_row(
+                id,
+                McpConnectionState::Failed {
+                    error: "spawn ENOENT".into(),
+                },
+                attempt,
+            )
+        };
+        let (server, mut seen) = mcp_daemon(listener, move |index, _| match index {
+            0 => Ok(mcp_row(id, McpConnectionState::Connecting, 1)),
+            1 => Ok(failed(1)),
+            2 => Ok(mcp_row(id, McpConnectionState::Connecting, 2)),
+            3 | 4 => Ok(mcp_row(id, McpConnectionState::Connected, 2)),
+            5 => Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "busy: the daemon is stopping",
+            )),
+            6 => Ok(failed(3)),
+            _ => Ok(mcp_row(id, McpConnectionState::Connecting, 4)),
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(16);
+        worker.updates = updates;
+        worker.mcp.set_cadence(mcp::Cadence {
+            keepalive: Duration::from_secs(60),
+            reconnect: Duration::from_millis(800),
+            ..Default::default()
+        });
+        worker.attached = Some(session.clone());
+        let reconnect = |expected_attempt| McpReconnect {
+            session_id: id,
+            name: "notes".into(),
+            server: notes.clone(),
+            expected_attempt,
+        };
+        let reconnected = |view| McpUpdate::Reconnected {
+            name: "notes".into(),
+            server: notes.clone(),
+            view,
+        };
+        let view = |update| match update {
+            McpUpdate::View(Ok(view)) => view,
+            _ => panic!("expected a view"),
+        };
+
+        // A subcommand right after attaching waits for its connects, as the
+        // reference agent's commands wait for the startup connections.
+        worker.mcp_attached(id);
+        worker.mcp_command(id, McpCommand::Reconnect(None));
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, CONNECT);
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, POLL);
+        view(mcp_next(&mut rx, id).await);
+        let settled = view(mcp_next(&mut rx, id).await);
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Settled(settled.clone())
+        );
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Command {
+                command: McpCommand::Reconnect(None),
+                view: Ok(settled),
+            }
+        );
+
+        // A reconnect names the attempt it saw and is answered once its
+        // server stops connecting.
+        worker.mcp_reconnect(reconnect(1));
+        let (action, sent_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(
+            action,
+            McpSessionAction::Reconnect {
+                server: notes.clone(),
+                expected_attempt: Some(1),
+            }
+        );
+        let (poll, polled_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, POLL);
+        let interval = polled_at - sent_at;
+        assert!(
+            (Duration::from_millis(200)..Duration::from_millis(1500)).contains(&interval),
+            "{interval:?}"
+        );
+        view(mcp_next(&mut rx, id).await);
+        let connected = view(mcp_next(&mut rx, id).await);
+        assert_eq!(connected.servers[0].state, McpConnectionState::Connected);
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            reconnected(Ok(connected.clone()))
+        );
+
+        // Once the connects settled, a subcommand gets a fresh view.
+        worker.mcp_command(id, McpCommand::Login(Some("notes".into())));
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, POLL);
+        view(mcp_next(&mut rx, id).await);
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Command {
+                command: McpCommand::Login(Some("notes".into())),
+                view: Ok(connected),
+            }
+        );
+
+        // A refused reconnect says why, and one whose server fails at once
+        // is answered at once.
+        worker.mcp_reconnect(reconnect(2));
+        seen.recv().await.unwrap().unwrap();
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::View(Err("the daemon is stopping".into()))
+        );
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            reconnected(Err("the daemon is stopping".into()))
+        );
+        worker.mcp_reconnect(reconnect(2));
+        seen.recv().await.unwrap().unwrap();
+        view(mcp_next(&mut rx, id).await);
+        assert_eq!(mcp_next(&mut rx, id).await, reconnected(Ok(failed(3))));
+
+        // A server that keeps connecting is reported as it is when the wait
+        // ends.
+        let started = Instant::now();
+        worker.mcp_reconnect(reconnect(3));
+        let still = loop {
+            match mcp_next(&mut rx, id).await {
+                McpUpdate::View(view) => assert_eq!(
+                    view.unwrap().servers[0].state,
+                    McpConnectionState::Connecting
+                ),
+                McpUpdate::Reconnected { view, .. } => break view.unwrap(),
+                _ => panic!("unexpected update"),
+            }
+        };
+        let waited = started.elapsed();
+        assert!(
+            (Duration::from_millis(750)..Duration::from_secs(3)).contains(&waited),
+            "{waited:?}"
+        );
+        assert_eq!(still.servers[0].state, McpConnectionState::Connecting);
+        worker.leave_mcp(None);
+        while let Some(Some(_)) = seen.recv().await {}
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_subcommands_skip_a_pending_receipt_and_say_when_the_daemon_is_gone() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        drop(listener);
+        let (session, _) = session();
+        let id = session.id;
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        // A pending chat command receipt does not hold subcommands up.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        // The manager's line promises a retry; a subcommand's answer does not.
+        worker
+            .handle(Action::McpCommand {
+                session_id: id,
+                command: McpCommand::Logout(None),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::View(Err(MCP_LOST.into()))
+        );
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Command {
+                command: McpCommand::Logout(None),
+                view: Err("Lost connection to the Quip daemon.".into()),
+            }
+        );
+        worker
+            .handle(Action::McpReconnect(McpReconnect {
+                session_id: id,
+                name: "notes".into(),
+                server: McpServerRef::Configured("notes".into()),
+                expected_attempt: 1,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::View(Err(MCP_LOST.into()))
+        );
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Reconnected {
+                name: "notes".into(),
+                server: McpServerRef::Configured("notes".into()),
+                view: Err("Lost connection to the Quip daemon.".into()),
+            }
+        );
+        // Commands for a chat that is not attached are dropped.
+        worker
+            .handle(Action::McpCommand {
+                session_id: SessionId::new(),
+                command: McpCommand::Login(None),
+            })
+            .await
+            .unwrap();
+        assert!(worker.pending.is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// Sends `action`, typed as `typed`, against a daemon that answers its
+/// expansion with `answer` after `delay`, and returns the chat command the
+/// worker sent next, if any, with the updates it emitted. The daemon refuses
+/// that command, so nothing retries it.
+async fn expand_then_send(
+    action: impl FnOnce(Session, Branch) -> Action,
+    typed: &'static str,
+    answer: Result<ServerResult, ProtocolError>,
+    delay: Duration,
+) -> (Option<ClientAction>, Vec<Update>) {
+    expand_twice_then_send(action, typed, vec![answer], delay).await
+}
+
+/// [`expand_then_send`] with an answer for each expansion the worker asks
+/// for: the first, and then the expansion as a template only.
+async fn expand_twice_then_send(
+    action: impl FnOnce(Session, Branch) -> Action,
+    typed: &'static str,
+    answers: Vec<Result<ServerResult, ProtocolError>>,
+    delay: Duration,
+) -> (Option<ClientAction>, Vec<Update>) {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        for (index, answer) in answers.into_iter().enumerate() {
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                &request.action,
+                ClientAction::ExpandPromptTemplate { session_id, input, templates_only }
+                    if *session_id == id && input == typed && *templates_only == (index > 0)
+            ));
+            tokio::time::sleep(delay).await;
+            reply_result(&mut stream, &request, answer).await;
+        }
+        let mut line = String::new();
+        if stream.read_line(&mut line).await.unwrap() == 0 {
+            return None;
+        }
+        let request: ClientRequest = serde_json::from_str(&line).unwrap();
+        let refusal = ProtocolError::new(ErrorCode::Conflict, "fixture refusal");
+        reply_result(&mut stream, &request, Err(refusal)).await;
+        Some(request.action)
+    });
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(16);
+    worker.updates = updates;
+    worker.attached = Some(session.clone());
+    worker.branch = Some(branch.clone());
+    worker.handle(action(session, branch)).await.unwrap();
+    drop(worker);
+    let sent = server.await.unwrap();
+    let mut emitted = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        emitted.push(update);
+    }
+    (sent, emitted)
+}
+
+fn submit(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
+    move |session, branch| Action::Submit {
+        session,
+        branch,
+        text: typed.into(),
+        attachments: Vec::new(),
+    }
+}
+
+/// The user text of the turn `sent` starts.
+fn turn_text(sent: Option<ClientAction>) -> String {
+    let Some(ClientAction::StartTurn(request)) = sent else {
+        panic!("expected the turn to start");
+    };
+    let Command::BeginTurn { message, .. } = request.command else {
+        panic!("expected a new turn");
+    };
+    let [ContentBlock::Text { text }] = message.content.as_slice() else {
+        panic!("expected inline text");
+    };
+    text.clone()
+}
+
+fn load_failures(updates: &[Update]) -> Vec<&str> {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            Update::SkillLoadFailed(message) => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn skill_commands_send_the_daemons_block_or_the_typed_text() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>\n\ngo";
+        let (sent, updates) = expand_then_send(
+            submit("/skill:fixture go"),
+            "/skill:fixture go",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), block);
+        assert!(load_failures(&updates).is_empty());
+
+        // No skill has the name: the reference agent sends the command as
+        // typed.
+        let (sent, updates) = expand_then_send(
+            submit("/skill:missing go"),
+            "/skill:missing go",
+            Ok(ServerResult::ExpandedPrompt(None)),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), "/skill:missing go");
+        assert!(load_failures(&updates).is_empty());
+
+        // A skill the daemon could not read is reported, and the command is
+        // then expanded as a template, or sent as typed when no template has
+        // its name or the daemon predates `templates_only` and answers the
+        // same error again.
+        let message = skill_block::skill_load_error("broken", "skill body exceeds its byte limit");
+        let unreadable = || {
+            Err(ProtocolError::new(ErrorCode::InvalidRequest, message.clone()))
+        };
+        for (template, sent) in [
+            (
+                Ok(ServerResult::ExpandedPrompt(Some("template for go".into()))),
+                "template for go",
+            ),
+            (Ok(ServerResult::ExpandedPrompt(None)), "/skill:broken go"),
+            (unreadable(), "/skill:broken go"),
+        ] {
+            let (turn, updates) = expand_twice_then_send(
+                submit("/skill:broken go"),
+                "/skill:broken go",
+                vec![unreadable(), template],
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(turn_text(turn), sent);
+            assert_eq!(load_failures(&updates), [message.as_str()]);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn other_skill_command_failures_keep_the_draft() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // A load error for another skill, an error of another kind, and an
+        // oversized block are not the reference agent's read error.
+        for (typed, error) in [
+            (
+                "/skill:edit go",
+                ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    skill_block::skill_load_error("other", "reason"),
+                ),
+            ),
+            (
+                "/skill:edit go",
+                ProtocolError::new(
+                    ErrorCode::Busy,
+                    skill_block::skill_load_error("edit", "reason"),
+                ),
+            ),
+            (
+                "/skill:edit go",
+                ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "expanded skill command exceeds its byte limit",
+                ),
+            ),
+        ] {
+            let (sent, updates) =
+                expand_then_send(submit(typed), typed, Err(error), Duration::ZERO).await;
+            assert!(sent.is_none());
+            assert!(load_failures(&updates).is_empty());
+            assert!(matches!(
+                updates.as_slice(),
+                [Update::Error { draft: Some(draft), .. }] if draft == typed
+            ));
+        }
+        // After the skill's load error, the template's refusal keeps the
+        // draft, as any template's does.
+        let message = skill_block::skill_load_error("edit", "reason");
+        let (sent, updates) = expand_twice_then_send(
+            submit("/skill:edit go"),
+            "/skill:edit go",
+            vec![
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    message.clone(),
+                )),
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "settings are invalid",
+                )),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        assert!(sent.is_none());
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::SkillLoadFailed(failed), Update::Error { draft: Some(draft), .. }]
+                if *failed == message && draft == "/skill:edit go"
+        ));
+        // A template still needs to exist, and a load error's wording does
+        // not make a template's refusal one.
+        let (sent, updates) = expand_then_send(
+            submit("/review go"),
+            "/review go",
+            Ok(ServerResult::ExpandedPrompt(None)),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(sent.is_none());
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Error { message, draft: Some(draft) }]
+                if draft == "/review go" && message.contains("no longer available")
+        ));
+        let (sent, updates) = expand_then_send(
+            submit("/review go"),
+            "/review go",
+            Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                skill_block::skill_load_error("review", "reason"),
+            )),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(sent.is_none());
+        assert!(load_failures(&updates).is_empty());
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Error { draft: Some(draft), .. }] if draft == "/review go"
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+fn queue(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
+    move |session, branch| Action::QueueInput {
+        session_id: session.id,
+        branch_id: branch.id,
+        lease: RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        },
+        kind: QueuedInputKind::Steering,
+        text: typed.into(),
+        attachments: Vec::new(),
+    }
+}
+
+/// The typed and expanded text of the input `sent` queues.
+fn queued(sent: Option<ClientAction>) -> (String, Option<String>) {
+    let Some(ClientAction::Execute(request)) = sent else {
+        panic!("expected the input to be queued");
+    };
+    let Command::QueueInput { input, .. } = request.command else {
+        panic!("expected queued input");
+    };
+    (input.text, input.expanded)
+}
+
+#[tokio::test]
+async fn queued_skill_commands_freeze_the_block_or_the_typed_text() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>";
+        let (sent, _) = expand_then_send(
+            queue("/skill:fixture"),
+            "/skill:fixture",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(
+            queued(sent),
+            ("/skill:fixture".into(), Some(block.into()))
+        );
+        let (sent, _) = expand_then_send(
+            queue("/skill:missing"),
+            "/skill:missing",
+            Ok(ServerResult::ExpandedPrompt(None)),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(queued(sent), ("/skill:missing".into(), None));
+        let message = skill_block::skill_load_error("broken", "reason");
+        for (template, expanded) in [
+            (ServerResult::ExpandedPrompt(None), None),
+            (
+                ServerResult::ExpandedPrompt(Some("template".into())),
+                Some("template".into()),
+            ),
+        ] {
+            let (sent, updates) = expand_twice_then_send(
+                queue("/skill:broken"),
+                "/skill:broken",
+                vec![
+                    Err(ProtocolError::new(ErrorCode::InvalidRequest, message.clone())),
+                    Ok(template),
+                ],
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(queued(sent), ("/skill:broken".into(), expanded));
+            assert_eq!(load_failures(&updates), [message.as_str()]);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The reference agent's editor submits its text trimmed, so a newline or tab
+/// typed or pasted after a skill's name does not become part of the name, which
+/// no skill has. A launch prompt is expanded as given, as the reference agent's
+/// initial message is.
+#[tokio::test]
+async fn the_editors_commands_lose_trailing_whitespace_before_expansion() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>";
+        let (sent, _) = expand_then_send(
+            submit("/skill:fixture\n"),
+            "/skill:fixture",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), block);
+        let (sent, _) = expand_then_send(
+            submit("/skill:fixture go \u{3000}\n\t"),
+            "/skill:fixture go",
+            Ok(ServerResult::ExpandedPrompt(Some(format!("{block}\n\ngo")))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), format!("{block}\n\ngo"));
+        let (sent, _) = expand_then_send(
+            queue("/skill:fixture\t"),
+            "/skill:fixture",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(
+            queued(sent),
+            ("/skill:fixture\t".into(), Some(block.into()))
+        );
+        // Templates are trimmed the same way.
+        let (sent, _) = expand_then_send(
+            submit("/review first\n"),
+            "/review first",
+            Ok(ServerResult::ExpandedPrompt(Some("expanded".into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), "expanded");
+
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            reply(&mut stream, &request, ServerResult::ExpandedPrompt(None)).await;
+            request.action
+        });
+        let mut worker = worker(paths);
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch.clone());
+        let prompt = UserPrompt::new("/skill:fixture\n".into(), Vec::new());
+        assert_eq!(
+            worker
+                .expand_template(session.id, branch.id, &prompt, false)
+                .await
+                .unwrap(),
+            None
+        );
+        drop(worker);
+        assert!(matches!(
+            server.await.unwrap(),
+            ClientAction::ExpandPromptTemplate { input, .. } if input == "/skill:fixture\n"
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+/// The daemon discovers skills to expand a `/skill:` command, which can take
+/// longer than the worker's usual two-second wait. Timing out would drop
+/// the connection, and with it an ephemeral chat that holds no running work.
+#[tokio::test]
+async fn a_skill_command_waits_for_a_slow_expansion_on_the_same_connection() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (sent, updates) = expand_then_send(
+            submit("/skill:fixture"),
+            "/skill:fixture",
+            Ok(ServerResult::ExpandedPrompt(Some("expanded".into()))),
+            Duration::from_millis(2500),
+        )
+        .await;
+        assert_eq!(turn_text(sent), "expanded");
+        // Only the daemon's refusal of the turn is an error.
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Error { message, .. }] if message.ends_with("fixture refusal")
+        ));
     })
     .await
     .unwrap();
@@ -3302,15 +5391,20 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
         let id = session.id;
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            // Extension listings come on connections of their own.
+            // Extension listings and the inventory come on connections of
+            // their own; the MCP view's is never answered.
             let others = tokio::spawn(async move {
                 loop {
                     let (socket, _) = listener.accept().await.unwrap();
                     tokio::spawn(async move {
                         let mut stream = BufReader::new(socket);
                         let request = read_request(&mut stream).await;
-                        assert!(matches!(request.action, ClientAction::ListExtensionCommands { .. }));
-                        reply(&mut stream, &request, ServerResult::ExtensionCommands(ExtensionCommandList::default())).await;
+                        let result = match request.action {
+                            ClientAction::ListExtensionCommands { .. } => ServerResult::ExtensionCommands(ExtensionCommandList::default()),
+                            ClientAction::GetSessionResources { .. } => ServerResult::SessionResources(Default::default()),
+                            _ => return std::future::pending().await,
+                        };
+                        reply(&mut stream, &request, result).await;
                     });
                 }
             });
@@ -3334,15 +5428,14 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                     ]));
                     reply(&mut stream, &write, ServerResult::ChatModels(launch_chat_models(id, 4))).await;
                 }
-                for step in 0..6 {
+                for step in 0..5 {
                     let request = read_request(&mut stream).await;
                     let result = match (&request.action, step) {
                         (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
                         (ClientAction::ReadBranch { .. }, 1) => ServerResult::Nodes(Vec::new()),
                         (ClientAction::GetActiveRun { .. }, 2) => ServerResult::ActiveRun(None),
                         (ClientAction::GetChatModels { .. }, 3) => ServerResult::ChatModels(launch_chat_models(id, 4)),
-                        (ClientAction::GetSessionResources { .. }, 4) => ServerResult::SessionResources(Default::default()),
-                        (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+                        (ClientAction::GetQueuedInputs { .. }, 4) => ServerResult::QueuedInputs(Vec::new()),
                         _ => panic!("unexpected attach request {request:?}"),
                     };
                     reply(&mut stream, &request, result).await;
@@ -3444,13 +5537,14 @@ fn launch_model_setup() -> PreparedSetup {
     }
 }
 
-/// Answers the requests that show a bound chat after its launch flags.
+/// Answers the requests that show a bound chat after its launch flags. The
+/// inventory is read on a connection of its own, which is never answered.
 async fn answer_attach(
     stream: &mut BufReader<tokio::net::UnixStream>,
     id: SessionId,
     branch: &Branch,
 ) {
-    for step in 0..6 {
+    for step in 0..5 {
         let request = read_request(stream).await;
         let result = match (&request.action, step) {
             (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
@@ -3459,10 +5553,7 @@ async fn answer_attach(
             (ClientAction::GetChatModels { .. }, 3) => {
                 ServerResult::ChatModels(launch_chat_models(id, 3))
             }
-            (ClientAction::GetSessionResources { .. }, 4) => {
-                ServerResult::SessionResources(Default::default())
-            }
-            (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+            (ClientAction::GetQueuedInputs { .. }, 4) => ServerResult::QueuedInputs(Vec::new()),
             _ => panic!("unexpected attach request {request:?}"),
         };
         reply(stream, &request, result).await;

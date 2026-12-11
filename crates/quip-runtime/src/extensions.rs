@@ -19,7 +19,7 @@
 //! first request after the turn ends.
 
 use crate::{
-    Result, RuntimeError, SettingsError, SettingsStore,
+    Result, RuntimeError, Settings, SettingsError, SettingsStore,
     settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
 };
 use quip_agent::executor::{
@@ -35,7 +35,7 @@ use quip_tools::{
 };
 use quip_types::{
     AgentCapability, ExtensionCommandInfo, ExtensionCommandList, ExtensionCommandOutcome,
-    ExtensionPanel, ExtensionStatus, RunLease, SessionId, ToolDefinition,
+    ExtensionPanel, ExtensionStatus, ResourceSource, RunLease, SessionId, ToolDefinition,
 };
 use serde_json::Value;
 use std::{
@@ -95,6 +95,13 @@ pub(crate) fn may_launch(extension: &DiscoveredExtension) -> bool {
     match extension.source {
         ExtensionSource::GlobalSettings => extension.settings.enabled,
     }
+}
+
+/// Whether the agent permissions in `settings` keep every extension from
+/// running. They decide only for a daemon that reads its agent settings from
+/// the file, and are read at each check, so a change applies at the next one.
+pub(crate) fn restricted(settings: &Settings, agents_from_settings: bool) -> bool {
+    agents_from_settings && settings.agents.permissions != quip_types::AgentPermissions::FULL
 }
 
 /// Reads only `[extensions]`, so a problem elsewhere in the file leaves
@@ -216,6 +223,9 @@ impl Placement {
             cwd: self.cwd.clone(),
             environment,
             call_timeout: settings.timeout(),
+            // Enabling a global definition approves it, whatever the
+            // executable holds.
+            verify: Vec::new(),
         }
     }
 
@@ -609,6 +619,8 @@ impl Extensions {
                 commands: Vec::new(),
                 panels: Vec::new(),
                 last_error: None,
+                source: ResourceSource::Global,
+                project_root: None,
             };
             let mut latest: Option<(Instant, Health)> = None;
             for chat in self.chats().values() {

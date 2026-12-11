@@ -31,7 +31,7 @@ fn notes_calls(fixture: &Fixture) -> Vec<String> {
     EffectLedger::new(fixture.cwd.join("notes-calls")).entries()
 }
 
-fn initialize(fixture: &Fixture) -> (SettingsStore, quip_runtime::SettingsSnapshot) {
+pub(super) fn initialize(fixture: &Fixture) -> (SettingsStore, quip_runtime::SettingsSnapshot) {
     initialize_with(
         fixture,
         notes_server(fixture).on_call(
@@ -65,7 +65,7 @@ fn initialize_with(
     (store, snapshot)
 }
 
-async fn chat(fixture: &Fixture, client: &mut Client, label: &str) -> Session {
+pub(super) async fn chat(fixture: &Fixture, client: &mut Client, label: &str) -> Session {
     fixture
         .session_with_environment(
             client,
@@ -79,7 +79,7 @@ async fn chat(fixture: &Fixture, client: &mut Client, label: &str) -> Session {
         .await
 }
 
-async fn start_turn(client: &mut Client, session: &Session) -> Run {
+pub(super) async fn start_turn(client: &mut Client, session: &Session) -> Run {
     let accepted = command(
         ask(
             client,
@@ -354,6 +354,699 @@ async fn restricted_chat_never_starts_an_enabled_external_server() {
     provider.finish().await;
     assert!(!fixture.cwd.join("process-ids").exists());
     assert_eq!(statuses(&mut client).await[0].connected_sessions, 0);
+    daemon.stop().await;
+}
+
+/// A server without tools that records the label in its environment.
+const LABELS: &str = r#"
+printf '%s\n' "${QUIP_MCP_LABEL-unset}" >> labels
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"labels","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id";;
+    esac
+done
+"#;
+
+#[tokio::test]
+async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let fixture = Fixture::new();
+    let (store, _) = initialize(&fixture);
+    add(
+        &store,
+        "broken",
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: fixture.cwd.join("missing-server"),
+            args: Vec::new(),
+            cwd: fixture.cwd.clone(),
+            inherit_environment: Some(Vec::new()),
+        },
+    );
+    add(
+        &store,
+        "labels",
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), LABELS.into()],
+            cwd: fixture.cwd.clone(),
+            inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+        },
+    );
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let durable = chat(&fixture, &mut client, "durable").await;
+    let shown = view(&mut client, durable.id, LOOK).await;
+    assert_eq!(shown.session_id, durable.id);
+    assert_eq!(shown.restriction, None);
+    assert_eq!(row(&shown, "notes").state, McpConnectionState::Starting);
+
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let mut create = fixture.ephemeral_create();
+    let ClientAction::OpenEphemeral { environment, .. } = &mut create else {
+        unreachable!();
+    };
+    environment.0 =
+        STANDARD.encode("QUIP_MCP_LABEL=ephemeral\0PRIVATE_TEST_VALUE=PRIVATE_DO_NOT_INHERIT\0");
+    let CommandResult::Session(ephemeral) = command(ask(&mut owner, create).await).result else {
+        panic!("expected the ephemeral chat");
+    };
+    let refused = bounded(client.request(mcp(ephemeral.id, CONNECT))).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. }))
+                if message == "bind the ephemeral session before sending commands"
+        ),
+        "{refused:?}"
+    );
+    let shown = view(&mut owner, ephemeral.id, LOOK).await;
+    assert_eq!(row(&shown, "notes").state, McpConnectionState::Starting);
+    // Neither the refused connect nor the view started a server.
+    assert!(!fixture.cwd.join("process-ids").exists());
+    assert!(!fixture.cwd.join("labels").exists());
+
+    // The bound connection connects the chat's servers with the chat's
+    // environment, as its turns would.
+    view(&mut owner, ephemeral.id, CONNECT).await;
+    let shown = settled(&mut owner, ephemeral.id).await;
+    assert_eq!(row(&shown, "notes").state, McpConnectionState::Connected);
+    assert_eq!(row(&shown, "labels").state, McpConnectionState::Connected);
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("labels")).unwrap(),
+        "ephemeral\n"
+    );
+
+    // Its failures keep no text, in its view and in the status that every
+    // client reads.
+    const REDACTED: &str = "ephemeral tool request failed";
+    assert_eq!(
+        row(&shown, "broken").state,
+        McpConnectionState::Failed {
+            error: REDACTED.into()
+        }
+    );
+    let statuses = statuses(&mut client).await;
+    let status = |name: &str| statuses.iter().find(|status| status.name == name).unwrap();
+    assert_eq!(status("broken").last_error.as_deref(), Some(REDACTED));
+    assert_eq!(status("notes").connected_sessions, 1);
+    drop(owner);
+    daemon.stop().await;
+}
+
+/// Both daemon kinds refuse an unknown chat, and a deleted one with the text
+/// binding it shows, so no MCP request reaches a chat that cannot run.
+#[tokio::test]
+async fn either_daemon_refuses_mcp_requests_for_unknown_or_deleted_chats() {
+    let fixture = Fixture::new();
+    initialize(&fixture);
+    let (_provider, endpoint) = listener().await;
+    let view = |session_id| {
+        ClientAction::Mcp(Box::new(McpSessionRequest {
+            session_id,
+            action: McpSessionAction::View {
+                connect: true,
+                keepalive: true,
+            },
+        }))
+    };
+    fn not_found(result: Result<ServerResult, RuntimeError>, expected: Option<&str>) {
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::NotFound, message, .. }))
+                    if expected.is_none_or(|expected| message == expected)
+            ),
+            "{result:?}"
+        );
+    }
+    for executor in [true, false] {
+        let (daemon, mut client) = if executor {
+            fixture.start(&endpoint).await
+        } else {
+            fixture.start_config(None).await
+        };
+        not_found(bounded(client.request(view(SessionId::new()))).await, None);
+
+        let durable = chat(&fixture, &mut client, "durable").await;
+        archive(&mut client, &durable).await.unwrap();
+        not_found(
+            bounded(client.request(view(durable.id))).await,
+            Some(&format!(
+                "This chat was deleted. Restore it with quip session unarchive {}.",
+                durable.id
+            )),
+        );
+
+        // An ephemeral chat cannot be restored, so its refusal names no command.
+        let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+        let CommandResult::Session(ephemeral) =
+            command(ask(&mut owner, fixture.ephemeral_create()).await).result
+        else {
+            panic!("expected the ephemeral chat");
+        };
+        archive(&mut owner, &ephemeral).await.unwrap();
+        not_found(
+            bounded(owner.request(view(ephemeral.id))).await,
+            Some("This chat was deleted."),
+        );
+        assert!(!fixture.cwd.join("process-ids").exists());
+        drop(owner);
+        daemon.stop().await;
+    }
+}
+
+pub(super) const LOOK: McpSessionAction = McpSessionAction::View {
+    connect: false,
+    keepalive: false,
+};
+pub(super) const CONNECT: McpSessionAction = McpSessionAction::View {
+    connect: true,
+    keepalive: true,
+};
+const KEEPALIVE: McpSessionAction = McpSessionAction::View {
+    connect: false,
+    keepalive: true,
+};
+
+/// A server that never answers `initialize`. It writes `hung` when it starts.
+const HUNG: &str = ": > hung\nwhile IFS= read -r line; do :; done";
+
+/// A server whose tool list grows once `change` exists, which it announces.
+const CHANGING: &str = r#"
+( while ! test -f change; do /bin/sleep 0.02; done
+  : > changed
+  printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n' ) &
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"changing","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        tools='{"name":"draft","inputSchema":{"type":"object"}}'
+        if test -f changed; then
+            tools="$tools"',{"name":"publish","description":"Publishes a draft.","inputSchema":{"type":"object"}}'
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[%s]}}\n' "$id" "$tools";;
+    esac
+done
+"#;
+
+fn mcp(session_id: SessionId, action: McpSessionAction) -> ClientAction {
+    ClientAction::Mcp(Box::new(McpSessionRequest { session_id, action }))
+}
+
+pub(super) async fn view(
+    client: &mut Client,
+    session_id: SessionId,
+    action: McpSessionAction,
+) -> McpSessionView {
+    let ServerResult::McpSession(view) = ask(client, mcp(session_id, action)).await else {
+        panic!("expected an MCP view");
+    };
+    *view
+}
+
+/// Polls the chat's view until no row is connecting.
+pub(super) async fn settled(client: &mut Client, session_id: SessionId) -> McpSessionView {
+    bounded(async {
+        loop {
+            let view = view(client, session_id, LOOK).await;
+            if !view
+                .servers
+                .iter()
+                .any(|row| row.state == McpConnectionState::Connecting)
+            {
+                break view;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+pub(super) fn row<'a>(view: &'a McpSessionView, name: &str) -> &'a McpServerView {
+    view.servers
+        .iter()
+        .find(|row| row.name == name)
+        .unwrap_or_else(|| panic!("no row for {name} in {view:?}"))
+}
+
+fn reconnect(expected_attempt: Option<u64>) -> McpSessionAction {
+    McpSessionAction::Reconnect {
+        server: McpServerRef::Configured("notes".into()),
+        expected_attempt,
+    }
+}
+
+/// Adds a stdio server that runs `script` in the fixture directory.
+fn add_server(fixture: &Fixture, store: &SettingsStore, name: &str, script: &str) {
+    add(
+        store,
+        name,
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: fixture.cwd.clone(),
+            inherit_environment: Some(Vec::new()),
+        },
+    );
+}
+
+fn add(store: &SettingsStore, name: &str, server: McpServerSettings) {
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.mcp.servers.insert(name.into(), server);
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+/// The process IDs the notes server wrote, oldest first.
+pub(super) fn pids(fixture: &Fixture) -> Vec<String> {
+    fs::read_to_string(fixture.cwd.join("process-ids"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+        .status()
+        .unwrap()
+        .success()
+}
+
+pub(super) async fn exited(pid: &str) {
+    bounded(async {
+        while alive(pid) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_view_connects_a_chats_servers_and_reports_one_that_cannot_start() {
+    let fixture = Fixture::new();
+    let (store, _) = initialize(&fixture);
+    add(
+        &store,
+        "broken",
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: fixture.cwd.join("missing-server"),
+            args: Vec::new(),
+            cwd: fixture.cwd.clone(),
+            inherit_environment: Some(Vec::new()),
+        },
+    );
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = chat(&fixture, &mut client, "view").await;
+
+    // Two clients connecting at once start one attempt per server.
+    let mut other = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let (first, second) = tokio::join!(
+        view(&mut client, session.id, CONNECT),
+        view(&mut other, session.id, CONNECT)
+    );
+    for name in ["broken", "notes"] {
+        assert!(row(&first, name).attempt > 0);
+        assert_eq!(row(&first, name).attempt, row(&second, name).attempt);
+    }
+    let shown = settled(&mut client, session.id).await;
+    let notes = row(&shown, "notes");
+    assert_eq!(notes.state, McpConnectionState::Connected);
+    assert_eq!(notes.server, McpServerRef::Configured("notes".into()));
+    assert_eq!(notes.scope, McpServerScope::Global);
+    assert_eq!(notes.transport, Some(McpTransport::Stdio));
+    assert!(notes.source.ends_with("settings.toml"));
+    assert_eq!(notes.tools.len(), 1);
+    assert_eq!(notes.tools[0].name, "write_note");
+    let broken = row(&shown, "broken");
+    assert!(
+        matches!(&broken.state, McpConnectionState::Failed { error } if error.contains("could not start")),
+        "{broken:?}"
+    );
+    assert_eq!(pids(&fixture).len(), 1);
+
+    // Connecting again retries neither the failed nor the connected server.
+    let again = view(&mut client, session.id, CONNECT).await;
+    for name in ["broken", "notes"] {
+        assert_eq!(row(&again, name).attempt, row(&shown, name).attempt);
+    }
+    assert_eq!(row(&again, "broken").state, broken.state);
+    let statuses = statuses(&mut client).await;
+    let status = |name: &str| statuses.iter().find(|status| status.name == name).unwrap();
+    assert_eq!(status("notes").connected_sessions, 1);
+    assert!(status("broken").last_error.is_some());
+    assert_eq!(pids(&fixture).len(), 1);
+    drop(other);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_turn_does_not_wait_for_a_server_the_manager_is_still_connecting() {
+    let fixture = Fixture::new();
+    let (store, _) = initialize(&fixture);
+    add_server(&fixture, &store, "hung", HUNG);
+    let (provider, endpoint) = listener().await;
+    let (arrived, arrival) = oneshot::channel();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, first) = request(&provider).await;
+        arrived.send(()).unwrap();
+        assert!(has_tool(&first));
+        assert!(!first["tools"].as_array().unwrap().iter().any(|tool| {
+            tool["function"]["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("mcp__hung__"))
+        }));
+        reply(&mut stream, &tool("while-hung", NOTE_TOOL, json!({}))).await;
+        let (mut stream, second) = request(&provider).await;
+        assert!(model_saw(&second, STORED));
+        reply(
+            &mut stream,
+            &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        vec![first, second]
+    })));
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = chat(&fixture, &mut client, "busy").await;
+    view(&mut client, session.id, CONNECT).await;
+    bounded(async {
+        loop {
+            let shown = view(&mut client, session.id, LOOK).await;
+            if row(&shown, "notes").state == McpConnectionState::Connected
+                && fixture.cwd.join("hung").exists()
+            {
+                assert_eq!(row(&shown, "hung").state, McpConnectionState::Connecting);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // The turn waits at most the discovery timeout for the manager's connect
+    // and then goes on without the server. The connect itself may take the
+    // manager's 30-second limit, so the first request arriving while it still
+    // runs shows that the turn did not wait for it to finish or fail. The
+    // order is checked rather than the time, which a loaded host stretches.
+    let run = start_turn(&mut client, &session).await;
+    bounded(arrival).await.unwrap();
+    let shown = view(&mut client, session.id, LOOK).await;
+    assert_eq!(row(&shown, "hung").state, McpConnectionState::Connecting);
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    provider.finish().await;
+    assert_eq!(notes_calls(&fixture), ["write_note busy"]);
+    let shown = view(&mut client, session.id, LOOK).await;
+    assert_eq!(row(&shown, "hung").state, McpConnectionState::Connecting);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn reconnect_starts_the_server_again_once_per_attempt() {
+    let fixture = Fixture::new();
+    initialize(&fixture);
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = chat(&fixture, &mut client, "reconnect").await;
+    view(&mut client, session.id, CONNECT).await;
+    let first = row(&settled(&mut client, session.id).await, "notes").attempt;
+    let old = pids(&fixture);
+    assert_eq!(old.len(), 1);
+
+    let second = row(
+        &view(&mut client, session.id, reconnect(Some(first))).await,
+        "notes",
+    )
+    .attempt;
+    assert!(second > first);
+    let shown = settled(&mut client, session.id).await;
+    assert_eq!(row(&shown, "notes").state, McpConnectionState::Connected);
+    let ids = pids(&fixture);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    exited(&ids[0]).await;
+
+    // A retried request names an attempt that is no longer current.
+    let shown = view(&mut client, session.id, reconnect(Some(first))).await;
+    assert_eq!(row(&shown, "notes").attempt, second);
+    assert_eq!(row(&shown, "notes").state, McpConnectionState::Connected);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(pids(&fixture), ids);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn applying_a_disable_stops_the_server_and_refuses_its_advertised_tool() {
+    let fixture = Fixture::new();
+    let (store, original) = initialize(&fixture);
+    let (provider, endpoint) = listener().await;
+    let (advertised, advertised_ready) = oneshot::channel();
+    let (disabled, disabled_ready) = oneshot::channel();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, first) = request(&provider).await;
+        assert!(has_tool(&first));
+        advertised.send(()).unwrap();
+        bounded(disabled_ready).await.unwrap();
+        reply(&mut stream, &tool("after-sync", NOTE_TOOL, json!({}))).await;
+        let (mut stream, second) = request(&provider).await;
+        assert!(!has_tool(&second));
+        assert!(model_saw(&second, DISABLED));
+        reply(
+            &mut stream,
+            &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        vec![first, second]
+    })));
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = chat(&fixture, &mut client, "sync").await;
+    view(&mut client, session.id, CONNECT).await;
+    settled(&mut client, session.id).await;
+    let [pid] = &pids(&fixture)[..] else {
+        panic!("one server started");
+    };
+    let run = start_turn(&mut client, &session).await;
+    bounded(advertised_ready).await.unwrap();
+    // The turn used the session the view opened.
+    assert_eq!(pids(&fixture).len(), 1);
+
+    let mut settings = original.settings;
+    settings
+        .mcp
+        .servers
+        .get_mut("notes")
+        .unwrap()
+        .set_enabled(false);
+    store.update(&original.stamp, settings).unwrap();
+    let sync = McpSessionAction::Sync {
+        server: McpServerRef::Configured("notes".into()),
+    };
+    let shown = view(&mut client, session.id, sync).await;
+    let notes = row(&shown, "notes");
+    assert!(!notes.enabled);
+    assert_eq!(notes.state, McpConnectionState::Disabled);
+    exited(pid).await;
+    disabled.send(()).unwrap();
+
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    provider.finish().await;
+    let tools = invocations(&mut client, run.id).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].state, ToolState::Settled);
+    assert!(outcome_contains(&tools[0], DISABLED));
+    assert!(!fixture.cwd.join("notes-calls").exists());
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn child_and_restricted_chats_list_unavailable_servers_until_permissions_widen() {
+    let fixture = Fixture::new();
+    let (store, original) = initialize(&fixture);
+    let (_provider, endpoint) = listener().await;
+    let mut settings = original.settings;
+    settings.execution = ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+        endpoint,
+        model: "fixture-qwen".into(),
+        ..ExternalQwenSettings::default()
+    });
+    settings.agents.permissions.shell = false;
+    let snapshot = store.update(&original.stamp, settings).unwrap();
+    let config = snapshot
+        .settings
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap();
+    let (daemon, mut client) = fixture.start_config(config).await;
+    let root = chat(&fixture, &mut client, "root").await;
+    let response = ask(
+        &mut client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: Some(root.id),
+            cwd: fixture.cwd.to_str().unwrap().into(),
+            name: "child".into(),
+            environment: root.environment,
+        }))),
+    )
+    .await;
+    let CommandResult::Session(child) = command(response).result else {
+        panic!("expected the child chat");
+    };
+    let only_roots = "MCP servers are available only to unrestricted root chats.";
+    let full_only = "MCP servers need full agent permissions in Quip settings.";
+    for (session, reason) in [(&child, only_roots), (&root, full_only)] {
+        let shown = view(&mut client, session.id, CONNECT).await;
+        assert_eq!(shown.restriction.as_deref(), Some(reason));
+        assert_eq!(
+            row(&shown, "notes").state,
+            McpConnectionState::Unavailable {
+                reason: reason.into()
+            }
+        );
+    }
+    assert!(!fixture.cwd.join("process-ids").exists());
+
+    // Widened permissions apply at the next view.
+    let mut widened = snapshot.settings;
+    widened.agents.permissions = AgentPermissions::FULL;
+    store.update(&snapshot.stamp, widened).unwrap();
+    let shown = view(&mut client, root.id, CONNECT).await;
+    assert_eq!(shown.restriction, None);
+    assert_eq!(
+        row(&settled(&mut client, root.id).await, "notes").state,
+        McpConnectionState::Connected
+    );
+    let shown = view(&mut client, child.id, CONNECT).await;
+    assert_eq!(shown.restriction.as_deref(), Some(only_roots));
+    assert_eq!(pids(&fixture).len(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_keepalive_shows_tools_the_server_added() {
+    let fixture = Fixture::new();
+    let (store, _) = initialize(&fixture);
+    add_server(&fixture, &store, "changing", CHANGING);
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = chat(&fixture, &mut client, "changing").await;
+    view(&mut client, session.id, CONNECT).await;
+    let shown = settled(&mut client, session.id).await;
+    assert_eq!(row(&shown, "changing").tools.len(), 1);
+
+    fs::write(fixture.cwd.join("change"), "").unwrap();
+    let shown = bounded(async {
+        loop {
+            let shown = view(&mut client, session.id, KEEPALIVE).await;
+            if row(&shown, "changing").tools.len() == 2 {
+                break shown;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let changing = row(&shown, "changing");
+    assert_eq!(changing.state, McpConnectionState::Connected);
+    assert_eq!(changing.tools[1].name, "publish");
+    assert_eq!(changing.tools[1].description, "Publishes a draft.");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn stopping_the_daemon_does_not_wait_for_a_server_that_never_answers() {
+    let fixture = Fixture::new();
+    let (store, _) = initialize(&fixture);
+    add_server(&fixture, &store, "hung", HUNG);
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = chat(&fixture, &mut client, "stop").await;
+    view(&mut client, session.id, CONNECT).await;
+    bounded(async {
+        while !fixture.cwd.join("hung").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let shown = view(&mut client, session.id, LOOK).await;
+    assert_eq!(row(&shown, "hung").state, McpConnectionState::Connecting);
+    drop(client);
+    let stopping = std::time::Instant::now();
+    daemon.stop().await;
+    assert!(stopping.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn a_stopping_daemon_answers_only_views_that_connect_nothing() {
+    let fixture = Fixture::new();
+    initialize(&fixture);
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = chat(&fixture, &mut client, "drain").await;
+    let status = quip_runtime::lifecycle_status(&mut client).await.unwrap();
+    let ticket = ShutdownTicket::new(&status, false);
+    bounded(quip_runtime::prepare_shutdown(&mut client, &ticket))
+        .await
+        .unwrap();
+    bounded(async {
+        loop {
+            let status = quip_runtime::lifecycle_status(&mut client).await.unwrap();
+            if status.operation.unwrap().phase == ShutdownPhase::Prepared {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let shown = view(&mut client, session.id, KEEPALIVE).await;
+    assert_eq!(row(&shown, "notes").state, McpConnectionState::Starting);
+    for action in [
+        CONNECT,
+        reconnect(None),
+        McpSessionAction::Sync {
+            server: McpServerRef::Configured("notes".into()),
+        },
+    ] {
+        let refused = bounded(client.request(mcp(session.id, action))).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(RuntimeError::Remote(ProtocolError {
+                    code: ErrorCode::Busy,
+                    ..
+                }))
+            ),
+            "{refused:?}"
+        );
+    }
+    assert!(!fixture.cwd.join("process-ids").exists());
+    bounded(quip_runtime::abort_shutdown(&mut client, &ticket))
+        .await
+        .unwrap();
+    view(&mut client, session.id, CONNECT).await;
+    assert_eq!(
+        row(&settled(&mut client, session.id).await, "notes").state,
+        McpConnectionState::Connected
+    );
     daemon.stop().await;
 }
 

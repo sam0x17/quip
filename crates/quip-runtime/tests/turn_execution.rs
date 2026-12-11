@@ -54,6 +54,8 @@ mod permissions_live;
 mod quip_paths;
 #[path = "turn_execution/refusals.rs"]
 mod refusals;
+#[path = "turn_execution/reload.rs"]
+mod reload;
 #[path = "turn_execution/resources.rs"]
 mod resources;
 #[path = "turn_execution/retry.rs"]

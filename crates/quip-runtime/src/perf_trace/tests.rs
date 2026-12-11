@@ -164,6 +164,7 @@ fn action_names_come_from_the_frame_tag() {
         ClientAction::ExpandPromptTemplate {
             session_id,
             input: "/template".into(),
+            templates_only: false,
         },
         ClientAction::BindSession { session_id },
         ClientAction::ListEphemeral,

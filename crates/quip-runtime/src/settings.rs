@@ -22,7 +22,7 @@ use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
     ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
 };
-use quip_types::{DaemonIdentity, TimestampMs};
+use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -124,6 +124,13 @@ pub struct Settings {
         skip_serializing_if = "lightpanda_default_timeout"
     )]
     pub lightpanda_idle_timeout_seconds: u64,
+    /// Whether a project folder's MCP servers and extensions start when
+    /// neither the chat's grant nor a saved decision decides the folder. `ask` (the default, which the file omits) starts
+    /// none until the user decides; `always` starts new and changed ones
+    /// without saving anything, unless the folder is decided untrusted;
+    /// `never` starts none and never asks.
+    #[serde(default, skip_serializing_if = "DefaultProjectTrust::is_ask")]
+    pub default_project_trust: DefaultProjectTrust,
     /// Continue a model download from the Pirate Face BitTorrent swarm when
     /// Hugging Face is unreachable or refuses it. Each model download reads
     /// it when it starts.
@@ -155,6 +162,7 @@ impl Default for Settings {
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
+            default_project_trust: DefaultProjectTrust::Ask,
             pirate_face_fallback: enabled_by_default(),
         }
     }
@@ -504,6 +512,15 @@ pub struct SkillPreferences {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
+    /// The user roots: `~/.quip/skills`, the legacy agent directory's
+    /// `skills` and `~/.agents/skills`. Written only when off.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub user: bool,
+    /// The chat's project roots: `.quip/skills`, the legacy project
+    /// directory's `skills` and each `.agents/skills` up to the Git root.
+    /// Written only when off.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub project: bool,
     /// The skills shipped with Quip (`conversation-transfer`). Written only
     /// when turned off, so older releases still read the file.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
@@ -519,6 +536,8 @@ impl Default for SkillPreferences {
             codex: true,
             claude: true,
             claude_plugins: true,
+            user: true,
+            project: true,
             builtin: true,
             additional_dirs: Vec::new(),
             disabled_skills: Vec::new(),
@@ -534,6 +553,8 @@ impl SkillPreferences {
             codex: self.codex,
             claude: self.claude,
             claude_plugins: self.claude_plugins,
+            user: self.user,
+            project: self.project,
             builtin: self.builtin,
             additional_dirs: self.additional_dirs.clone(),
             disabled_skills: self.disabled_skills.clone(),

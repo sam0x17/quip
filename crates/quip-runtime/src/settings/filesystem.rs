@@ -222,8 +222,9 @@ impl Directory {
     }
 
     /// Take the lock file `name` exclusively, waiting while another holds
-    /// it. The lock lasts until the returned [`Lock`] is dropped.
-    pub(super) fn lock(&self, name: &str) -> SettingsResult<Lock> {
+    /// it. The lock lasts until the returned [`Lock`] is dropped. It blocks
+    /// until the lock is free, so the daemon takes it on a blocking thread.
+    pub(crate) fn lock(&self, name: &str) -> SettingsResult<Lock> {
         self.lock_with(name, fs2::FileExt::lock_exclusive)
     }
 

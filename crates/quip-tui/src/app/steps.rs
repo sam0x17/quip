@@ -19,6 +19,7 @@ impl App {
     pub(super) fn worker_update(&mut self, update: Update, actions: &mpsc::Sender<Action>) {
         self.update(update);
         self.apply_requested_chat_model(actions);
+        self.send_mcp_reconnects(actions);
         self.poll_prefetch();
         self.sync_patches(actions);
         self.read_image_dimensions(actions);
@@ -37,6 +38,10 @@ impl App {
     ) -> Result<(), TuiError> {
         frames.receive(Cause::Settings, dirty);
         dirty |= self.poll_settings(actions);
+        // A reload finishes when the daemon's and the background read's
+        // halves have both arrived.
+        frames.receive(Cause::Update, dirty);
+        dirty |= self.poll_reload(actions);
         frames.receive(Cause::Flash, dirty);
         dirty |= self.poll_flash();
         // Patches that arrived, or their deadline, release a waiting change.
