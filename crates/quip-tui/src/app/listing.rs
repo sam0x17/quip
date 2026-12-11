@@ -212,6 +212,65 @@ struct Listing<'a> {
     quiet: bool,
 }
 
+/// Where the terminal's own theme loads are shown from, for text drawn
+/// outside a chat, such as `quip theme check`'s: the working directory, the
+/// home directory and the compatible agent directory, as the listing shortens
+/// and labels paths against them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ThemeText<'a> {
+    pub(crate) cwd: Option<&'a Path>,
+    pub(crate) home: Option<&'a Path>,
+    pub(crate) agent: Option<&'a Path>,
+}
+
+impl ThemeText<'_> {
+    /// The `[Theme conflicts]` section of `client`, as the listing draws it,
+    /// in plain text without control characters: its title, then each row,
+    /// unwrapped. Empty when the section does not show.
+    pub(crate) fn conflicts(&self, client: &ClientResources) -> Vec<String> {
+        let inventory = ResourceInventory::default();
+        let rows = self.listing(&inventory, client).rows(u16::MAX, false);
+        let mut lines: Vec<String> = rows
+            .iter()
+            .map(|row| row.spans.iter().map(|span| span.content.as_ref()).collect())
+            .collect();
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let start = lines.iter().position(|line| !line.is_empty());
+        lines.split_off(start.unwrap_or(lines.len()))
+    }
+
+    /// `path` after the label of where `client` loaded it from, such as
+    /// `auto (user) ~/.quip/themes/ocean.json`, as `[Theme conflicts]` shows
+    /// a theme's file, without control characters.
+    pub(crate) fn source(&self, client: &ClientResources, path: &str) -> String {
+        let inventory = ResourceInventory::default();
+        safe(&self.listing(&inventory, client).sources().path(path))
+    }
+
+    fn listing<'a>(
+        &self,
+        inventory: &'a ResourceInventory,
+        client: &'a ClientResources,
+    ) -> Listing<'a>
+    where
+        Self: 'a,
+    {
+        Listing {
+            inventory,
+            extension_issues: &[],
+            trust: &[],
+            client,
+            cwd: self.cwd,
+            home: self.home,
+            agent: self.agent,
+            // Only the diagnostic sections.
+            quiet: true,
+        }
+    }
+}
+
 /// One logical line of a section: spans whose text may hold newlines, which
 /// start new rows as they do in the reference agent's `Text`.
 type Spans = Vec<Span<'static>>;

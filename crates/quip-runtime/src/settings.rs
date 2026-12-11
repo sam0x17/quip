@@ -676,8 +676,9 @@ pub struct SkillPreferences {
     /// Written only when off.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub project: bool,
-    /// The skills shipped with Quip (`conversation-transfer`). Written only
-    /// when turned off, so older releases still read the file.
+    /// The skills shipped with Quip (`conversation-transfer` and
+    /// `theme-authoring`). Written only when turned off, so older releases
+    /// still read the file.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub builtin: bool,
     pub additional_dirs: Vec<PathBuf>,

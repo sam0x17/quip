@@ -595,7 +595,9 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
 /// `quip --version` and the doctor name the build's commit the same way:
 /// the release, then the Git commit shortened to 12 characters, a
 /// packager's `QUIP_BUILD_COMMIT`, or `unknown` for a build outside a Git
-/// checkout (`build_identity`'s tests cover that case).
+/// checkout (`build_identity`'s tests cover that case). A test build with
+/// fault points adds ` (fault-injection)` to `--version` only, which the
+/// fault plan tests check.
 #[test]
 fn version_and_doctor_name_the_same_build_commit() {
     let build = quip_runtime::build_identity();
@@ -605,9 +607,14 @@ fn version_and_doctor_name_the_same_build_commit() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let suffix = if quip_types::fault::ENABLED {
+        " (fault-injection)"
+    } else {
+        ""
+    };
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("quip {expected}\n")
+        format!("quip {expected}{suffix}\n")
     );
 
     let root = tempfile::tempdir_in("/tmp").unwrap();

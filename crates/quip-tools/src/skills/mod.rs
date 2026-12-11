@@ -20,8 +20,8 @@ pub use prompt::load_skill_definition;
 pub use tool::ActiveSkill;
 
 pub use builtin::{
-    BUILTIN_SKILLS, BUILTIN_SKILLS_VERSION, BuiltinSkill, MaterializedSkills, builtin_root,
-    materialize_builtin,
+    BUILTIN_SKILLS, BUILTIN_SKILLS_VERSION, BuiltinFile, BuiltinSkill, MaterializedSkills,
+    builtin_root, materialize_builtin,
 };
 pub use command::{body, invocation_text};
 pub use discovery::{discover, discover_with_cancellation};

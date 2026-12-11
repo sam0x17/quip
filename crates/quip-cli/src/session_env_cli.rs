@@ -251,7 +251,7 @@ fn refusal(error: ProtocolError) -> Box<dyn Error> {
 /// environment. A chat without a readable snapshot reports why, and every
 /// name a refresh would capture as added.
 fn dry_run(store: &EnvironmentStore, session: &Session) -> serde_json::Value {
-    let current: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let current = EnvironmentStore::current_variables();
     let compared = match session.environment {
         None => Err(EnvironmentProblem::NotBound),
         Some(id) => store

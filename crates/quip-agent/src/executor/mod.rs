@@ -56,6 +56,7 @@ use crate::{
         CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
         ProjectionBuilder, SYSTEM_OVERRIDE_SECTION,
     },
+    perf,
 };
 use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelProvider, PartialResponse,
@@ -408,9 +409,8 @@ impl Executor {
         options: RunOptions<'_>,
     ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
-        let result = self
-            .execute_inner(lease, cancellation, options, &mut progress)
-            .await;
+        let execution = || self.execute_inner(lease, cancellation, options, &mut progress);
+        let result = perf::run(perf::Kind::Run, execution).await;
         progress.finish(&result);
         result
     }
@@ -667,9 +667,10 @@ impl Executor {
                     .last()
                     .is_some_and(|message| message.role != Role::User)
                     && matches!(
-                        self.journal
-                            .advance_input(lease, InputBoundary::Request)
-                            .await?,
+                        perf::timed(perf::Kind::Commit, || {
+                            self.journal.advance_input(lease, InputBoundary::Request)
+                        })
+                        .await?,
                         InputAdvance::Appended
                     )
                 {
@@ -680,6 +681,7 @@ impl Executor {
                 return self.end_answer(lease).await;
             }
             progress.phase(TurnPhase::WaitingForModel);
+            let admission_span = perf::span(perf::Kind::Admission);
             // A boundary pause that arrives while the request waits for the
             // engine or a slot stops it there, before it stages mail it would
             // not answer.
@@ -774,6 +776,7 @@ impl Executor {
                     return self.block(lease, reason).await;
                 }
             }
+            admission_span.finish();
             if stop.is_cancelled() {
                 drop(permit);
                 return self.pause(lease, BOUNDARY_PAUSE).await;
@@ -920,17 +923,19 @@ impl Executor {
                     .await?;
                 // The request and its costs read the setting once per pass.
                 let block_images = self.images_blocked();
-                let mut costs = if block_images {
-                    blocked_image_costs(&loaded.projection, estimator)
-                } else {
-                    context_costs(
-                        &loaded.projection,
-                        &self.blobs,
-                        provider.image_tokens(),
-                        estimator,
-                        &mut image_sizes,
-                    )
-                };
+                let mut costs = perf::time(perf::Kind::ContextCosts, || {
+                    if block_images {
+                        blocked_image_costs(&loaded.projection, estimator)
+                    } else {
+                        context_costs(
+                            &loaded.projection,
+                            &self.blobs,
+                            provider.image_tokens(),
+                            estimator,
+                            &mut image_sizes,
+                        )
+                    }
+                });
                 let mut options = self.request_options.clone();
                 options.block_images = block_images;
                 if let Some(route) = &route {
@@ -1037,10 +1042,12 @@ impl Executor {
                         }
                     }
                 }
+                let mut prepare_span = perf::span(perf::Kind::PrepareRequest);
                 let request =
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
                         Err(error) => {
+                            drop(prepare_span);
                             if matches!(error, bridge::BridgeError::Limit(_))
                                 && !retry.recovered_capacity
                             {
@@ -1098,6 +1105,8 @@ impl Executor {
                     };
                 let estimate = estimator.request_tokens(&loaded.projection, &costs);
                 let fallback = estimate.tokens;
+                prepare_span.items(usize::try_from(fallback).unwrap_or(usize::MAX));
+                prepare_span.finish();
                 let mut input_tokens = fallback;
                 // An external model is counted only without a usage anchor,
                 // and a failed count falls back to the estimate (EP §5.5).
@@ -1110,7 +1119,7 @@ impl Executor {
                         biased;
                         _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
-                        count = provider.count_tokens(&request) => count,
+                        count = perf::timed_with(perf::Kind::CountTokens, || provider.count_tokens(&request), |count| count.input_tokens) => count,
                     };
                     if let (Err(error), Some(gate)) = (&count, gate)
                         && is_capacity(error)
@@ -1471,11 +1480,8 @@ impl Executor {
     /// The store checks both and completes the run in one transaction, and
     /// counts the step that ended toward update-only exchanges.
     async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
-        match self
-            .journal
-            .advance_input(lease, InputBoundary::Final)
-            .await?
-        {
+        let advance = || self.journal.advance_input(lease, InputBoundary::Final);
+        match perf::timed(perf::Kind::Commit, advance).await? {
             InputAdvance::Appended => Ok(FinalBoundary::Steered),
             InputAdvance::Mail => Ok(FinalBoundary::Mail),
             InputAdvance::Finished(run) => Self::completed(run).map(FinalBoundary::Finished),

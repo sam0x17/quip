@@ -505,7 +505,7 @@ async fn an_admitted_project_server_replaces_the_global_one() {
         PROJECT
     ));
     assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
-    assert_eq!(lines(&fixture.cwd.join("notes-calls")), ["global"]);
+    assert_eq!(super::mcp::notes_calls(&fixture), ["write_note global"]);
     super::mcp::exited(&global).await;
     daemon.stop().await;
 }

@@ -464,6 +464,73 @@ fn resource_diagnostics_name_the_project_resources_that_do_not_start() {
     }
 }
 
+/// `quip theme check` prints the `[Theme conflicts]` rows a chat's listing
+/// draws for the same theme loads, multi-line messages, labels and control
+/// characters included, without wrapping them.
+#[test]
+fn theme_text_gives_the_listing_s_theme_conflicts_rows() {
+    let message = "Invalid theme \"/home/u/.quip/themes/bad.json\":\n\n\nOther errors:\n  - /colors/bogus: schema is false\u{1b}[2J";
+    let client = ClientResources {
+        sources: vec![ClientSource {
+            path: "/home/u/.quip/themes/solarized.json".into(),
+            scope: ResourceScope::User,
+            label: Some("auto (user)"),
+        }],
+        diagnostics: vec![
+            ClientDiagnostic {
+                section: ClientSection::ThemeConflicts,
+                diagnostic: diagnostic(
+                    DiagnosticSeverity::Warning,
+                    Some("/home/u/.quip/themes/bad.json"),
+                    message,
+                ),
+            },
+            ClientDiagnostic {
+                section: ClientSection::ThemeConflicts,
+                diagnostic: collision(
+                    "solarized",
+                    "/home/u/.quip/themes/solarized.json",
+                    "/home/u/proj/.ag/themes/solarized.json",
+                ),
+            },
+        ],
+    };
+    let inventory = ResourceInventory::default();
+    let rows = text(&listing(&inventory, &[], &client).rows(400, false));
+    let start = rows
+        .iter()
+        .position(|row| row == "[Theme conflicts]")
+        .unwrap();
+    let mut section = rows[start..].to_vec();
+    assert_eq!(section.pop().as_deref(), Some(""));
+    let shown = ThemeText {
+        cwd: Some(Path::new(CWD)),
+        home: Some(Path::new(HOME)),
+        agent: None,
+    };
+    assert_eq!(shown.conflicts(&client), section);
+    assert_eq!(
+        section,
+        [
+            "[Theme conflicts]",
+            "  \"solarized\" collision:",
+            "    ✓ auto (user) ~/.quip/themes/solarized.json",
+            "    ✗ ~/proj/.ag/themes/solarized.json (skipped)",
+            "  ~/.quip/themes/bad.json",
+            "    Invalid theme \"/home/u/.quip/themes/bad.json\":",
+            "",
+            "",
+            "Other errors:",
+            "  - /colors/bogus: schema is false",
+        ]
+    );
+    assert_eq!(
+        shown.source(&client, "/home/u/.quip/themes/solarized.json"),
+        "auto (user) ~/.quip/themes/solarized.json"
+    );
+    assert!(shown.conflicts(&NO_CLIENT).is_empty());
+}
+
 #[test]
 fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
     let legacy = ResourceInventory {

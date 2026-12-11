@@ -17,6 +17,7 @@ impl Supervisor {
             reply,
             ephemeral,
             _activity,
+            caller,
         } = control;
         let ClientAction::Mcp(request) = action else {
             return Some(Control {
@@ -24,6 +25,7 @@ impl Supervisor {
                 reply,
                 ephemeral,
                 _activity,
+                caller,
             });
         };
         let McpSessionRequest { session_id, action } = *request;

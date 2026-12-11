@@ -2,6 +2,9 @@
 #![doc = include_str!("../README.md")]
 
 mod assembler;
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 pub mod catalog;
 mod classify;
 pub mod download;

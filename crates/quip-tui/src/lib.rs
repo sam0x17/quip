@@ -3,6 +3,10 @@
 mod agent_lines;
 mod agents;
 mod app;
+/// The headless client the performance harness drives (hidden and unstable).
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub use app::bench;
 mod clipboard;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
@@ -18,6 +22,7 @@ mod presentation;
 pub mod settings;
 mod terminal;
 mod theme;
+pub mod theme_files;
 mod transcript;
 pub mod update_prompt;
 

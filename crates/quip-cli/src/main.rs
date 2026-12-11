@@ -40,6 +40,7 @@ mod settings_cli;
 mod settings_tui;
 mod setup_cli;
 mod source_update;
+mod theme_cli;
 mod trust_cli;
 mod update_cli;
 
@@ -49,8 +50,18 @@ use settings_cli::SettingsAction;
 
 /// `<version> (<commit>)`: the release and the source commit this build
 /// names, or `unknown` when it was built outside a Git checkout without
-/// `QUIP_BUILD_COMMIT`. The doctor's `version` check prints the same.
-static VERSION: LazyLock<String> = LazyLock::new(|| quip_runtime::build_identity().version_text());
+/// `QUIP_BUILD_COMMIT`. The doctor's `version` check prints the same. A test
+/// build with fault points adds ` (fault-injection)`, so a fixture can refuse
+/// a binary that would ignore its plan and the package rehearsal can prove the
+/// installed one has none.
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    let version = quip_runtime::build_identity().version_text();
+    if quip_types::fault::ENABLED {
+        format!("{version} (fault-injection)")
+    } else {
+        version
+    }
+});
 
 #[derive(Parser)]
 #[command(
@@ -289,6 +300,11 @@ enum Action {
         #[arg(long)]
         probe: bool,
     },
+    /// Check theme files for the terminal.
+    Theme {
+        #[command(subcommand)]
+        command: theme_cli::ThemeAction,
+    },
     /// Manage persistent sessions.
     Session {
         #[command(subcommand)]
@@ -512,7 +528,7 @@ fn terminal_safe(text: &str) -> String {
 fn main() {
     install_tls_provider();
     if let Err(error) = launch() {
-        if error.is::<doctor_cli::ChecksFailed>() {
+        if error.is::<doctor_cli::ChecksFailed>() || error.is::<theme_cli::ProblemsFound>() {
             std::process::exit(1);
         }
         // Argument diagnostics are printed as they are, without the `quip:` prefix.
@@ -571,6 +587,16 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::run_job_spool(limit)?;
         return Ok(());
     }
+    // Test builds read their fault plan here, after the helpers above, which
+    // must never act on one. Other builds read nothing.
+    let role = match &arguments.command {
+        Some(Action::Daemon {
+            command: DaemonAction::Run(_) | DaemonAction::ServeManaged { .. },
+        }) => quip_types::fault::Role::Daemon,
+        _ => quip_types::fault::Role::Cli,
+    };
+    quip_types::fault::init_from_env(role)
+        .map_err(|error| format!("{}: {error}", quip_types::fault::FAULTS_VARIABLE))?;
     if matches!(
         &arguments.command,
         Some(Action::Session {
@@ -722,6 +748,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Agents(options) => agent_cli::run(paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command).await?,
         Action::Env { command } => env_cli::run(&paths, command).await?,
+        Action::Theme { command } => theme_cli::run(&paths, command)?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
@@ -807,6 +834,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Agents(_)
                 | Action::Migration { .. }
                 | Action::Env { .. }
+                | Action::Theme { .. }
                 | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate

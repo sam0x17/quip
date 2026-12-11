@@ -29,12 +29,17 @@ async fn inventory(client: &mut Client, session_id: SessionId) -> ResourceInvent
     resources
 }
 
-/// The inventory's skills before the built-in one, which comes last and
-/// which the built-in skill tests check.
+/// The inventory's skills before the built-in ones, which come last, in
+/// the order Quip writes them, and which the built-in skill tests check.
 pub(super) fn own_skills(skills: &[SkillInfo]) -> &[SkillInfo] {
-    match skills.split_last() {
-        Some((last, own)) if last.name == "conversation-transfer" => own,
-        _ => skills,
+    let builtin: Vec<&str> = quip_tools::skills::BUILTIN_SKILLS
+        .iter()
+        .map(|skill| skill.name)
+        .collect();
+    let listed: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    match listed.strip_suffix(builtin.as_slice()) {
+        Some(own) => &skills[..own.len()],
+        None => skills,
     }
 }
 
