@@ -213,7 +213,8 @@ impl Modal {
         })
     }
 
-    /// Show the app's themes, terminal appearance and `--use-theme` on the Appearance page.
+    /// Show the app's themes, terminal appearance and theme setting in use on the Appearance
+    /// page.
     pub(super) fn set_themes(&mut self, themes: Themes) {
         self.themes = themes;
     }
