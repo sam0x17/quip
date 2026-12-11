@@ -97,6 +97,16 @@ first chat. A write that loses to another client's change is reread and
 retried once. `EnvironmentStore::create_session_with` creates a chat with a
 reserved ID or a name in the creating command.
 
+`session_reference` holds the steps behind `--session` and `--fork`. A value
+with a path separator, or ending with `.jsonl`, names a session file, which
+`import` imports as `quip session import` does, without asking, or finds
+when the same file was imported before; that import stands in for the file.
+Any other value resolves through `ResolveSession`. `fork` copies a chat's
+active path into the current directory, bound to a new snapshot of this
+process's environment: a chat changed meanwhile is read again once, a chat
+with nothing to copy becomes a new empty chat with its name and tool
+selection, and a definite refusal removes the snapshot.
+
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,
 settings persistence, and launchd and systemd user-service adapters. The service
