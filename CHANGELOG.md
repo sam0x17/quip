@@ -206,9 +206,6 @@ journal format or the library APIs.
 - `quip session import` into a 32,768-token chat now has about 12,500 usable
   tokens. It had about 5,300, below the 8,192 an import needs, so every import
   was refused.
-
-### Fixed
-
 - A settings save, or a step of a Quip update, could keep its lock for a
   moment after it finished if Quip was starting another process at the time.
   A `quip setup` or update right after it could then fail, saying that another

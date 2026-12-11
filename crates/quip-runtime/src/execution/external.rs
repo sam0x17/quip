@@ -82,7 +82,9 @@ pub(crate) const CLAUDE_PREFIX: &str = "claude/";
 
 /// Room for the next prompt and the first reply when fitting a conversation
 /// to a Claude model (interchange S12).
-#[cfg_attr(not(test), expect(dead_code, reason = "used by target_capacity"))]
+// `allow`, not `expect`: Rust 1.100 reports this constant of a dead
+// function as dead, and Rust 1.89 does not.
+#[cfg_attr(not(test), allow(dead_code, reason = "used by target_capacity"))]
 const FIRST_TURN_TOKENS: u64 = 16_000;
 
 /// Where a chat resolves: its snapshot and working directory.

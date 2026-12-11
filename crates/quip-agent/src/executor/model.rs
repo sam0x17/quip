@@ -192,11 +192,12 @@ impl ImageSizes {
 }
 
 /// Prompt costs outside the serialized conversation text. The system prompt
-/// and tool schemas are fixed, sized by the route's estimator. Each image in a user message, tool result, or
-/// delivered queued input is charged to its message as its Qwen4 vision
-/// expansion for the provider's preprocessing, using the size in the stored
-/// header, so compaction frees it with the message. An unreadable header is
-/// charged that backend's largest image, never the blob's byte length.
+/// and tool schemas are fixed, sized by the route's estimator. Each image in
+/// a user message, tool result, or delivered queued input is charged to its
+/// message as its Qwen4 vision expansion for the provider's preprocessing,
+/// using the size in the stored header, so compaction frees it with the
+/// message. An unreadable header is charged that backend's largest image,
+/// never the blob's byte length.
 pub fn context_costs(
     projection: &NativeProjection,
     blobs: &BlobStore,
