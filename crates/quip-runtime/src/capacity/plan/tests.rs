@@ -885,7 +885,11 @@ fn a_matched_or_stale_receipt_is_explained() {
     let facts = linux_facts();
     // A receipt measured on the plan's host, whose facts are not this test
     // machine's.
-    let mut target = CapacityTarget::for_installation(&settings, directory.path()).unwrap();
+    let paths = crate::RuntimePaths {
+        state: directory.path().to_owned(),
+        config: directory.path().to_owned(),
+    };
+    let mut target = CapacityTarget::for_installation(&settings, &paths).unwrap();
     target.profile.host = fingerprint(&facts.fingerprint_facts());
     assert_ne!(target.profile.host, crate::capacity::host_fingerprint());
     let receipt = CapacityReceipt::new(target.profile.clone(), 180_224, 1_765_324_800_000, "test");

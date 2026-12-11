@@ -101,7 +101,11 @@ impl CapacityView {
     /// The view of `settings` on this host as it is now, or `None` for a
     /// journal-only installation.
     pub(crate) fn read(settings: &Settings, state: &Path, config: &Path) -> Option<Self> {
-        let target = CapacityTarget::for_installation(settings, config)?;
+        let paths = quip_runtime::RuntimePaths {
+            state: state.to_owned(),
+            config: config.to_owned(),
+        };
+        let target = CapacityTarget::for_installation(settings, &paths)?;
         let lookup = target.lookup(state);
         let mut unreadable = Vec::new();
         let mut note = |what: &str, error: std::io::Error| {
@@ -729,6 +733,7 @@ pub(crate) mod tests {
             fallback: if automatic { 262_144 } else { 524_288 },
             instances: InstancePolicy::Automatic { max: 2 },
             allow_partial_offload: false,
+            gpus: Default::default(),
         }
     }
 

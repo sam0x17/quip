@@ -192,7 +192,7 @@ where
         return Ok(());
     }
     let snapshot = SettingsStore::open(&paths.config)?.load()?;
-    let lookup = CapacityTarget::for_installation(&snapshot.settings, &paths.config)
+    let lookup = CapacityTarget::for_installation(&snapshot.settings, paths)
         .map_or(ReceiptLookup::Missing, |target| target.lookup(&paths.state));
     apply_without_pins(
         &snapshot,

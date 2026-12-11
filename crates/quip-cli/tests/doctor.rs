@@ -212,7 +212,7 @@ fn doctor_reports_the_cap_the_running_daemon_holds() {
         .initialize(settings.clone())
         .unwrap();
     let daemon = fake_daemon(&paths, "Waiting.", Some(135_000));
-    let target = CapacityTarget::for_settings(&settings).unwrap();
+    let target = CapacityTarget::for_settings(&settings, &paths.state).unwrap();
     let lookup = target.lookup(&paths.state);
     let capacity = target.resolve_lookup(lookup.clone());
     write_applied(
@@ -396,7 +396,7 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     assert!(data["last_run"].is_null() && data["health"].is_null());
     assert!(!paths.state.exists(), "doctor must not create state");
 
-    let target = CapacityTarget::for_settings(&settings).unwrap();
+    let target = CapacityTarget::for_settings(&settings, &paths.state).unwrap();
     let receipt = CapacityReceipt::new(target.profile.clone(), 65_536, 1_796_774_400_000, "test");
     write_receipt(&paths.state, &receipt).unwrap();
     let receipt_text = std::fs::read_to_string(
@@ -450,7 +450,9 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
 
     // A receipt below the usable minimum is ignored and reported.
     let small = CapacityReceipt::new(
-        CapacityTarget::for_settings(&settings).unwrap().profile,
+        CapacityTarget::for_settings(&settings, &paths.state)
+            .unwrap()
+            .profile,
         4_096,
         1_796_774_400_000,
         "interrupted",
@@ -518,7 +520,7 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
     );
 
     // A measurement saved while the daemon runs applies at its next start.
-    let target = CapacityTarget::for_settings(&settings).unwrap();
+    let target = CapacityTarget::for_settings(&settings, &paths.state).unwrap();
     write_receipt(
         &paths.state,
         &CapacityReceipt::new(target.profile, 65_536, 1_796_774_400_000, "test"),

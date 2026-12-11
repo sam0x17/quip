@@ -46,7 +46,7 @@ pub use records::{
 pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
 
 use crate::{
-    capacity::host::HostFacts,
+    capacity::host::{GpuFacts, HostFacts},
     engine::llama_weights::GgufTier,
     settings::{
         ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
@@ -234,18 +234,24 @@ pub struct CapacityTarget {
     /// pin may exceed the full-offload measurement, because llama.cpp then
     /// puts what does not fit on the CPU.
     pub allow_partial_offload: bool,
+    /// The GPUs a managed llama.cpp launch uses, whose set token, if any,
+    /// ends `profile.backend_revision`. Other backends know no set.
+    pub gpus: GpuFacts,
 }
 
 impl CapacityTarget {
     /// The target for saved settings on this host as it is now. Managed
-    /// llama.cpp names the quantization tier setup installs;
+    /// llama.cpp names the quantization tier setup installs, and the GPUs
+    /// the inventory cache under `state_dir` gives for the saved choice;
     /// [`Self::for_installation`] reads the tier of the verified weights
     /// instead, as the daemon does.
-    pub fn for_settings(settings: &Settings) -> Option<Self> {
-        Self::for_settings_on(settings, &HostFacts::detect())
+    pub fn for_settings(settings: &Settings, state_dir: &Path) -> Option<Self> {
+        let host = HostFacts::detect();
+        let gpus = GpuFacts::cached_for(settings, state_dir, &host);
+        Self::for_settings_on(settings, &host, &gpus)
     }
 
-    fn for_settings_on(settings: &Settings, host: &HostFacts) -> Option<Self> {
+    fn for_settings_on(settings: &Settings, host: &HostFacts, gpus: &GpuFacts) -> Option<Self> {
         match &settings.execution {
             ExecutionSettings::JournalOnly => None,
             ExecutionSettings::ExternalQwen(external) => Some(Self::external(external, host)),
@@ -257,6 +263,7 @@ impl CapacityTarget {
                     GgufTier::setup(entry),
                     host,
                     settings.capacity.allow_partial_offload,
+                    gpus,
                 )
             }
         }
@@ -264,21 +271,27 @@ impl CapacityTarget {
 
     /// The target the daemon resolves for these settings and installation
     /// on this host as it is now: managed llama.cpp names the quantization
-    /// tier of the verified weights under `config_dir`. Without verified
-    /// weights it names the tier setup installs, because the engine cannot
-    /// start until setup verifies them.
-    pub fn for_installation(settings: &Settings, config_dir: &Path) -> Option<Self> {
-        Self::for_installation_on(settings, config_dir, &HostFacts::detect())
+    /// tier of the verified weights under the config directory, and the
+    /// GPUs the inventory cache under the state directory gives for the
+    /// saved choice, without running `nvidia-smi`. Without verified weights
+    /// it names the tier setup installs, because the engine cannot start
+    /// until setup verifies them.
+    pub fn for_installation(settings: &Settings, paths: &crate::RuntimePaths) -> Option<Self> {
+        let host = HostFacts::detect();
+        let gpus = GpuFacts::cached_for(settings, &paths.state, &host);
+        Self::for_installation_on(settings, &paths.config, &host, &gpus)
     }
 
-    /// [`Self::for_installation`] on a host with the facts `host`.
+    /// [`Self::for_installation`] on a host with the facts `host`, whose
+    /// launch uses the GPUs `gpus`.
     pub(crate) fn for_installation_on(
         settings: &Settings,
         config_dir: &Path,
         host: &HostFacts,
+        gpus: &GpuFacts,
     ) -> Option<Self> {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
-            return Self::for_settings_on(settings, host);
+            return Self::for_settings_on(settings, host, gpus);
         };
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let tier = settings
@@ -290,7 +303,13 @@ impl CapacityTarget {
                     .ok()
             })
             .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
-        Self::llama(managed, tier, host, settings.capacity.allow_partial_offload)
+        Self::llama(
+            managed,
+            tier,
+            host,
+            settings.capacity.allow_partial_offload,
+            gpus,
+        )
     }
 
     /// The external endpoint's target on a host with the facts `host`.
@@ -313,6 +332,7 @@ impl CapacityTarget {
             fallback: external.context_tokens,
             instances: InstancePolicy::Pinned(slots),
             allow_partial_offload: false,
+            gpus: GpuFacts::default(),
         }
     }
 
@@ -372,6 +392,7 @@ impl CapacityTarget {
                 None => InstancePolicy::Automatic { max: maximum },
             },
             allow_partial_offload: false,
+            gpus: GpuFacts::default(),
         })
     }
 
@@ -380,30 +401,38 @@ impl CapacityTarget {
     /// the weights, and its files feed the preset digest.
     /// `allow_partial_offload` lets a context pin exceed the measurement but
     /// leaves the profile alone: every probe measures the ceiling entirely
-    /// on the GPU, so a receipt applies under either setting.
+    /// on the GPU, so a receipt applies under either setting. `gpus` adds
+    /// its set token to the backend revision when the launch does not use
+    /// the legacy GPU alone, so measurements of different GPUs never mix.
     pub(crate) fn llama(
         managed: &ManagedLlamaSettings,
         tier: GgufTier,
         host: &HostFacts,
         allow_partial_offload: bool,
+        gpus: &GpuFacts,
     ) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let candidate = entry.linux_candidate;
         let model_limit = u64::from(entry.mac_profile.context_tokens);
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
+        let mut backend_revision = format!(
+            "{} bin:{} cuda:{} preset:{}",
+            candidate.backend_source_revision,
+            short_digest(&crate::engine::linux_provision::binary_identity()),
+            short_digest(&crate::engine::linux_provision::runtime_identity()),
+            short_digest(&crate::engine::llama::capacity_preset_digest(
+                entry.id, tier.files,
+            )),
+        );
+        if let Some(token) = gpus.token() {
+            backend_revision.push(' ');
+            backend_revision.push_str(&token);
+        }
         Some(Self {
             profile: CapacityProfile {
                 host: fingerprint(&host.fingerprint_facts()),
                 backend: candidate.backend.into(),
-                backend_revision: format!(
-                    "{} bin:{} cuda:{} preset:{}",
-                    candidate.backend_source_revision,
-                    short_digest(&crate::engine::linux_provision::binary_identity()),
-                    short_digest(&crate::engine::linux_provision::runtime_identity()),
-                    short_digest(&crate::engine::llama::capacity_preset_digest(
-                        entry.id, tier.files,
-                    )),
-                ),
+                backend_revision,
                 model: entry.id.into(),
                 weights: format!(
                     "{}@{}:{}",
@@ -420,6 +449,7 @@ impl CapacityTarget {
             // One router drives one GPU with one slot.
             instances: InstancePolicy::Automatic { max: 1 },
             allow_partial_offload,
+            gpus: gpus.clone(),
         })
     }
 
@@ -453,7 +483,12 @@ impl CapacityTarget {
 pub enum ProfileField {
     Host,
     Backend,
+    /// The backend revision without the GPU set's word, and without the
+    /// preset when the set changed too.
     BackendRevision,
+    /// The GPUs a managed llama.cpp launch uses: the ` gpus:` word of the
+    /// backend revision, whose absence means the receipt host's legacy GPU.
+    Gpus,
     Model,
     /// The weights repository or revision.
     Weights,
@@ -464,10 +499,11 @@ pub enum ProfileField {
 }
 
 impl ProfileField {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Host,
         Self::Backend,
         Self::BackendRevision,
+        Self::Gpus,
         Self::Model,
         Self::Weights,
         Self::WeightsTier,
@@ -480,6 +516,7 @@ impl ProfileField {
             Self::Host => "host",
             Self::Backend => "backend",
             Self::BackendRevision => "backend revision",
+            Self::Gpus => "GPUs used",
             Self::Model => "model",
             Self::Weights => "weights",
             Self::WeightsTier => "weights tier",
@@ -516,10 +553,30 @@ impl ProfileChanges {
         };
         mark(stored.host != current.host, ProfileField::Host);
         mark(stored.backend != current.backend, ProfileField::Backend);
+        // A change of GPU set reads as `GPUs used`. A different set has a
+        // different preset, so the preset is compared only when the set is
+        // the same.
+        let (stored_revision, stored_gpus) =
+            host::inventory::split_gpu_token(&stored.backend_revision);
+        let (current_revision, current_gpus) =
+            host::inventory::split_gpu_token(&current.backend_revision);
+        let gpus_changed = stored_gpus != current_gpus;
+        let compared = |revision: String| {
+            if gpus_changed {
+                revision
+                    .split(' ')
+                    .filter(|word| !word.starts_with("preset:"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                revision
+            }
+        };
         mark(
-            stored.backend_revision != current.backend_revision,
+            compared(stored_revision) != compared(current_revision),
             ProfileField::BackendRevision,
         );
+        mark(gpus_changed, ProfileField::Gpus);
         mark(stored.model != current.model, ProfileField::Model);
         if stored.weights != current.weights {
             let tier_only = matches!(

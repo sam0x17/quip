@@ -36,15 +36,7 @@ impl GpuChoice {
     pub fn listed<Uuid: AsRef<str>>(uuids: impl IntoIterator<Item = Uuid>) -> Self {
         let mut uuids: Vec<String> = uuids
             .into_iter()
-            .map(|uuid| {
-                let uuid = uuid.as_ref();
-                match uuid.get(..4) {
-                    Some(prefix) if prefix.eq_ignore_ascii_case("GPU-") => {
-                        format!("GPU-{}", uuid[4..].to_ascii_lowercase())
-                    }
-                    _ => uuid.to_ascii_lowercase(),
-                }
-            })
+            .map(|uuid| lowercase_uuid(uuid.as_ref()))
             .collect();
         uuids.sort();
         uuids.dedup();
@@ -87,6 +79,17 @@ impl GpuChoice {
             return Err(REPEATED);
         }
         Ok(())
+    }
+}
+
+/// `uuid` with its hexadecimal digits in lowercase and its `GPU-` prefix
+/// kept, as the writers store it and the GPU-set digest hashes it.
+pub fn lowercase_uuid(uuid: &str) -> String {
+    match uuid.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("GPU-") => {
+            format!("GPU-{}", uuid[4..].to_ascii_lowercase())
+        }
+        _ => uuid.to_ascii_lowercase(),
     }
 }
 

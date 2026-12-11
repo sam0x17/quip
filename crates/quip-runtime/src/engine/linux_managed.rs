@@ -13,7 +13,10 @@ use crate::{
     capacity::{
         AppliedCapacity, CapacityTarget, ContextCapacity,
         health::HealthMonitor,
-        host::{Eligibility, EligibilityOptions, GpuChoice, HostFacts, NvidiaSmi, ReadHostFacts},
+        host::{
+            Eligibility, EligibilityOptions, GpuChoice, GpuFacts, GpuInventory, GpuSetFacts,
+            HostFacts, NvidiaSmi, ReadHostFacts,
+        },
         plan::OverheadEstimate,
     },
     execution::BackendModels,
@@ -89,6 +92,9 @@ pub struct ManagedLlamaPlan {
     health: Option<Arc<HealthMonitor>>,
     /// Reads `[capacity] gpus` at each launch.
     gpu_choice: Arc<GpuChoiceReader>,
+    /// The GPU inventory each launch reads to key its capacity receipt by
+    /// the GPUs it uses, which also refreshes the inventory cache.
+    inventory: Arc<dyn GpuInventory>,
     /// Starts production routers in place of [`LlamaEngine::start`], which
     /// needs the GPU.
     #[cfg(test)]
@@ -143,6 +149,7 @@ impl ManagedLlamaPlan {
                 SettingsStore::open(&paths.config).ok(),
                 settings.capacity.gpus.clone(),
             )),
+            inventory: Arc::new(NvidiaSmi::system()),
             #[cfg(test)]
             launch: None,
         };
@@ -179,27 +186,73 @@ impl ManagedLlamaPlan {
     }
 
     /// The capacity profile of these settings with the weights of `tier` on
-    /// this host as it is now.
+    /// this host as it is now, with the GPUs the inventory cache gives for
+    /// the saved choice.
+    #[cfg(test)]
     pub(crate) fn capacity_target(&self, tier: GgufTier) -> Option<CapacityTarget> {
+        let host = (self.host)();
+        let gpus = self.cached_gpus(&host);
+        self.capacity_target_on(tier, &host, &gpus)
+    }
+
+    /// [`Self::capacity_target`] on a host with the facts `host`, whose
+    /// launch uses `gpus`.
+    fn capacity_target_on(
+        &self,
+        tier: GgufTier,
+        host: &HostFacts,
+        gpus: &GpuFacts,
+    ) -> Option<CapacityTarget> {
         CapacityTarget::llama(
             &self.managed,
             tier,
-            &(self.host)(),
+            host,
             self.settings.capacity.allow_partial_offload,
+            gpus,
         )
+    }
+
+    /// The GPUs a launch with the saved choice uses, from the inventory
+    /// cache the last launch refreshed, without running `nvidia-smi`.
+    fn cached_gpus(&self, host: &HostFacts) -> GpuFacts {
+        GpuSetFacts::cached(
+            &self.state_dir,
+            host,
+            self.gpu_options(),
+            &self.gpu_choice.read(),
+        )
+    }
+
+    /// The GPUs a launch with `choice` uses, read now with `nvidia-smi`,
+    /// which refreshes the inventory cache. When the inventory cannot be
+    /// read the launch fails anyway, so the set is unknown.
+    async fn detected_gpus(&self, host: &HostFacts, choice: &GpuChoice) -> GpuFacts {
+        let (state, host, inventory, options, choice) = (
+            self.state_dir.clone(),
+            host.clone(),
+            self.inventory.clone(),
+            self.gpu_options(),
+            choice.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            GpuSetFacts::detect(&state, &host, &*inventory, options, &choice)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map_or(GpuFacts::Unknown, |detected| {
+            GpuFacts::Known(detected.facts())
+        })
     }
 
     /// The profile a capacity probe measures, with the weights verified at
     /// preflight, and the host facts behind its fingerprint, from one
-    /// reading of the host.
+    /// reading of the host. Its GPUs come from the inventory cache, which
+    /// the last launch refreshed.
     pub(crate) fn probe_target(&self) -> Option<(CapacityTarget, HostFacts)> {
         let facts = (self.host)();
-        let target = CapacityTarget::llama(
-            &self.managed,
-            self.tier,
-            &facts,
-            self.settings.capacity.allow_partial_offload,
-        )?;
+        let gpus = self.cached_gpus(&facts);
+        let target = self.capacity_target_on(self.tier, &facts, &gpus)?;
         Some((target, facts))
     }
 
@@ -261,17 +314,22 @@ impl ManagedLlamaPlan {
     }
 
     fn resolve_tier(&self, state: &Path, tier: GgufTier) -> ContextCapacity {
-        self.resolve_launch(state, tier).0
+        let host = (self.host)();
+        let gpus = self.cached_gpus(&host);
+        self.resolve_launch(state, tier, &host, &gpus).0
     }
 
-    /// [`Self::resolve_tier`], with the record of applying it from one
-    /// reading of the receipt. A router runs one instance.
+    /// [`Self::resolve_tier`] for a launch on `host` that uses `gpus`, with
+    /// the record of applying it from one reading of the receipt. A router
+    /// runs one instance.
     fn resolve_launch(
         &self,
         state: &Path,
         tier: GgufTier,
+        host: &HostFacts,
+        gpus: &GpuFacts,
     ) -> (ContextCapacity, Option<AppliedCapacity>) {
-        let Some(target) = self.capacity_target(tier) else {
+        let Some(target) = self.capacity_target_on(tier, host, gpus) else {
             return (
                 ContextCapacity::configured(u64::from(self.managed.configured_context_tokens())),
                 None,
@@ -295,13 +353,14 @@ impl ManagedLlamaPlan {
 
     /// The router configuration of a generation in `work` that runs
     /// `weights` from the environment's `(executable, library directory)`
-    /// with `capacity`.
+    /// with `capacity` on the GPUs `gpu_choice` allows.
     fn launch_config(
         &self,
         (executable, library_directory): (&Path, &Path),
         weights: &VerifiedWeights,
         capacity: &ContextCapacity,
         work: PathBuf,
+        gpu_choice: GpuChoice,
     ) -> LlamaConfig {
         let files = weights.tier.files;
         let (context_tokens, output_tokens) = self.launch_limits(capacity);
@@ -322,7 +381,7 @@ impl ManagedLlamaPlan {
             backend: linux_provision::environment_identity(),
             working_directory: work,
             gpu: self.gpu_options(),
-            gpu_choice: self.gpu_choice.read(),
+            gpu_choice,
             allow_partial_offload: self.settings.capacity.allow_partial_offload,
             health: self.health.clone(),
         }
@@ -362,13 +421,17 @@ impl ManagedLlamaPlan {
         let work = lease_dir.join(format!("generation-{}", quip_types::CommandId::new()));
         Directory::create(&work).map_err(super::state_error)?;
         // The capacity profile follows the verified tier, as the launched
-        // files do.
-        let (capacity, launched) = self.resolve_launch(&paths.state, weights.tier);
+        // files do, and the GPUs the engine picks for the choice read now.
+        let choice = self.gpu_choice.read();
+        let host = (self.host)();
+        let gpus = self.detected_gpus(&host, &choice).await;
+        let (capacity, launched) = self.resolve_launch(&paths.state, weights.tier, &host, &gpus);
         let engine = launch(self.launch_config(
             (environment.executable(), environment.library_directory()),
             &weights,
             &capacity,
             work.clone(),
+            choice,
         ))
         .await
         .map_err(super::state_error)?;
@@ -446,6 +509,7 @@ impl ManagedLlamaPlan {
             &weights,
             &ContextCapacity::configured(u64::from(context_tokens)),
             work,
+            self.gpu_choice.read(),
         );
         config.idle_timeout_seconds = 0;
         // The probe judges its own loads; production's health is not its.
@@ -537,6 +601,7 @@ impl ManagedLlamaPlan {
             host: std::sync::Arc::new(HostFacts::detect),
             health: None,
             gpu_choice: Arc::new(GpuChoiceReader::new(None, GpuChoice::All)),
+            inventory: Arc::new(crate::capacity::host::gpu::tests::FakeGpus::default()),
             launch: None,
         };
         (plan, settings)
@@ -559,6 +624,18 @@ impl ManagedLlamaPlan {
     /// The plan reading `[capacity] gpus` with `reader`.
     pub(crate) fn with_gpu_choice(mut self, reader: GpuChoiceReader) -> Self {
         self.gpu_choice = Arc::new(reader);
+        self
+    }
+
+    /// The plan reading the GPU inventory from `inventory` at each launch.
+    pub(crate) fn with_inventory(mut self, inventory: Arc<dyn GpuInventory>) -> Self {
+        self.inventory = inventory;
+        self
+    }
+
+    /// The plan reading the host facts with `host`.
+    pub(crate) fn with_host(mut self, host: ReadHostFacts) -> Self {
+        self.host = host;
         self
     }
 }
@@ -652,14 +729,25 @@ mod tests {
         let verified = plan.verified_weights().unwrap();
         assert_eq!(verified.directory, weights.canonicalize().unwrap());
         assert_eq!(verified.tier, GgufTier::setup(catalog));
-        let installed = CapacityTarget::for_installation(&settings, &config_dir).unwrap();
+        let paths = RuntimePaths {
+            state: plan.state_dir.clone(),
+            config: config_dir,
+        };
+        let installed = CapacityTarget::for_installation(&settings, &paths).unwrap();
         assert_eq!(
             plan.capacity_target(verified.tier).as_ref(),
             Some(&installed)
         );
         assert_eq!(
             installed,
-            CapacityTarget::llama(&managed, verified.tier, &HostFacts::detect(), false).unwrap()
+            CapacityTarget::llama(
+                &managed,
+                verified.tier,
+                &HostFacts::detect(),
+                false,
+                &GpuFacts::default(),
+            )
+            .unwrap()
         );
 
         // Changed weights fail verification, and the plan refuses them.
@@ -695,6 +783,7 @@ mod tests {
                     &plan.verified_weights().unwrap(),
                     &capacity,
                     work,
+                    GpuChoice::All,
                 )
                 .staged_preset();
             preset
@@ -747,6 +836,7 @@ mod tests {
                 &plan.verified_weights().unwrap(),
                 &plan.resolve(&plan.state_dir),
                 work,
+                GpuChoice::All,
             );
             assert_eq!(config.gpu.allow_unqualified_gpu, allow_unqualified_gpu);
             let (_, qualified) = plan
@@ -785,6 +875,7 @@ mod tests {
                 &plan.verified_weights().unwrap(),
                 &plan.resolve(&plan.state_dir),
                 private(root.path().join(name)),
+                plan.gpu_choice.read(),
             )
             .gpu_choice
         };
@@ -818,6 +909,88 @@ mod tests {
             launched(&plan, "missing"),
             GpuChoice::Listed(vec![FIRST.into()])
         );
+    }
+
+    /// A launch keys its capacity receipt by the GPUs it uses, read with
+    /// `nvidia-smi`, which refreshes the inventory cache, so the daemon's
+    /// later lookups, the probe's target among them, name the same profile
+    /// without running it. The legacy GPU alone adds no set token, so
+    /// receipts measured before the setting stay current.
+    #[tokio::test]
+    async fn a_launch_keys_its_receipt_by_the_gpus_it_uses_and_refreshes_the_cache() {
+        use crate::capacity::host::{
+            LinuxFacts, PlatformFacts,
+            gpu::tests::{FIRST, FakeGpus, SECOND, device},
+            linux::KernelGpu,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (plan, settings) = fixture_plan(
+            &private(root.path().join("plan")),
+            ManagedLlamaSettings::default(),
+        );
+        let config_dir = private(root.path().join("config"));
+        let store = SettingsStore::open(&config_dir).unwrap();
+        store.initialize(settings).unwrap();
+        let host = HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(65_520_244),
+                cpu: None,
+                gpus: [FIRST, SECOND]
+                    .into_iter()
+                    .map(|uuid| KernelGpu {
+                        model: "NVIDIA GeForce RTX 4090".into(),
+                        uuid: Some(uuid.into()),
+                    })
+                    .collect(),
+                driver: Some("595.91.07".into()),
+            }),
+        };
+        let rtx_4090 = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+        let plan = plan
+            .with_host(Arc::new(move || host.clone()))
+            .with_inventory(Arc::new(FakeGpus {
+                devices: vec![rtx_4090(FIRST), rtx_4090(SECOND)],
+                details: Some(Vec::new()),
+                ..FakeGpus::default()
+            }))
+            .with_gpu_choice(GpuChoiceReader::new(Some(store.clone()), GpuChoice::All));
+        let legacy = plan.capacity_target(plan.tier).unwrap().profile;
+        assert!(!legacy.backend_revision.contains("gpus:"));
+
+        let current = store.load().unwrap();
+        store
+            .set(
+                &current.stamp,
+                "capacity.gpus",
+                Some(&format!("[\"{SECOND}\"]")),
+            )
+            .unwrap();
+        // Before any launch the cache is missing, so the set is unknown.
+        assert_eq!(plan.cached_gpus(&(plan.host)()), GpuFacts::Unknown);
+        let choice = plan.gpu_choice.read();
+        let gpus = plan.detected_gpus(&(plan.host)(), &choice).await;
+        assert_eq!(gpus.token().as_deref(), Some("gpus:1-152447ce"));
+        let launched = plan
+            .capacity_target_on(plan.tier, &(plan.host)(), &gpus)
+            .unwrap()
+            .profile;
+        assert_eq!(
+            launched.backend_revision,
+            format!("{} gpus:1-152447ce", legacy.backend_revision)
+        );
+        assert_eq!(plan.capacity_target(plan.tier).unwrap().profile, launched);
+        assert_eq!(plan.probe_target().unwrap().0.profile, launched);
+        measure(&plan, 184_320);
+        assert_eq!(plan.resolve(&plan.state_dir).limit, 184_320);
+
+        // Choosing every GPU again uses the legacy one alone: the receipt
+        // measured on the other GPU no longer applies.
+        let current = store.load().unwrap();
+        store.set(&current.stamp, "capacity.gpus", None).unwrap();
+        assert_eq!(plan.capacity_target(plan.tier).unwrap().profile, legacy);
+        assert_eq!(plan.resolve(&plan.state_dir).limit, 32_768);
     }
 
     /// Save a measurement of `tokens` for `plan`'s profile on this host.

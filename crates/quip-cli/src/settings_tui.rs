@@ -970,7 +970,7 @@ fn matching_report(settings: &Settings, paths: &RuntimePaths) -> Option<Matching
     let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
         return None;
     };
-    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    let target = CapacityTarget::for_installation(settings, paths)?;
     let ReceiptLookup::Matched(receipt) = target.lookup(&paths.state) else {
         return None;
     };
@@ -997,7 +997,7 @@ pub(crate) fn mode_candidate(
     let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
         return None;
     };
-    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    let target = CapacityTarget::for_installation(settings, paths)?;
     let id = alternative_candidate_id(&report.run_id, target.profile.ple_ssd_offload);
     read_candidate(&paths.state, &id)
         .ok()
@@ -1046,7 +1046,7 @@ fn memory_choices(settings: &Settings, paths: &RuntimePaths) -> Option<MemoryCho
             probe_duration: probe_duration(settings),
         }),
         ExecutionSettings::ManagedOmlx(_) => {
-            let target = CapacityTarget::for_installation(settings, &paths.config);
+            let target = CapacityTarget::for_installation(settings, paths);
             let fallback = target.as_ref().map_or(0, |target| target.fallback);
             let matching = matching_report(settings, paths);
             let modes = [MemoryMode::Resident, MemoryMode::SsdPle];
@@ -1133,7 +1133,7 @@ fn hardware_probe(settings: &Settings, paths: &RuntimePaths) -> Option<String> {
     ) {
         return None;
     }
-    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    let target = CapacityTarget::for_installation(settings, paths)?;
     Some(match target.lookup(&paths.state) {
         ReceiptLookup::Matched(receipt) => format!(
             "measured {}, {} tokens",
@@ -1155,7 +1155,7 @@ pub(crate) fn measured_alternative(
     let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
         return None;
     };
-    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    let target = CapacityTarget::for_installation(settings, paths)?;
     if matches!(target.lookup(&paths.state), ReceiptLookup::Matched(_)) {
         return None;
     }
@@ -1187,7 +1187,7 @@ fn unmeasured_mode_note(
     if before.qwen4_ple_ssd_offload == after.qwen4_ple_ssd_offload {
         return None;
     }
-    let target = CapacityTarget::for_installation(saved, &paths.config)?;
+    let target = CapacityTarget::for_installation(saved, paths)?;
     if !target.automatic || matches!(target.lookup(&paths.state), ReceiptLookup::Matched(_)) {
         return None;
     }
@@ -3041,7 +3041,7 @@ url = "https://example.invalid/mcp"
         managed.model = "qwen4-abliterated".into();
         let offloaded = with_memory_mode(&resident, MemoryMode::SsdPle);
         let target = |settings: &Settings| {
-            CapacityTarget::for_installation(settings, &paths.config)
+            CapacityTarget::for_installation(settings, paths)
                 .unwrap()
                 .profile
         };
@@ -3122,7 +3122,7 @@ url = "https://example.invalid/mcp"
         // A save that switches anyway says the new mode runs at the
         // fallback, which follows this host's memory; one that keeps the
         // mode, or reaches a measurement, says nothing.
-        let fallback = CapacityTarget::for_installation(&offloaded, &paths.config)
+        let fallback = CapacityTarget::for_installation(&offloaded, &paths)
             .unwrap()
             .fallback;
         assert_eq!(
@@ -3272,7 +3272,7 @@ url = "https://example.invalid/mcp"
         };
         managed.model = "qwen4-abliterated".into();
         managed.qwen4_ple_ssd_offload = true;
-        let target = CapacityTarget::for_installation(&settings, &paths.config).unwrap();
+        let target = CapacityTarget::for_installation(&settings, &paths).unwrap();
         let mut report = mac_report(1, vec![offload(1, Some(917_504), true)]);
         report.profile = quip_runtime::capacity::CapacityProfile {
             ple_ssd_offload: false,

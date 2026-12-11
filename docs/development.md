@@ -684,7 +684,12 @@ largest stable context, its date, and the profile it applies to:
   the backend allocates, apart from the context and output sizes. For
   llama.cpp it also names the server binary and the CUDA runtime, and the
   digest covers the installed tier's files and the rules that judge a load
-  fully on the GPU;
+  fully on the GPU. When the launch does not use the one GPU earlier
+  releases picked, the qualified model with the lowest UUID, it ends with
+  ` gpus:<count>-<8 hex>`, the first digits of SHA-256 over
+  `quip-gpu-set-v1` and each used GPU's UUID in CUDA order, so measurements
+  of different GPUs never mix while receipts of a host that uses that GPU
+  stay current;
 - the model weights and, for GGUF weights, the installed quantization tier;
 - the instance count and PLE offload.
 
@@ -705,9 +710,23 @@ per process, as inputs to a memory budget. Inside a container with its own
 cgroup namespace, such as `docker run --memory 64g`, the container's limit sits
 at the root of the visible cgroup tree, and it counts as well.
 
+Naming the GPUs a launch uses takes `nvidia-smi`, which the terminal must not
+wait for. Each engine launch and `quip probe --plan` read the inventory with
+it and, on a host that lists more than one GPU, write `capacity/gpus.json`: owner-only, at most
+16 KiB, schema 1, with the device and detail rows and the `/proc` driver
+version. Every other receipt lookup, `/settings` among them, reads only
+`/proc` and that file. A host that lists at most one GPU reads nothing more.
+On one that lists several, a cache that names other GPUs or another driver is
+ignored, and the lookup uses no set until the next launch refreshes it. Older builds never open the file.
+
 The daemon ignores a receipt for a different host or profile, or one below
 the 16,384-token minimum, and the doctor reports a notice that names the
-changed fields, such as `host and backend revision`. Receipts written before
+changed fields, such as `host and backend revision`. A change of only the
+GPUs used reads as `GPUs used GPU-e97ced9a… → GPU-f3a81c52…`, with the
+preset that changes with it left unnamed; a receipt whose GPUs are known only
+by digest names their count, such as `1 GPU`. When either side lists more
+than one GPU, the per-GPU facts read as one change compared as sets, such as
+`GPUs listed GPU-e97ced9a… → GPU-e97ced9a… and GPU-f3a81c52…`. Receipts written before
 the macOS and driver facts joined the host digest are ignored the same way.
 An automatic instance count accepts a receipt measured with any count this
 host can run, and the launch then runs that count. The daemon reads settings

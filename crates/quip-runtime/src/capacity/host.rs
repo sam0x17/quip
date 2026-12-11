@@ -17,6 +17,7 @@ pub mod choice;
 mod command;
 pub mod eligibility;
 pub mod gpu;
+pub mod inventory;
 pub mod linux;
 pub mod mac;
 
@@ -27,6 +28,7 @@ pub use eligibility::{
     Machine, OMLX_MACOS_MAJOR, OMLX_UNIFIED_MEMORY_BYTES, Requirement, SelectedGpu,
 };
 pub use gpu::{GpuInventory, NvidiaSmi};
+pub use inventory::{DetectedGpus, GpuFacts, GpuSetFacts};
 pub use linux::{LinuxFacts, LinuxRoot};
 pub use mac::{MacFacts, MacSysctls};
 

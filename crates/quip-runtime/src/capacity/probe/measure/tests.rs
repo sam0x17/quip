@@ -759,6 +759,7 @@ fn mac_target(instances: InstancePolicy, context: Option<u64>) -> CapacityTarget
         fallback: MODEL_LIMIT,
         instances,
         allow_partial_offload: false,
+        gpus: Default::default(),
     }
 }
 
@@ -779,6 +780,7 @@ fn linux_target() -> CapacityTarget {
         fallback: 32_768,
         instances: InstancePolicy::Pinned(1),
         allow_partial_offload: false,
+        gpus: Default::default(),
     }
 }
 

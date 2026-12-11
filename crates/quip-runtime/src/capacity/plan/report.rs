@@ -11,7 +11,10 @@ use crate::{
     capacity::{
         CapacityProbeReport, CapacityTarget, HostFact, ProbeAlternative, QuantizationCandidate,
         ReceiptLookup, VramFit, fingerprint, grouped,
-        host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts, gpu::GpuComputeApp},
+        host::{
+            Eligibility, EligibilityOptions, GpuFacts, GpuInventory, GpuSetFacts, HostFacts,
+            gpu::GpuComputeApp,
+        },
         read_report,
         stale::{short, staleness_with_facts},
         utc_date,
@@ -798,14 +801,32 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         context.settings.execution,
         ExecutionSettings::ManagedLlamaCpp(_)
     );
+    // The GPUs a launch would use, read now, which refreshes the inventory
+    // cache the terminal reads.
+    let gpus = GpuSetFacts::detect(
+        context.state_dir,
+        context.facts,
+        context.gpus,
+        context.options,
+        &context.settings.capacity.gpus,
+    )
+    .map_or(GpuFacts::Unknown, |detected| {
+        GpuFacts::Known(detected.facts())
+    });
     let target = if saved {
-        CapacityTarget::for_installation_on(context.settings, context.config_dir, context.facts)?
+        CapacityTarget::for_installation_on(
+            context.settings,
+            context.config_dir,
+            context.facts,
+            &gpus,
+        )?
     } else {
         CapacityTarget::llama(
             managed,
             GgufTier::setup(entry),
             context.facts,
             context.settings.capacity.allow_partial_offload,
+            &gpus,
         )?
     };
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)

@@ -8,7 +8,11 @@
 
 use super::{
     CapacityProbeReport, CapacityReceipt, CapacityTarget, HostFact, ProfileChanges, ProfileField,
-    host_facts,
+    host::{
+        LLAMA_GPU,
+        inventory::{split_gpu_token, token_gpu_count},
+    },
+    host_facts, join_labels,
 };
 use std::fmt;
 
@@ -18,6 +22,11 @@ pub enum StaleField {
     Profile(ProfileField),
     /// A host fact by its name in [`HostFact::name`].
     HostFact(String),
+    /// The GPUs the NVIDIA driver lists, compared as a set, when either
+    /// side lists more than one: one change instead of a change per
+    /// `gpu.{i}` fact, whose 1-based labels would sit beside the 0-based
+    /// indexes other texts use.
+    GpusListed,
 }
 
 /// One difference between a receipt's profile and the current target.
@@ -34,6 +43,7 @@ impl StaleChange {
         match &self.field {
             StaleField::Profile(field) => field.label().into(),
             StaleField::HostFact(name) => HostFact::label(name),
+            StaleField::GpusListed => "GPUs listed".into(),
         }
     }
 }
@@ -100,6 +110,26 @@ pub fn staleness_with_facts(
                 before.backend_revision.clone(),
                 after.backend_revision.clone(),
             )),
+            ProfileField::Gpus => {
+                let measured = report
+                    .filter(|report| {
+                        report.profile.host == before.host && report.facts_match_profile()
+                    })
+                    .map(|report| report.host_facts.as_slice());
+                let (_, measured_token) = split_gpu_token(&before.backend_revision);
+                let (_, current_token) = split_gpu_token(&after.backend_revision);
+                let current_used = target.gpus.known().and_then(|set| {
+                    let used = match current_token {
+                        Some(_) => set.used.clone(),
+                        None => set.legacy.clone().into_iter().collect(),
+                    };
+                    (!used.is_empty()).then_some(used)
+                });
+                changes.push(profile(
+                    gpus_used(measured_token, None, measured),
+                    gpus_used(current_token, current_used.as_deref(), Some(current_facts)),
+                ));
+            }
             ProfileField::Model => changes.push(profile(before.model.clone(), after.model.clone())),
             ProfileField::Weights => {
                 changes.push(profile(before.weights.clone(), after.weights.clone()));
@@ -129,8 +159,117 @@ pub fn staleness_with_facts(
     changes
 }
 
+/// The GPUs a profile with the set word `token` uses, for people: their
+/// UUID labels from `used` when known, or for a profile without the word
+/// the legacy GPU among the host `facts`, and otherwise their count, such
+/// as `2 GPUs`. Indexes can change between a measurement and now, so the
+/// labels name only UUIDs.
+fn gpus_used(token: Option<&str>, used: Option<&[String]>, facts: Option<&[HostFact]>) -> String {
+    let labels: Vec<String> = match used {
+        Some(used) => used
+            .iter()
+            .map(|uuid| HostFact::short_gpu_uuid(uuid))
+            .collect(),
+        None if token.is_none() => facts
+            .and_then(legacy_fact)
+            .map(|uuid| vec![HostFact::short_gpu_uuid(&uuid)])
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if !labels.is_empty() {
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        return join_labels(&labels);
+    }
+    match token_gpu_count(token) {
+        Some(1) => "1 GPU".into(),
+        Some(count) => format!("{count} GPUs"),
+        None => "an unknown set of GPUs".into(),
+    }
+}
+
+/// The GPUs host facts list, as `(uuid, model)` in their fact order.
+fn listed_gpus(facts: &[HostFact]) -> Vec<(Option<String>, String)> {
+    let value = |name: String| {
+        facts
+            .iter()
+            .find(|fact| fact.name == name)
+            .map(|fact| fact.value.clone())
+    };
+    (0..)
+        .map_while(|index| {
+            let model = value(format!("gpu.{index}.model"))?;
+            Some((value(format!("gpu.{index}.uuid")), model))
+        })
+        .collect()
+}
+
+/// The UUID of the GPU the one-GPU rule picks among host facts, which
+/// name each GPU's model and UUID but not its compute capability: the
+/// qualified model with the lowest UUID, or the only GPU.
+fn legacy_fact(facts: &[HostFact]) -> Option<String> {
+    let gpus = listed_gpus(facts);
+    let qualified = gpus
+        .iter()
+        .filter(|(_, model)| LLAMA_GPU.is_qualified_model(model))
+        .filter_map(|(uuid, _)| uuid.clone())
+        .min();
+    qualified.or_else(|| match gpus.as_slice() {
+        [(uuid, _)] => uuid.clone(),
+        _ => None,
+    })
+}
+
+/// The collapsed `GPUs listed` change, when either side lists more than
+/// one GPU and the sets differ: UUID labels, with each GPU's model when
+/// the sides list different models.
+fn gpus_listed(measured: &[HostFact], current: &[HostFact]) -> Option<StaleChange> {
+    let before = listed_gpus(measured);
+    let after = listed_gpus(current);
+    let set = |gpus: &[(Option<String>, String)]| {
+        let mut uuids: Vec<Option<String>> = gpus.iter().map(|(uuid, _)| uuid.clone()).collect();
+        uuids.sort();
+        uuids
+    };
+    let models = |gpus: &[(Option<String>, String)]| {
+        let mut models: Vec<String> = gpus.iter().map(|(_, model)| model.clone()).collect();
+        models.sort();
+        models.dedup();
+        models
+    };
+    if set(&before) == set(&after) && models(&before) == models(&after) {
+        return None;
+    }
+    let with_models = models(&before) != models(&after);
+    let show = |gpus: &[(Option<String>, String)]| {
+        if gpus.is_empty() {
+            return "none".to_owned();
+        }
+        let labels: Vec<String> = gpus
+            .iter()
+            .map(|(uuid, model)| match uuid {
+                Some(uuid) if with_models => {
+                    format!("{} ({model})", HostFact::short_gpu_uuid(uuid))
+                }
+                Some(uuid) => HostFact::short_gpu_uuid(uuid),
+                None => model.clone(),
+            })
+            .collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        join_labels(&labels)
+    };
+    Some(StaleChange {
+        field: StaleField::GpusListed,
+        before: show(&before),
+        after: show(&after),
+    })
+}
+
 /// Facts that differ by name, in the measured order and then new facts.
+/// When either side lists more than one GPU, the `gpu.{i}` facts read as
+/// one `GPUs listed` change where the first of them would be.
 fn fact_changes(measured: &[HostFact], current: &[HostFact]) -> Vec<StaleChange> {
+    let collapse = listed_gpus(measured).len() > 1 || listed_gpus(current).len() > 1;
+    let mut collapsed = collapse.then(|| gpus_listed(measured, current));
     let value = |facts: &[HostFact], name: &str| {
         facts
             .iter()
@@ -146,6 +285,9 @@ fn fact_changes(measured: &[HostFact], current: &[HostFact]) -> Vec<StaleChange>
     names
         .into_iter()
         .filter_map(|name| {
+            if collapse && name.starts_with("gpu.") {
+                return collapsed.take().flatten();
+            }
             let before = value(measured, name);
             let after = value(current, name);
             (before != after).then(|| {
@@ -179,6 +321,7 @@ mod tests {
         super::{
             CAPACITY_RECORD_SCHEMA_VERSION, CapacityProfile, InstancePolicy, ProbeDecision,
             fingerprint,
+            host::{GpuFacts, GpuSetFacts},
         },
         *,
     };
@@ -254,6 +397,7 @@ mod tests {
             fallback: 32_768,
             instances: InstancePolicy::Pinned(2),
             allow_partial_offload: false,
+            gpus: Default::default(),
         };
         let changes = staleness_with_facts(&receipt, Some(&report), &target, &current_facts);
         let labels: Vec<String> = changes.iter().map(StaleChange::label).collect();
@@ -310,6 +454,7 @@ mod tests {
             fallback: 32_768,
             instances: InstancePolicy::Automatic { max: 4 },
             allow_partial_offload: false,
+            gpus: Default::default(),
         };
         let lines: Vec<String> =
             staleness_with_facts(&receipt, Some(&report), &target, &current_facts)
@@ -320,8 +465,9 @@ mod tests {
             lines,
             [
                 "memory 63 GiB → 125 GiB",
+                // A second GPU collapses the per-GPU facts into one change.
+                "GPUs listed GPU-0b3c56a1 → GPU-0b3c56a1 and NVIDIA GeForce RTX 4090",
                 "driver 595.91.07 → absent",
-                "GPU 2 absent → NVIDIA GeForce RTX 4090",
                 "weights fixture/qwen4-gguf@0123:Q3_K_M → other/repo@4567:Q3_K_M",
                 "PLE SSD offload off → on",
             ]
@@ -333,7 +479,7 @@ mod tests {
                 None,
                 &CapacityTarget {
                     profile: receipt.profile.clone(),
-                    ..target
+                    ..target.clone()
                 },
                 &current_facts
             )
@@ -361,5 +507,182 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(lines, ["GPU UUID GPU-e97ced9a… → GPU-0b3c56a1…"]);
+    }
+
+    fn gpu_facts(gpus: &[(&str, &str)]) -> Vec<HostFact> {
+        let mut facts = vec![
+            HostFact::new("os", "linux"),
+            HostFact::new("arch", "x86_64"),
+        ];
+        for (index, (model, uuid)) in gpus.iter().enumerate() {
+            facts.push(HostFact::new(format!("gpu.{index}.model"), *model));
+            facts.push(HostFact::new(format!("gpu.{index}.uuid"), *uuid));
+        }
+        facts.push(HostFact::new("driver", "595.91.07"));
+        facts
+    }
+
+    const RTX_4090: &str = "NVIDIA GeForce RTX 4090";
+    const E97: &str = "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591";
+    const F3A: &str = "GPU-f3a81c52-1d2e-4f7a-9c11-2e5d6f708192";
+    const REVISION: &str = "aa16847d7 bin:1 cuda:2 preset:3";
+
+    fn target_on(facts: &[HostFact], revision: &str, gpus: GpuFacts) -> CapacityTarget {
+        CapacityTarget {
+            profile: linux_profile(facts, revision, "Q3_K_M"),
+            configured: 1_048_576,
+            model_limit: Some(1_048_576),
+            automatic: true,
+            fallback: 32_768,
+            instances: InstancePolicy::Automatic { max: 1 },
+            allow_partial_offload: false,
+            gpus,
+        }
+    }
+
+    fn lines(
+        receipt: &CapacityReceipt,
+        report: Option<&CapacityProbeReport>,
+        target: &CapacityTarget,
+        facts: &[HostFact],
+    ) -> Vec<String> {
+        staleness_with_facts(receipt, report, target, facts)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// A change of only the GPU set reads as `GPUs used`, never as a raw
+    /// revision, and the preset it changes with is not named twice. The
+    /// labels name UUIDs only; a set the receipt names by digest alone is
+    /// its count.
+    #[test]
+    fn a_change_of_gpu_set_reads_as_gpus_used_with_uuid_labels() {
+        let both = gpu_facts(&[(RTX_4090, E97), (RTX_4090, F3A)]);
+        let legacy = CapacityReceipt::new(
+            linux_profile(&both, REVISION, "Q3_K_M"),
+            184_320,
+            1,
+            "probe",
+        );
+        let report = report_for(&legacy, both.clone());
+        let second = GpuFacts::Known(GpuSetFacts {
+            listed: 2,
+            legacy: Some(E97.into()),
+            used: vec![F3A.into()],
+        });
+        let token = second.token().unwrap();
+        // The other GPU has another preset in a later build; only the set
+        // is named.
+        let target = target_on(
+            &both,
+            &format!("aa16847d7 bin:1 cuda:2 preset:9 {token}"),
+            second,
+        );
+        let changed = ProfileChanges::between(&legacy.profile, &target.profile, target.instances);
+        assert!(changed.contains(ProfileField::Gpus));
+        assert!(!changed.contains(ProfileField::BackendRevision));
+        assert_eq!(
+            lines(&legacy, Some(&report), &target, &both),
+            ["GPUs used GPU-e97ced9a… → GPU-f3a81c52…"]
+        );
+        // Without the report, the receipt's legacy GPU is unknown.
+        assert_eq!(
+            lines(&legacy, None, &target, &both),
+            ["GPUs used 1 GPU → GPU-f3a81c52…"]
+        );
+
+        // Back to the legacy GPU: the receipt measured on the other one
+        // names its set by count.
+        let measured = CapacityReceipt::new(target.profile.clone(), 184_320, 1, "probe");
+        let back = target_on(
+            &both,
+            REVISION,
+            GpuFacts::Known(GpuSetFacts {
+                listed: 2,
+                legacy: Some(E97.into()),
+                used: vec![E97.into()],
+            }),
+        );
+        assert_eq!(
+            lines(&measured, None, &back, &both),
+            ["GPUs used 1 GPU → GPU-e97ced9a…"]
+        );
+        // With the same set, a preset change is a revision change.
+        let same = target_on(
+            &both,
+            &target
+                .profile
+                .backend_revision
+                .replace("preset:9", "preset:8"),
+            target.gpus.clone(),
+        );
+        let changed = ProfileChanges::between(&measured.profile, &same.profile, same.instances);
+        assert!(changed.contains(ProfileField::BackendRevision));
+        assert!(!changed.contains(ProfileField::Gpus));
+        // Before the cache is read, the current set is the legacy GPU
+        // among the host facts.
+        assert_eq!(
+            lines(
+                &measured,
+                None,
+                &target_on(&both, REVISION, GpuFacts::Unknown),
+                &both
+            ),
+            ["GPUs used 1 GPU → GPU-e97ced9a…"]
+        );
+    }
+
+    /// When either side lists more than one GPU, the per-GPU facts read as
+    /// one `GPUs listed` change compared as sets, with models only when
+    /// they differ. With at most one GPU on each side, the lines are
+    /// today's.
+    #[test]
+    fn a_second_gpu_reads_as_one_gpus_listed_change() {
+        let one = gpu_facts(&[(RTX_4090, E97)]);
+        let receipt =
+            CapacityReceipt::new(linux_profile(&one, REVISION, "Q3_K_M"), 184_320, 1, "probe");
+        let report = report_for(&receipt, one.clone());
+        let both = gpu_facts(&[(RTX_4090, E97), (RTX_4090, F3A)]);
+        let target = target_on(&both, REVISION, GpuFacts::default());
+        assert_eq!(
+            lines(&receipt, Some(&report), &target, &both),
+            ["GPUs listed GPU-e97ced9a… → GPU-e97ced9a… and GPU-f3a81c52…"]
+        );
+        // A different model is named with each GPU.
+        let mixed = gpu_facts(&[(RTX_4090, E97), ("NVIDIA GeForce GTX 1080", F3A)]);
+        let target = target_on(&mixed, REVISION, GpuFacts::default());
+        assert_eq!(
+            lines(&receipt, Some(&report), &target, &mixed),
+            [
+                "GPUs listed GPU-e97ced9a… (NVIDIA GeForce RTX 4090) → GPU-e97ced9a… (NVIDIA \
+              GeForce RTX 4090) and GPU-f3a81c52… (NVIDIA GeForce GTX 1080)"
+            ]
+        );
+        // The same GPUs in another order are no change.
+        let receipt = CapacityReceipt::new(
+            linux_profile(&both, REVISION, "Q3_K_M"),
+            184_320,
+            1,
+            "probe",
+        );
+        let report = report_for(&receipt, both.clone());
+        let mut reordered = both.clone();
+        reordered.push(HostFact::new("memory_gib", "63"));
+        let target = target_on(&reordered, REVISION, GpuFacts::default());
+        assert_eq!(
+            lines(&receipt, Some(&report), &target, &reordered),
+            ["memory absent → 63 GiB"]
+        );
+        // One GPU on each side keeps today's per-fact line.
+        let other = gpu_facts(&[(RTX_4090, F3A)]);
+        let receipt =
+            CapacityReceipt::new(linux_profile(&one, REVISION, "Q3_K_M"), 184_320, 1, "probe");
+        let report = report_for(&receipt, one);
+        let target = target_on(&other, REVISION, GpuFacts::default());
+        assert_eq!(
+            lines(&receipt, Some(&report), &target, &other),
+            ["GPU UUID GPU-e97ced9a… → GPU-f3a81c52…"]
+        );
     }
 }

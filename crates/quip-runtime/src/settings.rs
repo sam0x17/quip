@@ -1036,13 +1036,17 @@ impl Settings {
                 catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?,
             )
-            .launching(crate::capacity::CapacityTarget::for_settings(self)),
+            .launching(crate::capacity::CapacityTarget::for_settings(
+                self, state_dir,
+            )),
             ExecutionSettings::ManagedLlamaCpp(managed) => BackendModels::llama(
                 managed,
                 catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown Linux model"))?,
             )
-            .launching(crate::capacity::CapacityTarget::for_settings(self)),
+            .launching(crate::capacity::CapacityTarget::for_settings(
+                self, state_dir,
+            )),
         };
         backend
             .catalog(state_dir)

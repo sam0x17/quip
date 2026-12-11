@@ -641,7 +641,7 @@ mod tests {
             })
             .unwrap();
         let profile = |settings: &Settings| {
-            quip_runtime::capacity::CapacityTarget::for_settings(settings)
+            quip_runtime::capacity::CapacityTarget::for_settings(settings, &paths.state)
                 .unwrap()
                 .profile
         };
