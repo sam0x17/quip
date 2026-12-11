@@ -1286,11 +1286,12 @@ about the same resources in that chat. A launch prompt and a pending tree
 change wait for the answer. While the question is open the client reads the
 folder again every second. A decision saved elsewhere, such as with `quip
 trust allow`, closes it with `Trust decision saved elsewhere: trusted.` or
-`untrusted.`, and a folder whose path or resources changed is drawn again. A
-choice for resources that changed after they were shown is refused, and the
-question is drawn again with `Project resources changed; review them
-again.`; after a lost connection the folder is read again before anything is
-saved. A daemon without project trust, or one that does not answer in time,
+`untrusted.`; resources that were removed or became invalid close it
+without a status, and a folder whose path or resources changed otherwise is
+drawn again. A choice for resources that changed after they were shown is
+refused, and the question is drawn again with `Project resources changed;
+review them again.`; after a lost connection the folder is read again
+before anything is saved. A daemon without project trust, or one that does not answer in time,
 shows the chat without asking.
 
 `/trust` shows the folder, its saved decision (`none`, `trusted (<path>)`,

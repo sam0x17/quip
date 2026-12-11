@@ -126,7 +126,27 @@ pub(super) struct Held {
     pub(super) setup_error: Option<TuiError>,
 }
 
-/// What the user decided, for the status after the chat is shown.
+/// Whether a decision was saved elsewhere between the question's read and
+/// `now`: the folder's saved decision, the chat's own, the policy or what
+/// governs the folder changed, or a resource the question did not see
+/// started now, as when a trusted folder's changed resources are approved
+/// again, which keeps the saved decision's path and value. Resources that
+/// were removed or became invalid end the question too, with no decision.
+fn decided_elsewhere(asked: &ProjectTrustView, now: &ProjectTrustView) -> bool {
+    asked.saved != now.saved
+        || asked.session_grant != now.session_grant
+        || asked.policy != now.policy
+        || asked.folder != now.folder
+        || now.resources.iter().any(|resource| {
+            resource.admitted
+                && !asked
+                    .resources
+                    .iter()
+                    .any(|old| old.id == resource.id && old.admitted)
+        })
+}
+
+/// What was decided elsewhere, for the status after the chat is shown.
 fn decided(view: &ProjectTrustView) -> String {
     format!(
         "Trust decision saved elsewhere: {}.",
@@ -221,8 +241,8 @@ impl Worker {
             return Ok(());
         };
         if view.prompt.is_none() || view.child_of.is_some() {
-            let status = decided(&view);
-            return self.close_question(Some(view), Some(status)).await;
+            let status = decided_elsewhere(&question.view, &view).then(|| decided(&view));
+            return self.close_question(Some(view), status).await;
         }
         let changed = question.view != view;
         question.view = view.clone();

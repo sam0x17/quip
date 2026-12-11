@@ -298,6 +298,88 @@ async fn the_question_reads_the_folder_every_second_and_closes_when_decided_else
 }
 
 #[tokio::test]
+async fn a_question_whose_resources_are_gone_closes_without_a_decision() {
+    // The folder's resources are removed while the question waits: nothing
+    // was decided. A trusted folder's changed resources approved again
+    // elsewhere keep the saved decision as it was, and were decided.
+    let changed = |id| {
+        let mut view = decided(id, true);
+        view.prompt = Some(TrustPromptReason::Changed);
+        view.manifest_digest = "sha256:two".into();
+        view.resources[0].state = ResourceTrustState::Changed { parts: Vec::new() };
+        view.resources[0].admitted = false;
+        view
+    };
+    let gone = |asked: &ProjectTrustView| {
+        let mut view = asked.clone();
+        view.prompt = None;
+        view.effective_trusted = true;
+        view.manifest_digest = "sha256:empty".into();
+        view.resources.clear();
+        view
+    };
+    let cases: [(ProjectTrustView, ProjectTrustView, Option<&str>); 3] = {
+        let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
+        [
+            (
+                waiting(a, "sha256:one"),
+                gone(&waiting(a, "sha256:one")),
+                None,
+            ),
+            (changed(b), gone(&changed(b)), None),
+            (
+                changed(c),
+                decided(c, true),
+                Some("Trust decision saved elsewhere: trusted."),
+            ),
+        ]
+    };
+    for (asked, now, status) in cases {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_directory, paths, listener) = fixture();
+            let (mut session, mut branch) = session();
+            session.id = asked.session_id;
+            session.root_id = asked.session_id;
+            branch.session_id = asked.session_id;
+            let id = session.id;
+            let shown_view = now.clone();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                bind(&mut stream, &session).await;
+                let read = expect_read(&mut stream, id).await;
+                reply(&mut stream, &read, trust(asked)).await;
+                let read = expect_read(&mut stream, id).await;
+                reply(&mut stream, &read, trust(now)).await;
+                answer_shown(&mut stream, id, &branch).await;
+                listener
+            });
+            let (mut worker, mut rx) = trust_worker(paths);
+            worker.attach(id).await.unwrap();
+            assert_eq!(questions(&drain(&mut rx)).len(), 1);
+            for _ in 0..4 {
+                worker.refresh().await.unwrap();
+            }
+            let _listener = server.await.unwrap();
+            let updates = drain(&mut rx);
+            assert!(answered(&updates, id));
+            assert_eq!(shown(&updates), 1);
+            assert_eq!(
+                reads(&updates),
+                [(Read::Attached, shown_view.effective_trusted)]
+            );
+            let elsewhere: Vec<_> = statuses(&updates)
+                .into_iter()
+                .filter(|status| status.starts_with("Trust decision saved elsewhere"))
+                .collect();
+            assert_eq!(elsewhere, status.into_iter().collect::<Vec<_>>());
+        })
+        .await
+        .expect("the question must close within the timeout");
+    }
+}
+
+#[tokio::test]
 async fn a_choice_for_resources_that_changed_draws_the_question_again() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
