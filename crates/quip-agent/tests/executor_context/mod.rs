@@ -3,7 +3,10 @@
 //! and a configured reserve giving way to a system prompt it crowds out.
 
 use super::*;
-use quip_agent::{compaction::ContextOverrides, executor::AUTO_COMPACTION_OFF_REASON};
+use quip_agent::{
+    compaction::{ContextOverrides, SYSTEM_COUNT_USER_MESSAGE},
+    executor::AUTO_COMPACTION_OFF_REASON,
+};
 
 fn auto_compaction_off(fixture: &mut Fixture) {
     fixture.executor.policy = CompactionPolicy::for_capacity_with(
@@ -223,8 +226,9 @@ async fn with_auto_compaction_off_a_generation_capacity_error_blocks() {
     assert_eq!(server.finish().await.len(), 1, "no summary request");
 }
 
-/// Counts every request as `count` tokens in a `window`-token backend,
-/// answers summary requests with a summary and the rest with an answer.
+/// Counts the system prompt and tools as `fixed` tokens and every other
+/// request as `count` tokens in a `window`-token backend, answers summary
+/// requests with a summary and the rest with an answer.
 struct CountingServer {
     endpoint: EndpointConfig,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -232,7 +236,7 @@ struct CountingServer {
 }
 
 impl CountingServer {
-    async fn start(count: u64, window: u64) -> Self {
+    async fn start(fixed: u64, count: u64, window: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
@@ -246,6 +250,12 @@ impl CountingServer {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (mut stream, request) = read_request(stream).await;
                 let (content_type, bytes) = if request.get("add_generation_prompt").is_some() {
+                    let messages = request["messages"].as_array().unwrap();
+                    let count = if is_fixed_count(messages) {
+                        fixed
+                    } else {
+                        count
+                    };
                     let body = json!({
                         "count": count,
                         "tokens": vec![1; count as usize],
@@ -281,14 +291,23 @@ impl CountingServer {
     }
 }
 
+/// Whether counted `messages` are the system prompt beside the one user
+/// message Quip counts it with.
+fn is_fixed_count(messages: &[Value]) -> bool {
+    messages.len() == 2
+        && messages[0]["role"] == "system"
+        && messages[1]["content"][0]["text"] == SYSTEM_COUNT_USER_MESSAGE
+}
+
 #[tokio::test]
 async fn a_configured_reserve_survives_the_backend_window_from_the_tokenizer() {
     // The configured profile is 1M tokens, but the backend reports 8,192.
     // There the automatic reserve is 2,048 tokens, so 7,000 counted tokens
     // are above the 6,144-token trigger; a configured 1,024-token reserve
-    // moves the trigger to 7,168, and the request is sent as it is.
+    // moves the trigger to 7,168, and the request is sent as it is. The
+    // compaction counts the 1,000-token system prompt and tools first.
     for reserve in [None, Some(1_024)] {
-        let server = CountingServer::start(7_000, 8_192).await;
+        let server = CountingServer::start(1_000, 7_000, 8_192).await;
         let mut fixture = Fixture::new(server.endpoint.clone());
         fixture.executor.policy = CompactionPolicy::for_capacity_with(
             1_048_576,
@@ -314,21 +333,29 @@ async fn a_configured_reserve_survives_the_backend_window_from_the_tokenizer() {
             .count();
         let generation = requests.last().unwrap();
         assert_eq!(generation["max_tokens"], 1_024, "the backend's window");
+        let fixed = requests
+            .iter()
+            .filter(|request| {
+                request.get("add_generation_prompt").is_some()
+                    && is_fixed_count(request["messages"].as_array().unwrap())
+            })
+            .count();
         if reserve.is_some() {
             assert_eq!((summaries, checkpoints(&fixture)), (0, 0));
             assert_eq!(requests.len(), 2, "one count and the request");
         } else {
             assert_eq!((summaries, checkpoints(&fixture)), (1, 1));
+            assert_eq!(fixed, 1, "the compaction counts the fixed prompt once");
         }
     }
 }
 
-/// About 405,000 estimated tokens of custom prompt: more than the trigger
-/// a configured 131,072-token reserve leaves at a 524,288-token window
-/// (393,216), less than the automatic 65,536-token reserve leaves
-/// (458,752).
+/// About 405,000 estimated tokens of custom prompt, since each digit is
+/// charged a token: more than the trigger a configured 131,072-token
+/// reserve leaves at a 524,288-token window (393,216), less than the
+/// automatic 65,536-token reserve leaves (458,752).
 fn large_custom_prompt(fixture: &mut Fixture) {
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(15_000);
+    fixture.executor.custom_system_prompt = "0123456789".repeat(40_500);
 }
 
 fn configured_reserve(fixture: &mut Fixture, window: u64, reserve: u64) {
@@ -366,7 +393,7 @@ async fn a_configured_reserve_gives_way_to_a_system_prompt_in_the_backend_window
     // backend, where that reserve is clamped to 131,072 tokens and its
     // trigger falls below the prompt: the request uses the automatic reserve
     // there, and 420,000 counted tokens are sent without compaction.
-    let server = CountingServer::start(420_000, 524_288).await;
+    let server = CountingServer::start(420_000, 420_000, 524_288).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
     configured_reserve(&mut fixture, 1_048_576, 262_144);
     large_custom_prompt(&mut fixture);
@@ -377,7 +404,7 @@ async fn a_configured_reserve_gives_way_to_a_system_prompt_in_the_backend_window
         3,
         "a count of the prompt, a count of the request and the request"
     );
-    assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 1);
+    assert!(is_fixed_count(requests[0]["messages"].as_array().unwrap()));
     assert!(requests[1].get("add_generation_prompt").is_some());
     assert!(requests[2].get("tools").is_some(), "the turn's own request");
     assert_eq!(requests[2]["max_tokens"], 32_768);

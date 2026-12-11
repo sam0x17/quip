@@ -1,7 +1,7 @@
 //! Large system prompts under the measured system cost: a backend that
 //! counts tokens counts the prompt once, and compaction plans with that
-//! count; without counting, a prompt whose estimate leaves no room for a
-//! summary blocks and says so.
+//! count; a prompt that leaves no room for a summary blocks before any
+//! request and says so.
 
 use super::*;
 use quip_agent::{
@@ -99,11 +99,9 @@ fn checkpoints(fixture: &Fixture) -> usize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sent {
-    /// A count of the system prompt and tools alone.
+    /// A count of the system prompt and tools beside the one user message
+    /// Quip counts them with.
     SystemCount(u64),
-    /// A count of the system prompt and tools with the one user message
-    /// Quip counts them with when they are refused alone.
-    UserCount(u64),
     /// A count of the system prompt the tokenizer refused.
     Refused,
     /// A count of a whole request.
@@ -112,20 +110,10 @@ enum Sent {
     Generation,
 }
 
-/// Which counts of the system prompt a tokenizer refuses, as a chat
-/// template that requires a user query does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Refuse {
-    Nothing,
-    /// A request with no user message.
-    Alone,
-    /// The system prompt with or without Quip's one user message.
-    Both,
-}
-
 /// A backend whose tokenizer counts a quarter token per request byte, in a
 /// `window`-token context. Each count of a whole request adds the next of
-/// `extra` tokens, so a test can make history outgrow the window.
+/// `extra` tokens, so a test can make history outgrow the window. With
+/// `refuse`, it refuses every count of the system prompt and tools.
 struct MeasuringServer {
     endpoint: EndpointConfig,
     sent: Arc<Mutex<Vec<Sent>>>,
@@ -134,10 +122,10 @@ struct MeasuringServer {
 
 impl MeasuringServer {
     async fn start(window: u64, extra: Vec<u64>) -> Self {
-        Self::refusing(window, extra, Refuse::Nothing).await
+        Self::refusing(window, extra, false).await
     }
 
-    async fn refusing(window: u64, extra: Vec<u64>, refuse: Refuse) -> Self {
+    async fn refusing(window: u64, extra: Vec<u64>, refuse: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
@@ -155,31 +143,25 @@ impl MeasuringServer {
                 let (kind, content_type, bytes) = if request.get("add_generation_prompt").is_some()
                 {
                     let messages = request["messages"].as_array().unwrap();
-                    let alone = messages.len() == 1;
-                    let with_user = messages.len() == 2
+                    let fixed = messages.len() == 2
+                        && messages[0]["role"] == "system"
+                        && messages[1]["role"] == "user"
                         && messages[1]["content"][0]["text"] == SYSTEM_COUNT_USER_MESSAGE;
                     let mut count = request.to_string().len() as u64 / 4;
-                    if !alone && !with_user {
+                    if !fixed {
                         count += extra.pop_front().unwrap_or(0);
                     }
                     let ids = "1,".repeat(count as usize - 1);
                     let body = format!(
                         r#"{{"count":{count},"tokens":[{ids}1],"max_model_len":{window}}}"#
                     );
-                    if (alone && refuse != Refuse::Nothing) || (with_user && refuse == Refuse::Both)
-                    {
+                    if fixed && refuse {
                         status = "400 Bad Request";
                         let body = r#"{"error":{"message":"No user query found in messages."}}"#;
                         (Sent::Refused, "application/json", body.as_bytes().to_vec())
-                    } else if alone {
+                    } else if fixed {
                         (
                             Sent::SystemCount(count),
-                            "application/json",
-                            body.into_bytes(),
-                        )
-                    } else if with_user {
-                        (
-                            Sent::UserCount(count),
                             "application/json",
                             body.into_bytes(),
                         )
@@ -232,11 +214,17 @@ fn system_counts(sent: &[Sent]) -> Vec<u64> {
         .collect()
 }
 
+/// A 131,072-token window, which compacts at 98,304 tokens and holds about
+/// 94,000 tokens of system prompt and tools beside a summary.
+fn small_window() -> CompactionPolicy {
+    CompactionPolicy::for_capacity(131_072, 32_768).unwrap()
+}
+
 /// On a counting backend with a 1M window, prompts of 512 KiB, 900 KiB and
-/// 1 MiB are counted once, before the first request, and the count serves
-/// every later turn. Their estimates of 590,000 to 1,180,000 tokens would
-/// leave the two larger ones no room to compact; their counts do, so a
-/// turn whose history outgrows the window compacts and answers.
+/// 1 MiB, estimated above the measured threshold, are counted once, before
+/// the first request, and the count serves every later turn. A turn whose
+/// history outgrows the window compacts beside the counted prompt, without
+/// counting it again, and answers.
 #[tokio::test]
 async fn a_counting_backend_counts_a_large_prompt_once_and_compacts_with_the_count() {
     for bytes in [512 * KIB, 900 * KIB, 1024 * KIB] {
@@ -245,14 +233,14 @@ async fn a_counting_backend_counts_a_large_prompt_once_and_compacts_with_the_cou
         let server = MeasuringServer::start(1_048_576, vec![0, 0, 900_000]).await;
         let mut fixture = Fixture::new(server.endpoint.clone());
         seed_prompt(&fixture, bytes);
-        let estimate = estimated_fixed(&fixture).system();
+        let estimate = estimated_fixed(&fixture).prompt_and_tools();
         assert!(estimate > MEASURED_SYSTEM_TOKENS);
 
         assert_eq!(run(&fixture).await, TurnOutcome::Completed, "{bytes}");
         let sent = server.take();
         let counted = system_counts(&sent);
         assert_eq!(counted.len(), 1, "{bytes}: {sent:?}");
-        assert!(counted[0] < estimate / 4, "{bytes}: {counted:?} {estimate}");
+        assert!(counted[0] < estimate, "{bytes}: {counted:?} {estimate}");
         assert_eq!(
             sent,
             [Sent::SystemCount(counted[0]), Sent::Count, Sent::Generation],
@@ -283,20 +271,26 @@ async fn a_counting_backend_counts_a_large_prompt_once_and_compacts_with_the_cou
     }
 }
 
-/// Without counting, a 512 KiB prompt's estimate fits below the 1M
-/// window's trigger and the turn runs. The estimates of 900 KiB and 1 MiB
-/// prompts leave no room for a summary, so the turn blocks with that
-/// estimate instead of failing to compact, and nothing is sent.
+/// Without counting, a 128 KiB prompt's estimate fits below a 131,072-token
+/// window's trigger with room for a summary, and the turn runs. The
+/// estimates of 256 KiB and 512 KiB prompts do not, so the turn blocks
+/// before any request with that estimate and the window that would hold
+/// it, instead of failing to compact later.
 #[tokio::test]
 async fn without_counting_a_prompt_estimated_past_the_trigger_blocks_with_its_size() {
-    for (bytes, fits) in [(512 * KIB, true), (900 * KIB, false), (1024 * KIB, false)] {
+    for (bytes, fits, window) in [
+        (128 * KIB, true, 0),
+        (256 * KIB, false, 262_144),
+        (512 * KIB, false, 524_288),
+    ] {
         let server = FakeServer::start(if fits {
             vec![answer("Reported.")]
         } else {
             Vec::new()
         })
         .await;
-        let fixture = Fixture::new(server.endpoint.clone());
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.policy = small_window();
         seed_prompt(&fixture, bytes);
         let fixed = estimated_fixed(&fixture);
         let outcome = run(&fixture).await;
@@ -306,23 +300,30 @@ async fn without_counting_a_prompt_estimated_past_the_trigger_blocks_with_its_si
             assert_eq!(requests.len(), 1);
             continue;
         }
-        let reason = CompactionPolicy::mac_qwen()
-            .check_fixed_fit(&ContextCosts::from(fixed))
-            .unwrap_err()
-            .to_string();
+        let TurnOutcome::Blocked { reason } = outcome else {
+            panic!("{bytes}: expected a block, got {outcome:?}");
+        };
+        let shortfall = small_window()
+            .ceiling_shortfall(small_window(), fixed)
+            .unwrap();
         assert!(
-            reason.starts_with("The system prompt and tools take about 1,")
-                && reason.contains(" tokens (estimated), leaving no room for a summary below this chat's compaction trigger of 983,040 tokens."),
-            "{reason}"
+            shortfall.starts_with(&format!(
+                "the 131072-token context cannot hold the system prompt and tool schemas \
+                 (about {} tokens) and a summary below its 98304-token compaction trigger",
+                fixed.total()
+            )) && shortfall.ends_with(&format!("raise the context to {window} tokens or more")),
+            "{shortfall}"
         );
-        assert_eq!(outcome, TurnOutcome::Blocked { reason }, "{bytes}");
+        assert!(reason.starts_with(&shortfall), "{reason}");
+        assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
         assert!(requests.is_empty(), "{bytes}: nothing is sent");
         assert_eq!(checkpoints(&fixture), 0);
     }
 }
 
 /// On the 32,768-token llama.cpp default even the count of a 1 MiB prompt
-/// leaves no room for a summary, and the turn says so with the count.
+/// leaves no room for a summary, and the turn says so with the count,
+/// before the request is counted or sent.
 #[tokio::test]
 async fn a_counted_prompt_past_a_small_windows_trigger_blocks_with_its_count() {
     let server = MeasuringServer::start(32_768, Vec::new()).await;
@@ -332,34 +333,33 @@ async fn a_counted_prompt_past_a_small_windows_trigger_blocks_with_its_count() {
     let outcome = run(&fixture).await;
     let sent = server.take();
     let counted = system_counts(&sent);
-    assert_eq!(sent, [Sent::SystemCount(counted[0]), Sent::Count]);
-    let costs = ContextCosts {
-        system_counted: true,
-        ..ContextCosts::from(estimated_fixed(&fixture).with_measured_system(counted[0]))
-    };
-    let reason = fixture
-        .executor
-        .policy
-        .check_fixed_fit(&costs)
-        .unwrap_err()
-        .to_string();
+    assert_eq!(sent, [Sent::SystemCount(counted[0])]);
+    let mut costs = ContextCosts::from(estimated_fixed(&fixture));
+    costs.count_system(counted[0]);
+    let policy = fixture.executor.policy;
+    let reason = policy.ceiling_shortfall(policy, costs.fixed).unwrap();
     assert!(
-        reason.ends_with(" tokens (counted), leaving no room for a summary below this chat's compaction trigger of 24,576 tokens. Shorten the custom prompt in /settings or raise the context ceiling in /model."),
+        reason.starts_with(&format!(
+            "the 32768-token context cannot hold the system prompt and tool schemas (about {} \
+             tokens) and a summary below its 24576-token compaction trigger",
+            counted[0]
+        )),
         "{reason}"
     );
+    // Counted costs need no tokenizer advice.
     assert_eq!(outcome, TurnOutcome::Blocked { reason });
     assert_eq!(checkpoints(&fixture), 0);
 }
 
-/// With automatic compaction off, an overflow normally says to compact;
-/// when compaction could not make room beside the prompt, it says that
-/// instead.
+/// With automatic compaction off, an overflow normally says to compact; a
+/// prompt no compaction could make room beside is refused before any
+/// request with its size instead.
 #[tokio::test]
 async fn with_auto_compaction_off_a_prompt_compaction_cannot_fit_names_its_size() {
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
     fixture.executor.policy = CompactionPolicy::for_capacity_with(
-        1_048_576,
+        131_072,
         32_768,
         ContextOverrides {
             automatic: false,
@@ -367,7 +367,7 @@ async fn with_auto_compaction_off_a_prompt_compaction_cannot_fit_names_its_size(
         },
     )
     .unwrap();
-    seed_prompt(&fixture, 1024 * KIB);
+    seed_prompt(&fixture, 256 * KIB);
     let outcome = run(&fixture).await;
     assert!(server.finish().await.is_empty());
     let TurnOutcome::Blocked { reason } = outcome else {
@@ -375,7 +375,7 @@ async fn with_auto_compaction_off_a_prompt_compaction_cannot_fit_names_its_size(
     };
     assert_ne!(reason, AUTO_COMPACTION_OFF_REASON);
     assert!(
-        reason.contains(" tokens (estimated), leaving no room for a summary"),
+        reason.contains(" tokens) and a summary below its 98304-token compaction trigger"),
         "{reason}"
     );
 }
@@ -387,68 +387,24 @@ async fn a_prompt_below_the_threshold_is_not_counted_on_its_own() {
     let server = MeasuringServer::start(1_048_576, Vec::new()).await;
     let fixture = Fixture::new(server.endpoint.clone());
     seed_prompt(&fixture, 16 * KIB);
-    assert!(estimated_fixed(&fixture).system() <= MEASURED_SYSTEM_TOKENS);
+    assert!(estimated_fixed(&fixture).prompt_and_tools() <= MEASURED_SYSTEM_TOKENS);
     assert_eq!(run(&fixture).await, TurnOutcome::Completed);
     assert_eq!(server.take(), [Sent::Count, Sent::Generation]);
     assert!(fixture.executor.system_tokens.revision() == 0);
 }
 
-/// A chat template that requires a user query refuses to count the system
-/// prompt alone. The prompt is then counted with one short user message,
-/// once, and a chat whose estimate leaves no room to compact compacts on
-/// that count.
-#[tokio::test]
-async fn a_prompt_refused_alone_is_counted_with_one_user_message() {
-    let server = MeasuringServer::refusing(1_048_576, vec![0, 0, 900_000], Refuse::Alone).await;
-    let mut fixture = Fixture::new(server.endpoint.clone());
-    seed_prompt(&fixture, 900 * KIB);
-    let estimate = estimated_fixed(&fixture);
-    assert!(
-        CompactionPolicy::mac_qwen()
-            .check_fixed_fit(&ContextCosts::from(estimate))
-            .is_err(),
-        "the estimate alone could not compact"
-    );
-
-    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
-    let sent = server.take();
-    let [
-        Sent::Refused,
-        Sent::UserCount(counted),
-        Sent::Count,
-        Sent::Generation,
-    ] = sent[..]
-    else {
-        panic!("unexpected requests: {sent:?}");
-    };
-    assert!(counted < estimate.system() / 4, "{counted}");
-    assert_eq!(fixture.executor.system_tokens.revision(), 1);
-
-    next_turn(&mut fixture, "Report again.");
-    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
-    assert_eq!(server.take(), [Sent::Count, Sent::Generation]);
-
-    next_turn(&mut fixture, "Report once more.");
-    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
-    assert_eq!(
-        server.take(),
-        [Sent::Count, Sent::Summary, Sent::Count, Sent::Generation]
-    );
-    assert_eq!(checkpoints(&fixture), 1);
-}
-
-/// A count the tokenizer refuses with and without the user message is not
-/// sent again with every request: the requests that follow charge the
-/// estimate until the retry interval passes.
+/// A count the tokenizer refuses, as a chat template might, is not sent
+/// again with every request: the requests that follow charge the estimate
+/// until the retry interval passes.
 #[tokio::test]
 async fn a_refused_count_is_not_sent_again_with_the_next_request() {
-    let server = MeasuringServer::refusing(1_048_576, Vec::new(), Refuse::Both).await;
+    let server = MeasuringServer::refusing(1_048_576, Vec::new(), true).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
     seed_prompt(&fixture, 512 * KIB);
     assert_eq!(run(&fixture).await, TurnOutcome::Completed);
     assert_eq!(
         server.take(),
-        [Sent::Refused, Sent::Refused, Sent::Count, Sent::Generation]
+        [Sent::Refused, Sent::Count, Sent::Generation]
     );
     next_turn(&mut fixture, "Report again.");
     assert_eq!(run(&fixture).await, TurnOutcome::Completed);

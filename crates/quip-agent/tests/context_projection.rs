@@ -425,6 +425,7 @@ fn system_override_section_replaces_the_base_text_through_compaction_until_remov
         first_kept: Some(kept),
         source_revision: 3,
         system_checkpoint: checkpoint,
+        controller_notes: None,
     });
     let compacted = project_native(&path.nodes).unwrap();
     assert!(compacted.issues.is_empty());
