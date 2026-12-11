@@ -36,6 +36,8 @@ pub(crate) enum ShellFault {
     Refuse(ErrorCode, &'static str),
     /// The connection closes without an answer.
     HangUp,
+    /// Answered with no record, as for a shell on another branch.
+    Missing,
 }
 
 #[derive(Clone, Default)]
@@ -409,6 +411,7 @@ impl FakeDaemon {
                                 code,
                                 message: message.into(),
                             }),
+                            Some(ShellFault::Missing) => Ok(ServerResult::UserShell(None)),
                             // A client that hangs up while waiting for an
                             // answer closes the connection, as the daemon
                             // notices.

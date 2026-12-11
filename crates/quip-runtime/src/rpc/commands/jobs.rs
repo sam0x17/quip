@@ -42,10 +42,11 @@ use quip_types::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::watch;
 
 const COMPACTION_POLL: Duration = Duration::from_millis(250);
 const SHELL_POLL: Duration = Duration::from_millis(100);
@@ -60,10 +61,13 @@ const ATTEMPTS: usize = 5;
 /// its queue has room.
 const SAME_ID_PASSES: &str = "retry the same command ID";
 
-/// The compactions this process runs, which `get_state` reports.
+/// The jobs this process runs: the compactions `get_state` reports, and the
+/// shells `abort_bash` stops.
 #[derive(Default)]
 pub(crate) struct Jobs {
     compactions: Mutex<HashMap<CommandId, SessionId>>,
+    /// Each shell's switch, which `abort_bash` turns on.
+    shells: Mutex<HashMap<CommandId, watch::Sender<bool>>>,
 }
 
 impl Jobs {
@@ -75,34 +79,33 @@ impl Jobs {
             .values()
             .any(|session| *session == session_id)
     }
-}
 
-/// A compaction in [`Jobs`], removed when dropped.
-struct Running<'a> {
-    jobs: &'a Jobs,
-    id: CommandId,
-}
-
-impl<'a> Running<'a> {
-    fn new(jobs: &'a Jobs, request: &CompactionRequest) -> Self {
-        jobs.compactions
-            .lock()
-            .expect("job lock")
-            .insert(request.id, request.session_id);
-        Self {
-            jobs,
-            id: request.id,
+    /// Asks every shell this process runs to stop, and returns their IDs.
+    fn abort_shells(&self) -> HashSet<CommandId> {
+        let shells = self.shells.lock().expect("job lock");
+        for switch in shells.values() {
+            switch.send_replace(true);
         }
+        shells.keys().copied().collect()
     }
 }
 
-impl Drop for Running<'_> {
+/// A job in one of [`Jobs`]' lists, removed when dropped.
+struct Listed<'a, V> {
+    list: &'a Mutex<HashMap<CommandId, V>>,
+    id: CommandId,
+}
+
+impl<'a, V> Listed<'a, V> {
+    fn new(list: &'a Mutex<HashMap<CommandId, V>>, id: CommandId, value: V) -> Self {
+        list.lock().expect("job lock").insert(id, value);
+        Self { list, id }
+    }
+}
+
+impl<V> Drop for Listed<'_, V> {
     fn drop(&mut self) {
-        self.jobs
-            .compactions
-            .lock()
-            .expect("job lock")
-            .remove(&self.id);
+        self.list.lock().expect("job lock").remove(&self.id);
     }
 }
 
@@ -261,7 +264,7 @@ pub(super) async fn compact(
         instructions,
     };
     ticket.submit()?;
-    let _running = Running::new(&shared.jobs, &request);
+    let _listed = Listed::new(&shared.jobs.compactions, request.id, session_id);
     let job = Compaction {
         shared,
         generation: pool.binding.generation,
@@ -443,6 +446,8 @@ pub(super) async fn bash(
     let (scope, id) = (shell.scope(), shell.id);
     let start = ClientAction::UserShell(Box::new(UserShellAction::Start(shell)));
     request.ticket.submit()?;
+    let (switch, mut aborted) = watch::channel(false);
+    let _listed = Listed::new(&shared.jobs.shells, id, switch);
     let started = persist(&pool, &start, Resend::Start).await;
     let mut shell = shell_record(started.map_err(|unanswered| {
         unstarted(
@@ -464,6 +469,10 @@ pub(super) async fn bash(
         let next = tokio::select! {
             () = tokio::time::sleep(SHELL_POLL) => UserShellAction::Inspect { scope, id },
             () = request.ticket.cancelled(), if !cancelling => {
+                cancelling = true;
+                UserShellAction::Cancel { scope, id }
+            }
+            () = turned_on(&mut aborted), if !cancelling => {
                 cancelling = true;
                 UserShellAction::Cancel { scope, id }
             }
@@ -507,6 +516,13 @@ pub(super) async fn bash(
         receipt: None,
         through: head(&pool).await,
     })
+}
+
+/// Resolves once `switch` is on.
+async fn turned_on(switch: &mut watch::Receiver<bool>) {
+    if switch.wait_for(|on| *on).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 fn shell_record(result: ServerResult) -> Result<UserShellRecord, RpcError> {
@@ -752,9 +768,12 @@ impl Decoder {
     }
 }
 
-/// `abort_bash`: cancels the shell command running in the chat, whichever
-/// client started it. Succeeds when none runs.
+/// `abort_bash`: cancels the shell commands this process runs, on whichever
+/// chat and branch, and the one running on the bound chat's active branch,
+/// whichever client started it. Succeeds when none runs.
 pub(super) async fn abort_bash(shared: &Arc<Shared>) -> Outcome {
+    // This process's shells cancel themselves, as `cancel` cancels them.
+    let own = shared.jobs.abort_shells();
     let pool = shared.pool();
     let session_id = pool.binding.session_id;
     let cancel = async {
@@ -775,7 +794,9 @@ pub(super) async fn abort_bash(shared: &Arc<Shared>) -> Outcome {
         else {
             return Err(unexpected("shell"));
         };
-        if let Some(shell) = shell.filter(|shell| shell.status == UserShellStatus::Running) {
+        if let Some(shell) = shell.filter(|shell| {
+            shell.status == UserShellStatus::Running && !own.contains(&shell.request.id)
+        }) {
             let id = shell.request.id;
             let cancel = UserShellAction::Cancel { scope, id };
             pool.control(ClientAction::UserShell(Box::new(cancel)))

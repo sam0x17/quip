@@ -598,6 +598,45 @@ async fn abort_bash_cancels_the_running_shell_and_succeeds_without_one() {
     serving.abort();
 }
 
+#[tokio::test]
+async fn abort_bash_cancels_this_process_s_shell_after_another_branch_was_selected() {
+    let fixture = fixture();
+    fixture.daemon.shells.lock().unwrap().push_back(shell(
+        UserShellStatus::Running,
+        "working\n",
+        0,
+    ));
+    let (mut stdin, mut lines, serving) = serving(&fixture).await;
+    send(
+        &mut stdin,
+        &[json!({"id": "mine", "type": "bash", "command": "sleep 600"})],
+    )
+    .await;
+    let first: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(first["delta"], "working\n", "{first}");
+    // Another client selected another branch, where no shell runs.
+    fixture
+        .daemon
+        .shell_faults
+        .lock()
+        .unwrap()
+        .push_back(("active", ShellFault::Missing));
+    send(&mut stdin, &[json!({"id": "abort", "type": "abort_bash"})]).await;
+    let answered: HashMap<_, _> = answers(&mut lines, 2).await.into_iter().collect();
+    assert_eq!(answered["abort"]["success"], true, "{}", answered["abort"]);
+    let mine = &answered["mine"];
+    assert_eq!(mine["success"], true, "{mine}");
+    assert_eq!(mine["data"]["cancelled"], true, "{mine}");
+    let actions = fixture.daemon.shell_actions.lock().unwrap().clone();
+    assert_eq!(
+        actions.iter().filter(|action| **action == "cancel").count(),
+        1,
+        "the shell cancels itself once: {actions:?}"
+    );
+    assert!(fixture.daemon.shell_faults.lock().unwrap().is_empty());
+    serving.abort();
+}
+
 fn extension_command(name: &str) -> quip_types::ExtensionCommandInfo {
     quip_types::ExtensionCommandInfo {
         extension: "hello".into(),
