@@ -491,6 +491,35 @@ fn a_preview_of_a_stream_nothing_asked_for_is_a_late_one_and_ignored() {
 }
 
 #[test]
+fn a_late_preview_of_a_finished_stream_after_its_tool_result_is_ignored() {
+    let mut chat = Chat::new();
+    chat.start();
+    chat.user("go");
+    chat.preview(text("s1", "Hel", 0));
+    chat.reply(vec![
+        text_block("Hello"),
+        ContentBlock::ToolCall {
+            call_id: TOOL_CALL.into(),
+            name: "bash".into(),
+            arguments: json!({"command": "ls"}),
+        },
+    ]);
+    chat.tool(ToolState::Started);
+    chat.tool(ToolState::Settled);
+    assert_eq!(
+        kinds(&chat.tool_result("file.txt")),
+        ["message_start", "message_end", "turn_end"]
+    );
+    // A snapshot taken before the tool ran and read after its result, which
+    // lets a new stream begin: the reply finished this one.
+    assert!(chat.preview(text("s1", "Hello", 0)).is_empty());
+    assert_eq!(
+        kinds(&chat.run(RunState::Completed)),
+        ["agent_end", "agent_settled"]
+    );
+}
+
+#[test]
 fn a_run_paused_mid_stream_ends_the_reply_aborted_and_settles_aborted() {
     let mut chat = Chat::new();
     chat.start();

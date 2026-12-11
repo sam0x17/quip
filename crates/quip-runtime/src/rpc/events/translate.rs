@@ -751,9 +751,14 @@ impl Translator {
         }
         self.open_turn();
         let stream = self.turn().and_then(|turn| turn.stream.take());
-        if stream.is_none() {
-            let pending = self.shape(bodies, |shaper| shaper.pending(reply.model.as_deref(), at));
-            self.session("message_start", json!({ "message": pending }));
+        match &stream {
+            // The reply finishes its stream; later previews of it are late.
+            Some(stream) => self.finish(stream.id.clone()),
+            None => {
+                let pending =
+                    self.shape(bodies, |shaper| shaper.pending(reply.model.as_deref(), at));
+                self.session("message_start", json!({ "message": pending }));
+            }
         }
         let message = self.shape(bodies, |shaper| shaper.message(reply, at));
         self.block_ends(
