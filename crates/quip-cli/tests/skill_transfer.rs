@@ -215,6 +215,13 @@ fn number(value: &Value, pointer: &str) -> u64 {
         .unwrap_or_else(|| panic!("{pointer} is not a number in {value}"))
 }
 
+/// The embedded text of the conversation transfer skill.
+fn skill_markdown() -> &'static str {
+    quip_tools::skills::BuiltinSkill::named("conversation-transfer")
+        .unwrap()
+        .markdown
+}
+
 /// The `quip …` commands in the skill's text, in order.
 fn skill_commands(markdown: &str) -> Vec<String> {
     markdown
@@ -237,7 +244,7 @@ fn the_skill_drives_listing_importing_and_exporting_with_the_documented_exit_cod
     let file = quip_tools::skills::builtin_root(&fixture.path("state"))
         .join("conversation-transfer/SKILL.md");
     let markdown = std::fs::read_to_string(&file).unwrap();
-    assert_eq!(markdown, quip_tools::skills::BUILTIN_SKILLS[0].markdown);
+    assert_eq!(markdown, skill_markdown());
     let commands = skill_commands(&markdown);
     assert_eq!(
         commands,
@@ -572,8 +579,7 @@ fn respond(mut stream: TcpStream, event: &Value) {
 /// The skill's commands as a model following it runs them, keyed by the
 /// user's request.
 fn follow_the_skill(prompt: &str) -> Option<String> {
-    let markdown = quip_tools::skills::BUILTIN_SKILLS[0].markdown;
-    let commands = skill_commands(markdown);
+    let commands = skill_commands(skill_markdown());
     if prompt.contains("Import the Claude Code session") {
         let import = commands[1]
             .replace("<ID>", SESSION)

@@ -906,13 +906,24 @@ fn diagnostics_are_bounded_and_relative_config_paths_are_rejected() {
 
 mod builtin {
     use super::*;
-    use quip_tools::skills::{BUILTIN_SKILLS, builtin_root, materialize_builtin};
+    use quip_tools::skills::{BUILTIN_SKILLS, BuiltinSkill, builtin_root, materialize_builtin};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    /// The built-in skill these tests follow. The others are written and
+    /// offered beside it.
     const NAME: &str = "conversation-transfer";
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn markdown() -> &'static str {
+        BuiltinSkill::named(NAME).unwrap().markdown
+    }
+
+    /// Every built-in skill's name, in the order they are written.
+    fn all() -> Vec<&'static str> {
+        BUILTIN_SKILLS.iter().map(|skill| skill.name).collect()
     }
 
     /// A fixture whose state directory holds the materialized built-in skills.
@@ -921,7 +932,7 @@ mod builtin {
         let state = fixture.root().join("state");
         fs::create_dir(&state).unwrap();
         let materialized = materialize_builtin(&state).unwrap();
-        assert_eq!(materialized.written, [NAME]);
+        assert_eq!(materialized.written, all());
         fixture.paths = fixture.paths.clone().with_builtin(&materialized.root);
         (fixture, state)
     }
@@ -933,8 +944,10 @@ mod builtin {
         let catalog = fixture.catalog();
         assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
         let names: Vec<_> = catalog.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["first", NAME], "the built-in root comes last");
-        let builtin = &catalog.skills[1];
+        let mut expected = vec!["first"];
+        expected.extend(all());
+        assert_eq!(names, expected, "the built-in root comes last");
+        let builtin = catalog.skills.iter().find(|s| s.name == NAME).unwrap();
         assert_eq!(builtin.source, SkillSource::Builtin);
         assert_eq!(
             builtin.path,
@@ -944,7 +957,7 @@ mod builtin {
         assert_eq!(json["source"]["kind"], "builtin");
         assert!(catalog.model_index().any(|skill| skill.name == NAME));
         let loaded = catalog.load(NAME, Invocation::Model).unwrap();
-        assert_eq!(loaded.markdown, BUILTIN_SKILLS[0].markdown);
+        assert_eq!(loaded.markdown, markdown());
 
         // Any user root wins, and replacing the built-in is not a warning.
         for user in [".codex/skills", ".claude/skills", "custom"] {
@@ -956,9 +969,11 @@ mod builtin {
             };
             let catalog = discover(&fixture.paths, &settings, &DiscoveryLimits::default()).unwrap();
             assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
-            assert_eq!(catalog.skills.len(), 1);
-            assert_eq!(catalog.skills[0].path, fs::canonicalize(path).unwrap());
-            assert_ne!(catalog.skills[0].source, SkillSource::Builtin);
+            let named: Vec<_> = catalog.skills.iter().filter(|s| s.name == NAME).collect();
+            assert_eq!(named.len(), 1);
+            assert_eq!(named[0].path, fs::canonicalize(path).unwrap());
+            assert_ne!(named[0].source, SkillSource::Builtin);
+            assert_eq!(catalog.skills.len(), BUILTIN_SKILLS.len());
             let loaded = catalog.load(NAME, Invocation::Model).unwrap();
             assert!(loaded.markdown.ends_with("BODY_ONLY_SENTINEL\n"));
         }
@@ -978,7 +993,9 @@ mod builtin {
             ..SkillSettings::default()
         };
         let catalog = discover(&fixture.paths, &disabled, &DiscoveryLimits::default()).unwrap();
-        assert!(catalog.skills.is_empty());
+        let names: Vec<_> = catalog.skills.iter().map(|s| s.name.as_str()).collect();
+        let others: Vec<_> = all().into_iter().filter(|name| *name != NAME).collect();
+        assert_eq!(names, others, "only the disabled skill is hidden");
         // Without a materialized root there is nothing to find.
         assert!(
             discover(
@@ -1012,7 +1029,7 @@ mod builtin {
                 .root
                 .ends_with(format!("skills/builtin/{}", env!("CARGO_PKG_VERSION")))
         );
-        assert_eq!(first.written, [NAME]);
+        assert_eq!(first.written, all());
         for folder in ["skills", "skills/builtin"] {
             assert_eq!(mode(&state.join(folder)), 0o700, "{folder}");
         }
@@ -1020,15 +1037,25 @@ mod builtin {
         assert_eq!(mode(&first.root.join(NAME)), 0o700);
         let file = first.root.join(NAME).join("SKILL.md");
         assert_eq!(mode(&file), 0o644);
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            BUILTIN_SKILLS[0].markdown
-        );
-        let leftovers: Vec<_> = fs::read_dir(first.root.join(NAME))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(leftovers, ["SKILL.md"], "no temporary file is left behind");
+        assert_eq!(fs::read_to_string(&file).unwrap(), markdown());
+        for skill in BUILTIN_SKILLS {
+            let folder = first.root.join(skill.name);
+            assert_eq!(mode(&folder), 0o700, "{}", skill.name);
+            let mut listed: Vec<_> = fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            listed.sort();
+            let mut shipped: Vec<_> = skill.files.iter().map(|file| file.name).collect();
+            shipped.push("SKILL.md");
+            shipped.sort();
+            assert_eq!(listed, shipped, "no temporary file is left behind");
+            for file in skill.files {
+                let path = folder.join(file.name);
+                assert_eq!(fs::read_to_string(&path).unwrap(), file.contents);
+                assert_eq!(mode(&path), 0o644, "{}", path.display());
+            }
+        }
 
         // The same bytes are left alone.
         let inode = fs::metadata(&file).unwrap().ino();
@@ -1051,10 +1078,7 @@ mod builtin {
         )
         .unwrap();
         assert_eq!(materialize_builtin(&state).unwrap().written, [NAME]);
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            BUILTIN_SKILLS[0].markdown
-        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), markdown());
         assert_ne!(fs::metadata(&file).unwrap().ino(), inode);
 
         // A symlink in the file's place is replaced; its target is untouched.

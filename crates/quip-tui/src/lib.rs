@@ -22,6 +22,7 @@ mod presentation;
 pub mod settings;
 mod terminal;
 mod theme;
+pub mod theme_files;
 mod transcript;
 pub mod update_prompt;
 
