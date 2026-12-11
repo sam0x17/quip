@@ -236,20 +236,7 @@ fn session(
 
     let mut run = None;
     if streaming {
-        // About 100 ms per key with its think time, and some margin, so the
-        // turn outlasts the keys.
-        let seconds = case.samples as f64 * 0.1 + 5.0;
-        bench.script(responses(keys, seconds));
-        terminal.write(PROMPT.as_bytes())?;
-        terminal.wait_for(screen::editor_text(PROMPT), PREDICATE_TIMEOUT)?;
-        let working = terminal.expect(screen::working());
-        terminal.write(keys::ENTER)?;
-        working.wait(PREDICATE_TIMEOUT)?;
-        terminal.wait_for(screen::editor_empty(), PREDICATE_TIMEOUT)?;
-        run = bench
-            .active_run(bench.target)
-            .map_err(|error| Failure::new(format!("GetActiveRun: {error}"), None))?
-            .map(|run| run.id);
+        run = start_turn(bench, &terminal, keys, case.samples)?;
     }
     let input = match keys {
         Keys::TranscriptSearch => {
@@ -285,9 +272,8 @@ fn session(
         }
         _ => Input::Editor,
     };
-    let cols = usize::from(case.size.cols);
     let limit = match input {
-        Input::Editor => 60.min(cols.saturating_sub(10)).max(8),
+        Input::Editor => editor_limit(case),
         Input::Anchored(_) => 16,
     };
     let query = match keys {
@@ -340,8 +326,60 @@ fn session(
     Ok(())
 }
 
+/// The longest draft a case types into the editor: one row.
+fn editor_limit(case: &Case) -> usize {
+    60.min(usize::from(case.size.cols).saturating_sub(10))
+        .max(8)
+}
+
+/// Scripts a turn that outlasts `samples` keys and sends its prompt from
+/// the editor; returns its run once it works.
+pub(super) fn start_turn(
+    bench: &Bench,
+    terminal: &Terminal,
+    keys: Keys,
+    samples: usize,
+) -> Result<Option<RunId>, Failure> {
+    // About 100 ms per key with its think time, and some margin, so the
+    // turn outlasts the keys.
+    let seconds = samples as f64 * 0.1 + 5.0;
+    bench.script(responses(keys, seconds));
+    terminal.write(PROMPT.as_bytes())?;
+    terminal.wait_for(screen::editor_text(PROMPT), PREDICATE_TIMEOUT)?;
+    let working = terminal.expect(screen::working());
+    terminal.write(keys::ENTER)?;
+    working.wait(PREDICATE_TIMEOUT)?;
+    terminal.wait_for(screen::editor_empty(), PREDICATE_TIMEOUT)?;
+    Ok(bench
+        .active_run(bench.target)
+        .map_err(|error| Failure::new(format!("GetActiveRun: {error}"), None))?
+        .map(|run| run.id))
+}
+
+/// Types `case.samples` keys into the editor in a closed loop, as
+/// `keystroke.idle_full_window` does, then clears it with Ctrl-U.
+pub(super) fn type_into_editor(
+    terminal: &Terminal,
+    case: &Case,
+    recorder: &Recorder,
+    collected: &mut Collected,
+) -> Result<(), Failure> {
+    let mut draft = Draft::new(editor_limit(case), rng(case), None);
+    closed_loop(
+        terminal,
+        case,
+        Input::Editor,
+        &mut draft,
+        recorder,
+        collected,
+    );
+    terminal.write(keys::CTRL_U)?;
+    terminal.wait_for(screen::editor_empty(), PREDICATE_TIMEOUT)?;
+    Ok(())
+}
+
 /// Waits for the streaming turn to complete after the terminal detached.
-fn finish_turn(bench: &Bench, case: &Case, run: RunId, collected: &mut Collected) {
+pub(super) fn finish_turn(bench: &Bench, case: &Case, run: RunId, collected: &mut Collected) {
     let limit = Duration::from_secs(case.samples as u64 / 10 + 30);
     match bench.wait_run(run, limit) {
         Ok(run) if run.state == RunState::Completed => {}

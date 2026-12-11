@@ -19,8 +19,10 @@ mod attach;
 mod bench;
 mod idle;
 mod keys;
+mod traced;
 
 pub use bench::{Bench, BenchOptions, TuiMode, file_label, log_tail};
+pub use traced::Traced;
 
 use crate::{
     Error,
@@ -40,6 +42,9 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+/// The name `--only` selects the traced pass by.
+pub const TRACED: &str = "trace";
 
 /// How long a predicate may take before its sample counts as a timeout.
 pub const PREDICATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -189,6 +194,8 @@ impl Group {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub groups: Vec<Group>,
+    /// The traced pass, after the groups; `--only trace` selects it.
+    pub traced: Option<Traced>,
 }
 
 impl Plan {
@@ -226,6 +233,7 @@ impl Plan {
                     cases: vec![Case::new("attach.picker_open", Kind::PickerOpen, 1, 3)],
                 },
             ],
+            traced: Some(Traced::smoke()),
         }
     }
 
@@ -281,6 +289,7 @@ impl Plan {
                     ],
                 },
             ],
+            traced: Some(Traced::full()),
         }
     }
 
@@ -293,11 +302,22 @@ impl Plan {
     }
 
     /// Only the cases whose ID equals or starts with one of `only` (followed
-    /// by a `.`), and no empty groups. Every entry must match a case.
+    /// by a `.`), and no empty groups; the traced pass only when `only`
+    /// names [`TRACED`]. Every entry must match a case or the pass.
     pub fn only(mut self, only: &[String]) -> Result<Self, String> {
         if only.is_empty() {
             return Ok(self);
         }
+        let traced = only.iter().any(|wanted| wanted == TRACED);
+        let only: Vec<String> = only
+            .iter()
+            .filter(|wanted| *wanted != TRACED || self.traced.is_none())
+            .cloned()
+            .collect();
+        if !traced {
+            self.traced = None;
+        }
+        let only = only.as_slice();
         let selected = |id: &str| {
             only.iter()
                 .any(|wanted| id == wanted || id.starts_with(&format!("{wanted}.")))
@@ -320,11 +340,15 @@ impl Plan {
         Ok(self)
     }
 
-    /// At most `samples` samples and one warm-up per case.
+    /// At most `samples` samples and one warm-up per case, and as many
+    /// keys in the traced pass.
     pub fn at_most(mut self, samples: usize) -> Self {
         for case in self.groups.iter_mut().flat_map(|group| &mut group.cases) {
             case.samples = case.samples.min(samples.max(1));
             case.warmups = case.warmups.min(1);
+        }
+        if let Some(traced) = &mut self.traced {
+            traced.keys = traced.keys.min(samples.max(1));
         }
         self
     }
@@ -501,6 +525,7 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
         quip_perf: options.quip_perf.clone(),
         replies: options.replies,
         seed: options.seed,
+        trace: None,
     };
     let mut notes = Vec::new();
     report.results.push(calibrate(
@@ -568,6 +593,21 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
             }
         }
     }
+    let mut traced_ran = false;
+    if refused.is_none()
+        && let Some(traced) = &options.plan.traced
+    {
+        refused = traced::run(
+            traced,
+            &cache,
+            &bench_options,
+            &directory,
+            &recorder,
+            &mut report,
+            &mut measured,
+        )?;
+        traced_ran = refused.is_none();
+    }
     let refused = match refused {
         Some(change) => {
             let ran: Vec<&str> = report
@@ -580,7 +620,12 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
                 .cases()
                 .filter(|case| !ran.contains(&case.id.as_str()))
                 .count();
-            Some(format!("{change}; {skipped} cases did not run"))
+            let traced = if options.plan.traced.is_some() && !traced_ran {
+                " and the traced pass did not finish"
+            } else {
+                ""
+            };
+            Some(format!("{change}; {skipped} cases did not run{traced}"))
         }
         None => measured.changed_since_start(),
     };
@@ -920,6 +965,34 @@ mod tests {
             few.cases()
                 .all(|case| case.samples <= 2 && case.warmups <= 1)
         );
+        assert_eq!(few.traced.map(|traced| traced.keys), Some(2));
+    }
+
+    #[test]
+    fn the_traced_pass_runs_in_both_plans_and_only_when_selected() {
+        assert_eq!(Plan::smoke().traced, Some(Traced::smoke()));
+        assert_eq!(Plan::full().traced, Some(Traced::full()));
+        for traced in [Traced::smoke(), Traced::full()] {
+            let streaming = traced.streaming.expect("a streaming fixture");
+            assert!(traced.fixtures.contains(&streaming));
+            assert!(
+                crate::fixtures::admission::runs_turns(streaming),
+                "{streaming:?}"
+            );
+            assert!(traced.fixtures.len() >= 2, "B4i compares two fixtures");
+        }
+
+        let only = Plan::smoke().only(&[TRACED.into()]).unwrap();
+        assert_eq!(only.cases().count(), 0);
+        assert!(only.groups.is_empty());
+        assert_eq!(only.traced, Some(Traced::smoke()));
+        let both = Plan::smoke().only(&[TRACED.into(), "rss".into()]).unwrap();
+        assert_eq!(both.cases().count(), 1);
+        assert!(both.traced.is_some());
+        let without = Plan::smoke().only(&["rss".into()]).unwrap();
+        assert_eq!(without.traced, None);
+        // Selecting it twice, or after it was dropped, is an unknown case.
+        assert!(without.only(&[TRACED.into()]).is_err());
     }
 
     fn ids(cases: &[Case]) -> Vec<&str> {

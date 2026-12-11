@@ -6,7 +6,8 @@
 //! starts the fake backend and runs `quip daemon run` against it with an
 //! empty environment apart from `PATH`, `SHELL` and a temporary `HOME`.
 //! Terminals run `quip` under a new pseudo-terminal through
-//! `quip-perf __pty-exec`, in the fixture's project directory.
+//! `quip-perf __pty-exec`, in the fixture's project directory. In the
+//! traced pass the daemon and terminals also get `QUIP_PERF_TRACE`.
 
 use crate::{
     Error, daemon,
@@ -62,6 +63,9 @@ pub struct BenchOptions {
     pub quip_perf: PathBuf,
     pub replies: Replies,
     pub seed: u64,
+    /// The directory the daemon and every terminal write their performance
+    /// traces to (`QUIP_PERF_TRACE`), in the traced pass only.
+    pub trace: Option<PathBuf>,
 }
 
 /// A fixture copy, the fake backend and the daemon serving them.
@@ -139,6 +143,9 @@ impl Bench {
             .process_group(0);
         if home {
             command.env("HOME", &home_dir);
+        }
+        if let Some(trace) = &options.trace {
+            command.env(quip_runtime::perf_trace::VARIABLE, trace);
         }
         let child = command.spawn()?;
         let target = fixture.manifest.target.session_id;
@@ -301,7 +308,7 @@ impl Bench {
             quip_args.extend(["--tui-mode".into(), "regular".into()]);
         }
         quip_args.extend(args.iter().map(OsString::from));
-        let spawn = Spawn::new(&self.options.quip_perf, &self.options.quip_bin)
+        let mut spawn = Spawn::new(&self.options.quip_perf, &self.options.quip_bin)
             .exec_args(["__pty-exec"])
             .args(quip_args)
             .env("TERM", "xterm-256color")
@@ -317,6 +324,9 @@ impl Bench {
                 TuiMode::Fullscreen => 0,
                 TuiMode::Regular => 10_000,
             });
+        if let Some(trace) = &self.options.trace {
+            spawn = spawn.env(quip_runtime::perf_trace::VARIABLE, trace);
+        }
         Terminal::spawn(spawn)
     }
 

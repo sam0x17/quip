@@ -14,7 +14,8 @@
 //! copies, and [`alloc`] counts what a client allocates against one.
 //! [`scenarios`] runs the real `quip` daemon and terminal client under a
 //! pseudo-terminal and waits for what [`screen`] reads on Quip's screen, for
-//! `quip-perf smoke` and `run`. This crate is a workspace
+//! `quip-perf smoke` and `run`; its traced pass reads their performance
+//! traces through [`trace_read`]. This crate is a workspace
 //! harness: it is never published, and product crates may use it only as a
 //! path-only development dependency.
 
@@ -32,6 +33,7 @@ pub mod scenarios;
 pub mod screen;
 pub mod stats;
 pub mod synth;
+pub mod trace_read;
 
 use std::fmt;
 
