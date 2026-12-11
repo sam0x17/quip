@@ -2142,10 +2142,11 @@ UTF-8, which a decision cannot record. An extension's file name must be 1 to
 32 lowercase letters, digits or hyphens starting with a letter or digit,
 because it becomes the `ext__<name>__` prefix of its tools. Hidden files and
 files without an execute bit are not extensions, and a `.quip/extensions/`
-with more than 32 executables gives none. A folder with more than 64 valid resources can never
-be approved: those after the 64th by id are invalid with `too many project
-resources (limit 64)`, and every choice that would approve resources,
-`--approve` and `quip trust allow` included, is refused with the same text.
+with more than 32 executables gives none. A folder with more than 64 valid
+resources can never be approved: those after the 64th by id are invalid with
+`too many project resources (limit 64)`, and every choice that would approve
+resources, `--approve` and `quip trust allow` included, is refused with the
+same text.
 
 #### How a folder's decision is chosen
 
@@ -2242,14 +2243,15 @@ trusted decision saved for its own folder stays, since removing it would
 start what that decision approved in its chat. Trusted chat decisions and
 decisions that users saved for folders are never removed. When they alone
 fill the store, a save is refused with `trust store is full; remove decisions
-with quip trust revoke (see quip trust list)`. A chat decision lasts until it is revoked or removed or its chat is
-deleted, and archiving the chat keeps it. One made for a folder the chat no
-longer runs in, after its environment moved it, is ignored. The daemon drops
-the decisions of deleted chats and of chats whose folder changed when it
-starts and when it next saves a decision. Each write takes a revision above
-every earlier one and at least the current time in microseconds, so a decision
-saved after the file was moved aside or restored from a backup still counts as
-newer than every chat decision made before it.
+with quip trust revoke (see quip trust list)`. A chat decision lasts until it
+is revoked or removed or its chat is deleted, and archiving the chat keeps it.
+One made for a folder the chat no longer runs in, after its environment moved
+it, is ignored. The daemon drops the decisions of deleted chats and of chats
+whose folder changed when it starts and when it next saves a decision. Each
+write takes a revision above every earlier one and at least the current time
+in microseconds, so a decision saved after the file was moved aside or
+restored from a backup still counts as newer than every chat decision made
+before it.
 
 A store that cannot be read, is invalid, has an unknown version or is not
 private to its owner never widens anything. The daemon keeps the decisions it
@@ -2397,8 +2399,8 @@ without a status, and a folder whose path or resources changed otherwise is
 drawn again. A choice for resources that changed after they were shown is
 refused, and the question is drawn again with `Project resources changed;
 review them again.`; after a lost connection the folder is read again
-before anything is saved. A daemon without project trust, or one that does not answer in time,
-shows the chat without asking.
+before anything is saved. A daemon without project trust, or one that does not
+answer in time, shows the chat without asking.
 
 `/trust` shows the folder, its saved decision (`none`, `trusted (<path>)`,
 `untrusted (<path>)`, or either with `inherited from <path>`), whether the
@@ -2553,19 +2555,20 @@ daemon scans the chat's folder again, and before each call or command is sent
 or a process starts, also after waiting for a busy process, it reads the saved
 decisions again. A call or command whose process exited after these checks
 starts a new one and reads the decisions once more before it is sent, so a
-decision revoked while that process started refuses it. An executable that changed since the decision leaves the next
-request's tools, its process stops within seconds, and nothing starts it again
-until a new decision covers it; one saved again with the same bytes has not
-changed, and its process keeps running. A decision saved elsewhere, such as by
-another terminal or the CLI, refuses the next call with `Extension
-configuration changed or access was disabled.` and drops the tools from the
-next request. Each start checks the executable against the decision once more
-and starts it from its canonical path, so a symlink cannot be pointed at
-another file in between. The startup listing's `[Extensions]` names admitted
-project extensions under `project`. `quip extension status` also lists the
-project extensions found in the folders of chats that use extensions, each with
-`"source": "project"` and its `project_root`, enabled while a decision admits
-it for one of those chats. Child chats still get no extensions.
+decision revoked while that process started refuses it. An executable that
+changed since the decision leaves the next request's tools, its process stops
+within seconds, and nothing starts it again until a new decision covers it;
+one saved again with the same bytes has not changed, and its process keeps
+running. A decision saved elsewhere, such as by another terminal or the CLI,
+refuses the next call with `Extension configuration changed or access was
+disabled.` and drops the tools from the next request. Each start checks the
+executable against the decision once more and starts it from its canonical
+path, so a symlink cannot be pointed at another file in between. The startup
+listing's `[Extensions]` names admitted project extensions under `project`.
+`quip extension status` also lists the project extensions found in the folders
+of chats that use extensions, each with `"source": "project"` and its
+`project_root`, enabled while a decision admits it for one of those chats.
+Child chats still get no extensions.
 
 Write an extension with the `quip-tools` SDK feature and default features
 disabled. The [hello example](../examples/hello-extension) has one tool, one
