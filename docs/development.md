@@ -1131,25 +1131,44 @@ chat must be bound first, and a stopping daemon refuses the request. The
 terminal's `/reload` sends it, and restarts the chat's extensions with the
 extension listing's own request.
 
+#### Project trust
+
 The same protocol has requests to read the project trust of a chat's folder and
 to save a trust choice, for the MCP servers and extensions a project folder
 defines. They answer with the folder's decision and each resource's state
 against it, and a choice names the folder and the resources the user
-reviewed, so that it never lands on a folder the user did not see. Until the
-daemon can start project resources, it refuses both with `project trust is not
-available in this daemon yet`, keeps the connection open and writes nothing.
-A client learns from that refusal, not from the protocol version, whether its
-daemon serves project trust.
+reviewed, so that it never lands on a folder the user did not see. Reading
+writes nothing. The daemon serves both, also when it started without an
+inference endpoint, hashing a project's files on its preparation workers so
+no other request waits for them. The daemon records a choice it receives as
+made in the terminal. A persistent chat's own grant, "this session only", is
+saved with the decisions and survives a restart; an ephemeral chat's stays in
+memory and goes with the chat, and only a connection bound to that chat can
+read or set it. A child agent's chat follows its root chat's decision and
+cannot choose. Prompt templates, context files and skills load whatever the
+decision, and a folder with only those has nothing to decide.
+A daemon of the same protocol version from before project trust refuses both
+requests with `InvalidRequest`; a client learns from that refusal, not from
+the protocol version, whether its daemon serves project trust.
+The daemon does not start project MCP servers or extensions yet, and
 `quip mcp status` and `quip extension status` print rows from the global
 settings file as before.
 
+When a root chat is created in a folder whose nearest saved decision trusts a
+parent folder, the daemon records the folder's current resources as approved
+for it, after answering the request that created the chat, so that a server
+added to the folder later waits for a decision. A trust read of the chat
+waits up to 10 seconds for that record; if it cannot be written, the chat's
+trust view says why and the resources stay pending. Forks, imports and
+reloads never record one. At start the daemon removes saved grants of chats
+that no longer exist or whose folder changed.
+
 The settings file accepts a fallback for a folder that no decision covers:
 `default_project_trust = "ask"`, the default, which the file leaves out,
-`"always"` or `"never"`. Saved decisions will be kept in
-`<state>/trust/projects.json`, a private file outside the journal, so chat
-exports and imports never carry them; the legacy harness's `trust.json` and
-`defaultProjectTrust` are not imported. The daemon reads neither yet, so
-project MCP servers and extensions still never start.
+`"always"` or `"never"`. The daemon reads it at every trust check. Saved
+decisions are kept in `<state>/trust/projects.json`, a private file outside
+the journal, so chat exports and imports never carry them; the legacy
+harness's `trust.json` and `defaultProjectTrust` are not imported.
 
 ### Native extensions
 

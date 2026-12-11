@@ -767,9 +767,9 @@ pub fn baseline_new_chat(
     })
 }
 
-/// The diagnostic a chat's view shows when its baseline failed. The
-/// resources stay pending.
-pub fn baseline_diagnostic(error: &TrustError) -> String {
+/// The diagnostic a chat's view shows when its baseline failed, such as
+/// with a [`TrustError`] or a [`ScanError`]. The resources stay pending.
+pub fn baseline_diagnostic(error: &dyn std::fmt::Display) -> String {
     format!("could not record the parent folder baseline: {error}")
 }
 

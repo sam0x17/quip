@@ -100,8 +100,9 @@ journal format or the library APIs.
 - The `default_project_trust` setting (`"ask"`, the default, `"always"` or
   `"never"`) and the private `<state>/trust/projects.json` store, at format
   version 1, prepare per-folder trust for the MCP servers and extensions a
-  project defines. The daemon does not start project resources yet: it
-  refuses the new trust requests and reads neither.
+  project defines. The daemon serves the new requests that read a chat
+  folder's trust and save a choice, but does not start project resources
+  yet.
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
   global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the

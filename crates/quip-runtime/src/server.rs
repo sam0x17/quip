@@ -12,6 +12,7 @@ use crate::{
     live::{LivePreviews, WaitEvents, wait_events},
     settings::{LiveSettings, SettingsBaseline},
     transfer::{Transfer, TransferServices},
+    trust::ProjectTrust,
 };
 use crate::{Result, RuntimeError, RuntimePaths, StateGuard, framing, now_ms};
 use base64::Engine;
@@ -288,6 +289,9 @@ async fn serve_inner(
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
         let resources = crate::resources::SessionResources::new(&paths, turns);
+        // Turns and connections share one, so a choice applies to turns at once.
+        let trust = supervisor.as_ref().map_or_else(|| Arc::new(ProjectTrust::new(&paths)), Supervisor::project_trust);
+        trust.collect_garbage(&journal).await;
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -422,6 +426,7 @@ async fn serve_inner(
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
                     let services = ConnectionServices {
                         resources: resources.clone(),
+                        trust: trust.clone(),
                         ephemeral_chats: ephemeral_chats.clone(),
                         journal: journal.clone(),
                         display_profile: display_profile.clone(),
@@ -485,6 +490,7 @@ async fn serve_inner(
 
 struct ConnectionServices {
     resources: crate::resources::SessionResources,
+    trust: Arc<ProjectTrust>,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
     display_profile: Option<Arc<crate::execution::DaemonDisplay>>,
@@ -514,6 +520,7 @@ async fn hung_up(stream: &mut BufReader<UnixStream>) {
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
         resources,
+        trust,
         ephemeral_chats,
         journal: durable,
         display_profile,
@@ -565,6 +572,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             .map(|chat| &chat.previews)
             .or(durable_previews.as_ref());
         let mut written = None;
+        // A new persistent root chat may record its folder's baseline.
+        let creates_chat = bound.is_none()
+            && matches!(&request.action, ClientAction::Execute(command)
+                if matches!(command.command, Command::CreateSession { .. }));
         let mut activity = if matches!(
             &request.action,
             ClientAction::OpenEphemeral { .. }
@@ -625,6 +636,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         {
             match ephemeral_chats.open(*request, environment, &durable).await {
                 Ok((chat, receipt)) => {
+                    if let Some(session) = crate::trust::created_session(&receipt) {
+                        trust.begin_baseline(
+                            session.clone(),
+                            chat.journal.clone(),
+                            durable.clone(),
+                            Some(&chat),
+                        );
+                    }
                     bound = Some(chat);
                     Ok(receipt)
                 }
@@ -717,11 +736,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 session_id,
             )
             .await?
-        } else if matches!(
-            request.action,
-            ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_)
-        ) {
-            Err(crate::trust::not_available())
+        } else if let ClientAction::GetProjectTrust { session_id } = request.action {
+            trust.view(journal, bound.as_ref(), session_id).await
+        } else if let ClientAction::SetProjectTrust(update) = request.action {
+            trust
+                .choose(&durable, journal, bound.as_ref(), *update)
+                .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
@@ -1035,6 +1055,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 }
             }
         };
+        if creates_chat
+            && let Ok(created) = &result
+            && let Some(session) = crate::trust::created_session(created)
+        {
+            trust.begin_baseline(session.clone(), durable.clone(), durable.clone(), None);
+        }
         let result = match (result, &settings_hold) {
             (Ok(ServerResult::Goal(Some(mut view))), Some(hold)) => {
                 goals::add_settings_reason(&mut view, hold);

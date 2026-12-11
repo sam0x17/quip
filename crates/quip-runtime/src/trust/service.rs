@@ -1,0 +1,577 @@
+//! The daemon's project trust: the views and choices clients ask for, the
+//! baseline a new chat records, and the scans and checks that decide which
+//! project resources a chat's turns may start.
+//!
+//! Scans can hash executables, and the store's lock and files are read and
+//! written with blocking calls, so both run on the service's own resource
+//! workers, never on a connection's or the supervisor's task. A check before
+//! a spawn or a dispatch only re-evaluates a chat's last scan against the
+//! saved decisions as they are now, which costs a status read of the store
+//! and of the settings file.
+
+use super::{
+    BaselineChat, ChatPresence, ChoiceChat, ChoiceOutcome, Decider, Evaluation, Grant,
+    IdentityCache, ProjectScan, ScanError, ScanInput, TrustError, TrustStore, apply_choice,
+    baseline_diagnostic, baseline_new_chat, child_directory, discovery_root, evaluate,
+    evaluate_child, scan_directory,
+};
+use crate::{
+    EnvironmentStore, RuntimePaths, SettingsError, SettingsStore,
+    ephemeral::EphemeralChat,
+    execution::{protocol, store_error},
+    journal::JournalHandle,
+    preparation,
+};
+use quip_store::{Store, StoreError};
+use quip_tools::native::{
+    CONFIG_DIR_VARIABLE, Cancellation, SESSION_ID_VARIABLE, STATE_DIR_VARIABLE,
+};
+use quip_types::{
+    CommandResult, DefaultProjectTrust, ErrorCode, ProjectTrustUpdate, ProtocolError, ServerResult,
+    Session, SessionId,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+use tokio::sync::{Semaphore, oneshot, watch};
+
+/// How long an evaluation of a new chat waits for its baseline.
+const BASELINE_WAIT: Duration = Duration::from_secs(10);
+/// Most failed baselines whose diagnostic the service keeps for views.
+const MAX_BASELINE_FAILURES: usize = 128;
+/// Scans and store writes that may run at once.
+const WORKERS: usize = 4;
+
+/// An ephemeral chat's grant, which lives in memory with the chat and is
+/// never written to the store.
+pub(crate) type GrantCell = Arc<Mutex<Option<Grant>>>;
+
+/// What a chat's project trust is evaluated with.
+#[derive(Clone)]
+pub(crate) struct TrustContext {
+    pub(crate) session_id: SessionId,
+    /// The directory the chat runs in.
+    pub(crate) cwd: PathBuf,
+    /// The chat's environment as its tools see it, which resolves bare
+    /// commands and `env` templates.
+    pub(crate) environment: Vec<(OsString, OsString)>,
+    /// An ephemeral chat's grant; a persistent chat's is in the store.
+    pub(crate) ephemeral: Option<GrantCell>,
+}
+
+/// The daemon's project trust, shared by its connections and its turns.
+pub(crate) struct ProjectTrust {
+    store: TrustStore,
+    identities: IdentityCache,
+    /// The canonical state and configuration directories.
+    paths: RuntimePaths,
+    settings: Option<SettingsStore>,
+    /// The `default_project_trust` last read, which stays in force while the
+    /// settings file cannot be read.
+    policy: Mutex<Option<DefaultProjectTrust>>,
+    workers: Arc<Semaphore>,
+    /// Baselines still running, by chat.
+    baselines: Mutex<HashMap<SessionId, watch::Receiver<bool>>>,
+    /// The diagnostic of each chat whose baseline failed, oldest first.
+    failures: Mutex<VecDeque<(SessionId, String)>>,
+}
+
+impl ProjectTrust {
+    pub(crate) fn new(paths: &RuntimePaths) -> Self {
+        // `new` resolves the existing directories to canonical paths, which
+        // a chat's tools see as `QUIP_HOME` and `QUIP_CONFIG_HOME`.
+        let paths =
+            RuntimePaths::new(&paths.state, &paths.config).unwrap_or_else(|_| paths.clone());
+        Self {
+            store: TrustStore::new(&paths.state),
+            identities: IdentityCache::new(),
+            settings: SettingsStore::open(&paths.config).ok(),
+            paths,
+            policy: Mutex::new(None),
+            workers: Arc::new(Semaphore::new(WORKERS)),
+            baselines: Mutex::default(),
+            failures: Mutex::default(),
+        }
+    }
+
+    /// `default_project_trust` now. While the settings file cannot be read,
+    /// the value last read applies, and before any read `ask`.
+    pub(crate) fn policy(&self) -> DefaultProjectTrust {
+        let read = match &self.settings {
+            Some(settings) => settings
+                .load_cached()
+                .map(|snapshot| snapshot.settings.default_project_trust),
+            None => Err(SettingsError::Missing),
+        };
+        let mut last = lock(&self.policy);
+        match read {
+            Ok(policy) => {
+                *last = Some(policy);
+                policy
+            }
+            // No file means the defaults.
+            Err(SettingsError::Missing) => {
+                *last = Some(DefaultProjectTrust::Ask);
+                DefaultProjectTrust::Ask
+            }
+            Err(_) => last.unwrap_or_default(),
+        }
+    }
+
+    /// The chat's grant: an ephemeral chat's from memory, a persistent
+    /// chat's from the store.
+    fn grant(&self, context: &TrustContext, snapshot: &super::Snapshot) -> Option<Grant> {
+        match &context.ephemeral {
+            Some(cell) => lock(cell).clone(),
+            None => snapshot.grant(context.session_id).cloned(),
+        }
+    }
+
+    /// Scans the chat's folder, hashing only files the identity cache does
+    /// not hold. It blocks.
+    fn scan(&self, context: &TrustContext) -> Result<ProjectScan, ScanError> {
+        scan_directory(
+            &ScanInput {
+                cwd: &context.cwd,
+                environment: &context.environment,
+                config_dir: &self.paths.config,
+            },
+            &self.identities,
+        )
+    }
+
+    /// The root chat's `scan` against the saved decisions, its grant and the
+    /// policy as they are now. It reads the store only when its file
+    /// changed, and never hashes.
+    pub(crate) fn evaluate_scan(&self, context: &TrustContext, scan: &ProjectScan) -> Evaluation {
+        let snapshot = self.store.snapshot();
+        let grant = self.grant(context, &snapshot);
+        evaluate(scan, grant.as_ref(), &snapshot, self.policy())
+    }
+
+    /// The chat's view, which writes nothing. A child chat's view follows
+    /// its root chat's decision.
+    pub(crate) async fn view(
+        self: &Arc<Self>,
+        journal: &JournalHandle,
+        bound: Option<&Arc<EphemeralChat>>,
+        session_id: SessionId,
+    ) -> Result<ServerResult, ProtocolError> {
+        let chat = ChatSource::find(journal, bound, session_id).await?;
+        let root = if chat.session.root_id == chat.session.id {
+            None
+        } else {
+            Some(ChatSource::find(journal, bound, chat.session.root_id).await?)
+        };
+        self.settle_baseline(session_id, &Cancellation::new()).await;
+        let trust = self.clone();
+        let evaluation = self
+            .run(move || match root {
+                None => {
+                    let context = chat.context(&trust.paths)?;
+                    let scan = trust.scan(&context).map_err(scan_error)?;
+                    Ok(trust.evaluate_scan(&context, &scan))
+                }
+                Some(root) => trust.evaluate_child(&root, &chat),
+            })
+            .await?;
+        Ok(self.answer(session_id, evaluation))
+    }
+
+    /// Applies a user's choice for the chat and returns its view afterwards.
+    pub(crate) async fn choose(
+        self: &Arc<Self>,
+        durable: &JournalHandle,
+        journal: &JournalHandle,
+        bound: Option<&Arc<EphemeralChat>>,
+        update: ProjectTrustUpdate,
+    ) -> Result<ServerResult, ProtocolError> {
+        let session_id = update.session_id;
+        let chat = ChatSource::find(journal, bound, session_id).await?;
+        if chat.session.root_id != chat.session.id {
+            return Err(TrustError::Child.into());
+        }
+        self.settle_baseline(session_id, &Cancellation::new()).await;
+        let trust = self.clone();
+        let durable = durable.clone();
+        let evaluation = self
+            .run(move || {
+                let context = chat.context(&trust.paths)?;
+                let scan = trust.scan(&context).map_err(scan_error)?;
+                let presence = trust.presence(&durable);
+                let outcome = apply_choice(
+                    &trust.store,
+                    &ChoiceChat {
+                        session_id,
+                        root_id: chat.session.root_id,
+                        ephemeral: context.ephemeral.is_some(),
+                        scan: &scan,
+                    },
+                    &update,
+                    Decider::Tui,
+                    &presence,
+                )?;
+                if let Some(cell) = &context.ephemeral {
+                    // A choice saved for the folder replaces the chat's own
+                    // grant, as it does a persistent chat's.
+                    *lock(cell) = match outcome {
+                        ChoiceOutcome::EphemeralGrant(grant) => Some(grant),
+                        ChoiceOutcome::Saved { .. } => None,
+                    };
+                }
+                Ok(trust.evaluate_scan(&context, &scan))
+            })
+            .await?;
+        Ok(self.answer(session_id, evaluation))
+    }
+
+    /// Records a new root chat's folder resources as approved when an
+    /// explicitly trusted parent folder governs it, in a task of its own, so
+    /// the creation's reply never waits for it. An evaluation of the chat
+    /// waits for it first, for up to 10 seconds. A failure leaves the
+    /// resources pending and adds a diagnostic to the chat's view. `journal`
+    /// holds the chat, and `durable` the chats whose grants the store keeps.
+    pub(crate) fn begin_baseline(
+        self: &Arc<Self>,
+        session: Session,
+        journal: JournalHandle,
+        durable: JournalHandle,
+        bound: Option<&Arc<EphemeralChat>>,
+    ) {
+        if session.parent_id.is_some() || session.root_id != session.id {
+            return;
+        }
+        let id = session.id;
+        let (done, wait) = watch::channel(false);
+        lock(&self.baselines).insert(id, wait.clone());
+        let chat = ChatSource::new(session, bound);
+        let trust = self.clone();
+        tokio::spawn(async move {
+            let result = trust.baseline(chat, journal, durable).await;
+            {
+                let mut baselines = lock(&trust.baselines);
+                if baselines
+                    .get(&id)
+                    .is_some_and(|own| own.same_channel(&wait))
+                {
+                    baselines.remove(&id);
+                }
+            }
+            let mut failures = lock(&trust.failures);
+            failures.retain(|(chat, _)| *chat != id);
+            if let Err(diagnostic) = result {
+                if failures.len() >= MAX_BASELINE_FAILURES {
+                    failures.pop_front();
+                }
+                failures.push_back((id, diagnostic));
+            }
+            drop(failures);
+            let _ = done.send(true);
+        });
+    }
+
+    async fn baseline(
+        self: &Arc<Self>,
+        chat: ChatSource,
+        journal: JournalHandle,
+        durable: JournalHandle,
+    ) -> Result<(), String> {
+        let trust = self.clone();
+        let result = preparation::readonly(self.workers.clone(), &Cancellation::new(), move |_| {
+            Ok(trust.record_baseline(&chat, &journal, &durable))
+        })
+        .await;
+        match result {
+            Ok(Some(result)) => result,
+            Ok(None) => Ok(()),
+            Err(reason) => Err(baseline_diagnostic(&reason)),
+        }
+    }
+
+    /// The baseline itself. It blocks.
+    fn record_baseline(
+        &self,
+        chat: &ChatSource,
+        journal: &JournalHandle,
+        durable: &JournalHandle,
+    ) -> Result<(), String> {
+        let context = chat
+            .context(&self.paths)
+            .map_err(|error| baseline_diagnostic(&error.message))?;
+        let scan = self
+            .scan(&context)
+            .map_err(|error| baseline_diagnostic(&error))?;
+        let grant = context
+            .ephemeral
+            .as_ref()
+            .and_then(|cell| lock(cell).clone());
+        let id = chat.session.id;
+        // A run that cannot be looked up counts, so nothing is written.
+        let has_runs = || {
+            call_blocking(journal, move |store| store.list_runs(Some(id), None, 1))
+                .is_none_or(|runs| !runs.is_empty())
+        };
+        let presence = self.presence(durable);
+        baseline_new_chat(
+            &self.store,
+            &BaselineChat {
+                session_id: id,
+                root_id: chat.session.root_id,
+                scan: &scan,
+                ephemeral_grant: grant.as_ref(),
+            },
+            &has_runs,
+            &presence,
+        )
+        .map(drop)
+        .map_err(|error| baseline_diagnostic(&error))
+    }
+
+    /// Waits for the chat's baseline, if one still runs, for up to 10
+    /// seconds.
+    async fn settle_baseline(&self, session_id: SessionId, cancellation: &Cancellation) {
+        let Some(mut wait) = lock(&self.baselines).get(&session_id).cloned() else {
+            return;
+        };
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {}
+            _ = tokio::time::timeout(BASELINE_WAIT, wait.wait_for(|done| *done)) => {}
+        }
+    }
+
+    /// Removes the grants of chats the journal no longer has, or whose
+    /// folder changed, when the daemon starts. A failure leaves them for the
+    /// next write.
+    pub(crate) async fn collect_garbage(self: &Arc<Self>, durable: &JournalHandle) {
+        let trust = self.clone();
+        let durable = durable.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let presence = trust.presence(&durable);
+            trust.store.collect_garbage(&presence)
+        })
+        .await;
+        if let Ok(Err(error)) = result {
+            eprintln!("quip: could not remove stale project trust grants: {error}");
+        }
+    }
+
+    /// What the journal knows about each chat with a grant in the store,
+    /// read in one job. It blocks. A chat it cannot look up is `Unknown`, so
+    /// its grant stays.
+    fn presence(&self, durable: &JournalHandle) -> impl Fn(SessionId) -> ChatPresence + use<> {
+        let ids: Vec<SessionId> = self
+            .store
+            .snapshot()
+            .file
+            .sessions
+            .keys()
+            .copied()
+            .collect();
+        let found = if ids.is_empty() {
+            Vec::new()
+        } else {
+            call_blocking(durable, move |store| {
+                Ok(ids
+                    .into_iter()
+                    .map(|id| (id, lookup(store, id)))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap_or_default()
+        };
+        let found: HashMap<SessionId, ChatPresence> = found
+            .into_iter()
+            .map(|(id, lookup)| {
+                let presence = match lookup {
+                    Lookup::Present { archived, cwd } => ChatPresence::Present {
+                        archived,
+                        root: discovery_root(Path::new(&cwd))
+                            .ok()
+                            .and_then(|root| root.to_str().map(str::to_owned)),
+                    },
+                    Lookup::Missing => ChatPresence::Missing,
+                    Lookup::Unknown => ChatPresence::Unknown,
+                };
+                (id, presence)
+            })
+            .collect();
+        move |id| found.get(&id).cloned().unwrap_or(ChatPresence::Unknown)
+    }
+
+    /// A child chat's evaluation: the resources its root chat admits now,
+    /// by id and digest, in the child's own folder. It blocks.
+    fn evaluate_child(
+        &self,
+        root: &ChatSource,
+        child: &ChatSource,
+    ) -> Result<Evaluation, ProtocolError> {
+        let root_context = root.context(&self.paths)?;
+        let root_scan = self.scan(&root_context).map_err(scan_error)?;
+        let root_evaluation = self.evaluate_scan(&root_context, &root_scan);
+        let mut context = child.context(&self.paths)?;
+        context.cwd = child_directory(
+            Path::new(root.session.effective_cwd()),
+            &root_scan,
+            &context.cwd,
+        );
+        let child_scan = self.scan(&context).map_err(scan_error)?;
+        Ok(evaluate_child(
+            &root_evaluation,
+            &root_scan,
+            &child_scan,
+            root.session.id,
+        ))
+    }
+
+    /// The view of `evaluation`, with the chat's failed baseline first among
+    /// its diagnostics.
+    fn answer(&self, session_id: SessionId, mut evaluation: Evaluation) -> ServerResult {
+        if let Some((_, failure)) = lock(&self.failures)
+            .iter()
+            .find(|(chat, _)| *chat == session_id)
+        {
+            evaluation.diagnostics.insert(0, failure.clone());
+        }
+        ServerResult::ProjectTrust(Box::new(evaluation.view(session_id)))
+    }
+
+    /// Runs `operation` on one of the service's workers.
+    async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> Result<T, ProtocolError> + Send + 'static,
+    ) -> Result<T, ProtocolError> {
+        preparation::readonly(self.workers.clone(), &Cancellation::new(), move |_| {
+            Ok(operation())
+        })
+        .await
+        .map_err(|reason| protocol(ErrorCode::Internal, reason))?
+        .ok_or_else(|| protocol(ErrorCode::Busy, "project trust lookup cancelled"))?
+    }
+}
+
+/// The chat a creation's result holds, if the result is one.
+pub(crate) fn created_session(result: &ServerResult) -> Option<&Session> {
+    match result {
+        ServerResult::Command(outcome) => match &outcome.result {
+            CommandResult::Session(session) => Some(session),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A chat environment as its tools see it: with the chat's id and this
+/// daemon's directories, as a turn sets them.
+fn tool_environment(
+    mut environment: Vec<(OsString, OsString)>,
+    session_id: SessionId,
+    paths: &RuntimePaths,
+) -> Vec<(OsString, OsString)> {
+    for (name, value) in [
+        (SESSION_ID_VARIABLE, OsString::from(session_id.to_string())),
+        (STATE_DIR_VARIABLE, paths.state.clone().into_os_string()),
+        (CONFIG_DIR_VARIABLE, paths.config.clone().into_os_string()),
+    ] {
+        environment.retain(|(key, _)| key.as_os_str() != name);
+        environment.push((name.into(), value));
+    }
+    environment
+}
+
+/// A chat as the journal has it, with an ephemeral chat's environment and
+/// grant.
+struct ChatSource {
+    session: Session,
+    ephemeral: Option<(Vec<(OsString, OsString)>, GrantCell)>,
+}
+
+impl ChatSource {
+    fn new(session: Session, bound: Option<&Arc<EphemeralChat>>) -> Self {
+        let ephemeral = bound
+            .filter(|chat| chat.id == session.id)
+            .map(|chat| (chat.environment.clone(), chat.trust_grant.clone()));
+        Self { session, ephemeral }
+    }
+
+    /// The chat in `journal`: the bound ephemeral chat's own journal, or
+    /// the persistent one. An ephemeral chat another connection holds is
+    /// not found.
+    async fn find(
+        journal: &JournalHandle,
+        bound: Option<&Arc<EphemeralChat>>,
+        session_id: SessionId,
+    ) -> Result<Self, ProtocolError> {
+        let session = journal
+            .call(move |store| store.get_session(session_id))
+            .await
+            .map_err(store_error)?;
+        Ok(Self::new(session, bound))
+    }
+
+    /// Loads a persistent chat's environment snapshot. It blocks. A chat
+    /// without a snapshot has no environment, so bare commands cannot be
+    /// found.
+    fn context(&self, paths: &RuntimePaths) -> Result<TrustContext, ProtocolError> {
+        let environment = match (&self.ephemeral, self.session.environment) {
+            (Some((environment, _)), _) => environment.clone(),
+            (None, Some(id)) => EnvironmentStore::open(&paths.state)
+                .and_then(|store| store.load(id))
+                .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
+            (None, None) => Vec::new(),
+        };
+        Ok(TrustContext {
+            session_id: self.session.id,
+            cwd: PathBuf::from(self.session.effective_cwd()),
+            environment: tool_environment(environment, self.session.id, paths),
+            ephemeral: self.ephemeral.as_ref().map(|(_, cell)| cell.clone()),
+        })
+    }
+}
+
+/// What the journal holds for a chat with a grant.
+enum Lookup {
+    Present { archived: bool, cwd: String },
+    Missing,
+    Unknown,
+}
+
+fn lookup(store: &Store, id: SessionId) -> Lookup {
+    match store.get_session(id) {
+        Ok(session) => Lookup::Present {
+            archived: session.archived,
+            cwd: session.effective_cwd().to_owned(),
+        },
+        Err(StoreError::NotFound { .. }) => Lookup::Missing,
+        Err(_) => Lookup::Unknown,
+    }
+}
+
+/// Runs `action` on the journal's worker from a thread outside the async
+/// runtime. `None` when the worker stopped or the action failed.
+fn call_blocking<T: Send + 'static>(
+    journal: &JournalHandle,
+    action: impl FnOnce(&mut Store) -> quip_store::Result<T> + Send + 'static,
+) -> Option<T> {
+    let (reply, receive) = oneshot::channel();
+    journal
+        .0
+        .blocking_send(Box::new(move |store| {
+            let _ = reply.send(action(store));
+        }))
+        .ok()?;
+    receive.blocking_recv().ok()?.ok()
+}
+
+/// A folder that cannot be scanned, such as a working directory that no
+/// longer exists.
+fn scan_error(error: ScanError) -> ProtocolError {
+    protocol(ErrorCode::InvalidRequest, error.to_string())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

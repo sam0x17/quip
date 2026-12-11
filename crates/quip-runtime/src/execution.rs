@@ -24,6 +24,7 @@ use crate::{
     live::LivePreviews,
     mcp::McpServers,
     resources::{BuiltinSkills, TurnResources},
+    trust::ProjectTrust,
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
@@ -368,6 +369,8 @@ pub(crate) struct Supervisor {
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
+    /// Project trust, which the daemon's connections share.
+    trust: Arc<ProjectTrust>,
     /// Notified when a turn adds a chat to the MCP or extension table.
     tool_signal: Arc<tokio::sync::Notify>,
     coordination: Arc<agents::Coordination>,
@@ -434,6 +437,7 @@ impl Supervisor {
             &config,
             &settings,
         ));
+        let trust = Arc::new(ProjectTrust::new(paths));
         Ok(Self {
             resource_config_dir: paths.config.clone(),
             protected_paths: quip_agent::executor::QuipPaths {
@@ -482,6 +486,7 @@ impl Supervisor {
                 tool_signal.clone(),
             ),
             extensions: Extensions::new(settings, config.agents_from_settings, tool_signal.clone()),
+            trust,
             tool_signal,
             config,
             journal,
@@ -524,6 +529,11 @@ impl Supervisor {
         self.browsers.as_ref().is_some_and(Browsers::has_sessions)
             || self.mcp.has_chats()
             || self.extensions.has_chats()
+    }
+
+    /// Project trust, for the daemon's connections to share with turns.
+    pub(crate) fn project_trust(&self) -> Arc<ProjectTrust> {
+        self.trust.clone()
     }
 
     /// Notified when a turn adds a chat to the MCP or extension table, from

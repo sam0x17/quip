@@ -7,13 +7,14 @@
 //! binds to each definition as written and to the identity of every file the
 //! launch opens. This module records those
 //! identities, saves decisions in `<state>/trust/projects.json` and resolves
-//! them for a chat. The daemon does not read project definitions or saved
-//! decisions yet, and it refuses the protocol's trust requests.
+//! them for a chat. The daemon serves the protocol's trust requests and
+//! records a new chat's baseline; it does not start project resources yet.
 
 mod evaluate;
 mod identity;
 mod mcp_config;
 mod scan;
+mod service;
 mod store;
 
 pub use evaluate::{
@@ -32,18 +33,10 @@ pub use store::{
     Record, STORE_VERSION, Snapshot, StoreFile, TrustError, TrustStore,
 };
 
-use quip_types::{ErrorCode, ProtocolError};
+pub(crate) use service::{GrantCell, ProjectTrust, created_session};
+
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
-
-/// The daemon's answer to `GetProjectTrust` and `SetProjectTrust` until it
-/// evaluates project trust. No project resource starts in the meantime.
-pub(crate) fn not_available() -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::InvalidRequest,
-        "project trust is not available in this daemon yet",
-    )
-}
 
 /// What a project resource starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
