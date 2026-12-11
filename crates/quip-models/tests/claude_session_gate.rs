@@ -1224,6 +1224,41 @@ async fn numbers_are_audited_as_claude_code_holds_them() {
     assert!(rig.records()[0].1.passed);
 }
 
+/// A tool with a top-level `oneOf`, as Quip's `read` has: Claude Code
+/// 2.1.341 would move it into the description, which the audit took for a
+/// changed tool list and blocked the binary at the first step of every
+/// chat. The step lists it as the Messages API takes it, so Claude Code
+/// sends it unchanged and the audit is clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_with_a_top_level_one_of_reaches_claude_code_as_the_api_takes_it() {
+    let rig = Rig::new().await;
+    let mut request = conversation();
+    request.tools = vec![ToolDefinition {
+        name: "read".into(),
+        description: "Read a file or a blob.".into(),
+        parameters: json!({"type": "object", "properties": {
+            "path": {"type": "string"}, "blob": {"type": "string"}},
+            "additionalProperties": false, "oneOf": [
+                {"required": ["path"], "not": {"required": ["blob"]}},
+                {"required": ["blob"], "not": {"required": ["path"]}}]}),
+    }];
+    for _ in 0..2 {
+        rig.fake.push(anthropic::text(MODEL, "Noon there too."));
+        let step = run_request(&rig.provider("text"), request.clone()).await;
+        assert!(step.result.is_ok(), "{:?}", step.result);
+        assert_eq!(step.report.audit.unwrap().findings, []);
+    }
+    let body = rig.fake.requests()[0].json();
+    let tool = &body["tools"][0];
+    assert!(tool["input_schema"].get("oneOf").is_none(), "{tool}");
+    assert_eq!(
+        tool["description"],
+        "Input constraint: Provide parameters for exactly one of: (path) or (blob).\n\n\
+         Read a file or a blob."
+    );
+    assert!(rig.records()[0].1.passed);
+}
+
 /// A final user message with an image goes from the file (CT §6.4):
 /// Claude Code 2.1.341 would add a text block naming where it kept a typed
 /// image, so the request is the file's message, and the audit agrees.

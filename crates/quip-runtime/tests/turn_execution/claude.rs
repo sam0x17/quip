@@ -258,6 +258,21 @@ async fn claude_models_are_listed_per_chat_and_route_outside_local_admission() {
     let body = requests[0].json();
     assert_eq!(body["model"], "claude-opus-5-5");
     assert_eq!(body["output_config"]["effort"], "high");
+    // The Messages API refuses a top-level oneOf, anyOf or allOf in a tool's
+    // schema, which Quip's `read` has.
+    let tools = body["tools"].as_array().expect("the chat's tools");
+    for tool in tools {
+        for key in ["oneOf", "anyOf", "allOf"] {
+            assert!(tool["input_schema"].get(key).is_none(), "{tool}");
+        }
+    }
+    let read = tools.iter().find(|tool| tool["name"] == "read").unwrap();
+    assert!(
+        read["description"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Input constraint: Provide parameters for")),
+        "{read}"
+    );
     assert_eq!(
         requests[0].header("authorization"),
         Some(format!("Bearer {SNAPSHOT_TOKEN}").as_str())

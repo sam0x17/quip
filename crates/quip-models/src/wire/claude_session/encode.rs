@@ -99,8 +99,9 @@ pub struct Encoded {
     pub session: RenderedSession,
     /// Quip's system prompt: the request's leading system messages, joined.
     pub system_prompt: String,
-    /// The request's tools, sorted by name, which the step's MCP server
-    /// lists (CT §7).
+    /// The request's tools as the Messages API takes them
+    /// ([`crate::wire::anthropic::tools::api_tool`]), sorted by name, which
+    /// the step's MCP server lists (CT §7).
     pub tools: Vec<ToolDefinition>,
     /// stdin's content, a block list: the session file's last line's, with
     /// the slash escape (CT §6.5), or [`EMPTY_STDIN`] when
@@ -225,7 +226,13 @@ pub fn encode(request: &CompletionRequest, plan: &SessionPlan<'_>) -> Result<Enc
     } else {
         slash_escape(&mut stdin);
     }
-    let mut tools = request.tools.clone();
+    // As the Messages API takes them, so Claude Code, which would rewrite a
+    // top-level oneOf itself, lists them as Quip does.
+    let mut tools: Vec<ToolDefinition> = request
+        .tools
+        .iter()
+        .map(crate::wire::anthropic::tools::api_tool)
+        .collect();
     tools.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(Encoded {
         session,

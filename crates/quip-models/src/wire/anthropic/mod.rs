@@ -10,6 +10,7 @@ mod provider;
 pub mod request;
 pub mod sse;
 mod stream;
+pub mod tools;
 
 pub use provider::{
     AnthropicProvider, AnthropicSettings, COUNT_TOKENS_TIMEOUT, DISCOVERY_TIMEOUT, PROBE_TIMEOUT,

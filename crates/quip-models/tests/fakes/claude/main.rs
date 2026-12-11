@@ -67,6 +67,11 @@
 //!   billing block with `cc_version=<version>`, the SDK identity line,
 //!   Quip's prompt, `context_management`, and the 1M beta for a `[1m]`
 //!   model of 4.6; the suffix itself is dropped.
+//! - **Tools.** As 2.1.341 does with an MCP tool whose `inputSchema` has a
+//!   top-level `oneOf`, which the Messages API refuses, it sends the schema
+//!   without it and starts the description with "Input constraint: Provide
+//!   parameters for exactly one of: (a) or (b).", naming each
+//!   alternative's required parameters.
 //! - **Numbers.** It reads the session, the stdin message and Quip's tool
 //!   list as `JSON.parse` does: each number becomes the nearest double,
 //!   written back as JavaScript writes it, so an integer beyond ±2^53 is
@@ -1502,13 +1507,7 @@ fn build_request(
         "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
     });
     if !tools.is_empty() {
-        body["tools"] = tools
-            .iter()
-            .map(|tool| {
-                json!({"name": tool["name"], "description": tool["description"],
-                    "input_schema": tool["inputSchema"]})
-            })
-            .collect();
+        body["tools"] = tools.iter().map(api_tool).collect();
     }
     let extra: Map<String, Value> = env::var("CLAUDE_CODE_EXTRA_BODY")
         .ok()
@@ -1864,4 +1863,34 @@ fn read_chunks(reader: &mut impl BufRead, each: &mut dyn FnMut(&[u8])) -> io::Re
         line.clear();
         reader.read_line(&mut line)?;
     }
+}
+
+/// An MCP tool as 2.1.341 sends it: a top-level `oneOf`, which the
+/// Messages API refuses, leaves the schema and becomes the description's
+/// first sentence, naming each alternative's required parameters.
+fn api_tool(tool: &Value) -> Value {
+    let mut schema = tool["inputSchema"].clone();
+    let mut description = tool["description"].as_str().unwrap_or_default().to_owned();
+    if let Some(Value::Array(alternatives)) = schema
+        .as_object_mut()
+        .and_then(|schema| schema.remove("oneOf"))
+    {
+        let labels: Vec<String> = alternatives
+            .iter()
+            .map(|alternative| {
+                let required: Vec<&str> = alternative["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                format!("({})", required.join(", "))
+            })
+            .collect();
+        description = format!(
+            "Input constraint: Provide parameters for exactly one of: {}.\n\n{description}",
+            labels.join(" or ")
+        );
+    }
+    json!({"name": tool["name"], "description": description, "input_schema": schema})
 }
