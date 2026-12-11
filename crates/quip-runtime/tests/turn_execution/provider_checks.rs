@@ -3,13 +3,15 @@
 //! and `codex` on the snapshot's PATH that refuse anything off the spawn
 //! allowlist (EP §4.1.4).
 
-use super::claude::fake_providers::{FakeAnthropic, FakeResponses, Scripted};
-use super::claude::{environment, local_config, state};
+use super::claude::fake_providers::{FakeAnthropic, FakeResponses, Scripted, anthropic};
+use super::claude::{change, environment, local_config, state, turn};
 use super::*;
 use quip_runtime::settings::ProviderEnabled;
 
 const TOKEN: &str = "quip-sentinel-recheck-token-0001";
 const BEARER: &str = "quip-sentinel-recheck-bearer-0002";
+const HELPER_TOKEN: &str = "quip-sentinel-recheck-helper-0003";
+const OPUS: &str = "claude/claude-opus-5-5";
 
 /// A HOME whose `bin` holds the fake CLIs, with Claude Code's settings
 /// directory present and empty.
@@ -33,9 +35,24 @@ fn home_with_clis(fixture: &Fixture, name: &str) -> PathBuf {
     home
 }
 
+/// Claude Code 2.1.340's recorded `claude auth status --json` answer.
+fn auth_status(name: &str) -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/claude-2.1.340/auth-status")
+        .join(name)
+}
+
 fn variables(home: &std::path::Path, extra: &[(&str, String)]) -> Vec<(OsString, OsString)> {
-    let statuses = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/claude-2.1.340/auth-status/auth-token.json");
+    variables_with(home, &auth_status("auth-token.json"), extra)
+}
+
+/// The chat's variables, with the fake `claude auth status --json`
+/// printing `statuses`.
+fn variables_with(
+    home: &std::path::Path,
+    statuses: &std::path::Path,
+    extra: &[(&str, String)],
+) -> Vec<(OsString, OsString)> {
     let mut variables = vec![
         (OsString::from("SHELL"), OsString::from("/bin/sh")),
         (
@@ -49,7 +66,7 @@ fn variables(home: &std::path::Path, extra: &[(&str, String)]) -> Vec<(OsString,
         ),
         (
             OsString::from("FAKE_CLAUDE_AUTH"),
-            statuses.into_os_string(),
+            statuses.as_os_str().to_owned(),
         ),
     ];
     variables.extend(
@@ -95,6 +112,41 @@ fn lines(report: &ProviderCheckReport) -> Vec<(String, CheckLevel)> {
         .iter()
         .map(|line| (line.name.clone(), line.level))
         .collect()
+}
+
+fn line<'a>(report: &'a ProviderCheckReport, name: &str) -> &'a ProviderCheckLine {
+    report
+        .checks
+        .iter()
+        .find(|line| line.name == name)
+        .unwrap_or_else(|| panic!("no {name} in {report:#?}"))
+}
+
+/// Writes Claude Code user settings whose `apiKeyHelper` logs each run to
+/// `helper-runs.log` and prints [`HELPER_TOKEN`], with the endpoint.
+fn helper_settings(home: &std::path::Path, base_url: &str) {
+    let token_file = home.join("helper-token.txt");
+    fs::write(&token_file, format!("{HELPER_TOKEN}\n")).unwrap();
+    let helper = format!(
+        "echo run >> '{}'; cat '{}'",
+        home.join("helper-runs.log").display(),
+        token_file.display()
+    );
+    fs::write(
+        home.join(".claude/settings.json"),
+        json!({
+            "apiKeyHelper": helper,
+            "env": {"ANTHROPIC_BASE_URL": base_url},
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn helper_runs(home: &std::path::Path) -> usize {
+    fs::read_to_string(home.join("helper-runs.log"))
+        .map(|log| log.lines().count())
+        .unwrap_or(0)
 }
 
 fn field<'a>(report: &'a ProviderCheckReport, name: &str) -> &'a str {
@@ -360,5 +412,58 @@ async fn recheck_reports_a_provider_that_is_off_and_refuses_unknown_chats() {
         matches!(&unknown, Err(RuntimeError::Remote(error)) if error.code == ErrorCode::NotFound),
         "{unknown:?}"
     );
+    daemon.stop().await;
+}
+
+/// A Recheck runs a credential command through the daemon's cache: a fresh
+/// value is not run again, and the chat's next request sends the value the
+/// check probed with (EP §4.2.5, §6.5).
+#[tokio::test]
+async fn a_recheck_shares_the_chats_credential_command() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let home = home_with_clis(&fixture, "shared helper home");
+    helper_settings(&home, &claude.base_url());
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            variables_with(&home, &auth_status("api-key-helper.json"), &[]),
+        )
+        .await;
+
+    for _ in 0..2 {
+        claude.push(Scripted::json(
+            200,
+            json!({ "data": [], "has_more": false }),
+        ));
+        let report = recheck(&mut client, session.id, ExternalProviderId::Claude).await;
+        assert_eq!(
+            line(&report, "providers.claude.reachable").level,
+            CheckLevel::Ok,
+            "{report:#?}"
+        );
+    }
+    assert_eq!(helper_runs(&home), 1, "the second check reuses the value");
+
+    let listed = state(&mut client, session.id).await;
+    assert_eq!(listed.providers[0].state, ProviderState::Ready);
+    change(&mut client, &listed, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    claude.push(anthropic::text("claude-opus-5-5", "Hello."));
+    let run = turn(&mut client, &session, "hello").await;
+    let run = finished_run(&mut client, run.id).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].method, "POST");
+    for captured in &requests {
+        assert_eq!(captured.header("x-api-key"), Some(HELPER_TOKEN));
+    }
+    assert_eq!(helper_runs(&home), 1, "the chat sends the checked value");
     daemon.stop().await;
 }

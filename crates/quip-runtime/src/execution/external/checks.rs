@@ -18,6 +18,7 @@ use quip_types::{
     Billing, CheckLevel, CredentialSlot, ExternalProviderId, ProviderCheckLine,
     ProviderCheckReport, ProviderField, SessionId,
 };
+use std::sync::Arc;
 
 /// How bad a check line is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -551,10 +552,12 @@ impl CodexReport {
 /// then the provider resolves with the chat's snapshot and directory, as
 /// `quip provider check` resolves with a shell's, and runs the same checks.
 /// The spawns, the credential commands and the reachability request run on
-/// a blocking thread, never on a runtime worker. A provider that is off is
-/// checked anyway, as `quip provider check <name>` checks it.
+/// a blocking thread, never on a runtime worker. A credential command runs
+/// through the daemon's cache, so the probe sends what the chat's next
+/// request sends, and a fresh value is not run again. A provider that is
+/// off is checked anyway, as `quip provider check <name>` checks it.
 pub(crate) async fn recheck(
-    providers: &super::ExternalProviders,
+    providers: Arc<super::ExternalProviders>,
     environment: &ChatEnvironment,
     settings: ProvidersSettings,
     session_id: SessionId,
@@ -564,17 +567,21 @@ pub(crate) async fn recheck(
     let env = environment.view();
     let cwd = environment.key.cwd.clone();
     let handle = tokio::runtime::Handle::current();
+    let shared = Arc::clone(&providers);
     let run = move || {
         let spawner = ProcessSpawner::new(std::env::temp_dir()).allow_explicit_queries();
+        let commands = &shared.commands;
         handle.block_on(async {
             match provider {
                 ExternalProviderId::Claude => {
-                    let mut report = ClaudeReport::resolve(env, &cwd, &settings, &spawner);
+                    let mut report =
+                        ClaudeReport::resolve_sharing(env, &cwd, &settings, &spawner, commands);
                     let (checks, _) = claude_checks(&mut report, &spawner, Mode::Check).await;
                     (report.provenance(), checks)
                 }
                 ExternalProviderId::Codex => {
-                    let mut report = CodexReport::resolve(env, &cwd, &settings, &spawner);
+                    let mut report =
+                        CodexReport::resolve_sharing(env, &cwd, &settings, &spawner, commands);
                     let (checks, _) = codex_checks(&mut report, &spawner, Mode::Check).await;
                     (report.provenance(), checks)
                 }

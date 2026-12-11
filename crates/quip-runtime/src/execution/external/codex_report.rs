@@ -22,6 +22,7 @@ use quip_external_config::{
         login::{leading_phrase, login_state},
         provider::{ProviderChoice, ProviderSource, printable},
     },
+    command::CredentialCache,
     guidance::{CODEX_NEEDS_CODEX_LOGIN, CODEX_SUBSCRIPTION_GATEWAY},
     spawn::{codex_version, find_program},
 };
@@ -150,14 +151,27 @@ impl CodexReport {
         settings: &ProvidersSettings,
         spawner: &dyn Spawner,
     ) -> Self {
-        Self::resolve_with(env, cwd, settings, Some(spawner))
+        Self::resolve_with(env, cwd, settings, Some(spawner), None)
+    }
+
+    /// [`Self::resolve`] for the daemon's Recheck: an `[auth]` command runs
+    /// through the daemon's `commands`, so the probe sends the token the
+    /// chat's next request sends, and a fresh one is not run again.
+    pub(crate) fn resolve_sharing(
+        env: EnvView,
+        cwd: &Path,
+        settings: &ProvidersSettings,
+        spawner: &dyn Spawner,
+        commands: &CredentialCache,
+    ) -> Self {
+        Self::resolve_with(env, cwd, settings, Some(spawner), Some(commands))
     }
 
     /// [`Self::resolve`] without the catalog: it reads files and runs
     /// nothing, and lists no model. `quip provider list` uses it while Codex
     /// is off, which hides it everywhere (EP §4.1.5).
     pub fn resolve_without_catalog(env: EnvView, cwd: &Path, settings: &ProvidersSettings) -> Self {
-        Self::resolve_with(env, cwd, settings, None)
+        Self::resolve_with(env, cwd, settings, None, None)
     }
 
     fn resolve_with(
@@ -165,6 +179,7 @@ impl CodexReport {
         cwd: &Path,
         settings: &ProvidersSettings,
         spawner: Option<&dyn Spawner>,
+        commands: Option<&CredentialCache>,
     ) -> Self {
         let settings = &settings.codex;
         let mut report = Self {
@@ -239,7 +254,7 @@ impl CodexReport {
             source: provider_source(&resolved.provider),
         });
         report.choice = Some(resolved.provider);
-        let endpoint = match resolved.verdict {
+        let mut endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
             Verdict::NotConfigured(reason) => {
                 report.reason(CodexVerdict::NotConfigured, reason);
@@ -336,6 +351,11 @@ impl CodexReport {
             return report;
         };
         let wire = first.row.display_id.clone().unwrap_or_default();
+        if let Some(commands) = commands
+            && let Some(bearer) = &mut endpoint.bearer
+        {
+            bearer.value.share(commands);
+        }
         // A credential command runs before the probe's deadline starts, so
         // one that takes long says so on stderr (EP §4.2.5).
         let plan = HttpPlan::responses(ResponsesEndpoint::from_codex(*endpoint))

@@ -916,7 +916,7 @@ impl Supervisor {
         Ok(async move {
             let _permit = permit;
             let report = super::external::checks::recheck(
-                &external.providers,
+                Arc::clone(&external.providers),
                 &external.environment,
                 (*settings).clone(),
                 session_id,

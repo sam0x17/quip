@@ -19,6 +19,7 @@ use quip_external_config::{
         models::{self, ModelSource},
         settings,
     },
+    command::CredentialCache,
     guidance::CLAUDE_SUBSCRIPTION_GATEWAY,
     spawn::{claude_version, find_program},
 };
@@ -166,6 +167,29 @@ impl ClaudeReport {
         cwd: &Path,
         settings: &ProvidersSettings,
         spawner: &dyn Spawner,
+    ) -> Self {
+        Self::resolve_with(env, cwd, settings, spawner, None)
+    }
+
+    /// [`Self::resolve`] for the daemon's Recheck: a credential command
+    /// runs through the daemon's `commands`, so the probe sends the value
+    /// the chat's next request sends, and a fresh one is not run again.
+    pub(crate) fn resolve_sharing(
+        env: EnvView,
+        cwd: &Path,
+        settings: &ProvidersSettings,
+        spawner: &dyn Spawner,
+        commands: &CredentialCache,
+    ) -> Self {
+        Self::resolve_with(env, cwd, settings, spawner, Some(commands))
+    }
+
+    fn resolve_with(
+        env: EnvView,
+        cwd: &Path,
+        settings: &ProvidersSettings,
+        spawner: &dyn Spawner,
+        commands: Option<&CredentialCache>,
     ) -> Self {
         let settings = &settings.claude;
         let mut report = Self {
@@ -342,12 +366,15 @@ impl ClaudeReport {
                 AnthropicSettings::new(first.external().wire_model.clone(), first.traits.clone());
             let credentials::ClaudeEndpoint {
                 base_url,
-                auth,
+                mut auth,
                 headers,
                 betas,
                 transport,
                 ..
             } = *endpoint;
+            if let Some(commands) = commands {
+                auth.share(commands);
+            }
             // A credential command runs before the probe's deadline starts,
             // so one that takes long says so on stderr instead of leaving the
             // check silent (EP §4.2.5).
