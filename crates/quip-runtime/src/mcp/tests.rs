@@ -945,10 +945,15 @@ async fn a_failed_turn_discovery_gives_back_its_connection_permit() {
     let turn = fixture.turn(SessionId::new());
     assert!(turn.definitions(&Cancellation::new()).await.is_empty());
     assert!(fixture.status("notes").last_error.is_some());
-    assert_eq!(
-        fixture.servers.server_admission.available_permits(),
-        MAX_OPEN_SERVERS
-    );
+    // The session is dropped on a blocking worker, which gives the permit
+    // back shortly after.
+    timeout(Duration::from_secs(5), async {
+        while fixture.servers.server_admission.available_permits() != MAX_OPEN_SERVERS {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     drop(turn);
     fixture.servers.shutdown().await.unwrap();
 }
