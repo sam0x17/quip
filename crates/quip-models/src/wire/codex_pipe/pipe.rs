@@ -19,11 +19,12 @@
 //!   refusal, or a failed connection, keeps the lease for the next sweep.
 
 use super::calibrate::{
-    CalibrationStore, CalibrationTarget, MIN_CODEX_PIPE, calibrate, find_binary, tested, too_old,
+    CalibrationStore, CalibrationTarget, MIN_CODEX_PIPE, VERSION_LIMIT, calibrate, search_binary,
+    tested, too_old,
 };
 use super::{
     lease::{self, Leases},
-    session::{self, Interrupt, LiveThread, PipeOptions, Pool, Session},
+    session::{self, CALIBRATION_RETRY_MAX, Interrupt, LiveThread, PipeOptions, Pool, Session},
 };
 use crate::{ErrorKind, ModelError};
 use quip_codex_pipe::CodexVersion;
@@ -247,6 +248,18 @@ struct Gate {
     verdict: std::result::Result<GateRun, ModelError>,
     /// Whether drift already made this version recalibrate.
     recalibrated: bool,
+    /// Calibrations in a row that failed for their surroundings.
+    unfinished: u32,
+    /// After such a failure: when calibration may run again, and whether
+    /// that run is drift's recalibration.
+    retry: Option<(Instant, bool)>,
+}
+
+/// What [`PipeInner::decide`] found.
+enum Decision {
+    Verdict(std::result::Result<GateRun, ModelError>),
+    /// Calibration failed for its surroundings, as it says.
+    Unfinished(String),
 }
 
 /// How steps run on a version the policy lets run.
@@ -261,6 +274,10 @@ pub const VERSION_BLOCKED: &str = "codex.pipe_version";
 
 /// EP's reason code for a version that failed calibration.
 pub const CALIBRATION_FAILED: &str = "codex.pipe_calibration_failed";
+
+/// EP's reason code for a version whose calibration failed for its
+/// surroundings, and runs again later.
+pub const CALIBRATION_UNFINISHED: &str = "codex.pipe_calibration_unfinished";
 
 pub(crate) fn version_blocked(message: String) -> ModelError {
     ModelError {
@@ -303,6 +320,24 @@ impl std::fmt::Display for PipeNotice {
     }
 }
 
+/// The wait before calibration runs again after `unfinished` calibrations
+/// in a row failed for their surroundings: `base`, doubled for each one
+/// after the first, at most [`CALIBRATION_RETRY_MAX`].
+fn retry_wait(base: std::time::Duration, unfinished: u32) -> std::time::Duration {
+    base.saturating_mul(1 << unfinished.saturating_sub(1).min(16))
+        .min(CALIBRATION_RETRY_MAX)
+}
+
+/// `wait` for a message: whole seconds under two minutes, else minutes.
+fn wait_text(wait: std::time::Duration) -> String {
+    let seconds = wait.as_secs();
+    if seconds < 120 {
+        format!("{seconds} s")
+    } else {
+        format!("{} min", seconds.div_ceil(60))
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -334,11 +369,15 @@ impl PipeInner {
     /// The version policy for the daemon `live` is connected to (CP §12.3):
     /// a version older than [`MIN_CODEX_PIPE`] is blocked; a tested one
     /// runs; an untested one calibrates first when a `codex` of its
-    /// version is found ([`find_binary`]), runs with a notice on a pass and
+    /// version is found ([`super::find_binary`]), runs with a notice on a pass and
     /// is blocked on a failure, and runs on the per-step audit alone, with
     /// the notice, when none is found. Drift makes the next step
     /// recalibrate, once per version, even a tested one. The verdict is
-    /// kept per version; records are kept in the [`CalibrationStore`].
+    /// kept per version; records are kept in the [`CalibrationStore`]. A
+    /// calibration that fails for its surroundings refuses the step with
+    /// `codex.pipe_calibration_unfinished` and keeps nothing; the first step
+    /// after [`PipeOptions::calibration_retry`], doubled for each such
+    /// failure in a row up to [`CALIBRATION_RETRY_MAX`], calibrates again.
     pub(crate) async fn check_version(
         &self,
         live: &Live,
@@ -353,17 +392,42 @@ impl PipeInner {
         let mut gate = self.gate.lock().await;
         let same = gate.as_ref().filter(|gate| gate.version == version);
         let recalibrated = same.is_some_and(|gate| gate.recalibrated);
-        let force = same.is_some() && !recalibrated && self.drifted.swap(false, Ordering::Relaxed);
+        let unfinished = same.map_or(0, |gate| gate.unfinished);
+        let retry = same.and_then(|gate| gate.retry);
+        let due = retry.is_some_and(|(at, _)| Instant::now() >= at);
+        let drifted =
+            same.is_some() && !recalibrated && self.drifted.swap(false, Ordering::Relaxed);
+        let force = drifted || (due && retry.is_some_and(|(_, forced)| forced));
         if let Some(gate) = same
             && !force
+            && !due
         {
             return gate.verdict.clone();
         }
-        let verdict = self.decide(&version, target, force).await;
+        let (verdict, unfinished, retry) = match self.decide(&version, target, force).await {
+            Decision::Verdict(verdict) => (verdict, 0, None),
+            Decision::Unfinished(failure) => {
+                let unfinished = unfinished.saturating_add(1);
+                let wait = retry_wait(self.options.calibration_retry, unfinished);
+                let error = ModelError {
+                    provider_code: Some(CALIBRATION_UNFINISHED.into()),
+                    ..ModelError::new(
+                        ErrorKind::Refused,
+                        format!(
+                            "Quip couldn't finish calibrating Codex {version} ({failure}), so the Codex pipe won't use it yet; Quip tries again {} after the failure",
+                            wait_text(wait)
+                        ),
+                    )
+                };
+                (Err(error), unfinished, Some((Instant::now() + wait, force)))
+            }
+        };
         *gate = Some(Gate {
             version,
             verdict: verdict.clone(),
-            recalibrated: recalibrated || force,
+            recalibrated: recalibrated || drifted,
+            unfinished,
+            retry,
         });
         verdict
     }
@@ -373,25 +437,30 @@ impl PipeInner {
         version: &CodexVersion,
         target: CalibrationTarget<'_>,
         force: bool,
-    ) -> Result<GateRun, ModelError> {
+    ) -> Decision {
         if too_old(version) {
-            return Err(version_blocked(format!(
+            return Decision::Verdict(Err(version_blocked(format!(
                 "Codex {version} is older than the Codex pipe supports ({MIN_CODEX_PIPE}). Update Codex."
-            )));
+            ))));
         }
         let tested = tested(version);
         if tested && !force {
-            return Ok(GateRun::default());
+            return Decision::Verdict(Ok(GateRun::default()));
         }
         let store = CalibrationStore::new(&self.state_dir);
         let scratch = store.directory().join("scratch");
-        let binary = find_binary(
+        let binary = match search_binary(
             self.options.codex_binary.as_deref(),
             self.options.codex_path.as_deref(),
             version,
             &scratch,
+            VERSION_LIMIT,
         )
-        .await;
+        .await
+        {
+            Ok(binary) => binary,
+            Err(failure) => return Decision::Unfinished(failure.to_owned()),
+        };
         let untested = || {
             if !tested {
                 self.notice(PipeNotice::UntestedVersion {
@@ -401,21 +470,30 @@ impl PipeInner {
         };
         let Some(binary) = binary else {
             untested();
-            return Ok(GateRun::default());
+            return Decision::Verdict(Ok(GateRun::default()));
         };
         let kept = (!force)
-            .then(|| store.load(&binary.version.to_string(), &binary.sha16))
+            .then(|| {
+                store.load(
+                    &binary.version.to_string(),
+                    &binary.sha16,
+                    target.client_version,
+                )
+            })
             .flatten();
         let record = match kept {
             Some(record) => record,
             None => {
                 let record = calibrate(&binary, target, &scratch).await;
+                if record.environmental {
+                    return Decision::Unfinished(record.failures.join("; "));
+                }
                 let _ = store.save(&record);
                 record
             }
         };
         if !record.passed {
-            return Err(ModelError {
+            return Decision::Verdict(Err(ModelError {
                 provider_code: Some(CALIBRATION_FAILED.into()),
                 ..ModelError::new(
                     ErrorKind::Refused,
@@ -424,12 +502,12 @@ impl PipeInner {
                         record.failures.join("; ")
                     ),
                 )
-            });
+            }));
         }
         untested();
-        Ok(GateRun {
+        Decision::Verdict(Ok(GateRun {
             raw_events: Some(record.raw_events),
-        })
+        }))
     }
 
     /// The MCP servers this pipe turned off besides the route's.
@@ -716,4 +794,24 @@ pub(crate) fn live_thread(
     lease: lease::Lease,
 ) -> LiveThread {
     LiveThread::new(Arc::clone(&live.connection), route, lease, &inner.options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn calibration_retries_wait_longer_each_time_up_to_an_hour() {
+        let minute = Duration::from_secs(60);
+        assert_eq!(retry_wait(minute, 1), minute);
+        assert_eq!(retry_wait(minute, 2), 2 * minute);
+        assert_eq!(retry_wait(minute, 4), 8 * minute);
+        assert_eq!(retry_wait(minute, 7), CALIBRATION_RETRY_MAX);
+        assert_eq!(retry_wait(minute, u32::MAX), CALIBRATION_RETRY_MAX);
+        assert_eq!(retry_wait(Duration::ZERO, 9), Duration::ZERO);
+        assert_eq!(wait_text(minute), "60 s");
+        assert_eq!(wait_text(2 * minute), "2 min");
+        assert_eq!(wait_text(Duration::from_secs(150)), "3 min");
+    }
 }

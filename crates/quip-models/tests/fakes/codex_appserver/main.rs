@@ -358,6 +358,15 @@ async fn daemon(args: &Args) {
 /// `app-server`: one client, whose messages are the lines of standard
 /// input, answered on standard output.
 async fn stdio(args: &Args) {
+    if args.scenario == Scenario::DiesFirst
+        && let Some(record) = &args.record
+    {
+        let marker = record.with_extension("died");
+        if !marker.exists() {
+            std::fs::write(&marker, b"").expect("marker");
+            std::process::exit(1);
+        }
+    }
     let state = State::shared(args);
     let (sender, mut outbox) = mpsc::unbounded_channel::<Message>();
     let index = {

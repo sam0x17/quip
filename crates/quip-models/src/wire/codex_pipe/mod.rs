@@ -66,7 +66,8 @@ pub use audit::{
 };
 pub use calibrate::{
     CALIBRATION_DIR, CALIBRATION_LIMIT, CalibrationRecord, CalibrationStore, CalibrationTarget,
-    CodexBinary, MIN_CODEX_PIPE, TESTED_CODEX_PIPE, calibrate, find_binary, tested, too_old,
+    CodexBinary, MIN_CODEX_PIPE, TESTED_CODEX_PIPE, calibrate, environmental, find_binary, tested,
+    too_old,
 };
 pub use catalog::{
     CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry,
@@ -75,7 +76,9 @@ pub use encode::{ImageDetail, ImageFacts, ImageFormat, JPEG_QUALITY, check_pairs
 pub use errors::{LOGIN, LOGIN_MESSAGE, RATE_LIMIT_FLOOR_MS, retried_error, turn_error};
 pub use lease::{LEASE_DIR, LeaseRecord, has_leftovers};
 pub use loopback::{Loopback, MAX_REQUESTS, Reply};
-pub use pipe::{CALIBRATION_FAILED, CodexPipe, PipeNotice, SweepReport, VERSION_BLOCKED};
+pub use pipe::{
+    CALIBRATION_FAILED, CALIBRATION_UNFINISHED, CodexPipe, PipeNotice, SweepReport, VERSION_BLOCKED,
+};
 pub use project::{
     CHUNK_BYTES, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, MAX_ITEM_BYTES, Projected, check_items,
     chunk, history_name, limits_for, measure, project, project_response,
@@ -86,7 +89,8 @@ pub use provider::{
 };
 pub use quip_codex_pipe::ServiceTier;
 pub use session::{
-    CANCEL_WAIT, CONNECTION_IDLE, IDLE_TTL, MAX_LIVE_THREADS, PipeOptions, RPC_WATCHDOG,
+    CALIBRATION_RETRY, CALIBRATION_RETRY_MAX, CANCEL_WAIT, CONNECTION_IDLE, IDLE_TTL,
+    MAX_LIVE_THREADS, PipeOptions, RPC_WATCHDOG,
 };
 pub use stream::{
     CodexPipeStream, ECHO_TURN_PREFIX, HeldCall, PURITY, SETTLE, ThreadUse, foreign_name,

@@ -121,6 +121,11 @@ pub enum Scenario {
     /// response completes, in the reverse of their order, as the real one,
     /// which dispatches them at once, may.
     HeldCallsReversed,
+    /// In `app-server` mode, the first run exits before reading anything,
+    /// as a private server that crashed at startup or was killed would;
+    /// later runs find the marker it leaves beside the record and behave
+    /// as `Text`.
+    DiesFirst,
 }
 
 /// How many `turn/interrupt` requests [`Scenario::OverloadedInterrupt`]
@@ -169,6 +174,7 @@ impl Scenario {
             "notify_canary" => Self::NotifyCanary,
             "leak_developer_instructions" => Self::LeakDeveloperInstructions,
             "held_calls_reversed" => Self::HeldCallsReversed,
+            "dies_first" => Self::DiesFirst,
             _ => return None,
         })
     }

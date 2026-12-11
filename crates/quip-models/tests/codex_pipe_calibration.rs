@@ -13,9 +13,9 @@ use quip_codex_pipe::CodexVersion;
 use quip_models::{
     ErrorKind, FinishReason, ModelError, RequestMessage,
     wire::codex_pipe::{
-        CALIBRATION_FAILED, CalibrationRecord, CalibrationStore, CalibrationTarget, CodexBinary,
-        CodexPipe, CodexPipeProvider, PipeNotice, PipeOptions, VERSION_BLOCKED, calibrate,
-        find_binary,
+        CALIBRATION_FAILED, CALIBRATION_UNFINISHED, CalibrationRecord, CalibrationStore,
+        CalibrationTarget, CodexBinary, CodexPipe, CodexPipeProvider, PipeNotice, PipeOptions,
+        VERSION_BLOCKED, calibrate, find_binary,
     },
 };
 use serde_json::{Value, json};
@@ -457,4 +457,55 @@ async fn calibration_follows_a_model_that_keeps_its_tools_out_of_its_history() {
     let codex = binary(&fake, UNTESTED, "text").await;
     let record = calibrate(&codex, target(catalog.path(), VERSION), &scratch).await;
     assert!(!record.passed);
+}
+
+/// A calibration that fails for its surroundings, here a private server
+/// that dies at startup, keeps no record and refuses the step with
+/// `codex.pipe_calibration_unfinished`, saying when it runs again; until
+/// then no step calibrates, and the first step after calibrates again,
+/// passes, and runs with the untested version's notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calibration_that_fails_for_its_surroundings_runs_again_later() {
+    let mut fake = Fake::start_versioned("text", UNTESTED);
+    let codex = fake.codex(UNTESTED, "dies_first");
+    let wait = std::time::Duration::from_secs(1);
+    let pipe = fake.pipe_with(PipeOptions {
+        codex_binary: Some(codex.clone()),
+        calibration_retry: wait,
+        ..PipeOptions::default()
+    });
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), fake.settings(PROVIDER));
+    let error = refused(&provider).await;
+    assert_eq!(error.kind, ErrorKind::Refused);
+    assert_eq!(error.provider_code.as_deref(), Some(CALIBRATION_UNFINISHED));
+    assert!(
+        error.message.contains("codex app-server didn't initialize")
+            && error.message.contains("tries again 1 s after"),
+        "{}",
+        error.message
+    );
+    assert!(!error.is_transient());
+    assert!(records(&fake).is_empty());
+    assert_eq!(app_servers(&fake), 1);
+
+    // Within the wait, nothing calibrates.
+    let again = refused(&provider).await;
+    assert_eq!(again.provider_code.as_deref(), Some(CALIBRATION_UNFINISHED));
+    assert_eq!(app_servers(&fake), 1);
+
+    tokio::time::sleep(wait).await;
+    assert_eq!(answered(&provider).await, ["Hello", " from Codex."]);
+    assert_eq!(app_servers(&fake), 2);
+    let kept = records(&fake);
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].passed && !kept[0].environmental);
+    assert_eq!(kept[0].quip, VERSION);
+    assert_eq!(
+        pipe.take_notices(),
+        [PipeNotice::UntestedVersion {
+            version: UNTESTED.into()
+        }]
+    );
+    let record = fake.released(1).await;
+    no_violations(&record);
 }

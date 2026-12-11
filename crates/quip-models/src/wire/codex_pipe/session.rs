@@ -69,6 +69,13 @@ pub const OVERLOAD_RETRIES: u32 = 3;
 /// half times this, at random.
 pub const OVERLOAD_BACKOFF: Duration = Duration::from_millis(250);
 
+/// The wait before calibration runs again after one that failed for its
+/// surroundings ([`super::calibrate::environmental`]).
+pub const CALIBRATION_RETRY: Duration = Duration::from_secs(60);
+
+/// The longest wait before calibration runs again.
+pub const CALIBRATION_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
 /// The pipe's lifetimes and limits. `[providers.codex.pipe]` in Quip's
 /// settings sets the first three (CP §3.2, milestone C3).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +99,10 @@ pub struct PipeOptions {
     /// The `PATH` calibration looks for `codex` on: the snapshot of the
     /// daemon environment's `PATH`. `None` looks nowhere.
     pub codex_path: Option<std::ffi::OsString>,
+    /// How long after a calibration that failed for its surroundings the
+    /// next one may run, doubling for each such failure in a row up to
+    /// [`CALIBRATION_RETRY_MAX`]; [`CALIBRATION_RETRY`] by default.
+    pub calibration_retry: Duration,
 }
 
 impl Default for PipeOptions {
@@ -105,6 +116,7 @@ impl Default for PipeOptions {
             cancel_wait: CANCEL_WAIT,
             codex_binary: None,
             codex_path: None,
+            calibration_retry: CALIBRATION_RETRY,
         }
     }
 }

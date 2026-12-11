@@ -37,7 +37,12 @@
 //!
 //! A [`CalibrationRecord`] is kept per version and binary in
 //! `$QUIP_STATE/codex-pipe/calibration/<version>-<binary sha16>.json`,
-//! owner-only.
+//! owner-only, and holds for the Quip version that ran it: another Quip
+//! calibrates again. A run that fails for its surroundings rather than for
+//! anything Codex did ([`environmental`]: no scratch directory, loopback
+//! server or temporary config, a private server that didn't start,
+//! initialize or stay up, a wait that ran out of time) isn't kept: the pipe
+//! calibrates again later.
 
 use super::{
     audit::{self, Scaffold},
@@ -79,8 +84,10 @@ pub const CALIBRATION_DIR: &str = "calibration";
 /// How long one calibration may take in all.
 pub const CALIBRATION_LIMIT: Duration = Duration::from_secs(60);
 
-/// How long a `codex --version` may take.
-const VERSION_LIMIT: Duration = Duration::from_secs(5);
+/// How long a `codex --version` may take: long enough for the first run of
+/// a freshly updated binary, which the OS may scan before it starts, on a
+/// loaded machine.
+pub(crate) const VERSION_LIMIT: Duration = Duration::from_secs(20);
 
 /// How long each wait inside a calibration may take.
 const STEP: Duration = Duration::from_secs(10);
@@ -96,6 +103,50 @@ const PROBE: &str = "probe";
 
 /// The base instructions calibration threads start with.
 const BASE_INSTRUCTIONS: &str = "You are Quip's calibration.";
+
+// The failures of a run's surroundings rather than of anything Codex did
+// with what it was sent.
+const NO_SCRATCH: &str = "no scratch directory";
+const TOO_LONG: &str = "calibration took too long";
+const NO_LOOPBACK: &str = "no loopback server";
+const NO_UNREACHABLE: &str = "no unreachable port";
+const NO_CONFIG: &str = "no temporary config";
+const NOT_STARTED: &str = "codex app-server didn't start";
+const NOT_INITIALIZED: &str = "codex app-server didn't initialize";
+const CLOSED: &str = "the private server closed";
+const WENT_QUIET: &str = "the private server went quiet";
+const NO_ECHOES: &str = "the echoes never came";
+const NO_FIRST_REQUEST: &str = "no first request";
+const NO_IDLE_REQUEST: &str = "no request after an inject on an idle thread";
+const SLOW_UNREACHABLE: &str = "an unreachable provider didn't fail within 2 s";
+const VERSION_TOO_LONG: &str = "codex --version took too long";
+
+const ENVIRONMENTAL: [&str; 14] = [
+    NO_SCRATCH,
+    TOO_LONG,
+    NO_LOOPBACK,
+    NO_UNREACHABLE,
+    NO_CONFIG,
+    NOT_STARTED,
+    NOT_INITIALIZED,
+    CLOSED,
+    WENT_QUIET,
+    NO_ECHOES,
+    NO_FIRST_REQUEST,
+    NO_IDLE_REQUEST,
+    SLOW_UNREACHABLE,
+    VERSION_TOO_LONG,
+];
+
+/// Whether `failure` is one of a run's surroundings rather than of anything
+/// Codex did with what it was sent: the scratch directory, the loopback
+/// servers or the temporary config couldn't be made, the private server
+/// didn't start, initialize or stay up, or a wait ran out of time, as one
+/// can on a loaded machine. Such a failure says nothing about the version:
+/// it isn't kept, and calibration runs again later.
+pub fn environmental(failure: &str) -> bool {
+    ENVIRONMENTAL.contains(&failure)
+}
 
 /// The provider calibration threads sample from.
 const LOOPBACK: &str = "quip-loopback";
@@ -114,6 +165,14 @@ pub struct CalibrationRecord {
     pub raw_events: bool,
     /// What failed, by kind, never with content.
     pub failures: Vec<String>,
+    /// The run failed for its surroundings ([`environmental`]): the record
+    /// isn't kept, and calibration runs again later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub environmental: bool,
+    /// The Quip version that ran it, as it introduced itself to Codex: a
+    /// record of another Quip's run, whose checks may differ, isn't used.
+    #[serde(default)]
+    pub quip: String,
     /// When it ran, in Unix milliseconds.
     pub at_ms: u64,
 }
@@ -147,17 +206,27 @@ impl CalibrationStore {
             .then(|| self.directory.join(format!("{version}-{binary}.json")))
     }
 
-    /// The record for `version` and `binary`, when one was kept and reads.
-    pub fn load(&self, version: &str, binary: &str) -> Option<CalibrationRecord> {
+    /// The record for `version` and `binary` that Quip `quip` made, when
+    /// one was kept and reads.
+    pub fn load(&self, version: &str, binary: &str, quip: &str) -> Option<CalibrationRecord> {
         let bytes = fs::read(self.path(version, binary)?).ok()?;
         serde_json::from_slice::<CalibrationRecord>(&bytes)
             .ok()
-            .filter(|record| record.version == version && record.binary == binary)
+            .filter(|record| {
+                record.version == version
+                    && record.binary == binary
+                    && record.quip == quip
+                    && !record.environmental
+            })
     }
 
     /// Keeps `record`, owner-only, through a temporary file renamed over
-    /// the name.
+    /// the name. A record of an [`environmental`] failure is refused: it
+    /// says nothing about the version.
     pub fn save(&self, record: &CalibrationRecord) -> io::Result<()> {
+        if record.environmental {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
         let path = self
             .path(&record.version, &record.binary)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -262,13 +331,32 @@ impl Drop for Scratch {
 /// `codex` on `path` (the daemon environment's `PATH` snapshot). Each
 /// candidate's `--version` runs under a temporary `CODEX_HOME` in
 /// `scratch`, since a `codex` run on the real home writes to it (EP
-/// §4.1.4). `None` when no candidate reports `version`.
+/// §4.1.4). `None` when no candidate reports `version`, or when the search
+/// couldn't finish, such as when a candidate's `--version` ran out of time.
 pub async fn find_binary(
     explicit: Option<&Path>,
     path: Option<&OsStr>,
     version: &CodexVersion,
     scratch: &Path,
 ) -> Option<CodexBinary> {
+    search_binary(explicit, path, version, scratch, VERSION_LIMIT)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// As [`find_binary`], with each `--version` allowed `limit`, telling a
+/// search that found nothing from one that couldn't finish: a candidate
+/// whose `--version` ran out of time, unless a later one matched, or no
+/// scratch directory, are [`environmental`] failures, so the pipe neither
+/// takes the version as having no binary nor skips its calibration.
+pub(crate) async fn search_binary(
+    explicit: Option<&Path>,
+    path: Option<&OsStr>,
+    version: &CodexVersion,
+    scratch: &Path,
+    limit: Duration,
+) -> Check<Option<CodexBinary>> {
     let mut candidates: Vec<PathBuf> = explicit.map(Path::to_owned).into_iter().collect();
     if let Some(path) = path {
         candidates.extend(
@@ -277,7 +365,8 @@ pub async fn find_binary(
                 .map(|directory| directory.join("codex")),
         );
     }
-    let scratch = Scratch::new(scratch).ok()?;
+    let scratch = Scratch::new(scratch).map_err(|_| NO_SCRATCH)?;
+    let mut timed_out = false;
     for candidate in candidates {
         let executable = fs::metadata(&candidate)
             .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0);
@@ -286,8 +375,13 @@ pub async fn find_binary(
         }
         let mut command = scratch.command(&candidate);
         command.arg("--version").stdout(Stdio::piped());
-        let Ok(Ok(output)) = tokio::time::timeout(VERSION_LIMIT, command.output()).await else {
-            continue;
+        let output = match tokio::time::timeout(limit, command.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(_)) => continue,
+            Err(_) => {
+                timed_out = true;
+                continue;
+            }
         };
         let reported = String::from_utf8_lossy(&output.stdout)
             .split_whitespace()
@@ -300,16 +394,20 @@ pub async fn find_binary(
             continue;
         };
         let digest = Sha256::digest(&bytes);
-        return Some(CodexBinary {
+        return Ok(Some(CodexBinary {
             path: candidate,
             version: version.clone(),
             sha16: digest[..8]
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
-        });
+        }));
     }
-    None
+    if timed_out {
+        Err(VERSION_TOO_LONG)
+    } else {
+        Ok(None)
+    }
 }
 
 /// What calibration runs with: the pure catalog and model of the route
@@ -333,7 +431,7 @@ impl CalibrationTarget<'_> {
 
 /// Runs calibration for `binary` with a scratch directory under
 /// `scratch`. Never fails: a run that can't start or finish is a failed
-/// record.
+/// record, marked [`CalibrationRecord::environmental`].
 pub async fn calibrate(
     binary: &CodexBinary,
     target: CalibrationTarget<'_>,
@@ -345,6 +443,8 @@ pub async fn calibrate(
         passed: false,
         raw_events: true,
         failures: Vec::new(),
+        environmental: false,
+        quip: target.client_version.to_owned(),
         at_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as u64),
@@ -353,17 +453,20 @@ pub async fn calibrate(
         Ok(scratch) => {
             match tokio::time::timeout(CALIBRATION_LIMIT, run(binary, target, &scratch)).await {
                 Ok(outcome) => outcome,
-                Err(_) => Err("calibration took too long"),
+                Err(_) => Err(TOO_LONG),
             }
         }
-        Err(_) => Err("no scratch directory"),
+        Err(_) => Err(NO_SCRATCH),
     };
     match outcome {
         Ok(raw_events) => {
             record.passed = true;
             record.raw_events = raw_events;
         }
-        Err(failure) => record.failures.push(failure.to_owned()),
+        Err(failure) => {
+            record.environmental = environmental(failure);
+            record.failures.push(failure.to_owned());
+        }
     }
     record
 }
@@ -385,10 +488,10 @@ async fn run(
     target: CalibrationTarget<'_>,
     scratch: &Scratch,
 ) -> Check<bool> {
-    let upstream = Loopback::start().await.map_err(|_| "no loopback server")?;
+    let upstream = Loopback::start().await.map_err(|_| NO_LOOPBACK)?;
     let unreachable = std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
-        .map_err(|_| "no unreachable port")?;
+        .map_err(|_| NO_UNREACHABLE)?;
     let marker = scratch.0.join("tmp").join("notify-ran");
     let canary = format!(
         "quip-calibration-canary-{:016x}",
@@ -403,17 +506,15 @@ async fn run(
         &marker,
         &canary,
     )
-    .map_err(|_| "no temporary config")?;
+    .map_err(|_| NO_CONFIG)?;
     let mut command = scratch.command(&binary.path);
     command
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|_| "codex app-server didn't start")?;
+    let mut child = command.spawn().map_err(|_| NOT_STARTED)?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        return Err("codex app-server didn't start");
+        return Err(NOT_STARTED);
     };
     let connection = Connection::over_stdio(
         stdout,
@@ -422,7 +523,7 @@ async fn run(
         ConnectOptions::new(target.client_version),
     )
     .await
-    .map_err(|_| "codex app-server didn't initialize")?;
+    .map_err(|_| NOT_INITIALIZED)?;
     if connection.info().codex_version().as_ref() != Some(&binary.version) {
         return Err("the private server reports another version");
     }
@@ -433,7 +534,12 @@ async fn run(
         cwd: scratch.0.join("work"),
         raw_events: true,
     };
-    let outcome = run.scenarios().await;
+    let mut outcome = run.scenarios().await;
+    // Whatever a scenario saw once the private server was gone, the server
+    // going is what failed.
+    if outcome.is_err() && run.connection.closed().is_some() {
+        outcome = Err(CLOSED);
+    }
     // The canaries hold whatever else happened.
     let requests = run.upstream.requests();
     run.connection.close();
@@ -760,12 +866,12 @@ impl Run<'_> {
         while held.len() < 2 {
             match recv(&mut events).await? {
                 ThreadEvent::ToolCall(call) if call.turn_id == turn => held.push(call),
-                ThreadEvent::Closed(_) => return Err("the private server closed"),
+                ThreadEvent::Closed(_) => return Err(CLOSED),
                 _ => {}
             }
         }
         if !self.upstream.wait_for(1, STEP).await {
-            return Err("no first request");
+            return Err(NO_FIRST_REQUEST);
         }
         let request = self.upstream.requests()[0].clone();
         check_request_tools(&request, in_history)?;
@@ -859,7 +965,7 @@ impl Run<'_> {
             .await
             .map_err(|_| "turn/start failed")?;
         if !self.upstream.wait_for(3, STEP).await {
-            return Err("no request after an inject on an idle thread");
+            return Err(NO_IDLE_REQUEST);
         }
         let third = input(&self.upstream.requests()[2]);
         let mut expected = without_ids(&second);
@@ -934,7 +1040,7 @@ impl Run<'_> {
                 }) if turn_id == turn => {
                     break;
                 }
-                ThreadEvent::Closed(_) => return Err("the private server closed"),
+                ThreadEvent::Closed(_) => return Err(CLOSED),
                 _ => {}
             }
         }
@@ -966,8 +1072,8 @@ impl Run<'_> {
         let failed = loop {
             let event = tokio::time::timeout_at(begun + UNREACHABLE_LIMIT, events.recv())
                 .await
-                .map_err(|_| "an unreachable provider didn't fail within 2 s")?
-                .ok_or("the private server closed")?;
+                .map_err(|_| SLOW_UNREACHABLE)?
+                .ok_or(CLOSED)?;
             match event {
                 ThreadEvent::Notification(ThreadNotification::Error { turn_id, error, .. })
                     if turn_id == turn =>
@@ -1021,11 +1127,11 @@ impl Run<'_> {
                     return Err("an MCP server started for a calibration thread");
                 }
                 Ok(Some(ThreadEvent::Closed(_))) | Ok(None) => {
-                    return Err("the private server closed");
+                    return Err(CLOSED);
                 }
                 Ok(Some(_)) => {}
                 Err(_) if echoes.len() >= items => return Ok(echoes),
-                Err(_) => return Err("the echoes never came"),
+                Err(_) => return Err(NO_ECHOES),
             }
         }
     }
@@ -1049,7 +1155,7 @@ impl Run<'_> {
                         Err("a turn ended otherwise than expected")
                     };
                 }
-                ThreadEvent::Closed(_) => return Err("the private server closed"),
+                ThreadEvent::Closed(_) => return Err(CLOSED),
                 _ => {}
             }
         }
@@ -1059,8 +1165,8 @@ impl Run<'_> {
 async fn recv(events: &mut ThreadEvents) -> Check<ThreadEvent> {
     tokio::time::timeout(STEP, events.recv())
         .await
-        .map_err(|_| "the private server went quiet")?
-        .ok_or("the private server closed")
+        .map_err(|_| WENT_QUIET)?
+        .ok_or(CLOSED)
 }
 
 /// Whether `version` is one Quip tested.
@@ -1091,24 +1197,38 @@ mod tests {
             } else {
                 vec!["the echoes differ".into()]
             },
+            environmental: false,
+            quip: QUIP.into(),
             at_ms: 1,
         }
     }
+
+    const QUIP: &str = "0.9.0";
 
     #[test]
     fn records_are_kept_by_version_and_binary_owner_only() {
         let directory = tempfile::tempdir().unwrap();
         let store = CalibrationStore::new(directory.path());
-        assert_eq!(store.load("0.176.0", "00112233aabbccdd"), None);
+        assert_eq!(store.load("0.176.0", "00112233aabbccdd", QUIP), None);
         store
             .save(&record("0.176.0", "00112233aabbccdd", true))
             .unwrap();
         store
             .save(&record("0.177.0", "00112233aabbccdd", false))
             .unwrap();
-        assert!(store.load("0.176.0", "00112233aabbccdd").unwrap().passed);
-        assert!(!store.load("0.177.0", "00112233aabbccdd").unwrap().passed);
-        assert_eq!(store.load("0.176.0", "ffffffffffffffff"), None);
+        assert!(
+            store
+                .load("0.176.0", "00112233aabbccdd", QUIP)
+                .unwrap()
+                .passed
+        );
+        assert!(
+            !store
+                .load("0.177.0", "00112233aabbccdd", QUIP)
+                .unwrap()
+                .passed
+        );
+        assert_eq!(store.load("0.176.0", "ffffffffffffffff", QUIP), None);
         let path = store.directory().join("0.176.0-00112233aabbccdd.json");
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -1128,9 +1248,76 @@ mod tests {
                 .save(&record("../x", "00112233aabbccdd", true))
                 .is_err()
         );
+        // Another Quip's record isn't used.
+        assert_eq!(store.load("0.176.0", "00112233aabbccdd", "0.9.1"), None);
+        // A run that failed for its surroundings isn't kept.
+        let mut unfinished = record("0.178.0", "00112233aabbccdd", false);
+        unfinished.failures = vec![NOT_INITIALIZED.into()];
+        unfinished.environmental = true;
+        assert!(store.save(&unfinished).is_err());
+        assert_eq!(store.load("0.178.0", "00112233aabbccdd", QUIP), None);
         store.forget("0.176.0");
-        assert_eq!(store.load("0.176.0", "00112233aabbccdd"), None);
-        assert!(store.load("0.177.0", "00112233aabbccdd").is_some());
+        assert_eq!(store.load("0.176.0", "00112233aabbccdd", QUIP), None);
+        assert!(store.load("0.177.0", "00112233aabbccdd", QUIP).is_some());
+    }
+
+    /// A `codex --version` that runs out of time leaves the search
+    /// unfinished rather than finding no binary, unless a later candidate
+    /// matches.
+    #[tokio::test]
+    async fn a_binary_search_that_runs_out_of_time_is_unfinished() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = directory.path().join(name).join("codex");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let slow = script("slow", "sleep 5");
+        let fast = script("fast", "echo 'codex-cli 0.176.0'");
+        let version = CodexVersion::parse("0.176.0").unwrap();
+        let scratch = directory.path().join("scratch");
+        let limit = Duration::from_millis(300);
+        let search = |explicit: PathBuf, path: Option<std::ffi::OsString>| {
+            let (version, scratch) = (version.clone(), scratch.clone());
+            async move {
+                search_binary(Some(&explicit), path.as_deref(), &version, &scratch, limit).await
+            }
+        };
+        assert_eq!(search(slow.clone(), None).await, Err(VERSION_TOO_LONG));
+        assert!(environmental(VERSION_TOO_LONG));
+        let path = std::env::join_paths([fast.parent().unwrap()]).unwrap();
+        let found = search(slow.clone(), Some(path)).await.unwrap().unwrap();
+        assert_eq!(found.path, fast);
+        let other = CodexVersion::parse("0.177.0").unwrap();
+        assert_eq!(
+            search_binary(Some(&fast), None, &other, &scratch, limit).await,
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn only_failures_of_the_surroundings_are_environmental() {
+        for failure in ENVIRONMENTAL {
+            assert!(environmental(failure), "{failure}");
+        }
+        for failure in [
+            "the echoes differ",
+            "the first request differs from the echoes",
+            "a 429 was retried with retries off",
+            "the canary notify program ran",
+            "an MCP server started for a calibration thread",
+        ] {
+            assert!(!environmental(failure), "{failure}");
+        }
+        // Without the field, as a record from before it was added reads.
+        let old: CalibrationRecord = serde_json::from_value(json!({
+            "version": "0.176.0", "binary": "00112233aabbccdd", "passed": false,
+            "raw_events": true, "failures": ["the echoes differ"], "at_ms": 1}))
+        .unwrap();
+        assert!(!old.environmental);
+        assert_eq!(old.quip, "");
     }
 
     #[test]
