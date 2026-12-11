@@ -809,6 +809,12 @@ async fn apply_saved_settings_reloads_as_reload_does() {
     );
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    // As after /reload, the folder's trust is read for resources waiting
+    // for review.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: crate::network::trust::Read::Reloaded }) if session_id == id
+    ));
     assert!(rx.try_recv().is_err());
 
     // While a response streams, the panel's message is followed by the
