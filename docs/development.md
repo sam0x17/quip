@@ -152,7 +152,10 @@ clients from before it ignore it, and the protocol version does not change.
 The backend's tokenizer counts the system prompt and tool schemas, when the
 backend has one, before a turn's first request when their estimate is above
 32,768 tokens or leaves the chat's ceiling no room, and before a turn or
-`/compact` compacts with an estimate. The count request holds the prompt and
+`/compact` compacts with an estimate. A compaction fits its policy to the
+counted prompt and tools and the controller notes the checkpoint carries, so
+a configured reserve they crowd out gives way to the automatic one in a
+turn's compaction as in `/compact`. The count request holds the prompt and
 tools with a user message of one space, since some chat templates refuse a
 request without a user query, and runs under the turn's own admission; the
 message's few tokens are charged with the prompt. The daemon keeps the count in

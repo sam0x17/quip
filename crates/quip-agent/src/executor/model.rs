@@ -89,6 +89,10 @@ impl Executor {
             .fixed
             .other
             .saturating_add(compaction::notes_tokens(&notes));
+        // As `/compact` does, fit the policy again to the costs with the
+        // count and the notes: a configured reserve that now crowds them out
+        // gives way to the automatic one.
+        let policy = policy.with_fixed_costs(costs.fixed);
         // Say why when no summary can fit beside the system prompt and the
         // notes.
         policy

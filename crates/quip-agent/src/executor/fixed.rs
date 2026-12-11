@@ -4,8 +4,9 @@
 //! Without a count they are estimated ([`FixedContextCosts::from_system`]).
 //! Where the engine counts tokens, they are counted only when the estimate
 //! matters: before a request whose estimate is above
-//! [`MEASURED_SYSTEM_TOKENS`], before the executor plans a compaction, and
-//! before it refuses a chat whose estimate leaves no room for a summary. Each
+//! [`MEASURED_SYSTEM_TOKENS`](crate::compaction::MEASURED_SYSTEM_TOKENS),
+//! before the executor or `/compact` plans a compaction, and before the
+//! executor refuses a chat whose estimate leaves no room for a summary. Each
 //! count is kept in the daemon's [`SystemTokenCache`], keyed by everything
 //! the count depends on, so a fixed prompt is counted once, never once per
 //! request. A failed count is not sent again for
@@ -13,9 +14,7 @@
 //! the requests meanwhile charge the estimate.
 
 use super::{browser::is_browser_tool, *};
-use crate::compaction::{
-    ConfiguredPrompt, MEASURED_SYSTEM_TOKENS, SYSTEM_COUNT_USER_MESSAGE, SystemKey,
-};
+use crate::compaction::{ConfiguredPrompt, SYSTEM_COUNT_USER_MESSAGE, SystemKey};
 use crate::context::SystemState;
 use quip_models::{RequestMessage, UserContent};
 use std::time::Instant;
@@ -111,24 +110,19 @@ pub struct SystemCount<'a> {
 }
 
 /// Replace the estimated system prompt and tool schemas in `costs` with the
-/// engine's count, as a turn does before its request: the cached count when
-/// there is one, otherwise a new count when `needed`, such as when the
-/// estimate would refuse the chat, or when the estimate is above
-/// [`MEASURED_SYSTEM_TOKENS`]. Smaller prompts keep the estimate, so their
-/// requests are unchanged. A failed count keeps the estimate too; the
-/// request's own count reports a failure that stops it.
+/// engine's count before a compaction outside a turn, such as `/compact`,
+/// as a turn counts them before it compacts: the cached count when there is
+/// one, otherwise a new count where the provider counts tokens and no count
+/// of this prompt failed recently. A failed count keeps the estimate.
 pub async fn measure_system_costs(
     costs: &mut ContextCosts,
     system: &SystemState,
     count: SystemCount<'_>,
-    needed: bool,
 ) {
     let prompt = FixedPrompt::new(count.provider, count.model, system, count.options);
     let counted = match prompt.cached(count.cache) {
         Some(tokens) => Some(tokens),
-        None if (needed || costs.fixed.prompt_and_tools() > MEASURED_SYSTEM_TOKENS)
-            && prompt.countable(count.cache, count.provider) =>
-        {
+        None if prompt.countable(count.cache, count.provider) => {
             prompt.count(count.cache, count.provider).await
         }
         None => None,

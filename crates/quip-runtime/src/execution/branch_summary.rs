@@ -585,18 +585,9 @@ async fn summarize_source(
                 .fixed
                 .other
                 .saturating_add(compaction::notes_tokens(&notes));
-            // As a turn does, a large system prompt, or one whose estimate
-            // the ceiling would refuse, is counted first.
-            let refused = policy
-                .ceiling_shortfall(charges.maximum, costs.fixed)
-                .is_some();
-            measure_system_costs(
-                &mut costs,
-                &loaded.projection.system,
-                charges.count,
-                refused,
-            )
-            .await;
+            // As a turn does before it compacts, the system prompt and tools
+            // are counted first where the backend counts tokens.
+            measure_system_costs(&mut costs, &loaded.projection.system, charges.count).await;
             // The shortfall compares the system prompt, tool schemas and
             // notes; images belong to messages that compaction frees.
             if let Some(reason) = policy.ceiling_shortfall(charges.maximum, costs.fixed) {

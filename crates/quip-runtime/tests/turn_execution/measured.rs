@@ -1,7 +1,7 @@
 //! A system prompt large enough to count, on a backend whose tokenizer
 //! counts it.
 
-use super::chat_models::{compact, state};
+use super::chat_models::{compact, compact_with, state};
 use super::settings::turn;
 use super::*;
 use quip_agent::compaction::SYSTEM_COUNT_USER_MESSAGE;
@@ -10,6 +10,10 @@ use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsStore};
 
 /// What the backend's tokenizer says the system prompt and tools take.
 const SYSTEM_TOKENS: u64 = 20_000;
+
+/// What the tokenizer says Quip's own prompt and tools take, with no custom
+/// prompt.
+const SMALL_SYSTEM_TOKENS: u64 = 3_000;
 
 /// About 65,500 estimated tokens, close to the most a saved custom prompt
 /// holds: the estimate charges each ASCII digit a token. With Quip's own
@@ -181,6 +185,61 @@ async fn a_counted_system_prompt_is_counted_once_and_shown_with_its_count() {
         .unwrap();
     assert!(summary.get("add_generation_prompt").is_none());
     assert!(summary.to_string().contains("older-turn-padding|"));
+    drop(client);
+    daemon.stop().await;
+}
+
+/// `/compact` counts the system prompt and tools before it plans, as a turn
+/// does before it compacts, even when their estimate is small and fits, so
+/// a large estimate error cannot build a checkpoint that does not fit. The
+/// chat's display then shows the count.
+#[tokio::test]
+async fn compact_counts_a_small_system_prompt_before_it_summarizes() {
+    let (listener, _) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = counting_daemon(&fixture, &listener, "").await;
+    let session = fixture.session(&mut client).await;
+    // As in the test above, the first answer is more than a 65,536-token
+    // window keeps verbatim. Neither turn counts the small prompt.
+    let padding = "older-turn-padding|".repeat(480);
+    for answer in [padding.as_str(), "second-turn-answer"] {
+        let run = turn(&mut client, &session, "next").await;
+        let sent = serve(&listener, answer).await;
+        assert!(!sent.contains(&Sent::SystemCount), "{sent:?}");
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+    }
+    let backend = async {
+        let (mut stream, body) = request(&listener).await;
+        assert!(counts_system(&body), "{body}");
+        count(&mut stream, SMALL_SYSTEM_TOKENS).await;
+        let (mut stream, summary) = request(&listener).await;
+        reply(
+            &mut stream,
+            &(delta(
+                json!({"content":"Summary of the earlier turns."}),
+                json!("stop"),
+            ) + "data: [DONE]\n\n"),
+        )
+        .await;
+        summary
+    };
+    let summary = compact_with(&mut client, &session, Some(backend))
+        .await
+        .unwrap();
+    assert!(summary.get("add_generation_prompt").is_none());
+    assert!(summary.to_string().contains("older-turn-padding|"));
+    let view = state(&mut client, session.id)
+        .await
+        .display
+        .context_policy
+        .unwrap();
+    assert_eq!(
+        (view.fixed_tokens, view.fixed_counted),
+        (Some(SMALL_SYSTEM_TOKENS), true)
+    );
     drop(client);
     daemon.stop().await;
 }

@@ -507,6 +507,30 @@ pub(super) async fn compact(
     session: &Session,
     summarizes: bool,
 ) -> Option<Value> {
+    let summary = async {
+        let (mut stream, payload) = request(listener).await;
+        reply(
+            &mut stream,
+            &(delta(
+                json!({"content":"Summary of the earlier turns."}),
+                json!("stop"),
+            ) + "data: [DONE]\n\n"),
+        )
+        .await;
+        payload
+    };
+    compact_with(client, session, summarizes.then_some(summary)).await
+}
+
+/// Run `/compact` with `backend` answering the endpoint until the summary,
+/// and return what it returns; without one, the daemon must find nothing to
+/// compact.
+pub(super) async fn compact_with<T>(
+    client: &mut Client,
+    session: &Session,
+    backend: Option<impl std::future::Future<Output = T>>,
+) -> Option<T> {
+    let summarizes = backend.is_some();
     let ServerResult::Session(current) = ask(
         client,
         ClientAction::GetSession {
@@ -543,19 +567,9 @@ pub(super) async fn compact(
         matches!(started, ServerResult::Compaction(CompactionStatus::Running)),
         "{started:?}"
     );
-    let payload = if summarizes {
-        let (mut stream, payload) = request(listener).await;
-        reply(
-            &mut stream,
-            &(delta(
-                json!({"content":"Summary of the earlier turns."}),
-                json!("stop"),
-            ) + "data: [DONE]\n\n"),
-        )
-        .await;
-        Some(payload)
-    } else {
-        None
+    let payload = match backend {
+        Some(backend) => Some(backend.await),
+        None => None,
     };
     bounded(async {
         loop {

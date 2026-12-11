@@ -410,3 +410,41 @@ async fn a_configured_reserve_gives_way_to_a_system_prompt_in_the_backend_window
     assert_eq!(requests[2]["max_tokens"], 32_768);
     assert_eq!(checkpoints(&fixture), 0);
 }
+
+#[tokio::test]
+async fn a_configured_reserve_gives_way_to_the_count_a_compaction_takes() {
+    // A configured 131,072-token reserve moves a 524,288-token window's
+    // trigger to 393,216. The estimated prompt fits below it, so the turn
+    // sends its request uncounted, and the request's count of 400,000 starts
+    // a compaction. The compaction counts the prompt and tools at 392,000,
+    // which leave no room for a summary below the configured trigger but do
+    // below the automatic reserve's 458,752, so it compacts under that one.
+    let server = CountingServer::start(392_000, 400_000, 524_288).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    configured_reserve(&mut fixture, 524_288, 131_072);
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "older-turn-padding|".repeat(2_000),
+    )));
+    fixture.append(NodePayload::Message(Message::text(Role::User, "Continue.")));
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let requests = server.finish();
+    let fixed = requests
+        .iter()
+        .filter(|request| {
+            request.get("add_generation_prompt").is_some()
+                && is_fixed_count(request["messages"].as_array().unwrap())
+        })
+        .count();
+    let summaries = requests
+        .iter()
+        .filter(|request| {
+            request.get("add_generation_prompt").is_none() && request.get("tools").is_none()
+        })
+        .count();
+    assert_eq!((fixed, summaries, checkpoints(&fixture)), (1, 1, 1));
+    assert!(
+        requests.last().unwrap().get("tools").is_some(),
+        "the turn's own request"
+    );
+}
