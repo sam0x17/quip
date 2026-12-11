@@ -1045,6 +1045,65 @@ fn empty_text_blocks_are_refused_in_tool_results_too() {
     );
 }
 
+/// Claude Code drops an assistant turn that holds only thinking and merges
+/// the user messages around it [s5 `thinking_only_assistant`], so the file
+/// and the request it sends would disagree.
+#[test]
+fn an_assistant_entry_holding_only_thinking_is_refused() {
+    const SECRET: &str = "SENTINEL-CONTENT-7f3a";
+    let thinking = |thinking: &str| AssistantBlock::Thinking {
+        thinking: thinking.into(),
+        signature: "c2lnbmF0dXJl".into(),
+    };
+    let redacted = || AssistantBlock::RedactedThinking {
+        data: "cmVkYWN0ZWQ=".into(),
+    };
+    let refused = |entry| Err(WriteError::ThinkingOnly { entry });
+    for single_text in [SingleText::String, SingleText::Block] {
+        let header = SessionHeader {
+            single_text,
+            ..header()
+        };
+        for content in [
+            vec![thinking(SECRET)],
+            vec![thinking("")],
+            vec![redacted()],
+            vec![thinking(SECRET), redacted()],
+        ] {
+            // Between two user entries, at the end, and first after a
+            // compact pair.
+            let between = vec![user("a"), assistant(content.clone()), user("c")];
+            let error = render(&header, &between).unwrap_err();
+            assert_eq!(Err(error), refused(1));
+            assert!(!error.to_string().contains(SECRET), "{error}");
+            assert_eq!(
+                render(&header, &[user("a"), assistant(content.clone())]),
+                refused(1)
+            );
+            let compacted = [
+                Entry::CompactBoundary { pre_tokens: 1 },
+                Entry::CompactSummary {
+                    text: "summary".into(),
+                },
+                assistant(content.clone()),
+            ];
+            assert_eq!(render(&header, &compacted), refused(2));
+            // A text or a tool call keeps the turn.
+            let mut with_text = content.clone();
+            with_text.push(text("x"));
+            assert!(render(&header, &[user("a"), assistant(with_text), user("c")]).is_ok());
+            let mut with_call = content;
+            with_call.push(tool_use("toolu_01", "Bash"));
+            let answered = [
+                user("a"),
+                assistant(with_call),
+                Entry::User(vec![result("toolu_01", "ok")]),
+            ];
+            assert!(render(&header, &answered).is_ok());
+        }
+    }
+}
+
 fn random_session(rng: &mut Rng, case: u64) -> Vec<Entry> {
     let mut entries = Vec::new();
     if rng.chance(30) {

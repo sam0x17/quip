@@ -22,7 +22,9 @@
 //! would be written, inside a tool result too: Claude Code drops such blocks
 //! or rewrites the message, so the file and the request built from it would
 //! disagree. A tool result's one text written as a string may be empty,
-//! which Claude Code sends unchanged.
+//! which Claude Code sends unchanged. An assistant entry that holds only
+//! thinking is refused for the same reason: Claude Code drops the turn and
+//! merges the user entries around it.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -299,6 +301,10 @@ pub enum WriteError {
     NotAlternating { entry: usize },
     /// An entry with no blocks.
     EmptyEntry { entry: usize },
+    /// An assistant entry with no text or tool call, only thinking or
+    /// redacted thinking. Claude Code drops such a turn and merges its
+    /// neighbours.
+    ThinkingOnly { entry: usize },
     /// A text block, or a summary, that is empty or only whitespace. For a
     /// text inside a tool result, `block` is the tool result's index.
     EmptyText { entry: usize, block: usize },
@@ -360,6 +366,10 @@ impl fmt::Display for WriteError {
                 )
             }
             Self::EmptyEntry { entry } => write!(f, "entry {entry}: no content blocks"),
+            Self::ThinkingOnly { entry } => write!(
+                f,
+                "entry {entry}: an assistant entry needs a text or a tool call, not only thinking"
+            ),
             Self::EmptyText { entry, block } => {
                 write!(f, "entry {entry}, block {block}: empty text")
             }
@@ -735,6 +745,15 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
                             open.push((block, id.as_str()));
                         }
                     }
+                }
+                let answers = content.iter().any(|block| {
+                    matches!(
+                        block,
+                        AssistantBlock::Text(_) | AssistantBlock::ToolUse { .. }
+                    )
+                });
+                if !answers {
+                    return Err(WriteError::ThinkingOnly { entry });
                 }
                 if !open.is_empty() {
                     open_calls = Some((entry, open));
