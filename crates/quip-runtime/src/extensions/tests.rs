@@ -745,9 +745,10 @@ async fn a_project_extension_keeps_its_process_while_its_executable_holds_the_sa
     assert_eq!(status.running_sessions, 1);
 
     // Once the process exits, the next request starts it again from the
-    // same bytes.
-    let killed = std::process::Command::new("/bin/kill")
-        .arg(pid(&answered))
+    // same bytes. The shell's `kill` is used, as in `alive`, since a system
+    // without procps has no `/bin/kill`.
+    let killed = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("kill {}", pid(&answered))])
         .status()
         .unwrap();
     assert!(killed.success());
