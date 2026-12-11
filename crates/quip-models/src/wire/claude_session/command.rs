@@ -320,6 +320,41 @@ pub fn args(step: &StepArgs<'_>) -> Vec<OsString> {
     args
 }
 
+/// Every literal flag and value [`args`] writes; the rest of a command line
+/// is the model, a uuid and paths in the step directory.
+#[cfg(test)]
+pub(crate) const FIXED_ARGUMENTS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--resume",
+    "--resume-session-at",
+    "--setting-sources",
+    "",
+    "user",
+    "--settings",
+    "--strict-mcp-config",
+    "--mcp-config",
+    MCP_CONFIG,
+    "--tools",
+    "--permission-mode",
+    "default",
+    "--permission-prompt-tool",
+    "stdio",
+    "--max-turns",
+    "1",
+    "--system-prompt-file",
+    "--model",
+    "--thinking-display",
+    "summarized",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    "--debug-file",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,19 +727,41 @@ mod tests {
     /// Nothing secret or large goes on the command line: every value is a
     /// fixed flag, a path in the step directory, the uuid or the model id,
     /// whatever the system prompt, the environment or the overlay hold.
+    /// Every argument is a fixed flag or value, the model, the uuid, or one
+    /// of the four step paths, so nothing else can reach the command line
+    /// however long the paths are; the fixed part stays under 1 KiB. The
+    /// same check runs on a prepared command under a long home in
+    /// `process::tests`.
     #[test]
     fn no_secret_or_large_value_goes_on_the_command_line() {
         let step = step_args(Audit::DebugLog, SettingSources::User);
         let args = args(&step);
         let env = environment(&snapshot(), &Profile::UserConfig, &controls());
-        let total: usize = args.iter().map(|arg| arg.len()).sum();
-        assert!(total < 1024, "the whole command line is {total} bytes");
+        let paths = [
+            step.session_file,
+            step.overlay_file,
+            step.system_file,
+            step.debug_file,
+        ];
+        let resume_at = step.resume_at.to_string();
+        let fixed = args
+            .iter()
+            .filter(|arg| !paths.contains(&Path::new(arg)))
+            .map(|arg| arg.len())
+            .sum::<usize>();
+        assert!(fixed < 1024, "the fixed command line is {fixed} bytes");
         for arg in &args {
+            assert!(
+                FIXED_ARGUMENTS.contains(&arg.to_str().unwrap())
+                    || arg == step.model
+                    || *arg == *resume_at
+                    || paths.contains(&Path::new(arg)),
+                "{arg:?} is not a fixed flag, the model, the uuid or a step path"
+            );
             let arg = arg.to_string_lossy();
-            assert!(arg.len() <= 128, "{arg} is long");
             for (name, value) in &env {
                 let value = value.to_string_lossy();
-                if value.len() >= 8 && name != "CLAUDE_CODE_TMPDIR" && name != "PATH" {
+                if value.len() >= 8 && name != "PATH" {
                     assert!(!arg.contains(&*value), "{name:?} is on the command line");
                 }
             }

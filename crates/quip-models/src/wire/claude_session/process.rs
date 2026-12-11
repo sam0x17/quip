@@ -1153,6 +1153,109 @@ mod tests {
         assert_eq!(fs::read_dir(host.instance_scratch()).unwrap().count(), 0);
     }
 
+    /// The command `prepare` builds under a long home, with credentials in
+    /// the environment and a large prompt, holds the fixed flags, the model,
+    /// a uuid and the four step files only: no credential, conversation,
+    /// prompt or control value reaches the command line, in any profile.
+    #[test]
+    fn a_prepared_command_line_holds_only_flags_and_step_files() {
+        use crate::wire::claude_session::command::FIXED_ARGUMENTS;
+        let layout = Layout::new();
+        let home = layout
+            .state
+            .path()
+            .join("Users")
+            .join("firstname.lastname-in-a-directory-service".repeat(3));
+        let root = home
+            .join("Library/Application Support/quip/state")
+            .join(STATE_DIR);
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        let (host, _) = layout.open_at(&root);
+        let session = private_session(&host);
+        let secret = format!("QUIP-SENTINEL-{}", uuid::Uuid::new_v4());
+        let snapshot = EnvView::from_vars([
+            ("PATH", "/usr/bin:/bin".to_owned()),
+            ("HOME", home.display().to_string()),
+            ("ANTHROPIC_AUTH_TOKEN", secret.clone()),
+            ("ANTHROPIC_API_KEY", secret.clone()),
+            ("CLAUDE_CODE_OAUTH_TOKEN", secret.clone()),
+            ("ANTHROPIC_CUSTOM_HEADERS", format!("x-api-key: {secret}")),
+        ]);
+        let prompt = format!("PRIVATE-PROMPT {}", "words ".repeat(20_000));
+        let controls = Controls {
+            effort: Some("xhigh".into()),
+            max_output_tokens: 31_999,
+        };
+        let profiles = [
+            (Profile::UserConfig, SettingSources::None, Audit::Records),
+            (Profile::UserConfig, SettingSources::User, Audit::DebugLog),
+            (
+                Profile::Isolated {
+                    config_dir: host.isolated_config_dir().to_owned(),
+                },
+                SettingSources::None,
+                Audit::DebugLog,
+            ),
+        ];
+        for (profile, setting_sources, audit) in profiles {
+            let launch = Launch {
+                program: Path::new("/usr/bin/true"),
+                session: &session,
+                system_prompt: &prompt,
+                model: "claude-opus-5-5",
+                controls: &controls,
+                profile,
+                setting_sources,
+                audit,
+                cleanup_period_days: Some(30),
+                enabled_plugins: &[],
+                snapshot: &snapshot,
+            };
+            let (step, command) = host.prepare(&launch).unwrap();
+            let files = [step.overlay_file(), step.system_file(), step.debug_file()];
+            let mut fixed = 0;
+            for arg in &command.args {
+                let path = Path::new(arg);
+                let session_file = path.parent() == Some(&step.path().join("s"))
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == "jsonl");
+                if session_file || files.iter().any(|file| file == path) {
+                    continue;
+                }
+                let arg = arg.to_str().unwrap();
+                assert!(
+                    FIXED_ARGUMENTS.contains(&arg)
+                        || arg == launch.model
+                        || uuid::Uuid::parse_str(arg).is_ok(),
+                    "{arg:?} is not a fixed flag, the model, a uuid or a step file"
+                );
+                fixed += arg.len();
+            }
+            assert!(fixed < 1024, "the fixed command line is {fixed} bytes");
+            let line = format!("{:?}", command.args);
+            for fragment in [&secret[..], &secret[..8], &secret[secret.len() - 8..]] {
+                assert!(
+                    !line.contains(fragment),
+                    "a credential is on the command line"
+                );
+            }
+            assert!(
+                !line.contains("PRIVATE-"),
+                "the conversation is on the command line"
+            );
+            for (name, value) in control_variables(&controls, &step.cc_tmp()) {
+                if value.len() >= 5 {
+                    assert!(!line.contains(&value), "{name} is on the command line");
+                }
+            }
+            assert!(
+                command.args.iter().map(|arg| arg.len()).sum::<usize>() < 4 * 1024,
+                "the command line grew with the prompt"
+            );
+        }
+    }
+
     /// `/bin/sh -c script` as a step, in a scratch step directory.
     async fn shell(script: &str, limits: Limits) -> (Layout, StepProcess) {
         let (dir, step) = scratch_step();
