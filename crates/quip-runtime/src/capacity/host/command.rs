@@ -121,8 +121,7 @@ fn stop(child: &mut Child) {
 pub(crate) mod tests {
     use super::{TOOL_OUTPUT_LIMIT, TOOL_TIMEOUT, run};
     use std::{
-        fs, io,
-        os::unix::fs::PermissionsExt,
+        io,
         path::{Path, PathBuf},
         time::Instant,
     };
@@ -130,8 +129,7 @@ pub(crate) mod tests {
     /// An executable `#!/bin/sh` script at `directory/name` with `body`.
     pub fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
         let path = directory.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_executable(&path, &format!("#!/bin/sh\n{body}"));
         path
     }
 

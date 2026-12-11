@@ -686,8 +686,7 @@ pub(crate) mod linux {
     ) -> Result<LlamaEngine, LlamaError> {
         config.executable = runtime.join("llama-server");
         config.library_directory = runtime;
-        fs::write(&config.executable, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_executable(&config.executable, "#!/bin/sh\nexit 1\n");
         LlamaEngine::launch(config, None).await
     }
 

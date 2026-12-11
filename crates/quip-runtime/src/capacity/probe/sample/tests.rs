@@ -16,7 +16,6 @@ use crate::capacity::{
 };
 use std::{
     fs, io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -739,8 +738,7 @@ fn a_process_group_stays_the_probes_only_while_its_leader_is_the_router() {
 /// An executable `/bin/sh` script, as the host tool fixtures write them.
 pub(crate) fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
     let path = directory.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_support::write_executable(&path, &format!("#!/bin/sh\n{body}"));
     path
 }
 

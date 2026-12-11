@@ -65,12 +65,11 @@ pub(crate) async fn start_mock(base: &Path) -> Result<OmlxEngine, OmlxError> {
 /// key and aliases.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn mock_python(directory: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let runner = std::env::current_exe().unwrap();
     let python = directory.join("python");
-    fs::write(
+    crate::test_support::write_executable(
         &python,
-        format!(
+        &format!(
             "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n\
              if [ \"$1\" = --port ]; then export QUIP_OMLX_TEST_PORT=\"$2\"; fi\n\
              shift\ndone\nexport QUIP_OMLX_TEST_DIR='{}'\n\
@@ -78,9 +77,7 @@ pub(crate) fn mock_python(directory: &Path) -> std::path::PathBuf {
             directory.to_str().unwrap().replace('\'', "'\\''"),
             runner.to_str().unwrap().replace('\'', "'\\''")
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     python
 }
 
