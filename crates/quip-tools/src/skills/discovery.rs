@@ -660,18 +660,6 @@ impl Walker<'_> {
         if super::check_cancelled(self.cancellation).is_err() {
             return;
         }
-        if self.catalog.skills.len() >= self.limits.max_skills {
-            self.exhaust(origin, "skill count limit reached");
-            return;
-        }
-        if self
-            .project
-            .as_ref()
-            .is_some_and(|project| project.skills >= quarter(self.limits.max_skills))
-        {
-            self.exhaust_project(origin);
-            return;
-        }
         let declared = origin.file_name().is_some_and(|name| name == "SKILL.md");
         match self.read(origin, source, plugin_root) {
             Ok(()) => {}
@@ -731,6 +719,20 @@ impl Walker<'_> {
                 message: "duplicate skill name; the earlier source takes precedence".into(),
                 collision: Some(collision),
             });
+            return Ok(());
+        }
+        // The skill limits count skills that load, so a file that is not a
+        // skill, a disabled skill or a duplicate never reports them.
+        if self.catalog.skills.len() >= self.limits.max_skills {
+            self.exhaust(origin, "skill count limit reached");
+            return Ok(());
+        }
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| project.skills >= quarter(self.limits.max_skills))
+        {
+            self.exhaust_project(origin);
             return Ok(());
         }
         let descriptor = SkillDescriptor {

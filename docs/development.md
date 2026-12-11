@@ -1222,7 +1222,9 @@ also skip `target`, `venv` and `__pycache__`. Project roots may use at most a
 quarter of each discovery limit, 128 skills, 4,096 directory entries, 256
 directories and 2 MiB of paths, so a large repository cannot crowd out the
 global roots; past that, `project skill limit reached; later project skills
-were not loaded` appears under `[Skill warnings]`. Discovery runs when each
+were not loaded` appears under `[Skill warnings]`, naming the first project
+skill left out. A file that is not a skill, a disabled skill or a duplicate
+name never counts toward a skill limit. Discovery runs when each
 turn starts, so a new project skill reaches the model at the chat's next
 turn, and the slash menu when the chat opens or after `/reload`.
 

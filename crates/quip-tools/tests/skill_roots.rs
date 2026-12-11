@@ -551,6 +551,90 @@ fn project_roots_stop_at_a_quarter_of_the_limits_and_leave_global_skills_loaded(
 }
 
 #[test]
+fn only_a_skill_that_would_load_reaches_a_skill_limit() {
+    let roots = Roots::new();
+    let project = roots.cwd.join(".agents/skills");
+    for index in 0..128 {
+        roots.skill(
+            project.join(format!("s{index:03}/SKILL.md")),
+            &format!("p{index:03}"),
+        );
+    }
+    let settings = SkillSettings {
+        disabled_skills: vec!["off".to_owned()],
+        ..SkillSettings::default()
+    };
+    let catalog = roots.catalog(&settings);
+    assert_eq!(catalog.skills.len(), 128);
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+    // A file that is not a skill, a disabled skill and a duplicate name
+    // load nothing, so the project roots' share is not what stops them.
+    write(&project.join("zz-notes/README.md"), "# Notes\n");
+    roots.skill(project.join("zz-disabled/SKILL.md"), "off");
+    let duplicate = roots.skill(project.join("zz-dup/SKILL.md"), "p000");
+    let collision = Some(SkillCollision {
+        name: "p000".into(),
+        winner: project.join("s000/SKILL.md"),
+    });
+    let catalog = roots.catalog(&settings);
+    assert_eq!(catalog.skills.len(), 128);
+    let diagnostics: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.collision.clone()))
+        .collect();
+    assert_eq!(diagnostics, [(duplicate.clone(), collision.clone())]);
+    // A skill that would load is the one the limit reports.
+    let extra = roots.skill(project.join("zz-extra/SKILL.md"), "extra");
+    let catalog = roots.catalog(&settings);
+    assert_eq!(catalog.skills.len(), 128);
+    let diagnostics: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.path.clone(),
+                diagnostic.message.as_str(),
+                diagnostic.collision.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                duplicate,
+                "duplicate skill name; the earlier source takes precedence",
+                collision
+            ),
+            (extra, PROJECT_LIMIT, None),
+        ]
+    );
+
+    // The same holds for the global skill limit.
+    let roots = Roots::new();
+    let codex = roots.home.join(".codex/skills");
+    roots.skill(codex.join("a/SKILL.md"), "a");
+    roots.skill(codex.join("b/SKILL.md"), "b");
+    let duplicate = roots.skill(codex.join("c/SKILL.md"), "a");
+    let limits = DiscoveryLimits {
+        max_skills: 2,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&roots.paths(), &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(names(&catalog), ["a", "b"]);
+    assert_eq!(catalog.diagnostics.len(), 1);
+    assert_eq!(catalog.diagnostics[0].path, duplicate);
+    assert!(catalog.diagnostics[0].collision.is_some());
+    let extra = roots.skill(codex.join("d/SKILL.md"), "d");
+    let catalog = discover(&roots.paths(), &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(names(&catalog), ["a", "b"]);
+    assert_eq!(catalog.diagnostics.len(), 2);
+    assert_eq!(catalog.diagnostics[1].path, extra);
+    assert_eq!(catalog.diagnostics[1].message, "skill count limit reached");
+}
+
+#[test]
 fn the_prompt_index_names_only_the_kind_of_a_user_or_project_root() {
     let roots = Roots::new();
     roots.skill(roots.home.join(".agents/skills/agents/SKILL.md"), "agents");
