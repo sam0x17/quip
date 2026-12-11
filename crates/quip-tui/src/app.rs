@@ -742,12 +742,13 @@ impl App {
         if outcome.close {
             let appearance = modal.changed_appearance();
             let chosen = modal.chosen_theme();
+            let reload = modal.applies_saved();
             self.settings = None;
             if let Some(appearance) = appearance {
                 self.apply_appearance(appearance);
             }
             // "Apply saved settings / reload resources" reloads as `/reload` does.
-            if outcome.reload {
+            if reload {
                 self.reload_after_apply(actions, safe_text(&outcome.message));
             } else {
                 self.notice(safe_text(&outcome.message));

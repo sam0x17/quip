@@ -48,9 +48,6 @@ pub(super) struct Outcome {
     pub message: String,
     pub close: bool,
     pub profile: Option<DisplayProfile>,
-    /// "Apply saved settings / reload resources" applied the saved settings, which then reload
-    /// as `/reload` does.
-    pub reload: bool,
 }
 
 /// The terminal's themes, which the Appearance page shows beside the draft and the app fills
@@ -231,6 +228,14 @@ impl Modal {
         (self.draft.appearance != self.original.appearance).then(|| self.draft.appearance.clone())
     }
 
+    /// Whether the panel's save applies the saved settings without a change, which the row
+    /// above Close names "Apply saved settings / reload resources", and which then reloads as
+    /// `/reload` does. The panel ignores keys and clicks while a save runs, so the draft is
+    /// the one the save sent.
+    pub(super) fn applies_saved(&self) -> bool {
+        self.draft == self.original
+    }
+
     /// The theme setting the terminal shows while the panel is open: the Theme submenu's
     /// highlight once it has moved, else a theme chosen in this panel and not saved yet. Until
     /// then the terminal keeps the theme this run applies, even when the file names another,
@@ -305,7 +310,6 @@ impl Modal {
                     .into(),
                 close: false,
                 profile: None,
-                reload: false,
             },
         };
         self.result = None;
@@ -1031,8 +1035,6 @@ impl Modal {
     fn save(&mut self) {
         let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
-        // Without changes, the row reads "Apply saved settings / reload resources".
-        let reload = draft.is_none();
         let (sender, receiver) = oneshot::channel();
         let (control, progress) = SaveControl::new();
         self.result = Some(PendingSave {
@@ -1046,13 +1048,11 @@ impl Modal {
                     message: applied.message,
                     close: true,
                     profile: applied.profile,
-                    reload,
                 },
                 Err(message) => Outcome {
                     message,
                     close: false,
                     profile: None,
-                    reload: false,
                 },
             };
             let _ = sender.send(outcome);
@@ -1607,7 +1607,6 @@ mod tests {
                     message: "Download cancelled.".into(),
                     close: false,
                     profile: None,
-                    reload: false,
                 })
                 .is_ok()
         );
@@ -1659,7 +1658,7 @@ mod tests {
             assert_eq!(outcome.close, !fail);
             assert!(outcome.profile.is_none());
             // Only "Apply saved settings / reload resources", which saves no draft, reloads.
-            assert!(!outcome.reload);
+            assert!(!modal.applies_saved());
             assert!(outcome.message.starts_with(if fail {
                 "Settings changed"
             } else {
