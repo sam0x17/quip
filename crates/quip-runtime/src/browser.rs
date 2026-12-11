@@ -68,6 +68,9 @@ struct Catalog {
     last_error: Option<String>,
     /// Discoveries running or waiting for one.
     checking: usize,
+    /// The reconnects that cleared the catalog, which the revision reports
+    /// so a waiting request discovers the tools again.
+    generation: u64,
 }
 
 /// The last catalog check each chat started. The numbers increase across
@@ -206,6 +209,7 @@ impl Browsers {
                 let mut catalog = self.shared.catalog();
                 catalog.tools = None;
                 catalog.last_error = None;
+                catalog.generation += 1;
                 drop(catalog);
                 let browser = self.sessions.get(&session).cloned();
                 self.check(session, browser);
@@ -498,10 +502,12 @@ impl BrowserTools for SessionBrowser {
         })
     }
 
-    /// Lightpanda's catalog is fixed, so only whether it is enabled and
-    /// allowed matters.
+    /// Whether Lightpanda is enabled and allowed, and how many reconnects
+    /// cleared its catalog, which may then change.
     fn revision(&self) -> Option<u64> {
-        self.shared.enabled().then_some(0)
+        self.shared
+            .enabled()
+            .then(|| self.shared.catalog().generation)
     }
 }
 

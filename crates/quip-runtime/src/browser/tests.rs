@@ -397,10 +397,15 @@ async fn a_failed_check_stays_until_cleared_and_reconnect_closes_the_chats_brows
     let chat_profile = PathBuf::from(profile.trim());
     assert!(chat_profile.exists());
 
-    // Reconnect closes it and checks the catalog again.
+    // Reconnect closes it and checks the catalog again, which changes the
+    // revision a waiting request compares.
+    let revision = browser.revision();
+    assert!(revision.is_some());
     fixture.pool.act(session, &reconnect(Some(row.attempt)));
     let row = fixture.checked(session).await;
     assert_eq!((row.state, row.attempt), (McpConnectionState::Connected, 3));
+    assert_ne!(browser.revision(), revision);
+    assert!(browser.revision().is_some());
     timeout(Duration::from_secs(5), async {
         while chat_profile.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
