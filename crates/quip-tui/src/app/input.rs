@@ -294,10 +294,7 @@ impl App {
             KeyCode::Char('t') if control && !alt => {
                 self.thinking = !self.thinking;
                 self.transcript.set_visibility(self.thinking, self.tools);
-                if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths) {
-                    self.thinking_save
-                        .save(source.clone(), paths.clone(), !self.thinking);
-                }
+                self.save_hide_thinking(!self.thinking);
                 self.transcript.add_notice(
                     if self.thinking {
                         "Thinking blocks: visible".into()

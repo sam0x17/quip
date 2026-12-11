@@ -28,7 +28,6 @@ mod selection;
 mod service;
 mod settings;
 mod shell;
-mod thinking;
 mod transfer;
 mod tree;
 
@@ -333,13 +332,11 @@ pub(crate) async fn run(
     }
     app.finish_pi_settings(&actions).await;
     let size = terminal.terminal.size()?;
-    let finished = terminal.finish(
+    terminal.finish(
         size.width,
         size.height,
         app.exit_document(size.width, size.height),
-    );
-    app.thinking_save.finish().await;
-    finished
+    )
 }
 
 /// Sleep until `deadline`, or forever without one.
@@ -426,7 +423,6 @@ struct App {
     input: input::Input,
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
-    thinking_save: thinking::ThinkingSave,
     settings: Option<settings::Modal>,
     models: models::Controls,
     permissions: permissions::Permissions,
@@ -566,7 +562,6 @@ impl Default for App {
             input: input::Input::default(),
             paths: None,
             settings_source: None,
-            thinking_save: Default::default(),
             settings: None,
             models: models::Controls::default(),
             permissions: permissions::Permissions::default(),

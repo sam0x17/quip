@@ -1,6 +1,8 @@
 use super::super::tests::{attached, chat_model_update, key, model_state, sent_change};
 use super::*;
-use crate::settings::{Draft, Preferences as Saved, ReplaceFuture, SaveFuture, Session, Source};
+use crate::settings::{
+    Draft, PreferenceFuture, Preferences as Saved, ReplaceFuture, SaveFuture, Session, Source,
+};
 use crossterm::event::MouseEvent;
 use quip_runtime::RuntimePaths;
 use quip_types::ChatModelChange;
@@ -32,11 +34,16 @@ impl Session for Refusing {
     }
 }
 
-/// One replacing write: the key, the value it expected, the value it saves.
+/// One write: the key, the value it expected ([`ANY`] for a write over
+/// whatever is saved), the value it saves.
 type Recorded = (String, Option<String>, Option<String>);
 
-/// A settings source that records each replacing write and answers it once
-/// `lock` reads `true`, refusing the writes `refusals` lists in turn.
+/// What a write over whatever is saved, such as Ctrl+T's, records as the
+/// value it expected.
+const ANY: &str = "<any>";
+
+/// A settings source that records each write and answers it once `lock`
+/// reads `true`, refusing the writes `refusals` lists in turn.
 struct Host {
     preferences: Saved,
     hide_thinking: bool,
@@ -78,6 +85,29 @@ impl Source for Host {
             refusal.map_or(Ok(()), Err)
         })
     }
+
+    fn set_preference(
+        &self,
+        _paths: &RuntimePaths,
+        path: &str,
+        value: Option<&str>,
+    ) -> PreferenceFuture {
+        self.writes.lock().unwrap().push((
+            path.to_owned(),
+            Some(ANY.to_owned()),
+            value.map(str::to_owned),
+        ));
+        let refusal = self.refusals.lock().unwrap().pop_front();
+        let mut lock = self.lock.clone();
+        Box::pin(async move {
+            let _ = lock.wait_for(|released| *released).await;
+            match refusal {
+                None => Ok(()),
+                Some(PreferenceRefusal::Failed(reason)) => Err(reason),
+                Some(PreferenceRefusal::Changed) => Err("changed".into()),
+            }
+        })
+    }
 }
 
 impl Host {
@@ -88,6 +118,17 @@ impl Host {
 
 fn recorded(path: &str, expected: &str, value: &str) -> Recorded {
     (path.into(), Some(expected.into()), Some(value.into()))
+}
+
+/// Ctrl+T's write of `hide`, over whatever is saved.
+fn hide_thinking(hide: bool) -> Recorded {
+    recorded("appearance.hide_thinking", ANY, &hide.to_string())
+}
+
+/// Ctrl+T, with the list closed.
+fn toggle_thinking(app: &mut App, actions: &mpsc::Sender<Action>) {
+    assert!(app.pi_settings.panel.is_none());
+    assert!(!app.key(key(KeyCode::Char('t'), KeyModifiers::CONTROL), actions));
 }
 
 /// An attached app over `preferences` whose writes wait until the returned
@@ -1005,4 +1046,97 @@ fn step_one_without_models_says_how_to_get_one() {
     assert_eq!(rows(&mut app, 100)[6], expected);
     // Narrow rows leave the description out.
     assert_eq!(rows(&mut app, 40)[6], "→ No models available");
+}
+
+/// Ctrl+T saves only whether thinking is hidden, as Pi saves
+/// `hideThinkingBlock`, over whatever is saved, one write at a time and the
+/// newest choice last: a newer choice replaces the queued one.
+#[tokio::test]
+async fn ctrl_t_saves_only_whether_thinking_is_hidden_and_the_latest_choice_last() {
+    let (mut app, host, release) = with_host(Saved::default(), true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    for _ in 0..3 {
+        toggle_thinking(&mut app, &actions);
+    }
+    assert!(!app.thinking);
+    tokio::task::yield_now().await;
+    assert_eq!(host.writes(), [hide_thinking(true)]);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [hide_thinking(true)]);
+    assert!(!app.thinking);
+}
+
+/// A refused Ctrl+T write, such as without a settings file, which a
+/// preference write never creates, is silent and the choice still holds;
+/// later choices still save.
+#[tokio::test]
+async fn a_refused_ctrl_t_save_is_silent_and_the_choice_still_holds() {
+    let refusal = PreferenceRefusal::Failed("no settings file".into());
+    let (mut app, host, _) = with_host(Saved::default(), false, vec![refusal]);
+    let (actions, _) = mpsc::channel(4);
+    app.status = "before".into();
+    toggle_thinking(&mut app, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [hide_thinking(true)]);
+    assert!(!app.thinking);
+    assert_eq!(app.status, "before");
+    toggle_thinking(&mut app, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [hide_thinking(false)]);
+    assert!(app.thinking);
+}
+
+/// Ctrl+T and the list's **Hide thinking** row write on one queue, so their
+/// writes land in the order they were made and the file ends with what the
+/// terminal shows. Reopened while both wait, the list shows the newest.
+#[tokio::test]
+async fn ctrl_t_and_hide_thinking_write_in_the_order_they_were_made() {
+    let (mut app, host, release) = opened(true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    app.status = "before".into();
+    select(&mut app, Setting::HideThinking, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(!app.thinking);
+    press(&mut app, KeyCode::Esc, &actions);
+    toggle_thinking(&mut app, &actions);
+    assert!(app.thinking);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        host.writes(),
+        [recorded("appearance.hide_thinking", "false", "true")]
+    );
+    app.command("/pi-settings", &actions);
+    assert_eq!(value(&app, Setting::HideThinking), "false");
+    press(&mut app, KeyCode::Esc, &actions);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [hide_thinking(false)]);
+    assert!(app.thinking);
+    assert_eq!(app.status, "before");
+}
+
+/// A refused **Hide thinking** write restores the choice Ctrl+T made after
+/// it, and Ctrl+T's queued write still saves.
+#[tokio::test]
+async fn a_refused_hide_thinking_write_keeps_a_later_ctrl_t_choice() {
+    let (mut app, host, release) = opened(true, vec![PreferenceRefusal::Changed]);
+    let (actions, _) = mpsc::channel(4);
+    select(&mut app, Setting::HideThinking, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    toggle_thinking(&mut app, &actions);
+    toggle_thinking(&mut app, &actions);
+    assert!(!app.thinking);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("appearance.hide_thinking", "false", "true"),
+            hide_thinking(true),
+        ]
+    );
+    assert!(!app.thinking);
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
 }

@@ -704,6 +704,10 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 struct Write {
     target: Target,
     value: Option<String>,
+    /// Ctrl+T's save of whether thinking is hidden. As Pi's Ctrl+T does, it
+    /// writes over whatever is saved, and a failure is silent: the choice
+    /// still holds in this terminal.
+    quiet: bool,
 }
 
 struct Running {
@@ -712,7 +716,9 @@ struct Running {
 }
 
 /// The panel's saves, which outlive it: a change saves after the panel
-/// closes, and a failed save still restores the value it replaced.
+/// closes, and a failed save still restores the value it replaced. Ctrl+T
+/// saves on the same queue, so its writes and the panel's land in the order
+/// they were made, as Pi's settings writes share one queue.
 #[derive(Default)]
 struct Writes {
     /// One save at a time, so saves of one key land in order.
@@ -744,9 +750,33 @@ struct ChatLevel {
 impl Writes {
     fn change(&mut self, target: Target, previous: Option<String>, value: Option<String>) {
         self.restore.entry(target.clone()).or_insert(previous);
-        match self.queued.iter_mut().find(|write| write.target == target) {
-            Some(queued) => queued.value = value,
-            None => self.queued.push_back(Write { target, value }),
+        self.queue(Write {
+            target,
+            value,
+            quiet: false,
+        });
+    }
+
+    /// Ctrl+T's change, which holds whether or not it saves, so a later
+    /// change that is refused restores it.
+    fn change_quietly(&mut self, target: Target, value: Option<String>) {
+        self.restore.insert(target.clone(), value.clone());
+        self.queue(Write {
+            target,
+            value,
+            quiet: true,
+        });
+    }
+
+    /// Queues `write`, replacing a queued write of the same key.
+    fn queue(&mut self, write: Write) {
+        match self
+            .queued
+            .iter_mut()
+            .find(|queued| queued.target == write.target)
+        {
+            Some(queued) => *queued = write,
+            None => self.queued.push_back(write),
         }
     }
 
@@ -1035,6 +1065,22 @@ impl App {
         self.start_pi_write();
     }
 
+    /// Saves Ctrl+T's choice as `appearance.hide_thinking`, as Pi's Ctrl+T
+    /// saves `hideThinkingBlock`: only that key changes, on the queue the
+    /// list's saves use, so a Ctrl+T and a **Hide thinking** change land in
+    /// the order they were made, and the newest choice is saved last.
+    /// Without a settings file the write is refused and creates none, since
+    /// a new file would hold every default; the choice still holds here.
+    pub(super) fn save_hide_thinking(&mut self, hide: bool) {
+        if self.paths.is_none() || self.settings_source.is_none() {
+            return;
+        }
+        self.pi_settings
+            .writes
+            .change_quietly(Target::Setting(Setting::HideThinking), Some(flag(hide)));
+        self.start_pi_write();
+    }
+
     /// Whether something other than the list is open over the chat, which
     /// a layout switch would lose.
     fn overlay_open(&self) -> bool {
@@ -1120,6 +1166,13 @@ impl App {
         let expected = writes.saved.get(&write.target).cloned().flatten();
         let (sender, result) = oneshot::channel();
         match (self.paths.as_ref(), self.settings_source.as_deref()) {
+            (Some(paths), Some(source)) if write.quiet => {
+                let save =
+                    source.set_preference(paths, &write.target.path(), write.value.as_deref());
+                tokio::spawn(async move {
+                    let _ = sender.send(save.await.map_err(PreferenceRefusal::Failed));
+                });
+            }
             (Some(paths), Some(source)) => {
                 let save = source.replace_preference(
                     paths,
@@ -1178,7 +1231,8 @@ impl App {
     /// Ends the running save with its outcome and starts the next one. A
     /// refused save restores the value the key showed before its first
     /// unsaved change, in the panel and in this terminal, and the status
-    /// says why; a saved one says nothing, as Pi says nothing.
+    /// says why; a saved one says nothing, as Pi says nothing. A refused
+    /// save of Ctrl+T's choice says nothing either and restores nothing.
     fn pi_write_finished(
         &mut self,
         outcome: Result<(), PreferenceRefusal>,
@@ -1212,8 +1266,19 @@ impl App {
                     let _ = actions.try_send(Action::ReadChatModels(session.id));
                 }
             }
+            Err(_) if write.quiet => {
+                if !writes
+                    .outstanding()
+                    .any(|other| other.target == write.target)
+                {
+                    writes.restore.remove(&write.target);
+                }
+            }
             Err(refusal) => {
-                writes.queued.retain(|queued| queued.target != write.target);
+                // Ctrl+T's choice, made after this change, still saves.
+                writes
+                    .queued
+                    .retain(|queued| queued.quiet || queued.target != write.target);
                 let restore = writes
                     .restore
                     .remove(&write.target)

@@ -374,10 +374,12 @@ thinking blocks and expanding tool output, and how compact the transcript is.
 Thinking is hidden by default, as in Claude Code; Pi shows it. Ctrl-T and
 Ctrl-O toggle those views in the current client. Ctrl-T also saves its choice
 as the thinking default, as Pi saves `hideThinkingBlock`: only that field
-changes, the latest choice is saved last, and a failed save is silent. Without
-a settings file, Ctrl-T creates none, since a new file would hold every
-default; its choice holds for the current client. Ctrl-O is not saved, as in
-Pi.
+changes, the latest choice is saved last, and a failed save is silent. It
+saves on the same queue as `/pi-settings`, as Pi's settings writes share one,
+so a Ctrl-T and a **Hide thinking** change there land in the order they were
+made. Without a settings file, Ctrl-T creates none, since a new file would
+hold every default; its choice holds for the current client. Ctrl-O is not
+saved, as in Pi.
 
 The **Transcript** row chooses a preset: `compact`, the default, turns every
 collapse switch on and hides thinking, and `Pi 1.8` turns every switch off and
