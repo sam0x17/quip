@@ -76,6 +76,12 @@ impl ThemeController {
         self.run_override.as_deref()
     }
 
+    /// The saved theme setting the terminal applies: the one it started with, or the last one
+    /// chosen and saved in the settings panel. A hand edit of the file since then is not here.
+    pub(crate) fn setting(&self) -> Option<&str> {
+        self.setting.as_deref()
+    }
+
     /// The setting the settings panel previews, if any.
     pub(crate) fn previewing(&self) -> Option<&str> {
         self.preview.as_deref()

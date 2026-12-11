@@ -233,10 +233,13 @@ the automatic menu, and clicks and the mouse wheel in fullscreen; `j` and `k`
 do not move them. A chosen theme stays on screen while the panel is open and
 goes into the draft, and choosing `system` removes the setting. **Save and
 apply changes** applies it at once in this terminal; other terminals use it
-when they start. Discarding the draft returns to the saved theme. While the
-coming `--use-theme` flag selects another theme for the run, the row reads, for
-example, `Theme: dark (this run: light)`, and saving a theme chosen in the
-submenu, even the saved one, ends that override, as in Pi.
+when they start. Discarding the draft returns to the theme shown before. While
+this terminal shows another theme than the file names, because the coming
+`--use-theme` flag selects one for the run or the file was edited after the
+terminal started, the row reads, for example, `Theme: dark (this run: light)`.
+Opening the panel keeps the theme shown rather than previewing the file's, so
+it never undoes `--use-theme` or applies a hand edit by itself. Saving a theme chosen in the submenu, even the saved one, applies it
+and ends `--use-theme`, as in Pi.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,

@@ -57,8 +57,10 @@ pub(super) struct Themes {
     pub(super) names: Vec<String>,
     /// The terminal's appearance, which picks the theme of a `light/dark` pair.
     pub(super) terminal: Appearance,
-    /// This run's `--use-theme`, which the terminal shows over the saved theme until a theme is
-    /// saved.
+    /// The theme setting this run applies, `None` for `system`: `--use-theme`, else the saved
+    /// theme the terminal started with or last saved from this panel. It differs from the
+    /// file's theme while `--use-theme` names another or after a hand edit of the file, and
+    /// the terminal keeps showing it until a theme is chosen in the panel.
     pub(super) run_theme: Option<String>,
 }
 
@@ -226,7 +228,10 @@ impl Modal {
     }
 
     /// The theme setting the terminal shows while the panel is open: the Theme submenu's
-    /// highlight once it has moved, else a theme chosen in this panel and not saved yet.
+    /// highlight once it has moved, else a theme chosen in this panel and not saved yet. Until
+    /// then the terminal keeps the theme this run applies, even when the file names another,
+    /// so opening the panel neither undoes `--use-theme` nor applies a hand edit; the Theme
+    /// row notes the difference.
     pub(super) fn theme_preview(&self) -> Option<String> {
         if let Mode::Theme(menu) = &self.mode
             && let Some(preview) = menu.preview()
@@ -254,16 +259,18 @@ impl Modal {
             .unwrap_or(SYSTEM)
     }
 
-    /// `Theme: <setting>`, and ` (this run: <name>)` while `--use-theme` names another.
+    /// `Theme: <setting>`, and ` (this run: <name>)` while the terminal applies another
+    /// setting: `--use-theme`, or the theme it started with when the file was edited since.
     fn theme_label(&self) -> String {
         let setting = self.theme_setting();
         let mut label = format!("Theme: {}", safe_line(setting));
-        if let Some(run) = self
+        let run = self
             .themes
             .run_theme
             .as_deref()
-            .filter(|run| *run != setting)
-        {
+            .filter(|run| !run.is_empty())
+            .unwrap_or(SYSTEM);
+        if run != setting {
             label.push_str(&format!(" (this run: {})", safe_line(run)));
         }
         label

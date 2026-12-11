@@ -724,8 +724,8 @@ impl App {
         }
     }
 
-    /// The themes, terminal appearance and `--use-theme` that the settings panel's Appearance
-    /// page shows.
+    /// The themes, terminal appearance and theme setting in use that the settings panel's
+    /// Appearance page shows.
     fn settings_themes(&self) -> settings::Themes {
         settings::Themes {
             names: self
@@ -736,7 +736,11 @@ impl App {
                 .map(str::to_owned)
                 .collect(),
             terminal: self.theme.terminal_appearance(),
-            run_theme: self.theme.run_override().map(str::to_owned),
+            run_theme: self
+                .theme
+                .run_override()
+                .or(self.theme.setting())
+                .map(str::to_owned),
         }
     }
 

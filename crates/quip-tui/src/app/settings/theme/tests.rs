@@ -424,7 +424,8 @@ fn the_panel_previews_the_highlight_and_restores_the_theme_when_it_closes() {
         app.settings.as_ref().unwrap().mode,
         super::super::Mode::Appearance
     ));
-    // A chosen theme stays previewed on the page, and is the draft.
+    // A chosen theme stays previewed on the page, and is the draft; until it is saved the
+    // row notes the theme this run returns to.
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
@@ -436,7 +437,7 @@ fn the_panel_previews_the_highlight_and_restores_the_theme_when_it_closes() {
     assert!(
         appearance_rows(&mut app)
             .iter()
-            .any(|row| row == " ▸ Theme         mint")
+            .any(|row| row == " ▸ Theme         mint (this run: dark)")
     );
     // Discarding the draft ends the preview.
     press(&mut app, KeyCode::Esc);
@@ -475,6 +476,50 @@ fn choosing_system_clears_the_setting_and_the_run_theme_is_noted() {
             .iter()
             .any(|row| row == " ▸ Theme         light")
     );
+    let (_root, mut app) = chat(None, None, false);
+    assert!(
+        appearance_rows(&mut app)
+            .iter()
+            .any(|row| row == " ▸ Theme         system")
+    );
+}
+
+#[test]
+fn opening_the_panel_keeps_the_theme_this_run_shows_and_notes_a_hand_edit() {
+    // `--use-theme` stays on screen while the panel shows the saved theme.
+    let (_root, mut app) = chat(Some("dark"), Some("light"), false);
+    assert!(!app.sync_theme_preview());
+    assert_eq!(app.theme.previewing(), None);
+    assert_eq!(accent(), accent_of("light"));
+    // A theme edited by hand after the terminal started is the draft, and the row names the
+    // theme the terminal still shows, which stays on screen until a theme is chosen.
+    for (started, edited, row) in [
+        (
+            Some("dark"),
+            Some("light"),
+            " ▸ Theme         light (this run: dark)",
+        ),
+        (
+            None,
+            Some("mint"),
+            " ▸ Theme         mint (this run: system)",
+        ),
+        (
+            Some("mint"),
+            None,
+            " ▸ Theme         system (this run: mint)",
+        ),
+    ] {
+        let (_root, mut app) = chat(started, None, false);
+        let before = accent();
+        let modal = app.settings.as_mut().unwrap();
+        modal.draft.appearance.theme = edited.map(str::to_owned);
+        modal.original = modal.draft.clone();
+        let rows = appearance_rows(&mut app);
+        assert!(rows.iter().any(|shown| shown == row), "{rows:?}");
+        assert!(!app.sync_theme_preview());
+        assert_eq!(accent(), before);
+    }
 }
 
 /// More presses than any page or theme list here has rows.
@@ -532,6 +577,8 @@ async fn a_saved_choice_applies_at_once_and_ends_the_run_theme() {
     assert_eq!(app.theme.run_override(), None);
     assert_eq!(app.theme.active(), "mint");
     assert_eq!(accent(), MINT);
+    // The panel opens next with no note, the saved theme being the one this run shows.
+    assert_eq!(app.settings_themes().run_theme.as_deref(), Some("mint"));
 }
 
 #[tokio::test]
