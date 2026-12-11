@@ -2715,12 +2715,13 @@ under `/tmp` whose path holds a space, binds the copy with `daemon::adopt`,
 starts the fake backend and runs `quip daemon run` against it in its own
 process group. The daemon gets a private config and home directory, and an
 environment of only `PATH`, `SHELL` and `HOME`. One smoke daemon runs without
-`HOME`. A case that runs turns (the streaming keystroke cases and
-`rss.idle_after_activity`) lengthens the target chat and pushes its tail
-marker out of view, so the case after it starts on a new copy and daemon
-(`Group::benches`), and every case sees the fixture as it was built.
+`HOME`. A case that runs turns (the streaming keystroke cases,
+`rss.idle_after_activity` and `mail.wake_claim`) lengthens the target chat,
+pushing its tail marker out of view, or adds chats, so the case after it
+starts on a new copy and daemon (`Group::benches`), and every case sees the
+fixture as it was built.
 
-Each case runs `quip` on a new 120x40 pseudo-terminal with
+Each terminal case runs `quip` on a new 120x40 pseudo-terminal with
 `TERM=xterm-256color`, through `quip-perf __pty-exec`, the same trampoline as
 `quip-pty-exec`. It waits for predicates on the screen (`screen`):
 
@@ -2740,6 +2741,17 @@ that `quip` exited successfully and left line editing and echo as it found
 them. Streaming cases send a turn whose scripted answer lasts as long as the
 keys need, and wait after detaching until the daemon completes it.
 
+`mail.wake_claim` (`scenarios::mail`) is the one case without a terminal.
+Over the socket it creates a root chat with the target's captured
+environment and spawns a coordinated child, which the fake backend's short
+answers finish. Each sample sends the child an update from the user and runs
+from the daemon's reply, which must report the `wake` decision, to the first
+`GetActiveRun` reply that shows the child's run, polled about every
+millisecond on a connection opened before the send; the case then waits
+until no run has been active for 500 ms. It is informational and reports
+agent-comms §1.4's 200 ms bound beside it, with the send's round trip as
+`send_ms`.
+
 Every case also reports `check.<case>`, the count of:
 
 - predicates that timed out;
@@ -2747,6 +2759,7 @@ Every case also reports `check.<case>`, the count of:
 - clients that exited badly;
 - turns that did not complete;
 - backend problems;
+- mail that was not set to wake its recipient (`mail.wake_claim`);
 - output during an idle window. The client marks no frames until PF10, and
   every draw writes the cursor's state, so the terminal's output
   (`output_chunks` and `output_bytes` beside each `rss.*` result) is the

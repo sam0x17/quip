@@ -208,6 +208,16 @@ impl Bench {
         self.fixture.project()
     }
 
+    /// A new connection to the daemon, for [`block_on`](Self::block_on).
+    pub fn connect(&self) -> Result<Client, Error> {
+        self.block_on(async { Ok(Client::connect(&self.paths).await?) })
+    }
+
+    /// Runs `future` on the bench's runtime, as its requests run.
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
     /// Sends one request on a connection of its own.
     pub fn request(&self, action: ClientAction) -> Result<ServerResult, Error> {
         self.runtime.block_on(async {

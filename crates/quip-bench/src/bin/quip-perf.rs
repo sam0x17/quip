@@ -65,19 +65,21 @@ Usage: quip-perf smoke --quip-bin <PATH> [OPTIONS]
 Runs CI's smoke scenarios (performance design 4.13) against <PATH>, a quip
 binary built on its own (cargo build -p quip-cli --locked): attach on tail
 (direct and regular mode), 50 idle and 20 streaming keystrokes, a 5 s idle
-footprint sample, quip continue on a 20-session host whose daemon has no
-HOME, and 3 picker opens on a 200-session host. Every scenario runs the real
-daemon on a copy of a synthetic fixture, against a fake model backend, under
-a 120x40 pseudo-terminal. Then a traced pass runs the daemon and a terminal
-with QUIP_PERF_TRACE on tail and small: an attach, a 5 s idle window, 20
-keys, and on tail 20 more while a turn streams, whose daemon spans give the
-timing breakdown. Timings and footprints are recorded, not gated; predicate
-timeouts, terminals left changed, failed exits, turns that do not complete,
-incomplete traces, frames while idle, attach requests that grow with the
-history (B4i) and a turn trace without every span kind fail their check. A quip
-binary that changes during the run stops it with exit status 1 and a failed
-check.quip_binary. Writes <OUT>/<report id>/ with report.json, report.md,
-per-sample files, failing screens, the daemon's log and the trace files.
+footprint sample and 3 wakes of a coordinated child by user mail, quip
+continue on a 20-session host whose daemon has no HOME, and 3 picker opens
+on a 200-session host. Every scenario runs the real daemon on a copy of a
+synthetic fixture, against a fake model backend, and all but the mail wakes
+under a 120x40 pseudo-terminal. Then a traced pass runs the daemon and a
+terminal with QUIP_PERF_TRACE on tail and small: an attach, a 5 s idle
+window, 20 keys, and on tail 20 more while a turn streams, whose daemon spans
+give the timing breakdown. Timings and footprints are recorded, not gated;
+predicate timeouts, terminals left changed, failed exits, turns that do not
+complete, mail that does not wake its recipient, incomplete traces, frames
+while idle, attach requests that grow with the history (B4i) and a turn
+trace without every span kind fail their check. A quip binary that changes
+during the run stops it with exit status 1 and a failed check.quip_binary.
+Writes <OUT>/<report id>/ with report.json, report.md, per-sample files,
+failing screens, the daemon's log and the trace files.
 
 Options:
       --quip-bin <PATH>          The quip binary to measure
@@ -102,10 +104,11 @@ Usage: quip-perf run --mode <MODE> --quip-bin <PATH> [OPTIONS]
 
 Runs the terminal scenarios of <MODE> against <PATH>. full measures every
 attach (B1), keystroke (B2) and idle (B3) scenario on long, a 20-session host
-and host-heavy, with 40x12 variants that are only reported, then a traced
-pass on medium, long and xl for frame times (B2f), idle frames, attach
-requests (B4i) and the timing breakdown of a turn on long, with its residual
-and request agreement; build quip with cargo build --release --locked -p
+and host-heavy, with 40x12 variants and 30 wakes of a coordinated child by
+user mail on long that are only reported, then a traced pass on medium, long
+and xl for frame times (B2f), idle frames and attach requests (B4i), and on
+long-active for the timing breakdown of a turn, with its residual and
+request agreement; build quip with cargo build --release --locked -p
 quip-cli.
 A full run checks the host's qualification before and during each scenario
 and compares the results with the profile's baseline. Either mode refuses

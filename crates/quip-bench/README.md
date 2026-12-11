@@ -459,7 +459,7 @@ on `/usr/bin/true` (`pty.exec_calibration`). Before each run of cases and
 each case, the measured binary must still hash as it did at the start, or
 the run stops (`check.quip_binary`).
 
-There are three kinds of case:
+There are four kinds of case:
 
 - `attach` spawns `quip resume <ID>`, `quip continue` or `quip resume`, or
   switches with `/resume <ID>` inside the terminal, and detaches after every
@@ -473,12 +473,19 @@ There are three kinds of case:
   turns and opens and closes the picker, `/tree` and `/session`. The
   terminal's output during the window (`output_chunks`, `output_bytes`) is
   the redraw measure until the client marks its frames, and must be none.
+- `mail` (`mail.wake_claim`) uses no terminal. It creates a root chat over
+  the socket and spawns a coordinated child of it, which the fake backend's
+  short answers finish. Each cycle then sends the child an update from the
+  user and times from the daemon's reply to the first `GetActiveRun` that
+  shows the run it woke, polled about every millisecond, and waits for every
+  run to end. The result is informational, reported beside agent-comms
+  §1.4's 200 ms bound, with the `AgentCommand` round trip as `send_ms`.
 
 Problems such as timeouts, unrestored terminals, failed exits, unfinished
-turns and output in an idle window are counted in `check.<case>`. A wait
-that ends because the client exited reports its exit status. With
-`--keep-screens`, the screens of passing samples are saved as well as those
-of failures.
+turns, output in an idle window and mail that was not set to wake its
+recipient are counted in `check.<case>`. A wait that ends because the client
+exited reports its exit status. With `--keep-screens`, the screens of
+passing samples are saved as well as those of failures.
 
 ## Traced pass (`trace_read`, `scenarios::traced`)
 

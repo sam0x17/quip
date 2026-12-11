@@ -1,14 +1,16 @@
 //! The terminal scenarios of `quip-perf smoke` and `quip-perf run`
-//! (performance design 4.6.3, 4.6.4 and 4.13): attach (B1), keystrokes (B2)
-//! and the idle footprint and CPU (B3, B3a, B3c).
+//! (performance design 4.6.3, 4.6.4, 4.9 and 4.13): attach (B1), keystrokes
+//! (B2), the idle footprint and CPU (B3, B3a, B3c) and agent mail's wake
+//! (`mail.wake_claim`).
 //!
 //! A [`Plan`] lists [`Case`]s by fixture. Cases run on a [`Bench`]: a copy of
 //! the fixture's state, the fake backend and the real `quip` daemon. A case
 //! that runs turns changes its copy, so the next case gets a new one
-//! ([`Group::benches`]). Every case starts `quip` on a new pseudo-terminal
-//! and waits for screen predicates ([`crate::screen`]). Latencies run from
-//! just before the harness acts (a spawn or a write) to the arrival of the
-//! output after which the predicate held.
+//! ([`Group::benches`]). Every terminal case starts `quip` on a new
+//! pseudo-terminal and waits for screen predicates ([`crate::screen`]).
+//! Latencies run from just before the harness acts (a spawn or a write) to
+//! the arrival of the output after which the predicate held. The mail case
+//! talks to the daemon's socket instead (`mail.rs`).
 //!
 //! Besides its measurements each case reports a `check.<case>` count: the
 //! predicates that timed out, terminals that were not restored, clients that
@@ -19,10 +21,12 @@ mod attach;
 mod bench;
 mod idle;
 mod keys;
+mod mail;
 mod timing;
 mod traced;
 
 pub use bench::{Bench, BenchOptions, TuiMode, file_label, log_tail};
+pub use mail::WAKE_CLAIM_BOUND_MS;
 pub use traced::Traced;
 
 use crate::{
@@ -84,6 +88,9 @@ pub enum Kind {
     IdleFresh,
     /// The same after turns, the picker, the tree and `/session` (B3a).
     IdleAfterActivity,
+    /// From user mail's acceptance to the claim of the run it starts for
+    /// its finished recipient, a coordinated child of a new chat.
+    WakeClaim,
 }
 
 impl Kind {
@@ -92,7 +99,9 @@ impl Kind {
     pub fn runs_turns(self) -> bool {
         matches!(
             self,
-            Kind::Keys(Keys::StreamingText | Keys::StreamingTools) | Kind::IdleAfterActivity
+            Kind::Keys(Keys::StreamingText | Keys::StreamingTools)
+                | Kind::IdleAfterActivity
+                | Kind::WakeClaim
         )
     }
 }
@@ -152,12 +161,14 @@ impl Case {
         self
     }
 
-    /// The budget its measurement is judged against.
+    /// The budget its measurement is judged against, or the bound an
+    /// informational one is reported beside (`mail`).
     pub fn budget(&self) -> Option<f64> {
         match self.id.split('.').next() {
             Some("attach") => Some(ATTACH_BUDGET_MS),
             Some("keystroke") => Some(KEYSTROKE_BUDGET_MS),
             Some("rss") => Some(IDLE_BUDGET_MIB),
+            Some("mail") => Some(WAKE_CLAIM_BOUND_MS),
             _ => None,
         }
     }
@@ -201,9 +212,9 @@ pub struct Plan {
 
 impl Plan {
     /// CI's smoke run (design 4.13): `tail` with 5 attaches, 50 idle and 20
-    /// streaming keystrokes and a 5 s idle sample; `quip continue` on a
-    /// 20-session host whose daemon has no `HOME`; 3 picker opens on a
-    /// 200-session host.
+    /// streaming keystrokes, a 5 s idle sample and 3 mail wakes; `quip
+    /// continue` on a 20-session host whose daemon has no `HOME`; 3 picker
+    /// opens on a 200-session host.
     pub fn smoke() -> Self {
         Self {
             groups: vec![
@@ -221,6 +232,7 @@ impl Plan {
                             0,
                             20,
                         ),
+                        Case::new("mail.wake_claim", Kind::WakeClaim, 1, 3),
                     ],
                 },
                 Group {
@@ -239,8 +251,8 @@ impl Plan {
     }
 
     /// The full local run (design 3 and 4.6): every budget scenario on
-    /// `long`, a 20-session host and `host-heavy`, plus 40x12 variants that
-    /// are only reported.
+    /// `long`, a 20-session host and `host-heavy`, plus 40x12 variants and
+    /// mail wakes on `long` that are only reported.
     pub fn full() -> Self {
         let keys = |id: &str, keys: Keys, samples| Case::new(id, Kind::Keys(keys), 0, samples);
         Self {
@@ -269,6 +281,7 @@ impl Plan {
                         )
                         .regular(),
                         Case::new("rss.idle_after_activity", Kind::IdleAfterActivity, 0, 30),
+                        Case::new("mail.wake_claim", Kind::WakeClaim, 3, 30),
                     ],
                 },
                 Group {
@@ -843,6 +856,7 @@ fn run_case(bench: &Bench, case: &Case, recorder: &Recorder, report: &mut Report
         | Kind::InTuiSwitch => attach::run(bench, case, recorder),
         Kind::Keys(keys) => keys::run(bench, case, keys, recorder),
         Kind::IdleFresh | Kind::IdleAfterActivity => idle::run(bench, case, recorder, report),
+        Kind::WakeClaim => mail::run(bench, case, recorder),
     };
     if let Some(sampler) = sampler {
         let conditions = sampler.stop();
@@ -919,6 +933,7 @@ mod tests {
                 "attach.resume_regular",
                 "keystroke.idle_full_window",
                 "keystroke.streaming_text",
+                "mail.wake_claim",
                 "attach.continue",
                 "attach.picker_open",
             ]
@@ -929,6 +944,12 @@ mod tests {
             let class = MetricClass::of(&case.id);
             match case.id.split('.').next() {
                 Some("narrow") => assert_eq!(class, MetricClass::Informational, "{}", case.id),
+                // Reported beside agent-comms' bound, not gated.
+                Some("mail") => {
+                    assert_eq!(class, MetricClass::Informational, "{}", case.id);
+                    assert_eq!(case.budget(), Some(WAKE_CLAIM_BOUND_MS));
+                    continue;
+                }
                 _ => assert_eq!(class, MetricClass::Budget, "{}", case.id),
             }
             assert_eq!(case.budget().is_some(), class == MetricClass::Budget);
@@ -944,6 +965,7 @@ mod tests {
             "keystroke.streaming_tools",
             "keystroke.regular_mode_streaming_tools",
             "rss.idle_after_activity",
+            "mail.wake_claim",
         ] {
             assert!(full.cases().any(|case| case.id == id), "{id}");
         }
@@ -1029,16 +1051,22 @@ mod tests {
         }
         let full = Plan::full();
         let long: Vec<Vec<&str>> = full.groups[0].benches().into_iter().map(ids).collect();
-        assert_eq!(long.len(), 4, "{long:?}");
+        assert_eq!(long.len(), 5, "{long:?}");
         assert_eq!(long[0].first(), Some(&"rss.idle_fresh"));
         assert_eq!(long[0].last(), Some(&"keystroke.streaming_text"));
         assert_eq!(long[1], ["keystroke.streaming_tools"]);
         assert_eq!(long[2], ["keystroke.regular_mode_streaming_tools"]);
         assert_eq!(long[3], ["rss.idle_after_activity"]);
-        // Smoke's streaming case is its fixture's last.
+        assert_eq!(long[4], ["mail.wake_claim"]);
+        // Smoke's streaming case ends its fixture's terminal cases; the mail
+        // case gets a bench of its own after it.
+        let smoke = Plan::smoke();
+        let tail: Vec<Vec<&str>> = smoke.groups[0].benches().into_iter().map(ids).collect();
+        assert_eq!(tail.len(), 2, "{tail:?}");
+        assert_eq!(tail[0].last(), Some(&"keystroke.streaming_text"));
+        assert_eq!(tail[1], ["mail.wake_claim"]);
         assert!(
-            Plan::smoke()
-                .groups
+            smoke.groups[1..]
                 .iter()
                 .all(|group| group.benches().len() == 1)
         );
@@ -1055,6 +1083,7 @@ mod tests {
             (Kind::Keys(Keys::StreamingText), true),
             (Kind::Keys(Keys::StreamingTools), true),
             (Kind::IdleAfterActivity, true),
+            (Kind::WakeClaim, true),
             (Kind::IdleFresh, false),
             (Kind::Keys(Keys::LargeDraft), false),
             (Kind::InTuiSwitch, false),

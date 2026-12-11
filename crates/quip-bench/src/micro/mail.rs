@@ -5,7 +5,8 @@
 //! `daemon_send_rtt` sends it over the socket as `Execute`: a coordinated
 //! agent's `AgentCommand::Send` needs a model endpoint, wakes the recipient
 //! into a model turn, and stops at 256 unread messages, so its round trip is
-//! measured with the turns it starts (`mail.wake_claim`, later).
+//! measured with the turns it starts, by the `mail.wake_claim` scenario
+//! (`scenarios::mail`).
 
 use super::{Case, Context, Throughput, current_thread, ipc, timed, timed_async};
 use crate::{Error, synth::Profile};

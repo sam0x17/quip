@@ -204,6 +204,27 @@ reports these checks as `check.<case>`, the number of predicates that timed
 out, terminals not restored, bad exits, unfinished turns and backend
 problems.
 
+**Mail wake.** `mail.wake_claim` measures from agent mail's acceptance to
+the claim of the run it starts for its recipient (design 4.9), and is
+reported beside agent-comms §1.4's bound for an idle or finished recipient
+of user mail, 200 ms, without being gated. It needs no terminal: on its own
+copy of the fixture it creates a root chat in the fixture's project
+directory, with the target chat's captured environment, and spawns a
+coordinated child of it with the research workspace over the socket, as
+`/agents` does. The fake backend answers every model request with a short
+final message, so the child's first turn completes and the child finishes.
+Once no run has been active for 500 ms, each cycle sends the child an update
+from the user (`AgentCommand` with `Send`). t0 is the daemon's reply, which
+it sends after committing the mail and which must report the `wake`
+decision; t1 is the first reply to `GetActiveRun` that shows the child's new
+run, polled about every millisecond on a connection opened before the send.
+User mail is exempt from the spacing between mail-started turns and nothing
+else runs, so the time is the claim with an empty queue. The cycle then
+waits for the run to complete and for every run to end. `send_ms` beside the
+result is the `AgentCommand` round trip. A claim that takes more than 10 s
+is a timeout; a decision other than `wake`, an answer run that does not
+complete and backend problems count in `check.mail.wake_claim`.
+
 **Tracing.** Gated passes run with tracing off. Frame causes, IPC and the
 timing breakdown come from a separate traced pass. A `quip` process that
 starts with `QUIP_PERF_TRACE` naming an absolute directory writes
@@ -359,7 +380,7 @@ built with `cargo build -p quip-cli --locked`:
 
 | Fixture | Cases |
 | --- | --- |
-| `tail` | `rss.idle_fresh` (5 s), `attach.resume_direct` (5), `attach.resume_regular` (2), `keystroke.idle_full_window` (50), `keystroke.streaming_text` (20) |
+| `tail` | `rss.idle_fresh` (5 s), `attach.resume_direct` (5), `attach.resume_regular` (2), `keystroke.idle_full_window` (50), `keystroke.streaming_text` (20), `mail.wake_claim` (3, informational) |
 | `host@20`, daemon without `HOME` | `attach.continue` (3) |
 | `host@200` | `attach.picker_open` (3) |
 
@@ -367,18 +388,18 @@ built with `cargo build -p quip-cli --locked`:
 
 | Fixture | Cases |
 | --- | --- |
-| `long` | `rss.idle_fresh` (30 s); `attach.resume_direct`, `attach.resume_regular` (30 each); `keystroke.idle_full_window`, `keystroke.idle_burst` (500 each); `keystroke.large_draft` (200, after a 1 MiB paste); `keystroke.transcript_search` (100); `keystroke.regular_mode_idle_full_window` (300); `narrow.attach.resume_direct` (30) and `narrow.keystroke.idle_full_window` (100) at 40x12, informational; `keystroke.streaming_text`, `keystroke.streaming_tools`, `keystroke.regular_mode_streaming_tools` (300 each); `rss.idle_after_activity` (30 s) |
+| `long` | `rss.idle_fresh` (30 s); `attach.resume_direct`, `attach.resume_regular` (30 each); `keystroke.idle_full_window`, `keystroke.idle_burst` (500 each); `keystroke.large_draft` (200, after a 1 MiB paste); `keystroke.transcript_search` (100); `keystroke.regular_mode_idle_full_window` (300); `narrow.attach.resume_direct` (30) and `narrow.keystroke.idle_full_window` (100) at 40x12, informational; `keystroke.streaming_text`, `keystroke.streaming_tools`, `keystroke.regular_mode_streaming_tools` (300 each); `rss.idle_after_activity` (30 s); `mail.wake_claim` (30, informational) |
 | `host@20` | `attach.continue`, `attach.in_tui_switch` (30 each) |
 | `host-heavy` | `attach.continue_deep`, `attach.picker_open`, `attach.picker_select` (30 each); `keystroke.picker_search` (100) |
 
 Both then run the traced pass (see Tracing under Methodology): smoke on
 `tail` and `small`, full mode on `medium`, `long` and `xl`.
 
-Full-mode attach cases start with three untimed warm-ups; the narrow case and
-smoke's attach cases start with one. Cases run in the order listed. A case
-that runs turns (the streaming keystroke cases and `rss.idle_after_activity`)
-is the last on its copy of the fixture: the next case gets a new copy and
-daemon. Each `rss.*` case also reports `cpu.idle`. Every run also reports
+Full-mode attach and mail cases start with three untimed warm-ups; the
+narrow case and smoke's attach and mail cases start with one. Cases run in
+the order listed. A case that runs turns (the streaming keystroke cases,
+`rss.idle_after_activity` and `mail.wake_claim`) is the last on its copy of
+the fixture: the next case gets a new copy and daemon. Each `rss.*` case also reports `cpu.idle`. Every run also reports
 `pty.exec_calibration`, informational: the time from spawning
 `quip-perf __pty-exec /usr/bin/true` on a pseudo-terminal to its exit (5
 spawns after one untimed). Every attach's t0 includes the trampoline's
@@ -516,10 +537,11 @@ Not yet measured: `GetSession` p95 under `poll_load`, which is a latency
 percentile inside a run rather than a criterion time and comes with the
 scenario runner; `poll_load` while a turn streams, which needs a daemon with
 an executor and the fake backend; `preview_append_tail`, whose code is
-private to the executor; `check_record` counter overhead, which comes with
-the counter; and the `AgentCommand` send of a coordinated agent, which wakes
-its recipient into a model turn and is measured with the turn it starts
-(`mail.wake_claim`, once agent-comms lands).
+private to the executor; and `check_record` counter overhead, which comes
+with the counter. The `AgentCommand` send of a coordinated agent wakes its
+recipient into a model turn, so it is measured with the turn it starts, in
+the `mail.wake_claim` scenario (see Mail wake under Methodology), which
+reports its round trip as `send_ms`.
 
 Fixtures that turn scenarios run on (`tail`, `small`, `long`, `long-active`,
 `active@N`) pass an admission check when they are built: the daemon's
