@@ -4107,24 +4107,28 @@ A coordinated agent whose turn is refused like this pauses instead of failing.
 Its pause cause is `environment`, which ranks with Quip's own and never
 replaces a pause by the user or the parent, and its reason names the problem,
 such as `working directory missing: /path` or `environment snapshot missing`,
-never a variable or value. Its parent gets one status message that names the
-problem and the fix and says that the agent resumes on its own. The fix is
+never a variable or value. An agent that a paused chat above it left paused
+pauses this way too when that chat resumes and its own chat cannot run. Its
+parent gets one status message that names the problem and the fix and says
+that the agent resumes on its own. The fix is
 `quip session refresh-env CHAT_ID --cwd DIR` for a missing directory and
 `quip session refresh-env CHAT_ID` for a snapshot. The message also names the
 root chat's fix when it would reach the agent: a directory chosen in the root
 chat when the agent shares the root's stored directory and the root's
 directory is the missing one, and `/env refresh` in the root chat when the
-agent shares the root's snapshot. Neither reaches a worktree or a snapshot of the agent's own.
-The message wakes the parent, and a problem that changes sends one more. Mail
-to the paused agent waits for it, as the sender's result says, and starts no
-answering turn. A refresh or override that fixes the agent's chat resumes it,
-as does the daemon's check when it starts and every 30 seconds while one stays
-paused, so a worktree restored by hand resumes it too. It is pending again,
-reads at its next turn that its pause ended, and its parent hears nothing
-more; under a paused chat it stays paused with that chat. A root chat that
-mail woke while its directory or snapshot cannot be used keeps the wake and
-takes it after the fix. The daemon reports such a root once on its standard
-error, by chat ID and problem kind.
+agent shares the root's snapshot. Neither reaches a worktree or a snapshot of
+the agent's own. The message wakes the parent, and a problem that changes
+sends one more. Mail to the paused agent waits for it, as the sender's result
+says, and starts no answering turn. A refresh or override that fixes the
+agent's chat resumes it, as does the daemon's check when it starts and every
+30 seconds while one stays paused, so a worktree restored by hand resumes it
+too. The check looks at the snapshot file and the directory first, and reads
+the snapshot only once both exist. The resumed agent is pending again, reads
+at its next turn that its pause ended, and its parent hears nothing more;
+under a paused chat it stays paused with that chat. A root chat that mail woke
+while its directory or snapshot cannot be used keeps the wake and takes it
+after the fix. The daemon reports such a root once on its standard error, by
+chat ID and problem kind.
 
 ```sh
 quip session refresh-env CHAT_ID --dry-run       # names that would change
