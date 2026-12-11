@@ -1,0 +1,392 @@
+//! Expected strings and order come from Pi 1.8.0's `handleReloadCommand`
+//! (`interactive-mode.js:5614-5687`).
+
+use super::*;
+use crate::{
+    app::tests::{attached, key, running},
+    network::Update,
+    settings::{Applied, Draft, SaveFuture, Session, Snapshot},
+};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
+use quip_types::{PromptTemplateInfo, ResourceInventory, RunState, TokenUsage, TurnPreview};
+use std::time::Duration;
+
+const REASON: &str = "MCP servers were not restarted because a turn is running. Run /reload again after it finishes.";
+
+fn text(lines: &[Line<'_>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+/// The screen at 100 columns and 40 rows.
+fn screen(app: &mut App) -> Vec<String> {
+    text(&app.inline_document(100, 40))
+}
+
+/// A settings host whose saved appearance hides thinking.
+struct Host;
+
+impl Source for Host {
+    fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+        Ok(Snapshot {
+            draft: Draft {
+                appearance: Appearance {
+                    hide_thinking: true,
+                    expand_tool_output: false,
+                },
+                ..Draft::default()
+            },
+            models: Vec::new(),
+            max_instances: None,
+            session: Arc::new(Saves),
+        })
+    }
+}
+
+struct Saves;
+
+impl Session for Saves {
+    fn validate(&self, _draft: &Draft) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn save(self: Arc<Self>, _draft: Option<Draft>) -> SaveFuture {
+        Box::pin(async {
+            Ok(Applied {
+                message: "Settings saved. New turns use them.".into(),
+                profile: None,
+            })
+        })
+    }
+}
+
+fn hosted() -> (App, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = attached();
+    app.paths =
+        Some(RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap());
+    app.settings_source = Some(Arc::new(Host) as Arc<dyn Source>);
+    (app, root)
+}
+
+fn enter(app: &mut App, text: &str, actions: &mpsc::Sender<Action>) -> bool {
+    app.editor.set_text(text).unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), actions)
+}
+
+/// Polls the reload as the UI tick does until it finished.
+async fn finished(app: &mut App, actions: &mpsc::Sender<Action>) {
+    for _ in 0..500 {
+        if app.poll_reload(actions) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the reload did not finish");
+}
+
+fn reloaded(inventory: ResourceInventory, mcp: McpReload) -> Result<ResourceReload, String> {
+    Ok(ResourceReload { inventory, mcp })
+}
+
+#[test]
+fn reload_waits_for_a_streaming_response_and_for_compaction() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.run = Some(running(&app));
+    assert!(!enter(&mut app, "/reload", &tx));
+    let mut preview = TurnPreview {
+        lease: app.run.as_ref().unwrap().lease(),
+        stream_id: "stream".into(),
+        revision: 1,
+        phase: TurnPhase::Compacting,
+        text: String::new(),
+        thinking: String::new(),
+        tools: Vec::new(),
+        usage: TokenUsage::default(),
+        truncated: false,
+    };
+    app.update(Update::Preview(preview.clone()));
+    assert!(!enter(&mut app, "/reload", &tx));
+    preview.phase = TurnPhase::Generating;
+    app.update(Update::Preview(preview));
+    // A manual compaction waits for its receipt; Pi still answers.
+    app.run.as_mut().unwrap().state = RunState::Completed;
+    assert!(!app.command("/compact", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Compact(_))));
+    assert!(!enter(&mut app, "/reload", &tx));
+    let rows = screen(&mut app);
+    let warnings: Vec<_> = rows
+        .iter()
+        .filter(|row| row.starts_with(" Warning: "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            " Warning: Wait for the current response to finish before reloading.",
+            " Warning: Wait for compaction to finish before reloading.",
+            " Warning: Wait for compaction to finish before reloading.",
+        ]
+    );
+    // Nothing reloads, and the editor clears as Pi's does.
+    assert!(rx.try_recv().is_err());
+    assert!(app.reload.is_none());
+    assert!(app.editor.is_empty());
+}
+
+#[test]
+fn the_reload_box_takes_the_editors_place_and_every_key_but_a_double_ctrl_c() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    assert!(app.open_mcp("", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::McpPanel { .. })));
+    app.status = "Attached.".into();
+    // The manager takes the editor's keys, so the reload comes from
+    // elsewhere, as Pi's extensions can start one.
+    app.editor.set_text("draft").unwrap();
+    assert!(!app.command("/reload", &tx));
+    app.editor.take();
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
+    // Pi's `resetExtensionUI` closes the manager.
+    assert!(!app.mcp.is_open());
+    assert!(app.status.is_empty());
+    let rows = screen(&mut app);
+    let rule = "─".repeat(100);
+    assert_eq!(
+        rows[rows.len() - 8..rows.len() - 2],
+        [
+            "".to_owned(),
+            rule.clone(),
+            "".to_owned(),
+            " Reloading keybindings, extensions, skills, prompts, themes, and context files..."
+                .to_owned(),
+            "".to_owned(),
+            rule,
+        ]
+    );
+    // At 40 columns the text wraps inside its padding.
+    let narrow = text(&app.inline_document(40, 30));
+    assert_eq!(
+        narrow[narrow.len() - 9..narrow.len() - 2],
+        [
+            "─".repeat(40),
+            "".into(),
+            " Reloading keybindings, extensions,".into(),
+            " skills, prompts, themes, and context".into(),
+            " files...".into(),
+            "".into(),
+            "─".repeat(40),
+        ]
+    );
+    let tools = app.tools;
+    for event in [
+        key(KeyCode::Char('x'), KeyModifiers::NONE),
+        key(KeyCode::Enter, KeyModifiers::NONE),
+        key(KeyCode::Esc, KeyModifiers::NONE),
+        key(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('/'), KeyModifiers::NONE),
+    ] {
+        assert!(!app.key(event, &tx));
+    }
+    assert_eq!(app.event(Event::Paste("pasted".into()), &tx), (false, true));
+    assert!(app.editor.is_empty());
+    assert_eq!(app.tools, tools);
+    assert!(rx.try_recv().is_err());
+    assert!(app.reload.is_some());
+    assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+    assert!(app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+}
+
+#[tokio::test]
+async fn a_reload_applies_in_pis_order_once_both_halves_arrive_and_keeps_ctrl_o() {
+    let (mut app, _root) = hosted();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    app.tools = true;
+    app.transcript.set_visibility(app.thinking, app.tools);
+    app.transcript.add_notice("An earlier status".into(), true);
+    app.transcript.add_warning("An earlier warning".into());
+    app.transcript.add_error("Error: An earlier error".into());
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
+    // The terminal's own files alone do not finish it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!app.poll_reload(&tx));
+    assert!(app.thinking);
+    let inventory = ResourceInventory {
+        instructions: vec!["/project/AGENTS.md".into()],
+        templates: vec![PromptTemplateInfo {
+            name: "review".into(),
+            description: "Review changes".into(),
+            argument_hint: None,
+            path: "/project/.pi/prompts/review.md".into(),
+            scope: None,
+        }],
+        ..Default::default()
+    };
+    // An answer for another chat is not this reload's.
+    app.update(Update::Reloaded {
+        session_id: SessionId::new(),
+        result: Err("another chat".into()),
+    });
+    assert!(!app.poll_reload(&tx));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: reloaded(
+            inventory.clone(),
+            McpReload::NotRestarted {
+                reason: REASON.into(),
+            },
+        ),
+    });
+    finished(&mut app, &tx).await;
+    assert!(app.reload.is_none());
+    // The saved appearance hides thinking again; the Ctrl+O state stays.
+    assert!(!app.thinking);
+    assert!(app.tools);
+    assert_eq!(app.resources, inventory);
+    app.editor.set_text("/rev").unwrap();
+    app.refresh_completion();
+    assert!(
+        text(&app.completion_rows(100, role("accent"), role("muted")))
+            .iter()
+            .any(|row| row.starts_with("→ review"))
+    );
+    app.editor.take();
+    app.input.menu.close();
+    // Earlier lines are gone; the warning precedes Pi's status.
+    let rows = screen(&mut app);
+    assert!(!rows.iter().any(|row| row.contains("earlier")), "{rows:#?}");
+    let warning = rows
+        .iter()
+        .position(|row| {
+            row == " Warning: MCP servers were not restarted because a turn is running. Run /reload again after it"
+        })
+        .unwrap();
+    assert_eq!(rows[warning + 1], " finishes.");
+    let status = rows
+        .iter()
+        .position(|row| {
+            row == " Reloaded keybindings, extensions, skills, prompts, themes, and context files"
+        })
+        .unwrap();
+    assert!(warning < status);
+    // The box is gone and the editor is back.
+    assert!(!rows.iter().any(|row| row.contains("Reloading keybindings")));
+    // The daemon's models are read again.
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_failed_reload_changes_nothing_and_says_why() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    let inventory = ResourceInventory {
+        instructions: vec!["/project/AGENTS.md".into()],
+        ..Default::default()
+    };
+    app.update(Update::Resources {
+        session_id: id,
+        inventory: inventory.clone(),
+    });
+    app.transcript.add_warning("An earlier warning".into());
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(_))));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Err("the daemon did not answer within 30 seconds".into()),
+    });
+    assert!(app.poll_reload(&tx));
+    assert!(app.reload.is_none());
+    assert_eq!(app.resources, inventory);
+    let rows = screen(&mut app);
+    assert!(rows.contains(&" Warning: An earlier warning".to_owned()));
+    assert!(rows.contains(
+        &" Error: Reload failed: the daemon did not answer within 30 seconds".to_owned()
+    ));
+    assert!(!rows.iter().any(
+        |row| row.contains("Reload") && (row.contains("Reloaded") || row.contains("Reloading"))
+    ));
+    assert!(rx.try_recv().is_err());
+    // The editor is back.
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(_))));
+}
+
+#[test]
+fn leaving_the_chat_ends_its_reload_without_a_message() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(_))));
+    let other = attached();
+    let mut session = other.session.clone().unwrap();
+    session.cwd = "/other".into();
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session),
+        branch: other.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        run: None,
+    });
+    assert!(app.reload.is_none());
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: reloaded(ResourceInventory::default(), McpReload::Restarted),
+    });
+    assert!(!app.poll_reload(&tx));
+    assert!(
+        !screen(&mut app)
+            .iter()
+            .any(|row| row.contains("Reload") || row.contains("Reloading"))
+    );
+    assert!(rx.try_recv().is_err());
+
+    // A chat deleted elsewhere ends it the same way.
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(_))));
+    app.session = None;
+    assert!(app.poll_reload(&tx));
+    assert!(app.reload.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn without_a_chat_reload_reads_only_the_terminals_files() {
+    let mut app = App::default();
+    let (tx, mut rx) = mpsc::channel(4);
+    assert!(!app.command("/reload", &tx));
+    assert!(app.poll_reload(&tx));
+    assert!(rx.try_recv().is_err());
+    assert!(screen(&mut app).contains(
+        &" Reloaded keybindings, extensions, skills, prompts, themes, and context files".to_owned()
+    ));
+}
+
+#[test]
+fn reload_warnings_follow_pis_order() {
+    assert_eq!(
+        reload_warnings(
+            Some("invalid TOML at `skills.additional_dirs`"),
+            &["execution.model".into(), "model_storage".into()],
+            &McpReload::NotRestarted {
+                reason: REASON.into()
+            },
+        ),
+        [
+            "settings.toml error: invalid TOML at `skills.additional_dirs`",
+            "Settings need a daemon restart to apply: execution.model, model_storage. Choose \"Apply saved settings / reload resources\" in /settings.",
+            REASON,
+        ]
+    );
+    for mcp in [McpReload::Restarted, McpReload::Unavailable] {
+        assert!(reload_warnings(None, &[], &mcp).is_empty());
+    }
+}

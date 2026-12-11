@@ -797,6 +797,13 @@ impl App {
         }
     }
 
+    /// Closes the manager and the server question, as Pi's
+    /// `resetExtensionUI` closes extension dialogs before a reload.
+    pub(super) fn close_mcp_dialogs(&mut self) {
+        self.close_mcp();
+        self.mcp.choice = None;
+    }
+
     /// A view for the manager, a switch that was not saved, which shows on
     /// the server's menu, also when the manager opens again later, the view
     /// once attaching the chat connected its servers, which warns about the

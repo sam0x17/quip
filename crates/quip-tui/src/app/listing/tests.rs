@@ -738,7 +738,6 @@ fn listing_follows_the_header_and_ctrl_o() {
             )],
             ..Default::default()
         },
-        reloaded: false,
     });
     app.extension_issues = vec!["Extension broken: extension could not start".into()];
     app.transcript.add_error("Error: after the listing".into());

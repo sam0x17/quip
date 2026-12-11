@@ -320,6 +320,17 @@ impl App {
                 cursor: None,
             };
         }
+        // So does Pi's reload box.
+        if let Some(rows) = self.reload_rows(width) {
+            dock.extend(rows);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
         dock.extend(view.lines.into_iter().map(Line::raw));

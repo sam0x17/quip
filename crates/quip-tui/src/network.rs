@@ -36,7 +36,10 @@ pub(crate) enum Action {
     Attach(SessionId),
     Picker,
     CheckEphemeral,
-    ReloadResources(SessionId),
+    /// `/reload` for the attached chat: restarts its extensions and reloads
+    /// its resources in the daemon. The answer arrives as
+    /// [`Update::Reloaded`].
+    Reload(SessionId),
     /// Runs on a separate connection; the outcome arrives as an update.
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
@@ -201,7 +204,11 @@ pub(crate) enum Update {
     Resources {
         session_id: SessionId,
         inventory: ResourceInventory,
-        reloaded: bool,
+    },
+    /// The daemon's answer to `/reload`, or why it could not be had.
+    Reloaded {
+        session_id: SessionId,
+        result: Result<ResourceReload, String>,
     },
     ActiveEphemeral(Vec<SessionId>),
     ExtensionCommands {
@@ -556,6 +563,9 @@ async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
 /// takes longer drops the connection, and with it an ephemeral chat that no
 /// running work holds.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Why a request on the worker's connection failed when its reply took too
+/// long.
+const TIMED_OUT: &str = "daemon response timed out; reconnecting";
 
 async fn exchange(client: &mut Client, action: ClientAction) -> Result<ServerResult, TuiError> {
     exchange_within(client, action, REQUEST_TIMEOUT).await
@@ -568,7 +578,7 @@ async fn exchange_within(
 ) -> Result<ServerResult, TuiError> {
     Ok(tokio::time::timeout(limit, client.request(action))
         .await
-        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??)
+        .map_err(|_| TuiError::Message(TIMED_OUT.into()))??)
 }
 
 impl Worker {
@@ -836,6 +846,12 @@ impl Worker {
             self.mcp_reconnect(request);
             return Ok(());
         }
+        // So does a chat's reload, except an ephemeral chat's, which uses
+        // the worker's connection.
+        if let Action::Reload(session_id) = action {
+            self.reload_resources(session_id).await;
+            return Ok(());
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -996,18 +1012,9 @@ impl Worker {
             | Action::McpControl(_)
             | Action::McpSwitch(_)
             | Action::McpCommand { .. }
-            | Action::McpReconnect(_) => {
+            | Action::McpReconnect(_)
+            | Action::Reload(_) => {
                 unreachable!("handled before action admission")
-            }
-            Action::ReloadResources(id) => {
-                if self
-                    .attached
-                    .as_ref()
-                    .is_some_and(|session| session.id == id)
-                {
-                    self.read_resources(id, true).await;
-                    self.list_extension_commands(id, true);
-                }
             }
             Action::CheckEphemeral => {
                 let mut client = connect(&self.paths).await?;
@@ -1674,7 +1681,7 @@ impl Worker {
         .await;
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
-        self.read_resources(id, false).await;
+        self.read_resources(id).await;
         self.list_extension_commands(id, false);
         self.mcp_attached(id);
         self.input_queue = None;

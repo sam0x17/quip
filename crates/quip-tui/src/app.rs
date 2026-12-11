@@ -10,6 +10,7 @@ mod listing;
 mod mcp;
 mod models;
 mod picker;
+mod reload;
 pub(crate) mod render;
 mod scroll;
 mod search;
@@ -207,7 +208,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.reloading() || app.picker_flash.is_some() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -220,6 +221,7 @@ pub(crate) async fn run(
                     dirty = true;
                 }
                 dirty |= app.poll_settings(&actions);
+                dirty |= app.poll_reload(&actions);
                 dirty |= app.poll_flash();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
@@ -377,6 +379,8 @@ struct App {
     settings: Option<settings::Modal>,
     /// The `/mcp` manager and the server messages it keeps for the chat.
     mcp: mcp::Manager,
+    /// The `/reload` waiting for the daemon and the terminal's own files.
+    reload: Option<reload::Reload>,
     models: models::Controls,
     tree: Option<tree::Picker>,
     compaction: Option<compaction::State>,
@@ -458,6 +462,7 @@ impl Default for App {
             settings_source: None,
             settings: None,
             mcp: mcp::Manager::default(),
+            reload: None,
             models: models::Controls::default(),
             tree: None,
             compaction: None,
@@ -705,8 +710,8 @@ impl App {
                     .filter(|_| self.screen != Screen::Picker)
                 {
                     modal.paste(&text);
-                } else if self.mcp_takes_paste() {
-                    // The `/mcp` manager ignores it.
+                } else if self.mcp_takes_paste() || self.reload_shown() {
+                    // The `/mcp` manager and the reload box ignore it.
                 } else if let Some(tree) = &mut self.tree
                     && tree.summary_progress().is_none()
                 {
@@ -819,6 +824,8 @@ impl App {
                     self.extension_running = None;
                     // The worker stops polling another chat's manager.
                     self.mcp = Default::default();
+                    // A reload of the chat left ends without a message.
+                    self.reload = None;
                 }
                 self.ephemeral = ephemeral;
                 self.shells.clear();
@@ -998,7 +1005,6 @@ impl App {
             Update::Resources {
                 session_id,
                 inventory,
-                reloaded,
             } => {
                 if self
                     .session
@@ -1010,21 +1016,10 @@ impl App {
                     if menu_open {
                         self.refresh_completion();
                     }
-                    if reloaded {
-                        self.pending = false;
-                        self.status = if let Some(diagnostic) = inventory.diagnostics.first() {
-                            format!("Resource reload: {}", safe_text(diagnostic))
-                        } else {
-                            format!(
-                                "Reloaded {} context files and {} prompt templates.",
-                                inventory.instructions.len(),
-                                inventory.templates.len()
-                            )
-                        };
-                    }
                     self.resources = inventory;
                 }
             }
+            Update::Reloaded { session_id, result } => self.reload_answered(session_id, result),
             Update::McpSession { session_id, update } => self.mcp_update(session_id, update),
             Update::ExtensionCommands { session_id, result } => {
                 if self
@@ -1517,6 +1512,10 @@ impl App {
             if self.compaction.is_some() && self.editor.text().trim() == "/quit" {
                 return true;
             }
+            // Pi answers `/reload` during compaction with its warning.
+            if self.compaction.is_some() && self.editor.text().trim() == "/reload" {
+                return self.command("/reload", actions);
+            }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
@@ -1627,15 +1626,9 @@ impl App {
         match command {
             "/quit" => return true,
             "/reload" => {
-                let Some(session) = &self.session else {
-                    self.status = "Open a chat before reloading its resources.".into();
-                    return false;
-                };
-                if !self.send(actions, Action::ReloadResources(session.id)) {
+                if !self.start_reload(actions) {
                     return false;
                 }
-                self.pending = true;
-                self.status = "Reloading resources...".into();
             }
             "/agents" => {
                 let action = match agents::Action::parse(argument) {
@@ -2994,7 +2987,6 @@ mod tests {
         app.update(Update::Resources {
             session_id: id,
             inventory,
-            reloaded: false,
         });
         app.run = Some(running(&app));
         let (tx, mut rx) = mpsc::channel(2);
@@ -3004,14 +2996,19 @@ mod tests {
             matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/review feature")
         );
         app.update(Update::Accepted);
+        app.run = None;
         app.editor.set_text("/reload").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
-        app.update(Update::Resources {
+        assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
+        app.update(Update::Reloaded {
             session_id: id,
-            inventory: Default::default(),
-            reloaded: true,
+            result: Ok(ResourceReload {
+                inventory: Default::default(),
+                mcp: McpReload::Restarted,
+            }),
         });
+        assert!(app.poll_reload(&tx));
+        assert!(matches!(rx.try_recv().unwrap(), Action::ReadChatModels(s) if s == id));
         app.editor.set_text("/review now").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(app.status.contains("Unknown command"));

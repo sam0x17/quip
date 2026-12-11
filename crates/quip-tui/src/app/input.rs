@@ -145,6 +145,11 @@ impl App {
             self.mcp_key(key, actions);
             return false;
         }
+        // Pi's reload box takes the editor's place and every key until the
+        // reload ends; a double Ctrl+C still exits.
+        if self.reload_shown() {
+            return ctrl_c && self.input.press_ctrl_c(Instant::now());
+        }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }

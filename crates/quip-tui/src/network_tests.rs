@@ -1572,15 +1572,29 @@ async fn extension_commands_bind_their_own_connection_and_refuse_a_changed_chat(
 /// first accepted being 0.
 type Seen = mpsc::UnboundedReceiver<(usize, ClientAction)>;
 
-/// A daemon that answers a chat's inventory after 2.5 seconds, past the
-/// worker's two-second request cycle. Like the real daemon with an idle
-/// ephemeral chat, it binds the chat only on the first connection, which
-/// opened it.
+/// How long [`serve_slow_inventory`] takes for a chat's inventory and
+/// reload: past the worker's two-second request cycle.
+const SLOW: Duration = Duration::from_millis(2500);
+
+/// A daemon that answers a chat's inventory and reload after `delay`, and
+/// lists the chat's extension commands at once. Like the real daemon with
+/// an idle ephemeral chat, it binds the chat only on the first connection,
+/// which opened it.
 fn serve_slow_inventory(
     listener: UnixListener,
     session: &Session,
     ephemeral: bool,
     inventory: &ResourceInventory,
+) -> (tokio::task::JoinHandle<()>, Seen) {
+    serve_resources(listener, session, ephemeral, inventory, SLOW)
+}
+
+fn serve_resources(
+    listener: UnixListener,
+    session: &Session,
+    ephemeral: bool,
+    inventory: &ResourceInventory,
+    delay: Duration,
 ) -> (tokio::task::JoinHandle<()>, Seen) {
     let (seen, requests) = mpsc::unbounded_channel();
     let (session, inventory) = (session.clone(), inventory.clone());
@@ -1613,9 +1627,24 @@ fn serve_slow_inventory(
                         }),
                         ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
                         ClientAction::GetSessionResources { session_id } if *session_id == id => {
-                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                            tokio::time::sleep(delay).await;
                             Ok(ServerResult::SessionResources(inventory.clone()))
                         }
+                        ClientAction::ReloadSessionResources { session_id }
+                            if *session_id == id =>
+                        {
+                            tokio::time::sleep(delay).await;
+                            Ok(ServerResult::ResourcesReloaded(Box::new(ResourceReload {
+                                inventory: inventory.clone(),
+                                mcp: McpReload::Restarted,
+                            })))
+                        }
+                        ClientAction::ListExtensionCommands {
+                            session_id,
+                            reload: true,
+                        } if *session_id == id => Ok(ServerResult::ExtensionCommands(
+                            ExtensionCommandList::default(),
+                        )),
                         other => panic!("unexpected request {other:?}"),
                     };
                     let response = ServerResponse {
@@ -1660,15 +1689,15 @@ async fn a_slow_inventory_arrives_on_its_own_connection_while_the_worker_keeps_a
         let active_run = ClientAction::GetActiveRun { session_id: id };
         assert!(matches!(worker.ask(active_run.clone()).await, Ok(ServerResult::ActiveRun(None))));
 
-        // A `/reload` read replaced by an attach read still reports the reload.
+        // A newer read replaces an older one.
         let started = Instant::now();
-        worker.read_resources(id, true).await;
-        worker.read_resources(id, false).await;
+        worker.read_resources(id).await;
+        worker.read_resources(id).await;
         // The worker keeps answering while the inventory is read.
         assert!(matches!(worker.ask(active_run.clone()).await, Ok(ServerResult::ActiveRun(None))));
         assert!(matches!(
             rx.recv().await,
-            Some(Update::Resources { session_id, inventory: received, reloaded: true })
+            Some(Update::Resources { session_id, inventory: received })
                 if session_id == id && received == inventory
         ));
         assert!(started.elapsed() >= Duration::from_secs(2));
@@ -1720,11 +1749,11 @@ async fn a_slow_ephemeral_inventory_arrives_on_the_connection_that_keeps_the_cha
         // The read waits past the worker's usual two seconds without
         // dropping the connection that keeps the chat.
         let started = Instant::now();
-        worker.read_resources(id, true).await;
+        worker.read_resources(id).await;
         assert!(started.elapsed() >= Duration::from_secs(2));
         assert!(matches!(
             rx.try_recv(),
-            Ok(Update::Resources { session_id, inventory: received, reloaded: true })
+            Ok(Update::Resources { session_id, inventory: received })
                 if session_id == id && received == inventory
         ));
         assert!(matches!(
@@ -1757,6 +1786,232 @@ async fn a_slow_ephemeral_inventory_arrives_on_the_connection_that_keeps_the_cha
     })
     .await
     .unwrap();
+}
+
+/// The next update other than an extension command list, which a reload
+/// also asks for.
+async fn next_resource_update(rx: &mut mpsc::Receiver<Update>) -> Update {
+    loop {
+        match rx.recv().await {
+            Some(Update::ExtensionCommands { .. }) => {}
+            Some(update) => return update,
+            None => panic!("the worker stopped"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reload_runs_on_its_own_connection_and_replaces_a_read_while_the_worker_keeps_answering()
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_slow_inventory(listener, &session, false, &inventory);
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(matches!(
+            worker.ask(active_run.clone()).await,
+            Ok(ServerResult::ActiveRun(None))
+        ));
+
+        // The reload does not wait for a chat command's receipt, and it
+        // replaces the read, since it brings the inventory too.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        let started = Instant::now();
+        worker.read_resources(id).await;
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            worker.ask(active_run.clone()).await,
+            Ok(ServerResult::ActiveRun(None))
+        ));
+        // The extensions are listed again with a restart.
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommands { session_id, result: Ok(_) }) if session_id == id
+        ));
+        let Some(Update::Reloaded {
+            session_id,
+            result: Ok(reload),
+        }) = rx.recv().await
+        else {
+            panic!("expected the reload's answer");
+        };
+        assert_eq!(session_id, id);
+        assert_eq!(
+            reload,
+            ResourceReload {
+                inventory: inventory.clone(),
+                mcp: McpReload::Restarted
+            }
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        // Nothing arrives from the replaced read.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err());
+        assert!(worker.ask(active_run).await.is_ok());
+        server.abort();
+
+        let seen = drain(&mut requests);
+        assert!(
+            seen.iter()
+                .filter(|(connection, _)| *connection == 0)
+                .all(|(_, action)| matches!(action, ClientAction::GetActiveRun { .. })),
+            "{seen:?}"
+        );
+        // The reload and the listing each asked on a connection of their
+        // own, without binding.
+        let side: Vec<_> = seen
+            .iter()
+            .filter(|(connection, _)| *connection > 0)
+            .map(|(_, action)| action)
+            .collect();
+        assert!(side.iter().any(|action| matches!(
+            action,
+            ClientAction::ReloadSessionResources { session_id } if *session_id == id
+        )));
+        assert!(side.iter().any(|action| matches!(
+            action,
+            ClientAction::ListExtensionCommands { session_id, reload: true } if *session_id == id
+        )));
+        assert!(
+            side.iter()
+                .all(|action| !matches!(action, ClientAction::BindSession { .. })),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reload_that_times_out_fails_and_leaves_the_worker_connection_open() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (server, mut requests) = serve_resources(
+            listener,
+            &session,
+            false,
+            &ResourceInventory::default(),
+            Duration::from_secs(3600),
+        );
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.resources.set_timeout(Duration::from_millis(300));
+        worker.attached = Some(session.clone());
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(worker.ask(active_run.clone()).await.is_ok());
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Err(message) }
+                if session_id == id && message == resources::RELOAD_TIMED_OUT
+        ));
+        assert_eq!(
+            resources::RELOAD_TIMED_OUT,
+            "the daemon did not answer within 30 seconds"
+        );
+        // The worker's connection, which would keep an ephemeral chat, was
+        // never used for it and still answers.
+        assert!(worker.ask(active_run).await.is_ok());
+        server.abort();
+        let seen = drain(&mut requests);
+        let worker_requests: Vec<_> = seen
+            .iter()
+            .filter(|(connection, _)| *connection == 0)
+            .collect();
+        assert_eq!(worker_requests.len(), 2, "{seen:?}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_ephemeral_reload_answers_on_the_connection_that_keeps_the_chat_bound() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_slow_inventory(listener, &session, true, &inventory);
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(worker.ask(active_run.clone()).await.is_ok());
+
+        let started = Instant::now();
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Ok(reload) }
+                if session_id == id && reload.inventory == inventory
+        ));
+        assert!(worker.ask(active_run).await.is_ok());
+        server.abort();
+
+        // The worker's connection, bound once, carried the reload.
+        let seen = drain(&mut requests);
+        let worker_requests: Vec<_> = seen
+            .iter()
+            .filter(|(connection, _)| *connection == 0)
+            .map(|(_, action)| action)
+            .collect();
+        assert!(
+            matches!(
+                worker_requests[..],
+                [
+                    ClientAction::BindSession { session_id: bound },
+                    ClientAction::GetActiveRun { .. },
+                    ClientAction::ReloadSessionResources { session_id: reloaded },
+                    ClientAction::GetActiveRun { .. },
+                ] if *bound == id && *reloaded == id
+            ),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().all(|(connection, action)| *connection == 0
+                || !matches!(action, ClientAction::ReloadSessionResources { .. })),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reload_for_a_chat_no_longer_open_is_answered_at_once() {
+    let (_directory, paths, _listener) = fixture();
+    let (session, _) = session();
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.handle(Action::Reload(session.id)).await.unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Update::Reloaded { session_id, result: Err(message) })
+            if session_id == session.id && message == "the chat is no longer open"
+    ));
 }
 
 #[tokio::test]
