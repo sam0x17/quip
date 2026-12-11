@@ -134,8 +134,9 @@ impl Supervisor {
                     .map_err(runtime_error)?;
                 // A finished child only answers mail. When its directory is
                 // gone it answers with mail tools from where its root runs:
-                // the root's override when the root's stored directory is
-                // missing too, and never from an override of its own.
+                // the root's override when it has one that exists, else the
+                // root's stored directory, and never from an override of its
+                // own.
                 let mut mail_only = false;
                 let mut prepared = match self.prepare_execution(session.clone()) {
                     Ok(prepared) => prepared,
@@ -150,7 +151,10 @@ impl Supervisor {
                             .await
                             .map_err(runtime_error)?;
                         let mut fallback = session.clone();
-                        fallback.cwd = root.effective_cwd().to_owned();
+                        fallback.cwd = match root.effective_cwd() {
+                            cwd if std::path::Path::new(cwd).is_dir() => cwd.to_owned(),
+                            _ => root.cwd,
+                        };
                         if let Some(binding) = fallback.binding.as_mut() {
                             binding.cwd_override = None;
                         }

@@ -499,6 +499,9 @@ const MAIL_ONLY_TOOLS: &str =
 /// request's system prompt carries only when its run executes there.
 const ROOT_RULE: &str = "root-directory-rule";
 
+/// The project instruction in a root's stored directory once it is back.
+const STORED_RULE: &str = "stored-directory-rule";
+
 /// Points `chat` at `directory` in place of its missing stored directory.
 async fn override_cwd(
     client: &mut Client,
@@ -542,12 +545,26 @@ pub(super) async fn overridden_root(
 
 /// The user asks the finished `child`, whose own directory is gone; it
 /// answers in one turn with mail tools only, in the directory that holds
-/// [`ROOT_RULE`].
+/// [`ROOT_RULE`], and the root reads the answer.
 async fn answers_with_mail_only(
     client: &mut Client,
     listener: &TcpListener,
     root: SessionId,
     child: AgentId,
+) {
+    answer_with_mail_only(client, listener, (root, child), ROOT_RULE).await;
+    settle_root(client, listener, root).await;
+    child_at(client, child, AgentState::Complete).await;
+}
+
+/// The user asks the finished `child`, whose own directory is gone; it
+/// answers in one turn with mail tools only, in the directory whose project
+/// instruction is `rule`.
+async fn answer_with_mail_only(
+    client: &mut Client,
+    listener: &TcpListener,
+    (root, child): (SessionId, AgentId),
+    rule: &str,
 ) {
     let asked = user_mail(client, (root, child), MailKind::Question, QUESTION).await;
     let (mut call, body) = request(listener).await;
@@ -555,7 +572,9 @@ async fn answers_with_mail_only(
     assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
     let context = text(&body);
     assert!(context.contains(MAIL_ONLY_TOOLS), "{context}");
-    assert!(context.contains(ROOT_RULE), "{context}");
+    for other in [ROOT_RULE, STORED_RULE] {
+        assert_eq!(context.contains(other), other == rule, "{other}: {context}");
+    }
     reply(
         &mut call,
         &send_call(
@@ -570,8 +589,70 @@ async fn answers_with_mail_only(
     let (mut call, body) = request(listener).await;
     assert!(from_child(&body));
     say(&mut call, "Answered.").await;
-    settle_root(client, listener, root).await;
-    child_at(client, child, AgentState::Complete).await;
+}
+
+/// Records, in the journal of a stopped daemon, a worktree child of `root`
+/// that completed, as its controller records a report, and returns it with
+/// its worktree.
+fn record_finished_worktree_child(fixture: &Fixture, root: SessionId) -> (SessionId, PathBuf) {
+    let child = SessionId::new();
+    let worktree = fixture
+        .cwd
+        .parent()
+        .unwrap()
+        .join(format!("worktree-{child}"));
+    fs::create_dir(&worktree).unwrap();
+    let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+    let blobs = quip_store::BlobStore::open(fixture.paths.state.join("blobs")).unwrap();
+    let policy = quip_store::AgentPolicy::new("fixture-qwen".into());
+    let spawn = AgentCommand::Spawn(Box::new(SpawnAgent {
+        id: child,
+        parent_id: root,
+        branch_id: BranchId::new(),
+        parent_goal: None,
+        name: "Child".into(),
+        objective: "Change the fixture in a worktree of its own.".into(),
+        model: None,
+        permissions: AgentPermissions {
+            files: AgentFileAccess::ReadWrite,
+            shell: true,
+            browser: false,
+            spawn: false,
+        },
+        workspace: AgentWorkspace::Worktree {
+            directory: worktree.to_str().unwrap().into(),
+            branch: format!("quip/{child}"),
+            base_commit: "a".repeat(40),
+        },
+    }));
+    let complete = AgentCommand::Update {
+        id: child,
+        expected_revision: 1,
+        state: AgentState::Complete,
+        reason: None,
+        result: Some(Box::new(AgentResult {
+            summary: RESULT.into(),
+            commit: None,
+            diff: None,
+            checks: Vec::new(),
+            changed_paths: Vec::new(),
+            unresolved: Vec::new(),
+        })),
+    };
+    let now = quip_runtime::now_ms();
+    for (actor, command, at) in [
+        (quip_store::AgentActor::User, spawn, now),
+        (quip_store::AgentActor::Controller, complete, now + 1),
+    ] {
+        let request = AgentRequest {
+            id: CommandId::new(),
+            command,
+        };
+        store
+            .execute_agent(&request, actor, &policy, &blobs, at)
+            .unwrap();
+    }
+    (child, worktree)
 }
 
 /// A finished worktree child whose worktree is gone answers from its
@@ -587,67 +668,9 @@ async fn finished_worktree_child_answers_from_its_roots_override() {
     drop(client);
     daemon.stop().await;
 
-    // The child completes in a worktree of its own, as its controller
-    // records a report, and its worktree is removed afterwards.
-    let child = SessionId::new();
-    let worktree = fixture
-        .cwd
-        .parent()
-        .unwrap()
-        .join(format!("worktree-{child}"));
-    fs::create_dir(&worktree).unwrap();
-    {
-        let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
-        let blobs = quip_store::BlobStore::open(fixture.paths.state.join("blobs")).unwrap();
-        let policy = quip_store::AgentPolicy::new("fixture-qwen".into());
-        let spawn = AgentCommand::Spawn(Box::new(SpawnAgent {
-            id: child,
-            parent_id: root.id,
-            branch_id: BranchId::new(),
-            parent_goal: None,
-            name: "Child".into(),
-            objective: "Change the fixture in a worktree of its own.".into(),
-            model: None,
-            permissions: AgentPermissions {
-                files: AgentFileAccess::ReadWrite,
-                shell: true,
-                browser: false,
-                spawn: false,
-            },
-            workspace: AgentWorkspace::Worktree {
-                directory: worktree.to_str().unwrap().into(),
-                branch: format!("quip/{child}"),
-                base_commit: "a".repeat(40),
-            },
-        }));
-        let complete = AgentCommand::Update {
-            id: child,
-            expected_revision: 1,
-            state: AgentState::Complete,
-            reason: None,
-            result: Some(Box::new(AgentResult {
-                summary: RESULT.into(),
-                commit: None,
-                diff: None,
-                checks: Vec::new(),
-                changed_paths: Vec::new(),
-                unresolved: Vec::new(),
-            })),
-        };
-        let now = quip_runtime::now_ms();
-        for (actor, command, at) in [
-            (quip_store::AgentActor::User, spawn, now),
-            (quip_store::AgentActor::Controller, complete, now + 1),
-        ] {
-            let request = AgentRequest {
-                id: CommandId::new(),
-                command,
-            };
-            store
-                .execute_agent(&request, actor, &policy, &blobs, at)
-                .unwrap();
-        }
-    }
+    // The child completes in a worktree of its own, and its worktree is
+    // removed afterwards.
+    let (child, worktree) = record_finished_worktree_child(&fixture, root.id);
     let (daemon, mut client) = fixture
         .start_config(Some(concurrent_config(&endpoint)))
         .await;
@@ -691,6 +714,59 @@ async fn finished_child_whose_inherited_override_is_gone_answers_from_its_roots_
     fs::remove_dir(&first).unwrap();
 
     answers_with_mail_only(&mut client, &listener, root.id, child.id).await;
+    daemon.stop().await;
+}
+
+/// A finished worktree child whose worktree is gone answers from its root's
+/// stored directory once that is back and the override the root still has
+/// is gone, before any client clears that override.
+#[tokio::test]
+async fn finished_worktree_child_answers_from_its_roots_stored_directory_past_a_stale_override() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let (root, directory) = overridden_root(&fixture, &mut client, "override").await;
+    drop(client);
+    daemon.stop().await;
+    let (child, worktree) = record_finished_worktree_child(&fixture, root.id);
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    settle_root(&mut client, &listener, root.id).await;
+    fs::remove_dir(&worktree).unwrap();
+    // The root's stored directory comes back and its override goes away.
+    let stored = PathBuf::from(&root.cwd);
+    fs::create_dir(&stored).unwrap();
+    fs::write(stored.join("AGENTS.md"), STORED_RULE).unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(
+        quip_runtime::turn::directory(&crate::environment::current(&mut client, &root).await),
+        quip_runtime::turn::Directory::Stored {
+            stale_override: true
+        }
+    );
+
+    answer_with_mail_only(&mut client, &listener, (root.id, child), STORED_RULE).await;
+    // The root reads the answer once a client clears its override, as the
+    // next attach does.
+    let expected_revision = crate::environment::current(&mut client, &root)
+        .await
+        .metadata_revision;
+    crate::environment::change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: root.id,
+            expected_revision,
+            cwd: None,
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    settle_root(&mut client, &listener, root.id).await;
+    child_at(&mut client, child, AgentState::Complete).await;
     daemon.stop().await;
 }
 
