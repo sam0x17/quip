@@ -1969,9 +1969,17 @@ async fn a_chatty_job_keeps_writing_across_a_restart() {
         }
     })
     .await;
-    sleep(Duration::from_millis(800)).await;
+    // The spool grows by more than four ticks. A loaded machine can take
+    // hundreds of milliseconds a tick, so the test waits for the ticks
+    // rather than for a time that would hold enough of them.
+    bounded(async {
+        while spooled() <= before + 20 {
+            assert_eq!(liveness(&chatty.process), Liveness::Running);
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     assert_eq!(liveness(&chatty.process), Liveness::Running);
-    assert!(spooled() > before + 20, "{before} {}", spooled());
 
     // The next daemon reports the ended job with its output.
     let (daemon, mut client) = fixture
