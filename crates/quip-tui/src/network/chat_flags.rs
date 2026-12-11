@@ -15,8 +15,13 @@
 //! it.
 //!
 //! What applying the flags reports waits with its chat until the chat is
-//! shown, and then appears as warning lines after the history. A warning
-//! with the text of one already shown in this process is not shown again.
+//! shown, and then appears as warning lines after the history. Each line is
+//! shown once per process, as the reference reports each diagnostic once: a
+//! warning from resolving the flags by its text, and a line about one chat
+//! by that chat and its text. So reopening a restricted chat names its
+//! selection once, while every chat whose saved selection the flags replace
+//! names the replacement in its own transcript, even when another chat's
+//! read the same.
 
 use super::{TuiError, Worker};
 use quip_runtime::RuntimeError;
@@ -49,8 +54,19 @@ pub(super) struct ChatFlags {
     pub(super) held: Option<(SessionId, Vec<String>)>,
     /// Warnings from resolving the flags, shown after the launch chat.
     pub(super) launch_warnings: Vec<String>,
-    /// The text of every warning shown, so that each is shown once.
-    pub(super) reported: HashSet<String>,
+    /// Every line shown, so that each is shown once.
+    reported: HashSet<Reported>,
+}
+
+/// A line the flags gave that the client has shown.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Reported {
+    /// A warning from resolving the flags, by its text.
+    Resolution(String),
+    /// A warning applying the flags to the chat with this ID gave.
+    Warning(SessionId, String),
+    /// An error that kept a flag from the chat with this ID.
+    Error(SessionId, String),
 }
 
 /// The chat the flags apply to next.
@@ -150,19 +166,39 @@ impl ChatFlags {
 
     /// The chat `session_id` is shown, so the flags are done with it, and
     /// with any chat they were meant for and that was not shown. Returns
-    /// the warnings to show after it, without those shown before.
+    /// the warnings to show after it, without those shown before: the
+    /// resolution's warnings once in the process, and the chat's own once
+    /// for that chat.
     pub(super) fn shown(&mut self, session_id: SessionId) -> Vec<String> {
-        let mut warnings = if self.target.take() == Some(Target::Launch) {
+        let resolution = if self.target.take() == Some(Target::Launch) {
             std::mem::take(&mut self.launch_warnings)
         } else {
             Vec::new()
         };
         self.created = None;
-        if let Some((_, held)) = self.held.take().filter(|(owner, _)| *owner == session_id) {
-            warnings.extend(held);
-        }
-        warnings.retain(|warning| self.reported.insert(warning.clone()));
-        warnings
+        let held = self
+            .held
+            .take()
+            .filter(|(owner, _)| *owner == session_id)
+            .map(|(_, held)| held)
+            .unwrap_or_default();
+        let lines = resolution
+            .into_iter()
+            .map(|warning| (Reported::Resolution(warning.clone()), warning))
+            .chain(
+                held.into_iter()
+                    .map(|warning| (Reported::Warning(session_id, warning.clone()), warning)),
+            );
+        lines
+            .filter_map(|(key, warning)| self.reported.insert(key).then_some(warning))
+            .collect()
+    }
+
+    /// Whether `error`, which kept a flag from the chat `session_id`, is
+    /// still to be shown in it: one shown for that chat before is not.
+    pub(super) fn unreported_error(&mut self, session_id: SessionId, error: &str) -> bool {
+        self.reported
+            .insert(Reported::Error(session_id, error.to_owned()))
     }
 }
 

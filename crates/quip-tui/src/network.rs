@@ -1903,8 +1903,13 @@ impl Worker {
                 }
                 None if application.launch => self.error(error, None).await,
                 // A later chat stays open with the flags that did apply,
-                // and the error line says which did not.
-                None => self.emit(Update::ChatFlagsFailed(error.to_string())).await,
+                // and the error line says which did not, once for the chat.
+                None => {
+                    let message = error.to_string();
+                    if self.chat_flags.unreported_error(id, &message) {
+                        self.emit(Update::ChatFlagsFailed(message)).await;
+                    }
+                }
             }
         }
         self.chat_model_state = None;

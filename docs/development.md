@@ -879,12 +879,13 @@ makes, which starts with the source chat's own selection, a chat chosen with
 and the fork or empty chat that the question about a missing directory makes
 for one of those. So `quip -nt` keeps every chat it opens without tools, and
 `quip --model ID` gives each the model, as the launch chat has. Each such chat
-gets the same warnings, but a warning whose text was already shown in the
-process is not shown again, so reopening a restricted chat names its
-selection once. A sub-agent chat chosen in the picker, and any chat the agents
-panel or a `/tree` move opens, keeps its own selection and model. When a flag
-does not apply to such a chat, the chat stays open with the flags that did,
-and an `Error:` line in the error color says why.
+gets the same warnings, each shown once for that chat: reopening a restricted
+chat names its selection once, while every chat whose saved selection the
+flags replace names the replacement, even when another chat's read the same.
+A sub-agent chat chosen in the picker, and any chat the agents panel or a
+`/tree` move opens, keeps its own selection and model. When a flag does not
+apply to such a chat, the chat stays open with the flags that did, and an
+`Error:` line in the error color says why, once for that chat.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip

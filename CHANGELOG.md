@@ -45,7 +45,7 @@ journal format or the library APIs.
   `--continue` or `resume` with tool flags replaces it, and without them the
   chat keeps it. Print mode warns on stderr when it replaces a different
   saved selection or keeps one, and the terminal shows the same warnings
-  after the chat, also when no chat flag is given, each text once. The
+  after the chat, also when no chat flag is given, each once per chat. The
   terminal applies the chat flags, all but `--name`, to each root chat that
   `/new`, `/fork`, `/clone`, `/resume`, the picker or `/import` opens after
   the launch chat. A `--tools` list that mixes names with `+name` or `-name`

@@ -1,6 +1,6 @@
 //! The chat flags apply again to each root chat that a user's choice opens
-//! after the launch chat, all but the name, and each warning they give is
-//! shown once per process.
+//! after the launch chat, all but the name, and each line they give about a
+//! chat is shown once for that chat.
 
 use super::*;
 
@@ -311,11 +311,11 @@ async fn forks_and_clones_get_the_tool_flags_with_a_warning_for_the_copied_selec
     .unwrap();
 }
 
-/// A warning with the text of one already shown is not shown again, also
-/// when the chat it names is opened again or another chat gets the same
-/// replacement.
+/// A warning already shown for a chat is not shown again when the chat is
+/// opened again, but another chat whose saved selection the flags replace
+/// the same way names the replacement too, so none is replaced silently.
 #[tokio::test]
-async fn each_warning_the_flags_give_is_shown_once_per_process() {
+async fn each_warning_the_flags_give_is_shown_once_per_chat() {
     tokio::time::timeout(Duration::from_secs(10), async {
         // Without chat flags, each restricted chat names its own selection.
         let (first, second) = (root("/", "first"), root("/", "second"));
@@ -337,8 +337,8 @@ async fn each_warning_the_flags_give_is_shown_once_per_process() {
         let (updates, _) = case.run(Action::Attach(two)).await;
         assert_eq!(warnings_after(&updates, two), [kept(two)]);
 
-        // With them, a second chat whose same selection is replaced writes
-        // the flags without a second line.
+        // With them, a second chat whose same selection is replaced names
+        // the replacement as the first did.
         let (first, second) = (root("/", "first"), root("/", "second"));
         let (one, two) = (first.0.id, second.0.id);
         let mut case = flags_case(
@@ -351,7 +351,7 @@ async fn each_warning_the_flags_give_is_shown_once_per_process() {
         assert_eq!(warnings_after(&updates, one), [REPLACED_FOO]);
         let (updates, seen) = case.run(Action::Attach(two)).await;
         assert!(flag_requests(&seen, two).contains(&"SetChatTools --no-tools".to_owned()));
-        assert!(warnings_after(&updates, two).is_empty());
+        assert_eq!(warnings_after(&updates, two), [REPLACED_FOO]);
     })
     .await
     .unwrap();
@@ -401,6 +401,42 @@ async fn a_flag_refused_for_a_later_chat_is_an_error_line_and_the_chat_stays_ope
                 .unwrap()
                 .tools
                 .contains(&(id, no_tools()))
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// The same refusal is shown once for each chat it keeps a flag from: not
+/// again when that chat is opened again, but again for another chat.
+#[tokio::test]
+async fn a_refused_flag_is_shown_once_for_each_chat() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (first, second) = (root("/", "first"), root("/", "second"));
+        let (one, two) = (first.0.id, second.0.id);
+        let mut case = flags_case(flags(None, None), &[first, second], &[]).await;
+        let mut failures = Vec::new();
+        for id in [one, case.launch.id, one, two] {
+            case.daemon.lock().unwrap().models_refusal = Some(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "fixture refusal",
+            ));
+            let (updates, _) = case.run(Action::Attach(id)).await;
+            for update in updates {
+                if let Update::ChatFlagsFailed(message) = update {
+                    failures.push((id, message));
+                }
+            }
+        }
+        let refusal = "InvalidRequest: fixture refusal".to_owned();
+        let launch = case.launch.id;
+        assert_eq!(
+            failures,
+            [
+                (one, refusal.clone()),
+                (launch, refusal.clone()),
+                (two, refusal)
+            ]
         );
     })
     .await
