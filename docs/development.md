@@ -1680,7 +1680,7 @@ once. `finish` closes stdin, gives `claude` 3 s to exit, and kills whatever is
 left of the group before reaping the leader. Standard error is scrubbed before
 it is cut to 512 bytes. The leader's peak memory (`VmHWM` on Linux, the
 lifetime peak physical footprint on macOS) comes back with the exit; Claude
-Code 2.1.341 peaked at about 163 MiB in a text step.
+Code 2.1.341 peaked at about 165 MiB in a text step.
 
 The workspace forbids `unsafe`, so there is no `PR_SET_PDEATHSIG`. When the
 daemon dies, `claude`'s stdin closes, but Claude Code finishes a request in
