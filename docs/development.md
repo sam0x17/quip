@@ -1740,23 +1740,34 @@ sentinel credentials.
 `quip-codex-pipe` is the client for the Codex pipe transport, which nothing
 calls yet. It reaches the user's Codex 0.175 app-server daemon over WebSocket on
 `$CODEX_HOME/app-server-control/app-server-control.sock`, only when that is a
-symlink to a socket the current user owns in a 0700 directory they own, with
-a 500 ms connect, and only on the upgrade path `/`. Its requests are the
-variants of a private enum, one per allowlisted method (`initialize`,
-`account/read`, `modelProvider/list`, `thread/start`, `thread/inject_items`,
-`turn/start`, `turn/interrupt`, `thread/unsubscribe`, then `initialized`);
-`account/read` always says `refreshToken: false` and keeps only the
-account's type and plan. Frames are capped at 16 MiB each way, less outbound
-when the daemon advertises less. The router sends each notification and
-`item/tool/call` request to its thread and declines the daemon's other
-requests. Quip's `mcp__` tool names, which Codex reserves, travel as `mcp-`
-in a `quip` namespace. Its tests (`crates/quip-codex-pipe/tests/`) run a fake
-daemon on temporary sockets that answers as 0.175 does and checks Codex's
-tool-name rules, the socket checks against wrong owners, modes and targets
-(the owner cases need root, so they run only in a Linux container as root),
-and a scan of the crate's source for any other method or endpoint, such as
-`getAuthStatus`, `config/read`, a login, logout, resume, fork or compaction,
-or the daemon's shutdown path. No test touches a real `CODEX_HOME`.
+symlink to exactly the socket Codex binds for this `CODEX_HOME`
+(`/tmp/codex-daemon-<uid>/` and the SHA-256 of the canonical link path, as
+Codex's own clients require), in a 0700 directory the user owns, at a socket
+they own, with a 500 ms connect, and only on the upgrade path `/`. Its
+requests are the variants of a private enum, one per allowlisted method
+(`initialize`, `account/read`, `modelProvider/list`, `thread/start`,
+`thread/inject_items`, `turn/start`, `turn/interrupt`, `thread/unsubscribe`,
+then `initialized`); `account/read` always says `refreshToken: false` and
+keeps only the account's type and plan. Frames are capped at 16 MiB each
+way, less outbound when the daemon advertises less. The router sends each
+notification and `item/tool/call` request to its thread. It answers only
+requests that name one of the connection's threads, since Codex sends some,
+such as its token refresh, to every connection and takes the first answer;
+it declines the rest on Quip's threads, and interrupts the turn of a tool
+call nobody can take instead of answering it. Dropping a thread's events
+interrupts its turn and unsubscribes it. Quip's `mcp__` tool names, which
+Codex reserves, travel as `mcp-` in a `quip` namespace. The crate caps the
+`log` crate at debug level, so tokio-tungstenite's trace logs of whole
+frames compile out of every binary that links it. Its tests
+(`crates/quip-codex-pipe/tests/`) run a fake daemon under a temporary
+stand-in for `/tmp` (through `socket::verify_in`, which only the crate's
+`test-support` feature has) that answers and filters notifications as 0.175
+does and checks Codex's tool-name rules, the socket checks against wrong
+links, owners, modes and targets (the chown cases need root, so they run
+only in a Linux container as root), and a scan of the crate's source for
+any other method or endpoint, such as `getAuthStatus`, `config/read`, a
+login, logout, resume, fork or compaction, or the daemon's shutdown path.
+No test touches a real `CODEX_HOME` or `/tmp/codex-daemon-<uid>`.
 
 ### Provider commands
 
