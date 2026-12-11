@@ -6,6 +6,7 @@
 //! revision just read; a change another client made in between is read again
 //! and replaced once more, so the last writer wins.
 
+use crate::chat_flags::ToolOptions;
 use crate::exit::{CliExit, ExitCode, refusal};
 use clap::Args;
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
@@ -95,38 +96,16 @@ impl ToolsArgs {
         if self.reset {
             return Ok(Some(ToolFlags::default()));
         }
-        let (tools_flag, tools) = match (&self.tools, &self.short_tools) {
-            (None, Some(tools)) => ("-t", Some(tools)),
-            (tools, _) => ("--tools", tools.as_ref()),
-        };
-        if tools.is_none()
-            && self.exclude_tools.is_none()
-            && !self.no_tools
-            && !self.no_builtin_tools
-            && !self.no_mcp
-        {
-            return Ok(None);
-        }
-        let flags = ToolFlags {
-            tools: tools.map(|tools| parse_tool_list(tools)),
-            no_tools: if self.no_tools {
-                Some(NoTools::All)
-            } else if self.no_builtin_tools {
-                Some(NoTools::Builtin)
-            } else {
-                None
-            },
-            exclude: self
-                .exclude_tools
-                .as_deref()
-                .map(parse_tool_list)
-                .unwrap_or_default(),
+        let options = ToolOptions {
+            tools: ToolOptions::tools(self.tools.as_deref(), self.short_tools.as_deref()),
+            exclude_tools: self.exclude_tools.as_deref(),
+            no_tools: self.no_tools,
+            no_builtin_tools: self.no_builtin_tools,
             no_mcp: self.no_mcp,
         };
-        flags
-            .validate_flags(tools_flag, "--exclude-tools")
-            .map_err(|problem| CliExit::new(ExitCode::Usage, problem))?;
-        Ok(Some(flags))
+        Ok(options
+            .flags()
+            .map_err(|problem| CliExit::new(ExitCode::Usage, problem))?)
     }
 }
 

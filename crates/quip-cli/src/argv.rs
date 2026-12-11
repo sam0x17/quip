@@ -188,25 +188,16 @@ mod tests {
         run(crate::Arguments::command(), argv)
     }
 
-    /// Quip's command with the tool and name flags a later batch adds, so the
-    /// short-flag table can be exercised before those flags exist. Their
-    /// values may start with a dash, as Pi takes the next argument.
-    fn with_pi_flags() -> Command {
-        let flag = |name: &'static str| Arg::new(name).long(name).action(ArgAction::SetTrue);
-        let value = |name: &'static str| {
-            Arg::new(name)
-                .long(name)
+    /// Quip's command with the `--name` flag a later batch adds, so a short
+    /// flag with a value can be exercised before it exists.
+    fn with_name_flag() -> Command {
+        crate::Arguments::command().arg(
+            Arg::new("name")
+                .long("name")
+                .short('n')
                 .allow_hyphen_values(true)
-                .action(ArgAction::Set)
-        };
-        let resume = |command: Command| {
-            command.mut_subcommand("resume", |resume| resume.arg(flag("no-tools")))
-        };
-        resume(crate::Arguments::command())
-            .arg(flag("no-tools"))
-            .arg(flag("no-builtin-tools"))
-            .arg(value("exclude-tools"))
-            .arg(value("name").short('n'))
+                .action(ArgAction::Set),
+        )
     }
 
     #[test]
@@ -262,8 +253,18 @@ mod tests {
                 &["setup", "--list-models", "x"],
                 &["setup", "--list-models", "x"],
             ),
-            // Without the flags that a later batch adds, Pi's short forms stay.
-            (&["-nt", "hello"], &["-nt", "hello"]),
+            // The short forms of the tool flags become their long flags.
+            (&["-nt", "hello"], &["--no-tools", "hello"]),
+            (
+                &["-nbt", "-xt", "bash"],
+                &["--no-builtin-tools", "--exclude-tools", "bash"],
+            ),
+            // A tool list is a value, even when it starts with a dash.
+            (&["-t", "-nt", "-nt"], &["-t", "-nt", "--no-tools"]),
+            (&["--tools", "-nbt"], &["--tools", "-nbt"]),
+            (&["-pt", "-xt"], &["-pt", "-xt"]),
+            // Short forms of flags Quip does not define stay as typed.
+            (&["-ne", "hello"], &["-ne", "hello"]),
             (&["-x", "@file.md"], &["-x", "@file.md"]),
         ];
         for (argv, expected) in table {
@@ -295,7 +296,7 @@ mod tests {
             ),
         ];
         for (argv, expected) in table {
-            assert_eq!(run(with_pi_flags(), argv), *expected, "{argv:?}");
+            assert_eq!(run(with_name_flag(), argv), *expected, "{argv:?}");
         }
     }
 
@@ -325,5 +326,13 @@ mod tests {
         );
         let resumed = parse(&["--list-models", "a", "resume", "--list-models"]);
         assert_eq!(resumed.chat_flags().list_models, Some(None));
+        let tools = parse(&["-nt", "-xt", "-nt", "-t", "-bash", "--", "-nt"]);
+        assert!(tools.chat.no_tools && !tools.chat.no_builtin_tools);
+        assert_eq!(tools.chat.exclude_tools.as_deref(), Some("-nt"));
+        assert_eq!(tools.chat.short_tools.as_deref(), Some("-bash"));
+        assert_eq!(tools.prompt, ["-nt"]);
+        let resumed = parse(&["-xt", "a", "resume", "-nbt", "-xt", "b"]).chat_flags();
+        assert!(resumed.no_builtin_tools);
+        assert_eq!(resumed.exclude_tools.as_deref(), Some("b"));
     }
 }

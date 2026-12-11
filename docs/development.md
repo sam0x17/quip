@@ -792,8 +792,8 @@ its own revision. A chat can be created with one, and a fork or clone
 keeps the source chat's own selection but not its ancestors', as does the
 empty chat the terminal client makes for a chat whose directory is gone and
 that has nothing to fork (see
-[Skills and captured environments](#skills-and-captured-environments)). No
-chat flag sets a selection yet; `quip session tools` shows, replaces and
+[Skills and captured environments](#skills-and-captured-environments)). The
+chat flags below set a selection, and `quip session tools` shows, replaces and
 clears one:
 
 ```sh
@@ -822,11 +822,46 @@ summary of it runs, and so does this command. Clients read the selection with
 `GetChatTools`, which a daemon without a model answers too, and change it with
 `SetChatTools`.
 
-Print mode on an existing chat reads its selection first, and when one is
-saved it writes `Warning: This chat keeps its saved tool selection: --no-tools.
-Run quip session tools CHAT_ID --reset to clear it.` to stderr, with the
-selection in flag form, before the turn starts; stdout keeps only the answer
-or the JSONL records.
+The same options are chat flags of `quip`, `quip resume` and `quip
+continue`, where `-nt`, `-nbt` and `-xt` also stand for `--no-tools`,
+`--no-builtin-tools` and `--exclude-tools`:
+
+```sh
+quip --tools read,grep 'Review the parser'     # Only read and grep
+quip -t -bash -p 'Summarize the README'        # The defaults without bash
+quip -nt -p 'Answer from what you know'        # No tools at all
+quip -nbt                                       # Agent, Git, MCP and extension tools only
+quip -xt 'mcp__github__*' --no-mcp              # Exclusions, and no MCP servers
+```
+
+`--tools` (or `-t`) takes names or `*` patterns of the only tools to enable,
+or else only `+name` and `-name` entries, which add a built-in tool to the
+defaults or remove one; `--tools ""` enables none. `--exclude-tools` turns
+tools off whatever else enables them. `--no-builtin-tools` keeps every tool
+that is not built in; `--no-tools` turns those off too unless `--tools` names
+them, and wins when both are given. `--no-mcp` turns off the configured MCP
+servers' tools and starts none of them; the Lightpanda browser keeps its own
+setting. Each list is split on commas, with spaces around entries trimmed and
+empty entries dropped, and the last of a repeated flag wins, also after
+`resume` or `continue`. A value may start with a dash, so `-t -bash` is one
+flag, and after `--` the arguments are the prompt. A `--tools` list that mixes
+names with `+name` or `-name` entries, or puts a `*` in such an entry, prints
+`Error: --tools: tool names cannot be mixed with +name or -name entries` (or
+`Error: -t: ...` after `-t`) in red on stderr and exits 1 before any chat
+opens or the terminal changes, in every mode. Unknown tool names are accepted
+and match nothing.
+
+Any tool flag gives the whole selection, which the chat keeps. A new chat is
+created with it, in the command that creates it. An existing chat that
+`--session`, `--continue`, `resume` or the picker opens has its saved
+selection replaced, and when that selection was a different one the client
+says so, as `Warning: Saved tool selection for this chat replaced: --no-tools
+→ --exclude-tools bash`. Opened without tool flags, an existing chat keeps
+its saved selection, and print mode writes `Warning: This chat keeps its
+saved tool selection: --no-tools. Run quip session tools CHAT_ID --reset to
+clear it.` Print mode writes these warnings to stderr before the turn starts;
+stdout keeps only the answer or the JSONL records. The flags change only the
+chat the process opens first, as the model flags do.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip
@@ -3362,7 +3397,9 @@ the first chat chosen in the picker, as one saved change. An unknown model,
 or `--provider` without `--model`, prints Pi's error and exits 1 before the
 terminal changes or piped input is read. An invalid level prints Pi's warning
 and is ignored. Other subcommands refuse the flags. `quip daemon run --model`
-is a different option, which names the endpoint's model.
+is a different option, which names the endpoint's model. The tool flags,
+`--tools`, `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and
+`--no-mcp`, are in [Saved tool selections](#saved-tool-selections).
 
 `--list-models [SEARCH]` prints Pi's table of the daemon's models, sorted by
 provider and ID: the context ceiling, the request output limit, and whether
