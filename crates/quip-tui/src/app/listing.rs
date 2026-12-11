@@ -95,7 +95,10 @@ impl App {
             inventory: &self.resources,
             extension_issues: &self.extension_issues,
             client: &self.client_resources,
-            cwd: self.session.as_ref().map(|session| Path::new(&session.cwd)),
+            cwd: self
+                .session
+                .as_ref()
+                .map(|session| Path::new(session.effective_cwd())),
             home: home.as_deref(),
         };
         self.listing.rows(listing, width, self.tools)

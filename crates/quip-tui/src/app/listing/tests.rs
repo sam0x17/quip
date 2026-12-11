@@ -13,7 +13,7 @@ use crate::{
     network::Update,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
-use quip_types::{ExtensionInfo, PromptTemplateInfo, SkillInfo};
+use quip_types::{EnvironmentSource, ExtensionInfo, PromptTemplateInfo, SessionBinding, SkillInfo};
 use ratatui::style::Color;
 
 type Expected = &'static [&'static [(&'static str, &'static str)]];
@@ -733,6 +733,46 @@ fn the_listing_is_drawn_again_only_when_an_input_changes() {
         (&strings(&["[Prompts", "]", "  user"])[..], 6)
     );
     assert_eq!(draw(&mut app, 8).1, 6);
+}
+
+/// A chat that continues in another directory lists project resources
+/// against that directory, where the daemon found them, as the footer and
+/// the git branch follow it; the stored directory stays the chat's identity.
+#[test]
+fn the_listing_follows_the_directory_a_chat_continues_in() {
+    let mut app = attached();
+    app.resources = ResourceInventory {
+        instructions: vec!["/moved/AGENTS.md".into()],
+        templates: vec![template("review", "/moved/.quip/prompts/review.md")],
+        ..Default::default()
+    };
+    let session = app.session.as_mut().unwrap();
+    assert_ne!(session.cwd, "/moved");
+    session.binding = Some(SessionBinding {
+        environment_revision: 1,
+        environment_bound_at: 5,
+        environment_source: EnvironmentSource::Created,
+        cwd_override: Some("/moved".into()),
+    });
+    assert_eq!(
+        text(app.loaded_resources(60)),
+        strings(&[
+            "",
+            "[Context]",
+            "  AGENTS.md",
+            "",
+            "[Prompts]",
+            "  /review",
+            ""
+        ])
+    );
+    app.tools = true;
+    let rows = text(app.loaded_resources(60));
+    assert_eq!(
+        &rows[4..8],
+        strings(&["[Prompts]", "  project", "    /review", ""]),
+        "{rows:?}"
+    );
 }
 
 fn strings(rows: &[&str]) -> Vec<String> {
