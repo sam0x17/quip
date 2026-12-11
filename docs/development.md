@@ -1657,26 +1657,45 @@ cwd/                          the neutral working directory, empty
 config/                       the isolated profile's CLAUDE_CONFIG_DIR
 run/<instance>.lock           locked while its daemon lives
 run/<instance>/step-<uuidv7>/ s/<session id>.jsonl, system.txt, overlay.json,
-                              cc-tmp/ (CLAUDE_CODE_TMPDIR), pid, debug.log
+                              pid, debug.log
 run/<instance>/calibration-<uuidv7>/{home,config}
 ```
+
+Each step also gets a scratch directory, `/tmp/quip-cs-<uid>/<instance>/<n>/`
+(`/private/tmp` on macOS), as its `CLAUDE_CODE_TMPDIR` and `XDG_RUNTIME_DIR`.
+Claude Code binds a messaging socket at `$XDG_RUNTIME_DIR/cc-socks/<pid>.sock`
+when that variable is set, else under `CLAUDE_CODE_TMPDIR`, and falls back to
+the shared `/tmp/cc-socks-<uid>/` when the path is longer than a socket path
+can be (103 bytes on macOS, 107 on Linux). A step directory under a long home
+is too long, and a socket in a shared directory outlives a killed step, so the
+scratch is short and Quip's own. Its directories are owner-only and must be
+owned by Quip's user; a missing root or instance directory is made again, and
+a step whose socket path would not fit is refused before anything starts. The
+scratch goes with its step, the instance's with the instance, and the root
+when it is empty.
 
 A step's command line is the design's fixed flag set with paths into its
 directory, the `--resume-session-at` uuid and the model id; the system prompt,
 the settings overlay and the session are files, so nothing secret or large is
-on it. Its environment is computed per profile and replaces the daemon's:
-user-config and isolated pass the chat's snapshot without the variables a
-Claude Code session sets for its children (`CLAUDECODE`,
+on it. With `audit = "debug-log"` Quip makes the step's `debug.log` empty and
+owner-only before the start: Claude Code 2.1.341 appends to a debug file that
+exists and keeps its mode, but makes a new one 0644. Its environment is
+computed per profile and replaces the daemon's: user-config and isolated pass
+the chat's snapshot without the variables a Claude Code session sets for its
+children (`CLAUDECODE`,
 `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_*` and the rest of
 `REMOVED_VARIABLES`); calibration passes only `PATH`, `SHELL` and `LANG`, a
 fresh `HOME` and config dir, the loopback base URL and a dummy key. The
 control variables go last, in the environment and in the overlay's `env`.
 
-`claude` runs in its own process group. A missed startup (20 s) or idle
-(120 s) watchdog, a stdout line over 32 MiB or more than 64 MiB of output
-kills the group with `SIGKILL`; so does dropping a running `StepProcess`,
-which is how a step is cancelled, and which removes the step directory at
-once. `finish` closes stdin, gives `claude` 3 s to exit, and kills whatever is
+`claude` runs in its own process group. A missed startup (20 s, from spawn)
+or idle (120 s, from the last line) watchdog, a stdout line over 32 MiB or
+more than 64 MiB of output kills the group with `SIGKILL`. Reading a line is
+cancel safe: a read dropped mid-line keeps the partial line, and the watchdogs
+do not restart. A write to stdin runs under the same watchdog, and a write
+dropped part way refuses every write after it. Dropping a running
+`StepProcess` also kills the group; that is how a step is cancelled, and it
+removes the step directory at once. `finish` closes stdin, gives `claude` 3 s to exit, and kills whatever is
 left of the group before reaping the leader. Standard error is scrubbed before
 it is cut to 512 bytes. The leader's peak memory (`VmHWM` on Linux, the
 lifetime peak physical footprint on macOS) comes back with the exit; Claude
@@ -1689,8 +1708,9 @@ next start the daemon sweeps `run/` in the background, whatever the settings
 say: for each instance whose lock it can take, or directory without a lock
 file, it kills a step's group when the leader recorded in `pid` still runs and
 started when the record says, so a reused process id is never signalled, and
-removes the directories. The sweep also keeps the newest two backups in the
-isolated config dir. A `claude` killed with `SIGKILL` leaves
+removes the directories and the instance's scratch. A scratch root that is a
+link or another user's is left alone. The sweep also keeps the newest two
+backups in the isolated config dir. A `claude` killed with `SIGKILL` leaves
 `sessions/<pid>.json` and a `.key` file in its config dir, which Claude Code
 removes when it next starts there; Quip never touches the user's config dir.
 
@@ -1700,23 +1720,29 @@ test-only `fake-claude` feature builds, so the tests run under
 `--all-features`. A `claude` symlink to it goes first on each test's `PATH`.
 The fake exits 97 on any other command line; 98 on a removed variable, an
 overlay variable the environment lacks or holds differently, or a
-`CLAUDE_CODE_TMPDIR` other than the step's `cc-tmp/` (naming the variable
-only); and 99 on a wrong file, mode or session chain. It answers
-`initialize`, makes one request to `FakeAnthropic` on loopback, replays its
-stream, and logs its arguments and environment names, never values, to
-`$FAKE_CLAUDE_LOG`.
-`FAKE_CLAUDE_SCENARIO` picks `text`, `crash_before_init`, `slow_init`,
-`hang_after_stop` or `stderr_flood`; `FAKE_CLAUDE_GRANDCHILD=1` leaves a
-`sleep` in its group. The daemon-death tests run the test binary's ignored
-`daemon_stand_in` as a child, kill it mid-request and check what is left and
-what the next sweep does. One test runs the real binary, offline and with zero
-tokens, in the calibration profile against `FakeAnthropic`, on macOS inside
-`sandbox-exec` with only loopback connections and no writes under
-`~/.claude`:
+`CLAUDE_CODE_TMPDIR` that is not an empty owner-only directory outside the
+step directory (naming the variable only); and 99 on a wrong file, mode or
+session chain. It answers `initialize`, makes one request to `FakeAnthropic`
+on loopback, replays its stream, and logs its arguments and environment names,
+never values, to `$FAKE_CLAUDE_LOG`. Like Claude Code it binds `<pid>.sock`
+under `XDG_RUNTIME_DIR`, else `CLAUDE_CODE_TMPDIR`, or in
+`$FAKE_CLAUDE_SHARED_SOCKS` when that path is too long, and the tests check
+that it lands in the step's scratch. `FAKE_CLAUDE_SCENARIO` picks `text`,
+`crash_before_init`, `slow_init`, `hang_after_stop`, `stderr_flood` or
+`stderr_secret`; `FAKE_CLAUDE_GRANDCHILD=1` leaves a `sleep` in its group. The
+daemon-death tests run the test binary's ignored `daemon_stand_in` as a child,
+kill it mid-request and check what is left and what the next sweep does. One
+ignored test runs the real binary, offline and with zero tokens, in the
+calibration profile against `FakeAnthropic`, on macOS inside `sandbox-exec`
+with only loopback connections and no writes under `~/.claude`. It checks that
+the socket lands in the step's scratch with a decoy `XDG_RUNTIME_DIR` set, that
+no shared socket directory gains one, even after a step is killed, and that
+Claude Code keeps the debug log owner-only. It needs `QUIP_TEST_CLAUDE_BIN`
+and fails without it:
 
 ```sh
 QUIP_TEST_CLAUDE_BIN="$(command -v claude)" cargo test -p quip-models --all-features \
-    --test claude_session_process the_real_claude -- --nocapture
+    --test claude_session_process the_real_claude -- --ignored --nocapture
 ```
 
 Daemon start runs the sweep from `Supervisor::new`
