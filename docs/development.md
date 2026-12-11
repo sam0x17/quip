@@ -3590,10 +3590,13 @@ new chat. `--fork` cannot be combined with `--session`, `--continue`,
 combined with` and the ones it gives, as in `Error: --fork cannot be combined
 with --session, --resume`, and exits 1 before the daemon is asked, also when
 the parser refuses the others together. An empty value prints `Error: --fork
-requires a session ID`, or `Error: --session requires a session ID`. These
-checks follow the chat flags' own errors and come before the help, but after
-the version, which still prints. `--export` refuses `--fork` as it refuses
-`--session`.
+requires a session ID`, or `Error: --session requires a session ID`. As in
+the reference CLI, these checks run only once the command line has no other
+error: the chat flags' own errors, a short option it cannot read and `--name`
+without its value print alone, also next to options the parser refuses
+together, while a long option it does not define is reported only when these
+checks pass. They come before the help, but after the version, which still
+prints. `--export` refuses `--fork` as it refuses `--session`.
 
 A chat command line, `quip` without a subcommand or with `resume` or
 `continue`, reports the options it cannot read in the reference CLI's words

@@ -101,7 +101,19 @@ pub fn defer(diagnostics: Vec<Diagnostic>) -> Result<Deferred, CliDiagnostics> {
 /// names each once, `Unknown option: --a` or `Unknown options: --a, --b`,
 /// last, and only when nothing before it is an error, as the reference
 /// checks them only once the rest of the command line passed.
-pub fn with_refused(mut flags: Vec<Diagnostic>, refused: Vec<Refused>) -> Vec<Diagnostic> {
+pub fn with_refused(flags: Vec<Diagnostic>, refused: Vec<Refused>) -> Vec<Diagnostic> {
+    with_refused_then(flags, refused, Vec::new)
+}
+
+/// As [`with_refused`], with the diagnostics `later` gives between the
+/// refused options and the long ones, and only when nothing before them is
+/// an error, as the reference CLI checks `--fork` against the other ways to
+/// choose a chat only once it parsed the command line without an error.
+pub fn with_refused_then(
+    mut flags: Vec<Diagnostic>,
+    refused: Vec<Refused>,
+    later: impl FnOnce() -> Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
     let mut long = Vec::new();
     for option in refused {
         let message = match option {
@@ -129,10 +141,15 @@ pub fn with_refused(mut flags: Vec<Diagnostic>, refused: Vec<Refused>) -> Vec<Di
         };
         flags.push(Diagnostic::error(message));
     }
-    let stopped = flags
-        .iter()
-        .any(|diagnostic| diagnostic.kind == DiagnosticKind::Error);
-    if !stopped && !long.is_empty() {
+    let stopped = |flags: &[Diagnostic]| {
+        flags
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::Error)
+    };
+    if !stopped(&flags) {
+        flags.extend(later());
+    }
+    if !stopped(&flags) && !long.is_empty() {
         let plural = if long.len() == 1 { "" } else { "s" };
         flags.push(Diagnostic::error(format!(
             "Unknown option{plural}: {}",

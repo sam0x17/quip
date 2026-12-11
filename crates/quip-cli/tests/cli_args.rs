@@ -420,6 +420,23 @@ fn a_fork_refuses_other_choices_and_empty_values_before_the_daemon() {
             &["--session", "a", "status"],
             "quip: choose a chat alias or a subcommand, not both\n",
         ),
+        // The reference CLI checks `--fork` only once the command line
+        // parsed, so a short option it cannot read, or `--name` without
+        // its value, is the only error, also next to options the parser
+        // refuses together.
+        (&["--fork", "a", "-r", "-x"], "Error: Unknown option: -x\n"),
+        (
+            &["--fork", "a", "-r", "-n"],
+            "Error: --name requires a value\n",
+        ),
+        (
+            &["--fork", "a", "--session", "b", "--resume", "-x"],
+            "Error: Unknown option: -x\n",
+        ),
+        (
+            &["--fork", "a", "--session", "b", "--resume", "--foo"],
+            "Error: --fork cannot be combined with --session, --resume\n",
+        ),
     ] {
         fixture.refused(arguments, stderr);
     }

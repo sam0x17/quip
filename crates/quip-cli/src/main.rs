@@ -628,13 +628,17 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 /// command line is read again with those as plain switches and without each
 /// refused option, so every chat flag is checked wherever it stands, and
 /// the refused options are reported after them. The session flags' errors
-/// follow the chat flags' when those hold none and the version was not
-/// asked for. A command line for another command, or one that still does
-/// not parse, has none, except one that forks next to options clap refuses
-/// together, such as `--session` and `--resume`, which names them as a
-/// command line that forks next to one of them does.
+/// follow those when neither holds an error and the version was not asked
+/// for, before any long option the command does not define, as the
+/// reference CLI checks `--fork` only once the command line parsed. A
+/// command line for another command, or one that still does not parse, has
+/// none. A command line clap refuses for options it does not allow
+/// together, such as `--session` and `--resume`, is read again without that
+/// rule, keeping the options clap refuses for other reasons, and has
+/// diagnostics only when it forks and they hold an error, which then names
+/// those options as a command line that forks next to one of them does.
 fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic>> {
-    use clap::{Arg, ArgAction, FromArgMatches};
+    use clap::{Arg, ArgAction, FromArgMatches, builder::Resettable};
     let plain = |command: clap::Command| {
         command
             .disable_help_flag(true)
@@ -657,14 +661,15 @@ fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic
         .mut_subcommand("continue", plain);
     let (mut matches, refused, together) = match argv::read_leniently(line, command.clone()) {
         Some((matches, refused)) => (matches, refused, false),
-        None if line.refused().is_empty() => {
-            let matches = command
-                .ignore_errors(true)
-                .try_get_matches_from(&line.args)
-                .ok()?;
-            (matches, Vec::new(), true)
+        None => {
+            let apart = ["ephemeral", "resume", "continue_last", "session"]
+                .into_iter()
+                .fold(command, |command, id| {
+                    command.mut_arg(id, |arg| arg.conflicts_with(Resettable::Reset))
+                });
+            let (matches, refused) = argv::read_leniently(line, apart)?;
+            (matches, refused, true)
         }
-        None => return None,
     };
     let asked = |matches: &clap::ArgMatches| {
         matches
@@ -682,20 +687,20 @@ fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic
     ) {
         return None;
     }
-    let mut found = arguments.chat_flags().setup().1;
+    let found = diagnostics::with_refused_then(arguments.chat_flags().setup().1, refused, || {
+        if version {
+            Vec::new()
+        } else {
+            arguments.session_diagnostics()
+        }
+    });
     let stopped = found
         .iter()
         .any(|diagnostic| diagnostic.kind == chat_setup::DiagnosticKind::Error);
-    let session = if stopped || version {
-        Vec::new()
-    } else {
-        arguments.session_diagnostics()
-    };
-    if together && (arguments.chat_flags().fork.is_none() || !stopped && session.is_empty()) {
+    if together && (arguments.chat_flags().fork.is_none() || !stopped) {
         return None;
     }
-    found.extend(session);
-    Some(diagnostics::with_refused(found, refused))
+    Some(found)
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
@@ -1998,7 +2003,43 @@ mod tests {
             found(&["quip", "--fork", "a", "-n", "", "-c", "-r"]),
             Some(vec!["Error: --name requires a non-empty value".to_owned()])
         );
+        // A short option it cannot read, or `--name` without its value,
+        // stops the command line before `--fork` is checked, also next to
+        // options clap refuses together, which are kept.
+        for (argv, expected) in [
+            (
+                &["quip", "--fork", "a", "-r", "-x"][..],
+                "Error: Unknown option: -x",
+            ),
+            (
+                &["quip", "--fork", "a", "-r", "-n"],
+                "Error: --name requires a value",
+            ),
+            (
+                &["quip", "--fork", "a", "--session", "b", "--resume", "-x"],
+                "Error: Unknown option: -x",
+            ),
+            (
+                &["quip", "--fork", "a", "-r", "--foo"],
+                "Error: --fork cannot be combined with --resume",
+            ),
+        ] {
+            assert_eq!(found(argv), Some(vec![expected.to_owned()]), "{argv:?}");
+        }
         assert_eq!(found(&["quip", "--session", "b", "--resume"]), None);
+        assert_eq!(found(&["quip", "--session", "b", "--resume", "-x"]), None);
+        assert_eq!(
+            found(&[
+                "quip",
+                "--fork",
+                "a",
+                "--session",
+                "b",
+                "--resume",
+                "--version"
+            ]),
+            None
+        );
         assert_eq!(found(&["quip", "--fork", "a", "--export", "x.jsonl"]), None);
         assert_eq!(
             found(&["quip", "--fork", "a", "--session", "b", "--version"]),
