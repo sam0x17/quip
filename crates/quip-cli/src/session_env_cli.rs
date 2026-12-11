@@ -10,9 +10,7 @@
 
 use crate::exit::{CliExit, ExitCode};
 use clap::Args;
-use quip_runtime::{
-    Client, EnvironmentStore, NameDiff, RuntimeError, RuntimePaths, TOOL_PROCESS_VARIABLE,
-};
+use quip_runtime::{Client, EnvironmentStore, NameDiff, RuntimeError, RuntimePaths};
 use quip_types::*;
 use std::{
     error::Error,
@@ -24,6 +22,8 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// Set in the environment of the processes a chat's tools start.
+const TOOL_PROCESS: &str = "QUIP_TOOL_PROCESS";
 /// How many times a request whose outcome is unknown is sent.
 const ATTEMPTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -60,7 +60,7 @@ pub struct RefreshEnvArgs {
 
 pub async fn run(paths: &RuntimePaths, args: RefreshEnvArgs) -> Result<()> {
     // A tool's process carries the chat's tool environment, not the user's.
-    if std::env::var_os(TOOL_PROCESS_VARIABLE).is_some() {
+    if std::env::var_os(TOOL_PROCESS).is_some() {
         return Err(CliExit::new(
             ExitCode::Blocked,
             "run quip session refresh-env from your own terminal",
