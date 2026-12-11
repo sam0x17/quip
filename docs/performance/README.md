@@ -43,7 +43,7 @@ records that binary's hash and its feature digest.
 | B1d | `attach.picker_select` p95 | < 500 ms | In the open picker, type the target's name until its row is selected, then press Enter: t0 = Enter written, t1 = tail marker visible |
 | B1e | `attach.in_tui_switch` p95 | < 500 ms | `/resume <ID>` Enter inside an attached TUI, until the new tail marker is visible |
 | B2 | `keystroke.<scenario>` p95 | < 50 ms | t0 = just before the key is written to the PTY; t1 = arrival of the chunk after which the editor row shows the expected draft. Closed loop with 20-80 ms of random think time, so the draw tick's phase is sampled uniformly. 500 samples per scenario. Timeouts count as +inf. Tracing off |
-| B2f | `frame.build` p95 | < 50 ms in full mode; informational in smoke; the Pi-parity target of 16 ms is reported | Event receipt to the return of the frame's draw, for every frame cause: `key`, `mouse`, `paste`, `resize`, `update`, `tick`, `palette`, `logo`. From the traced pass, per scenario and per cause |
+| B2f | `frame.build` p95 | < 50 ms in full mode; informational in smoke; the parity target of 16 ms is reported | Event receipt to the return of the frame's draw, for every frame cause: `key`, `mouse`, `paste`, `resize`, `update`, `tick`, `palette`, `logo`. From the traced pass, per scenario and per cause |
 | B2s | `stream.delta_to_screen` p95 | informational | Fake-backend delta written, until its glyph is visible. Not gated until the TUI stops polling for output |
 | B3 | `rss.idle_fresh` | < 150 MiB | Sum over the daemon and TUI processes only; engines, Lightpanda, MCP servers and extension children are excluded and reported. macOS physical footprint; Linux `Pss` from `/proc/<pid>/smaps_rollup`. RSS and the anonymous/file split are also reported. Attached to `long` (logo out of view), sampled at 1 Hz for 30 s after 2 s with no frames. Gated on the median, maximum reported |
 | B3a | `rss.idle_after_activity` | < 150 MiB | The same after 3 fake-backend turns with tool calls, picker open and close, `/tree` open and close and `/session`, then 5 s idle. Catches retention and allocator fragmentation |
@@ -290,7 +290,7 @@ they attach, start the same turn and detach, and add no frames or attach
 figures. From the traces it reports:
 
 - B2f, `frame.build` over every frame of the pass and `frame.build.<cause>`
-  per cause, with the share of frames over Pi's 16 ms and the median build
+  per cause, with the share of frames over the 16 ms parity target and the median build
   and draw times;
 - B4i, `ipc.attach_requests` and `ipc.attach_response_bytes` before
   `attach_done`, and for each later fixture against the first: how much the

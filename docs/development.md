@@ -4392,7 +4392,7 @@ against the protocol codec, do not reach crates that use it.
   behaviors in turn, including exits, hangs that keep reading, stalls that
   stop reading, truncated, non-JSON and oversized lines, and, for the
   extension, a reply to the wrong request. The fakes can keep an effect
-  ledger tagged with an environment variable, record their PIDs and `env -0`
+  ledger tagged with an environment variable, record their process IDs and `env -0`
   environment (read them with `script::pids` and `script::environment`), and
   refuse to start unless their arguments and variables arrive as given.
   `FakeMcpHttp` is a Streamable HTTP server for protocol 2026-07-28, or
@@ -4513,8 +4513,8 @@ model's 1,048,576 tokens; `active@N` runs at a live chat's ceiling, so it needs
 default cache is `.local/perf/fixtures` in the
 checkout, which Git ignores; tests build fixtures in temporary directories
 instead. `guard::Guard` refuses every live and legacy state and config
-directory (`~/.local/share/quip`, `~/.quip`, the `strapon` and qwen-pi
-directories and their environment overrides), anything with a
+directory (`~/.local/share/quip`, `~/.quip`, the `strapon` directories, the
+previous install's directories and their environment overrides), anything with a
 `service/owner.json`, a `binding.json` the harness did not create and a socket
 a live daemon answers on. Run the harness's tests with:
 

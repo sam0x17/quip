@@ -1352,7 +1352,7 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
             return;
         }
         // A shell, orphaned so that it is not below this process, runs the
-        // probe as its child and prints both PIDs.
+        // probe as its child and prints both process IDs.
         let probe = quip_test_support::reexec!(neighbor_probe);
         let mut command = Command::new("/bin/sh");
         command

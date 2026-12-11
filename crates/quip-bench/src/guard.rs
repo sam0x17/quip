@@ -3,8 +3,8 @@
 //! Before the harness creates, writes or copies into a directory, it asks a
 //! [`Guard`]. The guard refuses the state and configuration directories of a
 //! live or legacy installation (`~/.local/share/quip`, `~/.quip`,
-//! `~/.local/share/strapon`, `~/.strapon`), the qwen-pi runtime and
-//! configuration, the directories the environment overrides name, anything
+//! `~/.local/share/strapon`, `~/.strapon`), the previous install's runtime
+//! and configuration, the directories the environment overrides name, anything
 //! inside or above one of those, any directory with a `service/owner.json`
 //! in it or an ancestor, any `binding.json` the harness did not create, and a
 //! socket that a live daemon answers on. Paths are judged after resolving
@@ -412,7 +412,8 @@ mod tests {
             (os("PATH"), os("/usr/bin")),
             (os("QUIP_PERF_PROTECT_0"), os("/parent/strapon")),
             (os("QUIP_OTHER"), os("/not/an/override")),
-            (os("QWEN_PI_CONFIG_HOME"), os("/live/qwen config")),
+            // The previous install's configuration override.
+            (os(OVERRIDES[7]), os("/live/qwen config")),
         ]);
         assert_eq!(
             values,

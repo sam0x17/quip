@@ -71,8 +71,8 @@ pub const RESPONSE_ALLOWANCE_BYTES: f64 = 1_024.0;
 pub const RECORD_ALLOWANCE_BYTES: f64 = 65_536.0;
 /// B2f's budget.
 pub const FRAME_BUDGET_MS: f64 = 50.0;
-/// Pi's frame interval, B2f's parity target; reported, not gated.
-pub const PI_FRAME_MS: f64 = 16.0;
+/// The frame interval of B2f's parity target; reported, not gated.
+pub const PARITY_FRAME_MS: f64 = 16.0;
 /// Record bytes reported but not compared.
 const WHOLE_SESSION_READS: &[&str] = &["get_session_stats"];
 /// Attach actions the daemon answers from stored records. A traced attach
@@ -517,7 +517,7 @@ fn frames(runs: &[Run], report: &mut Report) {
             .map(|frame| trace_read::frame_ms(frame))
             .collect();
         let mut measurement = Measurement::from_samples(id, "ms", &samples, Some(FRAME_BUDGET_MS));
-        let over = samples.iter().filter(|ms| **ms > PI_FRAME_MS).count();
+        let over = samples.iter().filter(|ms| **ms > PARITY_FRAME_MS).count();
         measurement.breakdown.insert(
             "over_16ms_pct".into(),
             Some(crate::report::tidy(

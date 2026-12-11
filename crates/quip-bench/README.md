@@ -224,10 +224,10 @@ Before the harness creates, writes or copies into a directory it asks a
 `Guard`, which refuses:
 
 - the live and legacy installations under `HOME` (`~/.local/share/quip`,
-  `~/.quip`, `~/.local/share/strapon`, `~/.strapon`) and the qwen-pi runtime
-  and configuration (`~/.local/share/qwen-pi`, `~/.qwen-pi`);
+  `~/.quip`, `~/.local/share/strapon`, `~/.strapon`) and the previous
+  install's runtime and configuration directories;
 - the directories `QUIP_HOME`, `QUIP_CONFIG_HOME`, their `STRAPON_*`
-  predecessors and the qwen-pi overrides name;
+  predecessors and the previous install's overrides name;
 - anything inside or above one of those;
 - any directory with a `service/owner.json` in it or in an ancestor;
 - a `binding.json` without the `quip-perf-state` marker the harness writes
