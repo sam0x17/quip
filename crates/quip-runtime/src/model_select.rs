@@ -201,12 +201,14 @@ pub fn parse_scope(raw: &str) -> Vec<String> {
 /// such as `bracketed-model[1m]` names itself. Otherwise it matches, without
 /// case, either `provider/id` or the bare id, where `*` and `?` never cross a
 /// `/` and `**` alone between slashes does; `[...]` is a class (`[!...]` or
-/// `[^...]` negated, an unclosed `[` literal), `{a,b}` an alternation, `\`
-/// an escape, a leading `!` negates the pattern and a leading `#` makes it
-/// match nothing. Globs here do not have extended forms such as `+(a|b)` or
-/// `{1..3}`, a `{a}` without a comma is an alternation rather than literal
-/// text, letters outside ASCII match only in their own case, and a wildcard
-/// may match an id segment that starts with `.`.
+/// `[^...]` negated, an unclosed `[` literal), `{a,b}` an alternation while
+/// braces without a comma, such as `{}` or `{a}`, and a brace without its
+/// partner are text, `\` an escape, a leading `!` negates the pattern and a
+/// leading `#` makes it match nothing. Globs here do not have extended forms
+/// such as `+(a|b)`, `{1..3}` or the shell's `{a},b}`, a `${a,b}` is an
+/// alternation rather than text, braces and commas inside a class do not
+/// form alternations, letters outside ASCII match only in their own case,
+/// and a wildcard may match an id segment that starts with `.`.
 ///
 /// Any other pattern resolves as `--model` does, but a suffix that is not a
 /// level only warns and is dropped. A pattern naming the same id on several
@@ -332,7 +334,8 @@ impl ScopeGlob {
         }
         let rest = glob.trim_start_matches('!');
         let negated = (glob.len() - rest.len()) % 2 == 1;
-        let matcher = globset::GlobBuilder::new(rest)
+        let rest = literal_braces(rest);
+        let matcher = globset::GlobBuilder::new(&rest)
             .case_insensitive(true)
             .literal_separator(true)
             .backslash_escape(true)
@@ -354,6 +357,101 @@ impl ScopeGlob {
                     != *negated
             }
         }
+    }
+}
+
+/// Escapes the braces that the reference's brace expansion keeps as text
+/// but globset would read as an alternation: a pair whose top level has no
+/// comma, such as `{}` or `{a}`, and a brace without its partner. Escaped
+/// characters and character classes are skipped as globset reads them, so
+/// no escape lands inside a class and the braces left are balanced
+/// alternations.
+fn literal_braces(glob: &str) -> String {
+    let chars: Vec<char> = glob.chars().collect();
+    let mut literal = vec![false; chars.len()];
+    // Each open brace, and whether its top level has a comma yet.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    // Once a class is unclosed, globset reads no later `[` as a class.
+    let mut classes = true;
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 1,
+            '[' if classes => match class_end(&chars, index) {
+                Some(end) => index = end,
+                None => classes = false,
+            },
+            '{' => open.push((index, false)),
+            ',' => {
+                if let Some((_, comma)) = open.last_mut() {
+                    *comma = true;
+                }
+            }
+            '}' => match open.pop() {
+                Some((_, true)) => {}
+                Some((start, false)) => {
+                    literal[start] = true;
+                    literal[index] = true;
+                }
+                None => literal[index] = true,
+            },
+            _ => {}
+        }
+        index += 1;
+    }
+    for (start, _) in open {
+        literal[start] = true;
+    }
+    let mut escaped = String::with_capacity(glob.len() + 2);
+    for (c, literal) in chars.into_iter().zip(literal) {
+        if literal {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// The index of the `]` that closes the class the `[` at `open` starts, as
+/// globset reads it: a `]` right after the opening (and its `!` or `^`) is a
+/// member, and so is a POSIX class such as `[:alpha:]`. `None` when the
+/// class is unclosed.
+fn class_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut index = open + 1;
+    if matches!(chars.get(index), Some('!' | '^')) {
+        index += 1;
+    }
+    let mut first = true;
+    let mut in_range = false;
+    while let Some(&c) = chars.get(index) {
+        match c {
+            ']' if !first => return Some(index),
+            '-' if !first => in_range = !in_range,
+            '[' if !in_range && chars.get(index + 1) == Some(&':') => {
+                if let Some(end) = posix_class_end(chars, index + 1) {
+                    index = end;
+                }
+            }
+            _ => in_range = false,
+        }
+        first = false;
+        index += 1;
+    }
+    None
+}
+
+/// The index of the `]` that ends a POSIX class name of at most eight
+/// lowercase letters after the `:` at `colon`, as globset reads it.
+fn posix_class_end(chars: &[char], colon: usize) -> Option<usize> {
+    let mut index = colon + 1;
+    let mut length = 0;
+    loop {
+        match *chars.get(index)? {
+            ':' if chars.get(index + 1) == Some(&']') => return Some(index + 1),
+            c if c.is_ascii_lowercase() && length < 8 => length += 1,
+            _ => return None,
+        }
+        index += 1;
     }
 }
 
@@ -659,5 +757,57 @@ mod tests {
         assert_eq!(split_provider_prefix("other/model", &pool), None);
         // Lowercasing that changes the length never slices inside a character.
         assert_eq!(split_provider_prefix("\u{130}/x", &pool), None);
+    }
+
+    /// Braces the reference keeps as text are escaped for globset, and
+    /// nothing is escaped inside a class or after a backslash.
+    #[test]
+    fn braces_without_a_comma_or_a_partner_are_text() {
+        for (glob, expected) in [
+            (r"{}*", r"\{\}*"),
+            (r"{a}", r"\{a\}"),
+            (r"x{}{a,b}", r"x\{\}{a,b}"),
+            (r"{a,b}", r"{a,b}"),
+            (r"{,primary}*", r"{,primary}*"),
+            (r"{a,{}}*", r"{a,\{\}}*"),
+            (r"{a{b,c}}", r"\{a{b,c}\}"),
+            (r"{a,b{c}}", r"{a,b\{c\}}"),
+            (r"{{y,z}", r"\{{y,z}"),
+            (r"{p,{q}", r"\{p,\{q\}"),
+            (r"{}}*", r"\{\}\}*"),
+            (r"a},b", r"a\},b"),
+            (r"\{}*", r"\{\}*"),
+            (r"\{a,b\}", r"\{a,b\}"),
+            // Classes, including a leading `]`, a negation and a POSIX
+            // class, keep their braces and commas as members.
+            (r"[{}]*", r"[{}]*"),
+            (r"[]{}]", r"[]{}]"),
+            (r"[!}]{x}", r"[!}]\{x\}"),
+            (r"[[:alpha:]{]{a}", r"[[:alpha:]{]\{a\}"),
+            (r"{a[,]b}", r"\{a[,]b\}"),
+            (r"{a[}]b,c}", r"{a[}]b,c}"),
+            // An unclosed class is a literal `[`, and its `]` member too.
+            (r"[{a}", r"[\{a\}"),
+            (r"[]{a}", r"[]\{a\}"),
+            (r"[[:alpha:]{a}", r"[[:alpha:]\{a\}"),
+        ] {
+            assert_eq!(literal_braces(glob), expected, "{glob}");
+            let rest = literal_braces(glob);
+            assert!(
+                globset::GlobBuilder::new(&rest)
+                    .backslash_escape(true)
+                    .empty_alternates(true)
+                    .allow_unclosed_class(true)
+                    .build()
+                    .is_ok(),
+                "{glob} -> {rest}"
+            );
+        }
+        let glob = ScopeGlob::new("{}*");
+        assert!(glob.is_match("{}x"));
+        assert!(!glob.is_match("anything"));
+        let glob = ScopeGlob::new("tagged{beta}*");
+        assert!(glob.is_match("TAGGED{beta}-1"));
+        assert!(!glob.is_match("taggedbeta"));
     }
 }

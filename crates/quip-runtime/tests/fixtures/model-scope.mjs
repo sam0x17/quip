@@ -41,6 +41,7 @@ const models = [
   model("gateway/eu", "model-y"),
   model("relay/eu", "model-z"),
   model("relay", "model-z"),
+  model("OpenAI-compatible", "tagged{beta}"),
 ];
 
 // Each case is one `--models` value after it is split on commas.
@@ -92,6 +93,14 @@ const scopes = [
   ["!*sonnet*"],
   ["!claude/*"],
   ["#claude*"],
+  // Braces without a comma, and a brace without its partner, are text.
+  ["{}*"],
+  ["*{}*"],
+  ["{claude}/*"],
+  ["tagged{beta}*", "*{beta}"],
+  ["tagged{beta*", "*beta}"],
+  ["{claude,{}}/*sonnet*", "{relay{,/eu}}/*"],
+  ["[{}]*", "{gateway,relay}[/]*"],
 ];
 
 const name = (found) => `${found.provider}/${found.id}`;

@@ -157,6 +157,12 @@
    "id": "model-z",
    "name": "model-z",
    "reasoning": true
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "tagged{beta}",
+   "name": "tagged{beta}",
+   "reasoning": true
   }
  ],
  "scopes": [
@@ -633,6 +639,10 @@
     {
      "model": "relay/model-z",
      "thinking": "low"
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": "low"
     }
    ],
    "diagnostics": []
@@ -758,6 +768,10 @@
     {
      "model": "relay/model-z",
      "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": "high"
     }
    ],
    "diagnostics": []
@@ -861,6 +875,10 @@
     },
     {
      "model": "relay/model-z",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
      "thinking": null
     }
    ],
@@ -1140,6 +1158,10 @@
     {
      "model": "relay/model-z",
      "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
     }
    ],
    "diagnostics": []
@@ -1248,6 +1270,10 @@
     {
      "model": "relay/model-z",
      "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
     }
    ],
    "diagnostics": []
@@ -1261,6 +1287,107 @@
     {
      "type": "warning",
      "message": "No models match pattern \"#claude*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "{}*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"{}*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "*{}*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"*{}*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "{claude}/*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"{claude}/*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "tagged{beta}*",
+    "*{beta}"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "tagged{beta*",
+    "*beta}"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "{claude,{}}/*sonnet*",
+    "{relay{,/eu}}/*"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    }
+   ],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"{relay{,/eu}}/*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "[{}]*",
+    "{gateway,relay}[/]*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"[{}]*\""
+    },
+    {
+     "type": "warning",
+     "message": "No models match pattern \"{gateway,relay}[/]*\""
     }
    ]
   }

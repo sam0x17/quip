@@ -3467,9 +3467,12 @@ model flags as one change, which skips the parts the chat already has. When
 no pattern matches, the saved scope stays as it was. An empty value, such as
 `--models ""`, clears the saved scope and its levels, so Ctrl+P cycles every
 model again, as the reference's empty value leaves its session without a
-scope. Globs follow the reference CLI's matcher, except that they have no
-extended forms such as `+(a|b)` or `{1..3}`, `{a}` without a comma is an
-alternation, letters outside ASCII match only in their own case, and a
+scope. Globs follow the reference CLI's matcher: `{a,b}` is an alternation,
+while braces without a comma, such as `{}` or `{a}`, and a brace without its
+partner are text. They differ from it in rare forms: they have no extended
+forms such as `+(a|b)`, `{1..3}` or the shell's `{a},b}`, `${a,b}` is an
+alternation rather than text, braces and commas inside a `[...]` class form
+no alternation, letters outside ASCII match only in their own case, and a
 wildcard can match an ID segment that starts with `.`.
 
 `--list-models [SEARCH]` prints Pi's table of the daemon's models, sorted by
