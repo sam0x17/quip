@@ -45,9 +45,10 @@ const LOAD_ERROR_NAME: &str = "Skill \"";
 const LOAD_ERROR_REASON: &str = "\" could not be loaded: ";
 
 /// The error a daemon answers `/skill:name` with when the skill exists but
-/// its file could not be read. Pi reports such an error and then sends the
-/// command as typed, so a client that recognizes it with
-/// [`is_skill_load_error`] does the same.
+/// its file could not be read. Pi reports such an error and then expands
+/// the command as a prompt template, or sends it as typed when no template
+/// has its name, so a client that recognizes it with [`is_skill_load_error`]
+/// does the same, asking for the template with `templates_only`.
 pub fn skill_load_error(name: &str, reason: &str) -> String {
     format!("{LOAD_ERROR_NAME}{name}{LOAD_ERROR_REASON}{reason}")
 }

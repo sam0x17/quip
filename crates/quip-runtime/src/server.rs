@@ -593,10 +593,21 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             resources
                 .query(journal, bound.as_ref(), session_id, None)
                 .await
-        } else if let ClientAction::ExpandPromptTemplate { session_id, input } = request.action {
-            resources
-                .query(journal, bound.as_ref(), session_id, Some(input))
-                .await
+        } else if let ClientAction::ExpandPromptTemplate {
+            session_id,
+            input,
+            templates_only,
+        } = request.action
+        {
+            if templates_only {
+                resources
+                    .expand_template(journal, bound.as_ref(), session_id, input)
+                    .await
+            } else {
+                resources
+                    .query(journal, bound.as_ref(), session_id, Some(input))
+                    .await
+            }
         } else if let ClientAction::ReloadSessionResources { session_id } = request.action {
             crate::execution::reload::reload(
                 control.as_ref(),

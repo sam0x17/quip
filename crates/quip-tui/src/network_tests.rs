@@ -406,7 +406,12 @@ async fn reply_to_template(
     body: &str,
 ) {
     let request = read_request(stream).await;
-    let ClientAction::ExpandPromptTemplate { session_id, input } = &request.action else {
+    let ClientAction::ExpandPromptTemplate {
+        session_id,
+        input,
+        templates_only: false,
+    } = &request.action
+    else {
         panic!("expected a template expansion");
     };
     assert_eq!(*session_id, session);
@@ -3649,20 +3654,33 @@ async fn expand_then_send(
     answer: Result<ServerResult, ProtocolError>,
     delay: Duration,
 ) -> (Option<ClientAction>, Vec<Update>) {
+    expand_twice_then_send(action, typed, vec![answer], delay).await
+}
+
+/// [`expand_then_send`] with an answer for each expansion the worker asks
+/// for: the first, and then the expansion as a template only.
+async fn expand_twice_then_send(
+    action: impl FnOnce(Session, Branch) -> Action,
+    typed: &'static str,
+    answers: Vec<Result<ServerResult, ProtocolError>>,
+    delay: Duration,
+) -> (Option<ClientAction>, Vec<Update>) {
     let (_directory, paths, listener) = fixture();
     let (session, branch) = session();
     let id = session.id;
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(socket);
-        let request = read_request(&mut stream).await;
-        assert!(matches!(
-            &request.action,
-            ClientAction::ExpandPromptTemplate { session_id, input }
-                if *session_id == id && input == typed
-        ));
-        tokio::time::sleep(delay).await;
-        reply_result(&mut stream, &request, answer).await;
+        for (index, answer) in answers.into_iter().enumerate() {
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                &request.action,
+                ClientAction::ExpandPromptTemplate { session_id, input, templates_only }
+                    if *session_id == id && input == typed && *templates_only == (index > 0)
+            ));
+            tokio::time::sleep(delay).await;
+            reply_result(&mut stream, &request, answer).await;
+        }
         let mut line = String::new();
         if stream.read_line(&mut line).await.unwrap() == 0 {
             return None;
@@ -3748,20 +3766,35 @@ async fn skill_commands_send_the_daemons_block_or_the_typed_text() {
         assert_eq!(turn_text(sent), "/skill:missing go");
         assert!(load_failures(&updates).is_empty());
 
-        // A skill the daemon could not read is reported, then sent as typed.
+        // A skill the daemon could not read is reported, and the command is
+        // then expanded as a template, or sent as typed when no template has
+        // its name or the daemon predates `templates_only` and answers the
+        // same error again.
         let message = skill_block::skill_load_error("broken", "skill body exceeds its byte limit");
-        let (sent, updates) = expand_then_send(
-            submit("/skill:broken go"),
-            "/skill:broken go",
+        let unreadable = || {
             Err(ProtocolError {
                 code: ErrorCode::InvalidRequest,
                 message: message.clone(),
-            }),
-            Duration::ZERO,
-        )
-        .await;
-        assert_eq!(turn_text(sent), "/skill:broken go");
-        assert_eq!(load_failures(&updates), [message.as_str()]);
+            })
+        };
+        for (template, sent) in [
+            (
+                Ok(ServerResult::ExpandedPrompt(Some("template for go".into()))),
+                "template for go",
+            ),
+            (Ok(ServerResult::ExpandedPrompt(None)), "/skill:broken go"),
+            (unreadable(), "/skill:broken go"),
+        ] {
+            let (turn, updates) = expand_twice_then_send(
+                submit("/skill:broken go"),
+                "/skill:broken go",
+                vec![unreadable(), template],
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(turn_text(turn), sent);
+            assert_eq!(load_failures(&updates), [message.as_str()]);
+        }
     })
     .await
     .unwrap();
@@ -3804,6 +3837,31 @@ async fn other_skill_command_failures_keep_the_draft() {
                 [Update::Error { draft: Some(draft), .. }] if draft == typed
             ));
         }
+        // After the skill's load error, the template's refusal keeps the
+        // draft, as any template's does.
+        let message = skill_block::skill_load_error("edit", "reason");
+        let (sent, updates) = expand_twice_then_send(
+            submit("/skill:edit go"),
+            "/skill:edit go",
+            vec![
+                Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: message.clone(),
+                }),
+                Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: "settings are invalid".into(),
+                }),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        assert!(sent.is_none());
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::SkillLoadFailed(failed), Update::Error { draft: Some(draft), .. }]
+                if *failed == message && draft == "/skill:edit go"
+        ));
         // A template still needs to exist, and a load error's wording does
         // not make a template's refusal one.
         let (sent, updates) = expand_then_send(
@@ -3889,18 +3947,29 @@ async fn queued_skill_commands_freeze_the_block_or_the_typed_text() {
         .await;
         assert_eq!(queued(sent), ("/skill:missing".into(), None));
         let message = skill_block::skill_load_error("broken", "reason");
-        let (sent, updates) = expand_then_send(
-            queue("/skill:broken"),
-            "/skill:broken",
-            Err(ProtocolError {
-                code: ErrorCode::InvalidRequest,
-                message: message.clone(),
-            }),
-            Duration::ZERO,
-        )
-        .await;
-        assert_eq!(queued(sent), ("/skill:broken".into(), None));
-        assert_eq!(load_failures(&updates), [message.as_str()]);
+        for (template, expanded) in [
+            (ServerResult::ExpandedPrompt(None), None),
+            (
+                ServerResult::ExpandedPrompt(Some("template".into())),
+                Some("template".into()),
+            ),
+        ] {
+            let (sent, updates) = expand_twice_then_send(
+                queue("/skill:broken"),
+                "/skill:broken",
+                vec![
+                    Err(ProtocolError {
+                        code: ErrorCode::InvalidRequest,
+                        message: message.clone(),
+                    }),
+                    Ok(template),
+                ],
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(queued(sent), ("/skill:broken".into(), expanded));
+            assert_eq!(load_failures(&updates), [message.as_str()]);
+        }
     })
     .await
     .unwrap();

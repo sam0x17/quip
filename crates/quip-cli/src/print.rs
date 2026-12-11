@@ -261,21 +261,26 @@ pub(super) async fn prepare_turn(
         .template_input()
         .filter(|input| quip_tui::prompt_template_name(input).is_some())
     {
-        let response = request(
-            client,
-            ClientAction::ExpandPromptTemplate {
-                session_id: session.id,
-                input: input.to_owned(),
-            },
-        )
-        .await;
-        // Pi reports a skill it could not read and sends the command as
-        // typed; a name no skill or template has is sent as typed too.
+        let ask = |templates_only| ClientAction::ExpandPromptTemplate {
+            session_id: session.id,
+            input: input.to_owned(),
+            templates_only,
+        };
+        let response = request(client, ask(false)).await;
+        // Pi reports a skill it could not read and then expands the command
+        // as a template; a name no skill or template has is sent as typed.
         let response = match (skill_block::split_skill_command(input), response) {
             (Some((name, _)), Err(error)) => match skill_load_error(name, error.as_ref()) {
                 Some(message) => {
                     eprintln!("{message}");
-                    ServerResult::ExpandedPrompt(None)
+                    match request(client, ask(true)).await {
+                        // A daemon from before `templates_only` answers the
+                        // same.
+                        Err(error) if skill_load_error(name, error.as_ref()).is_some() => {
+                            ServerResult::ExpandedPrompt(None)
+                        }
+                        response => response?,
+                    }
                 }
                 None => return Err(error),
             },

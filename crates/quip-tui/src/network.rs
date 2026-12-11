@@ -391,6 +391,20 @@ impl Pending {
     }
 }
 
+/// The daemon's error for a `/skill:` command whose skill `name` it found but
+/// could not read.
+fn skill_load_error<'a>(name: &str, error: &'a TuiError) -> Option<&'a str> {
+    match error {
+        TuiError::Runtime(RuntimeError::Remote(error))
+            if error.code == ErrorCode::InvalidRequest
+                && skill_block::is_skill_load_error(name, &error.message) =>
+        {
+            Some(&error.message)
+        }
+        _ => None,
+    }
+}
+
 fn prompt_pending(
     session: Session,
     branch: Branch,
@@ -725,30 +739,36 @@ impl Worker {
         } else {
             input
         };
-        // Pi sends a `/skill:` command as typed when no skill has its name,
-        // and after reporting a skill it could not read. The daemon runs
-        // skill discovery for the command, which can take as long as an
-        // inventory read.
+        // Pi sends a `/skill:` command as typed when neither a skill nor a
+        // template has its name. The daemon runs skill discovery for the
+        // command, which can take as long as an inventory read.
         let skill = skill_block::split_skill_command(input).map(|(name, _)| name);
-        let action = ClientAction::ExpandPromptTemplate {
+        let ask = |templates_only| ClientAction::ExpandPromptTemplate {
             session_id,
             input: input.to_owned(),
+            templates_only,
         };
-        let result = match skill {
-            Some(_) => self.ask_within(action, resources::REPLY_TIMEOUT).await,
-            None => self.ask(action).await,
+        let mut result = match skill {
+            Some(_) => self.ask_within(ask(false), resources::REPLY_TIMEOUT).await,
+            None => self.ask(ask(false)).await,
         };
-        let result = match (skill, result) {
-            (Some(name), Err(TuiError::Runtime(RuntimeError::Remote(error))))
-                if error.code == ErrorCode::InvalidRequest
-                    && skill_block::is_skill_load_error(name, &error.message) =>
+        // Pi reports a skill it could not read, and then expands the command
+        // as a template.
+        if let Some(name) = skill
+            && let Err(error) = &result
+            && let Some(message) = skill_load_error(name, error)
+        {
+            self.emit(Update::SkillLoadFailed(message.to_owned())).await;
+            result = self.ask_within(ask(true), resources::REPLY_TIMEOUT).await;
+            // A daemon from before `templates_only` answers the same.
+            if result
+                .as_ref()
+                .is_err_and(|error| skill_load_error(name, error).is_some())
             {
-                self.emit(Update::SkillLoadFailed(error.message)).await;
                 return Ok(None);
             }
-            (_, result) => result?,
-        };
-        match result {
+        }
+        match result? {
             ServerResult::ExpandedPrompt(Some(text))
                 if text.len()
                     <= MAX_STORED_TEXT_BYTES.saturating_sub(prompt.input_prefix().len())

@@ -158,7 +158,27 @@ impl SessionResources {
         id: SessionId,
         input: Option<String>,
     ) -> Result<ServerResult, ProtocolError> {
-        let request = input.map_or(Request::Inventory, Request::Expand);
+        let request = input.map_or(Request::Inventory, |input| Request::Expand {
+            input,
+            templates_only: false,
+        });
+        self.run(journal, chat, id, request).await
+    }
+
+    /// The expansion of `input` as a prompt template only, as Pi expands a
+    /// `/skill:` command after reporting that the named skill could not be
+    /// loaded.
+    pub async fn expand_template(
+        &self,
+        journal: &JournalHandle,
+        chat: Option<&Arc<EphemeralChat>>,
+        id: SessionId,
+        input: String,
+    ) -> Result<ServerResult, ProtocolError> {
+        let request = Request::Expand {
+            input,
+            templates_only: true,
+        };
         self.run(journal, chat, id, request).await
     }
 
@@ -220,14 +240,18 @@ impl SessionResources {
                     .build()
                 };
                 match request {
-                    Request::Expand(input) => {
+                    Request::Expand {
+                        input,
+                        templates_only,
+                    } => {
                         // Pi expands `/skill:name` before templates, and a
                         // name no skill has reaches them unchanged, so a
                         // template named `skill:x` still expands. Skills are
                         // found as the inventory finds them, so with
                         // inference they expand while the settings file is
                         // invalid.
-                        if let Some(command) = skill_block::split_skill_command(&input)
+                        if !templates_only
+                            && let Some(command) = skill_block::split_skill_command(&input)
                             && let Some(turn) = TurnSkills::for_chat(turns.as_deref(), &settings)
                             && let Some(text) =
                                 expand_skill(&turn, &environment, cancelled, command)?
@@ -260,8 +284,12 @@ impl SessionResources {
 /// What a resource worker answers.
 enum Request {
     Inventory,
-    /// The expansion of this input as a prompt template.
-    Expand(String),
+    /// The expansion of `input` as a `/skill:` command or a prompt template,
+    /// or as a template only.
+    Expand {
+        input: String,
+        templates_only: bool,
+    },
     /// The inventory, sent with what a reload did with MCP connections.
     Reload(McpReload),
 }
@@ -294,8 +322,9 @@ fn load(
 /// which includes every skill while skills are off or disabled by name, so
 /// the command reaches templates and then the model as typed. A skill that is
 /// found but cannot be read, for example because its file changed since
-/// discovery, is [`skill_block::skill_load_error`], which clients report
-/// before they send the command as typed, as Pi does.
+/// discovery, is [`skill_block::skill_load_error`]. Clients report it and
+/// then, as Pi does, ask for the command's expansion as a template only,
+/// sending it as typed when no template has its name.
 fn expand_skill(
     turn: &TurnSkills,
     environment: &[(OsString, OsString)],

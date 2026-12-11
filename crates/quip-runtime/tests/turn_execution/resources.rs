@@ -175,6 +175,7 @@ async fn discovery_and_inference_use_the_session_worktree_and_refresh_instructio
         ClientAction::ExpandPromptTemplate {
             session_id: session.id,
             input: "/review-π \"file with spaces\" '$1'".into(),
+            templates_only: false,
         },
     )
     .await
@@ -776,6 +777,7 @@ async fn invalid_settings_leave_an_inventory_that_names_their_error() {
             .request(ClientAction::ExpandPromptTemplate {
                 session_id: session.id,
                 input: "/local".into(),
+                templates_only: false,
             })
             .await,
         Err(RuntimeError::Remote(ProtocolError {
@@ -855,9 +857,21 @@ async fn expand(
     session_id: SessionId,
     input: &str,
 ) -> Result<Option<String>, ProtocolError> {
+    expansion(client, session_id, input, false).await
+}
+
+/// What the daemon answers `input` with, as a template only when
+/// `templates_only` is set.
+async fn expansion(
+    client: &mut Client,
+    session_id: SessionId,
+    input: &str,
+    templates_only: bool,
+) -> Result<Option<String>, ProtocolError> {
     let request = ClientAction::ExpandPromptTemplate {
         session_id,
         input: input.into(),
+        templates_only,
     };
     match bounded(client.request(request)).await {
         Ok(ServerResult::ExpandedPrompt(text)) => Ok(text),
@@ -1003,6 +1017,33 @@ async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
             .unwrap_err()
             .message
     ));
+    // Pi then expands the command as a template, which a client asks for
+    // with `templates_only`. A template named after the skill expands only
+    // then, and a skill that can be read does not expand at all.
+    write(
+        &f.cwd.join(".quip/prompts/skill:broken.md"),
+        "template for $1",
+    );
+    write(
+        &f.cwd.join(".quip/prompts/skill:bytes.md"),
+        "bytes template",
+    );
+    assert!(
+        expand(&mut client, session.id, "/skill:broken now")
+            .await
+            .is_err()
+    );
+    for (input, expanded) in [
+        ("/skill:broken now", Some("template for now")),
+        ("/skill:bytes now", Some("bytes template")),
+        ("/skill:missing now", None),
+    ] {
+        assert_eq!(
+            expansion(&mut client, session.id, input, true).await,
+            Ok(expanded.map(str::to_owned)),
+            "{input}"
+        );
+    }
     drop(client);
     daemon.stop().await;
 }

@@ -403,6 +403,13 @@ pub enum ClientAction {
         session_id: SessionId,
         #[serde(with = "prompt_text")]
         input: String,
+        /// Expand `input` as a prompt template only, never as a `/skill:`
+        /// command. Pi expands a `/skill:` command as a template after it
+        /// reports that the named skill could not be loaded, so a client asks
+        /// again with this set. A daemon from before the field ignores it and
+        /// answers with the same error.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        templates_only: bool,
     },
     /// Create a memory-only root chat and bind this connection to its journal.
     OpenEphemeral {
