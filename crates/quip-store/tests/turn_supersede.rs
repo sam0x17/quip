@@ -1,0 +1,462 @@
+//! `BeginTurn.supersede`: a new user turn that starts in place of a paused or
+//! interrupted one, as a turn starts after an abort.
+
+use quip_store::{SUPERSEDED_CALL, SUPERSEDED_REASON, Store, StoreError};
+use quip_types::*;
+use serde_json::json;
+
+fn execute(store: &mut Store, command: Command) -> CommandResult {
+    store
+        .execute(&CommandRequest::new(command), 10)
+        .unwrap()
+        .result
+}
+
+fn as_run(result: CommandResult) -> Run {
+    match result {
+        CommandResult::Run(run) => run,
+        other => panic!("expected a run, got {other:?}"),
+    }
+}
+
+fn chat(store: &mut Store) -> Session {
+    match execute(
+        store,
+        Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: "/synthetic/project".into(),
+            name: "replaced turns".into(),
+            environment: None,
+            tools: None,
+        },
+    ) {
+        CommandResult::Session(session) => session,
+        other => panic!("expected a session, got {other:?}"),
+    }
+}
+
+fn revision(store: &Store, branch: BranchId) -> Revision {
+    store.get_branch(branch).unwrap().context_revision
+}
+
+fn turn(
+    store: &Store,
+    session: &Session,
+    text: &str,
+    supersede: Option<RunLease>,
+) -> CommandRequest {
+    CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        expected_revision: revision(store, session.active_branch),
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, text),
+        supersede,
+    })
+}
+
+fn begin(store: &mut Store, session: &Session) -> Run {
+    let request = turn(store, session, "first task", None);
+    as_run(store.execute(&request, 10).unwrap().result)
+}
+
+fn append(store: &mut Store, session: &Session, run: &Run, message: Message) -> NodeId {
+    let id = NodeId::new();
+    let revision = revision(store, session.active_branch);
+    execute(
+        store,
+        Command::AppendNode {
+            session_id: session.id,
+            branch_id: session.active_branch,
+            expected_revision: revision,
+            id,
+            payload: NodePayload::Message(message),
+            lease: Some(run.lease()),
+            consume_mail: None,
+        },
+    );
+    id
+}
+
+fn set_state(store: &mut Store, run: &Run, state: RunState) -> Run {
+    as_run(execute(
+        store,
+        Command::SetRunState {
+            lease: run.lease(),
+            state,
+            reason: Some("fixture".into()),
+        },
+    ))
+}
+
+fn calls(ids: &[&str]) -> Message {
+    let mut message = Message::text(Role::Assistant, "Working on it.");
+    message
+        .content
+        .extend(ids.iter().map(|id| ContentBlock::ToolCall {
+            call_id: (*id).into(),
+            name: "read".into(),
+            arguments: json!({"path": format!("{id}.txt")}),
+        }));
+    message
+}
+
+fn prepare(store: &mut Store, run: &Run, call_id: &str, effect: EffectKind) -> ToolInvocation {
+    match execute(
+        store,
+        Command::PrepareTool {
+            lease: run.lease(),
+            id: ToolInvocationId::new(),
+            call_id: call_id.into(),
+            name: "read".into(),
+            arguments: json!({"path": format!("{call_id}.txt")}),
+            effect,
+        },
+    ) {
+        CommandResult::Tool(tool) => tool,
+        other => panic!("expected a tool, got {other:?}"),
+    }
+}
+
+fn start(store: &mut Store, run: &Run, tool: &ToolInvocation) {
+    execute(
+        store,
+        Command::StartTool {
+            lease: run.lease(),
+            id: tool.id,
+        },
+    );
+}
+
+fn message_text(node: &ConversationNode) -> (Role, Option<&str>, String) {
+    let NodePayload::Message(message) = &node.payload else {
+        panic!("expected a message, got {:?}", node.payload);
+    };
+    let text = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    (message.role, message.tool_call_id.as_deref(), text)
+}
+
+/// A paused or interrupted one-off turn ends cancelled with the reason, what
+/// it committed stays in history, and the new turn's user message follows it
+/// in the same transaction. Input still queued on the branch waits for the
+/// new turn, and a retry returns the receipt.
+#[test]
+fn a_new_turn_replaces_a_paused_or_interrupted_one() {
+    for stopped in [RunState::Paused, RunState::Interrupted] {
+        let mut store = Store::in_memory().unwrap();
+        let session = chat(&mut store);
+        let first = begin(&mut store, &session);
+        let partial = append(
+            &mut store,
+            &session,
+            &first,
+            Message::text(Role::Assistant, "Partial answer"),
+        );
+        execute(
+            &mut store,
+            Command::QueueInput {
+                session_id: session.id,
+                branch_id: session.active_branch,
+                lease: first.lease(),
+                input: QueuedInput {
+                    id: NodeId::new(),
+                    kind: QueuedInputKind::FollowUp,
+                    text: "too large for the editor".into(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                },
+            },
+        );
+        let stopped_run = set_state(&mut store, &first, stopped);
+        let before = store.last_event_sequence().unwrap();
+        let request = turn(&store, &session, "start over", Some(stopped_run.lease()));
+        let receipt = store.execute(&request, 20).unwrap();
+        let replacing = match &receipt.result {
+            CommandResult::Run(run) => run.clone(),
+            other => panic!("expected the new run, got {other:?}"),
+        };
+        assert_eq!(replacing.state, RunState::Running, "{stopped:?}");
+        assert_ne!(replacing.id, first.id);
+        let ended = store.get_run(first.id).unwrap();
+        assert_eq!(ended.state, RunState::Cancelled, "{stopped:?}");
+        assert_eq!(ended.reason.as_deref(), Some(SUPERSEDED_REASON));
+        assert_eq!(
+            store.active_run(session.id).unwrap(),
+            Some(replacing.clone())
+        );
+
+        let nodes = store.read_branch(session.active_branch, None, 10).unwrap();
+        assert_eq!(nodes.len(), 3, "{nodes:?}");
+        assert_eq!(nodes[1].id, partial);
+        assert_eq!(nodes[0].parent, Some(partial));
+        assert_eq!(
+            message_text(&nodes[0]),
+            (Role::User, None, "start over".to_owned())
+        );
+        let Command::BeginTurn { user_node_id, .. } = &request.command else {
+            unreachable!()
+        };
+        assert_eq!(nodes[0].id, *user_node_id);
+
+        let events = store.read_events(before, 10).unwrap();
+        assert!(
+            matches!(&events[0].event, Event::RunChanged(run) if run.id == first.id && run.state == RunState::Cancelled)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(&event.event, Event::RunChanged(run) if run == &replacing))
+        );
+        assert_eq!(
+            store
+                .queued_inputs(session.id, session.active_branch)
+                .unwrap()
+                .len(),
+            1
+        );
+        let after = store.last_event_sequence().unwrap();
+        assert_eq!(store.execute(&request, 30).unwrap(), receipt);
+        assert_eq!(store.last_event_sequence().unwrap(), after);
+    }
+}
+
+/// Only the chat's own paused or interrupted turn, under the lease the client
+/// read and on the branch it names, is replaced; each refusal changes
+/// nothing.
+#[test]
+fn only_the_unfinished_turn_the_client_read_is_replaced() {
+    let mut store = Store::in_memory().unwrap();
+    let session = chat(&mut store);
+    let first = begin(&mut store, &session);
+    let refused = |store: &mut Store, request: &CommandRequest, run: &Run, expected: &str| {
+        let before = store.last_event_sequence().unwrap();
+        let result = store.execute(request, 20);
+        assert!(
+            matches!(&result, Err(StoreError::Conflict(message)) if message.contains(expected)),
+            "{result:?}"
+        );
+        assert_eq!(store.last_event_sequence().unwrap(), before);
+        assert_eq!(&store.get_run(run.id).unwrap(), run);
+    };
+    // A running turn still owns the chat.
+    let request = turn(&store, &session, "start over", Some(first.lease()));
+    refused(
+        &mut store,
+        &request,
+        &first,
+        "only a paused or interrupted turn",
+    );
+    // A blocked turn waits for its blocker and /run-resume.
+    let blocked = set_state(&mut store, &first, RunState::Blocked);
+    let request = turn(&store, &session, "start over", Some(blocked.lease()));
+    refused(
+        &mut store,
+        &request,
+        &blocked,
+        "only a paused or interrupted turn",
+    );
+    let resumed = as_run(execute(
+        &mut store,
+        Command::ResumeRun {
+            run_id: first.id,
+            expected_epoch: blocked.epoch,
+        },
+    ));
+    let paused = set_state(&mut store, &resumed, RunState::Paused);
+    // A lease from before the pause.
+    let request = turn(&store, &session, "start over", Some(resumed.lease()));
+    refused(
+        &mut store,
+        &request,
+        &paused,
+        "has changed since it was read",
+    );
+    // Another branch of the chat.
+    let other = BranchId::new();
+    execute(
+        &mut store,
+        Command::ForkBranch {
+            session_id: session.id,
+            id: other,
+            from: None,
+        },
+    );
+    let mut elsewhere = turn(&store, &session, "start over", Some(paused.lease()));
+    if let Command::BeginTurn { branch_id, .. } = &mut elsewhere.command {
+        *branch_id = other;
+    }
+    refused(&mut store, &elsewhere, &paused, "belongs to another branch");
+    // A stale context revision is checked before the turn ends.
+    let mut stale = turn(&store, &session, "start over", Some(paused.lease()));
+    if let Command::BeginTurn {
+        expected_revision, ..
+    } = &mut stale.command
+    {
+        *expected_revision += 1;
+    }
+    refused(&mut store, &stale, &paused, "expected revision");
+    // A user node ID already in use fails the append after the turn ended,
+    // and the whole transaction rolls back.
+    let used = store
+        .get_branch(session.active_branch)
+        .unwrap()
+        .head
+        .unwrap();
+    let mut reused = turn(&store, &session, "start over", Some(paused.lease()));
+    if let Command::BeginTurn { user_node_id, .. } = &mut reused.command {
+        *user_node_id = used;
+    }
+    refused(&mut store, &reused, &paused, "already exists in nodes");
+    // A turn that ended has nothing to replace.
+    let request = turn(&store, &session, "start over", Some(paused.lease()));
+    let replacing = as_run(store.execute(&request, 20).unwrap().result);
+    let completed = set_state(&mut store, &replacing, RunState::Completed);
+    let request = turn(&store, &session, "again", Some(paused.lease()));
+    refused(&mut store, &request, &completed, "no unfinished turn");
+}
+
+/// A call that is prepared, or whose outcome is unknown, keeps the turn for
+/// `/run-resume` and reconciliation.
+#[test]
+fn a_turn_with_an_unsettled_call_is_not_replaced() {
+    for started in [false, true] {
+        let mut store = Store::in_memory().unwrap();
+        let session = chat(&mut store);
+        let run = begin(&mut store, &session);
+        append(&mut store, &session, &run, calls(&["edit"]));
+        let tool = prepare(&mut store, &run, "edit", EffectKind::Mutating);
+        if started {
+            start(&mut store, &run, &tool);
+        }
+        let paused = set_state(&mut store, &run, RunState::Paused);
+        let state = store.get_tool(tool.id).unwrap().state;
+        assert_eq!(
+            state,
+            if started {
+                ToolState::OutcomeUnknown
+            } else {
+                ToolState::Prepared
+            }
+        );
+        let before = store.last_event_sequence().unwrap();
+        let request = turn(&store, &session, "start over", Some(paused.lease()));
+        let result = store.execute(&request, 20);
+        assert!(
+            matches!(&result, Err(StoreError::Conflict(message)) if message.contains("has not settled")),
+            "{result:?}"
+        );
+        assert_eq!(store.last_event_sequence().unwrap(), before);
+        assert_eq!(store.get_run(run.id).unwrap(), paused);
+    }
+}
+
+/// The calls of the replaced turn's last response that have no result get
+/// one before the new user message, in the response's order: the result a
+/// call recorded when its turn stopped, or `SUPERSEDED_CALL` for one that
+/// never started. Shell output the open group held back lands next.
+#[test]
+fn the_replaced_turns_open_calls_get_results_before_the_new_turn() {
+    let mut store = Store::in_memory().unwrap();
+    let session = chat(&mut store);
+    let run = begin(&mut store, &session);
+    append(
+        &mut store,
+        &session,
+        &run,
+        calls(&["done", "stopped", "never"]),
+    );
+    let done = prepare(&mut store, &run, "done", EffectKind::ReadOnly);
+    start(&mut store, &run, &done);
+    let revision = revision(&store, session.active_branch);
+    execute(
+        &mut store,
+        Command::SettleToolAndAppend {
+            lease: run.lease(),
+            id: done.id,
+            outcome: ToolOutcome {
+                content: vec![ContentBlock::text("done contents")],
+                is_error: false,
+                structured_content: serde_json::Value::Null,
+            },
+            expected_revision: revision,
+            node_id: NodeId::new(),
+        },
+    );
+    let stopped = prepare(&mut store, &run, "stopped", EffectKind::ReadOnly);
+    start(&mut store, &run, &stopped);
+    let shell = UserShellRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        command: "pwd".into(),
+        exclude_from_context: false,
+    };
+    assert!(store.start_user_shell(&shell, 10).unwrap());
+    store
+        .finish_user_shell(
+            &UserShellRecord {
+                request: shell.clone(),
+                status: UserShellStatus::Completed { exit_code: 0 },
+                output: "/synthetic/project".into(),
+                truncated: false,
+                artifact: None,
+                output_offset: 0,
+            },
+            11,
+        )
+        .unwrap();
+    // The pause settles the started read-only call as interrupted, without
+    // its result in the context yet, and the open group holds the shell.
+    let paused = set_state(&mut store, &run, RunState::Paused);
+    let interrupted = store.get_tool(stopped.id).unwrap();
+    assert_eq!(interrupted.state, ToolState::Settled);
+    assert_eq!(interrupted.result_node_id, None);
+    let held = store.read_branch(session.active_branch, None, 20).unwrap();
+    assert_eq!(held.len(), 3);
+
+    let request = turn(&store, &session, "start over", Some(paused.lease()));
+    let replacing = as_run(store.execute(&request, 20).unwrap().result);
+    let mut nodes = store.read_branch(session.active_branch, None, 20).unwrap();
+    nodes.reverse();
+    assert_eq!(nodes.len(), 7, "{nodes:?}");
+    // Each result reads as the executor would have appended it.
+    let recorded = interrupted.outcome.clone().unwrap();
+    assert_eq!(
+        nodes[3].payload,
+        NodePayload::Message(recorded.message("stopped".into()))
+    );
+    let not_run = ToolOutcome {
+        content: vec![ContentBlock::text(SUPERSEDED_CALL)],
+        is_error: true,
+        structured_content: serde_json::Value::Null,
+    };
+    assert_eq!(
+        nodes[4].payload,
+        NodePayload::Message(not_run.message("never".into()))
+    );
+    assert_eq!(nodes[5].id, NodeId(shell.id.0));
+    assert!(matches!(nodes[5].payload, NodePayload::UserShell(_)));
+    assert_eq!(
+        message_text(&nodes[6]),
+        (Role::User, None, "start over".to_owned())
+    );
+    let interrupted = store.get_tool(stopped.id).unwrap();
+    assert_eq!(interrupted.result_node_id, Some(nodes[3].id));
+    let tools = store.list_run_tools(run.id, None, 10).unwrap();
+    let never = tools.iter().find(|tool| tool.call_id == "never").unwrap();
+    assert_eq!(never.state, ToolState::Settled);
+    assert_eq!(never.effect, EffectKind::Unknown);
+    assert_eq!(never.result_node_id, Some(nodes[4].id));
+    assert_eq!(never.outcome, Some(not_run));
+    assert_eq!(replacing.branch_id, session.active_branch);
+}

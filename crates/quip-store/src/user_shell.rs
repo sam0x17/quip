@@ -282,7 +282,7 @@ pub(super) fn publish_ready(c: &Connection, branch_id: BranchId, now: TimestampM
     let mut verified_tail = false;
     loop {
         if !record.request.exclude_from_context && !verified_tail {
-            if !closed_tool_group(c, branch.head)? {
+            if !open_tool_calls(c, branch.head)?.is_empty() {
                 break;
             }
             verified_tail = true;
@@ -309,9 +309,15 @@ pub(super) fn publish_ready(c: &Connection, branch_id: BranchId, now: TimestampM
     Ok(())
 }
 
-/// Read only the conversational suffix that could still own tool calls.
-/// Context edits and diagnostic nodes can occur after an interrupted stream.
-fn closed_tool_group(c: &Connection, mut cursor: Option<NodeId>) -> Result<bool> {
+/// One call of an assistant response: its ID, tool name and arguments.
+pub(super) type OpenCall = (String, String, serde_json::Value);
+
+/// The calls without a result in the tool group that ends the context at
+/// `cursor`, in their response's order: none when the context ends in a
+/// closed group or anything else. Reads only the conversational suffix that
+/// could still own tool calls; context edits and diagnostic nodes can occur
+/// after an interrupted stream.
+pub(super) fn open_tool_calls(c: &Connection, mut cursor: Option<NodeId>) -> Result<Vec<OpenCall>> {
     let mut retained_start = None;
     let mut responses = HashSet::new();
     let mut edits = HashMap::new();
@@ -338,33 +344,45 @@ fn closed_tool_group(c: &Connection, mut cursor: Option<NodeId>) -> Result<bool>
                 }
                 match message.role {
                     Role::System => {}
-                    Role::User => return Ok(true),
+                    Role::User => return Ok(Vec::new()),
                     Role::Tool => {
                         responses.extend(message.tool_call_id);
                     }
                     Role::Assistant => {
-                        return Ok(message.content.iter().all(|block| match block {
-                            ContentBlock::ToolCall { call_id, .. } => responses.contains(call_id),
-                            _ => true,
-                        }));
+                        return Ok(message
+                            .content
+                            .into_iter()
+                            .filter_map(|block| match block {
+                                ContentBlock::ToolCall {
+                                    call_id,
+                                    name,
+                                    arguments,
+                                } if !responses.contains(&call_id) => {
+                                    Some((call_id, name, arguments))
+                                }
+                                _ => None,
+                            })
+                            .collect());
                     }
                 }
             }
-            NodePayload::UserShell(shell) if !shell.exclude_from_context => return Ok(true),
+            NodePayload::UserShell(shell) if !shell.exclude_from_context => return Ok(Vec::new()),
             NodePayload::CustomMessage { .. } if edits.remove(&id) != Some(None) => {
-                return Ok(true);
+                return Ok(Vec::new());
             }
             NodePayload::Compaction { first_kept, .. } if retained_start.is_none() => {
                 let Some(start) = first_kept else {
-                    return Ok(true);
+                    return Ok(Vec::new());
                 };
                 retained_start = Some(start);
             }
-            NodePayload::AgentMail { .. } | NodePayload::BranchSummary { .. } => return Ok(true),
+            NodePayload::AgentMail { .. } | NodePayload::BranchSummary { .. } => {
+                return Ok(Vec::new());
+            }
             _ => {}
         }
     }
-    Ok(true)
+    Ok(Vec::new())
 }
 
 pub(super) fn recover(c: &Connection, now: TimestampMs) -> Result<()> {

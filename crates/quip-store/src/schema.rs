@@ -1223,7 +1223,7 @@ mod tests {
 
     /// A journal at the schema chat deletion ships (11) stays there through a
     /// fork into another directory and snapshot, a count of snapshot
-    /// references and a refused supersede. It takes the binding step on the
+    /// references and a turn that replaces a paused one. It takes the binding step on the
     /// first directory override, with one backup, and a schema 11 build then
     /// refuses it, without changing the file, instead of dropping the binding
     /// from session records it rewrites.
@@ -1289,7 +1289,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
-        // Neither counting references nor a supersede that the store refuses
+        // Neither counting references nor a turn that replaces a paused one
         // takes a step.
         assert_eq!(store.environment_references().unwrap().len(), 2);
         let CommandResult::Run(run) = store
@@ -1306,7 +1306,7 @@ mod tests {
         else {
             panic!("expected a run");
         };
-        store
+        let CommandResult::Run(paused) = store
             .execute(
                 &CommandRequest::new(Command::SetRunState {
                     lease: run.lease(),
@@ -1315,7 +1315,11 @@ mod tests {
                 }),
                 1,
             )
-            .unwrap();
+            .unwrap()
+            .result
+        else {
+            panic!("expected a run");
+        };
         let supersede = CommandRequest::new(Command::BeginTurn {
             id: RunId::new(),
             session_id: id,
@@ -1323,13 +1327,23 @@ mod tests {
             expected_revision: 1,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "start over"),
-            supersede: Some(run.lease()),
+            supersede: Some(paused.lease()),
         });
-        assert!(matches!(
-            store.execute(&supersede, 1),
-            Err(StoreError::Invalid(message)) if message.contains("/run-resume")
-        ));
+        let CommandResult::Run(replacing) = store.execute(&supersede, 1).unwrap().result else {
+            panic!("expected the new run");
+        };
+        assert_eq!(store.get_run(run.id).unwrap().state, RunState::Cancelled);
         assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        store
+            .execute(
+                &CommandRequest::new(Command::SetRunState {
+                    lease: replacing.lease(),
+                    state: RunState::Completed,
+                    reason: None,
+                }),
+                1,
+            )
+            .unwrap();
         let index = |store: &Store| -> bool {
             store
                 .connection

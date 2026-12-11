@@ -434,11 +434,6 @@ fn apply_with_waiting(
             message,
             supersede,
         } => {
-            if supersede.is_some() {
-                return Err(StoreError::Invalid(
-                    "starting a turn in place of a paused one is not supported yet; use /run-resume".into(),
-                ));
-            }
             if message.role != Role::User
                 || message.tool_call_id.is_some()
                 || message.content.iter().any(|block| {
@@ -458,13 +453,24 @@ fn apply_with_waiting(
                     "a turn must begin with a user message".into(),
                 ));
             }
+            let expected_revision = match supersede {
+                Some(lease) => supersede::end_replaced_run(
+                    c,
+                    *session_id,
+                    *branch_id,
+                    *expected_revision,
+                    *lease,
+                    now,
+                )?,
+                None => *expected_revision,
+            };
             let run = begin_run(c, *id, *session_id, *branch_id, now, true)?;
             apply(
                 c,
                 &Command::AppendNode {
                     session_id: *session_id,
                     branch_id: *branch_id,
-                    expected_revision: *expected_revision,
+                    expected_revision,
                     id: *user_node_id,
                     payload: NodePayload::Message(message.clone()),
                     lease: Some(run.lease()),

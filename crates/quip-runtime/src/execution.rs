@@ -904,18 +904,23 @@ impl Supervisor {
                 "a retired ephemeral run already recorded external effects",
             ));
         }
+        // A resumed run, or the paused one a new turn replaces, may still
+        // have its executor cleaning up.
+        let finishing = match &request.command {
+            Command::ResumeRun { run_id, .. } => Some(*run_id),
+            Command::BeginTurn { supersede, .. } => supersede.map(|lease| lease.run_id),
+            _ => None,
+        };
+        if finishing.is_some_and(|run_id| self.active.contains_key(&run_id)) {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "previous executor is still finishing; retry the same command ID",
+            ));
+        }
         if self.at_active_work_limit() {
             return Err(protocol(
                 ErrorCode::Busy,
                 "active-run limit reached; retry the same command ID",
-            ));
-        }
-        if let Command::ResumeRun { run_id, .. } = &request.command
-            && self.active.contains_key(run_id)
-        {
-            return Err(protocol(
-                ErrorCode::Busy,
-                "previous executor is still finishing; retry the same command ID",
             ));
         }
         let session_id = match request.command {

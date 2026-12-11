@@ -64,6 +64,8 @@ mod retry;
 mod settings;
 #[path = "turn_execution/settings_reads.rs"]
 mod settings_reads;
+#[path = "turn_execution/supersede.rs"]
+mod supersede;
 #[path = "turn_execution/tool_patch.rs"]
 mod tool_patch;
 #[path = "turn_execution/tool_selection.rs"]

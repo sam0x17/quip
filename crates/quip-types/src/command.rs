@@ -163,8 +163,8 @@ pub enum Command {
         user_node_id: NodeId,
         message: Message,
         /// Cancel this paused or interrupted one-off run and start the turn
-        /// in its place, as Pi does after an abort. Refused until the store
-        /// implements it.
+        /// in its place, as a turn starts after an abort. The daemon answers
+        /// Busy while the run's executor is still finishing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supersede: Option<RunLease>,
     },

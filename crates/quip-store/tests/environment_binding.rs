@@ -1385,8 +1385,10 @@ fn a_missing_or_empty_journal_is_absent_and_a_newer_one_is_refused() {
     ));
 }
 
+/// A turn that starts in place of a paused one writes no binding, so it
+/// leaves the journal below the binding schema.
 #[test]
-fn a_turn_cannot_replace_a_paused_run_yet() {
+fn a_turn_that_replaces_a_paused_one_takes_no_binding_step() {
     let mut fixture = Fixture::new();
     let root = fixture.root.clone();
     let CommandResult::Run(run) = fixture
@@ -1419,24 +1421,31 @@ fn a_turn_cannot_replace_a_paused_run_yet() {
     else {
         panic!("expected a run");
     };
-    let before = fixture.store.last_event_sequence().unwrap();
-    let refused = fixture.store.execute(
-        &CommandRequest::new(Command::BeginTurn {
-            id: RunId::new(),
-            session_id: root.id,
-            branch_id: root.active_branch,
-            expected_revision: 0,
-            user_node_id: NodeId::new(),
-            message: Message::text(Role::User, "start over"),
-            supersede: Some(paused.lease()),
-        }),
-        4,
+    let CommandResult::Run(replacing) = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::BeginTurn {
+                id: RunId::new(),
+                session_id: root.id,
+                branch_id: root.active_branch,
+                expected_revision: 0,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "start over"),
+                supersede: Some(paused.lease()),
+            }),
+            4,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected the new run");
+    };
+    assert_eq!(replacing.state, RunState::Running);
+    assert_eq!(
+        fixture.store.get_run(run.id).unwrap().state,
+        RunState::Cancelled
     );
-    assert!(
-        matches!(refused, Err(StoreError::Invalid(message)) if message.contains("/run-resume"))
-    );
-    assert_eq!(fixture.store.last_event_sequence().unwrap(), before);
-    assert_eq!(fixture.store.get_run(run.id).unwrap(), paused);
+    assert_eq!(fixture.get(root.id).binding, None);
     assert!(fixture.version() < BINDING_SCHEMA);
 }
 
