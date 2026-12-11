@@ -45,9 +45,12 @@
 //! milestone T3; the projection profile, calibration, the audit and the
 //! rest of the error mapping are T2.
 
+mod audit;
 mod command;
+mod context;
 mod encode;
 mod errors;
+pub mod loopback;
 mod process;
 pub mod protocol;
 mod provider;
@@ -55,10 +58,17 @@ mod step;
 mod stream;
 mod sweep;
 
+pub use audit::{
+    AuditReport, Expectations, Finding, RESEND_LINE, Records, RequestRecord, STRIP_LINE, Verdict,
+    audit, digest, scan_debug_log,
+};
 pub use command::{
     Audit, CALIBRATION_API_KEY, CALIBRATION_KEPT, Controls, MCP_CONFIG, MCP_SERVER, Overlay,
     Profile, REMOVED_PREFIXES, REMOVED_VARIABLES, StepArgs, args, control_variables, environment,
     is_removed,
+};
+pub use context::{
+    HOST_TEXT, PINNED_KINDS, Templates, lines_text, pinned_lines, pinned_message_text, utc_date,
 };
 pub use encode::{Encoded, SessionPlan, encode};
 pub use errors::{RATE_LIMIT_FLOOR_MS, SIGNED_OUT};

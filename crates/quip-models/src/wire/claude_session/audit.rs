@@ -1,0 +1,867 @@
+//! The per-step audit (CT §12.1): what Claude Code says it sent, from its
+//! own request records, checked against what Quip wrote.
+//!
+//! With persistence on (`audit = "records"`), Claude Code appends records
+//! to the session file it resumed. After the process exits, and before the
+//! step directory goes, the lines Quip didn't write are read into
+//! [`Records`]:
+//!
+//! - `api-request`: one per HTTP request, with the model, betas,
+//!   `max_tokens`, thinking and `context_management` (`params`, an object
+//!   since 2.1.341, a JSON string before), the message digests (`tail`)
+//!   after the `keep` messages of an earlier request (`base`), and the
+//!   shape's hash;
+//! - `api-request-shape`: the system blocks without the billing block, and
+//!   the tools as sent;
+//! - `api-request-blob`: a message the file doesn't hold, such as the
+//!   context lines' system message, by the hash `tail` names it with;
+//! - `api-request-route`: the provider and credential kind, as labels;
+//! - the attachment lines Claude Code added itself: `thinking_stripped`
+//!   after its hidden strip-and-resend, or its own `environment`, `model`
+//!   or `date` line when a pinned one didn't match.
+//!
+//! [`audit`] compares them with the step's [`Expectations`]: exactly one
+//! request and no strip; the system blocks and the tools; the model,
+//! `max_tokens`, thinking and `context_management`; each message, by the
+//! digest Claude Code computes ([`digest`]: SHA-256 of `{role, content}`
+//! without `cache_control`, keys sorted, compact, numbers as JavaScript
+//! prints them) or, for the system message, through its blob; and the
+//! credential label. Each difference is a [`Finding`], named, never with
+//! content; [`AuditReport::verdict`] is the drift response (CT §12.4).
+//!
+//! With `audit = "debug-log"`, only the two hidden-resend lines of Claude
+//! Code's debug log are looked for ([`scan_debug_log`]): the variant
+//! detects resends and checks nothing else.
+//!
+//! The records hold digests and labels, and the blobs hold messages; none
+//! of it is logged, and the `Debug` of each type shows counts only.
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{fmt, fmt::Write as _};
+
+/// The debug-log line of the hidden strip-and-resend after a 400 naming a
+/// thinking signature (CT §11.2).
+pub const STRIP_LINE: &str = "stripping all thinking blocks and retrying";
+
+/// The debug-log line of the hidden resend after any other 400.
+pub const RESEND_LINE: &str = "sending the request again without the";
+
+/// One `api-request` record.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RequestRecord {
+    pub shape_hash: Option<String>,
+    /// `params` as an object, whichever way the version wrote it.
+    pub params: Value,
+    /// The earlier request whose first `keep` messages this one repeats.
+    pub base: Option<String>,
+    pub keep: u64,
+    /// The digests of the messages after the kept ones.
+    pub tail: Vec<String>,
+    pub query_source: Option<String>,
+}
+
+/// The lines Claude Code appended to a step's session file.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Records {
+    pub requests: Vec<RequestRecord>,
+    /// `(shapeHash, shape)`.
+    pub shapes: Vec<(String, Value)>,
+    /// `(hash, message)`.
+    pub blobs: Vec<(String, Value)>,
+    /// The credential labels of `api-request-route`, other than
+    /// `unrecorded`.
+    pub credentials: Vec<String>,
+    /// The provider labels of `api-request-route`, other than `unrecorded`.
+    pub providers: Vec<String>,
+    /// The objects of the attachment lines Claude Code appended.
+    pub attachments: Vec<Value>,
+    /// Lines appended in all.
+    pub lines: usize,
+}
+
+impl fmt::Debug for Records {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Records")
+            .field("requests", &self.requests.len())
+            .field("shapes", &self.shapes.len())
+            .field("blobs", &self.blobs.len())
+            .field("credentials", &self.credentials)
+            .field("providers", &self.providers)
+            .field("attachments", &self.attachments.len())
+            .field("lines", &self.lines)
+            .finish()
+    }
+}
+
+impl fmt::Debug for RequestRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestRecord")
+            .field("keep", &self.keep)
+            .field("tail", &self.tail.len())
+            .field("base", &self.base.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn label(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| *text != "unrecorded" && text.len() <= 64)
+        .map(str::to_owned)
+}
+
+impl Records {
+    /// The records among `bytes`' lines after the first `written`, the ones
+    /// Quip wrote. A line that doesn't parse is skipped.
+    pub fn parse(bytes: &[u8], written: usize) -> Self {
+        let mut records = Self::default();
+        for line in bytes
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .skip(written)
+        {
+            records.lines += 1;
+            let Ok(value) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            match value["type"].as_str() {
+                Some("api-request") => {
+                    let params = match &value["params"] {
+                        Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+                        other => other.clone(),
+                    };
+                    records.requests.push(RequestRecord {
+                        shape_hash: value["shapeHash"].as_str().map(str::to_owned),
+                        params,
+                        base: value["base"].as_str().map(str::to_owned),
+                        keep: value["keep"].as_u64().unwrap_or(0),
+                        tail: value["tail"]
+                            .as_array()
+                            .map(|tail| {
+                                tail.iter()
+                                    .map(|digest| digest.as_str().unwrap_or_default().to_owned())
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        query_source: value["querySource"].as_str().map(str::to_owned),
+                    });
+                }
+                Some("api-request-shape") => {
+                    if let Some(hash) = value["shapeHash"].as_str() {
+                        records
+                            .shapes
+                            .push((hash.to_owned(), value["shape"].clone()));
+                    }
+                }
+                Some("api-request-blob") => {
+                    if let Some(hash) = value["hash"].as_str() {
+                        records
+                            .blobs
+                            .push((hash.to_owned(), value["message"].clone()));
+                    }
+                }
+                Some("api-request-route") => {
+                    records.credentials.extend(label(&value["credential"]));
+                    records.providers.extend(label(&value["provider"]));
+                }
+                Some("attachment") => records.attachments.push(value["attachment"].clone()),
+                _ => {}
+            }
+        }
+        records.credentials.dedup();
+        records.providers.dedup();
+        records
+    }
+
+    /// Whether Claude Code stripped thinking and sent again.
+    pub fn thinking_stripped(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|object| object["type"] == "thinking_stripped")
+    }
+
+    fn shape(&self, hash: Option<&str>) -> Option<&Value> {
+        let hash = hash?;
+        self.shapes
+            .iter()
+            .find(|(seen, _)| seen == hash)
+            .map(|(_, shape)| shape)
+    }
+
+    fn blob(&self, hash: &str) -> Option<&Value> {
+        self.blobs
+            .iter()
+            .find(|(seen, _)| seen == hash)
+            .map(|(_, message)| message)
+    }
+}
+
+/// What one step should have sent.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Expectations {
+    /// The wire model, without a `[1m]` suffix.
+    pub model: String,
+    pub max_tokens: Option<u64>,
+    /// `thinking.type`, when calibration recorded it.
+    pub thinking_type: Option<String>,
+    /// `thinking.display`, when the step asked for one.
+    pub thinking_display: Option<String>,
+    /// `context_management`, when calibration recorded it.
+    pub context_management: Option<Value>,
+    /// Claude Code's SDK identity line, when calibration recorded it; else
+    /// the first system block isn't checked.
+    pub sdk_line: Option<String>,
+    pub system_prompt: String,
+    /// The tools as Claude Code sends them, `{name, description,
+    /// input_schema}`, in the MCP server's order.
+    pub tools: Vec<Value>,
+    /// The messages Claude Code should send, `cache_control` aside.
+    pub messages: Vec<Value>,
+    /// The credential label the profile should show, if known.
+    pub credential: Option<String>,
+}
+
+impl fmt::Debug for Expectations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Expectations")
+            .field("model", &self.model)
+            .field("max_tokens", &self.max_tokens)
+            .field("tools", &self.tools.len())
+            .field("messages", &self.messages.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One difference between the records and the expectations: a name and
+/// indexes, never content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Finding {
+    /// No request record: persistence is off or the version stopped
+    /// writing them.
+    MissingRecords,
+    /// More than one request: a hidden resend (CT §11.2).
+    ExtraRequests(usize),
+    /// Claude Code stripped thinking and sent again.
+    ThinkingStripped,
+    /// The system blocks differ from the SDK line and Quip's prompt.
+    SystemChanged,
+    /// The tools differ from Quip's.
+    ToolsChanged,
+    /// A request parameter differs: `model`, `max_tokens`, `thinking` or
+    /// `context_management`.
+    ParamsChanged(&'static str),
+    /// The messages differ from Quip's, from this index on (`None`: the
+    /// request repeated an earlier one's).
+    MessagesChanged(Option<usize>),
+    /// Claude Code wrote its own context line of this kind.
+    ContextLine(String),
+    /// The credential label isn't the profile's.
+    CredentialLabel,
+}
+
+impl Finding {
+    /// The finding's name, for a notice or a calibration failure.
+    pub fn name(&self) -> String {
+        match self {
+            Self::MissingRecords => "request records missing".into(),
+            Self::ExtraRequests(count) => format!("{count} requests"),
+            Self::ThinkingStripped => "thinking stripped".into(),
+            Self::SystemChanged => "system prompt changed".into(),
+            Self::ToolsChanged => "tools changed".into(),
+            Self::ParamsChanged(field) => format!("{field} changed"),
+            Self::MessagesChanged(Some(index)) => format!("message {index} changed"),
+            Self::MessagesChanged(None) => "messages changed".into(),
+            Self::ContextLine(kind) => format!("{kind} line added"),
+            Self::CredentialLabel => "credential label".into(),
+        }
+    }
+}
+
+/// What a step's audit asks of the transport (CT §12.4), worst last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Verdict {
+    Clean,
+    /// The response stands; a drift notice once per binary and kind.
+    Notice,
+    /// The response stands, with a notice, and the binary falls back to the
+    /// debug-log audit until it calibrates again.
+    DebugLog,
+    /// The conversation Claude Code sent wasn't Quip's: calibrate again and
+    /// retry the step once.
+    Recalibrate,
+    /// A purity failure: the binary is blocked.
+    Block,
+}
+
+/// A step's audit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditReport {
+    pub findings: Vec<Finding>,
+    pub requests: usize,
+    /// The route's credential labels, for `quip provider show claude`.
+    pub credentials: Vec<String>,
+}
+
+impl AuditReport {
+    pub fn verdict(&self) -> Verdict {
+        self.findings
+            .iter()
+            .map(|finding| match finding {
+                Finding::MissingRecords => Verdict::DebugLog,
+                Finding::ExtraRequests(_)
+                | Finding::ThinkingStripped
+                | Finding::CredentialLabel => Verdict::Notice,
+                Finding::SystemChanged
+                | Finding::ToolsChanged
+                | Finding::ParamsChanged("model") => Verdict::Block,
+                Finding::ParamsChanged(_)
+                | Finding::MessagesChanged(_)
+                | Finding::ContextLine(_) => Verdict::Recalibrate,
+            })
+            .max()
+            .unwrap_or(Verdict::Clean)
+    }
+
+    pub fn thinking_stripped(&self) -> bool {
+        self.findings.contains(&Finding::ThinkingStripped)
+    }
+
+    /// The findings that fail a calibration round: all but the credential
+    /// label.
+    pub fn failures(&self) -> Vec<String> {
+        self.findings
+            .iter()
+            .filter(|finding| **finding != Finding::CredentialLabel)
+            .map(Finding::name)
+            .collect()
+    }
+}
+
+/// Audits `records` against `expected`.
+pub fn audit(records: &Records, expected: &Expectations) -> AuditReport {
+    let mut findings = Vec::new();
+    let requests = records.requests.len();
+    for object in &records.attachments {
+        if let Some(kind) = object["type"].as_str()
+            && super::context::PINNED_KINDS.contains(&kind)
+        {
+            findings.push(Finding::ContextLine(kind.to_owned()));
+        }
+    }
+    if records.thinking_stripped() {
+        findings.push(Finding::ThinkingStripped);
+    }
+    let Some(first) = records.requests.first() else {
+        findings.push(Finding::MissingRecords);
+        return AuditReport {
+            findings,
+            requests,
+            credentials: records.credentials.clone(),
+        };
+    };
+    if requests > 1 {
+        findings.push(Finding::ExtraRequests(requests));
+    }
+    match records.shape(first.shape_hash.as_deref()) {
+        None => findings.push(Finding::MissingRecords),
+        Some(shape) => {
+            if !system_matches(&shape["system"], expected) {
+                findings.push(Finding::SystemChanged);
+            }
+            if shape["tools"].as_array().map_or(&[][..], Vec::as_slice) != expected.tools.as_slice()
+            {
+                findings.push(Finding::ToolsChanged);
+            }
+        }
+    }
+    let params = &first.params;
+    if params["model"].as_str() != Some(expected.model.as_str()) {
+        findings.push(Finding::ParamsChanged("model"));
+    }
+    if expected
+        .max_tokens
+        .is_some_and(|tokens| params["max_tokens"].as_u64() != Some(tokens))
+    {
+        findings.push(Finding::ParamsChanged("max_tokens"));
+    }
+    let thinking = &params["thinking"];
+    let type_differs = expected
+        .thinking_type
+        .as_deref()
+        .is_some_and(|kind| thinking["type"].as_str() != Some(kind));
+    let display_differs = expected
+        .thinking_display
+        .as_deref()
+        .is_some_and(|display| thinking["display"].as_str() != Some(display));
+    if type_differs || display_differs {
+        findings.push(Finding::ParamsChanged("thinking"));
+    }
+    if expected
+        .context_management
+        .as_ref()
+        .is_some_and(|edits| params["context_management"] != *edits)
+    {
+        findings.push(Finding::ParamsChanged("context_management"));
+    }
+    if let Some(index) = messages_differ(records, first, &expected.messages) {
+        findings.push(Finding::MessagesChanged(index));
+    }
+    if let Some(credential) = &expected.credential
+        && !records.credentials.is_empty()
+        && !records.credentials.contains(credential)
+    {
+        findings.push(Finding::CredentialLabel);
+    }
+    AuditReport {
+        findings,
+        requests,
+        credentials: records.credentials.clone(),
+    }
+}
+
+/// The texts of a block list, `cache_control` and the rest aside.
+fn texts(blocks: &Value) -> Option<Vec<&str>> {
+    blocks
+        .as_array()?
+        .iter()
+        .map(|block| block["text"].as_str())
+        .collect()
+}
+
+fn system_matches(system: &Value, expected: &Expectations) -> bool {
+    let Some(texts) = texts(system) else {
+        return false;
+    };
+    let mut wanted: Vec<&str> = Vec::new();
+    let sent = match &expected.sdk_line {
+        Some(line) => {
+            wanted.push(line);
+            &texts[..]
+        }
+        // Uncalibrated: the SDK line isn't known, so the first block is
+        // taken on trust.
+        None => texts.get(1..).unwrap_or_default(),
+    };
+    if !expected.system_prompt.is_empty() {
+        wanted.push(&expected.system_prompt);
+    }
+    sent == wanted.as_slice()
+}
+
+/// The index of the first message the request's digests disagree with,
+/// `Some(None)` when the request repeated an earlier one's, `None` when all
+/// agree.
+fn messages_differ(
+    records: &Records,
+    request: &RequestRecord,
+    expected: &[Value],
+) -> Option<Option<usize>> {
+    if request.base.is_some() || request.keep != 0 {
+        return Some(None);
+    }
+    for (index, message) in expected.iter().enumerate() {
+        let Some(sent) = request.tail.get(index) else {
+            return Some(Some(index));
+        };
+        let agrees = if message["role"] == "system" {
+            records
+                .blob(sent)
+                .is_some_and(|blob| system_text(blob) == system_text(message))
+        } else {
+            digest(message) == *sent
+        };
+        if !agrees {
+            return Some(Some(index));
+        }
+    }
+    (request.tail.len() != expected.len()).then_some(Some(expected.len()))
+}
+
+/// A system message's text: its string, or its one text block's.
+fn system_text(message: &Value) -> Option<&str> {
+    if message["role"] != "system" {
+        return None;
+    }
+    match &message["content"] {
+        Value::String(text) => Some(text),
+        Value::Array(blocks) if blocks.len() == 1 && blocks[0]["type"] == "text" => {
+            blocks[0]["text"].as_str()
+        }
+        _ => None,
+    }
+}
+
+/// Claude Code's digest of a message: the SHA-256 of `{role, content}`,
+/// `cache_control` removed from the content's blocks, written with sorted
+/// keys, no spaces and no ASCII escaping, numbers as JavaScript writes
+/// them.
+pub fn digest(message: &Value) -> String {
+    let content = match &message["content"] {
+        Value::Array(blocks) => Value::Array(
+            blocks
+                .iter()
+                .map(|block| match block {
+                    Value::Object(fields) => Value::Object(
+                        fields
+                            .iter()
+                            .filter(|(name, _)| *name != "cache_control")
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert("content".into(), content);
+    fields.insert("role".into(), message["role"].clone());
+    let mut text = String::new();
+    canonical(&Value::Object(fields), &mut text);
+    let hash = Sha256::digest(text.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in hash {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// `value` as `JSON.stringify` writes it with its keys sorted by UTF-16
+/// code units.
+fn canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        Value::Number(number) => out.push_str(&js_number(number)),
+        Value::String(text) => out.push_str(&Value::String(text.clone()).to_string()),
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            let mut names: Vec<&String> = fields.keys().collect();
+            names.sort_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
+            out.push('{');
+            for (index, name) in names.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(name.clone()).to_string());
+                out.push(':');
+                canonical(&fields[name], out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// A number as JavaScript's `Number.prototype.toString` writes it: an
+/// integral value without a fraction, exponents below 1e-6 and from 1e21.
+fn js_number(number: &serde_json::Number) -> String {
+    if let Some(integer) = number.as_i64() {
+        return integer.to_string();
+    }
+    if let Some(integer) = number.as_u64() {
+        return integer.to_string();
+    }
+    let Some(float) = number.as_f64() else {
+        return number.to_string();
+    };
+    if !float.is_finite() {
+        return "null".into();
+    }
+    if float == 0.0 {
+        return "0".into();
+    }
+    let magnitude = float.abs();
+    if (1e-6..1e21).contains(&magnitude) {
+        let text = format!("{float}");
+        return text.strip_suffix(".0").map_or(text.clone(), str::to_owned);
+    }
+    // Rust's `{:e}` writes the same shortest digits; JavaScript signs a
+    // positive exponent.
+    let text = format!("{float:e}");
+    match text.split_once('e') {
+        Some((mantissa, exponent)) if !exponent.starts_with('-') => {
+            format!("{mantissa}e+{exponent}")
+        }
+        _ => text,
+    }
+}
+
+/// The resends a debug log reports (CT §12.1's alternative): a finding per
+/// hidden-resend line found.
+pub fn scan_debug_log(log: &[u8]) -> AuditReport {
+    let text = String::from_utf8_lossy(log);
+    let mut findings = Vec::new();
+    let stripped = text.contains(STRIP_LINE);
+    let resent = text.contains(RESEND_LINE);
+    if stripped {
+        findings.push(Finding::ThinkingStripped);
+    }
+    let requests = 1 + usize::from(stripped) + usize::from(resent);
+    if requests > 1 {
+        findings.push(Finding::ExtraRequests(requests));
+    }
+    AuditReport {
+        findings,
+        requests,
+        credentials: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn line(value: Value) -> String {
+        format!("{value}\n")
+    }
+
+    fn messages() -> Vec<Value> {
+        vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "Zeit in Tōkyō?"}]}),
+            json!({"role": "system", "content": "Conversation host: Quip."}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t", "signature": "S"},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_time", "input": {"tz": "Asia/Tokyo", "n": 1.0, "e": 1e-7}},
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [], "is_error": false},
+            ]}),
+        ]
+    }
+
+    fn tool() -> Value {
+        json!({"name": "get_time", "description": "The time.", "input_schema": {"type": "object"}})
+    }
+
+    fn expectations() -> Expectations {
+        Expectations {
+            model: "claude-opus-5-5".into(),
+            max_tokens: Some(32_000),
+            thinking_type: Some("adaptive".into()),
+            thinking_display: Some("summarized".into()),
+            context_management: Some(
+                json!({"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}),
+            ),
+            sdk_line: Some("You are a Claude agent.".into()),
+            system_prompt: "You are Quip.".into(),
+            tools: vec![tool()],
+            messages: messages(),
+            credential: Some("key".into()),
+        }
+    }
+
+    /// The lines Claude Code 2.1.341 appends for one clean request.
+    fn clean() -> Vec<Value> {
+        let messages = messages();
+        let mut sent = messages.clone();
+        // The request's copy carries cache_control, which the digests leave
+        // out.
+        sent[3]["content"][0]["cache_control"] = json!({"type": "ephemeral"});
+        vec![
+            json!({"type": "api-request-route", "provider": "unrecorded", "credential": "unrecorded"}),
+            json!({"type": "attachment", "attachment": {"type": "session_context", "context": {}}}),
+            json!({"type": "api-request-shape", "shapeHash": "H1", "shape": {
+                "system": [{"type": "text", "text": "You are a Claude agent."}, {"type": "text", "text": "You are Quip."}],
+                "tools": [tool()]}}),
+            json!({"type": "api-request-blob", "hash": "B1", "message": messages[1]}),
+            json!({"type": "api-request", "id": "r1", "querySource": "sdk", "shapeHash": "H1", "keep": 0,
+                "params": {"model": "claude-opus-5-5", "max_tokens": 32000,
+                    "thinking": {"type": "adaptive", "display": "summarized"},
+                    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}},
+                "tail": [digest(&sent[0]), "B1", digest(&sent[2]), digest(&sent[3])]}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": []}}),
+            json!({"type": "api-request-route", "provider": "customEndpoint", "credential": "key"}),
+        ]
+    }
+
+    fn file(written: &[Value], appended: &[Value]) -> Vec<u8> {
+        written
+            .iter()
+            .chain(appended)
+            .map(|value| line(value.clone()))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    fn report(appended: &[Value], expected: &Expectations) -> AuditReport {
+        let written = [json!({"type": "user", "message": {"role": "user", "content": []}})];
+        audit(&Records::parse(&file(&written, appended), 1), expected)
+    }
+
+    /// The digest is Claude Code's: sorted keys, compact, non-ASCII as is,
+    /// integral floats without a fraction, small numbers with an exponent.
+    #[test]
+    fn digests_are_claude_codes() {
+        let message = json!({"role": "user", "content": [{"type": "text", "text": "é", "cache_control": {"type": "ephemeral"}}]});
+        let mut text = String::new();
+        canonical(
+            &json!({"b": [1.0, 2.5, 1e-7, 1e21, -0.0], "a": "é\n"}),
+            &mut text,
+        );
+        assert_eq!(text, r#"{"a":"é\n","b":[1,2.5,1e-7,1e+21,0]}"#);
+        let python_style = "{\"content\":[{\"text\":\"é\",\"type\":\"text\"}],\"role\":\"user\"}";
+        let hash = Sha256::digest(python_style.as_bytes());
+        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(digest(&message), hex);
+    }
+
+    #[test]
+    fn a_clean_step_has_no_findings() {
+        let report = report(&clean(), &expectations());
+        assert_eq!(report.findings, []);
+        assert_eq!(report.verdict(), Verdict::Clean);
+        assert_eq!(report.requests, 1);
+        assert_eq!(report.credentials, ["key"]);
+    }
+
+    /// 2.1.340 wrote `params` as a JSON string.
+    #[test]
+    fn params_as_a_string_are_read() {
+        let mut lines = clean();
+        lines[4]["params"] = Value::String(lines[4]["params"].to_string());
+        assert_eq!(report(&lines, &expectations()).findings, []);
+    }
+
+    #[test]
+    fn a_hidden_strip_and_resend_is_a_notice() {
+        let mut lines = clean();
+        lines.push(json!({"type": "attachment", "attachment": {"type": "thinking_stripped", "scope": "all"}}));
+        lines.push(
+            json!({"type": "api-request", "id": "r2", "base": "r1", "keep": 2, "shapeHash": "H1",
+            "params": lines[4]["params"].clone(), "tail": ["X", "Y"]}),
+        );
+        let report = report(&lines, &expectations());
+        assert_eq!(
+            report.findings,
+            [Finding::ThinkingStripped, Finding::ExtraRequests(2)]
+        );
+        assert!(report.thinking_stripped());
+        assert_eq!(report.verdict(), Verdict::Notice);
+    }
+
+    #[test]
+    fn a_changed_system_or_tools_blocks() {
+        let mut expected = expectations();
+        expected.system_prompt = "You are someone else.".into();
+        let report = report(&clean(), &expected);
+        assert_eq!(report.findings, [Finding::SystemChanged]);
+        assert_eq!(report.verdict(), Verdict::Block);
+        let mut expected = expectations();
+        expected.tools[0]["description"] = json!("Other.");
+        assert_eq!(
+            super::tests::report(&clean(), &expected).findings,
+            [Finding::ToolsChanged]
+        );
+        let mut expected = expectations();
+        expected.model = "claude-sonnet-5".into();
+        let report = super::tests::report(&clean(), &expected);
+        assert_eq!(report.findings, [Finding::ParamsChanged("model")]);
+        assert_eq!(report.verdict(), Verdict::Block);
+    }
+
+    /// A message that isn't Quip's, an extra message at the end, a pinned
+    /// text that differs, or Claude Code's own context line: calibrate again.
+    #[test]
+    fn a_changed_conversation_recalibrates() {
+        let mut expected = expectations();
+        expected.messages[2]["content"][1]["input"]["tz"] = json!("Europe/Paris");
+        let report = report(&clean(), &expected);
+        assert_eq!(report.findings, [Finding::MessagesChanged(Some(2))]);
+        assert_eq!(report.verdict(), Verdict::Recalibrate);
+
+        let mut expected = expectations();
+        expected.messages[1]["content"] = json!("Conversation host: someone.");
+        assert_eq!(
+            super::tests::report(&clean(), &expected).findings,
+            [Finding::MessagesChanged(Some(1))]
+        );
+
+        let mut lines = clean();
+        lines[4]["tail"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("TRAILING-NOTICE"));
+        lines.insert(1, json!({"type": "attachment", "attachment": {"type": "date", "date": "2026-12-12", "changed": true}}));
+        let report = super::tests::report(&lines, &expectations());
+        assert_eq!(
+            report.findings,
+            [
+                Finding::ContextLine("date".into()),
+                Finding::MessagesChanged(Some(4))
+            ]
+        );
+
+        let mut expected = expectations();
+        expected.max_tokens = Some(1_000);
+        let report = super::tests::report(&clean(), &expected);
+        assert_eq!(report.findings, [Finding::ParamsChanged("max_tokens")]);
+        assert_eq!(report.verdict(), Verdict::Recalibrate);
+    }
+
+    #[test]
+    fn missing_records_fall_back_to_the_debug_log() {
+        let lines: Vec<Value> = clean()
+            .into_iter()
+            .filter(|line| line["type"] != "api-request")
+            .collect();
+        let report = report(&lines, &expectations());
+        assert_eq!(report.findings, [Finding::MissingRecords]);
+        assert_eq!(report.verdict(), Verdict::DebugLog);
+    }
+
+    #[test]
+    fn another_credential_label_is_a_notice() {
+        let mut expected = expectations();
+        expected.credential = Some("token".into());
+        let report = report(&clean(), &expected);
+        assert_eq!(report.findings, [Finding::CredentialLabel]);
+        assert_eq!(report.verdict(), Verdict::Notice);
+        assert!(report.failures().is_empty());
+    }
+
+    /// Uncalibrated, the first system block is taken on trust.
+    #[test]
+    fn without_the_sdk_line_the_rest_of_the_system_is_checked() {
+        let mut expected = expectations();
+        expected.sdk_line = None;
+        assert_eq!(report(&clean(), &expected).findings, []);
+        expected.system_prompt = "Other.".into();
+        assert_eq!(
+            report(&clean(), &expected).findings,
+            [Finding::SystemChanged]
+        );
+    }
+
+    #[test]
+    fn the_debug_log_reports_resends_only() {
+        let log = b"[thinking] server rejected a thinking block; stripping all thinking blocks and retrying.\n";
+        let report = scan_debug_log(log);
+        assert_eq!(
+            report.findings,
+            [Finding::ThinkingStripped, Finding::ExtraRequests(2)]
+        );
+        let log = b"HTTP 400 that no earlier recovery took; sending the request again without the thinking-token-count-2026-05-13 beta\n";
+        assert_eq!(scan_debug_log(log).findings, [Finding::ExtraRequests(2)]);
+        assert_eq!(scan_debug_log(b"nothing\n").findings, []);
+    }
+
+    #[test]
+    fn debug_shows_counts_only() {
+        let records = Records::parse(&file(&[], &clean()), 0);
+        let shown = format!("{records:?}");
+        assert!(!shown.contains("Quip"), "{shown}");
+        assert!(!shown.contains("Tōkyō"), "{shown}");
+    }
+}

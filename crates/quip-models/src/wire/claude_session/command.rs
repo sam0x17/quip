@@ -151,6 +151,9 @@ pub fn control_variables(controls: &Controls, cc_tmp: &Path) -> Vec<(&'static st
         ("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1"),
         ("CLAUDE_CODE_DISABLE_POLICY_SKILLS", "1"),
         ("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1"),
+        // The date Claude Code compares with the pinned date line is the
+        // local one; in UTC it is the date Quip writes (CT §4.3).
+        ("TZ", "UTC"),
     ] {
         variables.push((name, value.to_owned()));
     }
@@ -523,6 +526,7 @@ mod tests {
                 "CLAUDE_CODE_DISABLE_FILE_MENTIONS=1",
                 "CLAUDE_CODE_DISABLE_POLICY_SKILLS=1",
                 "CLAUDE_CODE_STARTUP_FAILURE_RESULTS=1",
+                "TZ=UTC",
                 "CLAUDE_CODE_TMPDIR=/step/cc-tmp",
                 "XDG_RUNTIME_DIR=/step/cc-tmp",
             ]
