@@ -61,6 +61,24 @@ mod settings;
 #[path = "turn_execution/settings_reads.rs"]
 mod settings_reads;
 
+/// What a tool result's model-visible `text` holds without the
+/// `<untrusted-ID …>` and `</untrusted-ID>` delimiters that enclose every
+/// tool result Quip does not write itself under the default `[security]`
+/// settings: the data, then anything Quip put after the footer, such as an
+/// agent permissions note. Text without a delimiter is returned as it is.
+fn without_delimiters(text: &str) -> String {
+    let Some(rest) = text.strip_prefix("<untrusted-") else {
+        return text.to_owned();
+    };
+    let id = &rest[..rest.find([' ', '>']).expect("delimiter header")];
+    let footer = format!("\n</untrusted-{id}>");
+    let (_, body) = rest.split_once('\n').expect("delimiter header line");
+    let (data, after) = body
+        .split_once(&footer)
+        .unwrap_or_else(|| panic!("unclosed delimiter: {text}"));
+    format!("{data}{after}")
+}
+
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)
         .await
