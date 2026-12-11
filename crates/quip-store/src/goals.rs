@@ -22,6 +22,7 @@ pub struct GoalOperationExecution {
 pub struct GoalTransaction<'a> {
     connection: &'a rusqlite::Transaction<'a>,
     path: Option<&'a Path>,
+    limits: crate::MailLimits,
     blobs: &'a BlobStore,
     now: TimestampMs,
     unclaimed: Vec<RunLease>,
@@ -60,6 +61,7 @@ impl Store {
         let mut goal_tx = GoalTransaction {
             connection: &tx,
             path: self.path.as_deref(),
+            limits: self.limits,
             blobs,
             now,
             unclaimed: Vec::new(),
@@ -121,7 +123,12 @@ impl GoalTransaction<'_> {
     /// Claim a coordinated dependency wake inside the goal scheduler's
     /// existing transaction, so a racing goal update cannot consume it.
     pub fn take_agent_wake(&self, session_id: SessionId) -> Result<Option<AgentTurnTrigger>> {
-        agents::turns::take_agent_wake(self.connection, session_id)
+        agents::turns::take_agent_wake(self.connection, &self.limits, session_id)
+    }
+
+    /// A background job of the session that still runs, if any.
+    pub fn running_job(&self, session_id: SessionId) -> Result<Option<JobId>> {
+        agents::jobs::running_job(self.connection, session_id)
     }
 
     pub fn unresolved_goal_children(&self, id: GoalId) -> Result<Vec<AgentId>> {
@@ -336,7 +343,7 @@ impl GoalTransaction<'_> {
     /// acquisition must become a goal attempt before this transaction commits.
     pub fn execute_command(&mut self, request: &CommandRequest) -> Result<CommandExecution> {
         let result = request_hash(request)
-            .and_then(|hash| execute_command(self.connection, request, &hash, self.now));
+            .and_then(|hash| execute_command(self.connection, self.path, request, &hash, self.now));
         self.failed |= result.is_err();
         let execution = result?;
         if execution.disposition == CommandDisposition::Applied
@@ -861,6 +868,10 @@ pub(super) fn blocks_coordination(c: &Connection, id: SessionId) -> Result<bool>
             GoalStatusKind::Paused | GoalStatusKind::Cancelled
         )
     }))
+}
+
+pub(super) fn active(c: &Connection, id: SessionId) -> Result<Option<GoalRecord>> {
+    active_goal(c, id)
 }
 
 pub(super) fn active_id(c: &Connection, id: SessionId) -> Result<Option<GoalId>> {

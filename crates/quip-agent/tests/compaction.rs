@@ -330,8 +330,18 @@ fn per_chat_ceilings_only_lower_the_configured_window() {
 fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
     use quip_agent::compaction::{FixedContextCosts, MINIMUM_CONTEXT_CEILING, smallest_ceiling};
     assert_eq!(MINIMUM_CONTEXT_CEILING, 16_384);
-    assert_eq!(smallest_ceiling(10_000, 1_048_576, 32_768), 16_384);
-    assert_eq!(smallest_ceiling(13_000, 1_048_576, 32_768), 32_768);
+    // A ceiling holds fixed costs that leave its summary room, an empty
+    // checkpoint and one initial summary response, below the trigger: 4,252
+    // tokens with the Mac profile's output limit, so 16K holds 8,036.
+    let small = CompactionPolicy::for_capacity(16_384, 32_768).unwrap();
+    assert_eq!(
+        (small.trigger_tokens(), small.summary_room()),
+        (12_288, 4_252)
+    );
+    assert!(small.holds_fixed(8_036));
+    assert!(!small.holds_fixed(8_037));
+    assert_eq!(smallest_ceiling(8_036, 1_048_576, 32_768), 16_384);
+    assert_eq!(smallest_ceiling(8_037, 1_048_576, 32_768), 32_768);
     assert_eq!(smallest_ceiling(40_000, 1_048_576, 32_768), 65_536);
     // Without a smaller fit, only the maximum remains.
     assert_eq!(smallest_ceiling(30_000, 32_768, 32_768), 32_768);
@@ -347,28 +357,102 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
     };
     assert_eq!(chat.trigger_tokens(), 12_288);
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(4_000, 8_288, 0)),
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_036, 0)),
         None
     );
     // Images leave with the messages that carry them, so they do not count.
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(4_000, 6_000, 50_000)),
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_000, 50_000)),
         None
     );
+    // Fixed costs at the trigger leave no room for the summary.
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(6_000, 8_000, 0))
+        chat.ceiling_shortfall(maximum, fixed(4_000, 8_288, 0))
             .as_deref(),
         Some(
             "the chat's 16384-token context ceiling cannot hold its system prompt and tool \
-             schemas (about 14000 tokens) below the compaction trigger; choose 32768 tokens or \
-             more in /model"
+             schemas (about 12288 tokens) and a summary below the compaction trigger; choose \
+             32768 tokens or more in /model"
         )
     );
-    // The daemon's own window is not a chat choice; it compacts as before.
+    // The daemon's own window refuses them too, naming a window that holds
+    // them, instead of failing to compact in the middle of a turn.
     assert_eq!(
-        maximum.ceiling_shortfall(maximum, fixed(900_000, 100_000, 0)),
-        None
+        maximum
+            .ceiling_shortfall(maximum, fixed(900_000, 100_000, 0))
+            .as_deref(),
+        Some(
+            "the 1048576-token context cannot hold the system prompt and tool schemas (about \
+             1000000 tokens) and a summary below its 983040-token compaction trigger; raise the \
+             context to 2097152 tokens or more"
+        )
     );
+    // So does a lowered ceiling whose configured window cannot hold them.
+    let linux = CompactionPolicy::for_capacity(32_768, 1_024).unwrap();
+    let lowered = linux.with_ceiling(Some(16_384)).unwrap();
+    assert!(
+        lowered
+            .ceiling_shortfall(linux, fixed(20_000, 10_000, 0))
+            .unwrap()
+            .starts_with("the 16384-token context cannot hold"),
+    );
+    // The Linux preset holds Quip's prompt and every tool with the browser.
+    assert_eq!(linux.ceiling_shortfall(linux, fixed(600, 10_500, 0)), None);
+}
+
+#[test]
+fn fixed_prompt_estimates_use_the_qwen_calibration() {
+    use quip_agent::context::SystemState;
+    let system = |content: &str, sections: Vec<(String, String)>| SystemState {
+        content: content.into(),
+        sections,
+        tools: Vec::new(),
+    };
+    // Other bytes cost 2/5 of a token, plus 32 for the system message.
+    let prose = FixedContextCosts::from_system(&system(&"a".repeat(1_000), Vec::new()), 0, 0);
+    assert_eq!(prose.system_prompt, 400 + 32);
+    // Qwen gives every digit its own token.
+    let digits = FixedContextCosts::from_system(&system(&"7".repeat(1_000), Vec::new()), 0, 0);
+    assert_eq!(digits.system_prompt, 1_000 + 32);
+    // Each section adds the blank line that joins it.
+    let sections =
+        FixedContextCosts::from_system(&system("", vec![("custom".into(), "b".repeat(498))]), 0, 0);
+    assert_eq!(sections.system_prompt, 200 + 32);
+    // A tool costs its name, description, 64 bytes of wrapper and its
+    // parameters as compact JSON: 96 bytes here, one of them a digit.
+    let tool = ToolDefinition {
+        name: "read".into(),
+        description: "Read file 2".into(),
+        parameters: serde_json::json!({"type": "object"}),
+    };
+    assert_eq!(tool_schema_tokens([&tool]), 1 + 38);
+    let with_tool = FixedContextCosts::from_system(
+        &SystemState {
+            tools: vec![tool.clone(), tool],
+            ..SystemState::default()
+        },
+        0,
+        0,
+    );
+    assert_eq!(with_tool.tool_schemas, 2 * 39);
+    // The engine's count replaces both, split in proportion to the estimate.
+    let counted = FixedContextCosts {
+        system_prompt: 300,
+        tool_schemas: 700,
+        images: 5,
+        other: 7,
+    }
+    .with_counted_prompt(501);
+    assert_eq!(
+        (
+            counted.system_prompt,
+            counted.tool_schemas,
+            counted.images,
+            counted.other
+        ),
+        (151, 350, 5, 7)
+    );
+    assert_eq!(counted.prompt_and_tools(), 501);
 }
 
 #[test]
@@ -426,7 +510,7 @@ fn estimates_label_their_method_and_include_all_fixed_costs() {
     });
     let fixed = FixedContextCosts::from_system(&projection.system, 4_096, 800);
     assert!(fixed.system_prompt > 32);
-    assert!(fixed.tool_schemas > 64);
+    assert!(fixed.tool_schemas > 32);
     assert_eq!(fixed.images, 4_096);
     let plan = plan_compaction(
         &projection,
@@ -550,6 +634,7 @@ async fn an_existing_checkpoint_is_carried_once_and_system_state_is_preserved() 
             first_kept: None,
             source_revision: 9,
             system_checkpoint: patch.clone(),
+            controller_notes: None,
         },
         NodePayload::Message(Message::text(Role::User, "New work 🦊".repeat(1_000))),
     ]);
@@ -580,6 +665,7 @@ fn checkpoint_projection(summary: &str, tail: Vec<Message>) -> NativeProjection 
         first_kept: None,
         source_revision: 9,
         system_checkpoint: SystemPatch::default(),
+        controller_notes: None,
     }];
     payloads.extend(tail.into_iter().map(NodePayload::Message));
     project_native(&nodes(payloads)).unwrap()
@@ -1802,4 +1888,273 @@ fn external_policies_trigger_at_the_cli_threshold_less_the_output_reserve() {
     let policy = CompactionPolicy::for_external(100_000, 64_000, 99_000).unwrap();
     assert_eq!(policy.output_tokens, 12_500);
     assert_eq!(policy.trigger_tokens(), 87_500);
+}
+
+/// A format 2 mail batch from a child, one message per body.
+fn mail_batch(bodies: &[String]) -> (NodePayload, Vec<MailId>) {
+    let (child, parent) = (SessionId::new(), SessionId::new());
+    let items = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            let id = MailId::new();
+            AgentInboxItem {
+                item: MailItem {
+                    sequence: index as u64 + 1,
+                    mail: AgentMail {
+                        id,
+                        from: child,
+                        to: parent,
+                        reply_to: None,
+                        kind: MailKind::Result,
+                        body: body.clone(),
+                        attachments: Vec::new(),
+                    },
+                },
+                context: Some(AgentMailContext::new(id, id, AgentMailOrigin::Agent)),
+                accepted_at: None,
+                state: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let ids = items.iter().map(|item| item.item.mail.id).collect();
+    let envelope = MailEnvelope {
+        format: MailEnvelope::FORMAT,
+        staged_at: 1,
+        ..MailEnvelope::default()
+    };
+    (
+        NodePayload::AgentMail {
+            items,
+            framing: None,
+            envelope: Some(Box::new(envelope)),
+        },
+        ids,
+    )
+}
+
+/// Append `payload` to the end of `history`'s path.
+fn append(history: &mut Vec<ConversationNode>, payload: NodePayload) {
+    let last = history.last().unwrap();
+    let node = ConversationNode {
+        id: NodeId::new(),
+        session_id: last.session_id,
+        branch_id: last.branch_id,
+        parent: Some(last.id),
+        payload,
+        created_at: 1,
+    };
+    history.push(node);
+}
+
+async fn checkpoint(plan: CompactionPlan<'_>) -> NodePayload {
+    let mut provider = Scripted::new([Ok(SummaryResponse::text(
+        "The user set a goal and the older work is done.",
+    ))]);
+    prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap()
+        .into_payload()
+}
+
+#[tokio::test]
+async fn compaction_keeps_the_newest_unread_mail() {
+    let (read, _) = mail_batch(&["An older result the model already read.".into()]);
+    let (unread, _) = mail_batch(&["The newest result: the build passed on λ.".into()]);
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        read,
+        NodePayload::Message(Message::text(Role::Assistant, "I read it.".repeat(100))),
+        unread,
+    ]);
+    let mail = history[3].id;
+    let projection = project_native(&history).unwrap();
+    let newest = projection.unread_mail.clone().unwrap();
+    assert_eq!((newest.node_id, newest.start), (mail, 4));
+    assert_eq!(newest.excerpt, None, "a short message is its own excerpt");
+    let plan = plan_compaction(
+        &projection,
+        41,
+        CompactionPolicy::mac_qwen(),
+        FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, Some(mail));
+    assert_eq!(plan.excerpted_mail, None);
+    let summarized = transcript(plan.messages_to_summarize());
+    assert!(summarized.contains("An older result"));
+    assert!(!summarized.contains("The newest result"));
+    append(&mut history, checkpoint(plan).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.messages.len(), 3);
+    assert_eq!(after.messages[1..], projection.messages[4..]);
+    assert_eq!(after.unread_mail.map(|unread| unread.node_id), Some(mail));
+
+    // A model response reads the mail; capacity recovery then summarizes
+    // it like everything else.
+    append(
+        &mut history,
+        NodePayload::Message(Message::text(Role::Assistant, "Noted.")),
+    );
+    let replied = project_native(&history).unwrap();
+    assert_eq!(replied.unread_mail, None);
+    let plan = plan_compaction(
+        &replied,
+        42,
+        CompactionPolicy::mac_qwen(),
+        FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, None);
+}
+
+/// A second recovery right after the first, when the retried request still
+/// does not fit, keeps the mail the first one kept: the earlier summary is
+/// summarized again in its place.
+#[tokio::test]
+async fn a_second_capacity_recovery_keeps_the_unread_mail() {
+    let (read, _) = mail_batch(&["An older result the model already read.".into()]);
+    let (unread, _) = mail_batch(&["The newest result: the build passed on λ.".into()]);
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        read,
+        NodePayload::Message(Message::text(Role::Assistant, "I read it.".repeat(100))),
+        unread,
+    ]);
+    let mail = history[3].id;
+    let recover = |projection| {
+        plan_compaction(
+            projection,
+            41,
+            CompactionPolicy::mac_qwen(),
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let first = project_native(&history).unwrap();
+    append(&mut history, checkpoint(recover(&first)).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.unread_mail.as_ref().unwrap().start, 1);
+
+    let plan = recover(&after);
+    assert_eq!(plan.first_kept, Some(mail));
+    assert_eq!(plan.previous_summary(), "");
+    let summarized = transcript(plan.messages_to_summarize());
+    assert!(
+        summarized.contains("The user set a goal and the older work is done."),
+        "{summarized}"
+    );
+    assert!(!summarized.contains("The newest result"), "{summarized}");
+    append(&mut history, checkpoint(plan).await);
+    let again = project_native(&history).unwrap();
+    assert_eq!(again.messages[1..], first.messages[4..]);
+    assert_eq!(again.unread_mail.map(|unread| unread.node_id), Some(mail));
+}
+
+#[test]
+fn request_limit_compaction_keeps_the_newest_unread_mail() {
+    let (unread, _) = mail_batch(&["The child found the failing test.".into()]);
+    let history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        NodePayload::Message(Message::text(Role::Assistant, "Working on it.".repeat(100))),
+        unread,
+        NodePayload::Message(Message::text(Role::User, "And check the logs.")),
+    ]);
+    let projection = project_native(&history).unwrap();
+    assert_eq!(
+        projection.unread_mail.as_ref().map(|unread| unread.node_id),
+        Some(history[2].id),
+        "a user message does not read mail"
+    );
+    let plan = plan_compaction(
+        &projection,
+        41,
+        CompactionPolicy::mac_qwen(),
+        FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
+        CompactionReason::RequestLimit,
+    )
+    .unwrap()
+    .unwrap();
+    // Without the mail, only the newest unit, the user's message, would stay.
+    assert_eq!(plan.first_kept, Some(history[2].id));
+    assert_eq!(plan.messages_to_summarize().len(), 2);
+    assert_eq!(
+        plan.estimated_retained_tokens.tokens,
+        estimate_messages(&projection.messages[2..]).tokens
+    );
+}
+
+#[tokio::test]
+async fn capacity_recovery_projects_an_oversized_batch_as_excerpts() {
+    let bodies = ["first", "second"].map(|name| {
+        format!("The {name} report begins here. ") + &"Measured detail line. ".repeat(6_000)
+    });
+    let (batch, ids) = mail_batch(&bodies);
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        batch,
+    ]);
+    let mail = history[1].id;
+    let policy = CompactionPolicy::for_capacity(32_768, 32_768).unwrap();
+    let projection = project_native(&history).unwrap();
+    assert!(projection.unread_mail.as_ref().unwrap().excerpt.is_some());
+    let plan = plan_compaction(
+        &projection,
+        41,
+        policy,
+        FixedContextCosts::default(),
+        LocalEstimator::for_policy(policy),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, Some(mail));
+    assert_eq!(plan.excerpted_mail, Some(mail));
+    assert!(plan.estimated_retained_tokens.tokens < 8_192);
+    append(&mut history, checkpoint(plan).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.excerpted_mail, Some(mail));
+    let text = after.messages[2]
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    for (id, body) in ids.iter().zip(&bodies) {
+        let shown = &body[..2048];
+        assert!(text.contains(shown.trim_end()));
+        assert!(text.contains(&format!(
+            "[Excerpt: the first 2048 of {} bytes. Read the whole message with agent_mail_read {{\"mail\": [\"{id}\"]}}.]",
+            body.len()
+        )));
+    }
+    assert!(text.len() < 8 * 1024, "{} bytes", text.len());
+    assert!(
+        estimate_messages(&after.messages).tokens <= policy.trigger_tokens(),
+        "the retried request fits"
+    );
 }

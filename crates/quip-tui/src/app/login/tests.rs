@@ -696,6 +696,8 @@ fn checks_belong_to_their_chat() {
         branch: next.branch.clone().unwrap(),
         nodes: Vec::new(),
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert!(app.login.dialog.is_none());
     assert!(app.login.checks.is_empty());

@@ -194,12 +194,14 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
             summary,
             first_kept,
             source_revision,
+            controller_notes,
             ..
         } => NodePayload::Compaction {
             summary,
             first_kept,
             source_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes,
         },
         payload => payload,
     }
@@ -385,6 +387,7 @@ impl Visitor for Importer<'_> {
             created_at: source.created_at,
             updated_at: self.now.max(source.created_at),
             archived: false,
+            binding: None,
         };
         self.c.execute(
             "INSERT INTO sessions(id, root_id, parent_id, active_branch, metadata_revision, updated_at, archived, record)

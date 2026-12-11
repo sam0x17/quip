@@ -7,7 +7,7 @@ use rustix::{
 };
 use std::{
     fs,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Write},
     sync::{Arc, Mutex},
 };
 
@@ -51,10 +51,8 @@ fn fixture() -> (TempDir, PathBuf, ToolContext) {
     let listed = json!({"jsonrpc":"2.0","id":2,"result":{"tools": LIGHTPANDA_TOOLS.iter()
         .map(|name| json!({"name":name,"description":"fixture schema","inputSchema":{"type":"object"}}))
         .collect::<Vec<_>>()}});
-    fs::write(
-        &child,
-        format!(
-            r#"#!/bin/sh
+    let script = format!(
+        r#"#!/bin/sh
 set -eu
 [ "$#" -eq 7 ]
 [ "$1" = mcp ]
@@ -86,12 +84,10 @@ while IFS= read -r request; do
     esac
 done
 "#,
-            LIGHTPANDA_TOOLS.join(","),
-            listed
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&child, PermissionsExt::from_mode(0o700)).unwrap();
+        LIGHTPANDA_TOOLS.join(","),
+        listed
+    );
+    write_script(&child, &script);
     let context = ToolContext {
         cwd: directory.path().to_owned(),
         shell: "/bin/sh".into(),
@@ -100,8 +96,30 @@ done
         limits: ToolLimits::default(),
         artifacts: Arc::new(Artifacts::default()),
         process_observer: Arc::new(NoopObserver),
+        jobs: None,
     };
     (directory, child, context)
+}
+
+/// Writes an executable script through a child `sh`, so this process never
+/// holds it open for writing. A descriptor opened here would be copied into
+/// any process another test thread is starting at that moment, and Linux
+/// refuses to execute a file that is open for writing anywhere ("Text file
+/// busy").
+fn write_script(path: &Path, script: &str) {
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 #[tokio::test]
@@ -206,7 +224,10 @@ async fn remote_errors_keep_the_current_browser_but_timeouts_close_it() {
             &cancellation,
         )
         .await;
-    assert!(matches!(error, Err(BrowserError::Remote(-32602))));
+    assert!(
+        matches!(error, Err(BrowserError::Remote(-32602))),
+        "{error:?}"
+    );
     assert!(browser.connection.is_some());
     browser.timeout = Duration::from_millis(50);
     let error = browser
@@ -217,7 +238,7 @@ async fn remote_errors_keep_the_current_browser_but_timeouts_close_it() {
             &cancellation,
         )
         .await;
-    assert!(matches!(error, Err(BrowserError::Timeout)));
+    assert!(matches!(error, Err(BrowserError::Timeout)), "{error:?}");
     assert!(browser.connection.is_none());
 }
 

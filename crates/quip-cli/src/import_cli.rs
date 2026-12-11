@@ -41,7 +41,7 @@ same chat.
 Exit codes for --from: 0 done, 1 error, 2 usage, 3 refused (a limit, or the
 recorded folder does not match the transcript), 6 confirmation needed without a
 terminal (pass --yes, or --dry-run to preview), 7 store, session or file not
-found.";
+found, 8 no daemon is running.";
 
 #[derive(Args, Clone, Debug, PartialEq)]
 pub struct ImportArgs {
@@ -149,7 +149,7 @@ pub async fn run(paths: &RuntimePaths, args: ImportArgs) -> Result<(), Box<dyn E
                 let Some(path) = &args.path else {
                     return Err(usage("name a file to import, or pass --from"));
                 };
-                let mut client = Client::connect(paths).await?;
+                let mut client = crate::exit::connect(paths).await?;
                 let receipt =
                     quip_runtime::import_session(&mut client, paths, path, args.cwd.as_deref())
                         .await?;
@@ -193,7 +193,7 @@ pub async fn run(paths: &RuntimePaths, args: ImportArgs) -> Result<(), Box<dyn E
     let upload = tokio::task::spawn_blocking(move || prepare_foreign_import(&env, &options, &here))
         .await?
         .map_err(foreign_error)?;
-    let mut client = Client::connect(paths).await?;
+    let mut client = crate::exit::connect(paths).await?;
     if args.dry_run {
         let preview = stage_foreign_import(&mut client, &upload, None)
             .await

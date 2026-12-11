@@ -1,5 +1,6 @@
 //! Pi-inspired terminal client. Execution always belongs to the daemon.
 
+mod agent_lines;
 mod agents;
 mod app;
 mod clipboard;
@@ -9,12 +10,18 @@ pub use clipboard::macos::write_macos_clipboard;
 mod editor;
 pub mod external_editor;
 mod goal;
+mod keymap;
 mod markdown;
 mod network;
 mod palette;
+mod presentation;
 pub mod settings;
 mod terminal;
+mod theme;
 mod transcript;
+pub mod update_prompt;
+
+pub use agent_lines::resume_badges;
 
 use quip_runtime::{RuntimePaths, chat_setup::PreparedSetup};
 use quip_types::SessionId;
@@ -69,6 +76,13 @@ pub enum TuiError {
     Runtime(#[from] quip_runtime::RuntimeError),
     #[error("{0}")]
     Message(String),
+    /// No daemon answered when the chat opened.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Pi's error for a launch that cannot continue, with its own `Error: `
+    /// prefix. Pi prints it in red on stderr and exits 1.
+    #[error("{0}")]
+    Failure(String),
 }
 
 impl From<quip_types::ProtocolError> for TuiError {
@@ -93,15 +107,9 @@ pub async fn run_with_settings(
     app::run(paths, launch, terminal, Some(source)).await
 }
 
-/// Identify a slash command that a prompt template can provide.
+/// Identify a slash command that a prompt template can provide: a
+/// [`quip_runtime::turn::template_candidate`] that names none of the
+/// terminal's built-in commands.
 pub fn prompt_template_name(input: &str) -> Option<&str> {
-    let name = input
-        .strip_prefix('/')?
-        .split(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
-        .next()?;
-    (!name.is_empty()
-        && !name.contains('/')
-        && !name.chars().any(char::is_control)
-        && !app::completion::is_builtin(name))
-    .then_some(name)
+    quip_runtime::turn::template_candidate(input).filter(|name| !app::completion::is_builtin(name))
 }

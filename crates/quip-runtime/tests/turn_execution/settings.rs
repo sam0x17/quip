@@ -1,18 +1,18 @@
 use super::*;
 use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsStore, lifecycle_status};
 
-fn system(request: &Value) -> String {
+pub(super) fn system(request: &Value) -> String {
     request["messages"][0]["content"]
         .as_str()
         .unwrap()
         .to_owned()
 }
 
-fn stop() -> String {
+pub(super) fn stop() -> String {
     delta(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n"
 }
 
-async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
+pub(super) async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
     let ServerResult::Branch(branch) = ask(
         client,
         ClientAction::GetBranch {

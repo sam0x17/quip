@@ -407,6 +407,7 @@ fn native_compaction_replaces_system_state_preserves_groups_and_can_retain_nothi
         first_kept: Some(assistant),
         source_revision: 5,
         system_checkpoint: checkpoint.clone(),
+        controller_notes: None,
     });
     path.push(NodePayload::Message(Message::text(Role::User, "tail")));
     let latest = path.push(NodePayload::Compaction {
@@ -414,6 +415,7 @@ fn native_compaction_replaces_system_state_preserves_groups_and_can_retain_nothi
         first_kept: Some(assistant),
         source_revision: 7,
         system_checkpoint: checkpoint.clone(),
+        controller_notes: None,
     });
     let projected = project_native(&path.nodes).unwrap();
     assert!(projected.issues.is_empty());
@@ -459,6 +461,7 @@ fn native_compaction_replaces_system_state_preserves_groups_and_can_retain_nothi
         first_kept: None,
         source_revision: 8,
         system_checkpoint: checkpoint,
+        controller_notes: None,
     });
     let tail = path.push(NodePayload::Message(Message::text(Role::User, "new work")));
     let projected = project_native(&path.nodes).unwrap();
@@ -672,6 +675,7 @@ fn invalid_native_effect_content_and_empty_checkpoints_are_reported() {
         first_kept: None,
         source_revision: 2,
         system_checkpoint: SystemPatch::default(),
+        controller_notes: None,
     });
     assert!(
         project_native(&path.nodes)

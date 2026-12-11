@@ -67,6 +67,9 @@ pub(crate) fn prepare_staging(state: &Path) -> std::io::Result<PathBuf> {
 #[derive(Clone)]
 pub(crate) struct TransferServices {
     pub(crate) database: PathBuf,
+    /// The state directory, whose `environments` hold the snapshots a new
+    /// import binds.
+    pub(crate) state: PathBuf,
     pub(crate) staging: PathBuf,
     pub(crate) journal: JournalHandle,
     pub(crate) blobs: Arc<BlobStore>,
@@ -621,6 +624,17 @@ fn binding_required() -> ProtocolError {
     invalid("a new import requires a captured environment and a working directory")
 }
 
+/// A new import binds a snapshot its client captured; one that disappeared
+/// or is not a private file of this user is refused before anything
+/// commits. Only the file's metadata is read.
+pub(crate) fn check_snapshot(state: &Path, environment: EnvironmentId) -> Reply<()> {
+    crate::EnvironmentStore::check_file(state, environment).map_err(|_| {
+        invalid(
+            "the captured environment snapshot disappeared or is not a private file of this user; capture the environment again and retry",
+        )
+    })
+}
+
 async fn commit_native(
     services: &TransferServices,
     file: Arc<StagedFile>,
@@ -629,6 +643,7 @@ async fn commit_native(
     activity: Option<Activity>,
 ) -> Reply<SessionImportReceipt> {
     let blobs = services.blobs.clone();
+    let state = services.state.clone();
     let reader = file.reader().map_err(internal)?;
     let (session, applied) = services
         .journal
@@ -641,6 +656,9 @@ async fn commit_native(
             let Some((environment, cwd)) = binding else {
                 return Ok(Err(binding_required()));
             };
+            if let Err(error) = check_snapshot(&state, environment) {
+                return Ok(Err(error));
+            }
             let Some(export) = verified.native.as_deref() else {
                 return Ok(Err(invalid("inspect the import before committing it")));
             };
@@ -713,6 +731,7 @@ async fn commit_pi(
     if prepared.is_some() && binding.is_none() {
         return Err(binding_required());
     }
+    let state = services.state.clone();
     let (session, applied) = services
         .journal
         .call(move |store| {
@@ -720,6 +739,11 @@ async fn commit_pi(
             let now = now_ms();
             let (session_id, applied) = match prepared {
                 Some(prepared) => {
+                    if let Some((environment, _)) = &binding
+                        && let Err(error) = check_snapshot(&state, *environment)
+                    {
+                        return Ok(Err(error));
+                    }
                     let request = PiImportRequest {
                         command_id: CommandId::new(),
                         expected_revision: None,
@@ -746,6 +770,9 @@ async fn commit_pi(
             if session.environment.is_none()
                 && let Some((environment, cwd)) = &binding
             {
+                if let Err(error) = check_snapshot(&state, *environment) {
+                    return Ok(Err(error));
+                }
                 session = store.bind_imported_environment(
                     session_id,
                     session.metadata_revision,
@@ -754,10 +781,10 @@ async fn commit_pi(
                     now,
                 )?;
             }
-            Ok((session, applied))
+            Ok(Ok((session, applied)))
         })
         .await
-        .map_err(store_error)?;
+        .map_err(store_error)??;
     Ok(SessionImportReceipt {
         session,
         format: SessionImportFormat::PiV3,

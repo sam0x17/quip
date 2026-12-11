@@ -8,6 +8,7 @@
 pub mod counters;
 mod estimate;
 mod groups;
+mod mail;
 mod native;
 pub mod notices;
 pub mod pi;
@@ -16,7 +17,10 @@ mod system;
 
 pub use estimate::{ContextEstimator, ExternalChatState, ExternalEstimator, LocalEstimator};
 pub use groups::MessageGroup;
-pub use native::{NativeProjection, NodeContribution, ProjectionBuilder, project_native};
+pub use mail::whole_mail;
+pub use native::{
+    NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
+};
 pub use notices::ImportNotice;
 pub use system::SystemState;
 
@@ -72,10 +76,17 @@ const BRANCH_PREFIX: &str =
 const BRANCH_SUFFIX: &str = "</summary>";
 
 pub(crate) fn compaction_message(summary: &str) -> Message {
-    Message::text(
-        Role::User,
-        format!("{COMPACTION_PREFIX}{summary}{COMPACTION_SUFFIX}"),
-    )
+    checkpoint_message(summary, "")
+}
+
+/// A checkpoint's summary, then the notes Quip restates after it.
+pub(crate) fn checkpoint_message(summary: &str, notes: &str) -> Message {
+    let mut text = format!("{COMPACTION_PREFIX}{summary}{COMPACTION_SUFFIX}");
+    if !notes.trim().is_empty() {
+        text.push_str("\n\n");
+        text.push_str(notes.trim());
+    }
+    Message::text(Role::User, text)
 }
 
 pub(crate) fn user_shell_message(result: &UserShellResult) -> Option<Message> {

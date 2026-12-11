@@ -2,7 +2,7 @@
 //! weak references so detaching from an idle chat releases its entire journal.
 use crate::{
     execution::{protocol, store_error},
-    journal::{Job, JournalHandle},
+    journal::{CommitBus, Job, JournalHandle, run_jobs},
     live::LivePreviews,
 };
 use quip_store::{BlobStore, Store};
@@ -48,7 +48,7 @@ impl EphemeralChat {
         let (sender, _) = mpsc::channel(1);
         Arc::new(Self {
             id,
-            journal: JournalHandle(sender, None),
+            journal: JournalHandle(sender, None, Default::default()),
             blobs: Arc::new(BlobStore::in_memory()),
             previews: LivePreviews::default(),
             summaries: Default::default(),
@@ -124,6 +124,9 @@ impl EphemeralChats {
         // The initializer only touches SQLite memory. Initialize it before exposing
         // the chat, so a failed schema or create cannot leave a registered handle.
         let (sender, mut receiver) = mpsc::channel::<Job>(64);
+        // A chat's own journal numbers its events from 1, so it has its own bus.
+        let commits = Arc::new(CommitBus::default());
+        let worker_commits = commits.clone();
         let (ready, initialized) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("quip-ephemeral".into())
@@ -134,10 +137,9 @@ impl EphemeralChats {
                 });
                 match opened {
                     Ok((mut store, outcome)) => {
+                        worker_commits.publish(&store);
                         let _ = ready.send(Ok(outcome));
-                        while let Some(job) = receiver.blocking_recv() {
-                            job(&mut store);
-                        }
+                        run_jobs(&mut store, &mut receiver, &worker_commits);
                     }
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -151,7 +153,7 @@ impl EphemeralChats {
             .map_err(store_error)?;
         let chat = Arc::new(EphemeralChat {
             id,
-            journal: JournalHandle(sender, Some(durable.0.clone())),
+            journal: JournalHandle(sender, Some(Box::new(durable.clone())), commits),
             blobs: Arc::new(BlobStore::in_memory()),
             previews: LivePreviews::default(),
             summaries: Default::default(),

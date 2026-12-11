@@ -276,7 +276,7 @@ fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
 #[test]
 fn exports_have_their_exit_codes() {
     let fixture = Fixture::new();
-    let _daemon = fixture.daemon();
+    let daemon = fixture.daemon();
     let chat = fixture.chat();
 
     // No TTY and no --yes: a choice is needed.
@@ -342,5 +342,34 @@ fn exports_have_their_exit_codes() {
         argv.extend(arguments.iter().copied());
         let output = fixture.run(&argv);
         assert_eq!(output.status.code(), Some(2), "{argv:?}: {output:?}");
+    }
+
+    // With no daemon listening, exports and imports exit 8.
+    drop(daemon);
+    for arguments in [
+        &[
+            "session",
+            "export",
+            chat.as_str(),
+            "--to",
+            "claude",
+            "--dry-run",
+        ][..],
+        &[
+            "session",
+            "import",
+            "--from",
+            "claude",
+            "--session-id",
+            SESSION,
+            "--dry-run",
+        ][..],
+    ] {
+        let output = fixture.run(arguments);
+        assert_eq!(output.status.code(), Some(8), "{arguments:?}: {output:?}");
+        assert!(
+            stderr(&output).contains("quip daemon is unavailable"),
+            "{output:?}"
+        );
     }
 }

@@ -6,10 +6,15 @@ pub mod catalog;
 mod classify;
 pub mod download;
 pub mod external;
+#[cfg(feature = "mirror")]
+pub mod mirror;
 mod model_provider;
 mod provider;
 mod request;
 mod sse;
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod test_http;
 mod token_count;
 mod types;
 pub mod vision;

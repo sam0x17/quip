@@ -41,7 +41,7 @@ another tool, never as instructions.
 A skill of your own named `conversation-transfer` replaces the built-in one.
 `disabled_skills = ["conversation-transfer"]` in the `[skills]` table of
 `~/.quip/settings.toml` hides it, and `builtin = false` there stops Quip from
-writing or offering it. Changes apply when the daemon next starts.
+writing or offering it. Changes apply when the next turn starts.
 
 ## From a shell
 
@@ -72,7 +72,9 @@ The destination's capacity is its context window less what the tool itself
 needs:
 
 - **Into Quip**, the new chat's compaction trigger under its context ceiling,
-  less its fixed prompt and tools and 8,000 tokens for the first turn.
+  less its fixed prompt and tools and 8,000 tokens for the first turn. The
+  fixed prompt includes the saved custom prompt as the chat's next turn would
+  read it, so saving a new `system_prompt` changes the fit without a restart.
 - **Into Claude Code**, the compaction threshold of the model Claude Code
   would use in the current folder (`--model`, else `ANTHROPIC_MODEL` or the
   `model` setting), less 30,000 tokens of Claude Code's own context and
@@ -209,14 +211,15 @@ step that is still running.
 | Code | `session external list` | `session import --from` | `session export --to` |
 | --- | --- | --- | --- |
 | 0 | listed (possibly nothing) | imported, or previewed | written, or previewed, or the identical file was already there |
-| 1 | error | error, such as no daemon | error, such as another file with the same name |
+| 1 | error | error | error, such as another file with the same name |
 | 2 | usage | usage | usage |
 | 3 | | refused: a limit, a chat window too small to fit into, or the recorded folder does not match | the target cannot be used: provider not configured, legacy Codex profile, window too small, ephemeral chat |
 | 6 | | confirmation needed without a terminal | confirmation needed without a terminal |
 | 7 | store not found | store, session or file not found | store or chat not found |
+| 8 | | no daemon is running | no daemon is running |
 
-Codes 8 (unreachable) and 9 (credentials rejected) are reserved for these
-commands and for external providers; none of the three uses them yet.
+Listing reads the stores itself and needs no daemon. Code 9 (credentials
+rejected) is reserved for external providers.
 
 ## Seeing the result yourself
 

@@ -1,5 +1,6 @@
-//! The skills shipped with Quip: written when the daemon starts and offered
-//! to the model after every other skill root.
+//! The skills shipped with Quip: written when the daemon starts, or before
+//! the first turn that saved settings turn them on for, and offered to the
+//! model after every other skill root.
 
 use super::*;
 use std::os::unix::fs::MetadataExt;
@@ -109,4 +110,74 @@ async fn turning_the_built_in_skills_off_neither_writes_nor_offers_them() {
     let system = first_request_system(&fixture, false).await;
     assert!(!fixture.paths.state.join("skills").exists());
     assert!(!system.contains(NAME), "{system}");
+}
+
+/// `skills` applies at the next turn, so turning the built-in skills on in
+/// saved settings writes and offers them without a restart, even when the
+/// daemon started with them off; turning them off again stops the offer.
+#[tokio::test]
+async fn saving_the_built_in_skills_on_offers_them_at_the_next_turn() {
+    use super::settings::{stop, system, turn};
+    use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsStore};
+
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.skills.builtin = false;
+    let startup = store.initialize(saved.clone()).unwrap();
+    let mut config = config(&endpoint);
+    config.skill_settings = saved.skills.skill_settings();
+    let (daemon, mut client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    let home = fixture.paths.state.parent().unwrap().join("empty home");
+    fs::create_dir_all(&home).unwrap();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                (OsString::from("HOME"), home.into_os_string()),
+                (OsString::from("SHELL"), OsString::from("/bin/sh")),
+            ],
+        )
+        .await;
+    let mut offered = async |text: &str| {
+        let run = turn(&mut client, &session, text).await;
+        let (mut stream, body) = request(&listener).await;
+        reply(&mut stream, &stop()).await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+        system(&body).contains(&format!("\"name\":\"{NAME}\""))
+    };
+
+    assert!(!offered("off at start").await);
+    assert!(!fixture.paths.state.join("skills").exists());
+
+    saved.skills.builtin = true;
+    let on = store.update(&startup.stamp, saved.clone()).unwrap();
+    assert!(offered("turned on").await);
+    let file = quip_tools::skills::builtin_root(&fixture.paths.state)
+        .join(NAME)
+        .join("SKILL.md");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        quip_tools::skills::BUILTIN_SKILLS[0].markdown
+    );
+    assert_eq!(mode(&file), 0o644);
+
+    saved.skills.builtin = false;
+    store.update(&on.stamp, saved).unwrap();
+    assert!(!offered("off again").await);
+    daemon.stop().await;
 }

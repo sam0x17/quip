@@ -3,6 +3,7 @@
 //! change before its turn, and a bad flag stops with Pi's text and exit 1.
 
 use super::*;
+use crate::pty::{drain, terminal};
 
 const QWEN: [ReasoningLevel; 4] = [
     ReasoningLevel::Off,
@@ -234,6 +235,7 @@ fn a_provider_without_a_model_is_refused_without_a_daemon() {
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path().join("missing-state");
     let config = directory.path().join("missing-config");
+    let session = SessionId::new().to_string();
     for (flags, expected) in [
         (
             &["--provider", "oMLX"][..],
@@ -242,6 +244,18 @@ fn a_provider_without_a_model_is_refused_without_a_daemon() {
         (
             &["--provider", "oMLX", "resume", "--provider", "llama.cpp"][..],
             "Error: --provider requires --model (for example: --provider llama.cpp --model <pattern>)\n",
+        ),
+        // Without a daemon the chat's directory cannot be checked first.
+        (
+            &[
+                "--print",
+                "--provider",
+                "oMLX",
+                "--session",
+                &session,
+                "hello",
+            ][..],
+            "Error: --provider requires --model (for example: --provider oMLX --model <pattern>)\n",
         ),
     ] {
         let output = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"))
@@ -261,39 +275,71 @@ fn a_provider_without_a_model_is_refused_without_a_daemon() {
     assert!(!state.exists() && !config.exists());
 }
 
-/// A pseudo-terminal pair: the controlling side and the terminal a child
-/// uses as its stdin and stdout.
-fn terminal() -> (OwnedFd, OwnedFd) {
-    use rustix::{
-        fs::{Mode, OFlags},
-        pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-    };
-    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-    grantpt(&controller).unwrap();
-    unlockpt(&controller).unwrap();
-    let name = ptsname(&controller, Vec::new()).unwrap();
-    let terminal = rustix::fs::open(
-        name.as_c_str(),
-        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .unwrap();
-    (controller, terminal)
-}
-
-/// Everything the child wrote to its terminal, read once it has exited.
-/// The caller still holds a terminal descriptor: macOS discards unread
-/// output when the last one closes.
-fn drain(controller: &OwnedFd) -> Vec<u8> {
-    use rustix::fs::{OFlags, fcntl_setfl};
-    fcntl_setfl(controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
-    let mut output = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        match rustix::io::read(controller, &mut buffer) {
-            Ok(0) | Err(_) => return output,
-            Ok(count) => output.extend_from_slice(&buffer[..count]),
+/// Pi checks a resumed chat's stored directory before it resolves the model
+/// flags, so a missing one is reported in place of a bad flag. A chat that
+/// could run leaves the flag's error, even through an override.
+#[test]
+fn a_missing_stored_directory_is_reported_before_a_bad_model_flag() {
+    for (flags, stored_exists, with_override) in [
+        (&["--provider", "oMLX"][..], false, false),
+        (&["--model", "nosuch"][..], false, false),
+        (&["--model", "nosuch"][..], true, false),
+        (&["--model", "nosuch"][..], false, true),
+    ] {
+        let mut fixture = Fixture::new();
+        let state = state(&fixture);
+        let work = state.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let stored = state.join("stored");
+        if stored_exists {
+            std::fs::create_dir(&stored).unwrap();
         }
+        fixture.session.cwd = stored.to_str().unwrap().into();
+        if with_override {
+            fixture.session.binding = Some(override_binding(&work));
+        }
+        let expected = if stored_exists || with_override {
+            "Error: Model \"nosuch\" not found. Use --list-models to see available models.\n"
+                .to_owned()
+        } else {
+            format!(
+                "Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}\n",
+                stored.display(),
+                state.join("journal.sqlite3").display(),
+                work.display()
+            )
+        };
+        let mut command = fixture.base_command();
+        command.current_dir(&work).arg("--print").args(flags).args([
+            "--session",
+            &fixture.session.id.to_string(),
+            "hello",
+        ]);
+        let needs_catalog = flags.contains(&"--model");
+        let server = std::thread::spawn(move || {
+            if needs_catalog {
+                serve_catalog(&fixture.listener);
+            }
+            // The chat is looked up, and nothing follows.
+            let mut stream = accept(&fixture.listener);
+            fixture.bind(&mut stream);
+            let mut rest = String::new();
+            assert_eq!(stream.read_line(&mut rest).unwrap(), 0, "{rest}");
+            fixture
+        });
+        let output = command.output().unwrap();
+        let fixture = server.join().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{flags:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            expected,
+            "{flags:?}"
+        );
+        assert_eq!(
+            fixture.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 

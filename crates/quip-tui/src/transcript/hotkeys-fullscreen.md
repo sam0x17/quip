@@ -8,3 +8,4 @@
 | `Ctrl+Shift+F` | Search transcript |
 | `Enter/Ctrl+G` / `Shift+Enter/Ctrl+Shift+G` | Next / previous search match |
 | `Escape` | Close search |
+| `Click` | Show more of one item: open a row into its tool boxes, expand a tool box, open a mail row into its card, or toggle a thinking block or a skill, compaction or branch summary |

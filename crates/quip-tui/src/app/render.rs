@@ -7,9 +7,9 @@ pub(super) const LOGO_FRAMES: usize = rotating_logo::FRAME_COUNT;
 use super::{App, Screen};
 use crate::{
     agents,
-    goal::status_label,
+    goal::{card_status, status_label},
     palette::{editor_border, logo, role},
-    transcript::{safe_text, wrap_preview},
+    transcript::{Live, safe_text, wrap_preview},
 };
 use quip_types::{
     ModelRetryStatus, QueuedInputKind, ResourceInventory, Run, RunState, SessionShellActivity,
@@ -21,7 +21,11 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::Path,
+    time::{Duration, Instant},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -37,18 +41,67 @@ struct Surface {
     cursor: Option<(u16, u16)>,
 }
 
-/// What the last fullscreen frame showed besides the viewport itself.
+/// What the last frame showed besides the viewport itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TranscriptView {
     /// Document rows where prompt jumps stop.
     pub prompts: Vec<usize>,
     /// The row and columns of the "Jump to latest message" button.
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
+    /// The document rows that hold the transcript.
+    pub transcript: std::ops::Range<usize>,
+    /// The document rows on screen.
+    pub shown: std::ops::Range<usize>,
+    /// The fullscreen frame's width, which the transcript was drawn at.
+    pub width: u16,
+    /// Whether the scrollbar takes the last column.
+    pub scrollbar: bool,
+    /// The document rows of the item Alt+O focused.
+    pub focus: Option<std::ops::Range<usize>>,
+    /// The screen cells of the transcript rows, the scrollbar column included. Mouse cells map
+    /// to document rows through it.
+    pub area: Rect,
+    /// Every document row of the frame, which mouse selections read.
+    pub document: Vec<Line<'static>>,
+}
+
+/// Where drawing reads the time: the spinner frame and the picker's ages.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum Clock {
+    #[default]
+    System,
+    /// A stopped clock for whole-screen goldens.
+    #[cfg(test)]
+    Fixed {
+        /// What `App::started` has elapsed.
+        since_start: Duration,
+        /// The wall-clock time, in milliseconds since the Unix epoch.
+        now_ms: u64,
+    },
+}
+
+impl Clock {
+    pub(super) fn since(self, started: Instant) -> Duration {
+        match self {
+            Self::System => started.elapsed(),
+            #[cfg(test)]
+            Self::Fixed { since_start, .. } => since_start,
+        }
+    }
+
+    pub(super) fn now_ms(self) -> u64 {
+        match self {
+            Self::System => quip_runtime::now_ms(),
+            #[cfg(test)]
+            Self::Fixed { now_ms, .. } => now_ms,
+        }
+    }
 }
 
 impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.note_size(area.width, area.height);
         self.logo_visible = false;
         if area.width == 0 || area.height == 0 {
             return;
@@ -56,7 +109,7 @@ impl App {
         let mut surface = self.surface(area.width, area.height);
         let from = surface.dock.len().saturating_sub(usize::from(area.height));
         let dock_height = (surface.dock.len() - from) as u16;
-        let standalone_picker = self.screen == Screen::Picker && self.session.is_none();
+        let standalone_picker = self.dock_only();
         let document_height = if standalone_picker {
             0
         } else {
@@ -66,6 +119,7 @@ impl App {
         let rows = surface.document.len();
         let height = usize::from(document_height);
         self.scroll.layout(rows, height);
+        self.reveal_focus(height);
         if let Some(search) = &mut self.search {
             search.refresh(&surface.document, &mut self.scroll);
         }
@@ -77,12 +131,14 @@ impl App {
         let document = if document_height == 0 {
             Vec::new()
         } else {
-            self.visible_document(&mut surface.document, area.width, height, top, scrollbar)
+            self.visible_document(&surface.document, area.width, height, top, scrollbar)
         };
-        self.view = TranscriptView {
-            prompts: std::mem::take(&mut surface.prompts),
-            jump_button: None,
-        };
+        self.view.prompts = std::mem::take(&mut surface.prompts);
+        self.view.jump_button = None;
+        self.view.shown = top.min(rows)..(top + height).min(rows);
+        (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
+        self.view.area = Rect::new(area.x, area.y, area.width, document_height);
+        self.view.document = std::mem::take(&mut surface.document);
         render_rows(frame, area, 0, document);
         // Pi highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
@@ -114,13 +170,15 @@ impl App {
         if let Some(search) = &mut self.search {
             search.draw(frame);
         }
+        self.draw_selection(frame.buffer_mut(), top);
+        self.draw_flashes(frame.buffer_mut(), area);
     }
 
     /// The `height` document rows from `top`, with a scrollbar in the last
     /// column when `scrollbar` is set.
     fn visible_document(
         &self,
-        document: &mut Vec<Line<'static>>,
+        document: &[Line<'static>],
         width: u16,
         height: usize,
         top: usize,
@@ -128,19 +186,19 @@ impl App {
     ) -> Vec<Line<'static>> {
         let end = (top + height).min(document.len());
         if !scrollbar {
-            return document.drain(top.min(end)..end).collect();
+            return document[top.min(end)..end].to_vec();
         }
         let thumb_height = (height * height)
             .div_ceil(document.len())
             .clamp(height.min(2), height);
         let thumb_top = top * (height - thumb_height) / (document.len() - height);
-        document
-            .drain(top..end)
+        document[top..end]
+            .iter()
             .enumerate()
             .map(|(index, line)| {
                 let width = usize::from(width);
                 let style = line.style;
-                let mut spans = clip_line(line, width.saturating_sub(1)).spans;
+                let mut spans = clip_line(line.clone(), width.saturating_sub(1)).spans;
                 let occupied: usize = spans.iter().map(Span::width).sum();
                 spans.push(Span::raw(" ".repeat(width.saturating_sub(occupied + 1))));
                 let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);
@@ -158,6 +216,14 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        if self.startup_surface() {
+            return Surface {
+                document: Vec::new(),
+                prompts: Vec::new(),
+                dock: self.startup_rows(width),
+                cursor: None,
+            };
+        }
         let (document, prompts) = self.document(width);
         if self.screen == Screen::Picker {
             let (dock, cursor) = self.picker(width, height);
@@ -223,9 +289,14 @@ impl App {
                 cursor: Some((view.cursor.0 + 2, 5)),
             };
         }
-        if let Some(prompt) = &self.import_prompt {
+        let prompt = match (&self.directory_prompt, &self.import_prompt) {
+            (Some(prompt), _) => Some(prompt.rows(width)),
+            (None, Some(prompt)) => Some(prompt.rows(width)),
+            (None, None) => None,
+        };
+        if let Some(rows) = prompt {
             let mut dock = vec![Line::raw("")];
-            dock.extend(prompt.rows(width));
+            dock.extend(rows);
             dock.extend(self.footer(width));
             return Surface {
                 document,
@@ -248,7 +319,10 @@ impl App {
                 cursor: cursor.map(|(column, row)| (column, row.saturating_add(1))),
             };
         }
-        if let Some((body, cursor)) = self.model_rows(width, height) {
+        if let Some((body, cursor)) = self
+            .model_rows(width, height)
+            .or_else(|| self.permission_rows(width, height))
+        {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(
@@ -309,14 +383,24 @@ impl App {
         let progress = self
             .compaction
             .as_ref()
-            .map(super::compaction::State::progress)
+            .map(|compaction| std::borrow::Cow::Borrowed(compaction.progress()))
             .or_else(|| {
-                working.then(
-                    || match self.preview.as_ref().map(|preview| preview.phase) {
-                        Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
-                        _ => "Working",
-                    },
-                )
+                working.then(|| match self.preview.as_ref() {
+                    Some(preview) if preview.phase == TurnPhase::Compacting => {
+                        "Auto-compacting... (esc to cancel)".into()
+                    }
+                    Some(preview) if preview.phase == TurnPhase::WaitingForSettings => format!(
+                        "Waiting for settings.toml ({}). quip doctor shows the problem.",
+                        preview.settings_keys.as_deref().unwrap_or("unreadable")
+                    )
+                    .into(),
+                    Some(preview) if preview.settings_keys.is_some() => format!(
+                        "Working. settings.toml ({}): wider permissions wait until it is fixed.",
+                        preview.settings_keys.as_deref().unwrap_or_default()
+                    )
+                    .into(),
+                    _ => "Working".into(),
+                })
             });
         let retry = self
             .run
@@ -347,7 +431,11 @@ impl App {
         dock.push(rule(width, self.border_style()));
         dock.extend(self.completion_rows(width, role("accent"), role("muted")));
 
-        let cursor = Some((view.cursor.0, view.cursor.1.saturating_add(editor_row)));
+        // Keys go to the focused item, not the editor.
+        let cursor = self
+            .focus
+            .is_none()
+            .then_some((view.cursor.0, view.cursor.1.saturating_add(editor_row)));
         dock.extend(self.footer(width));
         Surface {
             document,
@@ -366,16 +454,69 @@ impl App {
             &self.extension_issues,
         );
         let offset = lines.len();
-        lines.extend_from_slice(self.transcript.rows(width));
+        // The calls of a live run that have not settled are drawn on every
+        // frame, where they go among the cached rows (design 3.6).
+        self.transcript.set_live(self.is_working() && !self.older);
+        let cached = self.transcript.rows(width).len();
+        let at = self.transcript.live_row().unwrap_or(cached).min(cached);
+        let now = self.clock.since(self.started);
+        let executing = self.executing_call();
+        if let Some(id) = &executing {
+            self.live_seen.retain(|seen, _| seen == id);
+            self.live_seen.entry(id.clone()).or_insert(now);
+        } else {
+            self.live_seen.clear();
+        }
+        // In regular mode, a live row the last draw left in scrollback keeps
+        // the spinner frame and time it was drawn with: a change there would
+        // take a full reprint on every frame. Rows still on the screen move.
+        let still: HashMap<String, Duration> = if self.fullscreen {
+            HashMap::new()
+        } else {
+            self.live_drawn
+                .iter()
+                .filter(|(_, (row, _))| *row < self.view.shown.start)
+                .map(|(id, (_, time))| (id.clone(), *time))
+                .collect()
+        };
+        let time = |id: Option<&str>| id.and_then(|id| still.get(id).copied()).unwrap_or(now);
+        let spinner = |id: Option<&str>| spinner_at(time(id));
+        let elapsed = |id: &str| {
+            let seen = self.live_seen.get(id)?;
+            Some(time(Some(id)).saturating_sub(*seen))
+        };
+        let live = Live {
+            spinner: &spinner,
+            elapsed: &elapsed,
+        };
+        let overlay = self.transcript.live_rows(width, &live);
+        let rows = self.transcript.rows(width);
+        lines.extend_from_slice(&rows[..at]);
+        let shift = overlay.len();
+        lines.extend(overlay);
+        lines.extend_from_slice(&rows[at..]);
+        self.view.transcript = offset..lines.len();
+        self.view.width = width;
+        let mut drawn: HashMap<String, (usize, Duration)> = self
+            .transcript
+            .live_call_rows()
+            .iter()
+            .map(|(id, row)| (id.clone(), (offset + at + row, time(Some(id)))))
+            .collect();
         let mut prompts: Vec<usize> = self
             .transcript
             .prompt_rows()
             .iter()
-            .map(|row| row + offset)
+            .map(|&row| row + offset + if row >= at { shift } else { 0 })
             .collect();
         if !self.older {
-            let (preview, mark) = self.preview_rows(width);
+            let (preview, mark, calls) = self.preview_rows(width, &live);
             prompts.extend(mark.map(|row| row + lines.len()));
+            drawn.extend(
+                calls
+                    .into_iter()
+                    .map(|(id, row)| (id.clone(), (lines.len() + row, time(Some(&id))))),
+            );
             lines.extend(preview);
             for shell in &self.shells {
                 lines.extend(
@@ -424,44 +565,136 @@ impl App {
             }));
             lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
         }
+        if let Some(summary) = &self.mailbox {
+            let agent_lines = crate::agent_lines::pending(summary, self.clock.now_ms());
+            if !agent_lines.is_empty() {
+                let dim = role("dim");
+                lines.push(Line::raw(""));
+                lines.extend(agent_lines.iter().map(|line| {
+                    clip_line(
+                        Line::styled(safe_text(line).replace('\n', " "), dim),
+                        usize::from(width),
+                    )
+                }));
+            }
+        }
+        self.live_drawn = drawn;
+        self.draw_focus(&mut lines, offset);
         (lines, prompts)
     }
 
+    /// Whether the logo is on screen when the first row shown is
+    /// `first_visible`. Fullscreen animates any part of it on screen. Regular
+    /// mode animates it only while all of it is on screen: a frame that
+    /// changed a row in scrollback would take a full reprint.
     fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
+        let limit = match (self.fullscreen, wide_logo(width, self.tools)) {
+            (true, true) => 5,
+            (true, false) => 3,
+            (false, _) => 1,
+        };
         self.screen == Screen::Chat
             && self.settings.is_none()
             && self.models.modal.is_none()
+            && self.permissions.selector.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
             && self.login.dialog.is_none()
+            && self.directory_prompt.is_none()
             && width >= 7
-            && first_visible < if wide_logo(width, self.tools) { 5 } else { 3 }
+            && first_visible < limit
     }
 
+    /// The regular-mode document for a `width` x `height` terminal. Until
+    /// [`App::inline_drawn`] says otherwise, it assumes the screen will show
+    /// its last `height - 1` rows.
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        self.note_size(width, height);
+        let top_on_screen = self.inline_top_on_screen();
         let mut surface = self.surface(width, height);
+        self.hold_highlight(&mut surface.document, (width, height));
         let first_visible = (surface.document.len() + surface.dock.len())
             .saturating_sub(usize::from(height.saturating_sub(1)));
+        self.view.shown = first_visible.min(surface.document.len())..surface.document.len();
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
-        if let Some((column, row)) = surface.cursor
-            && let Some(line) = surface.dock.get_mut(usize::from(row))
-        {
-            paint_inline_cursor(line, usize::from(column));
+        // A logo that stops turning goes back to its front face while its
+        // rows can still be rewritten. Otherwise a turned frame would freeze
+        // into scrollback, where only Pi's full reprint, which also clears
+        // the terminal's scrollback, could change it.
+        if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
+            self.logo_frame = 0;
+            let rows = header(
+                width,
+                self.tools,
+                0,
+                &self.resources,
+                &self.extension_issues,
+            );
+            for (line, row) in surface.document.iter_mut().zip(rows) {
+                *line = row;
+            }
         }
-        if self.screen == Screen::Picker && self.session.is_none() {
-            return surface.dock;
-        }
-        surface.document.extend(surface.dock);
-        surface.document
+        compose(self.dock_only(), surface)
     }
 
+    /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
+    /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
+    /// mode writes these rows, and `/debug` records them.
+    pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let surface = self.surface(width, height);
+        compose(self.dock_only(), surface)
+    }
+
+    /// Whether the surface is its dock alone: the standalone picker, or the
+    /// startup surface of a missing directory's question.
+    fn dock_only(&self) -> bool {
+        (self.screen == Screen::Picker && self.session.is_none()) || self.startup_surface()
+    }
+
+    /// Record that the terminal shows the regular-mode document from row
+    /// `first_visible`. After the document shrinks the screen shows fewer
+    /// than `height - 1` of its rows, and the rest are in scrollback.
+    pub(super) fn inline_drawn(&mut self, width: u16, first_visible: usize) {
+        let end = self.view.shown.end;
+        self.view.shown = first_visible.clamp(self.view.shown.start, end)..end;
+        self.logo_visible &= self.logo_in_view(width, first_visible);
+    }
+
+    /// Whether the last regular-mode draw left the document's first row,
+    /// and so the whole logo, on the screen, where the next draw can still
+    /// rewrite it.
+    fn inline_top_on_screen(&self) -> bool {
+        self.view.shown.start == 0
+    }
+
+    /// Remember the terminal's size for `/debug`. A zero width, seen during a resize, keeps the
+    /// last known size.
+    pub(super) fn note_size(&mut self, width: u16, height: u16) {
+        if width > 0 {
+            self.screen_size = Some((width, height));
+        }
+    }
+
+    /// The document the terminal is left with on exit, with the logo on its
+    /// front face. Regular mode turns it back only while its rows are on the
+    /// screen: Pi does not draw on exit, and a logo row in scrollback could
+    /// change only through a full reprint, which would also clear the
+    /// terminal's scrollback. A logo that left the screen is already on its
+    /// front face ([`App::inline_document`]).
     pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        if self.fullscreen || self.inline_top_on_screen() {
+            self.logo_frame = 0;
+        }
         if self.session.is_none() {
             return Vec::new();
         }
         self.input.close_hint_until = None;
-        let surface = self.surface(width, height);
+        let mut surface = self.surface(width, height);
+        if !self.fullscreen {
+            // Rows in scrollback keep the highlight they were printed with.
+            self.hold_highlight(&mut surface.document, (width, height));
+        }
         let mut lines: Vec<_> = surface.document.into_iter().chain(surface.dock).collect();
         if let Some(session) = &self.session
             && (!self.transcript.is_empty() || self.goal.is_some())
@@ -476,7 +709,7 @@ impl App {
         let width = usize::from(width);
         let mut cwd = self.session.as_ref().map_or_else(
             || short_path(&self.launch_cwd.to_string_lossy()),
-            |session| short_path(&session.cwd),
+            |session| short_path(session.effective_cwd()),
         );
         if let Some(branch) = &self.git_branch {
             cwd.push_str(&format!(" ({branch})"));
@@ -487,7 +720,7 @@ impl App {
             cwd.push_str(&format!(" • {}", session.name));
         }
         if let Some(goal) = &self.goal {
-            cwd.push_str(&format!(" • goal {}", status_label(goal.status)));
+            cwd.push_str(&format!(" • goal {}", card_status(goal)));
         }
         if let Some(agent) = &self.agent {
             cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));
@@ -598,18 +831,64 @@ impl App {
     }
 
     fn spinner(&self) -> char {
-        let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        let frame = (self.started.elapsed().as_millis() / 80) as usize % spinner.len();
-        spinner[frame]
+        spinner_at(self.clock.since(self.started))
+    }
+
+    /// The call the run is executing: the executor's preview names it,
+    /// under its durable ID, from the moment it starts the call. Quip runs
+    /// a message's calls in order, so the calls after it wait.
+    fn executing_call(&self) -> Option<String> {
+        let preview = self.preview.as_ref()?;
+        if !self.is_working() || preview.phase != TurnPhase::ExecutingTool {
+            return None;
+        }
+        let call_id = &preview.tools.first()?.call_id;
+        (!call_id.is_empty()).then(|| call_id.clone())
     }
 
     /// The streaming reply, and its prompt mark: like Pi's streaming
     /// assistant message, a reply without tool calls marks its first row.
-    fn preview_rows(&self, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
+    /// Its calls are drawn as the transcript draws calls that have not
+    /// settled: live rows, or Pi's pending boxes. Also returns the ID of
+    /// each call drawn, with the first of its rows.
+    fn preview_rows(
+        &self,
+        width: u16,
+        live: &Live<'_>,
+    ) -> (Vec<Line<'static>>, Option<usize>, Vec<(String, usize)>) {
         let Some(preview) = &self.preview else {
-            return (Vec::new(), None);
+            return (Vec::new(), None, Vec::new());
         };
         let mut lines = Vec::new();
+        let mut calls = Vec::new();
+        // Every generation starts by clearing the preview, and only a
+        // generating stream holds text no window row shows yet. In any other
+        // phase the text, thinking and calls are left over from a generation
+        // that has ended: the committed message, or a partial the next
+        // attempt replaces. That holds for `ExecutingTool`, and equally for
+        // `WaitingForModel`, `CountingTokens` and `Compacting` after a call
+        // settles. The executor keeps only the latest call in the preview,
+        // under its durable ID (P4).
+        if preview.phase != TurnPhase::Generating {
+            if let Some(tool) = preview
+                .tools
+                .first()
+                .filter(|tool| !self.transcript.shows_call(&tool.call_id))
+            {
+                let spaced = !self.transcript.ends_with_row();
+                let (rows, _) = self.transcript.tool_preview_rows(
+                    &tool.name,
+                    &tool.arguments,
+                    width,
+                    spaced,
+                    live,
+                    &tool.call_id,
+                );
+                calls.push((tool.call_id.clone(), usize::from(spaced)));
+                lines.extend(rows);
+            }
+            return (lines, None, calls);
+        }
         if preview.truncated {
             lines.push(Line::styled(
                 " [Earlier stream content omitted from preview; saved output follows when complete.]",
@@ -624,13 +903,21 @@ impl App {
             width,
         ));
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
+        let mut spaced = !lines.is_empty() || !self.transcript.ends_with_row();
         for tool in &preview.tools {
-            lines.extend(
-                self.transcript
-                    .tool_preview_rows(&tool.name, &tool.arguments, width),
+            let (rows, row) = self.transcript.tool_preview_rows(
+                &tool.name,
+                &tool.arguments,
+                width,
+                spaced,
+                live,
+                &tool.call_id,
             );
+            calls.push((tool.call_id.clone(), lines.len() + usize::from(spaced)));
+            lines.extend(rows);
+            spaced = !row;
         }
-        (lines, mark)
+        (lines, mark, calls)
     }
 
     fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {
@@ -855,7 +1142,7 @@ impl App {
                 }
             }
             let cursor = if selected { "› " } else { "  " };
-            let age = format_age(row.last_activity(), quip_runtime::now_ms());
+            let age = format_age(row.last_activity(), self.clock.now_ms());
             let right = if self.picker_paths {
                 format!("{} {} {} {age}", cwd, row.session.id, row.message_count)
             } else if !cwd_scope {
@@ -893,6 +1180,17 @@ impl App {
                 format!("agent {label} · {} · {right}", agent.model)
             } else {
                 right
+            };
+            let badges = row
+                .coordination
+                .mail
+                .as_ref()
+                .map(crate::agent_lines::resume_badges)
+                .unwrap_or_default();
+            let right = if badges.is_empty() {
+                right
+            } else {
+                format!("{badges} · {right}")
             };
             let right = match row.coordination.child_count {
                 0 => right,
@@ -952,6 +1250,21 @@ impl App {
         }
         (lines, (view.cursor.0 + 2, 7))
     }
+}
+
+/// The document, then the dock with the editor cursor drawn in, or only the dock for the
+/// standalone picker.
+fn compose(standalone_picker: bool, mut surface: Surface) -> Vec<Line<'static>> {
+    if let Some((column, row)) = surface.cursor
+        && let Some(line) = surface.dock.get_mut(usize::from(row))
+    {
+        paint_inline_cursor(line, usize::from(column));
+    }
+    if standalone_picker {
+        return surface.dock;
+    }
+    surface.document.extend(surface.dock);
+    surface.document
 }
 
 fn paint_inline_cursor(line: &mut Line<'static>, column: usize) {
@@ -1026,7 +1339,7 @@ fn render_rows(frame: &mut Frame, area: Rect, offset: u16, lines: Vec<Line<'stat
     }
 }
 
-fn visible_status(status: &str) -> bool {
+pub(super) fn visible_status(status: &str) -> bool {
     !matches!(
         status,
         "" | "Connecting to daemon..."
@@ -1035,6 +1348,13 @@ fn visible_status(status: &str) -> bool {
             | "Submitting prompt..."
             | "Search chats. Enter attaches without starting a turn; Esc returns."
     )
+}
+
+/// Quip's spinner frame `elapsed` after the app started: one frame per
+/// 80 ms.
+fn spinner_at(elapsed: Duration) -> char {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    FRAMES[(elapsed.as_millis() / 80) as usize % FRAMES.len()]
 }
 
 fn rule(width: u16, style: Style) -> Line<'static> {

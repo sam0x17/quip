@@ -121,6 +121,7 @@ impl Fixture {
             limits: ToolLimits::default(),
             artifacts: artifacts.clone(),
             process_observer: observer.clone(),
+            jobs: None,
         };
         Self {
             root,

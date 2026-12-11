@@ -15,7 +15,7 @@ const MAX_TIMEOUT_SECONDS: u64 = 600;
 #[serde(transparent)]
 pub struct ExtensionsSettings(pub BTreeMap<String, ExtensionSettings>);
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionSettings {
     #[serde(default)]

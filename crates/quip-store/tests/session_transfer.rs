@@ -221,6 +221,7 @@ fn rich_chat(journal: &mut Journal, environment: EnvironmentId) -> Session {
                 sections: vec![("base".into(), Some("Synthetic base prompt".into()))],
                 ..SystemPatch::default()
             },
+            controller_notes: None,
         },
     );
     store.get_session(chat.id).unwrap()
@@ -657,6 +658,7 @@ fn transferred_history_needs_a_new_user_turn_before_it_runs() {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "continue here"),
+                supersede: None,
             }),
             9_200,
         )
@@ -754,6 +756,7 @@ fn imported_system_prompts_become_inert_markers() {
                 sections: vec![("base".into(), Some(attacker.into()))],
                 ..SystemPatch::default()
             },
+            controller_notes: None,
         },
     );
     let bytes = export(&source, chat.id);
@@ -1419,6 +1422,7 @@ fn original_pi_sources_pass_through_byte_for_byte() {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "continue"),
+                supersede: None,
             }),
             9_500,
         );

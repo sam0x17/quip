@@ -1,8 +1,14 @@
+use super::mail_execution::{
+    DuringTool, child_of, position, running_child, send_mail, send_mail_as,
+};
 use super::*;
 use quip_agent::executor::{
-    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    AnswerMode, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, NOT_RUN,
+    RunOptions,
 };
-use quip_tools::ToolResult;
+use quip_store::AgentActor;
+use quip_tools::{ToolError, ToolResult};
+use std::collections::VecDeque;
 
 struct RecordingWait {
     lease: RunLease,
@@ -21,7 +27,7 @@ impl CoordinatedTools for RecordingWait {
         Box::pin(async move {
             assert_eq!(lease, self.lease);
             assert!(
-                matches!(call, CoordinatedCall::Wait(AgentWait::Child { agent_id }) if agent_id == self.child)
+                matches!(call, CoordinatedCall::Wait(AgentWait::Child { agent_id, .. }) if agent_id == self.child)
             );
             self.calls.lock().unwrap().push(invocation);
             let mut result = ToolResult::text("Recorded a dependency on the child.");
@@ -212,4 +218,1189 @@ async fn narrowing_permissions_hides_existing_tool_schemas_and_refuses_stale_cal
     assert!(tools.iter().all(|tool| {
         tool.state == ToolState::Settled && tool.outcome.as_ref().unwrap().is_error
     }));
+}
+
+/// Fails each coordination call with the next scripted error.
+struct Refusing {
+    errors: Mutex<VecDeque<ToolError>>,
+    calls: Mutex<usize>,
+}
+
+impl Refusing {
+    fn new(errors: impl IntoIterator<Item = ToolError>) -> Arc<Self> {
+        Arc::new(Self {
+            errors: Mutex::new(errors.into_iter().collect()),
+            calls: Mutex::new(0),
+        })
+    }
+}
+
+impl CoordinatedTools for Refusing {
+    fn call<'a>(
+        &'a self,
+        _: RunLease,
+        _: ToolInvocationId,
+        _: CoordinatedCall,
+        _: &'a Cancellation,
+    ) -> CoordinatedFuture<'a> {
+        Box::pin(async move {
+            *self.calls.lock().unwrap() += 1;
+            Err(self
+                .errors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("no further coordination call was expected"))
+        })
+    }
+}
+
+fn known_errors(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .tools()
+        .into_iter()
+        .map(|tool| {
+            assert_eq!(tool.state, ToolState::Settled, "{}", tool.name);
+            let outcome = tool.outcome.unwrap();
+            assert!(outcome.is_error, "{}", tool.name);
+            assert_ne!(outcome.structured_content["outcome_unknown"], true);
+            assert_ne!(outcome.structured_content["agent_wait_registered"], true);
+            match &outcome.content[..] {
+                [ContentBlock::Text { text, .. }] => text.clone(),
+                other => panic!("unexpected tool result content {other:?}"),
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn refused_send_is_a_tool_result_and_the_turn_continues() {
+    let parent = AgentId::new();
+    let send = json!({"recipient": parent, "kind": "update", "body": "Progress."});
+    let full = "Not sent: your parent has 256 unread messages (limit 256). They are delivered at its next turn. Send again after it reads them.";
+    let server = FakeServer::start(vec![
+        tool_reply("full", "agent_send", send.clone()),
+        tool_reply("broken", "agent_send", send),
+        answer("I will report in my final message instead."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let coordinator = Refusing::new([
+        ToolError::Refused(full.into()),
+        // Any other non-uncertain coordination error is also a known result.
+        ToolError::Invalid("attachment is unreadable".into()),
+    ]);
+    fixture.executor.coordinated = Some(coordinator.clone());
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed,
+    );
+    assert_eq!(*coordinator.calls.lock().unwrap(), 2);
+    assert_eq!(fixture.saved_run().state, RunState::Completed);
+    let texts = known_errors(&fixture);
+    assert_eq!(
+        texts,
+        [full, "invalid tool input: attachment is unreadable"]
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1]["messages"].to_string().contains(full));
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("attachment is unreadable")
+    );
+}
+
+#[tokio::test]
+async fn refused_wait_is_a_tool_result_and_the_turn_continues() {
+    let child = AgentId::new();
+    let refusal = "Not waiting: answer question 91c2ab34 from Builder first.";
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "wait",
+            "agent_wait",
+            json!({"kind": "child", "agent_id": child}),
+        ),
+        answer("Answering Builder first."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.coordinated = Some(Refusing::new([ToolError::Refused(refusal.into())]));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed,
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Completed);
+    assert_eq!(known_errors(&fixture), [refusal]);
+    // A refused wait does not end the turn: the model sees the refusal.
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]["messages"].to_string().contains(refusal));
+}
+
+#[tokio::test]
+async fn coordination_call_cancelled_before_dispatch_is_not_unknown() {
+    let server = FakeServer::start(vec![tool_reply(
+        "send",
+        "agent_send",
+        json!({"recipient": AgentId::new(), "kind": "update", "body": "Progress."}),
+    )])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let coordinator = Refusing::new([]);
+    fixture.executor.coordinated = Some(coordinator.clone());
+    let cancellation = Cancellation::new();
+    *fixture.journal.cancel_after_start.lock().unwrap() = Some(cancellation.clone());
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), cancellation)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Paused { .. }), "{outcome:?}");
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    assert_eq!(*coordinator.calls.lock().unwrap(), 0);
+    assert_eq!(known_errors(&fixture), [NOT_RUN]);
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+/// Delegates to the fixture journal, and accepts the next queued message to
+/// the root chat just before each final boundary, as if it arrived while the
+/// final response streamed.
+pub(super) struct LateMail {
+    inner: Arc<MemoryJournal>,
+    blobs: Arc<BlobStore>,
+    actor: AgentActor,
+    route: (SessionId, SessionId),
+    late: Mutex<VecDeque<(MailKind, String)>>,
+}
+
+pub(super) const LATE: &str = "Late note: the fixture moved to the archive.";
+
+impl LateMail {
+    /// Mail from a running child's own turn arrives at each final boundary.
+    pub(super) fn install(
+        fixture: &mut Fixture,
+        late: impl IntoIterator<Item = (MailKind, String)>,
+    ) {
+        let child = child_of(fixture);
+        let actor = running_child(fixture, child);
+        let route = (child, fixture.run.session_id);
+        fixture.executor.journal = Arc::new(Self {
+            inner: fixture.journal.clone(),
+            blobs: fixture.executor.blobs.clone(),
+            actor,
+            route,
+            late: Mutex::new(late.into_iter().collect()),
+        });
+    }
+}
+
+impl Journal for LateMail {
+    fn advance_input(
+        &self,
+        lease: RunLease,
+        boundary: InputBoundary,
+    ) -> JournalFuture<'_, quip_store::InputAdvance> {
+        if boundary == InputBoundary::Final
+            && let Some((kind, body)) = self.late.lock().unwrap().pop_front()
+        {
+            let mut store = self.inner.store.lock().unwrap();
+            send_mail_as(&mut store, &self.blobs, self.actor, self.route, kind, &body);
+        }
+        self.inner.advance_input(lease, boundary)
+    }
+    fn execute_with_disposition(
+        &self,
+        request: CommandRequest,
+    ) -> JournalFuture<'_, CommandExecution> {
+        self.inner.execute_with_disposition(request)
+    }
+    fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session> {
+        self.inner.get_session(id)
+    }
+    fn get_branch(&self, id: BranchId) -> JournalFuture<'_, Branch> {
+        self.inner.get_branch(id)
+    }
+    fn get_run(&self, id: RunId) -> JournalFuture<'_, Run> {
+        self.inner.get_run(id)
+    }
+    fn get_tool(&self, id: ToolInvocationId) -> JournalFuture<'_, ToolInvocation> {
+        self.inner.get_tool(id)
+    }
+    fn read_branch(
+        &self,
+        id: BranchId,
+        before: Option<NodeId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ConversationNode>> {
+        self.inner.read_branch(id, before, limit)
+    }
+    fn list_run_tools(
+        &self,
+        id: RunId,
+        after: Option<ToolInvocationId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ToolInvocation>> {
+        self.inner.list_run_tools(id, after, limit)
+    }
+    fn pending_agent_context(
+        &self,
+        id: SessionId,
+        limit: u32,
+    ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
+        self.inner.pending_agent_context(id, limit)
+    }
+    fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        self.inner.mail_envelope(id, items)
+    }
+}
+
+/// Where the run that staged each mail node on the fixture's branch says it
+/// staged it, oldest first.
+pub(super) fn stagings(fixture: &Fixture) -> Vec<Option<MailStaging>> {
+    fixture
+        .history()
+        .into_iter()
+        .filter_map(|node| match node.payload {
+            NodePayload::AgentMail { envelope, .. } => {
+                Some(envelope.and_then(|envelope| envelope.staging))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn mail_during_the_final_response_continues_the_run() {
+    for kind in [MailKind::Update, MailKind::Question] {
+        let server = FakeServer::start(vec![
+            answer("The report is ready."),
+            answer("Noted the move; the report stands."),
+        ])
+        .await;
+        let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+        let root = fixture.run.session_id;
+        LateMail::install(&mut fixture, [(kind, LATE.to_owned())]);
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed,
+            "{kind:?}"
+        );
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2, "{kind:?}");
+        assert_eq!(position(&requests[0], LATE), None);
+        // The same run reads the mail after its final response.
+        let late = position(&requests[1], LATE).unwrap();
+        let final_response = position(&requests[1], "The report is ready.").unwrap();
+        assert!(final_response < late, "{kind:?}");
+        // The mail node records that it continued the turn.
+        assert_eq!(
+            stagings(&fixture),
+            [Some(MailStaging::FinalBoundary)],
+            "{kind:?}"
+        );
+        assert_eq!(fixture.saved_run().state, RunState::Completed);
+        let store = fixture.journal.store.lock().unwrap();
+        let cursor = store.mailbox_cursor(root).unwrap();
+        assert_eq!((cursor.accepted, cursor.consumed), (1, 1), "{kind:?}");
+        assert!(!store.agent_wake_pending(root).unwrap(), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn mail_during_a_wait_registering_group_continues_the_run() {
+    const QUESTION: &str = "Question: should I also check the archive?";
+    let child_agent = AgentId::new();
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "wait",
+            "agent_wait",
+            json!({"kind": "child", "agent_id": child_agent}),
+        ),
+        tool_reply("list", "ls", json!({})),
+        answer("Answered the question; still waiting for the child."),
+    ])
+    .await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    let blobs = fixture.executor.blobs.clone();
+    fixture.executor.coordinated = Some(DuringTool::new(&fixture, true, move |store, _, _| {
+        send_mail(store, &blobs, (child, root), MailKind::Question, QUESTION);
+    }));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    // The registered wait would have ended the run; the question continues it.
+    // The wait ends the run only from the tool group that registered it, so
+    // the later `ls` group is followed by another request.
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(position(&requests[0], QUESTION), None);
+    assert!(position(&requests[1], QUESTION).is_some());
+    assert_eq!(stagings(&fixture), [Some(MailStaging::FinalBoundary)]);
+    assert_eq!(fixture.saved_run().state, RunState::Completed);
+    let tools = fixture.tools();
+    let wait = tools.iter().find(|tool| tool.name == "agent_wait").unwrap();
+    assert_eq!(
+        wait.outcome.as_ref().unwrap().structured_content["agent_wait_registered"],
+        true
+    );
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 1));
+}
+
+/// The bytes of agent mail each request adds to the one before it.
+fn staged_mail(requests: &[Value]) -> Vec<usize> {
+    let mail = |request: &Value| -> Vec<String> {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].to_string())
+            .filter(|content| content.contains("[Q"))
+            .collect()
+    };
+    let mut seen = 0;
+    requests
+        .iter()
+        .map(|request| {
+            let mail = mail(request);
+            let added = mail[seen..].iter().map(String::len).sum();
+            seen = mail.len();
+            added
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn staging_budget_splits_a_large_backlog_without_overflow() {
+    // 70 short questions exceed the 64 messages one request stages. Six
+    // 2.5 KiB questions, with the text each message and the node add, exceed
+    // 20% of a 64K-token window at four: 13,107 tokens, or 11,650 bytes by
+    // the executor's conservative estimate.
+    for (window, count, size, batches) in
+        [(None, 70, 0, [64, 6]), (Some(65_536), 6, 5 * 512, [3, 3])]
+    {
+        let server = FakeServer::start(vec![
+            answer("Answered the first questions."),
+            answer("Answered the rest."),
+        ])
+        .await;
+        let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+        if let Some(window) = window {
+            fixture.executor.policy = CompactionPolicy::for_capacity(window, 4_096).unwrap();
+        }
+        let (root, child) = (fixture.run.session_id, child_of(&fixture));
+        {
+            let mut store = fixture.journal.store.lock().unwrap();
+            for index in 0..count {
+                let body = format!("[Q{index:02}] {}", "x".repeat(size));
+                send_mail(
+                    &mut store,
+                    &fixture.executor.blobs,
+                    (child, root),
+                    MailKind::Question,
+                    &body,
+                );
+            }
+        }
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2);
+        // The first batch opens the turn; the rest continue it after its
+        // final response.
+        assert_eq!(
+            stagings(&fixture),
+            [Some(MailStaging::Turn), Some(MailStaging::FinalBoundary)]
+        );
+        let first = batches[0];
+        for index in 0..count {
+            let tag = format!("[Q{index:02}]");
+            assert_eq!(
+                position(&requests[0], &tag).is_some(),
+                index < first,
+                "{tag}"
+            );
+            assert!(position(&requests[1], &tag).is_some(), "{tag}");
+        }
+        if let Some(window) = window {
+            let budget = usize::try_from(window / 5 * 8 / 9).unwrap();
+            for added in staged_mail(&requests) {
+                assert!(added > 0 && added <= budget, "{added} > {budget}");
+            }
+        }
+        let cursor = fixture
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .mailbox_cursor(root)
+            .unwrap();
+        assert_eq!((cursor.accepted, cursor.consumed), (count, count));
+    }
+}
+
+#[tokio::test]
+async fn update_only_continuations_stop_after_four() {
+    use MailKind::{Question as Q, Update as U};
+    // Mail the child's own turn sends at each final boundary, whether the
+    // third response does work, the requests the run makes, and the messages
+    // it reads. The store counts update-only steps on the edge.
+    let cases: [(&[MailKind], bool, usize, u64); 4] = [
+        // Four update-only steps on the edge end the run; the fifth update
+        // stays unread, and starts no turn, until a turn starts for another
+        // reason.
+        (&[U, U, U, U, U], false, 5, 4),
+        // A question still continues the run after the cap.
+        (&[U, U, U, U, Q], false, 6, 5),
+        // A question resets the count, so later updates continue it again.
+        (&[U, U, U, Q, U, U], false, 7, 6),
+        // So does a continuation in which the model does other work.
+        (&[U, U, U, U, U, U], true, 8, 6),
+    ];
+    for (late, works, requests, consumed) in cases {
+        let replies = (0..requests)
+            .map(|index| {
+                if works && index == 2 {
+                    tool_reply("list", "ls", json!({}))
+                } else {
+                    answer(&format!("Acknowledged {index}."))
+                }
+            })
+            .collect();
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+        let root = fixture.run.session_id;
+        LateMail::install(
+            &mut fixture,
+            late.iter()
+                .enumerate()
+                .map(|(index, kind)| (*kind, format!("{kind:?} {index}: still working."))),
+        );
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        assert_eq!(server.finish().await.len(), requests, "{late:?} {works}");
+        assert_eq!(fixture.saved_run().state, RunState::Completed);
+        let cursor = fixture
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .mailbox_cursor(root)
+            .unwrap();
+        let accepted = u64::try_from(late.len()).unwrap();
+        assert_eq!(
+            (cursor.accepted, cursor.consumed),
+            (accepted, consumed),
+            "{late:?} {works}"
+        );
+    }
+}
+
+/// The assistant message that ends the context asks for `calls`.
+fn assistant_calls(fixture: &Fixture, calls: &[(&str, &str, Value)]) {
+    fixture.append(NodePayload::Message(Message {
+        role: Role::Assistant,
+        content: calls
+            .iter()
+            .map(|(call_id, name, arguments)| ContentBlock::ToolCall {
+                call_id: (*call_id).into(),
+                name: (*name).into(),
+                arguments: arguments.clone(),
+                item: None,
+            })
+            .collect(),
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }));
+}
+
+/// The user pauses the fixture's chat; `stop` settles its run. A child's
+/// question then arrives and the paused chat answers it in one turn: the
+/// fixture's run becomes that answer run.
+fn answer_run(
+    fixture: &mut Fixture,
+    stop: impl FnOnce(&mut quip_store::Store, RunLease),
+) -> AnswerMode {
+    let child = child_of(fixture);
+    let lease = fixture.run.lease();
+    let root = fixture.run.session_id;
+    let mut store = fixture.journal.store.lock().unwrap();
+    store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause { lease }),
+            1_500,
+        )
+        .unwrap();
+    stop(&mut store, lease);
+    send_mail(
+        &mut store,
+        &fixture.executor.blobs,
+        (child, root),
+        MailKind::Question,
+        "Where are you?",
+    );
+    let quip_store::AgentClaim::Started(claim) = store
+        .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 2_000)
+        .unwrap()
+    else {
+        panic!("the paused chat answers in one turn");
+    };
+    let framing = store.answer_framing(claim.run.id).unwrap().unwrap();
+    drop(store);
+    fixture.run = claim.run;
+    AnswerMode {
+        tools: AnswerTools::ReadAndMail,
+        framing,
+        requests: 0,
+    }
+}
+
+fn paused(store: &mut quip_store::Store, lease: RunLease) {
+    store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease,
+                state: RunState::Paused,
+                reason: Some("user requested pause".into()),
+            }),
+            1_500,
+        )
+        .unwrap();
+}
+
+async fn execute_answer(fixture: &Fixture, mode: AnswerMode) -> TurnOutcome {
+    fixture
+        .executor
+        .execute_with(
+            fixture.run.lease(),
+            Cancellation::new(),
+            RunOptions {
+                answer: Some(mode),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+fn tool_texts(request: &Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].to_string())
+        .collect()
+}
+
+/// An answer run retries a transient failure like any run, with its framing
+/// and mail staged once: the retried request is the failed one, and both
+/// count toward its request limit.
+#[tokio::test]
+async fn answer_run_retries_a_transient_failure_with_its_mail() {
+    use super::retry_execution::{TestClock, enable_retry, unavailable};
+    let server = FakeServer::start(vec![unavailable(), answer("I am paused; ask me later.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let mode = answer_run(&mut fixture, paused);
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(
+        requests[1]["messages"]
+            .to_string()
+            .matches("Where are you?")
+            .count(),
+        1
+    );
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Paused);
+    assert_eq!(run.model_retry, None, "the paused run had no retry record");
+    let store = fixture.journal.store.lock().unwrap();
+    let record = store.agent_turn(run.id).unwrap().unwrap().answer.unwrap();
+    assert_eq!(record.requests, 2);
+}
+
+#[tokio::test]
+async fn answer_run_skips_unstarted_and_unprepared_calls() {
+    let server = FakeServer::start(vec![answer("I am paused before writing the file.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    assistant_calls(
+        &fixture,
+        &[
+            (
+                "call_write",
+                "write",
+                json!({"path": "a.txt", "content": "a"}),
+            ),
+            ("call_edit", "edit", json!({"path": "b.txt", "edits": []})),
+        ],
+    );
+    // The edit was prepared before the pause; the write never was.
+    let lease = fixture.run.lease();
+    fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .execute(
+            &CommandRequest::new(Command::PrepareTool {
+                lease,
+                id: ToolInvocationId::new(),
+                call_id: "call_edit".into(),
+                name: "edit".into(),
+                arguments: json!({"path": "b.txt", "edits": []}),
+                effect: EffectKind::Mutating,
+            }),
+            1_400,
+        )
+        .unwrap();
+    let mode = answer_run(&mut fixture, paused);
+    let framing = mode.framing.clone();
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(stagings(&fixture), [Some(MailStaging::AnswerRun)]);
+    let texts = tool_texts(&requests[0]);
+    let not_run = texts
+        .iter()
+        .filter(|text| text.contains("Not run: you were paused before this call started"))
+        .count();
+    assert_eq!(not_run, 2, "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text.contains(&framing)),
+        "{texts:?}"
+    );
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 2);
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.state == ToolState::Settled && tool.result_node_id.is_some())
+    );
+    assert!(!fixture.root.path().join("a.txt").exists());
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Paused);
+    assert!(
+        run.pause_requested,
+        "the answer run returns the run as it was"
+    );
+}
+
+#[tokio::test]
+async fn answer_run_shows_a_placeholder_for_an_unknown_call() {
+    let server = FakeServer::start(vec![answer("The shell call may or may not have run.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    assistant_calls(
+        &fixture,
+        &[("call_bash", "bash", json!({"command": "make deploy"}))],
+    );
+    // The shell call started before the user's pause stopped it.
+    let lease = fixture.run.lease();
+    let id = ToolInvocationId::new();
+    for command in [
+        Command::PrepareTool {
+            lease,
+            id,
+            call_id: "call_bash".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "make deploy"}),
+            effect: EffectKind::Unknown,
+        },
+        Command::StartTool { lease, id },
+    ] {
+        fixture
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .execute(&CommandRequest::new(command), 1_450)
+            .unwrap();
+    }
+    let mode = answer_run(&mut fixture, |store, lease| {
+        store
+            .execute(
+                &CommandRequest::new(Command::SetRunState {
+                    lease,
+                    state: RunState::Blocked,
+                    reason: Some("the shell call was stopped".into()),
+                }),
+                1_500,
+            )
+            .unwrap();
+    });
+    let outcome = execute_answer(&fixture, mode).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Blocked { .. }),
+        "{outcome:?}"
+    );
+    let requests = server.finish().await;
+    let texts = tool_texts(&requests[0]);
+    assert!(
+        texts.iter().any(|text| text.contains(
+            "Outcome unknown: this call was stopped after it started (the shell call was stopped)"
+        )),
+        "{texts:?}"
+    );
+    let tool = fixture
+        .tools()
+        .into_iter()
+        .find(|tool| tool.call_id == "call_bash")
+        .unwrap();
+    assert_eq!(tool.state, ToolState::OutcomeUnknown);
+    assert!(tool.result_node_id.is_some());
+    assert_eq!(fixture.saved_run().state, RunState::Blocked);
+}
+
+#[tokio::test]
+async fn answer_mode_refuses_mutating_and_extension_tools_as_results() {
+    let calls = json!([
+        {"index": 0, "id": "w", "type": "function", "function": {"name": "write", "arguments": json!({"path": "a.txt", "content": "a"}).to_string()}},
+        {"index": 1, "id": "b", "type": "function", "function": {"name": "bash", "arguments": json!({"command": "touch b.txt"}).to_string()}},
+        {"index": 2, "id": "x", "type": "function", "function": {"name": "ext__tracker__file", "arguments": "{}"}},
+        {"index": 3, "id": "s", "type": "function", "function": {"name": "agent_spawn", "arguments": json!({"objective": "More work."}).to_string()}},
+        {"index": 4, "id": "r", "type": "function", "function": {"name": "agent_send", "arguments": json!({"kind": "redirect", "body": "Do it."}).to_string()}},
+        {"index": 5, "id": "l", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+    ]);
+    let server = FakeServer::start(vec![
+        Reply {
+            bytes: [
+                delta(json!({ "tool_calls": calls }), json!("tool_calls")),
+                b"data: [DONE]\n\n".to_vec(),
+            ]
+            .concat(),
+            hold_open: false,
+            status: 200,
+        },
+        answer("I can only answer while paused."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let mode = answer_run(&mut fixture, paused);
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    assert_eq!(server.finish().await.len(), 2);
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 6);
+    for tool in &tools {
+        assert_eq!(tool.state, ToolState::Settled, "{}", tool.name);
+        let text = serde_json::to_string(&tool.outcome.as_ref().unwrap().content).unwrap();
+        let refused = text.contains("Not available while you are answering mail");
+        assert_eq!(refused, tool.name != "ls", "{}: {text}", tool.name);
+    }
+    assert!(!fixture.root.path().join("a.txt").exists());
+    assert!(!fixture.root.path().join("b.txt").exists());
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+}
+
+/// An answer run's own limits come before the agent permissions: a call
+/// both refuse reads the answer run's text, and is decided before it
+/// starts, so it settles from prepared and needs no reconciliation.
+#[tokio::test]
+async fn answer_mode_refuses_before_the_permissions_and_before_the_call_starts() {
+    let calls = json!([
+        {"index": 0, "id": "w", "type": "function", "function": {"name": "write", "arguments": json!({"path": "a.txt", "content": "a"}).to_string()}},
+        {"index": 1, "id": "b", "type": "function", "function": {"name": "bash", "arguments": json!({"command": "touch b.txt"}).to_string()}},
+        {"index": 2, "id": "l", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+    ]);
+    let server = FakeServer::start(vec![
+        Reply {
+            bytes: [
+                delta(json!({ "tool_calls": calls }), json!("tool_calls")),
+                b"data: [DONE]\n\n".to_vec(),
+            ]
+            .concat(),
+            hold_open: false,
+            status: 200,
+        },
+        answer("I can only answer while paused."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    // The settings allow reading only, and the parent gave no shell.
+    fixture.executor.permissions = Some(AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    });
+    fixture.executor.permission_ceiling = Some(Arc::new(|| {
+        quip_agent::executor::Ceiling::Ready(AgentPermissions::RESEARCH)
+    }));
+    let mode = answer_run(&mut fixture, paused);
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    assert_eq!(server.finish().await.len(), 2);
+    for tool in fixture.tools() {
+        assert_eq!(tool.state, ToolState::Settled, "{}", tool.name);
+        let outcome = tool.outcome.unwrap();
+        if tool.name == "ls" {
+            assert!(!outcome.is_error, "{outcome:?}");
+            continue;
+        }
+        let text = serde_json::to_string(&outcome.content).unwrap();
+        assert!(
+            text.contains("Not available while you are answering mail"),
+            "{}: {text}",
+            tool.name
+        );
+        assert!(outcome.not_started(), "{}: {outcome:?}", tool.name);
+        assert_eq!(
+            outcome.structured_content,
+            json!({"permission_denied": {"source": "answer_run"}, "not_started": true}),
+            "{}",
+            tool.name
+        );
+    }
+    assert!(!fixture.root.path().join("a.txt").exists());
+    assert!(!fixture.root.path().join("b.txt").exists());
+}
+
+#[tokio::test]
+async fn answer_run_counts_the_requests_it_made_before_a_restart() {
+    let replies = (0..2)
+        .map(|index| tool_reply(&format!("ls{index}"), "ls", json!({})))
+        .collect();
+    let server = FakeServer::start(replies).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let mut mode = answer_run(&mut fixture, paused);
+    mode.requests = AnswerRun::REQUEST_LIMIT - 2;
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    assert_eq!(server.finish().await.len(), 2);
+    // Its record counts the requests this execution made, for a restart
+    // after it.
+    let store = fixture.journal.store.lock().unwrap();
+    let turn = store.agent_turn(fixture.run.id).unwrap().unwrap();
+    assert_eq!(turn.answer.unwrap().requests, 2);
+    drop(store);
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+}
+
+#[test]
+fn answer_mode_loads_skills_while_it_has_its_files() {
+    let skill = json!({"name": "review"});
+    assert!(quip_agent::executor::answer_permits(
+        AnswerTools::ReadAndMail,
+        "load_skill",
+        &skill
+    ));
+    assert!(!quip_agent::executor::answer_permits(
+        AnswerTools::MailOnly,
+        "load_skill",
+        &skill
+    ));
+}
+
+#[tokio::test]
+async fn answer_run_stops_after_sixteen_requests() {
+    // Every response asks for another call, and the run ends after the
+    // sixteenth: the fake provider has no seventeenth reply.
+    let replies = (0..16)
+        .map(|index| tool_reply(&format!("ls{index}"), "ls", json!({})))
+        .collect();
+    let server = FakeServer::start(replies).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let mode = answer_run(&mut fixture, paused);
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    assert_eq!(server.finish().await.len(), 16);
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Paused);
+    assert!(run.pause_requested);
+}
+
+#[tokio::test]
+async fn boundary_pause_stops_the_generation_but_not_started_tools() {
+    // A pause at the boundary during a tool: the tool finishes and settles,
+    // and no further model request is made.
+    let server = FakeServer::start(vec![tool_reply(
+        "w",
+        "write",
+        json!({"path": "a.txt", "content": "kept"}),
+    )])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let cancellation = Cancellation::new();
+    let generation_stop = cancellation.child_token();
+    *fixture.journal.cancel_after_start.lock().unwrap() = Some(generation_stop.clone());
+    let outcome = fixture
+        .executor
+        .execute_with(
+            fixture.run.lease(),
+            cancellation.clone(),
+            RunOptions {
+                generation_stop: Some(generation_stop),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Paused { .. }), "{outcome:?}");
+    assert!(!cancellation.is_cancelled());
+    assert_eq!(server.finish().await.len(), 1);
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].state, ToolState::Settled);
+    assert!(tools[0].result_node_id.is_some());
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("a.txt")).unwrap(),
+        "kept"
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+
+    // A pause at the boundary during the generation: the partial response is
+    // kept and nothing starts.
+    let server = FakeServer::start(vec![Reply {
+        bytes: delta(json!({"content": "Half a thought"}), Value::Null),
+        hold_open: true,
+        status: 200,
+    }])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let cancellation = Cancellation::new();
+    let generation_stop = cancellation.child_token();
+    let stopper = generation_stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stopper.cancel();
+    });
+    let outcome = fixture
+        .executor
+        .execute_with(
+            fixture.run.lease(),
+            cancellation,
+            RunOptions {
+                generation_stop: Some(generation_stop),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Paused { .. }), "{outcome:?}");
+    assert!(fixture.tools().is_empty());
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::InterruptedAssistant { .. }))
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    drop(server);
+}
+
+#[tokio::test]
+async fn boundary_pause_while_queued_for_a_slot_stages_no_mail() {
+    // The run waits for the only inference slot with mail pending. A pause at
+    // its boundary stops it there: no request starts and the mail stays
+    // unread for whatever runs next.
+    let fixture = Fixture::with_storage(
+        EndpointConfig::new("http://127.0.0.1:1").unwrap(),
+        true,
+        true,
+    );
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    send_mail(
+        &mut fixture.journal.store.lock().unwrap(),
+        &fixture.executor.blobs,
+        (child, root),
+        MailKind::Question,
+        "Which file should I read?",
+    );
+    let slot = fixture
+        .executor
+        .admission
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let cancellation = Cancellation::new();
+    let generation_stop = cancellation.child_token();
+    let stopper = generation_stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stopper.cancel();
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.executor.execute_with(
+            fixture.run.lease(),
+            cancellation.clone(),
+            RunOptions {
+                generation_stop: Some(generation_stop),
+                ..RunOptions::default()
+            },
+        ),
+    )
+    .await
+    .expect("the pause ends the wait for the slot")
+    .unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Paused {
+            reason: "paused at its boundary".into()
+        }
+    );
+    assert!(!cancellation.is_cancelled());
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 0));
+    assert!(
+        !fixture
+            .history()
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::AgentMail { .. }))
+    );
+    drop(slot);
+}
+
+#[tokio::test]
+async fn answer_run_frames_mail_the_stopped_turn_staged() {
+    // The chat's turn staged a child's question, and the user's pause stopped
+    // it before the model replied. The answer run answers the staged
+    // question, with its framing after it, and returns the run to paused.
+    const QUESTION: &str = "Which file holds the fixture value?";
+    let server = FakeServer::start(vec![answer("It is in fixture.txt.")]).await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    let lease = fixture.run.lease();
+    let framing = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        send_mail(
+            &mut store,
+            &fixture.executor.blobs,
+            (child, root),
+            MailKind::Question,
+            QUESTION,
+        );
+        let (cursor, items) = store.pending_agent_context(root, 64).unwrap();
+        let branch = store.get_branch(fixture.run.branch_id).unwrap();
+        for command in [
+            Command::MarkMailDelivered {
+                session_id: root,
+                through: 1,
+            },
+            Command::AppendNode {
+                session_id: root,
+                branch_id: branch.id,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::AgentMail {
+                    items,
+                    framing: None,
+                    envelope: None,
+                },
+                lease: Some(lease),
+                consume_mail: Some(MailConsumption {
+                    expected_consumed: cursor.consumed,
+                    through: 1,
+                }),
+            },
+            Command::RequestRunPause { lease },
+        ] {
+            store.execute(&CommandRequest::new(command), 1_500).unwrap();
+        }
+        paused(&mut store, lease);
+        let quip_store::AgentClaim::Started(claim) = store
+            .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 2_000)
+            .unwrap()
+        else {
+            panic!("the paused chat answers the staged question in one turn");
+        };
+        fixture.run = claim.run;
+        store.answer_framing(fixture.run.id).unwrap().unwrap()
+    };
+    let mode = AnswerMode {
+        tools: AnswerTools::ReadAndMail,
+        framing: framing.clone(),
+        requests: 0,
+    };
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    let question = position(&requests[0], QUESTION).unwrap();
+    let framed = position(&requests[0], &framing).unwrap();
+    assert!(question < framed, "{:?}", requests[0]["messages"]);
+    assert_eq!(
+        requests[0]["messages"]
+            .to_string()
+            .matches(framing.as_str())
+            .count(),
+        1
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!((cursor.consumed, cursor.read), (1, 1));
 }

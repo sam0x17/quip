@@ -1,5 +1,9 @@
 # quip-types
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 Shared protocol and journal types for Quip.
 
 This crate defines session, branch, run, and tool identities; fenced run leases;
@@ -35,10 +39,26 @@ countdown from its `eligible_at` timestamp. Unknown causes and statuses from a
 newer Quip decode as `Unknown`, and older records without these fields load
 unchanged.
 
+The public `image` module's `read_image_dimensions` reads an image's stored
+width and height from its PNG, JPEG, GIF or WebP header without decoding it,
+as `ImageDimensions`. Vision token estimates in `quip-models` and the terminal
+client's image lines share this one parser.
+
+The public `rpc` module defines version 1 of `quip-rpc`, a session-level JSONL
+protocol modeled on Pi 1.8's `--mode rpc`: the command envelope, `response`
+records with Pi's keys plus Quip's error codes and event ranges, `hello`
+negotiation, the `rpc_ready` record with its limits, and the records only Quip
+writes, such as `resync` and `session_bound`. Its version is separate from the
+daemon's local protocol version.
+
 `TurnPreview` and `PreviewCursor` describe bounded, temporary model progress for
 a particular run lease. A preview is a snapshot; its partial tool arguments are
-never executable. Durable events have their own cursor. Blob upload and range
-read messages carry full-text storage independently of journal record limits.
+never executable. Its text, reasoning and tool-argument tails each carry the
+number of bytes dropped from their front since the stream began, so a client
+can tell new output from a gap. A running `!` command's `UserShellRecord`
+does the same for its decoded output. Durable events have their own cursor.
+Blob upload and range read messages carry full-text storage independently of
+journal record limits.
 
 The global settings file's preference tables are shared with clients:
 `ContextPreferences` (`[context]`), `ThinkingPreferences` (`[thinking]`),
@@ -91,8 +111,46 @@ generators under `tests/fixtures` record the source files and hashes they ran.
 session queries use update time and ID as their cursor; paginated run queries
 order opaque IDs and do not establish creation chronology.
 
+`ToolFlags` holds Pi's `--tools`, `--exclude-tools`, `--no-tools`,
+`--no-builtin-tools` and `--no-mcp` choices for one chat, and `ToolSettings`
+the global `[tools]` settings table. `ToolFilter` resolves them for a chat and
+its ancestors. Each ancestor's selection is a ceiling for its descendants, and
+settings exclusions apply to every chat. A child always keeps the agent tools
+that reach its parent, and `load_skill` follows `read` and `bash`. Names match
+as in Pi: an entry is an exact name, or a pattern in which `*` matches any run
+of characters.
+
+`Session::binding` records the revision, time and source of a chat's
+environment snapshot. After Pi's "Continue in", it also holds a `cwd_override`
+for execution to use while the stored `cwd` stays the chat's identity. A chat
+without a binding is at revision 1, with a source derived from its parent.
+`RefreshSessionEnvironment` and `SetSessionCwdOverride` change the binding, and
+`SessionEnvironmentBound` and `SessionDirectoryChanged` record each change.
+Clients send the two commands inside `ClientAction::SessionEnvironment`, which
+the daemon checks before they commit. None of these types holds environment
+names or values.
+
+A `ProtocolError` can carry an `ErrorDetail` that a client acts on beyond the
+message: `MissingWorkingDirectory` names the chat and the stored directory and
+override, and `EnvironmentUnavailable` names the chat, its snapshot ID and an
+`EnvironmentProblem`. Details hold IDs, paths and kinds only. The field is
+omitted when absent, so older clients ignore it, and a kind or problem from a
+newer daemon decodes as `Unknown`. Build errors with `ProtocolError::new` and
+`with_detail`.
+
+`ClientAction::Environments` addresses the snapshot files as a whole.
+`EnvironmentAction::Purge` deletes those that no chat names once they are
+older than a grace period of at least `MIN_PURGE_GRACE_MS`, and its
+`PurgeReport` lists the deleted snapshot IDs and counts what was kept,
+skipped or could not be deleted, never a file's contents or an unexpected
+file's name. `EnvironmentAction::List` pages the snapshots by ID, at most
+`MAX_ENVIRONMENT_PAGE` at a time. Its `EnvironmentPage` gives each snapshot
+file's size and modification time and how many live, root and deleted chats
+name it, and, for each snapshot that chats name but whose file is gone
+(`missing`) or is not a private regular file of this user (`unreadable`), the
+chats to refresh as `SnapshotHolder` pairs.
+
 Part of the [Quip workspace](https://github.com/sam0x17/quip). The protocol
 and product are under development; see the
 [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md)
 and [progress record](https://github.com/sam0x17/quip/blob/main/docs/progress.md).
-Publication is disabled.

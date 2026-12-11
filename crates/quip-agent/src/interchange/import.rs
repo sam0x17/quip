@@ -1111,6 +1111,7 @@ impl<'a> Builder<'a> {
                     first_kept: None,
                     source_revision: 0,
                     system_checkpoint: SystemPatch::default(),
+                    controller_notes: None,
                 },
             );
         }

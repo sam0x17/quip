@@ -87,7 +87,7 @@ impl From<SpecArgs> for GoalSpec {
 }
 
 pub(crate) async fn run(paths: RuntimePaths, args: GoalArgs) -> Result<()> {
-    let mut client = Client::connect(&paths).await?;
+    let mut client = crate::exit::connect(&paths).await?;
     let session_id = args.session_id;
     let request_id = CommandId::new();
     let new_goal_id = GoalId(request_id.0);

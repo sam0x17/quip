@@ -8,7 +8,23 @@ const QUEUE_RECORD_BUDGET: usize = MAX_RECORD_BYTES - 4096;
 pub enum InputAdvance {
     Empty,
     Appended,
+    /// Unread agent mail continues the run at its final boundary. The
+    /// executor stages it in the next model request.
+    Mail,
     Finished(Run),
+}
+
+/// Where an executor takes queued input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputBoundary {
+    /// Before a model request that follows a tool group: queued steering.
+    Request,
+    /// Where the run would end, after a response without tool calls or a
+    /// tool group that registered a wait: queued steering or a follow-up,
+    /// then unread agent mail, and otherwise completion. The step that ends
+    /// here counts toward update-only exchanges on its edge, and mail on an
+    /// edge that reached the limit does not continue the run.
+    Final,
 }
 
 impl Store {
@@ -39,19 +55,46 @@ impl Store {
     }
 
     /// Append at most one queued input and remove it atomically. At a final
-    /// response, completing the run shares the transaction with the empty
-    /// queue check so a late enqueue cannot be stranded behind completion.
+    /// response, unread mail continues the run and updates may continue it.
     pub fn advance_input(
         &mut self,
         lease: RunLease,
         final_response: bool,
         now: TimestampMs,
     ) -> Result<InputAdvance> {
+        let boundary = if final_response {
+            InputBoundary::Final
+        } else {
+            InputBoundary::Request
+        };
+        self.advance_input_at(lease, boundary, now)
+    }
+
+    /// Append at most one queued input and remove it atomically. At a final
+    /// boundary, completing the run shares the transaction with the empty
+    /// queue and unread mail checks, so neither a late enqueue nor mail
+    /// accepted during the final response is stranded behind completion: the
+    /// mail either continues this run or arrives after it ended and wakes the
+    /// session like any other.
+    pub fn advance_input_at(
+        &mut self,
+        lease: RunLease,
+        boundary: InputBoundary,
+        now: TimestampMs,
+    ) -> Result<InputAdvance> {
+        let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = commands::executing_run(&tx, lease, false)?;
-        let queued = if run.pause_requested {
+        let final_response = boundary == InputBoundary::Final;
+        if final_response {
+            agents::delivery::count_step(&tx, run.session_id, &branch(&tx, run.branch_id)?)?;
+        }
+        // An answer run answers its mail and nothing else: queued input waits
+        // for the next work turn, and its end restores the run it resumed.
+        let answering = agents::answer_record(&tx, run.id)?.is_some();
+        let queued = if run.pause_requested || answering {
             None
         } else {
             next(&tx, run.branch_id, final_response)?
@@ -81,8 +124,16 @@ impl Store {
             )?;
             changed(&tx, run.session_id, run.branch_id, now)?;
             InputAdvance::Appended
+        } else if final_response
+            && !run.pause_requested
+            && agents::delivery::continuing_mail(&tx, &limits, run.session_id)?
+        {
+            InputAdvance::Mail
+        } else if final_response && answering && !run.pause_requested {
+            InputAdvance::Finished(agents::end_answer(&tx, run, now)?)
         } else if final_response {
             // SetRunState also preserves a pause that arrived before this commit.
+            // A paused run leaves its mail unread for the turn that resumes it.
             let CommandResult::Run(run) = commands::apply(
                 &tx,
                 &Command::SetRunState {
@@ -123,6 +174,14 @@ pub(super) fn enqueue(
     if agents::find_agent(c, session_id)?.is_some() {
         return Err(StoreError::Invalid(
             "send user guidance to a coordinated child through its mailbox".into(),
+        ));
+    }
+    // A run that answers mail while a shared child keeps the directory busy
+    // takes no input, and no turn may follow it until the directory is free:
+    // input is refused there as a prompt is, and stays the user's draft.
+    if agents::answer_record(c, run.id)?.is_some_and(|record| record.busy) {
+        return Err(StoreError::Conflict(
+            "a shared child is still working in this directory".into(),
         ));
     }
     if std::iter::once(&input.text)
@@ -301,6 +360,7 @@ mod tests {
                     expected_revision: 0,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, "initial"),
+                    supersede: None,
                 }),
                 2,
             )

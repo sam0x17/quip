@@ -5,6 +5,7 @@ mod registration;
 use super::{
     Layout, ManagerState, ServiceError, ServiceManager, ServicePlatform, ServiceResult,
     manager::{parse_launchd_view, utf8},
+    ownership::OperationLock,
 };
 use crate::engine::omlx::{LocalOmlxControl, OmlxError, OmlxStatus};
 use registration::{Registration, inspect, owned_directory, read_owned_file};
@@ -59,14 +60,14 @@ struct ObservedJob {
 }
 
 impl LegacySnapshot {
-    pub(super) fn lock(&self, layout: &Layout) -> ServiceResult<File> {
+    pub(super) fn lock(&self, layout: &Layout) -> ServiceResult<OperationLock> {
         self.verify_source(layout)?;
-        let (file, identity) = lock_existing(&self.runtime, layout.identity.uid)?;
+        let (lock, identity) = lock_existing(&self.runtime, layout.identity.uid)?;
         if identity != self.lease {
             return Err(ownership("operation lock identity changed"));
         }
         legacy_api_key(&self.runtime, layout.identity.uid)?;
-        Ok(file)
+        Ok(lock)
     }
 
     pub(super) fn is_same_source(&self, source_runtime: &Path) -> ServiceResult<bool> {
@@ -112,7 +113,7 @@ impl ServiceManager {
         &self,
         layout: &Layout,
         source_runtime: &Path,
-    ) -> ServiceResult<(LegacySnapshot, File)> {
+    ) -> ServiceResult<(LegacySnapshot, OperationLock)> {
         if layout.identity.platform != ServicePlatform::Launchd {
             return Err(ServiceError::Invalid(
                 "the qwen-pi service cutover requires launchd".into(),
@@ -120,7 +121,7 @@ impl ServiceManager {
         }
         let runtime = owned_directory(source_runtime, layout.identity.uid)?;
         check_separate_runtime(&runtime, layout)?;
-        let (file, lease) = lock_existing(&runtime, layout.identity.uid)?;
+        let (lock, lease) = lock_existing(&runtime, layout.identity.uid)?;
         legacy_api_key(&runtime, layout.identity.uid)?;
         let observed = self.observe_legacy(layout, &runtime).await?;
         if observed.is_empty() {
@@ -161,7 +162,7 @@ impl ServiceManager {
             _ => return Err(ownership("multiple legacy jobs claim the inference port")),
         }
         self.check_initial_jobs(layout, &snapshot).await?;
-        Ok((snapshot, file))
+        Ok((snapshot, lock))
     }
 
     pub(super) async fn park_legacy(
@@ -584,7 +585,7 @@ fn check_separate_runtime(runtime: &Path, layout: &Layout) -> ServiceResult<()> 
     Ok(())
 }
 
-fn lock_existing(runtime: &Path, uid: u32) -> ServiceResult<(File, LeaseIdentity)> {
+fn lock_existing(runtime: &Path, uid: u32) -> ServiceResult<(OperationLock, LeaseIdentity)> {
     let path = runtime.join(".setup.lock");
     let expected = lease_at(&path, uid)?;
     let flags =
@@ -600,10 +601,11 @@ fn lock_existing(runtime: &Path, uid: u32) -> ServiceResult<(File, LeaseIdentity
             error.into()
         }
     })?;
+    let lock = OperationLock::held(file);
     if lease_at(&path, uid)? != expected {
         return Err(ownership("operation lock was replaced"));
     }
-    Ok((file, expected))
+    Ok((lock, expected))
 }
 
 fn lease_at(path: &Path, uid: u32) -> ServiceResult<LeaseIdentity> {
@@ -665,6 +667,22 @@ mod tests {
         assert_ne!(identity, replacement);
         drop(lock);
         assert_eq!(fs::read(&moved).unwrap(), sentinel);
+    }
+
+    /// A process that another thread starts while the lease is held shares
+    /// its open file description until the process execs. A duplicate
+    /// descriptor stands in for that child's copy: dropping the lock lets
+    /// qwen-pi or the next operation take it anyway.
+    #[test]
+    fn a_dropped_legacy_lease_is_free_while_a_starting_process_shares_it() {
+        let source = tempfile::tempdir().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        fs::write(source.path().join(".setup.lock"), b"").unwrap();
+        let (lock, _) = lock_existing(source.path(), uid).unwrap();
+        let shared = lock.file().try_clone().unwrap();
+        drop(lock);
+        assert!(lock_existing(source.path(), uid).is_ok());
+        drop(shared);
     }
 
     #[test]

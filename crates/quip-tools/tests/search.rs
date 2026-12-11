@@ -503,3 +503,42 @@ async fn outside_find_git_rules_cross_nested_repositories_but_symlink_roots_use_
         .unwrap();
     assert_eq!(text(&result), "visible.rs:1: MATCH");
 }
+
+#[tokio::test]
+async fn search_display_lines_count_results_without_context_or_notices() {
+    let fixture = Fixture::new();
+    write(&fixture, "a.txt", "before\nNEEDLE one\nafter\nNEEDLE two\n");
+    write(&fixture, "b.txt", "NEEDLE three\n");
+    write(&fixture, "dir/c.md", "nothing\n");
+    let lines = |result: &quip_tools::ToolResult| result.structured_content["display"].clone();
+    let grep = fixture
+        .call("grep", json!({"pattern":"NEEDLE","context":1}))
+        .await
+        .unwrap();
+    assert!(text(&grep).contains("a.txt-1- before"));
+    assert_eq!(lines(&grep), json!({"lines": 3}));
+    let limited = fixture
+        .call("grep", json!({"pattern":"NEEDLE","limit":1}))
+        .await
+        .unwrap();
+    assert!(text(&limited).contains("limit reached"));
+    assert_eq!(lines(&limited), json!({"lines": 1}));
+    let none = fixture
+        .call("grep", json!({"pattern":"ABSENT"}))
+        .await
+        .unwrap();
+    assert_eq!(text(&none), "No matches found");
+    assert_eq!(lines(&none), json!({"lines": 0}));
+    let found = fixture
+        .call("find", json!({"pattern":"*.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(lines(&found), json!({"lines": 2}));
+    let listed = fixture.call("ls", json!({})).await.unwrap();
+    assert_eq!(text(&listed), "a.txt\nb.txt\ndir/");
+    assert_eq!(lines(&listed), json!({"lines": 3}));
+    fs::create_dir(fixture.root.path().join("empty")).unwrap();
+    let empty = fixture.call("ls", json!({"path":"empty"})).await.unwrap();
+    assert_eq!(text(&empty), "(empty directory)");
+    assert_eq!(lines(&empty), json!({"lines": 0}));
+}

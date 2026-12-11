@@ -281,7 +281,9 @@ impl Conversation {
                 NodePayload::BranchSummary { summary, .. } => turn.items.push(Item::Note {
                     text: summary.clone(),
                 }),
-                NodePayload::AgentMail { items } => {
+                // An answer run's framing and a format 2 envelope are
+                // Quip's own wording around the messages, not part of them.
+                NodePayload::AgentMail { items, .. } => {
                     for item in items {
                         let mail = &item.item.mail;
                         turn.items.push(Item::Note {
@@ -522,8 +524,8 @@ mod tests {
 
     #[test]
     fn mail_shell_commands_and_interrupted_replies_become_notes() {
-        let mail = AgentInboxItem {
-            item: MailItem {
+        let mail = AgentInboxItem::new(
+            MailItem {
                 sequence: 1,
                 mail: AgentMail {
                     id: MailId::new(),
@@ -535,8 +537,8 @@ mod tests {
                     attachments: Vec::new(),
                 },
             },
-            context: None,
-        };
+            None,
+        );
         let shell = |exclude| UserShellResult {
             command: "ls".into(),
             output: "Cargo.toml".into(),
@@ -547,7 +549,11 @@ mod tests {
         };
         let conversation = Conversation::from_nodes(&[
             node(NodePayload::Message(Message::text(Role::User, "Go."))),
-            node(NodePayload::AgentMail { items: vec![mail] }),
+            node(NodePayload::AgentMail {
+                items: vec![mail],
+                framing: None,
+                envelope: None,
+            }),
             node(NodePayload::UserShell(shell(false))),
             node(NodePayload::UserShell(shell(true))),
             node(NodePayload::InterruptedAssistant {

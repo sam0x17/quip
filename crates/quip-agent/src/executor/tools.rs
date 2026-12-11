@@ -1,4 +1,5 @@
 use super::coordinated::{ModelTool, preserve_wait_marker, refusal, wait_registered};
+use super::refusal::{Dispatch, answer_run_refusal};
 use super::*;
 
 #[derive(Default)]
@@ -9,13 +10,15 @@ pub(super) struct InspectedTools {
 }
 
 impl Executor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_tool(
         &self,
         lease: RunLease,
         branch: &mut Branch,
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
-        cancellation: Cancellation,
+        (cancellation, stop): (Cancellation, &Cancellation),
+        answer: Option<AnswerTools>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
@@ -36,7 +39,7 @@ impl Executor {
                             call_id,
                             name: name.clone(),
                             arguments: arguments.clone(),
-                            effect: effect(&name),
+                            effect: tool_effect(&name),
                         },
                     )
                     .await?
@@ -77,6 +80,48 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        // Decided before the start, so a refused call never reaches the
+        // dispatch boundary: it settles from prepared, and a crash first
+        // leaves it prepared, to be decided again. An answer run's own
+        // limits come first and keep their text. A call that only the
+        // settings can decide while they cannot be read neither starts nor
+        // is refused until they read again.
+        if let Some(tools) = answer
+            && !answer_permits(tools, &name, &arguments)
+        {
+            let refused = answer_run_refusal(answer_refusal(tools));
+            self.settle(lease, branch, tool.id, bridge::tool_outcome(refused))
+                .await?;
+            return Ok(None);
+        }
+        loop {
+            let Some(decided) = self
+                .check_before_start(&name, &arguments, &cancellation)
+                .await?
+            else {
+                return self
+                    .pause(lease, "turn cancelled before tool dispatch")
+                    .await
+                    .map(Some);
+            };
+            match decided {
+                Dispatch::Run => break,
+                Dispatch::Refuse(result) => {
+                    self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
+                        .await?;
+                    return Ok(None);
+                }
+                // Nothing has started, so a boundary pause ends the wait.
+                Dispatch::Hold { keys, .. } => {
+                    if let Some(outcome) = self
+                        .hold(lease, keys, (&cancellation, Some(stop), None), progress)
+                        .await?
+                    {
+                        return Ok(Some(outcome));
+                    }
+                }
+            }
+        }
         let Some(started) = self
             .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
             .await?
@@ -112,10 +157,25 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let result = if !owner.tool_permitted(&name, owner.current_permissions()) {
-                    Err(ToolError::Refused(format!(
-                        "Tool {name} exceeds this agent's permissions."
-                    )))
+                // Again, for a change in the moment since the check above.
+                // An answer run's own limits come first, as they did there.
+                let refused = if let Some(tools) = answer
+                    && !answer_permits(tools, &name, &arguments)
+                {
+                    Some(answer_run_refusal(answer_refusal(tools)))
+                } else {
+                    match owner.dispatch_check(&name, &arguments) {
+                        Dispatch::Run => None,
+                        Dispatch::Refuse(result) => Some(result),
+                        Dispatch::Hold { capability, keys } => Some(permission_refusal(
+                            &name,
+                            capability,
+                            &Cause::SettingsUnreadable(keys),
+                        )),
+                    }
+                };
+                let result = if let Some(refused) = refused {
+                    Ok(refused)
                 } else if let Some(model_tool) = ModelTool::named(&name) {
                     owner
                         .coordinated_call(
@@ -195,6 +255,11 @@ impl Executor {
                     .and_then(serde_json::Value::as_bool)
                     == Some(true) =>
             {
+                debug_assert!(
+                    !ModelTool::named(&tool.name).is_some_and(ModelTool::coordination),
+                    "coordination tool {} reported an unknown outcome",
+                    tool.name
+                );
                 self.persist_uncertain(lease, branch, &tool, &result)
                     .await?;
                 return self
@@ -204,6 +269,14 @@ impl Executor {
             }
             Ok(result) => bridge::tool_outcome(result),
             Err(ToolError::Refused(reason)) => bridge::tool_outcome(refusal(reason)),
+            // Coordination calls journal their effect atomically and report
+            // anything uncertain explicitly, so every other error is a result.
+            Err(error)
+                if ModelTool::named(&tool.name).is_some()
+                    && !matches!(error, ToolError::Uncertain(_)) =>
+            {
+                bridge::tool_outcome(refusal(error.to_string()))
+            }
             Err(error)
                 if matches!(error, ToolError::Uncertain(_))
                     || tool.effect != EffectKind::ReadOnly =>
@@ -240,9 +313,7 @@ impl Executor {
             let source =
                 self.blobs
                     .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
-            let mut details = serde_json::json!({"details_blob": source});
-            preserve_wait_marker(&outcome.structured_content, &mut details);
-            outcome.structured_content = details;
+            outcome.structured_content = moved_details(&outcome.structured_content, source);
         }
         let result = self
             .command(Command::SettleToolAndAppend {
@@ -325,6 +396,7 @@ impl Executor {
         &self,
         run: RunId,
         pending: &[(String, String, serde_json::Value)],
+        latest_group: &[String],
     ) -> Result<InspectedTools, ExecutorError> {
         let wanted = pending
             .iter()
@@ -342,6 +414,11 @@ impl Executor {
             }
             after = page.last().map(|tool| tool.id);
             for tool in page {
+                // An answer run gave an unknown outcome a placeholder result;
+                // it stays unknown until the user reconciles it.
+                if tool.state == ToolState::OutcomeUnknown && tool.result_node_id.is_some() {
+                    continue;
+                }
                 if matches!(tool.state, ToolState::Started | ToolState::OutcomeUnknown) {
                     result.blocker = Some(
                         "an earlier tool requires reconciliation before execution can continue"
@@ -354,7 +431,9 @@ impl Executor {
                         Some("a prepared tool is absent from the current context".into());
                     return Ok(result);
                 }
-                result.waiting |= tool.state == ToolState::Settled && wait_registered(&tool);
+                result.waiting |= tool.state == ToolState::Settled
+                    && latest_group.contains(&tool.call_id)
+                    && wait_registered(&tool);
                 if wanted.contains(tool.call_id.as_str()) {
                     result.pending.insert(tool.call_id.clone(), tool);
                 }
@@ -362,6 +441,50 @@ impl Executor {
         }
         Ok(result)
     }
+}
+
+/// Structured content too large for the journal record moves to a blob.
+/// The record keeps the wait marker and the small facts clients draw the
+/// call from, which the journal's tool summaries read: display facts, the
+/// exit code, wall time, uncertainty, whether Quip stopped the command at
+/// its timeout or output limit, and the status and job of a command that
+/// moved into a background job.
+fn moved_details(structured: &serde_json::Value, source: BlobRef) -> serde_json::Value {
+    /// The longest string fact kept; a job ID is 36 bytes.
+    const MAX_FACT_BYTES: usize = 64;
+    let mut details = serde_json::json!({"details_blob": source});
+    preserve_wait_marker(structured, &mut details);
+    for key in [
+        "exit_code",
+        "wall_time_seconds",
+        "outcome_unknown",
+        "timed_out",
+        "output_limit",
+    ] {
+        if let Some(value) = structured
+            .get(key)
+            .filter(|value| value.is_number() || value.is_boolean())
+        {
+            details[key] = value.clone();
+        }
+    }
+    for key in ["status", "job"] {
+        if let Some(value) = structured.get(key).filter(|value| {
+            value
+                .as_str()
+                .is_some_and(|text| text.len() <= MAX_FACT_BYTES)
+        }) {
+            details[key] = value.clone();
+        }
+    }
+    if let Some(display) = structured
+        .get("display")
+        .filter(|display| display.is_object())
+        .filter(|display| serialized_size(display, MAX_TOOL_DISPLAY_BYTES).is_some())
+    {
+        details["display"] = display.clone();
+    }
+    details
 }
 
 struct ToolDropGuard(Cancellation);
@@ -396,6 +519,17 @@ impl ProcessObserver for JournalObserver {
             Ok(())
         })
     }
+}
+
+/// The calls of the complete tool group that ends the context. A registered
+/// wait ends the run only from there: once mail or input follows the group,
+/// the run has moved past it.
+pub(super) fn latest_tool_group(projection: &NativeProjection) -> &[String] {
+    projection
+        .tool_groups
+        .last()
+        .filter(|group| group.complete && group.end_exclusive == projection.messages.len())
+        .map_or(&[], |group| group.tool_call_ids.as_slice())
 }
 
 pub(super) fn pending_calls(
@@ -447,13 +581,117 @@ pub(super) fn pending_calls(
         .collect())
 }
 
-fn effect(name: &str) -> EffectKind {
+/// Whether an answer run may execute the call: read-only file tools and
+/// skills while it has its worktree, the agent read tools, and mail that
+/// updates, asks or answers. Everything else is refused as a result.
+pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Value) -> bool {
     match name {
-        "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result" => {
-            EffectKind::ReadOnly
+        "agent_list" | "agent_result" | "agent_mail_read" => true,
+        "agent_send" => matches!(
+            arguments.get("kind").and_then(serde_json::Value::as_str),
+            Some("update" | "question" | "answer")
+        ),
+        "read" | "grep" | "find" | "ls" | "load_skill" => tools == AnswerTools::ReadAndMail,
+        _ => false,
+    }
+}
+
+fn answer_refusal(tools: AnswerTools) -> String {
+    let allowed = match tools {
+        AnswerTools::ReadAndMail => {
+            "read, grep, find, ls, load_skill, agent_list, agent_result, agent_mail_read and agent_send (update, question, answer)"
         }
+        AnswerTools::MailOnly => {
+            "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read"
+        }
+    };
+    format!(
+        "Not available while you are answering mail. You can use {allowed}. End your turn when you have replied; your task continues when you are resumed."
+    )
+}
+
+/// How a native or coordination tool affects the world, by name. Tools this
+/// executor does not know are `Unknown`.
+pub fn tool_effect(name: &str) -> EffectKind {
+    match name {
+        "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result"
+        | "agent_mail_read" => EffectKind::ReadOnly,
         "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
         | "agent_follow_up" | "git_integrate" | "git_worktree" => EffectKind::Mutating,
         _ => EffectKind::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn moved_details_keep_small_facts_beside_the_blob() {
+        let source = BlobRef {
+            sha256: "0".repeat(64),
+            byte_length: 40_000,
+            media_type: "application/json".into(),
+        };
+        let structured = json!({
+            "patch": "x".repeat(40_000),
+            "exit_code": 1,
+            "wall_time_seconds": 3.25,
+            "outcome_unknown": false,
+            "timed_out": true,
+            "output_limit": false,
+            "agent_wait_registered": true,
+            "display": {"lines": 61, "added": 6, "removed": 4, "hunks": 2, "created": true},
+        });
+        assert_eq!(
+            moved_details(&structured, source.clone()),
+            json!({
+                "details_blob": source,
+                "agent_wait_registered": true,
+                "exit_code": 1,
+                "wall_time_seconds": 3.25,
+                "outcome_unknown": false,
+                "timed_out": true,
+                "output_limit": false,
+                "display": {"lines": 61, "added": 6, "removed": 4, "hunks": 2, "created": true},
+            })
+        );
+        // A command that moved into a background job keeps its status and
+        // job, so its summary still says it is running.
+        let job = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let detached = json!({
+            "status": "detached",
+            "job": job,
+            "pid": 4242,
+            "output_so_far": "x".repeat(40_000),
+            "outcome_unknown": false,
+        });
+        assert_eq!(
+            moved_details(&detached, source.clone()),
+            json!({
+                "details_blob": source,
+                "status": "detached",
+                "job": job,
+                "outcome_unknown": false,
+            })
+        );
+        let oversized = json!({
+            "exit_code": "1",
+            "outcome_unknown": null,
+            "timed_out": "yes",
+            "output_limit": [true],
+            "status": "x".repeat(65),
+            "job": 7,
+            "display": {"note": "x".repeat(MAX_TOOL_DISPLAY_BYTES)},
+        });
+        assert_eq!(
+            moved_details(&oversized, source.clone()),
+            json!({"details_blob": source})
+        );
+        assert_eq!(
+            moved_details(&json!({"display": [1]}), source.clone()),
+            json!({"details_blob": source})
+        );
     }
 }

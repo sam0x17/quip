@@ -1,6 +1,10 @@
 # quip-agent
 
-Journal-backed turn execution, context reconstruction, and compaction for the [Quip](https://github.com/sam0x17/quip) workspace. Publication is disabled while implementation is in progress.
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
+Journal-backed turn execution, context reconstruction, and compaction for the [Quip](https://github.com/sam0x17/quip) workspace.
 
 `context::project_native` validates a chronological branch path and reconstructs its prompt, tools, edits, compaction checkpoints, and complete tool groups. The Pi v3 parser preserves original source text, graph metadata, and unknown entries; unsupported semantics produce explicit execution issues. It does not import records into the database or convert inline Pi images to native blobs yet.
 

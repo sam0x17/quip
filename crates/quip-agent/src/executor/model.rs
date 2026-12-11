@@ -52,20 +52,55 @@ impl Executor {
         }
     }
 
+    /// Summarize older context into a checkpoint. `fixed` is the fixed
+    /// prompt of the request that needs the room; where the engine counts
+    /// tokens, the plan uses its count instead of the estimate in `costs`.
     pub(super) async fn compact(
         &self,
-        (lease, provider, estimator): (RunLease, &ModelProvider, &dyn ContextEstimator),
+        (lease, provider, estimator, fixed): (
+            RunLease,
+            &ModelProvider,
+            &dyn ContextEstimator,
+            &FixedPrompt,
+        ),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         costs: &ContextCosts,
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
+        let mut costs = costs.clone();
+        if self.fixed_counts.get(fixed).is_none() {
+            match self
+                .count_fixed(provider, fixed, (cancellation, revoked))
+                .await
+            {
+                FixedCount::Counted(tokens) => {
+                    costs.fixed = costs.fixed.with_counted_prompt(tokens);
+                }
+                FixedCount::Unavailable => {}
+                FixedCount::Cancelled => {
+                    return Err(ExecutorError::Invariant("compaction cancelled".into()));
+                }
+                FixedCount::Revoked => return Err(ExecutorError::EngineDisabled),
+            }
+        }
+        // The notes follow the summary in every later request, so the plan
+        // makes room for them as it does for the system prompt.
+        let notes = self
+            .journal
+            .controller_notes(loaded.branch.session_id)
+            .await?
+            .unwrap_or_default();
+        costs.fixed.other = costs
+            .fixed
+            .other
+            .saturating_add(compaction::notes_tokens(&notes));
         let plan = compaction::plan_compaction(
             &loaded.projection,
             loaded.branch.context_revision,
             policy,
-            costs.clone(),
+            costs,
             estimator,
             reason,
         )
@@ -110,6 +145,7 @@ impl Executor {
                 return Err(failure);
             }
         };
+        let prepared = prepared.with_controller_notes(notes);
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Invariant("compaction cancelled".into()));
         }

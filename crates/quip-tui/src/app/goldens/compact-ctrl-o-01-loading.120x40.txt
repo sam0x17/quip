@@ -1,0 +1,40 @@
+ [047] mul(17, 3)                               PASS  got=51 want=51
+ [048] mul(18, 3)                               PASS  got=54 want=54
+ [049] mul(19, 3)                               PASS  got=57 want=57
+ [050] mul(20, 3)                               PASS  got=60 want=60
+ [051] mean([1, 2])                             PASS  got=1.5 want=1.5
+ [052] mean([1, 2, 3, 4])                       PASS  got=2.5 want=2.5
+ [053] round_money(2.675)                       PASS  got=2.68 want=2.68
+ [054] round_money(1.005)                       PASS  got=1.01 want=1.01
+ [055] percent(1, 4)                            PASS  got=25.0 want=25.0
+ [056] clamp(5, 0, 3)                           PASS  got=3 want=3
+
+ 56 checks, 0 failed
+ ok test_mean_empty
+ ok test_mean_float
+ ok test_round_half_up
+ edge cases passed
+
+
+ Thinking...
+
+ Fixed both bugs in src/calc.py and added edge-case tests.
+
+ What was wrong
+
+ 1. mean truncated. It used floor division (//), so mean([1, 2]) returned 1 instead of 1.5.
+ 2. round_money rounded half down. int(x * 100) / 100 truncates, so 2.675 came back as 2.67.
+
+ What I changed
+
+ - mean now uses true division and raises ValueError on an empty sequence.
+ - round_money goes through Decimal(str(x)) with ROUND_HALF_UP, matching the README.
+ - New tests/test_edge.py covers the empty mean, a float mean, and three half-up cases.
+
+ Tool output: expanded
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                                                            local-qwen4 • high

@@ -1,6 +1,10 @@
 # quip-models
 
-Bounded model streaming, over OpenAI-compatible Chat Completions, the Anthropic Messages API and the OpenAI Responses API, for the [Quip workspace](https://github.com/sam0x17/quip). Publication is disabled.
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
+Bounded model streaming, over OpenAI-compatible Chat Completions, the Anthropic Messages API and the OpenAI Responses API, for the [Quip workspace](https://github.com/sam0x17/quip).
 
 `OpenAiProvider` accepts a full chat-completions URL, an explicit capability profile, and transport limits. `ProviderProfile::qwen_omlx` preserves the existing Qwen settings: `off`, `low`, `high`, or `xhigh` reasoning, `max_tokens`, streaming usage, tools, and images. Reasoning defaults to high. Generic profiles opt in to optional capabilities; neither profile sends a developer role or `store` field.
 

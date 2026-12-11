@@ -25,7 +25,7 @@ fn fixture() -> (tempfile::TempDir, Lifecycle, JournalHandle) {
             job(&mut store);
         }
     });
-    (directory, lifecycle, JournalHandle(sender, None))
+    (directory, lifecycle, JournalHandle::new(sender))
 }
 
 fn fail_after_rename(identity: &DaemonIdentity, operation: &ShutdownOperation) -> Result<()> {

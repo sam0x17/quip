@@ -8,7 +8,10 @@ mod tests;
 
 use crate::{
     service::{CommandRunner, ManagerCommand, SystemCommandRunner},
-    settings::{SettingsError, filesystem::Directory},
+    settings::{
+        SettingsError,
+        filesystem::{Directory, Lock},
+    },
 };
 use pins::Pins;
 use quip_models::download::{
@@ -254,10 +257,7 @@ async fn install(
     validate_root(path)?;
     check_cancelled(cancel)?;
     let root = Directory::create(path)?;
-    let _lock = root.try_lock("provision.lock").map_err(|e| match e {
-        SettingsError::Io(e) if e.kind() == io::ErrorKind::WouldBlock => ProvisionError::Busy,
-        other => other.into(),
-    })?;
+    let _lock = operation_lock(&root)?;
     let pins = Pins::load()?;
     let previous = root.read(&receipt_name(), RECEIPT_LIMIT)?;
     if let Some(environment) = previous
@@ -342,6 +342,16 @@ async fn install(
     Ok(staged.environment.clone())
 }
 
+fn operation_lock(root: &Directory) -> Result<Lock, ProvisionError> {
+    root.try_lock("provision.lock")
+        .map_err(|error| match error {
+            SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                ProvisionError::Busy
+            }
+            other => other.into(),
+        })
+}
+
 struct StagedGeneration {
     environment: LinuxEnvironment,
     files: BTreeMap<String, Stamp>,
@@ -389,7 +399,7 @@ fn build_generation(
 }
 
 fn registry_unauthorized(error: &DownloadError) -> bool {
-    matches!(error, DownloadError::Artifact { path, source } if path.ends_with(".tar.gz")
+    matches!(error, DownloadError::Artifact { path, source, .. } if path.ends_with(".tar.gz")
         && matches!(source.as_ref(), DownloadError::HttpStatus(401)))
 }
 

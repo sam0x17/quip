@@ -10,6 +10,7 @@ use quip_runtime::{
         CommandRunner, ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus,
         SystemCommandRunner,
     },
+    settings::AgentsRead,
 };
 use quip_runtime::{
     providers::ProcessSpawner,
@@ -24,6 +25,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+mod environments;
 
 #[derive(Debug)]
 pub(crate) struct ChecksFailed;
@@ -149,6 +152,7 @@ pub(crate) async fn run(
         live_context,
     );
     check_providers(&mut report, paths).await;
+    environments::check(&mut report, paths).await;
 
     report.write(json, io::stdout().lock())?;
     if report
@@ -327,17 +331,44 @@ fn report_daemon(
 async fn inspect_service(
     paths: &RuntimePaths,
     executable: PathBuf,
-) -> Result<ServiceStatus, (Status, &'static str)> {
-    match paths.state.join("binding.json").try_exists() {
-        Ok(true) => {}
-        Ok(false) => {
+) -> Result<ServiceStatus, (Status, String)> {
+    use quip_runtime::binding::{self, BindingCheck};
+    match binding::check(paths) {
+        BindingCheck::Bound => {}
+        BindingCheck::Absent => {
             return Err((
                 Status::Notice,
-                "No daemon state binding at the selected state directory.",
+                "No daemon state binding at the selected state directory.".into(),
             ));
         }
-        Err(_) => return Err((Status::Failed, "Could not read the daemon state binding.")),
+        // A daemon would refuse these directories; say how to rebind them.
+        BindingCheck::Mismatch(mismatch) => {
+            return Err((Status::Failed, sentence(&mismatch.to_string())));
+        }
+        BindingCheck::Unusable(problem) => {
+            return Err((
+                Status::Failed,
+                format!("Could not use the daemon state binding: {problem}."),
+            ));
+        }
     }
+    inspect_bound_service(paths, executable)
+        .await
+        .map_err(|(status, detail)| (status, detail.into()))
+}
+
+/// Capitalize the first letter of a lower-case error for a report line.
+fn sentence(text: &str) -> String {
+    let mut characters = text.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(characters).collect()
+    })
+}
+
+async fn inspect_bound_service(
+    paths: &RuntimePaths,
+    executable: PathBuf,
+) -> Result<ServiceStatus, (Status, &'static str)> {
     let home = env::var_os("HOME").map(PathBuf::from).ok_or((
         Status::Notice,
         "HOME is unset. The user service could not be inspected.",
@@ -377,10 +408,7 @@ async fn inspect_service(
         })
 }
 
-fn report_service(
-    report: &mut Report,
-    service: Result<ServiceStatus, (Status, &'static str)>,
-) -> bool {
+fn report_service(report: &mut Report, service: Result<ServiceStatus, (Status, String)>) -> bool {
     let service = match service {
         Ok(service) => service,
         Err((status, detail)) => {
@@ -591,6 +619,7 @@ fn check_settings(
         }
         Err(error) => {
             report.record("desired_settings", Status::Failed, error.to_string());
+            check_agent_settings(report, &store, &error);
             return;
         }
     };
@@ -614,6 +643,41 @@ fn check_settings(
         );
         check_context(report, &snapshot.settings, paths, live_context);
         check_lightpanda(report, &snapshot.settings);
+    }
+}
+
+/// What a running daemon makes of settings that do not load whole: it reads
+/// the agent permissions from their own tables but widens nothing from such
+/// a file, keeps those it last read for a newer file, and holds turns while
+/// they cannot be read.
+fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &SettingsError) {
+    if let SettingsError::UnsupportedVersion(version) = error
+        && *version > quip_runtime::settings::SETTINGS_SCHEMA_VERSION
+    {
+        report.record(
+            "agent_settings",
+            Status::Notice,
+            "Settings were saved by a newer Quip; restart the daemon to use them.",
+        );
+        return;
+    }
+    match store.load_agents() {
+        AgentsRead::Held(keys) => report.record(
+            "agent_settings",
+            Status::Failed,
+            format!(
+                "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
+            ),
+        ),
+        AgentsRead::Ready { unread, .. } => report.record(
+            "agent_settings",
+            Status::Notice,
+            format!(
+                "Part of settings.toml cannot be read ({}). Running turns keep their tools; until it is fixed, a narrowing of the agent permissions applies at once and a widening waits.",
+                unread.unwrap_or_else(|| error.to_string())
+            ),
+        ),
+        AgentsRead::Missing => {}
     }
 }
 
@@ -725,9 +789,20 @@ fn check_applied(
                 summarize(&paths)
             ),
         ),
-        AppliedState::Overrides => (
+        AppliedState::Overrides { changes_applied } => (
             Status::Notice,
-            format!("The running daemon loaded {revision} with startup overrides."),
+            match (changes_applied, desired) {
+                (false, _) => format!(
+                    "The running daemon loaded {revision} with startup overrides. Saved settings differ from startup."
+                ),
+                (true, Some(stamp)) if applied.captured.as_ref() != Some(stamp) => format!(
+                    "The running daemon loaded {revision} with startup overrides and applied saved revision {} without a restart.",
+                    stamp.revision
+                ),
+                (true, _) => {
+                    format!("The running daemon loaded {revision} with startup overrides.")
+                }
+            },
         ),
         AppliedState::Invalid { error } => (
             Status::Notice,
@@ -868,6 +943,62 @@ mod tests {
             check.detail.clone(),
             runner.seen.into_inner().unwrap(),
         )
+    }
+
+    fn agent_settings_check(text: &str) -> Option<(Status, String)> {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let store = SettingsStore::open(&config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let file = config.join("settings.toml");
+        std::fs::write(&file, text).unwrap();
+        let error = store.load().unwrap_err();
+        let mut report = Report {
+            version: "test",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        check_agent_settings(&mut report, &store, &error);
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == "agent_settings")
+            .map(|check| (check.status, check.detail.clone()))
+    }
+
+    #[test]
+    fn doctor_reports_settings_the_daemon_holds_turns_for_or_keeps_reading() {
+        let (status, detail) =
+            agent_settings_check("schema_version = 1\nrevision = 1\nbroken = [\n").unwrap();
+        assert!(status == Status::Failed, "{detail}");
+        assert!(
+            detail.starts_with("Waiting for settings.toml (invalid TOML at line "),
+            "{detail}"
+        );
+        let (status, detail) =
+            agent_settings_check("schema_version = 1\nrevision = 1\nfuture = \"sk-not-shown\"\n")
+                .unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert!(detail.starts_with("Part of settings.toml cannot be read (future is unknown)."));
+        assert!(!detail.contains("sk-not-shown"));
+        // A misspelled restriction is named, never reported as fine.
+        let (status, detail) = agent_settings_check(
+            "schema_version = 1\nrevision = 1\n\n[execution]\nmode = \"journal_only\"\n\n[agents.permission]\nfiles = \"read\"\n",
+        )
+        .unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert!(
+            detail.contains("(agents.permission is unknown)")
+                && detail.contains("a widening waits"),
+            "{detail}"
+        );
+        let (status, detail) = agent_settings_check("schema_version = 2\nrevision = 1\n").unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert_eq!(
+            detail,
+            "Settings were saved by a newer Quip; restart the daemon to use them."
+        );
     }
 
     #[tokio::test]

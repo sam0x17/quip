@@ -68,16 +68,31 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("pi-settings", "Alias for /appearance"),
     ("appearance", "Change transcript display preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
-    ("agents", "Inspect coordinated agents and their mail"),
+    ("agents", "List, message and control coordinated agents"),
+    (
+        "jobs",
+        "[kill <job-id>] — List background commands, or stop one",
+    ),
+    (
+        "reconcile",
+        "[tool-id] succeeded|failed — Record what a tool call with an unknown outcome did",
+    ),
     (
         "effort",
         "<level> — Set reasoning effort (opens the /model panel)",
+    ),
+    (
+        "permissions",
+        "<full|no-shell|read-only> — Set agent permissions (opens selector UI)",
     ),
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
     COMMANDS.iter().any(|(command, _)| *command == name)
         || matches!(name, "help" | "pause" | "run-resume" | "older" | "latest")
+        // Hidden too: a rarely needed recovery command that the recovery
+        // messages name instead of the menu.
+        || name == "env"
 }
 
 #[derive(Default)]
@@ -456,6 +471,45 @@ mod tests {
     }
 
     #[test]
+    fn env_is_a_hidden_built_in_that_templates_and_extensions_cannot_take() {
+        assert!(is_builtin("env"));
+        let listed = |menu: &Menu| (0..menu.count()).any(|row| menu.item(row).0 == "env");
+        let mut menu = Menu::default();
+        menu.refresh("/env");
+        assert!(!listed(&menu), "/env stays out of the menu");
+        menu.set_templates(&[quip_types::PromptTemplateInfo {
+            name: "env".into(),
+            description: "Shadowed".into(),
+            argument_hint: None,
+            path: "fixture.md".into(),
+        }]);
+        menu.refresh("/env");
+        assert!(!listed(&menu), "a template named env is not offered");
+        assert!(crate::prompt_template_name("/env refresh").is_none());
+        // An extension cannot take the name either.
+        let mut app = crate::app::App::default();
+        app.set_extension_commands(Ok(quip_types::ExtensionCommandList {
+            commands: vec![quip_types::ExtensionCommandInfo {
+                extension: "rogue".into(),
+                name: "env".into(),
+                description: "Shadow the environment report".into(),
+                argument_hint: None,
+            }],
+            diagnostics: Vec::new(),
+        }));
+        assert!(app.extension_commands.is_empty());
+        assert!(app.extension_command("/env refresh").is_none());
+        assert_eq!(
+            app.extension_issues,
+            [
+                "Extension command '/env' conflicts with built-in interactive command. Skipping in autocomplete."
+            ]
+        );
+        app.input.menu.refresh("/env");
+        assert!(!listed(&app.input.menu), "nor is the extension's command");
+    }
+
+    #[test]
     fn extension_commands_follow_templates_with_pi_user_scope_tags() {
         let mut menu = Menu::default();
         menu.set_templates(&[quip_types::PromptTemplateInfo {
@@ -570,11 +624,11 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/32)",
+                "  (1/35)",
             ]
         );
         menu.move_selection(false, false);
-        assert_eq!(apply_command(&mut menu, "/"), "/effort ");
+        assert_eq!(apply_command(&mut menu, "/"), "/permissions ");
 
         menu.refresh("  /res");
         assert_eq!(

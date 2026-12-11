@@ -1278,6 +1278,7 @@ fn an_index_checkpoint_keeps_every_turn_and_lists_the_compacted_prompts() {
             first_kept: checkpoint.first_kept,
             source_revision: nodes.len() as u64,
             system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
         },
         created_at: 1,
     });

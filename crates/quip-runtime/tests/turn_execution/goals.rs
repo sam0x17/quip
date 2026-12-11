@@ -13,7 +13,7 @@ fn create(session_id: SessionId) -> GoalRequest {
     }
 }
 
-async fn submit(client: &mut Client, request: &GoalRequest) -> GoalOperationOutcome {
+pub(super) async fn submit(client: &mut Client, request: &GoalRequest) -> GoalOperationOutcome {
     let ServerResult::GoalCommand(outcome) =
         ask(client, ClientAction::GoalCommand(Box::new(request.clone()))).await
     else {
@@ -22,7 +22,7 @@ async fn submit(client: &mut Client, request: &GoalRequest) -> GoalOperationOutc
     outcome
 }
 
-async fn view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalView {
+pub(super) async fn view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalView {
     let ServerResult::Goal(Some(view)) = ask(
         client,
         ClientAction::GetGoal {
@@ -37,7 +37,7 @@ async fn view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalVie
     *view
 }
 
-async fn await_status(
+pub(super) async fn await_status(
     client: &mut Client,
     session: SessionId,
     goal: GoalId,
@@ -298,6 +298,7 @@ async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
             Some(GoalCard {
                 objective: preview.clone(),
                 status: GoalStatusKind::Running,
+                blocked_on: None,
             })
         );
         say(&mut call, &completion("Checked the fixture's result.", &[])).await;
@@ -307,6 +308,7 @@ async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
             Some(GoalCard {
                 objective: preview,
                 status: GoalStatusKind::Complete,
+                blocked_on: None,
             })
         );
     }

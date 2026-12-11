@@ -8,6 +8,7 @@ mod live;
 mod mcp;
 mod providers;
 mod store;
+mod tables;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
@@ -19,6 +20,7 @@ pub use providers::{
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
+pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, AgentsRead};
 
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
@@ -130,6 +132,11 @@ pub struct Settings {
         skip_serializing_if = "lightpanda_default_timeout"
     )]
     pub lightpanda_idle_timeout_seconds: u64,
+    /// Continue a model download from the Pirate Face BitTorrent swarm when
+    /// Hugging Face is unreachable or refuses it. Each model download reads
+    /// it when it starts.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub pirate_face_fallback: bool,
 }
 
 impl Default for Settings {
@@ -157,6 +164,7 @@ impl Default for Settings {
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
+            pirate_face_fallback: enabled_by_default(),
         }
     }
 }
@@ -206,9 +214,10 @@ pub enum ExecutionSettings {
 ///
 /// The 32,768-token default context passed long-prompt recall on the RTX 4090.
 /// It is a measured lower bound; the usable ceiling is not established yet.
-/// Quip's system prompt and tool definitions take about 10,000 tokens, so the
-/// earlier 8,192-token default could not hold an agent turn. Reasoning tokens
-/// count against the output limit.
+/// Measured with the Qwen4 tokenizer, Quip's system prompt and tool definitions
+/// take about 7,300 tokens with the default Lightpanda browser tools (3,200
+/// without them), so the earlier 8,192-token default could not hold an agent
+/// turn. Reasoning tokens count against the output limit.
 ///
 /// Saved settings omit capacities equal to the current default. A missing value
 /// follows the shipped default, including later measured changes.
@@ -260,7 +269,8 @@ impl ManagedLlamaSettings {
         (self.context_tokens == Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS).then(|| {
             format!(
                 "The saved RTX 4090 profile uses 8,192 context tokens, the previous default. \
-                 Quip's system prompt and tools need about 10,000 tokens, so agent turns cannot fit. \
+                 Quip's system prompt and tools need about 7,300 tokens with the browser tools, \
+                 so agent turns cannot fit. \
                  Setup keeps saved values because it cannot tell whether you chose this one. \
                  To use the current 32,768-token default, run `quip settings edit`, delete the \
                  `context_tokens = {}` line under [execution], and run \
@@ -483,7 +493,7 @@ fn model_path(path: &Path) -> SettingsResult<PathBuf> {
     Ok(home.join(path.strip_prefix("~").expect("home-relative path")))
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthReference {
     Environment { name: String },

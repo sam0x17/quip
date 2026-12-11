@@ -658,7 +658,7 @@ async fn show_session(
     session_id: SessionId,
     json: bool,
 ) -> Result<()> {
-    let mut client = crate::print::connect(paths).await?;
+    let mut client = crate::exit::connect(paths).await?;
     let state = match client
         .request(ClientAction::GetChatModels { session_id })
         .await

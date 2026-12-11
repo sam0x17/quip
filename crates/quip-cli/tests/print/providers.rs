@@ -999,10 +999,7 @@ fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat(
             &ServerResponse {
                 version: PROTOCOL_VERSION,
                 request_id: request.request_id,
-                result: Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "session not found".into(),
-                }),
+                result: Err(ProtocolError::new(ErrorCode::NotFound, "session not found")),
             },
         )
         .unwrap();

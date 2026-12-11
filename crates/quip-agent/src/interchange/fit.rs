@@ -104,6 +104,7 @@ impl FitCheckpoint {
             first_kept: self.first_kept,
             source_revision,
             system_checkpoint: system,
+            controller_notes: None,
         }
     }
 }
