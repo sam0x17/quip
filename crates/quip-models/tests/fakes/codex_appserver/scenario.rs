@@ -25,6 +25,10 @@ pub enum Scenario {
     /// A text answer that ends with `end_turn: false`, so Codex samples
     /// again within the turn without asking anyone.
     FollowUp,
+    /// As `FollowUp`, but the follow-up's stream drops: Codex reports that
+    /// it is reconnecting, then fails the turn, with no output after the
+    /// first response.
+    FollowUpRetry,
     /// The upstream answers 401: the turn fails with Codex's
     /// unexpected-status error, which carries the body and the request URL,
     /// here with fake credentials in both ([`FAKE_SECRETS`]).
@@ -57,6 +61,7 @@ impl Scenario {
             "undeclared_tool" => Self::UndeclaredTool,
             "mixed_undeclared_tool" => Self::MixedUndeclaredTool,
             "follow_up" => Self::FollowUp,
+            "follow_up_retry" => Self::FollowUpRetry,
             "upstream_unauthorized" => Self::UpstreamUnauthorized,
             "config_error" => Self::ConfigError,
             "thread_start_drift" => Self::ThreadStartDrift,
@@ -146,11 +151,11 @@ impl Scenario {
                     "namespace": "quip", "arguments": "{}",
                 })));
             }
-            (Self::FollowUp, 0) => {
+            (Self::FollowUp | Self::FollowUpRetry, 0) => {
                 response.text(&format!("msg_fake_{tag}"), &["First answer."]);
                 response.follow_up = true;
             }
-            (Self::FollowUp, _) => {
+            (Self::FollowUp | Self::FollowUpRetry, _) => {
                 response.text(&format!("msg_fake_{tag}_{number}"), &["Unasked."]);
             }
             _ => response.text(

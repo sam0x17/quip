@@ -1072,6 +1072,39 @@ fn sample(state: &mut State, thread_id: &str) {
         state.unload_if_idle(thread_id);
         return;
     }
+    if state.scenario == Scenario::FollowUpRetry && number > 0 {
+        // The follow-up's stream drops: Codex retries once, then gives up
+        // and fails the turn, so no output follows the errors.
+        let error = |message: &str| {
+            json!({"message": message,
+                   "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}},
+                   "additionalDetails": null})
+        };
+        state.notify_thread(
+            thread_id,
+            "error",
+            json!({"turnId": turn_id, "willRetry": true, "error": error("Reconnecting... 1/5")}),
+        );
+        state.notify_thread(
+            thread_id,
+            "error",
+            json!({"turnId": turn_id, "willRetry": false, "error": error("stream disconnected")}),
+        );
+        if let Some(turn) = state
+            .threads
+            .get_mut(thread_id)
+            .and_then(|thread| thread.turn.take())
+        {
+            state.notify_thread(
+                thread_id,
+                "turn/completed",
+                json!({"turn": {"id": turn.id, "items": [], "status": "failed",
+                                "error": error("stream disconnected")}}),
+            );
+        }
+        state.unload_if_idle(thread_id);
+        return;
+    }
     let response = state.scenario.respond(number, &declared, state.next_turn);
     let follow_up = response.follow_up;
     let mut calls = Vec::new();

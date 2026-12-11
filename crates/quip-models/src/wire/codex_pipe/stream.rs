@@ -43,9 +43,10 @@
 //! without asking Quip when a response ends with `end_turn: false` or is
 //! cut off, or after answering a call itself. Any sign of that on the step's
 //! turn once the response is complete, such as a delta, an output item that
-//! isn't one of Codex's records, another `rawResponse/completed` or a handle
-//! for a call the response didn't make, ends the step at once with the first
-//! response, and is recorded ([`CodexPipeStream::sampled_again`]).
+//! isn't one of Codex's records, another `rawResponse/completed`, an error
+//! or a handle for a call the response didn't make, ends the step at once
+//! with the first response, and is recorded
+//! ([`CodexPipeStream::sampled_again`]).
 
 use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
@@ -672,24 +673,22 @@ impl CodexPipeStream {
         }
     }
 
-    /// A notification once the response is complete. The turn's end, its
-    /// final error or the thread's end settles the step; any sign that
-    /// Codex sampled again on the turn settles it too, and is recorded.
+    /// A notification once the response is complete. The turn's end or the
+    /// thread's end settles the step; any sign that Codex sampled again on
+    /// the turn settles it too, and is recorded. An error for the turn is
+    /// such a sign, since only a request can fail or be retried once the
+    /// response is complete.
     fn settling(&mut self, note: ThreadNotification) {
         let again = match note {
             ThreadNotification::AgentMessageDelta { turn_id, .. }
             | ThreadNotification::ReasoningSummaryDelta { turn_id, .. }
             | ThreadNotification::ReasoningTextDelta { turn_id, .. }
-            | ThreadNotification::RawResponseCompleted { turn_id, .. } => self.ours(&turn_id),
+            | ThreadNotification::RawResponseCompleted { turn_id, .. }
+            | ThreadNotification::Error { turn_id, .. } => self.ours(&turn_id),
             ThreadNotification::RawItemCompleted { turn_id, item } => {
                 self.ours(&turn_id) && !is_codex_record(&item)
             }
-            ThreadNotification::TurnCompleted { turn_id, .. }
-            | ThreadNotification::Error {
-                turn_id,
-                will_retry: false,
-                ..
-            } if turn_id == self.turn_id => {
+            ThreadNotification::TurnCompleted { turn_id, .. } if turn_id == self.turn_id => {
                 self.settle_now();
                 return;
             }

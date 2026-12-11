@@ -859,23 +859,31 @@ async fn a_mixed_response_holds_only_the_declared_call() {
 /// A response that ends with `end_turn: false` makes Codex sample again
 /// within the turn without asking Quip. The step ends at the first sign of
 /// it, with the first response, and records it.
+/// The same when the only sign is the follow-up's errors: the step still
+/// succeeds with the first response.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_codex_makes_on_its_own_ends_the_step_and_is_recorded() {
-    let mut fake = Fake::start("follow_up");
-    let provider = fake.provider(fake.settings(PROVIDER));
-    let started = Instant::now();
-    let mut stream = provider.stream(hello()).await.unwrap();
-    let (events, error) = drain(&mut stream).await;
-    assert!(started.elapsed() < SETTLE, "{:?}", started.elapsed());
-    assert_eq!(error, None);
-    assert_eq!(texts(&events), ["First answer."]);
-    assert!(stream.sampled_again());
-    let response = stream.into_result().unwrap();
-    assert_eq!(response.text, "First answer.");
-    assert_eq!(response.finish_reason, FinishReason::Stop);
-    let record = fake.released(1).await;
-    no_violations(&record);
-    assert_eq!(len(&record, "requests"), 2);
+    for scenario in ["follow_up", "follow_up_retry"] {
+        let mut fake = Fake::start(scenario);
+        let provider = fake.provider(fake.settings(PROVIDER));
+        let started = Instant::now();
+        let mut stream = provider.stream(hello()).await.unwrap();
+        let (events, error) = drain(&mut stream).await;
+        assert!(
+            started.elapsed() < SETTLE,
+            "{scenario}: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(error, None, "{scenario}");
+        assert_eq!(texts(&events), ["First answer."], "{scenario}");
+        assert!(stream.sampled_again(), "{scenario}");
+        let response = stream.into_result().unwrap();
+        assert_eq!(response.text, "First answer.");
+        assert_eq!(response.finish_reason, FinishReason::Stop);
+        let record = fake.released(1).await;
+        no_violations(&record);
+        assert_eq!(len(&record, "requests"), 2, "{scenario}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
