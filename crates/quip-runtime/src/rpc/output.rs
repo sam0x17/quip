@@ -211,10 +211,6 @@ impl Output {
     }
 
     /// Queues one event record's JSON text, waiting for room.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the event stream is the queue's only writer")
-    )]
     pub async fn event(&self, mut line: Vec<u8>) {
         line.push(b'\n');
         let slot = self.shared.event_slots.reserve(1).await;
@@ -228,10 +224,6 @@ impl Output {
 
     /// Queues a marker that publishes `cursor` once the writer has written
     /// every event record queued before it. Markers take no room.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the event stream is the queue's only writer")
-    )]
     pub fn mark(&self, cursor: EventSequence) {
         let _ = self.shared.events.send(Record {
             line: Vec::new(),
@@ -242,10 +234,6 @@ impl Output {
 
     /// Waits until the event queue has room for at least one record, and
     /// returns how many records it has room for.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the event stream is the queue's only writer")
-    )]
     pub async fn event_room(&self) -> usize {
         let slots = &self.shared.event_slots.room;
         let one = slots
@@ -255,6 +243,11 @@ impl Output {
         let free = slots.available_permits() + 1;
         drop(one);
         free
+    }
+
+    /// The largest record in bytes.
+    pub fn max_record(&self) -> usize {
+        self.shared.limits.max_record
     }
 
     /// The journal cursor of the last marker written.

@@ -36,6 +36,7 @@ async fn shared(fixture: &Fixture, stdout: DuplexStream) -> Arc<Shared> {
         output,
         large: Arc::new(Semaphore::new(RPC_LARGE_RESULT_PERMITS)),
         hydrator: Hydrator::default(),
+        events: EventStream::idle(),
         capabilities: Mutex::new(Vec::new()),
         tuning,
     })

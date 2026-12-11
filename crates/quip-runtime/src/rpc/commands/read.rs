@@ -5,15 +5,15 @@
 use super::{Data, Outcome, fields};
 use crate::rpc::{
     Shared,
-    hydrate::{blob_bodies, chat},
+    hydrate::{blob_bodies, chat, chat_models},
     pi_shape::{self, Bodies, Shaper},
     pool::Lease,
     unexpected,
 };
 use quip_types::{
-    BlobRef, BranchId, ChatModel, ChatModelState, ClientAction, ContentBlock, ContextMessage,
-    ConversationNode, MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, PiThinkingLevel,
-    QueuedInputKind, Role, RunState, ServerResult, SessionId, TextBlobKind, TokenUsage, TurnPhase,
+    BlobRef, BranchId, ChatModel, ClientAction, ContentBlock, ContextMessage, ConversationNode,
+    MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, PiThinkingLevel, QueuedInputKind, Role,
+    RunState, ServerResult, SessionId, TextBlobKind, TokenUsage, TurnPhase,
     rpc::{MAX_RPC_OUTPUT_RECORD_BYTES, RpcBlobRef, RpcError, RpcErrorCode},
 };
 use serde::Deserialize;
@@ -46,16 +46,6 @@ fn too_large(what: &str, hint: &str) -> RpcError {
             MAX_RPC_OUTPUT_RECORD_BYTES / (1024 * 1024)
         ),
     )
-}
-
-async fn chat_models(lease: &mut Lease, session_id: SessionId) -> Result<ChatModelState, RpcError> {
-    match lease
-        .request(ClientAction::GetChatModels { session_id })
-        .await?
-    {
-        ServerResult::ChatModels(state) => Ok(state),
-        _ => Err(unexpected("chat model")),
-    }
 }
 
 async fn catalog(lease: &mut Lease) -> Result<Vec<ChatModel>, RpcError> {

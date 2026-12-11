@@ -2,6 +2,7 @@
 //! Any other command type fails with Pi's `Unknown command: <type>`.
 
 mod control;
+mod events;
 mod read;
 
 use super::{Shared, requests::Lane};
@@ -24,7 +25,7 @@ pub(crate) type Outcome = Result<Data, RpcError>;
 /// The lane of a command this build serves.
 pub(crate) fn lane(command: &str) -> Option<Lane> {
     Some(match command {
-        "hello" | "ping" | "cancel" => Lane::Control,
+        "hello" | "ping" | "cancel" | "subscribe" => Lane::Control,
         "get_state"
         | "get_available_models"
         | "get_available_thinking_levels"
@@ -49,6 +50,7 @@ pub(crate) async fn run(shared: &Arc<Shared>, command: &str, record: Value) -> O
         "hello" => control::hello(shared, record),
         "ping" => control::ping(shared).await,
         "cancel" => control::cancel(shared, record),
+        "subscribe" => events::subscribe(shared, record).await,
         "get_state" => read::get_state(shared).await,
         "get_available_models" => read::get_available_models(shared).await,
         "get_available_thinking_levels" => read::get_available_thinking_levels(shared).await,

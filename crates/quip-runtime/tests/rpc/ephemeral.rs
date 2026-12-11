@@ -77,21 +77,17 @@ async fn the_keepalive_holds_an_ephemeral_chat_while_the_host_stops_reading() {
 }
 
 #[tokio::test]
-async fn without_a_keepalive_the_chat_ends_and_chat_reads_report_it_unavailable() {
+async fn the_event_streams_connection_holds_the_chat_without_a_keepalive() {
     let (_listener, endpoint) = listener().await;
     let fixture = Fixture::new();
     let (daemon, client) = fixture.start(&endpoint, Some(IDLE)).await;
     drop(client);
-    // A keepalive slower than the daemon's idle limit loses the anchor. The
-    // name goes into the creation, so the chat's journal holds only that, as
-    // a chat created again by a replay does.
-    let setup = PreparedSetup {
-        name: Some("rpc ephemeral".into()),
-        ..PreparedSetup::default()
-    };
+    // A keepalive slower than the daemon's idle limit lets the control
+    // connection go; the event stream's long poll, bound to the chat by
+    // replay, is never idle.
     let options = fixture.options(
         RpcSelection::New { ephemeral: true },
-        setup,
+        setup(),
         tuning(Duration::from_secs(60)),
     );
     let (mut host, ready) = fixture.rpc(options, 1024 * 1024).await;
@@ -99,23 +95,16 @@ async fn without_a_keepalive_the_chat_ends_and_chat_reads_report_it_unavailable(
     let state = host.call(json!({"id": "first", "type": "get_state"})).await;
     assert_eq!(data(&state)["sessionId"], id.to_string());
 
-    // Every connection idles out, so the daemon lets the chat go. Replaying
-    // its creation makes it again, with as long a journal but a later
-    // creation time, which the process recognises and lets go.
+    // The control and general connections idle out. New ones bind by
+    // replay to the same chat, which the daemon kept; had it let the chat
+    // go, the replay would make it again, without the thinking level, and
+    // the process would report it unavailable.
     sleep(IDLE + Duration::from_millis(1500)).await;
     let state = host.call(json!({"id": "after", "type": "get_state"})).await;
-    failure(&state, "session_unavailable");
-    let entries = host
-        .call(json!({"id": "entries", "type": "get_entries"}))
-        .await;
-    failure(&entries, "session_unavailable");
-    // Commands that need no chat still reach the daemon.
+    assert_eq!(data(&state)["sessionId"], id.to_string());
+    assert_eq!(data(&state)["thinkingLevel"], "high");
     let ping = host.call(json!({"id": "ping", "type": "ping"})).await;
     assert_eq!(data(&ping)["daemonPid"], std::process::id());
-    let models = host
-        .call(json!({"id": "models", "type": "get_available_models"}))
-        .await;
-    data(&models);
 
     assert_eq!(host.close().await, RpcExit::InputClosed);
     daemon.stop().await;

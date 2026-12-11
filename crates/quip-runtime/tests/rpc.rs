@@ -1,7 +1,8 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
 //! The session RPC against a daemon in this process: startup, `rpc_ready`,
-//! the read commands, `hello`, `ping`, `cancel` and the ephemeral anchor.
+//! the read commands, `hello`, `ping`, `cancel`, the ephemeral anchor and
+//! the event stream.
 //! The host's stdin and stdout are in-memory pipes; the model endpoint is a
 //! local fake.
 
@@ -32,6 +33,8 @@ use tokio::{
 
 #[path = "rpc/ephemeral.rs"]
 mod ephemeral;
+#[path = "rpc/events.rs"]
+mod events;
 #[path = "rpc/reads.rs"]
 mod reads;
 #[path = "rpc/startup.rs"]

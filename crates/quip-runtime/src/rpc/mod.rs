@@ -14,11 +14,15 @@
 //! - `hydrate` and `pi_shape` read the daemon's records and show them in
 //!   Pi's shapes.
 //! - `output` writes records to stdout with bounded queues.
+//! - `events` streams the chat's journal events and live previews as event
+//!   records.
 //!
-//! This build serves startup, the read commands, `hello`, `ping` and
-//! `cancel`. Any other command fails with Pi's `Unknown command`.
+//! This build serves startup, the event stream, the read commands, `hello`,
+//! `ping`, `cancel` and `subscribe`. Any other command fails with
+//! `Unknown command: <type>`.
 
 mod commands;
+mod events;
 mod hydrate;
 mod input;
 mod output;
@@ -34,6 +38,7 @@ use crate::{
     turn,
 };
 use commands::Data;
+use events::EventStream;
 use hydrate::Hydrator;
 use input::{Input, Line};
 use output::{Output, OutputLimits};
@@ -60,7 +65,12 @@ use tokio::{
 };
 
 /// The optional protocol features this build serves.
-pub(crate) const SERVED_CAPABILITIES: &[RpcCapability] = &[RpcCapability::Cancel];
+pub(crate) const SERVED_CAPABILITIES: &[RpcCapability] = &[
+    RpcCapability::Cancel,
+    RpcCapability::Subscribe,
+    RpcCapability::JournalEvents,
+    RpcCapability::InlineImages,
+];
 
 /// What [`serve_rpc`] binds and how.
 #[derive(Clone, Debug)]
@@ -137,6 +147,9 @@ pub enum RpcExit {
     Terminated {
         exit_code: u8,
     },
+    /// The daemon came back speaking another protocol; `quip restart`
+    /// replaces it.
+    DaemonIncompatible,
 }
 
 impl RpcExit {
@@ -146,6 +159,7 @@ impl RpcExit {
             Self::InputClosed | Self::OutputClosed => 0,
             Self::Interrupted => 130,
             Self::Terminated { exit_code } => exit_code,
+            Self::DaemonIncompatible => 3,
         }
     }
 }
@@ -194,6 +208,7 @@ pub(crate) struct Shared {
     /// Permits for the commands whose results can be large.
     pub large: Arc<Semaphore>,
     pub hydrator: Hydrator,
+    pub events: EventStream,
     /// The capabilities `hello` accepted.
     pub capabilities: Mutex<Vec<RpcCapability>>,
     pub tuning: RpcTuning,
@@ -288,17 +303,23 @@ pub async fn serve_rpc(
     let pool = Pool::new(paths.clone(), tuning, binding, control);
     let keepalive = pool.keep_alive();
     let (output, writer) = Output::start(stdout, first, OutputLimits::default(), cursor);
+    let (events, pump) = EventStream::start(pool.clone(), output.clone(), tuning, cursor);
     let shared = Arc::new(Shared {
         pool,
         requests: Arc::default(),
         output,
         large: Arc::new(Semaphore::new(RPC_LARGE_RESULT_PERMITS)),
         hydrator: Hydrator::default(),
+        events,
         capabilities: Mutex::new(Vec::new()),
         tuning,
     });
     let input = Input::new(BufReader::new(stdin));
     let (exit, flush) = serve(&shared, input, &mut signals).await;
+    // The pump holds the output and a daemon connection; it stops first, so
+    // the writer can finish and the connections close.
+    pump.abort();
+    let _ = pump.await;
     keepalive.abort();
     // Requests still running were stopped with their tasks; dropping the
     // last handle closes the daemon connections, which ends an ephemeral
@@ -484,6 +505,7 @@ async fn serve(
                 None => continue,
             },
             () = shared.output.closed() => return (RpcExit::OutputClosed, false),
+            () = shared.events.failed() => return (RpcExit::DaemonIncompatible, true),
             Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             line = input.next() => match line {
                 Ok(Some(line)) => line,
@@ -505,6 +527,7 @@ async fn serve(
                     None => {}
                 },
                 () = shared.output.closed() => return (RpcExit::OutputClosed, false),
+                () = shared.events.failed() => return (RpcExit::DaemonIncompatible, true),
                 task = &mut accepting => {
                     if let Some(task) = task {
                         tasks.spawn(task);
@@ -523,6 +546,7 @@ async fn serve(
             RpcSignal::Terminate { .. } => (stop, false),
         },
         () = shared.output.closed() => (RpcExit::OutputClosed, false),
+        () = shared.events.failed() => (RpcExit::DaemonIncompatible, true),
         _ = tokio::time::timeout(shared.tuning.drain, drain) => (stop, true),
     }
 }

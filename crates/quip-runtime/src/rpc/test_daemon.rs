@@ -1,12 +1,14 @@
 //! A fake daemon for the RPC's unit tests. It answers `Status`, the replay
-//! of an ephemeral chat's creation and `WaitEvents` heads, refuses anything
+//! of an ephemeral chat's creation, the chat's state the event stream reads
+//! when it binds and `WaitEvents` from a list of events, refuses anything
 //! else as not found, and counts connections and requests.
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
-    Branch, BranchId, ClientAction, ClientRequest, Command, CommandOutcome, CommandResult,
-    ConversationNode, ErrorCode, EventWait, PROTOCOL_VERSION, ProtocolError, ServerResponse,
-    ServerResult, Session, SessionId,
+    Branch, BranchId, ChatModelPreferences, ChatModelState, ClientAction, ClientRequest, Command,
+    CommandOutcome, CommandResult, ConversationNode, DisplayProfile, ErrorCode, EventWait,
+    JournalEvent, PROTOCOL_VERSION, ProtocolError, ServerResponse, ServerResult, Session,
+    SessionId,
 };
 use std::{
     collections::VecDeque,
@@ -37,6 +39,10 @@ pub(crate) struct FakeDaemon {
     pub nodes: Arc<Mutex<Vec<ConversationNode>>>,
     /// Blob reads asked for, which are all refused.
     pub blob_reads: Arc<AtomicUsize>,
+    /// The events `WaitEvents` pages, oldest first.
+    pub events: Arc<Mutex<Vec<JournalEvent>>>,
+    /// While set, `WaitEvents` fails as a daemon of another protocol does.
+    pub incompatible: Arc<AtomicBool>,
 }
 
 pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
@@ -62,7 +68,7 @@ impl FakeDaemon {
         self.refusals.lock().unwrap().push_back(code);
     }
 
-    fn answer(&self, action: ClientAction) -> Result<ServerResult, ProtocolError> {
+    async fn answer(&self, action: ClientAction) -> Result<ServerResult, ProtocolError> {
         match action {
             ClientAction::Status => {
                 self.statuses.fetch_add(1, Ordering::SeqCst);
@@ -133,13 +139,66 @@ impl FakeDaemon {
                     message: "no blobs here".into(),
                 })
             }
-            ClientAction::WaitEvents { .. } => Ok(ServerResult::EventWait(Box::new(EventWait {
-                events: Vec::new(),
-                head: 9,
-                session_head: self.head.load(Ordering::SeqCst),
-                preview: None,
-                timed_out: false,
-            }))),
+            ClientAction::WaitEvents { .. } if self.incompatible.load(Ordering::SeqCst) => {
+                Err(ProtocolError {
+                    code: ErrorCode::VersionMismatch,
+                    message: "another protocol".into(),
+                })
+            }
+            ClientAction::WaitEvents {
+                after,
+                limit,
+                wait_ms,
+                ..
+            } => {
+                let page: Vec<JournalEvent> = self
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.sequence > after)
+                    .take(limit as usize)
+                    .cloned()
+                    .collect();
+                if page.is_empty() && limit > 0 && wait_ms > 0 {
+                    // A short wait keeps a polling client from spinning.
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let last = self
+                    .events
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .map(|event| event.sequence);
+                let session_head = last.unwrap_or(0).max(self.head.load(Ordering::SeqCst));
+                Ok(ServerResult::EventWait(Box::new(EventWait {
+                    events: page,
+                    head: session_head.max(9),
+                    session_head,
+                    preview: None,
+                    timed_out: false,
+                })))
+            }
+            ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
+            ClientAction::GetGoalCard { .. } => Ok(ServerResult::GoalCard(None)),
+            ClientAction::GetChatModels { session_id } => {
+                Ok(ServerResult::ChatModels(ChatModelState {
+                    session_id,
+                    preferences: ChatModelPreferences::default(),
+                    models: Vec::new(),
+                    display: DisplayProfile {
+                        model: "qwen".into(),
+                        thinking: "off".into(),
+                        context_tokens: 65_536,
+                        automatic_compaction: true,
+                    },
+                    context_limit: 65_536,
+                    context_choices: Vec::new(),
+                    context_reason: String::new(),
+                    context_hint: String::new(),
+                    default_thinking: None,
+                }))
+            }
             _ => Err(ProtocolError {
                 code: ErrorCode::NotFound,
                 message: "nothing here".into(),
@@ -166,7 +225,7 @@ impl FakeDaemon {
                         let response = ServerResponse {
                             version: PROTOCOL_VERSION,
                             request_id: request.request_id,
-                            result: daemon.answer(request.action),
+                            result: daemon.answer(request.action).await,
                         };
                         if framing::write_frame(stream.get_mut(), &response)
                             .await

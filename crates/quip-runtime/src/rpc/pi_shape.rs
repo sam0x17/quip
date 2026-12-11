@@ -10,9 +10,9 @@
 //! `custom` entries whose `customType` starts with `quip.`.
 
 use quip_types::{
-    BlobRef, ChatModel, CheckpointNotes, ContentBlock, ConversationNode, ImportedMetadata, Message,
-    NodePayload, PiThinkingLevel, ReasoningLevel, Role, SystemPatch, TextBlobKind, TimestampMs,
-    TokenUsage, UserShellResult, rpc::RpcBlobRef,
+    AttemptFailure, BlobRef, ChatModel, CheckpointNotes, ContentBlock, ConversationNode,
+    ImportedMetadata, Message, NodePayload, PiThinkingLevel, ReasoningLevel, Role, SystemPatch,
+    TextBlobKind, TimestampMs, TokenUsage, UserShellResult, rpc::RpcBlobRef,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -194,6 +194,53 @@ impl<'a> Shaper<'a> {
             bodies,
             tools: HashMap::new(),
         }
+    }
+
+    /// Starts from tool names by call ID that an earlier shaper learned, as
+    /// the event stream shapes a turn's records one event at a time.
+    pub fn with_tools(mut self, tools: HashMap<String, String>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// The tool names by call ID learned so far.
+    pub fn into_tools(self) -> HashMap<String, String> {
+        self.tools
+    }
+
+    /// Content blocks, as a tool result's `content`.
+    pub fn content(&self, blocks: &[ContentBlock]) -> Value {
+        self.blocks(blocks)
+    }
+
+    /// The assistant message a stream starts with: no content yet, zero
+    /// usage and `stopReason` `pending`.
+    pub fn pending(&mut self, model: Option<&str>, timestamp: TimestampMs) -> Value {
+        self.assistant(&[], model, None, "pending", timestamp)
+            .into()
+    }
+
+    /// The assistant message of a reply cut short: `stopReason` `aborted`, or
+    /// `error` when a model failure ended it, with the reason as
+    /// `errorMessage`.
+    pub fn interrupted(
+        &mut self,
+        content: &[ContentBlock],
+        model: Option<&str>,
+        usage: Option<&TokenUsage>,
+        reason: &str,
+        failure: Option<&AttemptFailure>,
+        timestamp: TimestampMs,
+    ) -> Value {
+        let stop = if failure.is_some() {
+            "error"
+        } else {
+            "aborted"
+        };
+        let mut message = self.assistant(content, model, usage, stop, timestamp);
+        let error = failure.map_or(reason, |failure| &failure.message);
+        message.insert("errorMessage".into(), error.into());
+        message.into()
     }
 
     fn block(&self, block: &ContentBlock) -> Value {
@@ -430,16 +477,15 @@ impl<'a> Shaper<'a> {
                 failure,
                 ..
             } => {
-                let stop = if failure.is_some() {
-                    "error"
-                } else {
-                    "aborted"
-                };
-                let mut message =
-                    self.assistant(content, model.as_deref(), usage.as_ref(), stop, at);
-                let error = failure.as_ref().map_or(reason, |failure| &failure.message);
-                message.insert("errorMessage".into(), error.clone().into());
-                ("message", vec![("message", message.into())])
+                let message = self.interrupted(
+                    content,
+                    model.as_deref(),
+                    usage.as_ref(),
+                    reason,
+                    failure.as_ref(),
+                    at,
+                );
+                ("message", vec![("message", message)])
             }
             NodePayload::UserShell(shell) => {
                 ("message", vec![("message", bash_execution(shell, at))])

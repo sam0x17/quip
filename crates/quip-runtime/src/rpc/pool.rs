@@ -144,6 +144,11 @@ impl Binding {
         self.cursor.load(Ordering::Acquire)
     }
 
+    /// Records that the process has seen the chat's journal up to `cursor`.
+    pub fn advance(&self, cursor: EventSequence) {
+        self.cursor.fetch_max(cursor, Ordering::AcqRel);
+    }
+
     /// Fails with `session_unavailable` once the bound ephemeral chat is gone.
     pub fn check(&self) -> Result<(), RpcError> {
         if self.lost.load(Ordering::Acquire) {
@@ -319,28 +324,42 @@ impl Pool {
         self.opened.load(Ordering::Relaxed)
     }
 
+    /// The event stream's connection, opened and bound, and the process ID
+    /// of the daemon it reaches. Fails with `session_unavailable` once the
+    /// bound ephemeral chat is gone, as when it went with its daemon.
+    pub async fn event_connection(&self) -> Result<(Client, u32), RpcError> {
+        self.binding.check()?;
+        let opened = self.connect().await?;
+        self.binding.check()?;
+        Ok(opened)
+    }
+
     /// A new connection, bound to an ephemeral chat by replay. Once the chat
     /// is gone, the connection stays unbound, for control commands that name
     /// no chat; [`Pool::general`] then fails with `session_unavailable`.
     async fn open(&self) -> Result<Client, RpcError> {
+        let (client, _) = self.connect().await?;
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(client)
+    }
+
+    async fn connect(&self) -> Result<(Client, u32), RpcError> {
         let opening = async {
             let (mut client, pid) = handshake(&self.paths, self.tuning.handshake).await?;
             match self.bind(&mut client, pid).await {
-                Ok(()) => Ok(client),
+                Ok(()) => Ok((client, pid)),
                 // Closing the connection releases a chat the replay created
                 // again.
                 Err(error) if error.code == RpcErrorCode::SessionUnavailable => {
                     drop(client);
-                    Ok(handshake(&self.paths, self.tuning.handshake).await?.0)
+                    Ok(handshake(&self.paths, self.tuning.handshake).await?)
                 }
                 Err(error) => Err(error),
             }
         };
-        let client = tokio::time::timeout(self.tuning.request, opening)
+        tokio::time::timeout(self.tuning.request, opening)
             .await
-            .map_err(|_| daemon_timeout())??;
-        self.opened.fetch_add(1, Ordering::Relaxed);
-        Ok(client)
+            .map_err(|_| daemon_timeout())?
     }
 
     async fn bind(&self, client: &mut Client, pid: u32) -> Result<(), RpcError> {
