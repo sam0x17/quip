@@ -133,7 +133,7 @@ fn filtered<'a>(providers: &[&'a ProviderStatus], query: &str) -> Vec<&'a Provid
 
 /// Pi's status suffix: ` ✓ env: VAR` for credentials from shell variables,
 /// ` ✓ configured` for any other usable configuration, ` • not configured`,
-/// and the first clause of the guidance in Pi's error form for one Quip
+/// ` • off in settings`, and a short problem in Pi's error form for one Quip
 /// can't use.
 fn suffix(status: &ProviderStatus) -> Vec<Span<'static>> {
     let muted = role("muted");
@@ -164,11 +164,13 @@ fn suffix(status: &ProviderStatus) -> Vec<Span<'static>> {
         }
         ProviderState::Disabled => vec![Span::styled(" • not configured", muted)],
         ProviderState::Unavailable => {
-            let reason = if status.guidance.is_empty() {
-                status.code.as_str()
-            } else {
-                first_clause(&status.guidance)
-            };
+            let reason = problem(&status.code).unwrap_or_else(|| {
+                if status.guidance.is_empty() {
+                    status.code.as_str()
+                } else {
+                    first_sentence(&status.guidance)
+                }
+            });
             vec![
                 Span::styled(" • ", muted),
                 Span::styled(safe_text(reason), role("error")),
@@ -190,15 +192,52 @@ fn environment_variable(name: &str) -> bool {
         && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// The guidance up to its first sentence or clause break, without a final
-/// period: "Codex is signed in with ChatGPT" for "Codex is signed in with
-/// ChatGPT. ChatGPT logins belong to Codex …".
-fn first_clause(guidance: &str) -> &str {
-    let end = [". ", "; ", ": ", ", which ", ", so ", ", but "]
-        .iter()
-        .filter_map(|separator| guidance.find(separator))
-        .min()
-        .unwrap_or(guidance.len());
+/// What is wrong, in the short form of Pi's row errors ("stored key did
+/// not resolve"), for each reason code of an unusable provider (EP §4.5,
+/// §6.5); the panel gives the full guidance. `None` for a code this
+/// version doesn't know.
+fn problem(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "claude.subscription" => "Claude subscription needs the Claude-session transport",
+        "claude.setup_token" => "subscription token needs the Claude-session transport",
+        "claude.oauth_shaped_token" => "subscription token Quip won't send",
+        "claude.keychain_key" => "API key is in Claude Code's credential store",
+        "claude.cloud_provider" | "codex.cloud_provider" => "cloud provider not supported yet",
+        "claude.no_usable_credential" => "no credential Quip can use",
+        "claude.none" => "Claude Code has no credentials",
+        "claude.helper_relative" => "apiKeyHelper is a relative path",
+        "claude.ant_missing" => "ant CLI not found",
+        "claude.federation_incomplete" => "workload identity federation is incomplete",
+        "claude.profile_unreadable" => "Anthropic profile can't be used",
+        "claude.profile_unconfirmed" => "can't tell which login Claude Code uses",
+        "claude.command_no_home" | "claude.no_home" | "home.unset" => "HOME isn't set",
+        "claude.base_url_invalid" => "ANTHROPIC_BASE_URL isn't an http(s) URL",
+        "claude.no_models" => "availableModels allows no model",
+        "claude.client" | "codex.client" => "client could not be prepared",
+        "codex.chatgpt" => "ChatGPT login can't be used by Quip",
+        "codex.chatgpt_backend" => "provider points at the ChatGPT backend",
+        "codex.chatgpt_token" => "ChatGPT login token Quip won't send",
+        "codex.needs_codex_login" => "Codex login can't be used by Quip",
+        "codex.api_key_login" => "API key is in Codex's credential store",
+        "codex.token_login" => "access-token login can't be used by Quip",
+        "codex.not_logged_in" => "Codex isn't signed in",
+        "codex.missing_env_key" => "provider's key variable isn't set",
+        "codex.wire_api" => "provider's wire_api isn't supported",
+        "codex.home_missing" => "CODEX_HOME doesn't exist",
+        "codex.config_error" => "Codex configuration can't be used",
+        "codex.legacy_profile" => "legacy profile setting",
+        "codex.provider_not_found" => "provider isn't defined",
+        "codex.provider_invalid" => "provider configuration is invalid",
+        "codex.base_url_invalid" => "provider's base URL isn't an http(s) URL",
+        "codex.no_models" => "no model Quip can drive",
+        _ => return None,
+    })
+}
+
+/// The guidance's first sentence, without its period, for a code
+/// [`problem`] doesn't know: guidance states what is wrong first.
+fn first_sentence(guidance: &str) -> &str {
+    let end = guidance.find(". ").unwrap_or(guidance.len());
     guidance[..end].trim_end_matches('.')
 }
 

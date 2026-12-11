@@ -169,7 +169,7 @@ fn the_selector_lists_providers_by_name_with_pi_tags_and_suffixes() {
             ">",
             "",
             " → Claude [API key] ✓ env: ANTHROPIC_API_KEY",
-            "   Codex [subscription] • Codex is signed in with ChatGPT",
+            "   Codex [subscription] • ChatGPT login can't be used by Quip",
             "",
             rule().as_str(),
         ]
@@ -736,22 +736,95 @@ fn the_dialog_replaces_the_editor_on_screen() {
 }
 
 #[test]
-fn clauses_and_variable_names_follow_pis_rules() {
+fn unusable_rows_say_what_is_wrong() {
+    let (actions, _messages) = mpsc::channel(8);
+    let mut app = attached();
+    let unusable = |provider_id, code: &str, guidance: &str| {
+        status(
+            provider_id,
+            ProviderState::Unavailable,
+            code,
+            guidance,
+            Vec::new(),
+        )
+    };
+    let rows = [
+        (
+            unusable(
+                ExternalProviderId::Codex,
+                "codex.missing_env_key",
+                "The Codex provider gw reads its key from GW_KEY, which isn't set in this chat's \
+                 environment. Set it.",
+            ),
+            "   Codex [API key] • provider's key variable isn't set",
+        ),
+        (
+            unusable(
+                ExternalProviderId::Codex,
+                "codex.needs_codex_login",
+                "The Codex provider openai uses your Codex login, which Quip can't use.",
+            ),
+            "   Codex [subscription] • Codex login can't be used by Quip",
+        ),
+        (
+            unusable(
+                ExternalProviderId::Codex,
+                "codex.chatgpt_backend",
+                "The Codex provider x points at the ChatGPT backend (chatgpt.com), which only \
+                 Codex may use.",
+            ),
+            "   Codex [subscription] • provider points at the ChatGPT backend",
+        ),
+        // A code this version doesn't know gives its guidance's first
+        // sentence, whole.
+        (
+            unusable(
+                ExternalProviderId::Codex,
+                "codex.newer_reason",
+                "The Codex provider x needs something, which Quip lacks. Fix it.",
+            ),
+            "   Codex [API key] • The Codex provider x needs something, which Quip lacks",
+        ),
+    ];
+    let claude = unusable(
+        ExternalProviderId::Claude,
+        "claude.ant_missing",
+        "Claude Code uses an Anthropic profile (ANTHROPIC_PROFILE), but the `ant` CLI was not \
+         found on PATH. Install it.",
+    );
+    for (codex, row) in rows {
+        with_providers(&mut app, vec![claude.clone(), codex]);
+        if app.login.dialog.is_none() {
+            app.command("/login", &actions);
+        }
+        let dialog = dialog(&app);
+        assert_eq!(dialog[6], " → Claude [account] • ant CLI not found");
+        assert_eq!(dialog[7], row);
+    }
+}
+
+#[test]
+fn sentences_and_variable_names_follow_pis_rules() {
     assert_eq!(
-        first_clause("Codex is signed in with ChatGPT. ChatGPT logins belong to Codex."),
+        first_sentence("Codex is signed in with ChatGPT. ChatGPT logins belong to Codex."),
         "Codex is signed in with ChatGPT"
     );
     assert_eq!(
-        first_clause(
+        first_sentence(
             "Claude Code keeps this API key in its own credential store, which Quip doesn't read."
         ),
-        "Claude Code keeps this API key in its own credential store"
+        "Claude Code keeps this API key in its own credential store, which Quip doesn't read"
     );
     assert_eq!(
-        first_clause("The Codex provider x uses wire_api = chat, which Quip doesn't support."),
-        "The Codex provider x uses wire_api = chat"
+        first_sentence("Quip can't use Codex's configuration: ~/.codex/config.toml. Fix it."),
+        "Quip can't use Codex's configuration: ~/.codex/config.toml"
     );
-    assert_eq!(first_clause("One sentence."), "One sentence");
+    assert_eq!(first_sentence("One sentence."), "One sentence");
+    assert_eq!(
+        problem("codex.chatgpt"),
+        Some("ChatGPT login can't be used by Quip")
+    );
+    assert_eq!(problem("claude.disabled"), None);
     assert!(environment_variable("ANTHROPIC_API_KEY"));
     assert!(environment_variable("A1_B"));
     assert!(!environment_variable("apiKeyHelper"));

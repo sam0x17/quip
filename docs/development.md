@@ -1968,8 +1968,8 @@ issue. `/login` opens Pi 1.8's "Select provider to configure:" selector
 over the chat's providers, with Pi's search, keys and status suffixes:
 `✓ env: ANTHROPIC_API_KEY` for a key from the shell, `✓ configured` for one
 from settings, a helper or a Codex provider, `• not configured`, `• off in
-settings`, or the first clause of the reason Quip can't use it, such as `•
-Codex is signed in with ChatGPT`. When the two providers authenticate
+settings`, or a short reason Quip can't use it, such as `• ChatGPT login
+can't be used by Quip`. When the two providers authenticate
 differently, each row carries Pi's tag: `[API key]`, `[account]` for a
 helper, `ant` profile or Codex auth command, or `[subscription]`. Enter opens
 the provider's panel, Pi's dialog for a provider configured outside it: the
