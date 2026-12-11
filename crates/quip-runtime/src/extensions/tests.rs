@@ -176,6 +176,16 @@ impl Fixture {
             .unwrap();
     }
 
+    /// Waits until the processes the last reap tick closed have stopped.
+    async fn stopped(&mut self) {
+        self.extensions
+            .cleanup
+            .take()
+            .expect("the reap tick closed a process")
+            .await
+            .unwrap();
+    }
+
     fn update(&self, change: impl FnOnce(&mut Settings)) {
         let store = SettingsStore::open(self.directory.path().join("config")).unwrap();
         let snapshot = store.load().unwrap();
@@ -541,7 +551,8 @@ async fn a_project_extension_starts_only_while_a_decision_admits_it() {
     assert_eq!(status.tools, [REPORT]);
 
     // A decision saved elsewhere refuses the next call before dispatch,
-    // drops the tool from the next request and stops the process.
+    // drops the tool from the next request, and the reap tick stops the
+    // process.
     fixture.decide(false);
     let refused = scope
         .call(lease, REPORT, &arguments, &cancellation)
@@ -552,6 +563,9 @@ async fn a_project_extension_starts_only_while_a_decision_admits_it() {
     assert_eq!(fixture.lines("project-calls"), 1);
     assert!(scope.definitions(lease, &cancellation).await.is_empty());
     fixture.extensions.reap();
+    assert!(scope.existing_slot("fake").is_none());
+    fixture.stopped().await;
+    assert!(!alive(pid(&answered)));
     let [status] = &fixture.extensions.status().unwrap()[..] else {
         panic!("expected the project extension's row");
     };
@@ -693,6 +707,15 @@ async fn a_linked_project_extension_starts_from_the_file_it_leads_to() {
 /// The process ID in a report.
 fn pid(report: &str) -> &str {
     report.split_once(" pid=").unwrap().1
+}
+
+/// Whether the process `pid` still runs, or has exited and not been reaped.
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+        .status()
+        .unwrap()
+        .success()
 }
 
 #[tokio::test]
