@@ -797,14 +797,15 @@ Current limits:
   read but closes the connection on actions it cannot read, which the client
   reports with a hint. Run `quip restart` after updating.
 - The daemon lets a connection other than the one that opened an ephemeral
-  chat bind it only while the chat runs a turn. The terminal therefore reads
-  an ephemeral chat's resources, and sends its `/reload`, on the connection
-  that holds the chat, waiting up to 30 seconds, during which it sends that
-  chat nothing else. A wait that runs out closes that connection, which ends
-  the chat unless a turn runs there. Extension commands, including the
-  extension restart of `/reload`, and the `/mcp` manager use connections of
-  their own, so in an ephemeral chat they fail, reporting that the session was
-  not found, unless a turn runs there.
+  chat bind it only while the chat runs a turn. While the terminal sees a turn
+  running there, it reads an ephemeral chat's resources, and sends its
+  `/reload`, on a connection of its own bound to the chat. Otherwise it uses
+  the connection that holds the chat, waiting up to 30 seconds, during which
+  it sends that chat nothing else. A wait that runs out closes that
+  connection, which ends the chat unless a turn runs there. Extension
+  commands, including the extension restart of `/reload`, and the `/mcp`
+  manager use connections of their own, so in an ephemeral chat they fail,
+  reporting that the session was not found, unless a turn runs there.
 - A Pi file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip migration bind-session` while the daemon is
   stopped.
@@ -1054,31 +1055,39 @@ their state.
 
 `/reload` reloads the chat's resources as Pi's does. While a response streams
 it only warns `Wait for the current response to finish before reloading.`, and
-while compaction runs, manual or automatic, `Wait for compaction to finish
-before reloading.` Otherwise it closes the `/mcp` manager and shows `Reloading
-keybindings, extensions, skills, prompts, themes, and context files...` in the
-editor's place, which takes every key but a double Ctrl+C, while the daemon
-reloads the chat's resources and the terminal reads its settings file again
-off the UI thread. The daemon restarts the chat's MCP connections, unless a
-turn runs in the chat, and its extension processes, and lists the chat's
-context files, templates, skills and extensions again. Nothing changes until
-both halves answer. Then, as Pi rebuilds its chat, earlier status, warning and
-error lines leave the transcript, the saved Show thinking choice in
-`/appearance` applies again while the Ctrl+O state stays, and the startup
-listing and the slash menu follow the new resources. A warning says when the
-MCP servers were not restarted because a turn runs, and `Reloaded keybindings,
-extensions, skills, prompts, themes, and context files` follows. The terminal
-then reads the chat's models again and connects its MCP servers again, which
-repeats the warning about servers that need attention. If the daemon refuses
-or does not answer within 30 seconds, the box goes, nothing else changes and
-`Error: Reload failed: <message>` says why. Without an open chat only the
-settings file is read. Leaving the chat ends its reload without a message. A
-persistent chat's reload goes on a connection of its own, so it does not wait
-for a command's receipt, and a slow skill tree does not hold up the terminal's
-other requests. The settings warnings that Pi's reload shows in the place of
-its `models.json` error, for an invalid file and for settings that need a
-daemon restart, need the daemon's live settings, which this build does not
-have yet; an invalid file still appears under `[Resource diagnostics]`.
+while compaction, manual or automatic, or a `/tree` branch summary runs, `Wait
+for compaction to finish before reloading.` These warnings come at once, also
+while a command's receipt is pending, and clear the editor; any other `/reload`
+waits for a pending receipt with the draft kept. Otherwise it closes the `/mcp`
+manager and shows `Reloading keybindings, extensions, skills, prompts, themes,
+and context files...` in the editor's place, which takes every key but a double
+Ctrl+C, while the daemon reloads the chat's resources and the terminal reads
+its settings file again off the UI thread. The daemon restarts the chat's MCP
+connections, unless a turn runs in the chat, and its extension processes, and
+lists the chat's context files, templates, skills and extensions again. Nothing
+changes until both halves answer. Then, as Pi rebuilds its chat, earlier
+status, warning and error lines leave the transcript, a Show thinking choice
+saved in `/appearance` since the terminal last applied one takes effect, while
+a Ctrl+T choice, which Pi saves and this terminal does not, and the Ctrl+O
+state stay, and the startup listing and the slash menu follow the new
+resources. A warning says when the MCP servers were not restarted because a
+turn runs, and `Reloaded keybindings, extensions, skills, prompts, themes, and
+context files` follows. The terminal then reads the chat's models again and
+connects its MCP servers again, which repeats the warning about servers that
+need attention. If the daemon refuses or does not answer within 30 seconds, the
+box goes and `Error: Reload failed: <message>` says why. The extensions have
+restarted anyway, since the listing request restarts them alongside, but the
+transcript, the listing and the slash menu stay as they were, and an inventory
+read still in flight, such as the one after attaching, arrives as usual; after
+a successful reload such a read never replaces the reload's inventory. Without
+an open chat only the settings file is read. Leaving the chat ends its reload
+without a message. A persistent chat's reload goes on a connection of its own,
+so it does not wait for a command's receipt, and a slow skill tree does not
+hold up the terminal's other requests. The settings warnings that Pi's reload
+shows in the place of its `models.json` error, for an invalid file and for
+settings that need a daemon restart, need the daemon's live settings, which
+this build does not have yet; an invalid file still appears under `[Resource
+diagnostics]`.
 
 After a `/settings` save the terminal reads the chat's resources again
 without a status, so the listing and the slash menu follow changed

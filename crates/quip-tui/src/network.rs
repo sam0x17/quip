@@ -854,8 +854,8 @@ impl Worker {
             self.mcp_reloaded(session_id);
             return Ok(());
         }
-        // So do a chat's inventory reads and reloads, except an ephemeral
-        // chat's, which use the worker's connection.
+        // So do a chat's inventory reads and reloads, except an idle
+        // ephemeral chat's, which use the worker's connection.
         if let Action::ReadResources(session_id) = action {
             self.read_resources(session_id).await;
             return Ok(());
