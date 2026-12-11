@@ -446,6 +446,19 @@ chooses that model for activation. A rerun uses the saved model and verifies
 existing files. If the default model directory is absent, setup looks for the
 same pinned model in qwen-pi and can reuse it from its original location.
 
+After the local engine steps, setup lists the external models it found, as
+a chat started in the current directory would find them under `auto`: for
+example "Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings
+env) via llm-gateway.example.com" or "Codex: not configured
+(codex.needs_codex_login)", with the full reason for a configuration Quip
+can't use. In a terminal it asks "Show Claude models in Quip? [Y/n]" and the
+same for Codex. Yes turns `off` into `auto` and keeps `auto` or `on`; no
+turns `auto` or `on` into `off`; any other answer changes nothing. Setup
+never asks for a credential and prints labels only. Without a terminal it
+asks nothing, keeps `[providers]` as saved, and for each provider that is off
+prints the `quip settings set providers.<name>.enabled auto` command that
+shows it. Both providers ship `off` until their live gates pass.
+
 To reduce unified memory use, run `quip settings edit` and set
 `qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
 daemon restarts, oMLX reads the Qwen4 PLE embedding rows from the existing model
