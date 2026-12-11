@@ -325,6 +325,31 @@ impl Pool {
             broken: false,
             reused,
             answered: false,
+            dedicated: false,
+        })
+    }
+
+    /// A general connection of its own for a transfer, whose staged bytes
+    /// the daemon keeps per connection: newly opened, and closed when the
+    /// lease is dropped, so a stopped transfer leaves nothing staged behind.
+    pub async fn dedicated(self: &Arc<Self>) -> Result<Lease, RpcError> {
+        self.binding.check()?;
+        let permit = self
+            .general
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the general connection semaphore is never closed");
+        let client = self.open().await?;
+        self.binding.check()?;
+        Ok(Lease {
+            pool: self.clone(),
+            client: Some(client),
+            _permit: permit,
+            broken: true,
+            reused: false,
+            answered: false,
+            dedicated: true,
         })
     }
 
@@ -439,27 +464,36 @@ pub(crate) struct Lease {
     broken: bool,
     reused: bool,
     answered: bool,
+    /// Closed when dropped, never reused.
+    dedicated: bool,
 }
 
 impl Lease {
+    /// The connection of a [`Pool::dedicated`] lease, for a transfer.
+    pub fn client(&mut self) -> &mut Client {
+        debug_assert!(self.dedicated);
+        self.client.as_mut().expect("a lease holds its connection")
+    }
+
     /// Sends one read. The first read on a reused connection the daemon has
     /// since closed is sent once more on a new connection.
     pub async fn request(&mut self, action: ClientAction) -> Result<ServerResult, RpcError> {
         loop {
             let client = self.client.as_mut().expect("a lease holds its connection");
             self.broken = true;
+            let dedicated = self.dedicated;
             let result =
                 tokio::time::timeout(self.pool.tuning.request, client.request(action.clone()))
                     .await;
             let error = match result {
                 Err(_) => return Err(daemon_timeout()),
                 Ok(Ok(result)) => {
-                    self.broken = false;
+                    self.broken = dedicated;
                     self.answered = true;
                     return Ok(result);
                 }
                 Ok(Err(RuntimeError::Remote(error))) => {
-                    self.broken = false;
+                    self.broken = dedicated;
                     self.answered = true;
                     return Err(error.into());
                 }
@@ -601,6 +635,35 @@ mod tests {
         fixture.daemon.silent.store(false, Ordering::SeqCst);
         drop(pool.general().await.unwrap());
         assert_eq!(pool.opened(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_dedicated_connection_is_new_and_closes_when_its_lease_ends() {
+        let fixture = fixture();
+        let pool = saved_pool(&fixture).await;
+        drop(pool.general().await.unwrap());
+        assert_eq!(pool.opened(), 1);
+        let mut dedicated = pool.dedicated().await.unwrap();
+        assert_eq!(pool.opened(), 2, "an idle connection is not taken");
+        assert!(matches!(
+            dedicated.request(ClientAction::Status).await.unwrap(),
+            ServerResult::Status { .. }
+        ));
+        // It holds one of the two general places while it lasts.
+        let other = pool.general().await.unwrap();
+        let third = tokio::time::timeout(Duration::from_millis(50), pool.general());
+        assert!(third.await.is_err());
+        drop(other);
+        drop(dedicated);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while fixture.daemon.closed.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the dedicated connection closes");
+        drop(pool.general().await.unwrap());
+        assert_eq!(pool.opened(), 2, "the shared connection is reused");
     }
 
     #[tokio::test]

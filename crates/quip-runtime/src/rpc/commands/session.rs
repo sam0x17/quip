@@ -13,6 +13,7 @@
 use super::{
     Answer, Data, Expected, Receipt, fields,
     read::{stored_text, text_of},
+    transfers,
 };
 use crate::{
     Client,
@@ -24,6 +25,7 @@ use crate::{
         requests::Ticket,
         unexpected,
     },
+    transfer_client,
 };
 use quip_types::{
     BranchId, ClientAction, Command, CommandOutcome, CommandRequest, CommandResult, Message,
@@ -131,8 +133,9 @@ struct SwitchSession {
     session_id: Option<String>,
 }
 
-/// `switch_session`: binds the chat a `sessionPath` or `sessionId` names by
-/// ID.
+/// `switch_session`: a chat ID binds that chat; any other `sessionPath` is a
+/// file, imported first. Importing the same file again finds the chat the
+/// first import created.
 pub(super) async fn switch_session(
     shared: &Arc<Shared>,
     ticket: &Ticket,
@@ -149,9 +152,20 @@ pub(super) async fn switch_session(
         (None, Some(path)) if path.trim().is_empty() => {
             return Err(RpcError::invalid_request("sessionPath cannot be empty"));
         }
-        (None, Some(path)) => Some(path.parse::<SessionId>().map_err(|_| {
-            RpcError::invalid_request(format!("sessionPath {path:?} is not a chat ID"))
-        })?),
+        (None, Some(path)) => match path.parse::<SessionId>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let file = shared
+                    .context
+                    .cwd
+                    .join(transfer_client::normalize_path(&path));
+                let (mut control, daemon_pid) = connect(shared).await?;
+                let (id, applied) = transfers::import(shared, ticket, &mut control, &file).await?;
+                let mut data = serde_json::Map::new();
+                data.insert("imported".into(), applied.into());
+                return bind(shared, control, daemon_pid, Target::Existing(id), data).await;
+            }
+        },
         (None, None) => None,
     };
     let Some(id) = chosen else {

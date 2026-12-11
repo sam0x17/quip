@@ -284,6 +284,130 @@ async fn new_switched_forked_and_cloned_chats_are_bound_after_a_resync() {
 }
 
 #[tokio::test]
+async fn switch_session_imports_a_file_once_and_binds_its_chat() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let session = chat_with_history(&fixture, &listener, &mut client).await;
+    let mut host = bound_to(&fixture, session.id).await;
+
+    // Relative paths start in the working directory, and a JSONL export
+    // creates its directory.
+    let response = call(
+        &mut host,
+        json!({"id": "jsonl", "type": "export_jsonl", "outputPath": "exports/chat.jsonl"}),
+    )
+    .await;
+    let exported = fixture.cwd.join("exports/chat.jsonl");
+    assert_eq!(data(&response)["path"], exported.to_str().unwrap());
+    assert!(fs::metadata(&exported).unwrap().len() > 0);
+    let response = call(&mut host, json!({"id": "html", "type": "export_html"})).await;
+    let page = fixture
+        .cwd
+        .join(format!("quip-session-{}.html", session.id));
+    assert_eq!(data(&response)["path"], page.to_str().unwrap());
+    assert!(fs::read_to_string(&page).unwrap().contains("Say hello"));
+
+    let (response, before) = host
+        .call_among_events(json!({
+            "id": "import", "type": "switch_session", "sessionPath": "exports/chat.jsonl"
+        }))
+        .await;
+    let imported = rebound(&response, &before, false);
+    assert_ne!(imported, session.id);
+    assert_eq!(data(&response)["imported"], true);
+    assert_eq!(state(&mut host).await, (imported, 2));
+
+    call(
+        &mut host,
+        json!({"id": "back", "type": "switch_session", "sessionPath": session.id.to_string()}),
+    )
+    .await;
+    // The same file again binds the chat its first import created.
+    let (response, before) = host
+        .call_among_events(json!({
+            "id": "again", "type": "switch_session", "sessionPath": exported.to_str().unwrap()
+        }))
+        .await;
+    assert_eq!(rebound(&response, &before, false), imported);
+    assert_eq!(data(&response)["imported"], false);
+
+    let response = call(
+        &mut host,
+        json!({"id": "missing", "type": "switch_session", "sessionPath": "absent.jsonl"}),
+    )
+    .await;
+    let message = failure(&response, "invalid_request");
+    assert!(message.starts_with("File not found: "), "{message}");
+    assert_eq!(state(&mut host).await, (imported, 2));
+    host.close().await;
+    daemon.stop().await;
+}
+
+/// Whether the daemon still holds an ephemeral chat, which it tells a
+/// connection not bound to it apart from a chat it never had.
+async fn held(client: &mut Client, session_id: SessionId) -> bool {
+    match bounded(client.request(ClientAction::GetChatModels { session_id })).await {
+        Err(RuntimeError::Remote(error)) => error.message.contains("bind the ephemeral session"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_ephemeral_chat_is_renamed_but_never_forked_cloned_or_exported() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let options = fixture.options(
+        RpcSelection::New { ephemeral: true },
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (mut host, ready) = fixture.rpc(options, 1024 * 1024).await;
+    let first: SessionId = ready["session"]["id"].as_str().unwrap().parse().unwrap();
+
+    let (response, before) = host
+        .call_among_events(json!({"id": "name", "type": "set_session_name", "name": "scratch"}))
+        .await;
+    assert_eq!(data(&response), &json!({}));
+    assert!(
+        before
+            .iter()
+            .any(|record| record["type"] == "session_info_changed" && record["name"] == "scratch"),
+        "{before:?}"
+    );
+    for command in [
+        json!({"id": "fork", "type": "fork", "entryId": NodeId::new().to_string()}),
+        json!({"id": "clone", "type": "clone"}),
+        json!({"id": "html", "type": "export_html"}),
+        json!({"id": "jsonl", "type": "export_jsonl", "outputPath": "chat.jsonl"}),
+    ] {
+        let response = call(&mut host, command).await;
+        failure(&response, "unsupported");
+    }
+    assert!(fs::read_dir(&fixture.cwd).unwrap().next().is_none());
+
+    // A new chat is ephemeral too, and the last one ends with its
+    // connections.
+    let (response, before) = host
+        .call_among_events(json!({"id": "new", "type": "new_session"}))
+        .await;
+    let second = rebound(&response, &before, true);
+
+    assert_ne!(second, first);
+    assert!(held(&mut client, second).await);
+    bounded(async {
+        while held(&mut client, first).await {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(state(&mut host).await, (second, 0));
+    host.close().await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn model_commands_change_the_chat_with_the_revision_rule() {
     let (_listener, endpoint) = listener().await;
     let fixture = Fixture::new();

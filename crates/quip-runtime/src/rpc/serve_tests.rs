@@ -12,8 +12,8 @@ use quip_types::{
     TextBlobKind,
 };
 use serde_json::json;
-use std::sync::atomic::Ordering;
-use tokio::io::{AsyncWriteExt, DuplexStream};
+use std::{collections::HashMap, sync::atomic::Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, DuplexStream};
 
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -172,4 +172,78 @@ async fn whole_stored_text_is_not_read_past_what_a_record_can_hold() {
         assert_eq!(error.code, RpcErrorCode::TooLarge, "{command}: {error:?}");
     }
     assert_eq!(fixture.daemon.blob_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancelling_an_export_removes_its_partial_file_and_closes_its_connection() {
+    let fixture = fixture();
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    let (mut stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (_signals, receiver) = mpsc::channel(1);
+    let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("chat.jsonl");
+    let export = json!({"id": "export", "type": "export_jsonl", "outputPath": destination});
+    stdin
+        .write_all(format!("{export}\n").as_bytes())
+        .await
+        .unwrap();
+    // The first chunk arrives and the second never does.
+    let partial = tokio::time::timeout(LIMIT, async {
+        loop {
+            let entries: Vec<_> = std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            if fixture.daemon.export_reads.load(Ordering::SeqCst) == 2 && entries.len() == 1 {
+                break entries[0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the export must stall on its second chunk");
+    assert!(
+        partial.to_string_lossy().ends_with(".part"),
+        "{}",
+        partial.display()
+    );
+    assert!(std::fs::metadata(&partial).unwrap().len() > 0);
+    let closed = fixture.daemon.closed.load(Ordering::SeqCst);
+    stdin
+        .write_all(b"{\"id\":\"stop\",\"type\":\"cancel\",\"targetId\":\"export\"}\n")
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut answers = HashMap::new();
+    while answers.len() < 2 {
+        let line = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let record: Value = serde_json::from_str(&line).unwrap();
+        if let Some(id) = record["id"].as_str() {
+            answers.insert(id.to_owned(), record);
+        }
+    }
+    assert_eq!(answers["stop"]["data"], json!({"state": "cancelled"}));
+    assert_eq!(
+        answers["export"]["code"], "cancelled",
+        "{}",
+        answers["export"]
+    );
+    let left: Vec<_> = std::fs::read_dir(directory.path()).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    // The export's own connection closed, which discards what the daemon
+    // staged.
+    tokio::time::timeout(LIMIT, async {
+        while fixture.daemon.closed.load(Ordering::SeqCst) == closed {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the export's connection must close");
+    serving.abort();
 }

@@ -1,14 +1,15 @@
 //! A fake daemon for the RPC's unit tests. It answers `Status`, the replay
 //! of an ephemeral chat's creation, the chat's state the event stream reads
-//! when it binds and `WaitEvents` from a list of events, refuses anything
-//! else as not found, and counts connections and requests.
+//! when it binds, `WaitEvents` from a list of events and an export that
+//! sends its first chunk and never the second, refuses anything else as not
+//! found, and counts connections and requests.
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
     Branch, BranchId, ChatModelPreferences, ChatModelState, ClientAction, ClientRequest, Command,
     CommandOutcome, CommandResult, ConversationNode, DisplayProfile, ErrorCode, EventWait,
-    JournalEvent, PROTOCOL_VERSION, ProtocolError, ServerResponse, ServerResult, Session,
-    SessionId,
+    JournalEvent, PROTOCOL_VERSION, ProtocolError, SESSION_TRANSFER_CHUNK_BYTES, ServerResponse,
+    ServerResult, Session, SessionId, SessionTransferAction, SessionTransferResult,
 };
 use std::{
     collections::VecDeque,
@@ -17,7 +18,10 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
-use tokio::{io::BufReader, net::UnixListener};
+use tokio::{
+    io::BufReader,
+    net::{UnixListener, UnixStream},
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct FakeDaemon {
@@ -46,6 +50,8 @@ pub(crate) struct FakeDaemon {
     pub waits: Arc<Mutex<Vec<(u32, usize)>>>,
     /// While set, `WaitEvents` fails as a daemon of another protocol does.
     pub incompatible: Arc<AtomicBool>,
+    /// Export chunks read, the first of which the daemon answers.
+    pub export_reads: Arc<AtomicUsize>,
 }
 
 pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
@@ -185,6 +191,32 @@ impl FakeDaemon {
                     timed_out: false,
                 })))
             }
+            ClientAction::SessionTransfer(action) => match *action {
+                SessionTransferAction::Export { .. } => Ok(ServerResult::SessionTransfer(
+                    Box::new(SessionTransferResult::Exported {
+                        length: 2 * SESSION_TRANSFER_CHUNK_BYTES as u64,
+                        sha256: "0".repeat(64),
+                    }),
+                )),
+                SessionTransferAction::Read { offset, length } => {
+                    if self.export_reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    let bytes = vec![b'x'; length as usize];
+                    Ok(ServerResult::SessionTransfer(Box::new(
+                        SessionTransferResult::Data {
+                            offset,
+                            base64: base64::Engine::encode(
+                                &base64::engine::general_purpose::STANDARD,
+                                bytes,
+                            ),
+                        },
+                    )))
+                }
+                _ => Ok(ServerResult::SessionTransfer(Box::new(
+                    SessionTransferResult::Closed,
+                ))),
+            },
             ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
             ClientAction::GetGoalCard { .. } => Ok(ServerResult::GoalCard(None)),
             ClientAction::GetChatModels { session_id } => {
@@ -228,10 +260,16 @@ impl FakeDaemon {
                             std::future::pending::<()>().await;
                         }
                         let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
+                        // A client that hangs up while waiting for an answer
+                        // closes the connection, as the daemon notices.
+                        let result = tokio::select! {
+                            result = daemon.answer(request.action) => result,
+                            () = hung_up(stream.get_ref()) => break,
+                        };
                         let response = ServerResponse {
                             version: PROTOCOL_VERSION,
                             request_id: request.request_id,
-                            result: daemon.answer(request.action).await,
+                            result,
                         };
                         if framing::write_frame(stream.get_mut(), &response)
                             .await
@@ -244,6 +282,21 @@ impl FakeDaemon {
                 });
             }
         });
+    }
+}
+
+/// Resolves when the client closes `stream`. Clients send nothing while
+/// they wait for an answer, so any byte read here is the end.
+async fn hung_up(stream: &UnixStream) {
+    let mut byte = [0_u8; 1];
+    loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        match stream.try_read(&mut byte) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            _ => return,
+        }
     }
 }
 

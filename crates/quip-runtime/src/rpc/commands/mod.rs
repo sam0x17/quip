@@ -6,6 +6,7 @@ mod events;
 mod models;
 mod read;
 mod session;
+mod transfers;
 
 use super::{
     Shared,
@@ -95,6 +96,7 @@ pub(crate) fn lane(command: &str) -> Option<Lane> {
         | "set_thinking_level"
         | "cycle_thinking_level"
         | "set_context_tokens" => Lane::Mutation,
+        "export_html" | "export_jsonl" => Lane::Job,
         _ => return None,
     })
 }
@@ -122,6 +124,11 @@ pub(crate) async fn run(
             return models::cycle_thinking_level(shared, ticket, record).await;
         }
         "set_context_tokens" => return models::set_context_tokens(shared, ticket, record).await,
+        "export_html" | "export_jsonl" => {
+            return transfers::export(shared, command, record)
+                .await
+                .map(Answer::from);
+        }
         _ => read(shared, command, record).await?,
     };
     Ok(data.into())
