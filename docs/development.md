@@ -818,10 +818,14 @@ every chat are not read yet; once they are, a tool they turn off is refused as
 `settings`, unless the chat's own selection already leaves it out. The text
 names `tools.default` instead when that key alone leaves the tool out, and
 `tools.default and tools.exclude` when both do, so changing the keys it names
-is enough to turn the tool back on. If a chat's ancestry cannot be read, because the journal lists a missing
-parent or more than 17 levels, the turn is blocked with that reason; any
-other journal error while reading the selection before a call stops the turn
-and leaves the call prepared, to be decided again when the turn resumes.
+is enough to turn the tool back on.
+
+If a chat's ancestry cannot be read, because the journal lists a missing
+parent or more than 17 levels, or a selection saved in it cannot be decoded,
+the turn is blocked with that reason, before the next model request or with
+the call still prepared; any other journal error while reading the selection
+before a call stops the turn and leaves the call prepared, to be decided again
+when the turn resumes.
 
 The first saved selection advances the journal to schema 18, the tool
 selection step, taking any earlier step it lacks on the way, and saves a

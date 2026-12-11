@@ -800,10 +800,9 @@ async fn a_failed_selection_read_at_dispatch_leaves_the_call_prepared() {
     )])
     .await;
     let fixture = Fixture::new(server.endpoint.clone());
-    fixture
-        .journal
-        .fail_chain_while_prepared
-        .store(true, Ordering::SeqCst);
+    *fixture.journal.chain_failure.lock().unwrap() = Some((true, || {
+        quip_store::StoreError::Busy("the journal is busy for this test".into())
+    }));
     let error = tokio::time::timeout(
         Duration::from_secs(10),
         fixture
@@ -834,6 +833,76 @@ async fn a_failed_selection_read_at_dispatch_leaves_the_call_prepared() {
             .session_has_unknown_tool_effects(fixture.run.session_id)
             .unwrap()
     );
+}
+
+/// The errors a selection read gives when reading again cannot help: an
+/// ancestry with a missing chat or more levels than allowed, and a saved
+/// selection this build cannot decode, here one a later build wrote with a
+/// field this one does not know.
+fn unreadable_selections() -> [fn() -> quip_store::StoreError; 3] {
+    [
+        || quip_store::StoreError::NotFound {
+            kind: "session",
+            id: "the parent".into(),
+        },
+        || quip_store::StoreError::Corrupt("chats nest more than 17 levels deep".into()),
+        || {
+            serde_json::from_str::<ToolFlags>(r#"{"later": true}"#)
+                .unwrap_err()
+                .into()
+        },
+    ]
+}
+
+/// A selection that cannot be read at the loop top blocks the run with the
+/// reason before any request, rather than failing every turn of the chat
+/// tree with a journal error.
+#[tokio::test]
+async fn an_unreadable_selection_blocks_the_run_before_any_request() {
+    for error in unreadable_selections() {
+        let server = FakeServer::start(Vec::new()).await;
+        let fixture = Fixture::new(server.endpoint.clone());
+        *fixture.journal.chain_failure.lock().unwrap() = Some((false, error));
+        let reason = format!("cannot read this chat's tool selection: {}", error());
+        assert_eq!(
+            run(&fixture).await,
+            TurnOutcome::Blocked {
+                reason: reason.clone()
+            }
+        );
+        assert!(server.finish().await.is_empty(), "{reason}");
+        let saved = fixture.saved_run();
+        assert_eq!(saved.state, RunState::Blocked, "{reason}");
+        assert!(fixture.tools().is_empty(), "{reason}");
+    }
+}
+
+/// A selection that cannot be read as a call is decided blocks the run
+/// with the reason; the call stays prepared and never starts.
+#[tokio::test]
+async fn an_unreadable_selection_at_dispatch_blocks_the_run_and_leaves_the_call_prepared() {
+    for error in unreadable_selections() {
+        let server = FakeServer::start(vec![tool_reply(
+            "write-1",
+            "write",
+            json!({"path": "note.txt", "content": "written"}),
+        )])
+        .await;
+        let fixture = Fixture::new(server.endpoint.clone());
+        *fixture.journal.chain_failure.lock().unwrap() = Some((true, error));
+        let reason = format!("cannot read this chat's tool selection: {}", error());
+        assert_eq!(
+            run(&fixture).await,
+            TurnOutcome::Blocked {
+                reason: reason.clone()
+            }
+        );
+        server.finish().await;
+        let [tool] = <[ToolInvocation; 1]>::try_from(fixture.tools()).unwrap();
+        assert_eq!(tool.state, ToolState::Prepared, "{reason}");
+        assert_eq!(fixture.journal.starts.load(Ordering::SeqCst), 0);
+        assert!(!fixture.root.path().join("note.txt").exists());
+    }
 }
 
 /// The tools a selection calls built-in are the native tools.

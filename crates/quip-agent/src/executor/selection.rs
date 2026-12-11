@@ -16,8 +16,10 @@ pub(super) type Scope = (Option<AgentPermissions>, ToolFilter);
 impl Executor {
     /// The saved tool flags of `session` and of each of its ancestors, the
     /// session first. An ancestry the journal cannot walk, deeper than it
-    /// allows or with a missing chat, is an invariant error that blocks the
-    /// run with its reason; any other error is the journal's.
+    /// allows or with a missing chat, or a saved selection it cannot
+    /// decode, is an invariant error that blocks the run with its reason:
+    /// reading again would fail the same way, for this chat and for every
+    /// chat below the one at fault. Any other error is the journal's.
     pub(super) async fn tool_flag_chain(
         &self,
         session: SessionId,
@@ -26,9 +28,11 @@ impl Executor {
             .tool_flag_chain(session)
             .await
             .map_err(|error| match error {
-                StoreError::Corrupt(_) | StoreError::NotFound { .. } => ExecutorError::Invariant(
-                    format!("cannot read this chat's tool selection: {error}"),
-                ),
+                StoreError::Corrupt(_)
+                | StoreError::NotFound { .. }
+                | StoreError::Serialization(_) => ExecutorError::Invariant(format!(
+                    "cannot read this chat's tool selection: {error}"
+                )),
                 error => ExecutorError::Journal(error),
             })
     }

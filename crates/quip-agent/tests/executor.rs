@@ -72,14 +72,18 @@ struct MemoryJournal {
     /// Each runs once on the store, in order, just after the first later
     /// command its test matches commits.
     after_command: Mutex<std::collections::VecDeque<CommandHook>>,
-    /// Reading a tool flag chain fails while some tool invocation is
-    /// prepared and not yet started.
-    fail_chain_while_prepared: AtomicBool,
+    /// Reading a tool flag chain fails with this error: always, or with
+    /// `true`, only while some tool invocation is prepared and not yet
+    /// started.
+    chain_failure: Mutex<Option<ChainFailure>>,
     /// How many tool starts committed.
     starts: AtomicUsize,
 }
 
 type StoreHook = Box<dyn FnOnce(&mut Store, RunLease) + Send>;
+/// Whether a tool flag chain read fails only while a call is prepared, and
+/// the error it fails with.
+type ChainFailure = (bool, fn() -> quip_store::StoreError);
 /// Runs once on the store after a command its test matches commits.
 type CommandHook = (fn(&Command) -> bool, Box<dyn FnOnce(&mut Store) + Send>);
 
@@ -276,16 +280,17 @@ impl Journal for MemoryJournal {
     fn tool_flag_chain(&self, id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
         Box::pin(async move {
             let store = self.store.lock().unwrap();
-            if self.fail_chain_while_prepared.load(Ordering::SeqCst)
-                && let Some(run) = store.active_run(id)?
-                && store
-                    .list_run_tools(run.id, None, 100)?
-                    .iter()
-                    .any(|tool| tool.state == ToolState::Prepared)
-            {
-                return Err(quip_store::StoreError::Busy(
-                    "the journal is busy for this test".into(),
-                ));
+            if let Some((while_prepared, error)) = *self.chain_failure.lock().unwrap() {
+                let prepared = match store.active_run(id)? {
+                    Some(run) => store
+                        .list_run_tools(run.id, None, 100)?
+                        .iter()
+                        .any(|tool| tool.state == ToolState::Prepared),
+                    None => false,
+                };
+                if prepared || !while_prepared {
+                    return Err(error());
+                }
             }
             store.tool_flag_chain(id)
         })
@@ -498,7 +503,7 @@ impl Fixture {
             cancel_after_start: Mutex::new(None),
             before_retry_schedule: Mutex::new(None),
             after_command: Mutex::new(Default::default()),
-            fail_chain_while_prepared: AtomicBool::new(false),
+            chain_failure: Mutex::new(None),
             starts: AtomicUsize::new(0),
         });
         let executor = Executor {
