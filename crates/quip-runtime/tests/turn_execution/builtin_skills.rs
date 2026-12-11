@@ -11,6 +11,13 @@ fn mode(path: &std::path::Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o7777
 }
 
+/// The embedded text of the skill these tests follow.
+fn markdown() -> &'static str {
+    quip_tools::skills::BuiltinSkill::named(NAME)
+        .unwrap()
+        .markdown
+}
+
 /// The system text of the first request of a turn in a chat whose captured
 /// HOME is empty, so only built-in skills can be offered.
 async fn first_request_system(fixture: &Fixture, builtin: bool) -> String {
@@ -72,10 +79,7 @@ async fn the_daemon_writes_the_built_in_skill_at_start_and_offers_it() {
     let system = first_request_system(&fixture, true).await;
     let root = quip_tools::skills::builtin_root(&fixture.paths.state);
     let file = root.join(NAME).join("SKILL.md");
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        quip_tools::skills::BUILTIN_SKILLS[0].markdown
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), markdown());
     assert_eq!(mode(&file), 0o644);
     for directory in [
         fixture.paths.state.join("skills"),
@@ -170,10 +174,7 @@ async fn saving_the_built_in_skills_on_offers_them_at_the_next_turn() {
     let file = quip_tools::skills::builtin_root(&fixture.paths.state)
         .join(NAME)
         .join("SKILL.md");
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        quip_tools::skills::BUILTIN_SKILLS[0].markdown
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), markdown());
     assert_eq!(mode(&file), 0o644);
 
     saved.skills.builtin = false;
