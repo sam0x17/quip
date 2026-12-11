@@ -56,6 +56,24 @@ match the backend's rendered chat template. Without it, context sizing uses a
 conservative estimate. Tokenization can load model weights and shares inference
 admission with generation and compaction.
 
+The estimate charges messages `bytes + ceil(bytes / 8)` tokens, the most a
+byte-level tokenizer can produce. The system prompt and tool schemas are
+English prose and JSON, which Qwen's tokenizer encodes at 3.5 to 5 bytes a
+token, so they are charged two tokens per five bytes and one per ASCII digit.
+Measured with the Qwen4 tokenizer, Quip's prompt and native tools take about
+3,200 tokens, and the 13 Lightpanda browser tools about 4,000 more. The
+estimate charges about 4,700 and 6,300, half again as much; the byte bound
+charged 30,800 for both together, more than the 24,576-token compaction
+trigger of the shipped 32,768-token context. With a tokenizer, Quip counts the
+system prompt and tools exactly when a compaction needs them or when the
+estimate leaves no room, and keeps the count for that prompt, tool set, model
+and reasoning setting. A turn whose system prompt and tools leave no room for
+a summary below the compaction trigger stops before calling the model. The
+message names the context that would hold them, the browser's share when its
+tools are loaded, and the tokenizer setting when the costs are estimates. Pi
+counts from the last usage the model reported, estimates four characters per
+token after it, and does not check tool schemas against the window.
+
 Tokenizer routes accept only text. When images are in context, Quip counts the
 request with its image parts removed and adds an estimate for each image. Each
 image is charged the Qwen4 vision tokens for the width and height in its stored
@@ -1277,7 +1295,7 @@ read-only import refuses turns as the original does.
  "source":{"agent":"claude_code","session_id":"…","file":"….jsonl","status":"new",
            "turns":12,"entries":40,"materialized_from_turn":1,"sidecars":2},
  "cwd":{"path":"/…","source":"recorded_match","recorded":"/…","folder_trusted":false},
- "fit":{"budget_tokens":60620,"estimated_tokens":18311,"counter":"quip_conservative",
+ "fit":{"budget_tokens":63120,"estimated_tokens":18311,"counter":"quip_conservative",
         "outcome":{"kind":"verbatim"}},
  "read_only":false,"findings":{"info":3,"lossy":0,"structural":0},"redactions":1,
  "notices":["…"],"resume":["quip","--session","…"]}
@@ -1591,8 +1609,9 @@ numbers and counts match the source's requests. A destination's budget is
 below 8,192 usable tokens. A local chat's default
 capacity is its compaction trigger under its context ceiling, its fixed prompt
 and tool costs, and 8,000 tokens for the first turn: a 184,320-token ceiling
-gives a 138,240-token trigger and, with 9,000 tokens of overhead, a budget of
-60,620. The planner (`interchange::plan`) keeps the newest turn at the best
+gives a 138,240-token trigger and, with 4,000 tokens of overhead, a budget of
+63,120. The shipped 32,768-token context has a 24,576-token trigger and about
+12,500 usable tokens. The planner (`interchange::plan`) keeps the newest turn at the best
 tier that fits beside a summary reservation of `clamp(budget / 5, 2,000,
 24,000)`, squeezing the summary when only the bare request fits and clipping
 the request (over budget) when it does not fit beside 2,000 tokens. The room
@@ -2458,10 +2477,12 @@ Each chat uses the daemon's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
 smallest size whose compaction trigger holds the base and custom prompts, the
-native and coordinated-agent tool schemas, and the output reserve. Project
+native and coordinated-agent tool schemas, and room for a summary. Project
 instructions, skills, browser and MCP tools add to that cost per chat. When a
 chosen ceiling cannot hold them, the turn stops before calling the model, and
 `/compact` fails before summarizing. Both name the smallest ceiling that fits.
+When the daemon's own context cannot hold them, the turn stops the same way
+and names the context to configure.
 Choose it in `/model`, then use `/run-resume`. The last position, max, follows
 the daemon ceiling when it changes. A smaller ceiling starts automatic
 compaction sooner in that chat and also bounds `/compact`. If the daemon's

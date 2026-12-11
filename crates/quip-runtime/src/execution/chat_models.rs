@@ -277,15 +277,15 @@ impl ContextChoices {
 }
 
 /// Powers of two from the smallest usable ceiling below `limit`, then `limit`.
-/// A ceiling is usable when the fixed request cost and the compaction policy's
-/// output reserve fit inside it.
+/// A ceiling is usable when it [holds](CompactionPolicy::holds_fixed) the
+/// fixed request cost, as a turn requires before its request.
 pub(crate) fn context_choices(limit: u64, fixed_tokens: u64, max_output_tokens: u64) -> Vec<u64> {
     let mut choices: Vec<u64> =
         std::iter::successors(Some(MINIMUM_CONTEXT_CHOICE), |tokens| tokens.checked_mul(2))
             .take_while(|tokens| *tokens < limit)
             .filter(|tokens| {
                 CompactionPolicy::for_capacity(*tokens, max_output_tokens)
-                    .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
+                    .is_ok_and(|policy| policy.holds_fixed(fixed_tokens))
             })
             .collect();
     choices.push(limit);
@@ -608,12 +608,19 @@ mod tests {
     #[test]
     fn context_choices_start_at_the_usable_floor_and_end_at_the_limit() {
         assert_eq!(
-            context_choices(1_048_576, 10_000, 32_768),
+            context_choices(1_048_576, 8_000, 32_768),
             [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
+        );
+        // A ceiling must hold the fixed cost beside a summary: 10,000 tokens
+        // fit 16K's 12,288-token trigger alone, but not with its 4,252
+        // tokens of summary room.
+        assert_eq!(
+            context_choices(1_048_576, 10_000, 32_768),
+            [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
         );
         // A limit that is not a power of two is still offered, as automatic sizing.
         assert_eq!(
-            context_choices(200_000, 10_000, 32_768),
+            context_choices(200_000, 8_000, 32_768),
             [16_384, 32_768, 65_536, 131_072, 200_000]
         );
         // 8K is never offered, even when the fixed cost would fit.
@@ -798,6 +805,31 @@ mod tests {
         );
     }
 
+    /// At the shipped 32,768-token Linux context the byte estimate of the
+    /// prompt and tools left 5,305 usable tokens, so `quip session import`
+    /// refused every transcript. Imports are fitted with the estimate a turn
+    /// uses.
+    #[test]
+    fn imports_fit_a_32k_chat() {
+        let llama = ExecutionConfig::llama_with_endpoint(
+            quip_models::EndpointConfig::new("http://127.0.0.1:1/v1").unwrap(),
+            "qwen4-standard",
+            std::env::current_exe().unwrap(),
+            32_768,
+            1_024,
+        )
+        .unwrap();
+        let capacity = llama.import_destination(None).target().capacity;
+        assert_eq!(capacity.limit_tokens, 24_576);
+        assert_eq!(
+            capacity.overhead_tokens,
+            llama.fixed_context_estimate(&NativeTools::new(), "")
+        );
+        let usable = capacity.usable_tokens();
+        assert!(usable >= quip_types::MIN_USABLE_TOKENS, "{usable}");
+        assert!(usable > 11_000, "{usable}");
+    }
+
     #[test]
     fn the_native_prompt_and_tools_fit_the_smallest_choice() {
         let config = ExecutionConfig::qwen(
@@ -831,8 +863,9 @@ mod tests {
             fixed > native + coordinated,
             "every persistent chat carries both tool sets: {fixed}"
         );
-        // Quip's prompt and tools are about 10K tokens: 8K is never usable.
-        assert!((8_192..12_288).contains(&fixed), "{fixed}");
+        // Measured with the Qwen4 tokenizer, Quip's prompt and these tools
+        // take about 3,200 tokens; the estimate charges about half again.
+        assert!((4_000..6_000).contains(&fixed), "{fixed}");
         let choices = ContextChoices::new(&config, &NativeTools::new(), "");
         assert_eq!(choices.choices.first(), Some(&MINIMUM_CONTEXT_CHOICE));
         assert_eq!(choices.choices.last(), Some(&1_048_576));

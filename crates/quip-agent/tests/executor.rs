@@ -51,6 +51,9 @@ mod image_execution;
 #[path = "executor_retry/mod.rs"]
 mod retry_execution;
 
+#[path = "executor_budget/mod.rs"]
+mod budget_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -492,6 +495,7 @@ impl Fixture {
             coordinated: None,
             retry_policy: None,
             retry_clock: None,
+            fixed_counts: Default::default(),
         };
         Self {
             root,
@@ -1576,9 +1580,10 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
 async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
-    // About 18K estimated tokens of instructions: more than a 16K ceiling
-    // leaves before compaction, and compaction cannot remove them.
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(667);
+    // About 11K estimated tokens of instructions and tools: more than a 16K
+    // ceiling leaves for them and a summary before compaction, and
+    // compaction cannot remove them.
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_000);
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(16_384),
@@ -1600,9 +1605,11 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
         "{reason}"
     );
     assert!(
-        reason.ends_with("choose 32768 tokens or more in /model"),
+        reason.contains("choose 32768 tokens or more in /model"),
         "{reason}"
     );
+    // The endpoint has no tokenizer, so the costs are estimates.
+    assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
     assert_eq!(fixture.saved_run().state, RunState::Blocked);
     assert!(
         fixture

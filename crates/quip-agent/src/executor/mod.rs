@@ -3,6 +3,7 @@
 
 mod browser;
 mod coordinated;
+mod fixed;
 mod hold;
 mod journal;
 mod mail;
@@ -25,6 +26,8 @@ pub use coordinated::{
     CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, MAIL_READ_LIMIT,
     NOT_RUN, coordinated_tool_definitions,
 };
+pub use fixed::FixedPromptCounts;
+use fixed::{FixedCount, FixedPrompt};
 pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 use model::{Compacted, has_partial, is_capacity};
@@ -251,6 +254,8 @@ pub struct Executor {
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
+    /// The engine's counts of fixed prompts, shared by the daemon's runs.
+    pub fixed_counts: FixedPromptCounts,
 }
 
 pub struct LoadedContext {
@@ -812,14 +817,53 @@ impl Executor {
                 // request are computed from the context.
                 self.tell(lease, &mut loaded, &mut notice, prepared_permissions)
                     .await?;
-                let costs = context_costs(
+                let mut options = self.request_options.clone();
+                if let Some(route) = &route {
+                    options.reasoning = route.reasoning;
+                }
+                options.max_output_tokens =
+                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                let mut costs = context_costs(
                     &loaded.projection,
                     &self.blobs,
                     provider.profile().image_tokens,
                     &mut image_sizes,
                 );
+                let fixed = FixedPrompt::new(provider, &loaded.projection.system, &options);
+                let mut counted = false;
+                if let Some(tokens) = self.fixed_counts.get(&fixed) {
+                    costs.fixed = costs.fixed.with_counted_prompt(tokens);
+                    counted = true;
+                } else if policy.ceiling_shortfall(self.policy, costs.fixed).is_some() {
+                    // The estimate leaves no room for a summary. Where the
+                    // engine counts tokens, count before refusing the chat.
+                    match self.count_fixed(provider, &fixed, signals).await {
+                        FixedCount::Counted(tokens) => {
+                            costs.fixed = costs.fixed.with_counted_prompt(tokens);
+                            counted = true;
+                        }
+                        FixedCount::Unavailable => {}
+                        FixedCount::Cancelled => {
+                            drop(permit);
+                            return self
+                                .pause(lease, "turn cancelled during token counting")
+                                .await;
+                        }
+                        FixedCount::Revoked => {
+                            return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
+                        }
+                    }
+                }
+                // Before any request or compaction: compaction never removes
+                // these costs, so a chat they leave no room in cannot run.
                 if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
                     drop(permit);
+                    let reason = self.fixed_shortfall_reason(
+                        reason,
+                        &loaded.projection.system,
+                        costs.fixed,
+                        counted,
+                    );
                     return self.block(lease, reason).await;
                 }
                 if retry.compact_first && !retry.recovered_capacity {
@@ -827,7 +871,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider),
+                            (lease, provider, &fixed),
                             &loaded,
                             policy,
                             &costs,
@@ -854,12 +898,6 @@ impl Executor {
                         }
                     }
                 }
-                let mut options = self.request_options.clone();
-                if let Some(route) = &route {
-                    options.reasoning = route.reasoning;
-                }
-                options.max_output_tokens =
-                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
                 let request =
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
@@ -870,7 +908,7 @@ impl Executor {
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
-                                        (lease, provider),
+                                        (lease, provider, &fixed),
                                         &loaded,
                                         policy,
                                         &costs,
@@ -941,7 +979,7 @@ impl Executor {
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
-                                    (lease, provider),
+                                    (lease, provider, &fixed),
                                     &loaded,
                                     policy,
                                     &costs,
@@ -988,7 +1026,14 @@ impl Executor {
                     };
                     progress.phase(TurnPhase::Compacting);
                     match self
-                        .compact((lease, provider), &loaded, policy, &costs, reason, signals)
+                        .compact(
+                            (lease, provider, &fixed),
+                            &loaded,
+                            policy,
+                            &costs,
+                            reason,
+                            signals,
+                        )
                         .await
                     {
                         Ok(Compacted::Committed) => {
@@ -1042,7 +1087,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider),
+                            (lease, provider, &fixed),
                             &loaded,
                             policy,
                             &costs,

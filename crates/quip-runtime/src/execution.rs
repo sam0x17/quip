@@ -340,6 +340,9 @@ pub(crate) struct Supervisor {
     /// Rebuilt when the turn settings' generation changes, because the custom
     /// prompt counts toward the smallest usable ceiling.
     context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
+    /// The engine's counts of fixed prompts, kept across turns so each is
+    /// counted once.
+    fixed_counts: quip_agent::executor::FixedPromptCounts,
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
@@ -453,6 +456,7 @@ impl Supervisor {
             preparation_admission: Arc::new(Semaphore::new(4)),
             live_settings,
             context_choices: std::sync::Mutex::new(None),
+            fixed_counts: Default::default(),
             browsers: config
                 .lightpanda
                 .clone()
@@ -1221,6 +1225,7 @@ impl Supervisor {
             // Daemon retries stay off until retry settings are wired in.
             retry_policy: None,
             retry_clock: None,
+            fixed_counts: self.fixed_counts.clone(),
         };
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();

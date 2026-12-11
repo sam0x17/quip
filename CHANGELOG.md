@@ -56,6 +56,23 @@ journal format or the library APIs.
 - Your own `!` and `!!` commands no longer check the agent permissions, as in
   Pi: you are the one running them.
 
+### Fixed
+
+- At the shipped 32,768-token context with the Lightpanda browser on, a long
+  turn compacts instead of blocking with "fixed prompt, tool and image costs
+  leave no room for a summary". Quip charged the system prompt and tool
+  schemas 1.125 tokens per byte, about 30,800 tokens, above the 24,576-token
+  compaction trigger, where the Qwen4 tokenizer counts about 7,300. They are
+  now estimated at two tokens per five bytes. With a `tokenizer_endpoint`,
+  Quip counts them exactly when a compaction needs them, once per prompt and
+  tool set. A context too small for them stops the turn before calling the
+  model and names the context that fits, the browser's share and the
+  tokenizer setting.
+  [Development chats](https://github.com/sam0x17/quip/blob/main/docs/development.md#development-chats)
+- `quip session import` into a 32,768-token chat now has about 12,500 usable
+  tokens. It had about 5,300, below the 8,192 an import needs, so every import
+  was refused.
+
 ## [0.1.0] - 2026-12-10
 
 The first release on crates.io, published to reserve the crate names. It is a
