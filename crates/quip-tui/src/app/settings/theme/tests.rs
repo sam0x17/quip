@@ -378,7 +378,7 @@ fn chat(setting: Option<&str>, run: Option<&str>, fail: bool) -> (tempfile::Temp
     let (_, mut modal): (_, Modal) = fixture(fail);
     modal.draft.appearance.theme = setting.map(str::to_owned);
     modal.original = modal.draft.clone();
-    modal.set_context(app.settings_context());
+    modal.set_themes(app.settings_themes());
     modal.open_appearance();
     app.settings = Some(modal);
     (root, app)

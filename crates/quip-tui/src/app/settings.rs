@@ -50,11 +50,11 @@ pub(super) struct Outcome {
     pub profile: Option<DisplayProfile>,
 }
 
-/// What the Appearance page shows beside the draft, which the app fills in when the panel
-/// opens.
-pub(super) struct Context {
+/// The terminal's themes, which the Appearance page shows beside the draft and the app fills
+/// in when the panel opens.
+pub(super) struct Themes {
     /// The themes the Theme submenu offers, `system` first.
-    pub(super) themes: Vec<String>,
+    pub(super) names: Vec<String>,
     /// The terminal's appearance, which picks the theme of a `light/dark` pair.
     pub(super) terminal: Appearance,
     /// This run's `--use-theme`, which the terminal shows over the saved theme until a theme is
@@ -62,10 +62,10 @@ pub(super) struct Context {
     pub(super) run_theme: Option<String>,
 }
 
-impl Default for Context {
+impl Default for Themes {
     fn default() -> Self {
         Self {
-            themes: Registry::default()
+            names: Registry::default()
                 .names()
                 .into_iter()
                 .map(str::to_owned)
@@ -111,7 +111,7 @@ pub(super) struct Modal {
     external_alias: Option<String>,
     error: Option<String>,
     result: Option<PendingSave>,
-    context: Context,
+    themes: Themes,
     /// Whether a theme was chosen in the Theme submenu, even the saved one. Saving then ends
     /// `--use-theme`, as choosing a theme in Pi's submenu does.
     theme_chosen: bool,
@@ -206,14 +206,14 @@ impl Modal {
             external_alias: profile.map(|profile| profile.model.clone()),
             error: None,
             result: None,
-            context: Context::default(),
+            themes: Themes::default(),
             theme_chosen: false,
         })
     }
 
     /// Show the app's themes, terminal appearance and `--use-theme` on the Appearance page.
-    pub(super) fn set_context(&mut self, context: Context) {
-        self.context = context;
+    pub(super) fn set_themes(&mut self, themes: Themes) {
+        self.themes = themes;
     }
 
     pub(super) fn open_appearance(&mut self) {
@@ -259,7 +259,7 @@ impl Modal {
         let setting = self.theme_setting();
         let mut label = format!("Theme: {}", safe_line(setting));
         if let Some(run) = self
-            .context
+            .themes
             .run_theme
             .as_deref()
             .filter(|run| *run != setting)
@@ -462,8 +462,8 @@ impl Modal {
                 AppearanceRow::Theme => {
                     let menu = theme::Menu::open(
                         self.theme_setting(),
-                        self.context.themes.clone(),
-                        self.context.terminal,
+                        self.themes.names.clone(),
+                        self.themes.terminal,
                     );
                     self.show(Mode::Theme(Box::new(menu)));
                 }

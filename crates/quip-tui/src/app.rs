@@ -716,7 +716,7 @@ impl App {
         };
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
             Ok(mut modal) => {
-                modal.set_context(self.settings_context());
+                modal.set_themes(self.settings_themes());
                 self.settings = Some(modal);
                 self.status.clear();
             }
@@ -726,9 +726,9 @@ impl App {
 
     /// The themes, terminal appearance and `--use-theme` that the settings panel's Appearance
     /// page shows.
-    fn settings_context(&self) -> settings::Context {
-        settings::Context {
-            themes: self
+    fn settings_themes(&self) -> settings::Themes {
+        settings::Themes {
+            names: self
                 .theme
                 .registry()
                 .names()
