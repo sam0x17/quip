@@ -1186,7 +1186,9 @@ startup listing shows the same skills under `[Skills]`, and a skill whose
 name an earlier source took under `[Skill warnings]`.
 
 Enter `/skill:name args` to send a skill's instructions yourself, as in Pi.
-The name runs to the first space. The daemon looks the name up among the
+The name runs to the first space, and the terminal drops trailing whitespace
+before expansion, as Pi's editor does, so a newline after the name does not
+become part of it. The daemon looks the name up among the
 skills the chat's next turn would find, reads that skill's file again, and
 replaces the command with Pi's block:
 
@@ -1201,17 +1203,24 @@ args
 ```
 
 The block names the file where discovery found it, before symlinks are
-resolved, and the arguments follow only when there are any. A skill marked
+resolved, and the arguments follow only when there are any. Bytes in the
+file's body that are not UTF-8 become U+FFFD, as Pi reads them; the model's
+`load_skill` still refuses such a body. A skill marked
 `disable-model-invocation: true` can be sent this way too. When no skill has
 the name, including while skills are off or the skill is listed in
 `disabled_skills`, the command reaches the prompt templates, so a template
 named `skill:name` still expands; otherwise the text is sent as typed. If the
-skill's file cannot be read, for example because it changed since discovery,
-the terminal shows `Skill "name" could not be loaded: <reason>` and sends the
-command as typed, as Pi does; print mode and `session prompt` write that
-message to stderr. Queued commands keep the expanded block if the file
-changes later, and editor history keeps the command as typed. The slash menu
-does not list skills yet.
+skill's file cannot be read, for example because it changed since discovery
+or is larger than the 2 MiB skill limit, the terminal shows
+`Skill "name" could not be loaded: <reason>`, and print mode and
+`session prompt` write that message to stderr. Then, as Pi does, a template
+named `skill:name` expands in the command's place, and otherwise the command
+is sent as typed. For that second step the client asks the daemon to expand
+the command as a template only, with the optional `templates_only` field of
+the prompt expansion request; a daemon from before the field answers with the
+same error, and the command is sent as typed. Queued commands keep the
+expanded block if the file changes later, and editor history keeps the
+command as typed. The slash menu does not list skills yet.
 
 ### Project instructions and prompt templates
 
