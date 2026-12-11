@@ -68,6 +68,8 @@ sha2.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 fs2.workspace = true
 tokio-util = { version = "0.7.18", features = ["rt"] }
+# Step and instance names for the claude-session transport (CT §5.1).
+uuid = { workspace = true, features = ["v4"] }
 # The fake daemon's server side; the same versions the pipe client uses.
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"], optional = true }

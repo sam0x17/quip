@@ -2,6 +2,7 @@
 //! [`crate::external::http`].
 
 pub mod anthropic;
+pub mod claude_session;
 pub mod codex_pipe;
 pub mod common;
 pub mod ids;
