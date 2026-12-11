@@ -7200,16 +7200,20 @@ The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential
 reads, uploads, download-and-run, persistence, agent instruction files, Quip
 settings, destructive commands) made after data entered the turn, unless the
-user's latest message names the target. Quip settings include what decides
-which programs Quip starts: `quip settings`, `mcp`, `extension` and `config`,
-`quip trust allow`, `deny` and `revoke`, `quip -a` or `--approve` unless a
-later `--no-approve` overrides it, and writes to a settings file, to a
-project's `.quip/mcp.json` or the legacy project directory's `mcp.json`, to
-anything under `.quip/extensions/` and to `<state>/trust/projects.json`. They
-count as settings rather than instruction files because they configure what
-Quip runs instead of holding text the model reads; once a folder is trusted,
-or under `default_project_trust = "always"`, the daemon starts a server
-written there at the next request. Both are heuristics and display only;
+user's latest message names the target. Agent instruction files include
+`AGENTS.md`, `CLAUDE.md`, prompt templates and every file the skill loader
+reads as a skill: a `SKILL.md`, a Markdown file directly in `.quip/skills` or
+the legacy project directory's `skills`, and one in a directory below
+`.agents/skills`. Quip settings include what decides which programs Quip
+starts: `quip settings`, `mcp`, `extension` and `config`, `quip trust allow`,
+`deny` and `revoke`, `quip -a` or `--approve` unless a later `--no-approve`
+overrides it, and writes to a settings file, to a project's `.quip/mcp.json`
+or the legacy project directory's `mcp.json`, to anything under
+`.quip/extensions/` and to `<state>/trust/projects.json`. They count as
+settings rather than instruction files because they configure what Quip runs
+instead of holding text the model reads; once a folder is trusted, or under
+`default_project_trust = "always"`, the daemon starts a server written there
+at the next request. Both are heuristics and display only;
 `crates/quip-types/tests/notice_budget.rs` pins how many of the repository's own
 files raise the instruction notice. The terminal reads `[security]` at
 startup, when `/settings` closes and at each submit, so `instruction_notices`,

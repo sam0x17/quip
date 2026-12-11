@@ -320,6 +320,72 @@ pub fn instruction_path(path: &str) -> bool {
         || path.contains(".claude/commands/")
         || path.contains(".quip/prompts/")
         || path.ends_with("SKILL.md")
+        || skill_markdown(path)
+}
+
+/// How the skill loader collects a root's Markdown files besides each
+/// `SKILL.md`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkillCollection {
+    /// Markdown files directly in the root are skills.
+    Direct,
+    /// Markdown files in the root's directories, at any depth, are skills.
+    Agents,
+}
+
+/// The skill roots whose other Markdown files the skill loader in
+/// `quip-tools` (`skills::discovery`) reads as skills: `.quip/skills` in a
+/// chat's folder and in Quip's configuration directory, the `skills` of the
+/// legacy project directory and of the compatible agent directory, and
+/// `.agents/skills` in the folder, its ancestors and the home directory.
+fn skill_roots() -> [(String, SkillCollection); 4] {
+    [
+        (".quip/skills".into(), SkillCollection::Direct),
+        (
+            format!("{}/skills", compat::PROJECT_DIR),
+            SkillCollection::Direct,
+        ),
+        (
+            format!("{}/skills", compat::HOME_AGENT_DIR),
+            SkillCollection::Direct,
+        ),
+        (".agents/skills".into(), SkillCollection::Agents),
+    ]
+}
+
+/// Whether `path` is a Markdown file that the skill loader reads as a skill
+/// by the loader's own rules: below a skill root, outside hidden
+/// directories and `node_modules`, not hidden itself, and directly in a
+/// [`SkillCollection::Direct`] root or in a directory below a
+/// [`SkillCollection::Agents`] root. The loader takes only the `SKILL.md` of
+/// a directory that has one, which a path cannot show, so a Markdown file
+/// beside a `SKILL.md` counts here too; the skill can tell the agent to read
+/// it.
+fn skill_markdown(path: &str) -> bool {
+    skill_roots().iter().any(|(root, collection)| {
+        let marker = format!("{root}/");
+        path.match_indices(&marker).any(|(start, _)| {
+            if start != 0 && !path[..start].ends_with('/') {
+                return false;
+            }
+            let parts: Vec<&str> = path[start + marker.len()..].split('/').collect();
+            let Some((file, directories)) = parts.split_last() else {
+                return false;
+            };
+            let skipped = |part: &str| part.starts_with('.') || part == "node_modules";
+            if !file.ends_with(".md")
+                || skipped(file)
+                || directories.iter().any(|part| skipped(part))
+            {
+                return false;
+            }
+            *file == "SKILL.md"
+                || match collection {
+                    SkillCollection::Direct => directories.is_empty(),
+                    SkillCollection::Agents => !directories.is_empty(),
+                }
+        })
+    })
 }
 
 /// Whether a path holds Quip's settings or decides which programs Quip
@@ -1118,6 +1184,54 @@ mod tests {
         ] {
             let finding = classify("write", &json!({"path": path, "content": "{}"}));
             assert!(!finding.has(RiskClass::QuipSettings), "{path}: {finding:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_the_skill_loader_reads_is_an_instruction_channel() {
+        let legacy = format!("{}/skills/review.md", compat::PROJECT_DIR);
+        let compatible = format!("/home/u/{}/skills/review.md", compat::HOME_AGENT_DIR);
+        for path in [
+            ".quip/skills/review.md",
+            "/work/app/.quip/skills/review.md",
+            "~/.quip/skills/review.md",
+            legacy.as_str(),
+            compatible.as_str(),
+            ".agents/skills/review/checklist.md",
+            "/work/.agents/skills/team/review/steps.md",
+            "~/.agents/skills/review/steps.md",
+            ".quip/skills/review/SKILL.md",
+        ] {
+            let finding = classify("write", &json!({"path": path, "content": "x"}));
+            assert!(
+                finding.has(RiskClass::InstructionChannel),
+                "{path}: {finding:?}"
+            );
+            assert_eq!(
+                finding.describe("write"),
+                format!("write writes agent instructions to {path}.")
+            );
+        }
+        assert!(
+            bash("echo x >> .agents/skills/review/steps.md").has(RiskClass::InstructionChannel)
+        );
+        // The loader reads no other Markdown there: deeper in a direct root,
+        // directly in an `.agents/skills` root, hidden, or vendored.
+        for path in [
+            ".quip/skills/review/notes.md",
+            ".agents/skills/notes.md",
+            ".agents/skills/.drafts/review.md",
+            ".agents/skills/node_modules/pkg/review.md",
+            ".quip/skills/.review.md",
+            ".quip/skills/review.txt",
+            "docs/.quip/skillsets/review.md",
+            "x.quip/skills/review.md",
+        ] {
+            let finding = classify("write", &json!({"path": path, "content": "x"}));
+            assert!(
+                !finding.has(RiskClass::InstructionChannel),
+                "{path}: {finding:?}"
+            );
         }
     }
 
