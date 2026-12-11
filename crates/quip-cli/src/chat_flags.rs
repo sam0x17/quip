@@ -4,7 +4,10 @@
 //! every one, in command-line order, and the last valid one wins.
 
 use clap::{ArgAction, ArgMatches, Args, FromArgMatches};
-use quip_runtime::chat_setup::{ChatSetup, Diagnostic, ModelRequest};
+use quip_runtime::{
+    chat_setup::{ChatSetup, Diagnostic, ModelRequest},
+    model_select::parse_scope,
+};
 use quip_types::{NoTools, PiThinkingLevel, ToolFlags, parse_tool_list};
 
 /// The chat flags as clap reads them. [`ChatFlags`] puts the flags whose
@@ -38,6 +41,15 @@ struct ChatArgs {
         action = ArgAction::Append
     )]
     thinking: Vec<String>,
+    /// Comma-separated model patterns for Ctrl+P cycling. Supports globs
+    /// (provider/*, *sonnet*) and fuzzy matching
+    #[arg(
+        long,
+        value_name = "PATTERNS",
+        allow_hyphen_values = true,
+        overrides_with = "models"
+    )]
+    models: Option<String>,
     /// List available models (with optional fuzzy search)
     // Pi takes the next argument as the search unless it starts with `-` or
     // `@`; the argument normalizer attaches it with `=` before clap parses.
@@ -95,6 +107,8 @@ struct ChatArgs {
 pub struct ChatFlags {
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// `--models`, as given.
+    pub models: Option<String>,
     pub list_models: Option<Option<String>>,
     pub no_tools: bool,
     pub no_builtin_tools: bool,
@@ -180,6 +194,7 @@ impl FromArgMatches for ChatFlags {
         Ok(Self {
             provider: args.provider,
             model: args.model,
+            models: args.models,
             list_models: args.list_models,
             no_tools: args.no_tools,
             no_builtin_tools: args.no_builtin_tools,
@@ -264,6 +279,7 @@ impl ChatFlags {
         Self {
             provider: later.provider.or(self.provider),
             model: later.model.or(self.model),
+            models: later.models.or(self.models),
             list_models: later.list_models.or(self.list_models),
             no_tools: self.no_tools || later.no_tools,
             no_builtin_tools: self.no_builtin_tools || later.no_builtin_tools,
@@ -334,6 +350,7 @@ impl ChatFlags {
                 provider: self.provider.clone(),
                 model: self.model.clone(),
                 thinking,
+                scope: self.models.as_deref().map(parse_scope),
             },
             name: None,
             tools,
@@ -377,6 +394,35 @@ mod tests {
         let (setup, diagnostics) = parse(&["--thinking", "low", "--thinking", "max"]).setup();
         assert!(diagnostics.is_empty());
         assert_eq!(setup.models.thinking, Some(PiThinkingLevel::Max));
+    }
+
+    #[test]
+    fn the_last_models_value_wins_and_splits_into_patterns() {
+        let (setup, diagnostics) = parse(&[
+            "--models",
+            "nosuch",
+            "--models",
+            " sonnet:high ,, claude/*,",
+        ])
+        .setup();
+        assert!(diagnostics.is_empty());
+        assert_eq!(
+            setup.models.scope,
+            Some(vec!["sonnet:high".to_owned(), "claude/*".to_owned()])
+        );
+        // An empty value gives no pattern, which leaves a saved scope alone.
+        assert_eq!(
+            parse(&["--models", " , "]).setup().0.models.scope,
+            Some(Vec::new())
+        );
+        assert_eq!(parse(&[]).setup().0.models.scope, None);
+        // A pattern may start with a dash, and a later set of flags wins.
+        let top = parse(&["--models", "-x"]);
+        assert_eq!(top.models.as_deref(), Some("-x"));
+        assert!(!top.is_empty());
+        let merged = top.clone().then(parse(&["--models", "b"]));
+        assert_eq!(merged.models.as_deref(), Some("b"));
+        assert_eq!(top.clone().then(ChatFlags::default()), top);
     }
 
     #[test]

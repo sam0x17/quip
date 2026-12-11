@@ -2,7 +2,8 @@
 //! chat-completions endpoint on loopback, and each print-mode turn's model
 //! request shows the tools the chat may use. A chat keeps the selection its
 //! flags gave it, a later process replaces it or keeps it with a warning on
-//! stderr, and `--no-mcp` starts no MCP server.
+//! stderr, and `--no-mcp` starts no MCP server. The warnings of `--models`
+//! also stay on stderr, off the JSONL records.
 
 use quip_types::*;
 use serde_json::{Value, json};
@@ -304,6 +305,20 @@ fn a_new_chat_offers_only_the_tools_its_flags_select() {
         "{tools:?}"
     );
     assert_eq!(tools.len(), all.len() - 2, "{tools:?} against {all:?}");
+}
+
+/// A `--models` pattern that matches none of the daemon's models warns on
+/// stderr, and stdout keeps only the JSONL records.
+#[test]
+fn model_scope_warnings_stay_off_the_json_records() {
+    let fixture = Fixture::new();
+    let (_daemon, offers) = start(&fixture);
+    let (output, _) = fixture.print(&["--models", "nomatch*"]);
+    offers.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(
+        stderr(&output),
+        "Warning: No models match pattern \"nomatch*\"\n"
+    );
 }
 
 /// A chat saved with `-nt` keeps its selection without tool flags, with a

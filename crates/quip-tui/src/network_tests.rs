@@ -3377,6 +3377,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
                 thinking: Some(PiThinkingLevel::Minimal),
+                scope: None,
             },
             name: None,
             tools: None,
@@ -3435,6 +3436,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
                 thinking: None,
+                scope: None,
             },
             name: None,
             tools: None,
@@ -3461,6 +3463,7 @@ fn launch_model_setup() -> PreparedSetup {
         models: chat_setup::ModelChoice {
             model: Some("qwen4-standard".into()),
             thinking: None,
+            scope: None,
         },
         name: None,
         tools: None,

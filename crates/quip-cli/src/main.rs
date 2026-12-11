@@ -999,9 +999,10 @@ fn chat_error(error: quip_tui::TuiError) -> Box<dyn std::error::Error> {
 /// How long a client waits for the daemon's model catalog.
 const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Resolves `--provider`, `--model` and `--thinking` once for the process,
-/// as Pi does before it opens a session. Only a named model needs the
-/// daemon's catalog. Errors print as Pi prints them and exit 1.
+/// Resolves `--provider`, `--model`, `--thinking` and `--models` once for
+/// the process, as the reference CLI does before it opens a session. Only a
+/// named model or a model scope needs the daemon's catalog. Errors print as
+/// the reference CLI prints them and exit 1.
 /// Warnings, such as a model pattern's, wait for the client that opens the
 /// chat.
 async fn prepare_chat_setup(
@@ -1014,7 +1015,7 @@ async fn prepare_chat_setup(
             .await
             .map_err(|_| "the daemon did not list its models in time")??
     } else {
-        chat_setup::resolve(setup, &[])
+        chat_setup::resolve(setup, &ChatModelCatalog::default())
     };
     Ok((prepared, diagnostics::defer(diagnostics)?))
 }

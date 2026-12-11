@@ -386,6 +386,7 @@ async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
         models: ModelChoice {
             model: Some("local/model".into()),
             thinking: Some(PiThinkingLevel::High),
+            scope: None,
         },
         name: Some("Foo".into()),
         tools: Some(ToolFlags {

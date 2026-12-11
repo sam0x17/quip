@@ -1,13 +1,14 @@
 #![cfg(feature = "client")]
 //! The requests `chat_setup` makes, against a scripted daemon: which reads
 //! it needs, that it rereads and retries a write once after another
-//! client's change, but not twice, and when replacing or keeping a chat's
-//! saved tool selection warns.
+//! client's change, but not twice, when replacing or keeping a chat's
+//! saved tool selection warns, and what a model scope reads and writes.
 
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
     chat_setup::{
-        self, ChatOrigin, ChatSetup, Diagnostic, ModelChoice, ModelRequest, PreparedSetup,
+        self, ChatOrigin, ChatSetup, Diagnostic, ModelChoice, ModelRequest, ModelScope,
+        PreparedSetup,
     },
 };
 use quip_types::*;
@@ -115,6 +116,7 @@ fn off() -> PreparedSetup {
         models: ModelChoice {
             model: None,
             thinking: Some(PiThinkingLevel::Off),
+            scope: None,
         },
         name: None,
         tools: None,
@@ -838,7 +840,7 @@ fn resolving_a_setup_refuses_invalid_tool_flags_without_the_daemon() {
         tools: Some(tool_flags(Some(&["read", "+grep"]), &[])),
         ..ChatSetup::default()
     };
-    let (prepared, diagnostics) = chat_setup::resolve(&setup, &[]);
+    let (prepared, diagnostics) = chat_setup::resolve(&setup, &ChatModelCatalog::default());
     assert_eq!(
         diagnostics,
         [Diagnostic::error(
@@ -850,7 +852,140 @@ fn resolving_a_setup_refuses_invalid_tool_flags_without_the_daemon() {
         tools: Some(tool_flags(Some(&["-bash"]), &["mcp__*"])),
         ..ChatSetup::default()
     };
-    let (prepared, diagnostics) = chat_setup::resolve(&valid, &[]);
+    let (prepared, diagnostics) = chat_setup::resolve(&valid, &ChatModelCatalog::default());
     assert!(diagnostics.is_empty());
     assert_eq!(prepared.tools, valid.tools);
+}
+
+fn session_on(id: SessionId, branch: BranchId) -> Reply {
+    Ok(ServerResult::Session(Session {
+        id,
+        root_id: id,
+        parent_id: None,
+        copied_from: None,
+        cwd: "/tmp".into(),
+        name: String::new(),
+        environment: None,
+        active_branch: branch,
+        metadata_revision: 1,
+        created_at: 1,
+        updated_at: 1,
+        archived: false,
+        binding: None,
+    }))
+}
+
+fn branch(id: SessionId, branch: BranchId, head: Option<NodeId>) -> Reply {
+    Ok(ServerResult::Branch(Branch {
+        id: branch,
+        session_id: id,
+        head,
+        context_revision: 1,
+    }))
+}
+
+/// `--models` reads the catalog with its default model, and gives each
+/// chat its scope in one batch. Only a chat without history also starts on
+/// a scoped model, so the setup reads the chat's branch first.
+#[tokio::test]
+async fn a_scope_reaches_each_chat_and_starts_only_one_without_history() {
+    let id = SessionId::new();
+    let branch_id = BranchId::new();
+    let catalog = ChatModelCatalog {
+        models: vec![
+            ChatModel {
+                id: "primary".into(),
+                name: "primary".into(),
+                provider: "OpenAI-compatible".into(),
+                thinking_levels: vec![ReasoningLevel::Off, ReasoningLevel::High],
+                ..ChatModel::default()
+            },
+            ChatModel {
+                id: "alternate".into(),
+                name: "alternate".into(),
+                provider: "OpenAI-compatible".into(),
+                ..ChatModel::default()
+            },
+        ],
+        default_model: Some("primary".into()),
+    };
+    let mut prepared = None;
+    let seen = scripted(
+        vec![Ok(ServerResult::ChatModelCatalog(catalog))],
+        async |client| {
+            let setup = ChatSetup {
+                models: ModelRequest {
+                    scope: Some(vec!["alt*".into(), "primary:minimal".into(), "x".into()]),
+                    ..ModelRequest::default()
+                },
+                ..ChatSetup::default()
+            };
+            let (setup, diagnostics) = chat_setup::prepare(client, &setup).await.unwrap();
+            assert_eq!(
+                diagnostics,
+                [Diagnostic::warning("No models match pattern \"x\"")]
+            );
+            prepared = Some(setup);
+        },
+    )
+    .await;
+    assert!(matches!(seen[..], [ClientAction::ListChatModels]));
+    let prepared = prepared.unwrap();
+    let scope = ModelScope {
+        models: vec!["alternate".into(), "primary".into()],
+        thinking: [("primary".to_owned(), PiThinkingLevel::Minimal)].into(),
+        // The default model, not the first scoped one.
+        start: "primary".into(),
+    };
+    assert_eq!(prepared.models.scope.as_ref(), Some(&scope));
+    let scope_changes = vec![
+        ChatModelChange::Scope(scope.models.clone()),
+        ChatModelChange::ScopedThinking(scope.thinking.clone()),
+    ];
+    for (head, expected) in [
+        (
+            None,
+            [
+                scope_changes.clone(),
+                vec![
+                    ChatModelChange::Model("primary".into()),
+                    // `minimal` clamps up to `high`.
+                    ChatModelChange::Thinking(ReasoningLevel::High),
+                ],
+            ]
+            .concat(),
+        ),
+        (Some(NodeId::new()), scope_changes.clone()),
+    ] {
+        let mut saved = state(id, 4);
+        saved.preferences.thinking = Some(ReasoningLevel::Off);
+        let seen = scripted(
+            vec![
+                session_on(id, branch_id),
+                branch(id, branch_id, head),
+                Ok(ServerResult::ChatModels(saved)),
+                Ok(ServerResult::ChatModels(state(id, 5))),
+            ],
+            async |client| {
+                let warnings = apply(client, id, &prepared, false, ChatOrigin::Created)
+                    .await
+                    .unwrap();
+                assert!(warnings.is_empty());
+            },
+        )
+        .await;
+        assert!(
+            matches!(seen[0], ClientAction::GetSession { session_id } if session_id == id),
+            "{seen:?}"
+        );
+        assert!(
+            matches!(seen[1], ClientAction::GetBranch { branch_id: read } if read == branch_id),
+            "{seen:?}"
+        );
+        let ClientAction::SetChatModels(update) = &seen[3] else {
+            panic!("expected one chat model write: {seen:?}");
+        };
+        assert_eq!(update.expected_revision, 4);
+        assert_eq!(update.change, ChatModelChange::Batch(expected));
+    }
 }

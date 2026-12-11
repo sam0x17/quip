@@ -3444,6 +3444,26 @@ is a different option, which names the endpoint's model. The tool flags,
 `--tools`, `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and
 `--no-mcp`, are in [Saved tool selections](#saved-tool-selections).
 
+`--models PATTERNS` saves a model scope for Ctrl+P and the `/model` panel's
+Tab, as the reference CLI's flag does. The value is a comma-separated list of
+patterns. A pattern with `*`, `?` or `[` is a glob, such as `oMLX/*` or
+`*qwen*`, matched without case against `provider/ID` and the ID. Any other
+pattern matches as `--model` does. A `:LEVEL` suffix saves a level for that
+model, which Ctrl+P applies when it selects the model. A pattern that matches
+nothing, a pattern that matches models from several providers, or an invalid
+level prints a warning. `--print` writes the warnings to stderr before the
+model flags' diagnostics, and the terminal shows them after its first chat
+opens. A chat without messages starts on the daemon's default model when the
+scope holds it, otherwise on the first scoped model, at that model's level
+unless `--thinking` names one. `--model` overrides that start, and a chat with
+messages keeps its model. The scope and its levels are saved with the other
+model flags as one change, which skips the parts the chat already has. When
+no pattern matches, the saved scope stays as it was. Globs follow the
+reference CLI's matcher, except that they have no extended forms such as
+`+(a|b)` or `{1..3}`, `{a}` without a comma is an alternation, letters outside
+ASCII match only in their own case, and a wildcard can match an ID segment
+that starts with `.`.
+
 `--list-models [SEARCH]` prints Pi's table of the daemon's models, sorted by
 provider and ID: the context ceiling, the request output limit, and whether
 each model offers thinking levels and images. The next argument is the search

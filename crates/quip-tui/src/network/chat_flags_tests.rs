@@ -12,6 +12,7 @@ fn flags(tools: Option<ToolFlags>, name: Option<&str>) -> PreparedSetup {
         models: chat_setup::ModelChoice {
             model: Some(MODEL.into()),
             thinking: None,
+            scope: None,
         },
         name: name.map(Into::into),
         tools,

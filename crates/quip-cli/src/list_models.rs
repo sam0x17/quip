@@ -9,7 +9,9 @@ use quip_runtime::{
     model_select::{NO_MODELS, locale_compare},
     settings::{SettingsError, SettingsStore},
 };
-use quip_types::{ChatModel, ClientAction, ReasoningLevel, ServerResult, fuzzy::fuzzy_filter};
+use quip_types::{
+    ChatModel, ChatModelCatalog, ClientAction, ReasoningLevel, ServerResult, fuzzy::fuzzy_filter,
+};
 use std::{
     io::{self, Write},
     time::Duration,
@@ -39,10 +41,14 @@ pub async fn run(paths: &RuntimePaths, setup: &ChatSetup, search: Option<&str>, 
             models
         }
     };
-    let (_, resolved) = chat_setup::resolve(setup, &models);
+    let catalog = ChatModelCatalog {
+        models,
+        default_model: None,
+    };
+    let (_, resolved) = chat_setup::resolve(setup, &catalog);
     warnings.extend(resolved);
     diagnostics::print(&warnings);
-    let table = render(models, search);
+    let table = render(catalog.models, search);
     // A reader that hangs up early, such as `head`, is not an error.
     let _ = if print_mode {
         io::stderr().lock().write_all(table.as_bytes())

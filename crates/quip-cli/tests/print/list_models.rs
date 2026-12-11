@@ -165,13 +165,24 @@ fn print_mode_lists_the_models_without_reading_stdin() {
 fn model_flag_diagnostics_print_before_the_list_which_still_exits_0() {
     let (output, fixture) = list(
         Fixture::new(),
-        &["--thinking", "bogus", "--model", "nosuch", "--list-models"],
+        &[
+            "--thinking",
+            "bogus",
+            "--model",
+            "nosuch",
+            "--models",
+            "nomatch*",
+            "--list-models",
+        ],
     );
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), TABLE);
+    // The scope's warnings come before the model's error, as the
+    // reference orders its startup diagnostics.
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
         "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max\n\
+         Warning: No models match pattern \"nomatch*\"\n\
          Error: Model \"nosuch\" not found. Use --list-models to see available models.\n"
     );
     // One connection, for the catalog.

@@ -56,6 +56,7 @@ fn setup(model: Option<&str>, thinking: Option<PiThinkingLevel>, name: Option<&s
             provider: None,
             model: model.map(Into::into),
             thinking,
+            scope: None,
         },
         name: name.map(Into::into),
         tools: None,
@@ -79,6 +80,7 @@ async fn a_prepared_setup_reaches_each_chat_once_and_names_only_the_first() {
         ModelChoice {
             model: Some("alternate".into()),
             thinking: Some(PiThinkingLevel::Minimal),
+            scope: None,
         }
     );
 
@@ -352,6 +354,121 @@ async fn tool_flags_reach_a_new_chat_at_creation_and_replace_or_keep_a_saved_one
         ))]
     );
     assert_eq!(saved_tools(&mut client, chat.id).await.flags, no_tools);
+    drop(client);
+    daemon.stop().await;
+}
+
+/// `--models` gives a chat without history its scope, the levels its
+/// patterns gave, and the scoped model it starts on, which a turn then
+/// uses; a chat with history gets the scope and keeps its model.
+#[tokio::test]
+async fn a_model_scope_starts_a_new_chat_and_leaves_a_used_chat_on_its_model() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start_config(Some(config(endpoint))).await;
+    let scoped = |patterns: &[&str]| ChatSetup {
+        models: ModelRequest {
+            scope: Some(
+                patterns
+                    .iter()
+                    .map(|pattern| (*pattern).to_owned())
+                    .collect(),
+            ),
+            ..ModelRequest::default()
+        },
+        ..ChatSetup::default()
+    };
+    let (prepared, diagnostics) = bounded(chat_setup::prepare(
+        &mut client,
+        &scoped(&["alt*", "primary:low", "nomatch*"]),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        diagnostics,
+        [Diagnostic::warning("No models match pattern \"nomatch*\"")]
+    );
+
+    let chat = fixture.session(&mut client).await;
+    let before = models(&mut client, chat.id).await;
+    bounded(apply(
+        &mut client,
+        chat.id,
+        &prepared,
+        true,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
+    let applied = models(&mut client, chat.id).await;
+    // The scope, its levels, and the daemon's default model, which the
+    // scope holds, with its level, are one revision.
+    assert_eq!(
+        applied.preferences.revision,
+        before.preferences.revision + 1
+    );
+    assert_eq!(
+        applied.preferences.scoped_models,
+        ["alternate".to_owned(), "primary".to_owned()]
+    );
+    assert_eq!(
+        applied.preferences.scoped_thinking,
+        [("primary".to_owned(), PiThinkingLevel::Low)].into()
+    );
+    assert_eq!(applied.preferences.model.as_deref(), Some("primary"));
+    assert_eq!(applied.display.thinking, "low");
+
+    let receipt = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&chat, 0))),
+        )
+        .await,
+    );
+    let (mut stream, payload) = request(&listener).await;
+    assert_eq!(payload["model"], "primary");
+    assert_eq!(payload["reasoning_effort"], "low");
+    reply(
+        &mut stream,
+        &(delta(json!({"content":"Scoped."}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, receipt_run(&receipt).id)
+            .await
+            .state,
+        RunState::Completed
+    );
+
+    // With history, a scope that starts elsewhere changes only the scope.
+    let (other, _) = bounded(chat_setup::prepare(
+        &mut client,
+        &scoped(&["alternate:xhigh"]),
+    ))
+    .await
+    .unwrap();
+    bounded(apply(
+        &mut client,
+        chat.id,
+        &other,
+        false,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
+    let rescoped = models(&mut client, chat.id).await;
+    assert_eq!(rescoped.preferences.scoped_models, ["alternate".to_owned()]);
+    assert_eq!(
+        rescoped.preferences.scoped_thinking,
+        [("alternate".to_owned(), PiThinkingLevel::Xhigh)].into()
+    );
+    assert_eq!(
+        (
+            rescoped.display.model.as_str(),
+            rescoped.display.thinking.as_str()
+        ),
+        ("primary", "low")
+    );
     drop(client);
     daemon.stop().await;
 }

@@ -5,7 +5,8 @@
 //! runs. Every proxy variable names a local listener that records and drops
 //! each request, so **Update now**'s confirmation request fails locally and
 //! nothing reaches the network. A listening socket stands in for the daemon:
-//! the chat enters the alternate screen without an answer.
+//! the chat enters the alternate screen without an answer. The one case with
+//! `--models` answers the model catalog request that comes before the prompt.
 
 // The print tests also use `drain`.
 #[allow(dead_code)]
@@ -13,9 +14,13 @@
 mod pty;
 
 use pty::terminal;
+use quip_types::{
+    ChatModel, ChatModelCatalog, ClientAction, ClientRequest, PROTOCOL_VERSION, ServerResponse,
+    ServerResult,
+};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     net::TcpListener,
     os::{
         fd::OwnedFd,
@@ -52,7 +57,7 @@ struct Fixture {
     root: tempfile::TempDir,
     /// The state directory, short enough for a socket path.
     state: tempfile::TempDir,
-    _listener: UnixListener,
+    listener: UnixListener,
     checked_at: u64,
     proxy: String,
     /// The first line of each request the proxy dropped.
@@ -89,7 +94,7 @@ impl Fixture {
         let fixture = Self {
             root,
             state,
-            _listener: listener,
+            listener,
             checked_at: now_ms(),
             proxy: format!("http://{address}"),
             proxied,
@@ -646,4 +651,69 @@ fn update_now_builds_installs_and_continues_on_the_new_binary() {
     );
     assert!(!Path::new(target).exists(), "the build is removed");
     assert_eq!(fixture.proxied(), ["CONNECT index.crates.io:443 HTTP/1.1"]);
+}
+
+/// Answers the model catalog request on the stand-in daemon's socket with
+/// one model, then closes the connection.
+fn serve_catalog(listener: &UnixListener) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "no catalog request");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).unwrap();
+    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+    assert!(matches!(request.action, ClientAction::ListChatModels));
+    let catalog = ChatModelCatalog {
+        models: vec![ChatModel {
+            id: "standard".into(),
+            name: "standard".into(),
+            provider: "oMLX".into(),
+            ..ChatModel::default()
+        }],
+        default_model: None,
+    };
+    let response = ServerResponse {
+        version: PROTOCOL_VERSION,
+        request_id: request.request_id,
+        result: Ok(ServerResult::ChatModelCatalog(catalog)),
+    };
+    serde_json::to_writer(stream.get_mut(), &response).unwrap();
+    stream.get_mut().write_all(b"\n").unwrap();
+}
+
+/// Ctrl-C at the prompt leaves Quip before the chat starts, so a launch
+/// warning the chat would have shown prints as Quip exits.
+#[test]
+fn ctrl_c_at_the_prompt_prints_the_launch_warnings_before_exiting() {
+    let fixture = Fixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let daemon = std::thread::spawn(move || serve_catalog(&listener));
+    let mut command = fixture.command();
+    command.args(["--models", "nomatch*"]);
+    let mut session = Session::start(command);
+    session.wait_for("Skip this version");
+    daemon.join().unwrap();
+    let warning = "No models match pattern \"nomatch*\"";
+    assert!(!session.text().contains(warning), "{:?}", session.text());
+    std::thread::sleep(SETTLE);
+    session.type_keys("\u{3}");
+    session.wait_for(warning);
+    let mut child = session.child.take().unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    while session.read() {}
+    let text = session.text();
+    assert!(!text.contains(ALTERNATE_SCREEN), "{text:?}");
+    assert_eq!(text.matches(warning).count(), 1, "{text:?}");
+    assert!(fixture.cargo_calls().is_empty());
+    assert!(fixture.proxied().is_empty());
 }

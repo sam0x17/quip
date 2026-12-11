@@ -172,6 +172,69 @@ fn model_flags_apply_to_the_selected_chat_as_one_revision_before_its_turn() {
     assert!(output.stderr.is_empty());
 }
 
+/// `--models` warns on stderr before the turn while stdout keeps only the
+/// answer, and the chat, which has no history, gets the scope and starts on
+/// its first model, since the scope leaves out the daemon's default, in the
+/// same revision.
+#[test]
+fn a_model_scope_warns_on_stderr_and_reaches_the_chat_before_its_turn() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "--models",
+        "nomatch*, standard:low",
+        "--session",
+        &fixture.session.id.to_string(),
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        serve_catalog(&fixture.listener);
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
+        // Whether the chat has history decides whether the scope picks its
+        // model.
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetSession { session_id } if session_id == fixture.session.id),
+            "{:?}",
+            request.action
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Session(fixture.session.clone()),
+        );
+        fixture.branch(&mut stream);
+        expect_change(
+            &fixture,
+            &mut stream,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Scope(vec!["qwen4-standard".into()]),
+                ChatModelChange::ScopedThinking(
+                    [("qwen4-standard".to_owned(), PiThinkingLevel::Low)].into(),
+                ),
+                ChatModelChange::Model("qwen4-standard".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Low),
+            ]),
+        );
+        complete_turn(&fixture, stream);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "Warning: No models match pattern \"nomatch*\"\n"
+    );
+}
+
 #[test]
 fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
     let fixture = Fixture::new();
