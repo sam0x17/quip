@@ -35,8 +35,10 @@ pub struct ModelRequest {
     pub model: Option<String>,
     pub thinking: Option<PiThinkingLevel>,
     /// The `--models` patterns, as [`model_select::parse_scope`] splits
-    /// them, or `None` without the flag. No pattern leaves each chat's
-    /// scope as saved, as does a flag whose patterns match no model.
+    /// them, or `None` without the flag. A value without patterns clears
+    /// each chat's scope, so Ctrl+P cycles every model, as the reference's
+    /// empty value leaves its session without one. A flag whose patterns
+    /// all match no model leaves the scope as saved.
     pub scope: Option<Vec<String>>,
 }
 
@@ -98,12 +100,13 @@ pub struct ModelChoice {
     /// The level of `--thinking`, else of the `--model` suffix. Without a
     /// model it can only come from `--thinking`.
     pub thinking: Option<PiThinkingLevel>,
-    /// The scope `--models` chose, or `None` when it was not given or
-    /// matched no model.
+    /// The scope `--models` chose, empty for a value without patterns, or
+    /// `None` when it was not given or its patterns matched no model.
     pub scope: Option<ModelScope>,
 }
 
-/// The models `--models` chose for Ctrl+P to cycle through.
+/// The models `--models` chose for Ctrl+P to cycle through. An empty scope
+/// clears the chat's saved one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelScope {
     /// Model IDs, each once, in the order the patterns found them.
@@ -113,8 +116,8 @@ pub struct ModelScope {
     pub thinking: BTreeMap<String, PiThinkingLevel>,
     /// The model a chat without history starts on when `--model` sets
     /// none: the daemon's default model when the scope holds it, otherwise
-    /// the first scoped model.
-    pub start: String,
+    /// the first scoped model. `None` only for an empty scope.
+    pub start: Option<String>,
 }
 
 impl ModelScope {
@@ -133,10 +136,12 @@ impl ModelScope {
                 scope.thinking.insert(id.clone(), level);
             }
         }
-        scope.start = default_model
-            .filter(|default| scope.models.iter().any(|id| id == default))
-            .or(scope.models.first().map(String::as_str))?
-            .to_owned();
+        scope.start = Some(
+            default_model
+                .filter(|default| scope.models.iter().any(|id| id == default))
+                .or(scope.models.first().map(String::as_str))?
+                .to_owned(),
+        );
         Some(scope)
     }
 }
@@ -150,14 +155,14 @@ impl ModelRequest {
     pub fn resolve(&self, catalog: &ChatModelCatalog) -> (ModelChoice, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
         let mut choice = ModelChoice::default();
-        if let Some(patterns) = self
-            .scope
-            .as_deref()
-            .filter(|patterns| !patterns.is_empty())
-        {
-            let found = model_select::resolve_scope(patterns, &catalog.models);
-            diagnostics.extend(found.warnings.into_iter().map(Diagnostic::warning));
-            choice.scope = ModelScope::new(&found.models, catalog.default_model.as_deref());
+        match self.scope.as_deref() {
+            None => {}
+            Some([]) => choice.scope = Some(ModelScope::default()),
+            Some(patterns) => {
+                let found = model_select::resolve_scope(patterns, &catalog.models);
+                diagnostics.extend(found.warnings.into_iter().map(Diagnostic::warning));
+                choice.scope = ModelScope::new(&found.models, catalog.default_model.as_deref());
+            }
         }
         let catalog = &catalog.models[..];
         let model = self.model.as_deref().filter(|model| !model.is_empty());
@@ -209,7 +214,9 @@ impl ModelChoice {
     /// The change that gives a chat this choice, or `None` when its saved
     /// preferences already match. `empty` says the chat has no history yet,
     /// so a scope without `--model` chooses its model: the scope's start,
-    /// with the level its pattern gave unless `--thinking` gives one. The
+    /// with the level its pattern gave unless `--thinking` gives one. An
+    /// empty scope clears the chat's scope and its levels and chooses no
+    /// model. The
     /// level is clamped to the chosen model, or to the chat's current one
     /// without a choice, as the reference clamps it; a model without levels
     /// takes none. The scope and its levels go first in the batch, so the
@@ -225,9 +232,12 @@ impl ModelChoice {
             if state.preferences.scoped_thinking != scope.thinking {
                 changes.push(ChatModelChange::ScopedThinking(scope.thinking.clone()));
             }
-            if chosen.is_none() && empty {
-                chosen = Some(&scope.start);
-                thinking = thinking.or_else(|| scope.thinking.get(&scope.start).copied());
+            if let Some(start) = &scope.start
+                && chosen.is_none()
+                && empty
+            {
+                chosen = Some(start);
+                thinking = thinking.or_else(|| scope.thinking.get(start).copied());
             }
         }
         if let Some(id) = chosen
@@ -589,9 +599,13 @@ async fn apply_models(
     session_id: SessionId,
     choice: &ModelChoice,
 ) -> Result<()> {
-    // Only a scope without `--model` asks whether the chat has history.
+    // Only a scope with a start and no `--model` asks whether the chat has
+    // history.
     let empty = choice.model.is_none()
-        && choice.scope.is_some()
+        && choice
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.start.is_some())
         && !has_history(client, session_id).await?;
     let mut retried = false;
     loop {
@@ -937,20 +951,23 @@ mod tests {
                     ("qwen4-standard".into(), PiThinkingLevel::Low),
                     ("plain".into(), PiThinkingLevel::Max),
                 ]),
-                start: "qwen4-abliterated".into(),
+                start: Some("qwen4-abliterated".into()),
             })
         );
         // Without the default model in scope, the first scoped model.
         let (scope, _) = scoped(catalog(), &["plain", "standard"], Some("qwen4-abliterated"));
-        assert_eq!(scope.unwrap().start, "plain");
+        assert_eq!(scope.unwrap().start.as_deref(), Some("plain"));
         let (scope, _) = scoped(catalog(), &["off-only"], None);
-        assert_eq!(scope.unwrap().start, "off-only");
-        // Patterns that match nothing leave the saved scope alone, and so
-        // does a flag without patterns.
+        assert_eq!(scope.unwrap().start.as_deref(), Some("off-only"));
+        // Patterns that match nothing leave the saved scope alone.
         let (scope, warnings) = scoped(catalog(), &["nosuch*"], Some("plain"));
         assert_eq!(scope, None);
         assert_eq!(warnings, ["Warning: No models match pattern \"nosuch*\""]);
-        assert_eq!(scoped(catalog(), &[], None), (None, Vec::new()));
+        // A flag without patterns gives an empty scope, which clears it.
+        assert_eq!(
+            scoped(catalog(), &[], None),
+            (Some(ModelScope::default()), Vec::new())
+        );
         // One ID on two providers is scoped once, with its level.
         let (scope, warnings) = scoped(
             vec![
@@ -971,7 +988,7 @@ mod tests {
             Some(ModelScope {
                 models: strings(&["qwen4-standard"]),
                 thinking: BTreeMap::from([("qwen4-standard".into(), PiThinkingLevel::High)]),
-                start: "qwen4-standard".into(),
+                start: Some("qwen4-standard".into()),
             })
         );
     }
@@ -1023,7 +1040,7 @@ mod tests {
         let scope = ModelScope {
             models: strings(&["qwen4-standard", "plain"]),
             thinking: BTreeMap::from([("qwen4-standard".into(), PiThinkingLevel::Medium)]),
-            start: "qwen4-standard".into(),
+            start: Some("qwen4-standard".into()),
         };
         let choice = ModelChoice {
             scope: Some(scope.clone()),
@@ -1105,8 +1122,35 @@ mod tests {
             ..ModelChoice::default()
         };
         assert_eq!(
-            without_levels.change(&state(repeated), false),
+            without_levels.change(&state(repeated.clone()), false),
             Some(ScopedThinking(BTreeMap::new()))
+        );
+        // An empty scope clears the scope and its levels, and leaves even a
+        // chat without history on its model and level; `--thinking` still
+        // applies.
+        let cleared = ModelChoice {
+            scope: Some(ModelScope::default()),
+            ..ModelChoice::default()
+        };
+        assert_eq!(
+            cleared.change(&state(repeated.clone()), true),
+            Some(Batch(vec![
+                Scope(Vec::new()),
+                ScopedThinking(BTreeMap::new())
+            ]))
+        );
+        assert_eq!(cleared.change(&state(saved.clone()), true), None);
+        let cleared_with_level = ModelChoice {
+            thinking: Some(ReasoningLevel::Xhigh.into()),
+            ..cleared
+        };
+        assert_eq!(
+            cleared_with_level.change(&state(repeated), true),
+            Some(Batch(vec![
+                Scope(Vec::new()),
+                ScopedThinking(BTreeMap::new()),
+                Thinking(ReasoningLevel::Xhigh)
+            ]))
         );
     }
 }

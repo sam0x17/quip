@@ -935,7 +935,7 @@ async fn a_scope_reaches_each_chat_and_starts_only_one_without_history() {
         models: vec!["alternate".into(), "primary".into()],
         thinking: [("primary".to_owned(), PiThinkingLevel::Minimal)].into(),
         // The default model, not the first scoped one.
-        start: "primary".into(),
+        start: Some("primary".into()),
     };
     assert_eq!(prepared.models.scope.as_ref(), Some(&scope));
     let scope_changes = vec![
@@ -988,4 +988,55 @@ async fn a_scope_reaches_each_chat_and_starts_only_one_without_history() {
         assert_eq!(update.expected_revision, 4);
         assert_eq!(update.change, ChatModelChange::Batch(expected));
     }
+}
+
+/// An empty `--models` value reads neither the catalog nor the chat's
+/// history, and clears a saved scope and its levels in one write, so Ctrl+P
+/// cycles every model again.
+#[tokio::test]
+async fn an_empty_scope_clears_the_saved_scope_without_reading_the_catalog() {
+    let id = SessionId::new();
+    let setup = ChatSetup {
+        models: ModelRequest {
+            scope: Some(Vec::new()),
+            ..ModelRequest::default()
+        },
+        ..ChatSetup::default()
+    };
+    assert!(!setup.needs_catalog());
+    let (prepared, diagnostics) = chat_setup::resolve(&setup, &ChatModelCatalog::default());
+    assert!(diagnostics.is_empty());
+    assert_eq!(prepared.models.scope, Some(ModelScope::default()));
+    let mut saved = state(id, 4);
+    saved.preferences.scoped_models = vec!["primary".into()];
+    saved.preferences.scoped_thinking =
+        [("primary".to_owned(), ReasoningLevel::High.into())].into();
+    let seen = scripted(
+        vec![
+            Ok(ServerResult::ChatModels(saved)),
+            Ok(ServerResult::ChatModels(state(id, 5))),
+        ],
+        async |client| {
+            let warnings = apply(client, id, &prepared, false, ChatOrigin::Created)
+                .await
+                .unwrap();
+            assert!(warnings.is_empty());
+        },
+    )
+    .await;
+    assert!(
+        matches!(seen[..], [ClientAction::GetChatModels { session_id }, ClientAction::SetChatModels(_)] if session_id == id),
+        "{seen:?}"
+    );
+    let ClientAction::SetChatModels(update) = &seen[1] else {
+        unreachable!();
+    };
+    assert_eq!(update.expected_revision, 4);
+    assert_eq!(
+        update.change,
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Scope(Vec::new()),
+            ChatModelChange::ScopedThinking(Default::default()),
+        ])
+    );
 }

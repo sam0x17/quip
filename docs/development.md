@@ -3464,11 +3464,13 @@ scope holds it, otherwise on the first scoped model, at that model's level
 unless `--thinking` names one. `--model` overrides that start, and a chat with
 messages keeps its model. The scope and its levels are saved with the other
 model flags as one change, which skips the parts the chat already has. When
-no pattern matches, the saved scope stays as it was. Globs follow the
-reference CLI's matcher, except that they have no extended forms such as
-`+(a|b)` or `{1..3}`, `{a}` without a comma is an alternation, letters outside
-ASCII match only in their own case, and a wildcard can match an ID segment
-that starts with `.`.
+no pattern matches, the saved scope stays as it was. An empty value, such as
+`--models ""`, clears the saved scope and its levels, so Ctrl+P cycles every
+model again, as the reference's empty value leaves its session without a
+scope. Globs follow the reference CLI's matcher, except that they have no
+extended forms such as `+(a|b)` or `{1..3}`, `{a}` without a comma is an
+alternation, letters outside ASCII match only in their own case, and a
+wildcard can match an ID segment that starts with `.`.
 
 `--list-models [SEARCH]` prints Pi's table of the daemon's models, sorted by
 provider and ID: the context ceiling, the request output limit, and whether

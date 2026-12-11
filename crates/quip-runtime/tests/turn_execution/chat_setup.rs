@@ -469,6 +469,36 @@ async fn a_model_scope_starts_a_new_chat_and_leaves_a_used_chat_on_its_model() {
         ),
         ("primary", "low")
     );
+
+    // An empty value clears the scope and its levels, so the chat cycles
+    // every model, and keeps the chat's model and level.
+    let (cleared, diagnostics) = bounded(chat_setup::prepare(&mut client, &scoped(&[])))
+        .await
+        .unwrap();
+    assert!(diagnostics.is_empty());
+    bounded(apply(
+        &mut client,
+        chat.id,
+        &cleared,
+        false,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
+    let unscoped = models(&mut client, chat.id).await;
+    assert!(unscoped.preferences.scoped_models.is_empty());
+    assert!(unscoped.preferences.scoped_thinking.is_empty());
+    assert_eq!(
+        unscoped.preferences.revision,
+        rescoped.preferences.revision + 1
+    );
+    assert_eq!(
+        (
+            unscoped.display.model.as_str(),
+            unscoped.display.thinking.as_str()
+        ),
+        ("primary", "low")
+    );
     drop(client);
     daemon.stop().await;
 }

@@ -410,11 +410,13 @@ mod tests {
             setup.models.scope,
             Some(vec!["sonnet:high".to_owned(), "claude/*".to_owned()])
         );
-        // An empty value gives no pattern, which leaves a saved scope alone.
-        assert_eq!(
-            parse(&["--models", " , "]).setup().0.models.scope,
-            Some(Vec::new())
-        );
+        // An empty value gives no pattern, which clears a saved scope.
+        for empty in [" , ", ""] {
+            assert_eq!(
+                parse(&["--models", empty]).setup().0.models.scope,
+                Some(Vec::new())
+            );
+        }
         assert_eq!(parse(&[]).setup().0.models.scope, None);
         // A pattern may start with a dash, and a later set of flags wins.
         let top = parse(&["--models", "-x"]);
