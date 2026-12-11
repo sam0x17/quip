@@ -6,6 +6,11 @@ use crate::rpc::{
     input::MIN_RECORD_COST,
     test_daemon::{Fixture, fixture},
 };
+use quip_types::{
+    BlobRef, BranchId, ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role,
+    TextBlobKind,
+};
+use std::sync::atomic::Ordering;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -116,4 +121,48 @@ async fn signals_and_a_closed_stdout_stop_the_loop_while_a_refused_line_waits_fo
             .unwrap();
         assert_eq!(exit, expected);
     }
+}
+
+#[tokio::test]
+async fn whole_stored_text_is_not_read_past_what_a_record_can_hold() {
+    let fixture = fixture();
+    let branch_id = BranchId::new();
+    let stored = |sha: char| ContentBlock::TextBlob {
+        source: BlobRef {
+            sha256: sha.to_string().repeat(64),
+            media_type: "text/plain".into(),
+            byte_length: 65 * 1024 * 1024,
+        },
+        preview: "the start".into(),
+        kind: TextBlobKind::Text,
+    };
+    let mut parent = None;
+    for (role, block) in [(Role::User, stored('a')), (Role::Assistant, stored('b'))] {
+        let id = NodeId::new();
+        fixture.daemon.nodes.lock().unwrap().push(ConversationNode {
+            id,
+            session_id: SessionId::new(),
+            branch_id,
+            parent,
+            payload: NodePayload::Message(Message {
+                role,
+                content: vec![block],
+                tool_call_id: None,
+                model: None,
+                usage: None,
+            }),
+            created_at: 0,
+        });
+        parent = Some(id);
+    }
+    let (rpc_stdout, _stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    for command in ["get_fork_messages", "get_last_assistant_text"] {
+        let error = commands::run(&shared, command, serde_json::json!({"type": command}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, RpcErrorCode::TooLarge, "{command}: {error:?}");
+    }
+    assert_eq!(fixture.daemon.blob_reads.load(Ordering::SeqCst), 0);
 }

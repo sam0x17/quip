@@ -2413,16 +2413,20 @@ one response with its `id` when it finishes, in any order. `hello`, `ping` and
 `cancel` answer at once. The read commands share at most two general daemon
 connections, closed after 45 s unused, before the daemon's 60 s idle limit,
 and at most two of `get_messages`, `get_entries`, `get_tree`,
-`get_last_assistant_text` and `read_blob` run at a time: `get_state`,
-`get_available_models`, `get_available_thinking_levels`, `get_session_stats`,
-`get_fork_messages`, `get_commands`, `get_queue`, and the steering and
-follow-up modes, which accept only `one-at-a-time`. Other commands answer Pi's
+`get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
+`get_state`, `get_available_models`, `get_available_thinking_levels`,
+`get_session_stats`, `get_commands`, `get_queue`, and the steering and
+follow-up modes, which accept only `one-at-a-time`. As in Pi 1.8,
+`get_fork_messages` lists the user messages of every branch in the order they
+were written, and `get_last_assistant_text` passes over replies that only
+call tools and stopped or failed replies without text. Other commands answer Pi's
 `Unknown command` until they are served. At most 32 requests are in flight
 beside `hello`, `ping` and `cancel`; `cancel` drops a read's daemon request,
 which closes that connection. Results have Pi's shapes: `AgentMessage` values,
 session entries with ISO times, and models with zero costs and no `baseUrl`.
 Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
-result over the 64 MiB record limit fails `too_large` with a paging hint. The
+result over the 64 MiB record limit fails `too_large` with a paging hint,
+before stored text past that limit is read. The
 control connection holds an ephemeral chat for the process and sends `Status`
 whenever it has been idle for 30 s, whatever stdout is doing. Other
 connections bind to the chat by replaying its creation request, which the

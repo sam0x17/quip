@@ -4,8 +4,9 @@
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
-    BranchId, ClientAction, ClientRequest, Command, CommandOutcome, CommandResult, ErrorCode,
-    EventWait, PROTOCOL_VERSION, ProtocolError, ServerResponse, ServerResult, Session, SessionId,
+    Branch, BranchId, ClientAction, ClientRequest, Command, CommandOutcome, CommandResult,
+    ConversationNode, ErrorCode, EventWait, PROTOCOL_VERSION, ProtocolError, ServerResponse,
+    ServerResult, Session, SessionId,
 };
 use std::{
     collections::VecDeque,
@@ -32,6 +33,10 @@ pub(crate) struct FakeDaemon {
     pub created_at: Arc<AtomicU64>,
     /// The errors the next creation replays answer, one each.
     pub refusals: Arc<Mutex<VecDeque<ErrorCode>>>,
+    /// The bound chat's nodes, all on its active branch, oldest first.
+    pub nodes: Arc<Mutex<Vec<ConversationNode>>>,
+    /// Blob reads asked for, which are all refused.
+    pub blob_reads: Arc<AtomicUsize>,
 }
 
 pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
@@ -86,6 +91,47 @@ impl FakeDaemon {
                         self.created_at.load(Ordering::SeqCst),
                     )),
                 })))
+            }
+            ClientAction::GetSession { session_id } => {
+                let mut chat = session(session_id, 0);
+                if let Some(node) = self.nodes.lock().unwrap().first() {
+                    chat.active_branch = node.branch_id;
+                }
+                Ok(ServerResult::Session(chat))
+            }
+            ClientAction::GetBranch { branch_id } => Ok(ServerResult::Branch(Branch {
+                id: branch_id,
+                session_id: SessionId::new(),
+                head: self.nodes.lock().unwrap().last().map(|node| node.id),
+                context_revision: 0,
+            })),
+            ClientAction::ReadBranch { before, limit, .. } => {
+                let nodes = self.nodes.lock().unwrap();
+                let older = nodes
+                    .iter()
+                    .rev()
+                    .skip_while(|node| before.is_some_and(|before| node.id != before))
+                    .skip(usize::from(before.is_some()));
+                Ok(ServerResult::Nodes(
+                    older.take(limit as usize).cloned().collect(),
+                ))
+            }
+            ClientAction::ReadSessionNodes { after, limit, .. } => {
+                let nodes = self.nodes.lock().unwrap();
+                let newer = nodes
+                    .iter()
+                    .skip_while(|node| after.is_some_and(|after| node.id != after))
+                    .skip(usize::from(after.is_some()));
+                Ok(ServerResult::SessionNodes(
+                    newer.take(limit as usize).cloned().collect(),
+                ))
+            }
+            ClientAction::ReadBlob { .. } => {
+                self.blob_reads.fetch_add(1, Ordering::SeqCst);
+                Err(ProtocolError {
+                    code: ErrorCode::NotFound,
+                    message: "no blobs here".into(),
+                })
             }
             ClientAction::WaitEvents { .. } => Ok(ServerResult::EventWait(Box::new(EventWait {
                 events: Vec::new(),

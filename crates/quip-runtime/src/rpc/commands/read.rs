@@ -11,7 +11,7 @@ use crate::rpc::{
     unexpected,
 };
 use quip_types::{
-    BranchId, ChatModel, ChatModelState, ClientAction, ContentBlock, ContextMessage,
+    BlobRef, BranchId, ChatModel, ChatModelState, ClientAction, ContentBlock, ContextMessage,
     ConversationNode, MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, PiThinkingLevel,
     QueuedInputKind, Role, RunState, ServerResult, SessionId, TextBlobKind, TokenUsage, TurnPhase,
     rpc::{MAX_RPC_OUTPUT_RECORD_BYTES, RpcBlobRef, RpcError, RpcErrorCode},
@@ -275,59 +275,122 @@ pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
     Ok(Data::Value(data))
 }
 
+/// The text blocks of messages, stored text included, which
+/// [`text_of`] joins.
+fn text_blocks<'a>(
+    contents: impl IntoIterator<Item = &'a [ContentBlock]>,
+) -> impl Iterator<Item = &'a ContentBlock> {
+    contents.into_iter().flatten().filter(|block| {
+        matches!(
+            block,
+            ContentBlock::Text { .. }
+                | ContentBlock::TextBlob {
+                    kind: TextBlobKind::Text,
+                    ..
+                }
+        )
+    })
+}
+
+/// Reads the stored text of messages whole, failing with `too_large` before
+/// reading anything when their text together exceeds the record limit.
+async fn stored_text(
+    lease: &mut Lease,
+    contents: &[&[ContentBlock]],
+    what: &str,
+    hint: &str,
+) -> Result<HashMap<String, Vec<u8>>, RpcError> {
+    let bytes = text_blocks(contents.iter().copied()).fold(0_u64, |bytes, block| {
+        bytes.saturating_add(match block {
+            ContentBlock::Text { text } => text.len() as u64,
+            ContentBlock::TextBlob { source, .. } => source.byte_length,
+            _ => 0,
+        })
+    });
+    if bytes > MAX_RPC_OUTPUT_RECORD_BYTES as u64 {
+        return Err(too_large(what, hint));
+    }
+    let sources: Vec<&BlobRef> = text_blocks(contents.iter().copied())
+        .filter_map(|block| match block {
+            ContentBlock::TextBlob { source, .. } => Some(source),
+            _ => None,
+        })
+        .collect();
+    blob_bodies(lease, sources, MAX_RPC_OUTPUT_RECORD_BYTES as u64, hint).await
+}
+
 /// A message's text blocks joined without a separator, as Pi's
-/// `contentText(content, "")`, with stored text read whole.
-async fn text_of(lease: &mut Lease, content: &[ContentBlock]) -> Result<String, RpcError> {
+/// `contentText(content, "")`, with stored text from `bodies`.
+fn text_of(content: &[ContentBlock], bodies: &HashMap<String, Vec<u8>>) -> String {
     let mut text = String::new();
-    for block in content {
+    for block in text_blocks([content]) {
         match block {
             ContentBlock::Text { text: part } => text.push_str(part),
-            ContentBlock::TextBlob {
-                source,
-                kind: TextBlobKind::Text,
-                ..
-            } => {
-                let body = crate::rpc::hydrate::read_blob(lease, source).await?;
-                text.push_str(&String::from_utf8_lossy(&body));
+            ContentBlock::TextBlob { source, .. } => {
+                if let Some(body) = bodies.get(&source.sha256) {
+                    text.push_str(&String::from_utf8_lossy(body));
+                }
             }
             _ => {}
         }
     }
-    Ok(text)
+    text
 }
 
-/// `get_fork_messages`: the active path's user messages with text, oldest
-/// first.
+/// `get_fork_messages`: the user messages with text on every branch of the
+/// chat, in the order they were appended, as Pi lists its session's entries.
 pub(super) async fn get_fork_messages(shared: &Arc<Shared>) -> Outcome {
     let session_id = shared.pool.binding.session_id;
     let mut lease = shared.pool.general().await?;
-    let (_, branch) = chat(&mut lease, session_id).await?;
+    let hint = "read them with get_entries in pages with since and limit, or with blobs \"ref\"";
     let mut prompts = Vec::new();
-    let mut before = None;
+    let mut bytes = 0_u64;
+    let mut after = None;
     loop {
-        let page = path_page(&mut lease, branch.id, before).await?;
-        for node in &page {
+        let ServerResult::SessionNodes(page) = lease
+            .request(ClientAction::ReadSessionNodes {
+                session_id,
+                after,
+                limit: PAGE,
+            })
+            .await?
+        else {
+            return Err(unexpected("nodes"));
+        };
+        let Some(last) = page.last() else { break };
+        after = Some(last.id);
+        for node in page {
             if let NodePayload::Message(Message {
                 role: Role::User,
                 content,
                 ..
-            }) = &node.payload
+            }) = node.payload
             {
-                prompts.push((node.id, content.clone()));
+                // Bounded as the page is read, so a long chat's prompts are
+                // never all held before the limit is checked.
+                bytes = bytes.saturating_add(
+                    serde_json::to_vec(&content).map_or(0, |json| json.len() as u64),
+                );
+                if bytes > MAX_RPC_OUTPUT_RECORD_BYTES as u64 {
+                    return Err(too_large("The chat's prompts", hint));
+                }
+                prompts.push((node.id, content));
             }
         }
-        match older(&page) {
-            Some(next) => before = Some(next),
-            None => break,
-        }
     }
-    let mut messages = Vec::new();
-    for (id, content) in prompts.into_iter().rev() {
-        let text = text_of(&mut lease, &content).await?;
-        if !text.is_empty() {
-            messages.push(json!({"entryId": id.to_string(), "text": text}));
-        }
-    }
+    let contents: Vec<&[ContentBlock]> = prompts
+        .iter()
+        .map(|(_, content)| content.as_slice())
+        .collect();
+    let bodies = stored_text(&mut lease, &contents, "The chat's prompts", hint).await?;
+    drop(lease);
+    let messages: Vec<Value> = prompts
+        .iter()
+        .filter_map(|(id, content)| {
+            let text = text_of(content, &bodies);
+            (!text.is_empty()).then(|| json!({"entryId": id.to_string(), "text": text}))
+        })
+        .collect();
     Ok(Data::Value(json!({ "messages": messages })))
 }
 
@@ -385,7 +448,16 @@ pub(super) async fn get_last_assistant_text(shared: &Arc<Shared>) -> Outcome {
         }
     };
     let text = match reply {
-        Some(content) => text_of(&mut lease, &content).await?,
+        Some(content) => {
+            let bodies = stored_text(
+                &mut lease,
+                &[content.as_slice()],
+                "The reply's text",
+                "read it with get_entries and blobs \"ref\", then read_blob",
+            )
+            .await?;
+            text_of(&content, &bodies)
+        }
         None => String::new(),
     };
     let text = text.trim();

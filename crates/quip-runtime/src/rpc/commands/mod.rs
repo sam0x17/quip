@@ -29,14 +29,16 @@ pub(crate) fn lane(command: &str) -> Option<Lane> {
         | "get_available_models"
         | "get_available_thinking_levels"
         | "get_session_stats"
-        | "get_fork_messages"
         | "get_commands"
         | "get_queue"
         | "set_steering_mode"
         | "set_follow_up_mode" => Lane::Read,
-        "get_messages" | "get_entries" | "get_tree" | "get_last_assistant_text" | "read_blob" => {
-            Lane::Large
-        }
+        "get_messages"
+        | "get_entries"
+        | "get_tree"
+        | "get_fork_messages"
+        | "get_last_assistant_text"
+        | "read_blob" => Lane::Large,
         _ => return None,
     })
 }

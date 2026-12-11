@@ -491,3 +491,47 @@ async fn the_last_assistant_text_passes_over_a_reply_that_only_calls_tools() {
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn fork_messages_list_the_user_messages_of_every_branch_in_the_order_they_were_written() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let session = fixture.session(&mut client, "forked").await;
+    let main = session.active_branch;
+    let first = append(&mut client, session.id, main, said(Role::User, "first")).await;
+    append(&mut client, session.id, main, said(Role::Assistant, "one")).await;
+    let other = BranchId::new();
+    let fork = CommandRequest::new(Command::ForkBranch {
+        session_id: session.id,
+        id: other,
+        from: Some(first),
+    });
+    let response = ask(&mut client, ClientAction::Execute(Box::new(fork))).await;
+    assert!(matches!(response, ServerResult::Command(_)), "{response:?}");
+    let aside = append(&mut client, session.id, other, said(Role::User, "aside")).await;
+    let second = append(&mut client, session.id, main, said(Role::User, "second")).await;
+    let blank = append(&mut client, session.id, main, said(Role::User, "  ")).await;
+    let options = fixture.options(
+        RpcSelection::Existing(session.id),
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (mut host, _) = fixture.rpc(options, 1024 * 1024).await;
+    let forks = host
+        .call(json!({"id": "forks", "type": "get_fork_messages"}))
+        .await;
+    assert_eq!(
+        data(&forks)["messages"],
+        json!([
+            {"entryId": first.to_string(), "text": "first"},
+            {"entryId": aside.to_string(), "text": "aside"},
+            {"entryId": second.to_string(), "text": "second"},
+            // Pi keeps a prompt whose text is blank but not empty.
+            {"entryId": blank.to_string(), "text": "  "},
+        ])
+    );
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    drop(client);
+    daemon.stop().await;
+}
