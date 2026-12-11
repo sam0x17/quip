@@ -717,12 +717,7 @@ impl ClaudeSessionStream {
     /// step (CT §12.4).
     fn observe(&mut self) -> Option<ModelError> {
         let (gate, prepared) = self.audit.as_mut()?.gate.take()?;
-        gate.observe(
-            &prepared,
-            &self.model,
-            self.report.audit.as_ref(),
-            &self.report.drift,
-        )
+        gate.observe(&prepared, self.report.audit.as_ref(), &self.report.drift)
     }
 
     /// The step's outcome once its process has ended.

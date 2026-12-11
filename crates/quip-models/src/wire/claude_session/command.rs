@@ -63,7 +63,13 @@ pub fn is_removed(name: &OsStr) -> bool {
 
 /// The snapshot variables a calibration step keeps (CT §12.2). Everything
 /// else, every credential variable among it, is left out.
-pub const CALIBRATION_KEPT: &[&str] = &["PATH", "SHELL", "LANG"];
+/// `CLAUDE_CODE_SHELL` overrides the shell Claude Code detects, which its
+/// `environment` line names.
+pub const CALIBRATION_KEPT: &[&str] = &["PATH", "SHELL", "LANG", "CLAUDE_CODE_SHELL"];
+
+/// The snapshot variables Claude Code's `environment` line depends on:
+/// a model's calibration is kept per their values ([`super::calibration_key`]).
+pub const SHELL_VARIABLES: &[&str] = &["SHELL", "CLAUDE_CODE_SHELL"];
 
 /// The key a calibration step sends to Quip's loopback server: a dummy,
 /// never a credential.
@@ -699,6 +705,18 @@ mod tests {
                 .all(|(_, value)| !value.to_string_lossy().contains("SENTINEL")),
             "no snapshot credential reaches calibration"
         );
+        // A shell override reaches calibration, as Claude Code's
+        // environment line names the shell it picks.
+        let env = environment(
+            &snapshot().with("CLAUDE_CODE_SHELL", "/opt/bin/bash"),
+            &Profile::Calibration {
+                home: "/cal/home".into(),
+                config_dir: "/cal/config".into(),
+                base_url: "http://127.0.0.1:4242".into(),
+            },
+            &controls(),
+        );
+        assert_eq!(value(&env, "CLAUDE_CODE_SHELL").unwrap(), "/opt/bin/bash");
     }
 
     #[test]

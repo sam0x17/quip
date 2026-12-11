@@ -25,6 +25,7 @@ use quip_models::{
             Audit, CALIBRATION_FAILED, CalibrationRecord, ClaudeSessionGate, ClaudeSessionHost,
             ClaudeSessionProvider, ClaudeSessionSettings, DRIFT_BLOCKED, Drift, Finding,
             GateNotice, RATE_LIMIT_FLOOR_MS, SIGNED_OUT, StepReport, VERSION_BLOCKED,
+            calibration_key,
         },
     },
 };
@@ -242,6 +243,12 @@ fn refused(step: &Step, code: &str) -> String {
     error.message.clone()
 }
 
+/// The calibration key of `MODEL` under the rig's snapshot, whose shell is
+/// `/bin/sh`.
+fn key() -> String {
+    format!("{MODEL} SHELL=/bin/sh")
+}
+
 /// The first step calibrates the binary for the model against the
 /// loopback server, with zero tokens, and keeps an owner-only record per
 /// binary identity; later steps, and a restarted daemon, use it; a
@@ -284,7 +291,11 @@ async fn calibration_is_kept_per_binary_identity() {
         record.sdk_line.as_deref(),
         Some("You are a Claude agent, built on Anthropic's Claude Agent SDK.")
     );
-    let model = &record.models[MODEL];
+    assert_eq!(
+        calibration_key(MODEL, &rig.settings("text").snapshot),
+        key()
+    );
+    let model = &record.models[&key()];
     assert!(model.passed, "{:?}", model.failures);
     assert_eq!(model.templates.objects.len(), 3);
     assert_eq!(model.thinking_type.as_deref(), Some("adaptive"));
@@ -341,7 +352,7 @@ async fn a_failed_calibration_blocks_the_route() {
     assert!(rig.fake.requests().is_empty());
     assert!(rig.runs().is_empty(), "no step started");
     let record = rig.records().remove(0).1;
-    assert!(!record.models[MODEL].passed);
+    assert!(!record.models[&key()].passed);
     let step = run(&provider).await;
     refused(&step, CALIBRATION_FAILED);
     assert_eq!(
@@ -481,6 +492,39 @@ async fn a_changed_conversation_recalibrates_once_then_blocks() {
     let provider =
         ClaudeSessionProvider::new(rig.host.clone(), rig.settings("text")).with_gate(restarted);
     refused(&run(&provider).await, CALIBRATION_FAILED);
+}
+
+/// Templates are kept per shell (CT §12.2): Claude Code's `environment`
+/// line names the snapshot's shell, so chats whose snapshots name different
+/// shells each calibrate once, and no step of either fails for the other's
+/// line. Before, each switch failed a complete step and recalibrated.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_shell_gets_templates_of_its_own() {
+    let rig = Rig::new().await;
+    let sh = rig.provider("text");
+    let bash = rig.provider_with("text", |settings| {
+        settings.snapshot = Arc::new((*settings.snapshot).clone().with("SHELL", "/bin/bash"));
+    });
+    for provider in [&sh, &bash, &bash, &sh, &sh, &bash] {
+        rig.fake.push(anthropic::text(MODEL, "Nine."));
+        let step = run(provider).await;
+        assert!(step.result.is_ok(), "{:?}", step.result);
+        assert_eq!(step.report.audit.unwrap().findings, []);
+    }
+    assert_eq!(rig.fake.requests().len(), 6, "no step paid twice");
+    let record = rig.records().remove(0).1;
+    let mut keys: Vec<&String> = record.models.keys().collect();
+    keys.sort();
+    assert_eq!(keys, [&format!("{MODEL} SHELL=/bin/bash"), &key()]);
+    for model in record.models.values() {
+        assert!(model.passed, "{:?}", model.failures);
+    }
+    let shells: Vec<&Value> = record
+        .models
+        .values()
+        .map(|model| &model.templates.objects[0]["snapshot"]["shell"])
+        .collect();
+    assert_eq!(shells, [&json!("bash"), &json!("sh")]);
 }
 
 /// A changed system prompt or tool list is a purity failure: blocked at

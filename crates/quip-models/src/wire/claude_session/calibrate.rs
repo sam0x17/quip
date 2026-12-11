@@ -1,12 +1,15 @@
 //! Calibration (CT §12.2): what a Claude Code binary does with what the
 //! transport writes, checked once per binary identity and model against
 //! Quip's loopback Messages server ([`Loopback`]), with zero tokens.
+//! A model is calibrated per shell too ([`calibration_key`]): the
+//! templates' `environment` line names it.
 //!
 //! Every calibration step is an ordinary transport step
 //! ([`ClaudeSessionProvider::stream`]) under the calibration profile: a
 //! fresh `HOME` and config dir, `ANTHROPIC_BASE_URL` at the loopback
-//! server, the dummy key, and only the snapshot's `PATH`, `SHELL` and
-//! `LANG`. Nothing connects anywhere but loopback. The steps:
+//! server, the dummy key, and only the snapshot's `PATH`, `SHELL`, `LANG`
+//! and `CLAUDE_CODE_SHELL`. Nothing connects anywhere but loopback. The
+//! steps:
 //!
 //! 1. **Templates.** A three-message history without context lines: Claude
 //!    Code writes its own `environment`, `model` and `date` attachment lines
@@ -31,7 +34,7 @@
 //! A [`CalibrationRecord`] is kept per binary in
 //! `$QUIP_STATE/claude-session/calibration/<version>-<identity>.json`,
 //! owner-only, for the Quip version that ran it; each model's result is
-//! added as the model is first used. Failures are named, never with
+//! added, by its calibration key, as the model is first used. Failures are named, never with
 //! content. A run that fails for its surroundings rather than for anything
 //! Claude Code did ([`Calibration::environmental`]) isn't kept.
 
@@ -90,6 +93,24 @@ const CALIBRATION_STARTED: &str = "1970-01-01";
 const SIGNATURE_REJECTED: &str = "messages.1.content.0: Invalid `signature` in `thinking` block";
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+/// The key a model's calibration is kept under in a [`CalibrationRecord`]:
+/// the wire model, then each of [`super::SHELL_VARIABLES`] the snapshot
+/// sets, as `NAME=value`. Claude Code's `environment` line names the shell,
+/// so chats whose snapshots name different shells each get templates of
+/// their own instead of recalibrating each other.
+pub fn calibration_key(model: &str, snapshot: &EnvView) -> String {
+    let mut key = model.to_owned();
+    for name in super::SHELL_VARIABLES {
+        if let Some(value) = snapshot.get_os(name) {
+            key.push(' ');
+            key.push_str(name);
+            key.push('=');
+            key.push_str(&value.to_string_lossy());
+        }
+    }
+    key
+}
 
 /// Whether `version` is one the transport was tested with.
 pub fn tested(version: &str) -> bool {
@@ -182,6 +203,7 @@ pub struct CalibrationRecord {
     pub sdk_line: Option<String>,
     /// Whether the resend probe ran.
     pub resend_probe: bool,
+    /// Each model's calibration, by [`calibration_key`].
     pub models: BTreeMap<String, ModelCalibration>,
     pub at_ms: u64,
 }
@@ -277,8 +299,8 @@ pub struct CalibrationTarget<'a> {
     pub one_m: bool,
     pub traits: &'a ModelTraits,
     pub display: ThinkingDisplay,
-    /// The chat's snapshot: only its `PATH`, `SHELL` and `LANG` reach the
-    /// calibration steps.
+    /// The chat's snapshot: only [`super::CALIBRATION_KEPT`] of it reaches
+    /// the calibration steps.
     pub snapshot: &'a Arc<EnvView>,
     /// Whether the binary still needs its resend probe.
     pub resend_probe: bool,
@@ -865,6 +887,23 @@ mod tests {
             ..record
         };
         assert!(store.save(&bad).is_err());
+    }
+
+    /// A model's calibration is kept per shell: the key names the model and
+    /// each shell variable the snapshot sets.
+    #[test]
+    fn the_key_names_the_model_and_the_shell() {
+        let bare = EnvView::from_vars([("PATH", "/usr/bin")]);
+        assert_eq!(calibration_key("claude-opus-5-5", &bare), "claude-opus-5-5");
+        let both = EnvView::from_vars([
+            ("CLAUDE_CODE_SHELL", "/opt/bin/bash"),
+            ("SHELL", "/bin/zsh"),
+            ("TERM", "xterm"),
+        ]);
+        assert_eq!(
+            calibration_key("claude-opus-5-5", &both),
+            "claude-opus-5-5 SHELL=/bin/zsh CLAUDE_CODE_SHELL=/opt/bin/bash"
+        );
     }
 
     /// The identity changes when the binary is replaced.

@@ -5,8 +5,8 @@
 //! [`ClaudeSessionGate::prepare`] runs before each step. It finds the
 //! binary's identity, loads its [`CalibrationRecord`] or calibrates
 //! (one binary at a time, steps queuing behind its mutex), and hands back
-//! what the step needs: the version, the model's [`Templates`], and what
-//! the audit expects. The version policy:
+//! what the step needs: the version, the [`Templates`] of the model and
+//! the snapshot's shell ([`calibration_key`]), and what the audit expects. The version policy:
 //!
 //! - older than [`super::MIN_CLAUDE_SESSION`]: blocked,
 //!   `claude.session_version`;
@@ -35,8 +35,8 @@ use super::{
     Audit, ClaudeSessionHost, ClaudeSessionSettings, Drift,
     audit::{AuditReport, Finding, Verdict},
     calibrate::{
-        BinaryIdentity, CalibrationRecord, CalibrationStore, CalibrationTarget, calibrate, tested,
-        too_old,
+        BinaryIdentity, CalibrationRecord, CalibrationStore, CalibrationTarget, calibrate,
+        calibration_key, tested, too_old,
     },
     context::Templates,
 };
@@ -109,6 +109,8 @@ impl fmt::Display for GateNotice {
 pub struct Prepared {
     /// The binary, for [`ClaudeSessionGate::observe`].
     pub identity: String,
+    /// The model's calibration key: the model and the snapshot's shell.
+    pub key: String,
     pub version: String,
     pub templates: Templates,
     pub sdk_line: Option<String>,
@@ -122,10 +124,10 @@ pub struct Prepared {
 #[derive(Debug, Default)]
 struct Binary {
     record: Option<CalibrationRecord>,
-    /// Models to calibrate again before their next step.
+    /// Calibration keys to calibrate again before their next step.
     recalibrate: HashSet<String>,
-    /// Models already recalibrated for a changed conversation: the next
-    /// change blocks.
+    /// Calibration keys already recalibrated for a changed conversation:
+    /// the next change blocks.
     retried: HashSet<String>,
     /// When a step last left no request records: steps until
     /// [`RECORDS_RECHECK`] after it use the debug-log audit.
@@ -231,7 +233,8 @@ impl ClaudeSessionGate {
     }
 
     /// What a step of `settings` on `host` needs, calibrating first when
-    /// the binary or the model hasn't been; or why the route is blocked.
+    /// the binary, or the model with the snapshot's shell, hasn't been; or
+    /// why the route is blocked.
     pub async fn prepare(
         &self,
         host: &ClaudeSessionHost,
@@ -262,6 +265,7 @@ impl ClaudeSessionGate {
         let shared = self.binary(&identity.hash);
         let _calibrating = shared.calibrating.lock().await;
         let model = settings.model.clone();
+        let key = calibration_key(&model, &settings.snapshot);
         let needed = {
             let mut binary = lock(&shared.state);
             if binary.record.is_none() {
@@ -275,9 +279,9 @@ impl ClaudeSessionGate {
             let known = binary
                 .record
                 .as_ref()
-                .and_then(|record| record.models.get(&model))
+                .and_then(|record| record.models.get(&key))
                 .is_some();
-            (!known || binary.recalibrate.contains(&model)).then(|| {
+            (!known || binary.recalibrate.contains(&key)).then(|| {
                 binary
                     .record
                     .as_ref()
@@ -285,7 +289,7 @@ impl ClaudeSessionGate {
             })
         };
         if let Some(probed) = needed {
-            self.run(&identity, &shared, host, settings, !probed)
+            self.run(&identity, &shared, host, settings, &key, !probed)
                 .await?;
         }
         let binary = lock(&shared.state);
@@ -298,7 +302,7 @@ impl ClaudeSessionGate {
         }
         let calibrated = record
             .models
-            .get(&model)
+            .get(&key)
             .ok_or_else(|| ModelError::new(ErrorKind::Protocol, "no model calibration"))?;
         if !calibrated.passed {
             return Err(refused(
@@ -320,6 +324,7 @@ impl ClaudeSessionGate {
         }
         Ok(Prepared {
             identity: identity.hash.clone(),
+            key,
             version: record.version.clone(),
             templates: calibrated.templates.clone(),
             sdk_line: record.sdk_line.clone(),
@@ -331,14 +336,16 @@ impl ClaudeSessionGate {
         })
     }
 
-    /// Calibrates `settings.model` on the binary and keeps the result. The
-    /// caller holds the binary's calibration mutex.
+    /// Calibrates `settings.model` with the snapshot's shell on the binary
+    /// and keeps the result under `key`. The caller holds the binary's
+    /// calibration mutex.
     async fn run(
         &self,
         identity: &BinaryIdentity,
         shared: &Cell,
         host: &ClaudeSessionHost,
         settings: &ClaudeSessionSettings,
+        key: &str,
         resend_probe: bool,
     ) -> Result<(), ModelError> {
         let model = settings.model.clone();
@@ -400,8 +407,8 @@ impl ClaudeSessionGate {
                 record.failures.push("resend probe".into());
             }
         }
-        record.models.insert(model.clone(), calibration.model);
-        binary.recalibrate.remove(&model);
+        record.models.insert(key.to_owned(), calibration.model);
+        binary.recalibrate.remove(key);
         binary.debug_log = None;
         // A record that can't be kept still holds for this daemon.
         let _ = self.inner.store.save(&record);
@@ -414,11 +421,11 @@ impl ClaudeSessionGate {
     pub fn observe(
         &self,
         prepared: &Prepared,
-        model: &str,
         audit: Option<&AuditReport>,
         drift: &[Drift],
     ) -> Option<ModelError> {
         let identity = prepared.identity.as_str();
+        let key = prepared.key.as_str();
         let version = prepared.version.clone();
         for kind in drift {
             self.notice(
@@ -459,7 +466,7 @@ impl ClaudeSessionGate {
         }
         match audit.verdict() {
             Verdict::Clean | Verdict::Notice => {
-                binary.retried.remove(model);
+                binary.retried.remove(key);
                 None
             }
             Verdict::DebugLog => {
@@ -467,13 +474,13 @@ impl ClaudeSessionGate {
                 self.notice(identity, GateNotice::RecordsMissing { version });
                 None
             }
-            Verdict::Recalibrate if !binary.retried.contains(model) => {
-                binary.retried.insert(model.to_owned());
-                binary.recalibrate.insert(model.to_owned());
+            Verdict::Recalibrate if !binary.retried.contains(key) => {
+                binary.retried.insert(key.to_owned());
+                binary.recalibrate.insert(key.to_owned());
                 Some(retry_after_drift())
             }
             Verdict::Recalibrate => {
-                binary.retried.remove(model);
+                binary.retried.remove(key);
                 Some(self.block(
                     &mut binary,
                     &audit.failures(),
