@@ -280,6 +280,22 @@ impl Host {
         response
     }
 
+    /// Sends one command and returns its response and the other records
+    /// written before it.
+    async fn call_among_events(&mut self, command: Value) -> (Value, Vec<Value>) {
+        let id = command["id"].clone();
+        assert!(id.is_string(), "calls carry an id");
+        self.send_all(std::slice::from_ref(&command)).await;
+        let mut others = Vec::new();
+        loop {
+            let record = self.next().await;
+            if record["type"] == "response" && record["id"] == id {
+                return (record, others);
+            }
+            others.push(record);
+        }
+    }
+
     /// Forwards a signal and returns how the process ended, after its
     /// stdout.
     async fn signal(mut self, signal: RpcSignal) -> RpcExit {

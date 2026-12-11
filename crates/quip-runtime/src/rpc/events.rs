@@ -245,7 +245,8 @@ struct Pump {
     controls: mpsc::Receiver<Control>,
     failing: watch::Sender<bool>,
     subscription: Subscription,
-    /// The journal cursor every event up to which is translated.
+    /// The journal cursor every event of the chat up to which is
+    /// translated, at most the chat's head.
     cursor: EventSequence,
     /// The chat's translator, once its state is read.
     translator: Option<Translator>,
@@ -506,13 +507,18 @@ impl Pump {
             self.cursor = event.sequence;
         }
         let reached = events.last().map_or(self.cursor, |event| event.sequence);
-        if reached >= session_head {
-            // No event of the chat lies between its head and the journal's.
-            self.cursor = self.cursor.max(head);
-            self.pool.binding.advance(session_head);
+        // The cursor stays within the chat's journal, so every cursor the
+        // process reports can rewind the stream. No event of the chat lies
+        // between its head and the journal's, so a page that reaches the
+        // chat's head lets responses waiting for any event up to the
+        // journal's head go.
+        let written = if reached >= session_head {
+            self.cursor = self.cursor.max(session_head);
+            self.cursor.max(head)
         } else {
-            self.pool.binding.advance(reached);
-        }
+            self.cursor
+        };
+        self.pool.binding.advance(self.cursor);
         if let Some(preview) = preview
             && let Some(watch) = self.watch.as_mut()
             && watch.run_id == preview.lease.run_id
@@ -528,7 +534,7 @@ impl Pump {
                 .preview(&preview, self.cursor);
             self.emit(out).await;
         }
-        self.output.mark(self.cursor);
+        self.output.mark(written);
         Ok(())
     }
 

@@ -546,3 +546,58 @@ async fn a_rewound_stream_replays_journal_events_and_the_runs_after_its_cursor()
     assert_eq!(host.close().await, RpcExit::InputClosed);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn every_cursor_the_stream_reports_rewinds_it_while_another_chat_writes() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let (_session, options) = saved_chat(&fixture, &mut client).await;
+    let (mut host, ready) = fixture.rpc(options, 1024 * 1024).await;
+    let head = ready["eventCursor"].as_u64().unwrap();
+    // Another chat writes after the bound chat's newest event.
+    let other = fixture.session(&mut client, "another chat").await;
+    let written = journal(&mut client, other.id, head).await;
+    assert!(!written.is_empty(), "the journal moves past the bound chat");
+
+    // A rewind reads the bound chat's events again, with the head of the
+    // whole journal, which the other chat moved.
+    host.send_all(&[json!({"id": "rewind", "type": "subscribe", "after": 0, "journal": true})])
+        .await;
+    let mut rewound = None;
+    let mut reached = false;
+    while rewound.is_none() || !reached {
+        let record = host.next().await;
+        if record["type"] == "response" {
+            rewound = Some(record);
+        } else if record["type"] == "journal_event" && record["seq"] == head {
+            reached = true;
+        }
+    }
+    assert_eq!(data(&rewound.unwrap()), &json!({"cursor": 0, "head": head}));
+
+    // The stream's cursor stops at the chat's head, as the others do, and
+    // rewinds the stream there.
+    let (current, _) = host
+        .call_among_events(json!({"id": "current", "type": "subscribe"}))
+        .await;
+    assert_eq!(data(&current), &json!({"cursor": head, "head": head}));
+    let (state, _) = host
+        .call_among_events(json!({"id": "state", "type": "get_state"}))
+        .await;
+    assert_eq!(data(&state)["eventCursor"], head);
+    let (ping, _) = host
+        .call_among_events(json!({"id": "ping", "type": "ping"}))
+        .await;
+    assert_eq!(data(&ping)["eventCursor"], head);
+    let (again, records) = host
+        .call_among_events(json!({"id": "again", "type": "subscribe", "after": head}))
+        .await;
+    assert_eq!(data(&again), &json!({"cursor": head, "head": head}));
+    assert_eq!(
+        records,
+        [json!({"type": "resync", "reason": "replay", "cursor": head})]
+    );
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    daemon.stop().await;
+}
