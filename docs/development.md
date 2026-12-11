@@ -1166,7 +1166,10 @@ saved with the decisions and survives a restart; an ephemeral chat's stays in
 memory and goes with the chat, and only a connection bound to that chat can
 read or set it. A child agent's chat follows its root chat's decision and
 cannot choose. Prompt templates, context files and skills load whatever the
-decision, and a folder with only those has nothing to decide.
+decision, and a folder with only those is never asked about. A decision
+saved for such a folder, with `/trust` or `quip trust`, still puts its
+project skills ahead of the user's, as
+[Skills](#skills-and-captured-environments) describes.
 A daemon of the same protocol version from before project trust refuses both
 requests with `InvalidRequest`; a client learns from that refusal, not from
 the protocol version, whether its daemon serves project trust.
@@ -4417,8 +4420,21 @@ name wins:
 
 Project skills come after the user's, so a repository cannot replace a user's
 skill of the same name; the startup listing names each such collision under
-`[Skill warnings]`. A trusted folder's project skills could come first once
-Quip's project trust decisions reach discovery. Project roots
+`[Skill warnings]`. When a trust decision trusts the chat's folder, its
+project roots come first instead, ahead of `additional_dirs`, and the other
+roots keep their order behind them, so a project skill replaces a skill of
+the same name from any other root, and the listing names the copy it
+replaced, unless that copy is a built-in skill. The decision is the
+one that governs the folder's MCP servers and extensions: the chat's own
+decision, the folder's saved decision or one saved for a folder above it,
+or else `default_project_trust = "always"`. A folder that nothing decides is
+not trusted for this, even when `/trust` says `Current session: trusted`
+because it has no servers or extensions to start. A child agent's chat
+follows its root chat's decision, and a folder that cannot be opened is not
+trusted. Discovery reads the decision when a turn starts and for each
+listing and `/skill:` command, so a choice saved with `/trust` or `quip
+trust` reaches the model at the chat's next turn and `/skill:` at once, and
+the slash menu when the chat is next opened or after `/reload`. Project roots
 hold text the model reads, so project trust does not gate them, and
 `project = false` in `[skills]` turns them off. A project root that is also a
 user root, such as `.agents/skills` or `.quip/skills` in a chat that runs in
@@ -4447,9 +4463,14 @@ directory out with a warning. The additional, Codex, Claude and plugin roots
 find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
 Project roots may use at most a quarter of each discovery limit, 128 skills,
 4,096 directory entries, 256 directories and 2 MiB of paths, so a large
-repository cannot crowd out the global roots; past that, `project skill limit
+repository cannot crowd out the global roots, also when a trusted folder's
+come first; past that, `project skill limit
 reached; later project skills were not loaded` appears under `[Skill
-warnings]`, naming the first project skill left out. A file that is not a
+warnings]`, naming the first project skill left out. The 64 KiB the
+model's skill index may take is not divided: once it is full, discovery
+stops with `skill metadata index byte limit reached`, and the roots it would
+have searched next, which for a trusted folder can be the user's, offer
+nothing. A file that is not a
 skill, a disabled skill or a duplicate name never counts toward a skill limit.
 Discovery runs when each turn starts, so a new project skill reaches the model
 at the chat's next turn, and the slash menu when the chat opens or after

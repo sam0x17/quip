@@ -199,7 +199,8 @@ impl TurnSkills {
         }
         #[cfg(test)]
         slow_discovery(chat.environment, cancelled);
-        skills::discover_with_cancellation(&paths, &self.settings, &self.limits, cancelled)
+        ChatSkillPaths::new(paths, chat.order.clone())
+            .discover(&self.settings, &self.limits, cancelled)
             .map(Some)
     }
 }
@@ -210,6 +211,78 @@ struct ChatPaths<'a> {
     cwd: &'a Path,
     /// Quip's config directory.
     config: &'a Path,
+    order: &'a SkillOrder,
+}
+
+/// What decides the order of a chat's skill roots: the project trust of the
+/// chat's folder, or for a child agent's chat its root chat's, as it is when
+/// discovery runs. A folder that a trust decision trusts has its project
+/// skills searched first, so they replace the user's skills of the same
+/// name; any other folder's come after the user's own.
+#[derive(Clone)]
+pub(crate) struct SkillOrder {
+    trust: Arc<ProjectTrust>,
+    /// The journal that holds the chat and a child's root chat.
+    journal: JournalHandle,
+    session: Session,
+    /// An ephemeral chat's grant.
+    grant: Option<GrantCell>,
+}
+
+impl SkillOrder {
+    /// The order for `session`, held in `journal`, with an ephemeral
+    /// chat's `grant`.
+    pub(crate) fn new(
+        trust: &Arc<ProjectTrust>,
+        journal: &JournalHandle,
+        session: &Session,
+        grant: Option<GrantCell>,
+    ) -> Self {
+        Self {
+            trust: trust.clone(),
+            journal: journal.clone(),
+            session: session.clone(),
+            grant,
+        }
+    }
+
+    /// `paths` with the project roots first when a trust decision trusts
+    /// the chat's folder now. It blocks.
+    fn apply(&self, paths: SkillPaths) -> SkillPaths {
+        let trusted = self
+            .trust
+            .folder_decision(&self.journal, &self.session, self.grant.as_ref())
+            .is_some_and(|decision| decision.trusted);
+        paths.with_project_first(trusted)
+    }
+}
+
+/// A chat's skill paths, whose roots are ordered when discovery runs.
+pub(crate) struct ChatSkillPaths {
+    paths: SkillPaths,
+    order: SkillOrder,
+}
+
+impl ChatSkillPaths {
+    pub(crate) fn new(paths: SkillPaths, order: SkillOrder) -> Self {
+        Self { paths, order }
+    }
+
+    /// Discovers the chat's skills with `settings`, reading the folder's
+    /// trust first when its project roots are searched. It blocks.
+    pub(crate) fn discover(
+        self,
+        settings: &SkillSettings,
+        limits: &DiscoveryLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<SkillCatalog, SkillError> {
+        let paths = if settings.project {
+            self.order.apply(self.paths)
+        } else {
+            self.paths
+        };
+        skills::discover_with_cancellation(&paths, settings, limits, cancelled)
+    }
 }
 
 /// The skill paths of a chat's turns, which its inventory and `/skill:`
@@ -335,6 +408,7 @@ impl SessionResources {
         let root = session.parent_id.is_none();
         let environment = chat.map(|chat| chat.environment.clone());
         let grant = chat.map(|chat| chat.trust_grant.clone());
+        let order = SkillOrder::new(&self.trust, journal, &session, grant.clone());
         // The listing names the project extensions the chat's next turn
         // starts, which a new chat's baseline can admit.
         if root && turns.is_some() && !matches!(request, Request::Expand { .. }) {
@@ -365,6 +439,7 @@ impl SessionResources {
                         paths: &paths,
                         environment: &environment,
                         grant: grant.clone(),
+                        order: &order,
                         settings,
                         root,
                         turns: turns.as_deref(),
@@ -387,6 +462,7 @@ impl SessionResources {
                             environment: &environment,
                             cwd,
                             config: &paths.config,
+                            order: &order,
                         };
                         if !templates_only
                             && let Some(command) = skill_block::split_skill_command(&input)
@@ -515,6 +591,8 @@ struct Inventory<'a> {
     environment: &'a [(OsString, OsString)],
     /// An ephemeral chat's trust grant.
     grant: Option<GrantCell>,
+    /// What orders the chat's skill roots.
+    order: &'a SkillOrder,
     /// The global settings, `None` without a file, or why they could not be
     /// read.
     settings: Result<Option<Settings>, String>,
@@ -629,6 +707,7 @@ impl Inventory<'_> {
             environment: self.environment,
             cwd: self.cwd,
             config: &self.paths.config,
+            order: self.order,
         };
         let catalog = match turn.catalog(&chat, self.cancelled) {
             Ok(Some(catalog)) => catalog,

@@ -13,7 +13,7 @@ use super::{
     BaselineChat, ChatPresence, ChoiceChat, ChoiceOutcome, Decider, Evaluation, Grant,
     IdentityCache, ProjectScan, ScanError, ScanInput, TrustError, TrustStore, apply_choice,
     baseline_diagnostic, baseline_new_chat, child_directory, discovery_root, evaluate,
-    evaluate_child, scan_directory,
+    evaluate_child, folder_decision, scan_directory,
 };
 use crate::{
     EnvironmentStore, RuntimePaths, SettingsError, SettingsStore,
@@ -27,8 +27,8 @@ use quip_tools::native::{
     CONFIG_DIR_VARIABLE, Cancellation, SESSION_ID_VARIABLE, STATE_DIR_VARIABLE,
 };
 use quip_types::{
-    ClientAction, Command, CommandResult, DefaultProjectTrust, ErrorCode, ProjectTrustUpdate,
-    ProtocolError, ServerResult, Session, SessionId,
+    ClientAction, Command, CommandResult, DefaultProjectTrust, ErrorCode, FolderDecision,
+    ProjectTrustUpdate, ProtocolError, ServerResult, Session, SessionId,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -195,6 +195,45 @@ impl ProjectTrust {
             environment: tool_environment(environment, session_id, &self.paths),
             ephemeral,
         }
+    }
+
+    /// The decision that governs the folder of the chat `session` now: the
+    /// chat's grant, the saved decisions and `default_project_trust`, as an
+    /// evaluation resolves them, without a scan. A child agent's chat
+    /// follows its root chat's folder and grant, read from `journal`, as its
+    /// resources do. `ephemeral` is an ephemeral chat's grant. `None` when
+    /// the folder cannot be opened or the root chat cannot be read, which
+    /// trusts nothing. Skills read it to put a trusted folder's own first.
+    /// It blocks.
+    pub(crate) fn folder_decision(
+        &self,
+        journal: &JournalHandle,
+        session: &Session,
+        ephemeral: Option<&GrantCell>,
+    ) -> Option<FolderDecision> {
+        let (id, cwd, ephemeral) = if session.root_id == session.id {
+            (
+                session.id,
+                PathBuf::from(session.effective_cwd()),
+                ephemeral,
+            )
+        } else {
+            let root_id = session.root_id;
+            let root = call_blocking(journal, move |store| store.get_session(root_id))?;
+            (root.id, PathBuf::from(root.effective_cwd()), None)
+        };
+        let root = discovery_root(&cwd).ok()?;
+        let snapshot = self.store.snapshot();
+        let grant = match ephemeral {
+            Some(cell) => lock(cell).clone(),
+            None => snapshot.grant(id).cloned(),
+        };
+        Some(folder_decision(
+            root.to_str()?,
+            grant.as_ref(),
+            &snapshot,
+            self.policy(),
+        ))
     }
 
     /// Scans a root chat's folder and evaluates it now, for a caller that

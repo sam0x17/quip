@@ -23,7 +23,7 @@ use crate::{
     journal::JournalHandle,
     live::LivePreviews,
     mcp::McpServers,
-    resources::{BuiltinSkills, TurnResources},
+    resources::{BuiltinSkills, ChatSkillPaths, SkillOrder, TurnResources},
     trust::{ProjectTrust, TrustContext},
 };
 use quip_agent::{
@@ -36,7 +36,7 @@ use quip_models::{
 };
 pub use quip_store::MailLimits;
 use quip_store::{BlobStore, CommandDisposition};
-use quip_tools::skills::{self, DiscoveryLimits, SkillPaths, SkillSettings};
+use quip_tools::skills::{DiscoveryLimits, SkillPaths, SkillSettings};
 use quip_tools::{ToolError, native::*};
 use quip_types::*;
 use std::{
@@ -321,7 +321,7 @@ struct PreparedExecution {
     session_id: SessionId,
     ephemeral: Option<Arc<EphemeralChat>>,
     tool_context: ToolContext,
-    skill_paths: Option<SkillPaths>,
+    skill_paths: Option<ChatSkillPaths>,
     turn: TurnSettings,
     root_session: bool,
     child: Option<AgentRecord>,
@@ -1083,7 +1083,14 @@ impl Supervisor {
                 &self.resource_config_dir,
             )
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?
-            .map(|paths| self.builtin_skills.add(paths, &turn.skill_settings))
+            .map(|paths| {
+                // The chat folder's trust orders the roots when the turn starts.
+                let grant = ephemeral.as_ref().map(|chat| chat.trust_grant.clone());
+                ChatSkillPaths::new(
+                    self.builtin_skills.add(paths, &turn.skill_settings),
+                    SkillOrder::new(&self.trust, &self.journal, &session, grant),
+                )
+            })
         } else {
             None
         };
@@ -1304,11 +1311,7 @@ impl Supervisor {
                         let resources =
                             resource_roots.prompt_resources(&resource_cwd, &resource_config)?;
                         let catalog = skill_paths
-                            .map(|paths| {
-                                skills::discover_with_cancellation(
-                                    &paths, &settings, &limits, cancelled,
-                                )
-                            })
+                            .map(|paths| paths.discover(&settings, &limits, cancelled))
                             .transpose()
                             .map_err(|error| error.to_string())?;
                         Ok((resources, catalog))

@@ -88,14 +88,14 @@ async fn project_chat(fixture: &Fixture, client: &mut Client, cwd: &Path) -> Ses
     session
 }
 
-async fn trust_view(client: &mut Client, session_id: SessionId) -> ProjectTrustView {
+pub(super) async fn trust_view(client: &mut Client, session_id: SessionId) -> ProjectTrustView {
     match ask(client, ClientAction::GetProjectTrust { session_id }).await {
         ServerResult::ProjectTrust(view) => *view,
         other => panic!("expected the chat's project trust, got {other:?}"),
     }
 }
 
-async fn choose(
+pub(super) async fn choose(
     client: &mut Client,
     view: &ProjectTrustView,
     choice: ProjectTrustChoice,
@@ -211,7 +211,11 @@ async fn call_notes(listener: &TcpListener, client: &mut Client, session: &Sessi
 }
 
 /// Serves one turn that finishes at once, and returns its request.
-async fn quiet_turn(listener: &TcpListener, client: &mut Client, session: &Session) -> Value {
+pub(super) async fn quiet_turn(
+    listener: &TcpListener,
+    client: &mut Client,
+    session: &Session,
+) -> Value {
     let run = turn(client, session).await;
     let (mut stream, first) = request(listener).await;
     reply(&mut stream, &done()).await;

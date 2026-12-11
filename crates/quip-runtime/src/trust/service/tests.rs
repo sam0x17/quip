@@ -1,9 +1,9 @@
 use super::*;
 use crate::{ephemeral::EphemeralChats, journal::Job, trust::DecidedBy};
 use quip_types::{
-    BranchId, Command, CommandRequest, EffectKind, InlineEnvironment, Message, NodeId,
-    ProjectResourceInfo, ProjectTrustChoice, ProjectTrustView, ResourceTrustState, Role, Run,
-    RunId, ToolInvocationId,
+    BranchId, Command, CommandRequest, DecisionSource, EffectKind, InlineEnvironment, Message,
+    NodeId, ProjectResourceInfo, ProjectTrustChoice, ProjectTrustView, ResourceTrustState, Role,
+    Run, RunId, ToolInvocationId,
 };
 use std::{fs, sync::mpsc as std_mpsc, time::Instant};
 use tempfile::TempDir;
@@ -362,4 +362,99 @@ async fn nothing_but_an_ephemeral_chat_keeps_its_grant() {
         "only the chat may keep its grant"
     );
     assert!(!chats.contains(session.id).await);
+}
+
+/// Creates a chat in `cwd`, a child agent's chat when it has a `parent`.
+fn create_chat(store: &mut Store, cwd: &Path, parent: Option<SessionId>) -> Session {
+    let outcome = store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: parent,
+                cwd: cwd.to_str().unwrap().into(),
+                name: "folder decision fixture".into(),
+                environment: None,
+            }),
+            1000,
+        )
+        .unwrap();
+    let CommandResult::Session(session) = outcome.result else {
+        panic!("expected the chat");
+    };
+    session
+}
+
+#[test]
+fn a_chats_folder_decision_follows_its_grant_and_a_child_its_root_chat() {
+    let fixture = Fixture::new();
+    let other = tempfile::tempdir().unwrap();
+    let outside = fs::canonicalize(other.path()).unwrap();
+    let gone = outside.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let mut store = Store::in_memory().unwrap();
+    let root = create_chat(&mut store, &fixture.root, None);
+    let undecided = create_chat(&mut store, &outside, None);
+    let removed = create_chat(&mut store, &gone, None);
+    // Each child runs in the other folder than its root chat.
+    let child = create_chat(&mut store, &outside, Some(root.id));
+    let undecided_child = create_chat(&mut store, &fixture.root, Some(undecided.id));
+    let journal = worker(store);
+    let decision =
+        |session: &Session, grant| fixture.trust.folder_decision(&journal, session, grant);
+
+    // The folder follows the trusted folder above it; one that nothing
+    // decides is not trusted while the policy asks.
+    let trusted = FolderDecision {
+        trusted: true,
+        source: DecisionSource::Inherited {
+            path: fixture.top.to_str().unwrap().into(),
+        },
+    };
+    let not_trusted = FolderDecision {
+        trusted: false,
+        source: DecisionSource::Undecided,
+    };
+    assert_eq!(decision(&root, None), Some(trusted.clone()));
+    assert_eq!(decision(&undecided, None), Some(not_trusted.clone()));
+    // A child agent's chat follows its root chat's folder, wherever it runs.
+    assert_eq!(decision(&child, None), Some(trusted));
+    assert_eq!(decision(&undecided_child, None), Some(not_trusted));
+    // A folder that cannot be opened trusts nothing.
+    fs::remove_dir(&gone).unwrap();
+    assert_eq!(decision(&removed, None), None);
+
+    // The chat's own decision governs it, and its children.
+    let root_folder = fixture.root.to_str().unwrap().to_owned();
+    fixture
+        .trust
+        .store
+        .update(&|_| ChatPresence::Unknown, |change| {
+            change.set_grant(root.id, &root_folder, false, None);
+            Ok(())
+        })
+        .unwrap();
+    let granted = FolderDecision {
+        trusted: false,
+        source: DecisionSource::Grant,
+    };
+    assert_eq!(decision(&root, None), Some(granted.clone()));
+    assert_eq!(decision(&child, None), Some(granted));
+    // An ephemeral chat's grant is the one it keeps in memory.
+    let revision = fixture.trust.store.snapshot().file.revision;
+    let ephemeral: GrantCell = Arc::new(Mutex::new(Some(Grant {
+        root: outside.to_str().unwrap().into(),
+        trusted: true,
+        revision,
+        decided_at_ms: 0,
+        last_used_ms: 0,
+        approved: None,
+    })));
+    assert_eq!(
+        decision(&undecided, Some(&ephemeral)),
+        Some(FolderDecision {
+            trusted: true,
+            source: DecisionSource::Grant,
+        })
+    );
 }

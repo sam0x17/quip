@@ -240,7 +240,7 @@ enum Action {
         command: extension_cli::ExtensionAction,
     },
     /// Review and save which folders may start their project MCP servers and
-    /// extensions.
+    /// extensions and put their project skills first.
     Trust {
         #[command(subcommand)]
         command: trust_cli::TrustAction,
