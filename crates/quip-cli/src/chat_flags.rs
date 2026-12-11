@@ -47,13 +47,16 @@ pub struct ChatFlags {
         overrides_with = "list_models"
     )]
     pub list_models: Option<Option<String>>,
-    /// Trust project-local files for this run
-    // Approves the folder's current project MCP servers and extensions for
-    // each chat the process opens, as "this session only" does. The later
-    // of the two flags wins.
+    /// Start the folder's current project MCP servers and extensions in the
+    /// chat this command opens; the chat keeps this decision
+    // Approves them as "this session only" does, for each chat the process
+    // opens; the terminal client applies it to the first chat it opens.
+    // Prompts, context files and skills load whatever the decision. The
+    // later of the two flags wins.
     #[arg(short = 'a', long, overrides_with_all = ["approve", "no_approve"])]
     pub approve: bool,
-    /// Ignore project-local files for this run
+    /// Start none of the folder's project MCP servers and extensions in the
+    /// chat this command opens; the chat keeps this decision
     #[arg(long, overrides_with_all = ["approve", "no_approve"])]
     pub no_approve: bool,
 }

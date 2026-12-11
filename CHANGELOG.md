@@ -123,10 +123,11 @@ journal format or the library APIs.
   environment of its latest chat, and `allow` asks on a terminal or takes the
   reviewed `--digest` or `--yes`.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
-- `-a`/`--approve` and `--no-approve` (`-na`) start or ignore the project MCP
-  servers and extensions of each chat the process opens, for that chat alone.
-  Without them, print mode says on stderr when a folder's resources are
-  ignored because it is not trusted or because they changed.
+- `-a`/`--approve` and `--no-approve` (`-na`) start or ignore a folder's
+  project MCP servers and extensions in the chat a command opens, and the
+  chat keeps that decision. The terminal client applies them to the first
+  chat it opens. Without them, print mode says on stderr when a folder's
+  resources are ignored because it is not trusted or because they changed.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
