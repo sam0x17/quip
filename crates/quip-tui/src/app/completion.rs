@@ -4,6 +4,7 @@
 mod paths;
 
 use crate::editor::{EditError, Editor};
+use quip_types::fuzzy::fuzzy_filter;
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -167,6 +168,11 @@ impl Menu {
         (name, desc)
     }
 
+    /// Offers the commands whose names match the text after a leading slash,
+    /// best first, through the shared fuzzy matcher: a name matches when every
+    /// whitespace-separated token appears in it in order, ignoring case. Equal
+    /// scores keep the menu's order of built-ins, templates, then extension
+    /// commands, and an empty query lists them all in that order.
     pub(super) fn refresh(&mut self, before_cursor: &str) {
         self.close();
         let trimmed = before_cursor.trim_start();
@@ -176,15 +182,8 @@ impl Menu {
             return;
         };
         self.start = before_cursor.len() - trimmed.len();
-        let needle = prefix.to_lowercase();
-        let mut ranked: Vec<_> = (0..COMMANDS.len() + self.templates.len() + self.extensions.len())
-            .filter_map(|index| {
-                match_score(&needle, &self.command(index).0.to_lowercase())
-                    .map(|score| (score, index))
-            })
-            .collect();
-        ranked.sort_unstable();
-        self.matches = ranked.into_iter().map(|(_, index)| index).collect();
+        let commands = (0..COMMANDS.len() + self.templates.len() + self.extensions.len()).collect();
+        self.matches = fuzzy_filter(commands, prefix, |&index| self.command(index).0);
         self.selected = 0;
     }
 
@@ -639,6 +638,142 @@ mod tests {
         menu.refresh("/settings unrelated");
         assert!(!menu.open());
         menu.refresh("old\n/res");
+        assert!(!menu.open());
+    }
+
+    /// A menu that offers `names` as extension commands after the built-ins.
+    fn menu_with(names: &[&str]) -> Menu {
+        let commands: Vec<_> = names
+            .iter()
+            .map(|name| quip_types::ExtensionCommandInfo {
+                extension: "fixture".into(),
+                name: (*name).into(),
+                description: String::new(),
+                argument_hint: None,
+            })
+            .collect();
+        let mut menu = Menu::default();
+        menu.set_extension_commands(&commands);
+        menu
+    }
+
+    /// The extension commands the menu offers, in its order.
+    fn offered_extensions(menu: &Menu) -> Vec<&str> {
+        menu.matches
+            .iter()
+            .filter_map(|index| index.checked_sub(COMMANDS.len() + menu.templates.len()))
+            .map(|index| menu.extensions[index].0.as_str())
+            .collect()
+    }
+
+    /// The shared matcher's captured rows from the types crate's tests, or
+    /// `None` outside a Git checkout, such as in this crate's package, which
+    /// does not include them; the caller then skips.
+    fn captured_fuzzy_rows() -> Option<serde_json::Value> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = root.join("crates/quip-types/tests/fixtures/pi-fuzzy.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Some(serde_json::from_str(&text).unwrap()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && !root.join(".git").exists() =>
+            {
+                None
+            }
+            Err(error) => panic!("read {}: {error}", path.display()),
+        }
+    }
+
+    /// The texts of each query's captured rows, offered together, come out
+    /// in the order of their captured scores, ties in menu order, and only
+    /// those the rows say match. Swapped letters and digits, positions
+    /// counted in UTF-16 units and every kind of whitespace as a word
+    /// boundary all show here.
+    #[test]
+    fn menu_ranks_names_by_the_captured_match_scores() {
+        let Some(fixture) = captured_fuzzy_rows() else {
+            return;
+        };
+        let rows = fixture["matches"].as_array().unwrap();
+        let mut queries: Vec<&str> = Vec::new();
+        for row in rows {
+            let query = row["query"].as_str().unwrap();
+            if !queries.contains(&query) {
+                queries.push(query);
+            }
+        }
+        let mut ranked = 0;
+        for query in queries {
+            // A space ends the command name, and a slash closes the menu.
+            assert!(!query.contains([' ', '/']), "{query:?}");
+            let group: Vec<_> = rows.iter().filter(|row| row["query"] == query).collect();
+            let text = |row: &serde_json::Value| row["text"].as_str().unwrap().to_owned();
+            let names: Vec<String> = group.iter().map(|row| text(row)).collect();
+            let mut expected: Vec<(f64, String)> = group
+                .iter()
+                .filter(|row| row["matches"] == true)
+                .map(|row| {
+                    let bits = u64::from_str_radix(row["bits"].as_str().unwrap(), 16).unwrap();
+                    (f64::from_bits(bits), text(row))
+                })
+                .collect();
+            // Stable, so equal scores keep the order the names were offered in.
+            expected.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut menu = menu_with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            menu.refresh(&format!("/{query}"));
+            assert_eq!(
+                offered_extensions(&menu),
+                expected
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>(),
+                "/{query}"
+            );
+            ranked += usize::from(expected.len() > 1);
+        }
+        assert!(ranked >= 3, "only {ranked} queries rank several names");
+    }
+
+    /// The captured filter rows, offered as extension commands, come out in
+    /// the captured order. A space ends the command name and a slash closes
+    /// the menu, so these queries separate their words with tabs, which the
+    /// matcher splits on as it does on spaces and slashes.
+    #[test]
+    fn menu_orders_names_as_the_captured_filter_rows_do() {
+        let Some(fixture) = captured_fuzzy_rows() else {
+            return;
+        };
+        let strings = |value: &serde_json::Value| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let rows = fixture["filters"].as_array().unwrap();
+        assert!(rows.len() > 10);
+        for row in rows {
+            let query = row["query"].as_str().unwrap();
+            let names = strings(&row["items"]);
+            let mut menu = menu_with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            menu.refresh(&format!("/{}", query.replace([' ', '/'], "\t")));
+            assert_eq!(
+                offered_extensions(&menu),
+                strings(&row["expected"]),
+                "{query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_letters_and_digits_query_also_finds_its_swapped_form_below_direct_matches() {
+        let mut menu = menu_with(&["4o-notes", "o4-notes", "notes"]);
+        menu.refresh("/o4");
+        assert_eq!(offered_extensions(&menu), ["o4-notes", "4o-notes"]);
+        menu.refresh("/4o");
+        assert_eq!(offered_extensions(&menu), ["4o-notes", "o4-notes"]);
+        // Only one run of letters and one of digits is swapped.
+        menu.refresh("/notes4o");
         assert!(!menu.open());
     }
 }
