@@ -194,6 +194,22 @@ fn swapped_query(query: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    // ECMAScript's WhiteSpace (tab, vertical tab, form feed, U+FEFF and the
+    // space separators) and LineTerminator code points, which `\s` and
+    // `trim` use.
+    #[test]
+    fn javascript_whitespace_is_ecmascript_whitespace_and_line_terminators() {
+        let ecmascript = [
+            '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}',
+            '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}',
+            '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+            '\u{feff}',
+        ];
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            assert_eq!(is_js_whitespace(c), ecmascript.contains(&c), "{c:?}");
+        }
+    }
+
     #[test]
     fn swapped_queries_need_one_letter_run_and_one_digit_run() {
         assert_eq!(swapped_query("gpt4").as_deref(), Some("4gpt"));

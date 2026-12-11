@@ -20,4 +20,4 @@ pub mod resources;
 /// JavaScript's whitespace, which Pi trims prompt templates and skill bodies
 /// of. The skill block parser shares it.
 #[cfg(feature = "skills")]
-pub(crate) use quip_types::skill_block::is_js_whitespace as js_whitespace;
+pub(crate) use quip_types::fuzzy::is_js_whitespace as js_whitespace;

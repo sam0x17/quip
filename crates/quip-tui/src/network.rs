@@ -872,7 +872,7 @@ impl Worker {
         };
         // A trailing newline or tab would otherwise end a skill's name.
         let input = if editor {
-            input.trim_end_matches(skill_block::is_js_whitespace)
+            input.trim_end_matches(fuzzy::is_js_whitespace)
         } else {
             input
         };
