@@ -1285,7 +1285,7 @@ daemon scans the chat's folder again, and before each call it reads the saved
 decisions again. An executable that changed since the decision leaves the next
 request's tools, its process stops within seconds, and nothing starts it again
 until a new decision covers it. A decision saved elsewhere, such as by another
-terminal or the CLI, refuses the next call with `MCP tool configuration
+terminal or the CLI, refuses the next call with `Extension configuration
 changed or access was disabled.` and drops the tools from the next request.
 Each start checks the executable against the decision once more and starts it
 from its canonical path, so a symlink cannot be pointed at another file in
