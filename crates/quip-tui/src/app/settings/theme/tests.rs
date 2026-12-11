@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     app::{
         App,
-        settings::{Modal, tests::fixture},
+        settings::{AppearanceRow, MainRow, Modal, tests::fixture},
         tests::{attached, drawn_screen},
     },
     network::Action,
@@ -362,7 +362,7 @@ fn accent() -> Option<Color> {
 }
 
 /// A chat whose saved theme is `setting`, run with `--use-theme` `run`, and its settings panel
-/// open on the Appearance page.
+/// open on the Appearance page with the Theme row selected.
 fn chat(setting: Option<&str>, run: Option<&str>, fail: bool) -> (tempfile::TempDir, App) {
     let (root, registry) = mint_registry();
     let mut app = attached();
@@ -380,6 +380,7 @@ fn chat(setting: Option<&str>, run: Option<&str>, fail: bool) -> (tempfile::Temp
     modal.original = modal.draft.clone();
     modal.set_themes(app.settings_themes());
     modal.open_appearance();
+    modal.selected = AppearanceRow::Theme.index();
     app.settings = Some(modal);
     (root, app)
 }
@@ -433,7 +434,7 @@ fn the_panel_previews_the_highlight_and_restores_the_theme_when_it_closes() {
     assert_eq!(accent(), MINT);
     let modal = app.settings.as_ref().unwrap();
     assert_eq!(modal.draft.appearance.theme.as_deref(), Some("mint"));
-    assert_eq!(modal.selected, 0);
+    assert_eq!(modal.selected, AppearanceRow::Theme.index());
     assert!(
         appearance_rows(&mut app)
             .iter()
@@ -540,11 +541,21 @@ fn press_until(app: &mut App, code: KeyCode, done: impl Fn(&Modal) -> bool) {
     );
 }
 
+/// Check Expand tool output on the Appearance page, a setting the draft's save carries.
+fn expand_tool_output(app: &mut App) {
+    press_until(app, KeyCode::Up, |modal| {
+        modal.selected == AppearanceRow::ExpandTools.index()
+    });
+    press(app, KeyCode::Char(' '));
+}
+
 /// From the Appearance page, choose "Save and apply changes" on the main page and wait for the
 /// save to finish.
 async fn save_and_wait(app: &mut App) {
     press(app, KeyCode::Esc);
-    press_until(app, KeyCode::Down, |modal| modal.selected == 12);
+    press_until(app, KeyCode::Down, |modal| {
+        modal.selected == MainRow::Save.index()
+    });
     press(app, KeyCode::Enter);
     let (actions, _receiver) = mpsc::channel::<Action>(8);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -596,13 +607,12 @@ async fn a_failed_save_keeps_the_draft_and_its_preview() {
 #[tokio::test]
 async fn saving_other_settings_keeps_the_run_theme() {
     let (_root, mut app) = chat(Some("dark"), Some("light"), false);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Char(' '));
+    expand_tool_output(&mut app);
     save_and_wait(&mut app).await;
     assert!(app.settings.is_none());
     assert_eq!(app.theme.run_override(), Some("light"));
     assert_eq!(accent(), accent_of("light"));
-    assert!(!app.thinking);
+    assert!(app.tools);
 }
 
 #[tokio::test]
@@ -618,11 +628,10 @@ async fn a_save_that_chose_no_theme_leaves_the_terminal_s_theme_alone() {
     let modal = app.settings.take();
     assert_eq!(notices(&mut app), 1);
     app.settings = modal;
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Char(' '));
+    expand_tool_output(&mut app);
     save_and_wait(&mut app).await;
     assert!(app.settings.is_none());
-    assert!(!app.thinking);
+    assert!(app.tools);
     assert_eq!(notices(&mut app), 1);
     // A theme edited by hand after the terminal started takes effect in the next terminal,
     // even when another setting is saved from the panel.
@@ -630,8 +639,7 @@ async fn a_save_that_chose_no_theme_leaves_the_terminal_s_theme_alone() {
     let modal = app.settings.as_mut().unwrap();
     modal.draft.appearance.theme = Some("light".into());
     modal.original = modal.draft.clone();
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Char(' '));
+    expand_tool_output(&mut app);
     save_and_wait(&mut app).await;
     assert!(app.settings.is_none());
     assert_eq!(app.theme.active(), "dark");

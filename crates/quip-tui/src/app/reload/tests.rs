@@ -1180,19 +1180,21 @@ fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
 #[test]
 fn theme_conflicts_list_collisions_then_failed_paths_with_their_sources() {
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("themes");
+    // The config directory is read at its real path.
+    let root = root.path().canonicalize().unwrap();
+    let dir = root.join("themes");
     // Theme names are drawn without the terminal sequences they may hold.
     let name = "e\u{1b}]52;c;aGk=\u{7}vil";
     let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
     document["name"] = name.into();
     std::fs::create_dir_all(&dir).unwrap();
     let winner = dir.join("a.json");
-    let loser = root.path().join("flag.json");
+    let loser = root.join("flag.json");
     let broken = dir.join("broken.json");
     std::fs::write(&winner, document.to_string()).unwrap();
     std::fs::write(&loser, document.to_string()).unwrap();
     std::fs::write(&broken, "{").unwrap();
-    let rows = theme_conflicts(root.path(), std::slice::from_ref(&loser));
+    let rows = theme_conflicts(&root, std::slice::from_ref(&loser));
     assert!(rows.iter().all(|row| !row.contains('\u{1b}')), "{rows:?}");
     assert_eq!(
         rows[..4],
@@ -1215,13 +1217,15 @@ fn theme_conflicts_list_collisions_then_failed_paths_with_their_sources() {
 #[test]
 fn a_theme_file_loaded_twice_labels_its_skipped_copy_too() {
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("themes");
+    // The config directory is read at its real path.
+    let root = root.path().canonicalize().unwrap();
+    let dir = root.join("themes");
     theme_file(&dir, "twice", "#00ff88");
     let file = dir.join("twice.json");
     // The theme directory loads it, and `--theme` naming the directory loads
     // it again.
     assert_eq!(
-        theme_conflicts(root.path(), &[dir])[..4],
+        theme_conflicts(&root, &[dir])[..4],
         [
             "[Theme conflicts]".to_owned(),
             "  \"twice\" collision:".into(),

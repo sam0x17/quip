@@ -2336,8 +2336,12 @@ mod tests {
                 .collect()
         };
         let rows = shown(&mut modal);
+        let theme = rows
+            .iter()
+            .position(|row| row.starts_with("   Theme"))
+            .unwrap_or_else(|| panic!("{rows:?}"));
         assert_eq!(
-            rows[rows.len() - 4..rows.len() - 1],
+            rows[theme..theme + 3],
             [
                 "   Theme         system",
                 "   Keybindings   defaults",
