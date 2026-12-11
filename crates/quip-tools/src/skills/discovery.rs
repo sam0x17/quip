@@ -428,28 +428,17 @@ impl Walker<'_> {
     /// directory one skill. Otherwise Markdown files directly in a `pi`-mode
     /// root, or below an `agents`-mode root, are skills when they have a
     /// description, and every other directory is walked, except hidden ones
-    /// and `node_modules`. A root that does not exist and a broken symbolic
-    /// link are passed over, as in Pi.
+    /// and `node_modules`. As in Pi, a directory that cannot be read and a
+    /// symbolic link that cannot be followed, whether broken, looping or
+    /// barred, are passed over without a diagnostic.
     fn collect(&mut self, directory: &Path, root: &Root, rules: &mut IgnoreRules, depth: usize) {
         if self.stopped() {
             return;
         }
-        let meta = match fs::metadata(directory) {
-            Ok(meta) => meta,
-            // Pi's `existsSync`, false also below a file such as `.agents`.
-            Err(error)
-                if depth == 0
-                    && matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-            {
-                return;
-            }
-            Err(error) => {
-                self.warn(directory, SkillError::from(error).to_string());
-                return;
-            }
+        // Pi's `existsSync`, false for any error, also below a file such as
+        // `.agents`.
+        let Ok(meta) = fs::metadata(directory) else {
+            return;
         };
         if !meta.is_dir() || self.stopped() {
             return;
@@ -472,36 +461,34 @@ impl Walker<'_> {
             self.warn(&path, message);
             return;
         }
-        let children = match fs::read_dir(directory) {
-            Ok(children) => children,
-            Err(error) => {
-                self.warn(directory, SkillError::from(error).to_string());
-                return;
-            }
+        // Pi's `readdirSync` either lists the whole directory or fails, and
+        // Pi then passes the directory over.
+        let Ok(children) = fs::read_dir(directory) else {
+            return;
         };
-        let mut paths = Vec::new();
+        let mut entries = Vec::new();
         for entry in children {
             if self.stopped() || !self.charge_entry(directory) {
                 // As in `visit`, a partial listing is discarded.
                 return;
             }
-            match entry {
-                Ok(entry) => {
-                    let path = entry.path();
-                    if !self.charge_path(&path) {
-                        return;
-                    }
-                    paths.push(path);
-                }
-                Err(error) => self.warn(directory, SkillError::from(error).to_string()),
+            let Ok(entry) = entry else {
+                return;
+            };
+            let path = entry.path();
+            if !self.charge_path(&path) {
+                return;
+            }
+            // The listing's own type for the entry, as Pi's `Dirent` gives it.
+            if let Ok(kind) = entry.file_type() {
+                entries.push((path, kind));
             }
         }
-        paths.sort();
-        if let Some(skill) = paths
-            .iter()
-            .find(|path| path.file_name().is_some_and(|name| name == "SKILL.md"))
-            && fs::metadata(skill).is_ok_and(|meta| meta.is_file())
-            && !rules.ignores(skill, false)
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        if let Some((skill, _)) = entries.iter().find(|(path, kind)| {
+            path.file_name().is_some_and(|name| name == "SKILL.md")
+                && entry_kind(path, *kind) == Some(EntryKind::File)
+        }) && !rules.ignores(skill, false)
         {
             self.add(skill, &root.source, None);
             return;
@@ -512,7 +499,7 @@ impl Walker<'_> {
             Collection::Quip => false,
         };
         let mut too_deep = false;
-        for path in paths {
+        for (path, kind) in entries {
             if self.stopped() {
                 return;
             }
@@ -520,28 +507,21 @@ impl Walker<'_> {
             if name.starts_with(b".") || name == b"node_modules" {
                 continue;
             }
-            let meta = match fs::metadata(&path) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    self.warn(&path, SkillError::from(error).to_string());
-                    continue;
+            match entry_kind(&path, kind) {
+                Some(EntryKind::File) => {
+                    if markdown_here && name.ends_with(b".md") && !rules.ignores(&path, false) {
+                        self.add(&path, &root.source, None);
+                    }
                 }
-            };
-            if meta.is_file() {
-                if markdown_here && name.ends_with(b".md") && !rules.ignores(&path, false) {
-                    self.add(&path, &root.source, None);
+                Some(EntryKind::Directory) if !rules.ignores(&path, true) => {
+                    if depth >= self.limits.max_depth {
+                        too_deep = true;
+                        continue;
+                    }
+                    self.collect(&path, root, rules, depth + 1);
                 }
-                continue;
+                _ => {}
             }
-            if !meta.is_dir() || rules.ignores(&path, true) {
-                continue;
-            }
-            if depth >= self.limits.max_depth {
-                too_deep = true;
-                continue;
-            }
-            self.collect(&path, root, rules, depth + 1);
         }
         if too_deep {
             self.warn(directory, "skill discovery depth limit reached");
@@ -765,6 +745,31 @@ impl Walker<'_> {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Directory,
+    Other,
+}
+
+/// What a listed entry is to Pi's `collectSkillEntries`: the listing's type,
+/// or a symbolic link's target's, and `None` for a link that cannot be
+/// followed, which Pi passes over.
+fn entry_kind(path: &Path, kind: fs::FileType) -> Option<EntryKind> {
+    let kind = if kind.is_symlink() {
+        fs::metadata(path).ok()?.file_type()
+    } else {
+        kind
+    };
+    Some(if kind.is_file() {
+        EntryKind::File
+    } else if kind.is_dir() {
+        EntryKind::Directory
+    } else {
+        EntryKind::Other
+    })
 }
 
 fn json_size(value: &impl serde::Serialize, limit: usize) -> Option<usize> {

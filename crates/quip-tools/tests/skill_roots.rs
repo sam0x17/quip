@@ -485,6 +485,43 @@ fn an_ignore_file_that_cannot_be_read_is_passed_over_as_pi_passes_over_it() {
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
 }
 
+// Pi 1.8.0's `collectSkillEntries` and `loadSkills` find only `zz` here, with
+// no diagnostic, under Node.
+#[test]
+fn links_and_directories_that_cannot_be_followed_are_passed_over_without_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let roots = Roots::new();
+    let root = roots.pi.join("skills");
+    fs::create_dir_all(&root).unwrap();
+    // A link to itself, and a link into it.
+    symlink("loop", root.join("loop")).unwrap();
+    symlink("loop", root.join("into-loop")).unwrap();
+    // A directory that cannot be listed, and one that can be listed but
+    // not searched.
+    roots.skill(root.join("locked/inner/SKILL.md"), "locked-inner");
+    roots.skill(root.join("unsearchable/x/SKILL.md"), "unsearchable-x");
+    roots.skill(root.join("zz/SKILL.md"), "zz");
+    // A root that is a link to itself.
+    fs::create_dir_all(roots.home.join(".agents")).unwrap();
+    symlink("skills", roots.home.join(".agents/skills")).unwrap();
+    let mode = |path: &str, mode| {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode("locked", 0o000);
+    mode("unsearchable", 0o444);
+    // Permissions do not stop some users, such as root.
+    let enforced = fs::read_dir(root.join("locked")).is_err();
+    let catalog = roots.catalog(&SkillSettings::default());
+    mode("locked", 0o755);
+    mode("unsearchable", 0o755);
+    if enforced {
+        assert_eq!(names(&catalog), ["zz"]);
+    } else {
+        assert_eq!(names(&catalog), ["locked-inner", "unsearchable-x", "zz"]);
+    }
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+}
+
 #[test]
 fn an_oversized_ignore_file_leaves_its_directory_out_with_a_warning() {
     let roots = Roots::new();
