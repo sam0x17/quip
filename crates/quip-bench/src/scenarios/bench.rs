@@ -513,12 +513,12 @@ fn model_arguments(upstream: &Upstream, backend: Option<&FakeBackend>) -> Vec<Os
 
 /// `timeout` from now, or `None` when the clock cannot express it (a
 /// `--turn-timeout` of `u64::MAX` seconds): no deadline.
-pub fn deadline(timeout: Duration) -> Option<Instant> {
+pub(crate) fn deadline(timeout: Duration) -> Option<Instant> {
     Instant::now().checked_add(timeout)
 }
 
 /// Whether a [`deadline`] has passed; never for no deadline.
-pub fn passed(deadline: Option<Instant>) -> bool {
+pub(crate) fn passed(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 

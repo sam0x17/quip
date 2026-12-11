@@ -2,7 +2,9 @@
 //! `quip-perf report --check` can compare a published page with its
 //! sidecar.
 
-use super::{Hardware, IdleFootprint, Measurement, ProcessMemory, Report, Status, Throughput};
+use super::{
+    Hardware, IdleFootprint, Live, Measurement, ProcessMemory, Report, Status, Throughput,
+};
 use crate::stats::MetricClass;
 use std::fmt::Write as _;
 
@@ -782,7 +784,28 @@ fn live(out: &mut String, report: &Report) {
                 "Capacity plan",
                 or_empty(&live.capacity_plan, |plan| code(&plan.to_string())),
             ),
+            ("Context count", context_count(live)),
             ("Cold samples excluded", live.cold_samples.to_string()),
         ],
     );
+}
+
+/// The daemon's count of the measured context before the warm-up, as
+/// "N by the tokenizer for M nominal (ratio x)"; empty without a count.
+fn context_count(live: &Live) -> String {
+    let Some(counted) = live.counted_tokens else {
+        return String::new();
+    };
+    let source = live
+        .count_source
+        .as_deref()
+        .map_or_else(|| "daemon".to_owned(), cell);
+    let mut text = format!("{} by the {source}", grouped(counted));
+    if let Some(nominal) = live.nominal_tokens {
+        let _ = write!(text, " for {} nominal", grouped(nominal));
+    }
+    if let Some(ratio) = live.count_ratio {
+        let _ = write!(text, " (ratio {})", maybe_decimal(Some(ratio)));
+    }
+    text
 }

@@ -541,6 +541,18 @@ pub struct Live {
     pub capacity_plan: Option<serde_json::Value>,
     /// Samples excluded as cold model loads.
     pub cold_samples: u64,
+    /// What the daemon counted the measured chat's context with before the
+    /// warm-up: `tokenizer`, the engine's own count, or `estimate`, the
+    /// daemon's byte estimate when it has no tokenizer. Absent when the
+    /// turns ran in a new chat.
+    pub count_source: Option<String>,
+    /// The nominal tokens of that context: the fixture's chat, its fixed
+    /// costs as the admission check estimates them, and the turn's prompt.
+    pub nominal_tokens: Option<u64>,
+    /// The daemon's count of that context.
+    pub counted_tokens: Option<u64>,
+    /// `counted_tokens / nominal_tokens`.
+    pub count_ratio: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

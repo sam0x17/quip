@@ -247,6 +247,7 @@ impl Redactor {
             }
             live.context_reason.iter_mut().for_each(text);
             live.receipt.iter_mut().for_each(text);
+            live.count_source.iter_mut().for_each(text);
             if let Some(plan) = &mut live.capacity_plan {
                 self.value(plan);
             }

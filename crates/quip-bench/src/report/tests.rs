@@ -549,6 +549,10 @@ fn names_that_spell_fields_and_values_leave_them_alone() {
         receipt: Some("live".into()),
         capacity_plan: Some(serde_json::json!({"host": "build", "slots": 2})),
         cold_samples: 1,
+        count_source: Some("tokenizer".into()),
+        nominal_tokens: Some(40_000),
+        counted_tokens: Some(43_000),
+        count_ratio: Some(1.075),
     });
     report.notes = "Run by max on build, a mac.".into();
     let redacted = redactor.report(&report);
@@ -576,6 +580,16 @@ fn names_that_spell_fields_and_values_leave_them_alone() {
     assert_eq!(
         live.capacity_plan,
         Some(serde_json::json!({"host": "<host>", "slots": 2}))
+    );
+    assert_eq!(live.count_source.as_deref(), Some("tokenizer"));
+    assert_eq!(
+        (live.nominal_tokens, live.counted_tokens, live.count_ratio),
+        (Some(40_000), Some(43_000), Some(1.075))
+    );
+    let page = render_markdown(&redacted);
+    assert!(
+        page.contains("Context count | 43,000 by the tokenizer for 40,000 nominal (ratio 1.075)"),
+        "{page}"
     );
     // The command is free text.
     assert!(redacted.command.contains(&"<user>".to_owned()));

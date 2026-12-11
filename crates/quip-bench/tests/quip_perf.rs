@@ -884,28 +884,53 @@ fn a_quip_binary_that_changes_during_a_run_is_refused() {
     assert!(ran("pty.exec_calibration"));
 }
 
+/// The workspace's `quip` beside `quip-perf`, or `None` after saying the
+/// test is skipped. With `QUIP_PERF_REQUIRE_QUIP` set a missing `quip`
+/// fails the test instead.
+fn workspace_quip() -> Option<PathBuf> {
+    let quip = Path::new(env!("CARGO_BIN_EXE_quip-perf")).with_file_name("quip");
+    if quip.is_file() {
+        return Some(quip);
+    }
+    assert!(
+        std::env::var_os(REQUIRE_QUIP).is_none(),
+        "{} is not built and {REQUIRE_QUIP} requires the live run; build quip-cli first",
+        quip.display()
+    );
+    eprintln!(
+        "skipped: {} is not built; run the workspace's tests",
+        quip.display()
+    );
+    None
+}
+
+/// Every file under `directory`, recursively.
+fn files_under(directory: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 /// `quip-perf live --fake-engine` runs the whole live path, the probe
 /// daemon, the `active@N` sized from its ceiling, the proxy, the traced
 /// daemon and its turns, with the fake backend standing in for the engine.
 /// It needs the workspace's `quip` beside `quip-perf`, which
-/// `cargo test --workspace` builds. Without it the test says so and passes,
-/// unless `QUIP_PERF_REQUIRE_QUIP` is set, as CI's test step sets it, so a
-/// build that leaves `quip` out cannot pass without running live mode.
+/// `cargo test --workspace` builds (see [`workspace_quip`]).
 #[test]
 fn a_live_run_against_the_fake_engine_divides_each_turn() {
-    let quip = Path::new(env!("CARGO_BIN_EXE_quip-perf")).with_file_name("quip");
-    if !quip.is_file() {
-        assert!(
-            std::env::var_os(REQUIRE_QUIP).is_none(),
-            "{} is not built and {REQUIRE_QUIP} requires the live run; build quip-cli first",
-            quip.display()
-        );
-        eprintln!(
-            "skipped: {} is not built; run the workspace's tests",
-            quip.display()
-        );
+    let Some(quip) = workspace_quip() else {
         return;
-    }
+    };
     let sandbox = Sandbox::new();
     let out = sandbox.base.join("out");
     let cache = sandbox.base.join("fixture cache");
@@ -998,4 +1023,234 @@ fn a_live_run_against_the_fake_engine_divides_each_turn() {
     assert!(turns.iter().all(|turn| turn["state"] == json!("Completed")));
     let markdown = fs::read_to_string(run.join("report.md")).unwrap();
     assert!(markdown.contains("## Live"), "{markdown}");
+}
+
+/// A live run against an engine whose tokenizer counts 10% more than the
+/// nominal tokens, as a real tokenizer can on the synthetic mix. The daemon
+/// compares that count with the compaction trigger, so a fixture sized from
+/// nominal tokens alone would compact in the warm-up and the measured turn
+/// would run on the compacted chat. The run sizes `active@N` from the
+/// daemon's own count instead, records the counts, and never compacts. The
+/// engine's credential comes from `--auth-file`: the status queries send
+/// it, and nothing the run keeps holds it.
+#[test]
+fn a_live_run_sizes_active_n_from_the_daemons_count_of_its_context() {
+    use quip_bench::fake_backend::{BackendConfig, FakeBackend, Response};
+    use std::os::unix::fs::PermissionsExt;
+    const SECRET: &str = "sk-live-canary-7f3a91";
+    let Some(quip) = workspace_quip() else {
+        return;
+    };
+    let sandbox = Sandbox::new();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend = runtime.block_on(FakeBackend::start(BackendConfig {
+        context_tokens: 65_536,
+        count_percent: 110,
+        ..BackendConfig::default()
+    }));
+    // The warm-up and the measured turn, and spares that a compaction's
+    // summary or a later request would take.
+    backend.extend((0..4).map(|_| Response::text("Blue.")));
+    let key = sandbox.base.join("engine key");
+    fs::write(&key, format!("{SECRET}\n")).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = sandbox.base.join("out");
+    let cache = sandbox.base.join("fixture cache");
+    let output = sandbox.quip_perf(&[
+        "live",
+        "--quip-bin",
+        quip.to_str().unwrap(),
+        "--upstream",
+        &backend.endpoint(),
+        "--upstream-tokenizer",
+        &backend.tokenizer_endpoint(),
+        "--context-tokens",
+        "65536",
+        "--output-tokens",
+        "1024",
+        "--turns",
+        "1",
+        "--auth-file",
+        key.to_str().unwrap(),
+        "--allow-shared-host",
+        "--out",
+        out.to_str().unwrap(),
+        "--fixture-cache",
+        cache.to_str().unwrap(),
+        "--check",
+    ]);
+    let runs: Vec<PathBuf> = fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [run] = runs.as_slice() else {
+        panic!("{runs:?}\n{}", text(&output));
+    };
+    // No daemon compacted, whatever the checks say.
+    let kept = files_under(run);
+    for file in &kept {
+        let bytes = fs::read(file).unwrap();
+        let content = String::from_utf8_lossy(&bytes);
+        if file
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")
+            && file.starts_with(run.join("trace"))
+        {
+            assert!(
+                !content.contains("\"name\":\"compaction\""),
+                "{} holds a compaction\n{}",
+                file.display(),
+                text(&output)
+            );
+        }
+        assert!(
+            !content.contains(SECRET),
+            "{} holds the credential",
+            file.display()
+        );
+    }
+    assert!(output.status.success(), "{}", text(&output));
+    let report = Report::load(&run.join("report.json")).unwrap();
+    let live = report.live.as_ref().expect("a live section");
+    assert_eq!(live.context_limit, Some(65_536));
+    assert_eq!(live.count_source.as_deref(), Some("tokenizer"));
+    let (Some(counted), Some(nominal), Some(ratio)) =
+        (live.counted_tokens, live.nominal_tokens, live.count_ratio)
+    else {
+        panic!("{live:?}");
+    };
+    // The tokenizer counts the request 10% more densely, but the fixed
+    // costs on the nominal side are the admission check's estimate.
+    assert!((1.05..=1.11).contains(&ratio), "{live:?}");
+    // The trigger of a 65,536-token window is 49,152; the measured turn
+    // adds at most a prompt and a 1,024-token answer.
+    assert!(counted + 1_024 + 64 <= 49_152, "{live:?}");
+    let [fixture] = report.environment.fixtures.as_slice() else {
+        panic!("{:?}", report.environment.fixtures);
+    };
+    let tokens: u64 = fixture
+        .profile
+        .strip_prefix("active@")
+        .and_then(|tokens| tokens.parse().ok())
+        .unwrap_or_else(|| panic!("{}", fixture.profile));
+    assert!(tokens < nominal && nominal < counted, "{tokens} {live:?}");
+    let result = |id: &str| {
+        report
+            .results
+            .iter()
+            .find(|result| result.id == id)
+            .unwrap_or_else(|| panic!("{id} in {:?}", report.results))
+    };
+    for id in ["check.live", "check.trace", "check.trace.timing"] {
+        assert_eq!(result(id).max, Some(0.0), "{id}: {}", report.notes);
+    }
+    // Each turn's count: the warm-up's is the counted context and the
+    // prompt, and the measured turn's adds the warm-up's exchange.
+    let counts = result("live.input_tokens");
+    assert_eq!(counts.n, 2);
+    assert!(counts.max.unwrap() > counts.p50.unwrap_or(0.0) - 1.0);
+    let rows = fs::read_to_string(run.join("samples/live.jsonl")).unwrap();
+    let turns: Vec<serde_json::Value> = rows
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|row: &serde_json::Value| row.get("turn").is_some())
+        .collect();
+    assert_eq!(turns.len(), 2, "{rows}");
+    let input = |turn: &serde_json::Value| turn["input_tokens"].as_u64().unwrap();
+    assert_eq!(input(&turns[0]), counted, "{rows}");
+    assert!(input(&turns[1]) > input(&turns[0]), "{rows}");
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn["input_source"] == json!("tokenizer"))
+    );
+    // Only the two turns reached the engine: the counts before the warm-up
+    // refused their completions at the proxy.
+    assert_eq!(backend.remaining(), 2);
+    // The status queries carried the credential from the file.
+    let requests = backend.http().requests();
+    let status: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "GET")
+        .collect();
+    assert_eq!(
+        status.len(),
+        2,
+        "{:?}",
+        status.iter().map(|r| &r.target).collect::<Vec<_>>()
+    );
+    assert!(
+        status
+            .iter()
+            .all(|request| request.header("authorization") == Some(&format!("Bearer {SECRET}")[..]))
+    );
+    let markdown = fs::read_to_string(run.join("report.md")).unwrap();
+    assert!(markdown.contains("Context count"), "{markdown}");
+}
+
+/// A tokenizer the daemon cannot count with stops the run before the
+/// warm-up, at once rather than at the turn timeout, and says why.
+#[test]
+fn a_live_run_whose_tokenizer_fails_stops_before_the_warm_up() {
+    use quip_bench::fake_backend::{BackendConfig, FakeBackend, Response};
+    let Some(quip) = workspace_quip() else {
+        return;
+    };
+    let sandbox = Sandbox::new();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend = runtime.block_on(FakeBackend::start(BackendConfig {
+        context_tokens: 65_536,
+        ..BackendConfig::default()
+    }));
+    backend.extend((0..4).map(|_| Response::text("Blue.")));
+    // The backend answers no tokenizer here.
+    let tokenizer = backend
+        .tokenizer_endpoint()
+        .replace("/tokenize", "/no-tokenizer");
+    assert_ne!(tokenizer, backend.tokenizer_endpoint());
+    let out = sandbox.base.join("out");
+    let started = std::time::Instant::now();
+    let output = sandbox.quip_perf(&[
+        "live",
+        "--quip-bin",
+        quip.to_str().unwrap(),
+        "--upstream",
+        &backend.endpoint(),
+        "--upstream-tokenizer",
+        &tokenizer,
+        "--context-tokens",
+        "65536",
+        "--turns",
+        "1",
+        "--turn-timeout",
+        "600",
+        "--allow-shared-host",
+        "--out",
+        out.to_str().unwrap(),
+        "--fixture-cache",
+        sandbox.base.join("fixture cache").to_str().unwrap(),
+    ]);
+    assert!(!output.status.success(), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("recorded no tokenizer count of tail's context")
+            && stderr.contains("without --upstream-tokenizer"),
+        "{}",
+        text(&output)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(300),
+        "{:?}",
+        started.elapsed()
+    );
+    // No turn reached the engine.
+    assert_eq!(backend.remaining(), 4);
 }
