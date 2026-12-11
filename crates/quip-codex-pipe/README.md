@@ -1,0 +1,47 @@
+# quip-codex-pipe
+
+The client the codex-pipe transport uses to reach the user's own Codex
+app-server daemon. Quip never starts, stops or reconfigures the daemon; it
+attaches to the one already running for a `CODEX_HOME`.
+
+- **Socket.** The daemon publishes its socket as a symlink at
+  `$CODEX_HOME/app-server-control/app-server-control.sock`. Quip follows it
+  once and connects only when the socket's directory belongs to the current
+  user with mode 0700 and the socket belongs to that user too. A missing or
+  stale symlink, or a connect that is refused or takes over 500 ms, means the
+  daemon isn't running.
+- **Upgrade.** WebSocket over that socket, on the path `/` only. The path is a
+  constant, so the client can't reach the daemon's other endpoints.
+- **Closed method set.** The client can send `initialize`, `initialized`,
+  `account/read`, `modelProvider/list`, `thread/start`, `thread/inject_items`,
+  `turn/start`, `turn/interrupt` and `thread/unsubscribe`, answers to
+  `item/tool/call`, and refusals of every other request the daemon makes.
+  Each request is a variant of a private enum with typed parameters; no
+  function takes a method name. `account/read` always sends
+  `refreshToken: false`. `thread/start` always asks for an ephemeral thread
+  with approval policy `never`, a read-only sandbox, no execution
+  environments, raw events and the per-thread overrides that switch off
+  Codex's own content (`PURITY_OVERRIDES`); its config can't name any other
+  key. A source test checks that no other method name appears in the crate.
+- **Frames.** JSON-RPC without the `jsonrpc` field, in text frames of at most
+  16 MiB each way, or less outbound when the daemon advertises less. A larger
+  inbound frame closes the connection; a larger outbound one is refused before
+  anything is sent.
+- **Router.** Answers are matched by id. Notifications and `item/tool/call`
+  requests go to the thread they name, from the moment `thread/start`
+  answers; connection-wide notifications (`account/updated`,
+  `account/rateLimits/updated`) go to the connection's events. `initialize`
+  opts out of the lifecycle broadcasts about every thread in the daemon, which
+  carry the user's own threads' previews and names.
+- **Tools.** Quip's tools go out as one `quip` namespace, under Codex's
+  dynamic-tool naming rules. Codex reserves the `mcp__` prefix that Quip's MCP
+  and browser tools carry, so those names travel as `mcp-…` and the model's
+  calls map back.
+- **Privacy.** `account/read` keeps the account's type and plan alone; the
+  email and every other field are skipped while parsing. `modelProvider/list`
+  keeps ids, names, base URLs (hidden from `Debug`) and kinds. A parse error
+  carries its position, never the text that failed; the daemon's own error
+  messages are cut to 300 characters. The crate does no logging.
+
+The crate depends on Tokio and a pinned `tokio-tungstenite`, and on no Quip
+crate. Only the daemon uses it.

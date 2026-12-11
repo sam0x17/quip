@@ -1,0 +1,30 @@
+[package]
+name = "quip-codex-pipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Client for the user's Codex app-server daemon: WebSocket over its Unix socket, with a closed method set"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tokio.workspace = true
+# geteuid, for the socket ownership checks.
+rustix.workspace = true
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+# WebSocket over the daemon's Unix socket. Pinned: the frame limits and the
+# handshake are part of what the pipe relies on. 0.30.0 needs Rust 1.85.
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+tempfile.workspace = true

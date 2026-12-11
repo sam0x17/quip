@@ -1,0 +1,703 @@
+//! One WebSocket connection to the daemon, with its router (CP §4.1, §13).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, value::RawValue};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::{self, Message, protocol::WebSocketConfig};
+
+use crate::MAX_FRAME_BYTES;
+use crate::account::{AccountSummary, ProviderList};
+use crate::error::{CloseReason, Error};
+use crate::messages::{
+    self, ConnectionEvent, Routed, ServerInfo, ThreadEvent, ThreadStarted, UnsubscribeStatus,
+};
+use crate::methods::{INITIALIZED, OPTED_OUT_NOTIFICATIONS, Request, ThreadStart, ToolCallAnswer};
+use crate::rpc::{self, Inbound, RequestId, ThreadId, TurnId};
+use crate::socket::{self, TrustedSocket};
+
+/// The upgrade request's URI. Its path is [`UPGRADE_PATH`].
+const UPGRADE_URI: &str = "ws://localhost/";
+
+/// The response header in which the daemon advertises its inbound limit.
+const MAX_FRAME_HEADER: &str = "x-codex-websocket-max-unfragmented-message-bytes";
+
+/// The JSON-RPC code the client declines the daemon's other requests with.
+const DECLINED: i64 = -32601;
+
+/// Events for threads whose start is still pending, held until the route
+/// exists. Bounded: anything past it is dropped.
+const EARLY_EVENTS: usize = 1024;
+
+/// How to connect.
+#[derive(Clone, Debug)]
+pub struct ConnectOptions {
+    /// Quip's version, for `clientInfo`.
+    pub client_version: String,
+    /// The notifications to opt out of; [`OPTED_OUT_NOTIFICATIONS`] by
+    /// default.
+    pub opt_out: Vec<String>,
+    /// How long the WebSocket upgrade and `initialize` may each take.
+    pub handshake_timeout: Duration,
+}
+
+impl ConnectOptions {
+    pub fn new(client_version: impl Into<String>) -> Self {
+        Self {
+            client_version: client_version.into(),
+            opt_out: OPTED_OUT_NOTIFICATIONS
+                .iter()
+                .map(|method| (*method).to_owned())
+                .collect(),
+            handshake_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// A connection to the daemon, initialized as Quip.
+///
+/// Dropping it closes the connection. Its routes then get
+/// [`ThreadEvent::Closed`].
+pub struct Connection {
+    shared: Arc<Shared>,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
+    info: ServerInfo,
+    max_outbound: usize,
+    events: Mutex<Option<ConnectionEvents>>,
+    reader: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
+            .field("info", &self.info)
+            .field("max_outbound", &self.max_outbound)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A thread's events, in the order the daemon sent them.
+#[derive(Debug)]
+pub struct ThreadEvents {
+    thread_id: ThreadId,
+    receiver: mpsc::UnboundedReceiver<ThreadEvent>,
+}
+
+impl ThreadEvents {
+    pub fn thread_id(&self) -> &ThreadId {
+        &self.thread_id
+    }
+
+    /// The next event; `None` once the connection is gone and every event
+    /// has been read.
+    pub async fn recv(&mut self) -> Option<ThreadEvent> {
+        self.receiver.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Option<ThreadEvent> {
+        self.receiver.try_recv().ok()
+    }
+}
+
+/// Connection-wide events: account changes, rate limits, declined requests
+/// and the close.
+#[derive(Debug)]
+pub struct ConnectionEvents {
+    receiver: mpsc::UnboundedReceiver<ConnectionEvent>,
+}
+
+impl ConnectionEvents {
+    pub async fn recv(&mut self) -> Option<ConnectionEvent> {
+        self.receiver.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Option<ConnectionEvent> {
+        self.receiver.try_recv().ok()
+    }
+}
+
+enum Outgoing {
+    Frame(String),
+    Close,
+}
+
+/// What a pending request gets back.
+struct Reply {
+    result: Box<RawValue>,
+    route: Option<ThreadEvents>,
+}
+
+struct Pending {
+    method: &'static str,
+    /// `None` once the caller stopped waiting.
+    reply: Option<oneshot::Sender<Result<Reply, Error>>>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+}
+
+struct State {
+    next_id: i64,
+    pending: HashMap<i64, Pending>,
+    routes: HashMap<ThreadId, mpsc::UnboundedSender<ThreadEvent>>,
+    starts_pending: usize,
+    early: Vec<(ThreadId, ThreadEvent)>,
+    events: mpsc::UnboundedSender<ConnectionEvent>,
+    closed: Option<CloseReason>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl Connection {
+    /// Verifies `codex_home`'s control socket for the current user, then
+    /// connects and initializes.
+    pub async fn connect(codex_home: &Path, options: ConnectOptions) -> Result<Self, Error> {
+        let socket = socket::verify(codex_home)?;
+        Self::connect_to(&socket, codex_home, options).await
+    }
+
+    /// Connects to a verified socket and initializes, then checks that the
+    /// daemon serves `codex_home` (CP §3.5).
+    pub async fn connect_to(
+        socket: &TrustedSocket,
+        codex_home: &Path,
+        options: ConnectOptions,
+    ) -> Result<Self, Error> {
+        let stream = socket.connect().await?;
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(MAX_FRAME_BYTES))
+            .max_message_size(Some(MAX_FRAME_BYTES));
+        let upgrade =
+            tokio_tungstenite::client_async_with_config(UPGRADE_URI, stream, Some(config));
+        let (websocket, response) = tokio::time::timeout(options.handshake_timeout, upgrade)
+            .await
+            .map_err(|_| Error::Timeout("WebSocket upgrade"))?
+            .map_err(|_| Error::Handshake)?;
+        let max_outbound = response
+            .headers()
+            .get(MAX_FRAME_HEADER)
+            .and_then(|value| value.to_str().ok()?.trim().parse::<usize>().ok())
+            .map_or(MAX_FRAME_BYTES, |advertised| {
+                advertised.min(MAX_FRAME_BYTES)
+            });
+
+        let (events_sender, events) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                next_id: 1,
+                pending: HashMap::new(),
+                routes: HashMap::new(),
+                starts_pending: 0,
+                early: Vec::new(),
+                events: events_sender,
+                closed: None,
+            }),
+        });
+        let (sink, stream) = websocket.split();
+        let (outgoing, outgoing_receiver) = mpsc::unbounded_channel();
+        tokio::spawn(write_loop(sink, outgoing_receiver));
+        let reader = tokio::spawn(read_loop(stream, Arc::clone(&shared), outgoing.clone()));
+        let mut connection = Self {
+            shared,
+            outgoing,
+            info: ServerInfo {
+                user_agent: String::new(),
+                codex_home: codex_home.to_owned(),
+                platform_family: String::new(),
+                platform_os: String::new(),
+            },
+            max_outbound,
+            events: Mutex::new(Some(ConnectionEvents { receiver: events })),
+            reader,
+        };
+
+        let initialize = connection.call(Request::Initialize {
+            version: options.client_version,
+            opt_out: options.opt_out,
+        });
+        let reply = tokio::time::timeout(options.handshake_timeout, initialize)
+            .await
+            .map_err(|_| Error::Timeout("initialize request"))??;
+        connection.info = serde_json::from_str(reply.result.get())
+            .map_err(|error| Error::malformed("initialize", &error))?;
+        let initialized = rpc::notification_frame(INITIALIZED)
+            .map_err(|_| Error::Invalid("initialized doesn't serialize".into()))?;
+        connection.send(initialized)?;
+
+        let home = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        if home(&connection.info.codex_home) != home(codex_home) {
+            return Err(Error::HomeMismatch);
+        }
+        Ok(connection)
+    }
+
+    /// `initialize`'s answer.
+    pub fn info(&self) -> &ServerInfo {
+        &self.info
+    }
+
+    /// The largest frame the client will send on this connection.
+    pub fn max_outbound_frame(&self) -> usize {
+        self.max_outbound
+    }
+
+    /// Why the connection closed, once it has.
+    pub fn closed(&self) -> Option<CloseReason> {
+        self.shared.lock().closed
+    }
+
+    /// The connection-wide events. The first call takes them.
+    pub fn events(&self) -> Option<ConnectionEvents> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+
+    /// `account/read {refreshToken: false}`: the login's type and plan, or
+    /// `None` without a login.
+    pub async fn account(&self) -> Result<Option<AccountSummary>, Error> {
+        let reply = self.call(Request::AccountRead).await?;
+        AccountSummary::parse(&reply.result)
+    }
+
+    /// `modelProvider/list`.
+    pub async fn model_providers(&self) -> Result<ProviderList, Error> {
+        let reply = self.call(Request::ModelProviderList).await?;
+        ProviderList::parse(&reply.result)
+    }
+
+    /// `thread/start`, with the thread's events routed from the moment the
+    /// daemon answers. If the caller stops waiting first, the thread is
+    /// unsubscribed as soon as the answer arrives.
+    pub async fn thread_start(
+        &self,
+        params: ThreadStart,
+    ) -> Result<(ThreadStarted, ThreadEvents), Error> {
+        let reply = self.call(Request::ThreadStart(Box::new(params))).await?;
+        let started = ThreadStarted::parse(&reply.result)?;
+        let route = reply.route.ok_or(Error::Malformed {
+            method: "thread/start",
+            detail: "no thread id".into(),
+        })?;
+        Ok((started, route))
+    }
+
+    /// `thread/inject_items`: raw Responses items, appended to the thread's
+    /// history. Refused before sending when the frame is over the limit.
+    pub async fn inject_items(&self, thread_id: &ThreadId, items: Vec<Value>) -> Result<(), Error> {
+        self.call(Request::InjectItems {
+            thread_id: thread_id.clone(),
+            items,
+        })
+        .await
+        .map(drop)
+    }
+
+    /// `turn/start` with empty input. Returns the turn's id.
+    pub async fn turn_start(&self, thread_id: &ThreadId) -> Result<TurnId, Error> {
+        let reply = self
+            .call(Request::TurnStart {
+                thread_id: thread_id.clone(),
+            })
+            .await?;
+        messages::turn_started(&reply.result)
+    }
+
+    /// `turn/interrupt`.
+    pub async fn turn_interrupt(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<(), Error> {
+        self.call(Request::TurnInterrupt {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+        })
+        .await
+        .map(drop)
+    }
+
+    /// `thread/unsubscribe`. The thread's route closes first, so nothing more
+    /// arrives on it.
+    pub async fn thread_unsubscribe(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<UnsubscribeStatus, Error> {
+        self.shared.lock().routes.remove(thread_id);
+        let reply = self
+            .call(Request::ThreadUnsubscribe {
+                thread_id: thread_id.clone(),
+            })
+            .await?;
+        messages::unsubscribed(&reply.result)
+    }
+
+    /// Answers an `item/tool/call` request.
+    pub fn answer_tool_call(
+        &self,
+        request_id: &RequestId,
+        answer: &ToolCallAnswer,
+    ) -> Result<(), Error> {
+        let frame = rpc::result_frame(request_id, answer)
+            .map_err(|_| Error::Invalid("a tool answer doesn't serialize".into()))?;
+        self.send(frame)
+    }
+
+    /// Closes the connection.
+    pub fn close(&self) {
+        let _ = self.outgoing.send(Outgoing::Close);
+    }
+
+    fn send(&self, frame: String) -> Result<(), Error> {
+        if let Some(reason) = self.shared.lock().closed {
+            return Err(Error::Closed(reason));
+        }
+        if frame.len() > self.max_outbound {
+            return Err(Error::FrameTooLarge {
+                bytes: frame.len(),
+                limit: self.max_outbound,
+            });
+        }
+        self.outgoing
+            .send(Outgoing::Frame(frame))
+            .map_err(|_| Error::Closed(CloseReason::Dropped))
+    }
+
+    async fn call(&self, request: Request) -> Result<Reply, Error> {
+        let method = request.method();
+        let id = {
+            let mut state = self.shared.lock();
+            if let Some(reason) = state.closed {
+                return Err(Error::Closed(reason));
+            }
+            let id = state.next_id;
+            state.next_id += 1;
+            id
+        };
+        let frame = request.frame(id)?;
+        drop(request);
+        if frame.len() > self.max_outbound {
+            return Err(Error::FrameTooLarge {
+                bytes: frame.len(),
+                limit: self.max_outbound,
+            });
+        }
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut state = self.shared.lock();
+            if let Some(reason) = state.closed {
+                return Err(Error::Closed(reason));
+            }
+            state.pending.insert(
+                id,
+                Pending {
+                    method,
+                    reply: Some(sender),
+                },
+            );
+            if method == "thread/start" {
+                state.starts_pending += 1;
+            }
+        }
+        let mut waiting = Waiting {
+            shared: &self.shared,
+            id,
+            armed: true,
+        };
+        if self.outgoing.send(Outgoing::Frame(frame)).is_err() {
+            return Err(Error::Closed(CloseReason::Dropped));
+        }
+        let reply = receiver
+            .await
+            .unwrap_or(Err(Error::Closed(CloseReason::Dropped)));
+        waiting.armed = false;
+        reply
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.outgoing.send(Outgoing::Close);
+        self.reader.abort();
+        self.shared.close(CloseReason::Dropped);
+    }
+}
+
+/// Marks a request abandoned when its caller stops waiting. The entry stays
+/// until the answer arrives, so the router still knows what it answers.
+struct Waiting<'a> {
+    shared: &'a Shared,
+    id: i64,
+    armed: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(pending) = self.shared.lock().pending.get_mut(&self.id) {
+            pending.reply = None;
+        }
+    }
+}
+
+type Sink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    Message,
+>;
+type Stream =
+    futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>>;
+
+async fn write_loop(mut sink: Sink, mut outgoing: mpsc::UnboundedReceiver<Outgoing>) {
+    while let Some(Outgoing::Frame(frame)) = outgoing.recv().await {
+        if sink.send(Message::text(frame)).await.is_err() {
+            return;
+        }
+    }
+    let _ = sink.close().await;
+}
+
+async fn read_loop(
+    mut stream: Stream,
+    shared: Arc<Shared>,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
+) {
+    let reason = loop {
+        match stream.next().await {
+            Some(Ok(Message::Text(text))) => shared.dispatch(text.as_str(), &outgoing),
+            Some(Ok(Message::Close(_))) | None => break CloseReason::Closed,
+            Some(Ok(_)) => {}
+            Some(Err(tungstenite::Error::Capacity(_))) => break CloseReason::FrameTooLarge,
+            Some(Err(tungstenite::Error::Io(error))) => break CloseReason::Io(error.kind()),
+            Some(Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed)) => {
+                break CloseReason::Closed;
+            }
+            Some(Err(_)) => break CloseReason::Protocol,
+        }
+    };
+    shared.close(reason);
+    let _ = outgoing.send(Outgoing::Close);
+}
+
+impl Shared {
+    fn dispatch(&self, text: &str, outgoing: &mpsc::UnboundedSender<Outgoing>) {
+        match Inbound::parse(text) {
+            Some(Inbound::Response { id, outcome }) => self.answer(id, outcome, outgoing),
+            Some(Inbound::Request { id, method, params }) => {
+                self.serve(id, &method, params, outgoing)
+            }
+            Some(Inbound::Notification { method, params }) => {
+                match messages::notification(&method, params) {
+                    Some(Routed::Thread(thread_id, note)) => {
+                        self.route(thread_id, ThreadEvent::Notification(note))
+                    }
+                    Some(Routed::Connection(event)) => {
+                        let _ = self.lock().events.send(event);
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn answer(
+        &self,
+        id: RequestId,
+        outcome: Result<Option<&RawValue>, rpc::WireError>,
+        outgoing: &mpsc::UnboundedSender<Outgoing>,
+    ) {
+        let RequestId::Integer(id) = id else {
+            return;
+        };
+        let mut state = self.lock();
+        let Some(pending) = state.pending.remove(&id) else {
+            return;
+        };
+        let starts_thread = pending.method == "thread/start";
+        if starts_thread {
+            state.starts_pending -= 1;
+        }
+        let result = match outcome {
+            Ok(result) => Ok(result.map_or_else(
+                || RawValue::from_string("null".into()).expect("null is JSON"),
+                RawValue::to_owned,
+            )),
+            Err(error) => Err(Error::rpc(pending.method, error.code, &error.message)),
+        };
+        let thread_id = match (&result, starts_thread) {
+            (Ok(result), true) => ThreadStarted::thread_id(result),
+            _ => None,
+        };
+        match (pending.reply, thread_id) {
+            (Some(reply), Some(thread_id)) => {
+                let (sender, receiver) = mpsc::unbounded_channel();
+                let early = std::mem::take(&mut state.early);
+                for (event_thread, event) in early {
+                    if event_thread == thread_id {
+                        let _ = sender.send(event);
+                    } else if state.starts_pending > 0 {
+                        state.early.push((event_thread, event));
+                    }
+                }
+                state.routes.insert(thread_id.clone(), sender);
+                let route = ThreadEvents {
+                    thread_id: thread_id.clone(),
+                    receiver,
+                };
+                let result = result.map(|result| Reply {
+                    result,
+                    route: Some(route),
+                });
+                if let Err(Ok(_)) = reply.send(result) {
+                    // The caller went away between the two locks.
+                    state.routes.remove(&thread_id);
+                    unsubscribe(&mut state, thread_id, outgoing);
+                }
+            }
+            (Some(reply), None) => {
+                let _ = reply.send(result.map(|result| Reply {
+                    result,
+                    route: None,
+                }));
+            }
+            (None, Some(thread_id)) => unsubscribe(&mut state, thread_id, outgoing),
+            (None, None) => {}
+        }
+        if state.starts_pending == 0 {
+            state.early.clear();
+        }
+    }
+
+    /// The daemon's requests: tool calls go to their thread; everything else
+    /// is declined.
+    fn serve(
+        &self,
+        id: RequestId,
+        method: &str,
+        params: Option<&RawValue>,
+        outgoing: &mpsc::UnboundedSender<Outgoing>,
+    ) {
+        if method == "item/tool/call"
+            && let Some((thread_id, call)) =
+                params.and_then(|params| messages::tool_call(id.clone(), params))
+        {
+            let mut state = self.lock();
+            if let Some(route) = state.routes.get(&thread_id) {
+                if route.send(ThreadEvent::ToolCall(call)).is_ok() {
+                    return;
+                }
+                state.routes.remove(&thread_id);
+            }
+        }
+        if let Ok(frame) = rpc::error_frame(&id, DECLINED, "Quip does not serve this request") {
+            let _ = outgoing.send(Outgoing::Frame(frame));
+        }
+        let method: String = method.chars().take(80).collect();
+        let _ = self
+            .lock()
+            .events
+            .send(ConnectionEvent::Declined { method });
+    }
+
+    fn route(&self, thread_id: ThreadId, event: ThreadEvent) {
+        let mut state = self.lock();
+        if let Some(route) = state.routes.get(&thread_id) {
+            if route.send(event).is_ok() {
+                return;
+            }
+            state.routes.remove(&thread_id);
+            return;
+        }
+        if state.starts_pending > 0 && state.early.len() < EARLY_EVENTS {
+            state.early.push((thread_id, event));
+        }
+    }
+
+    fn close(&self, reason: CloseReason) {
+        let mut state = self.lock();
+        if state.closed.is_some() {
+            return;
+        }
+        state.closed = Some(reason);
+        for (_, pending) in state.pending.drain() {
+            if let Some(reply) = pending.reply {
+                let _ = reply.send(Err(Error::Closed(reason)));
+            }
+        }
+        for (_, route) in state.routes.drain() {
+            let _ = route.send(ThreadEvent::Closed(reason));
+        }
+        state.early.clear();
+        state.starts_pending = 0;
+        let _ = state.events.send(ConnectionEvent::Closed(reason));
+    }
+}
+
+/// Unsubscribes a thread nobody waits for any more. Its answer is dropped.
+fn unsubscribe(state: &mut State, thread_id: ThreadId, outgoing: &mpsc::UnboundedSender<Outgoing>) {
+    let id = state.next_id;
+    state.next_id += 1;
+    let Ok(frame) = (Request::ThreadUnsubscribe { thread_id }).frame(id) else {
+        return;
+    };
+    state.pending.insert(
+        id,
+        Pending {
+            method: "thread/unsubscribe",
+            reply: None,
+        },
+    );
+    let _ = outgoing.send(Outgoing::Frame(frame));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UPGRADE_PATH;
+
+    #[test]
+    fn the_upgrade_uri_has_only_the_root_path() {
+        let uri: tungstenite::http::Uri = UPGRADE_URI.parse().unwrap();
+        assert_eq!(uri.path(), UPGRADE_PATH);
+        assert_eq!(uri.path(), "/");
+        assert!(uri.query().is_none());
+    }
+
+    #[test]
+    fn notifications_kept_are_not_opted_out() {
+        let options = ConnectOptions::new("1");
+        assert_eq!(options.opt_out.len(), OPTED_OUT_NOTIFICATIONS.len());
+        for kept in [
+            "turn/started",
+            "turn/completed",
+            "rawResponseItem/completed",
+            "rawResponse/completed",
+            "error",
+            "thread/closed",
+            "account/updated",
+            "account/rateLimits/updated",
+            "mcpServer/startupStatus/updated",
+            "serverRequest/resolved",
+        ] {
+            assert!(
+                !options.opt_out.iter().any(|method| method == kept),
+                "{kept}"
+            );
+        }
+    }
+}
