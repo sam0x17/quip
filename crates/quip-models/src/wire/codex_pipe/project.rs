@@ -8,8 +8,8 @@
 //! `baseInstructions` instead of an `instructions` field, the tools are not
 //! items, and each `function_call` carries `namespace: "quip"` and its tool
 //! name as the pipe sends it ([`tools::encode_name`]). Later system messages
-//! stay developer messages at their place. The rest of CP §6 (the raw replay
-//! record, image fitting, the orphan guard) is milestone C2's.
+//! stay developer messages at their place. Images are fitted and calls
+//! paired by [`super::encode`] before the history is injected.
 
 use crate::{
     AssistantPart, CompletionRequest, ErrorKind, ModelError, RequestMessage, Result,

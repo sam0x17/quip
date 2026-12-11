@@ -4,6 +4,7 @@
 
 use super::{
     catalog::{CatalogFile, create_private_dir},
+    encode,
     pipe::{self, Busy, CodexPipe, Live, StepGuard},
     project::{self, MAX_ITEM_BYTES, Projected},
     session::{Controls, EchoKey, LiveThread, Plan, Session, TurnState, echo_key, plan, watch},
@@ -282,8 +283,10 @@ impl CodexPipeProvider {
     /// The returned stream holds the thread. Ending it parks a session
     /// thread for the chat's next step when it can be kept, else releases
     /// it; dropping it releases it. A model the pure catalog doesn't list,
-    /// an item over 12 MiB, or a request over the API's input item cap
-    /// fails before anything reaches the daemon.
+    /// an item over 12 MiB, a request over the API's input item cap, an
+    /// image Codex couldn't read, or a call without its output fails before
+    /// anything reaches the daemon; images are fitted to Codex's limits
+    /// first ([`super::fit_images`]).
     ///
     /// Dropping this future releases whatever it started: a thread whose
     /// start is answered later, and a turn whose start is.
@@ -292,6 +295,8 @@ impl CodexPipeProvider {
             return Err(unlisted(&self.settings.model));
         }
         let mut projected = self.project(&request)?;
+        encode::fit_images(&mut projected.items)?;
+        encode::check_pairs(&projected.items)?;
         let declared: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
         if projected.items.len() > MAX_INPUT_ITEMS {
             return Err(ModelError {

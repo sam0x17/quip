@@ -1104,6 +1104,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1895,6 +1897,7 @@ dependencies = [
  "bytes",
  "fs2",
  "futures-util",
+ "image",
  "quip-codex-pipe",
  "quip-external-config",
  "quip-secrets",

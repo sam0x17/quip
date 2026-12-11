@@ -41,6 +41,8 @@ required-features = ["fake-codex-appserver"]
 
 [dependencies]
 quip-types.workspace = true
+# Fits images to Codex's limits before the pipe sends them (CP §6.4).
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 quip-external-config = { workspace = true, features = ["credentials"] }
 quip-secrets.workspace = true
 quip-codex-pipe.workspace = true

@@ -34,6 +34,7 @@
 //! audit and calibration are C2's; selection and the surfaces C3's.
 
 mod catalog;
+mod encode;
 mod errors;
 mod lease;
 mod pipe;
@@ -45,6 +46,7 @@ mod stream;
 pub use catalog::{
     CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry,
 };
+pub use encode::{ImageFacts, ImageFormat, JPEG_QUALITY, check_pairs, fit_images};
 pub use errors::{LOGIN, LOGIN_MESSAGE, RATE_LIMIT_FLOOR_MS, retried_error, turn_error};
 pub use lease::{LEASE_DIR, LeaseRecord, has_leftovers};
 pub use pipe::{CodexPipe, SweepReport};
