@@ -1,7 +1,10 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod agents;
+pub(crate) mod binding;
 mod clipboard;
+mod directory;
+mod environment;
 mod extensions;
 mod goals;
 mod images;
@@ -12,6 +15,8 @@ mod shell;
 mod summaries;
 mod tree;
 
+pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
+pub(crate) use environment::{EnvironmentReport, SnapshotState};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
@@ -160,6 +165,16 @@ pub(crate) enum Action {
     /// Copy text the client already holds, such as a fullscreen mouse
     /// selection. It needs no daemon, so it runs beside a pending command.
     CopyText(String),
+    /// The user's choice for a chat whose directory is missing. Cancel is
+    /// handled by the UI alone.
+    AnswerDirectory {
+        question: Box<DirectoryQuestion>,
+        choice: DirectoryChoice,
+    },
+    /// `/env`: compare the chat's snapshot with this client's environment.
+    ShowEnvironment(SessionId),
+    /// `/env refresh`: bind the chat to this client's environment.
+    RefreshEnvironment(SessionId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,6 +350,21 @@ pub(crate) enum Update {
     ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
     /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
     Copied(Result<(), String>),
+    /// A chat about to be shown has no directory to run in. It is shown
+    /// only after the user's choice.
+    DirectoryMissing(Box<DirectoryQuestion>),
+    /// Pi's status line after the chat a choice opened is shown.
+    StatusNotice(String),
+    /// No choice could be made. In a chat the message is the status; at
+    /// launch the client exits 1 and prints it in red, as Pi does.
+    DirectoryFailed {
+        message: String,
+        startup: bool,
+    },
+    /// What `/env` shows.
+    Environment(Box<EnvironmentReport>),
+    /// `/env refresh` committed; the status says when it applies.
+    EnvironmentRefreshed(String),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -389,6 +419,8 @@ enum After {
         remaining: VecDeque<PromptUpload>,
         submit: Box<Pending>,
     },
+    Directory(Box<directory::Step>),
+    Refresh(Box<environment::Refresh>),
 }
 
 impl Pending {
@@ -445,6 +477,7 @@ fn start_pending(session: Session, branch: Branch, message: Message, draft: Stri
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message,
+            supersede: None,
         }))),
         after: After::Submit { draft },
     }
@@ -495,6 +528,7 @@ pub(crate) async fn work(
         tool_summaries: Default::default(),
         patches: Default::default(),
         agent_names: Default::default(),
+        directory: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -581,6 +615,7 @@ struct Worker {
     tool_summaries: summaries::Summaries,
     patches: patches::Patches,
     agent_names: names::Names,
+    directory: directory::State,
 }
 
 /// The directory Pi offers for an import whose recorded one is missing.
@@ -958,6 +993,13 @@ impl Worker {
                 self.finish_pending().await?;
             }
             Action::Attach(id) => self.attach(id).await?,
+            Action::AnswerDirectory { question, choice } => {
+                self.answer_directory(*question, choice).await?;
+            }
+            Action::ShowEnvironment(session_id) => self.show_environment(session_id).await?,
+            Action::RefreshEnvironment(session_id) => {
+                self.refresh_environment(session_id).await?;
+            }
             Action::Export {
                 session_id,
                 path,
@@ -1412,6 +1454,11 @@ impl Worker {
     }
 
     async fn send_pending(&mut self, pending: &Pending) -> Result<ServerResult, TuiError> {
+        // The chat shown may be ephemeral, and its connection reaches only it.
+        if matches!(pending.after, After::Directory(_)) && self.private_scope.is_some() {
+            let mut client = connect(&self.paths).await?;
+            return exchange(&mut client, pending.action.clone()).await;
+        }
         let row = match &pending.after {
             After::Rename {
                 session_id,
@@ -1436,10 +1483,10 @@ impl Worker {
             let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
             if !matches!(bound, ServerResult::BoundSession { session, ephemeral: actual } if session.id == session_id && actual == ephemeral)
             {
-                return Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "Selected session is unavailable.".into(),
-                }
+                return Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    "Selected session is unavailable.",
+                )
                 .into());
             }
             return exchange(&mut client, pending.action.clone()).await;
@@ -1471,6 +1518,26 @@ impl Worker {
                     || (matches!(pending.after, After::Delete { .. })
                         && !transient_busy(&error)) =>
             {
+                if let After::Directory(step) = pending.after {
+                    // A retry commits again through this function.
+                    return Box::pin(self.directory_refused(*step, error)).await;
+                }
+                if let After::Refresh(refresh) = pending.after {
+                    return Box::pin(self.refresh_refused(*refresh, error)).await;
+                }
+                let refused = match (&pending.after, &pending.action) {
+                    (After::Submit { draft }, _) => Some(Refused::Turn(draft.clone())),
+                    (After::RunControl, ClientAction::ResumeTurn(_)) => Some(Refused::RunResume),
+                    _ => None,
+                };
+                if let Some(refused) = refused
+                    && let Some(question) =
+                        directory::refused_question(&error, self.private_scope.is_some(), refused)
+                {
+                    self.emit(Update::DirectoryMissing(Box::new(question)))
+                        .await;
+                    return Ok(());
+                }
                 if let After::Delete { session, .. } = pending.after {
                     // An ephemeral chat refuses rebinding once deleted, so a
                     // retry after a lost receipt learns the outcome this way.
@@ -1491,7 +1558,10 @@ impl Worker {
                     return Ok(());
                 }
                 let draft = pending.rejected_draft();
-                self.error(error.into(), draft).await;
+                match environment::unavailable(&error) {
+                    Some(message) => self.emit(Update::Error { message, draft }).await,
+                    None => self.error(error.into(), draft).await,
+                }
                 return Ok(());
             }
             Err(error) => {
@@ -1500,6 +1570,12 @@ impl Worker {
                 | After::QueueInput { uncertain, .. } = &mut pending.after
                 {
                     *uncertain = true;
+                }
+                if let After::Directory(step) = &mut pending.after {
+                    step.went_unanswered();
+                }
+                if let After::Refresh(refresh) = &mut pending.after {
+                    refresh.went_unanswered();
                 }
                 let status = match (&pending.after, &error) {
                     (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
@@ -1645,6 +1721,8 @@ impl Worker {
                 self.emit(Update::RestoredInputs(items)).await;
                 self.refresh().await?;
             }
+            (After::Directory(step), result) => self.directory_done(*step, result).await?,
+            (After::Refresh(refresh), result) => self.refresh_done(*refresh, result).await?,
             _ => {
                 return Err(TuiError::Message(
                     "daemon receipt does not match the requested operation".into(),
@@ -1698,8 +1776,13 @@ impl Worker {
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {
         self.pending_attach = Some(id);
+        let leaving_private = self.private_scope.is_some_and(|scope| scope != id);
+        if leaving_private && !self.directory_ready_before_bind(id).await {
+            self.pending_attach = None;
+            return Ok(());
+        }
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
-        let (session, ephemeral) = match response {
+        let (mut session, ephemeral) = match response {
             Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
                 (session, ephemeral)
             }
@@ -1724,6 +1807,10 @@ impl Worker {
             self.client = None;
             self.pending_attach = None;
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
+        }
+        if !ephemeral && !leaving_private && !self.directory_ready(&mut session).await {
+            self.pending_attach = None;
+            return Ok(());
         }
         self.private_scope = ephemeral.then_some(id);
         // Before the chat is shown, so its first chat model state already
@@ -1760,6 +1847,12 @@ impl Worker {
             names,
         })
         .await;
+        self.directory_shown(id).await;
+        if !ephemeral
+            && let Some(warning) = environment::attach_warning(&self.paths.state, &session)
+        {
+            self.emit(Update::Status(warning.into())).await;
+        }
         if let Some(error) = setup_error {
             // As in Pi, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.

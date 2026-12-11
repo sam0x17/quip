@@ -197,6 +197,7 @@ fn daemon_errors_keep_their_message_and_map_their_code() {
         let error = RpcError::from(ProtocolError {
             code: daemon,
             message: "session is archived".into(),
+            detail: None,
         });
         assert_eq!(error, RpcError::new(rpc, "session is archived"));
         assert_eq!(error.to_string(), "session is archived");
@@ -408,6 +409,7 @@ fn ready_session_names_the_bound_chat() {
         cwd: "/work/quip".into(),
         name: "Refactor".into(),
         environment: None,
+        binding: None,
         active_branch: id(BRANCH),
         metadata_revision: 3,
         created_at: 1,

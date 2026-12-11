@@ -150,6 +150,7 @@ pub(super) fn attached(count: usize) -> App {
         created_at: first.created_at,
         updated_at: nodes.last().expect("nodes").created_at,
         archived: false,
+        binding: None,
     };
     let mut app = App {
         fullscreen: true,

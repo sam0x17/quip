@@ -13,6 +13,7 @@ mod daemon_cli;
 mod diagnostics;
 mod doctor_cli;
 mod engine_cli;
+mod env_cli;
 mod exit;
 mod export_cli;
 mod extension_cli;
@@ -25,6 +26,7 @@ mod migration_cli;
 mod model_cli;
 mod print;
 mod release_update;
+mod session_env_cli;
 mod settings_cli;
 mod settings_tui;
 mod setup_cli;
@@ -260,6 +262,11 @@ enum Action {
         #[command(subcommand)]
         command: SessionAction,
     },
+    /// Manage the private environment snapshots that chats run with.
+    Env {
+        #[command(subcommand)]
+        command: env_cli::EnvAction,
+    },
     /// Manage persistent goals in a session.
     Goal(goal_cli::GoalArgs),
     /// Manage coordinated agents and their mail.
@@ -450,6 +457,10 @@ enum SessionAction {
         #[command(subcommand)]
         command: external_cli::ExternalAction,
     },
+    /// Bind a chat to this terminal's environment from its next turn, and
+    /// optionally move it to another directory.
+    #[command(after_long_help = session_env_cli::AFTER_HELP)]
+    RefreshEnv(session_env_cli::RefreshEnvArgs),
 }
 
 /// Errors can carry text from files and peers. Escape control characters other
@@ -475,6 +486,10 @@ fn main() {
         // Pi's diagnostics are printed as they are, without the `quip:` prefix.
         if let Some(diagnostics) = error.downcast_ref::<diagnostics::CliDiagnostics>() {
             diagnostics.print();
+            std::process::exit(exit::code_for(error.as_ref()).code());
+        }
+        if let Some(failure) = error.downcast_ref::<diagnostics::Failure>() {
+            failure.print();
             std::process::exit(exit::code_for(error.as_ref()).code());
         }
         eprintln!("quip: {}", terminal_safe(&error.to_string()));
@@ -535,6 +550,11 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+    // A chat needs the directory it starts in. Pi checks it before it reads
+    // any flag.
+    if arguments.export.is_none() && matches!(chat_target(&arguments), Ok(Some(_))) {
+        process_cwd()?;
+    }
     // Argument diagnostics come first, as in Pi: an invalid --thinking level
     // is a warning and is ignored.
     let chat_flags = arguments.chat_flags();
@@ -645,6 +665,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command).await?,
+        Action::Env { command } => env_cli::run(&paths, command).await?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
@@ -663,6 +684,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Session {
             command: SessionAction::Import(args),
         } => import_cli::run(&paths, args).await?,
+        Action::Session {
+            command: SessionAction::RefreshEnv(args),
+        } => session_env_cli::run(&paths, args).await?,
         action => {
             let mut client = exit::connect(&paths).await?;
             let request = match action {
@@ -698,6 +722,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Goal(_)
                 | Action::Agents(_)
                 | Action::Migration { .. }
+                | Action::Env { .. }
                 | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate
@@ -713,6 +738,18 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// This process's working directory. When it was removed, the error is
+/// Pi's, which `main` prints in red before exiting 1.
+fn process_cwd() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    std::env::current_dir().map_err(|error| -> Box<dyn std::error::Error> {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Box::new(diagnostics::Failure::missing_process_cwd())
+        } else {
+            Box::new(error)
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -763,9 +800,22 @@ async fn run_chat(
     terminal_mode: quip_tui::TerminalMode,
     updated: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    let print_mode =
+        print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
     // The model flags resolve before any file, piped input or chat is read,
     // so a bad --model stops with Pi's error before the terminal changes.
-    let chat_setup = prepare_chat_setup(&paths, setup).await?;
+    let chat_setup = match prepare_chat_setup(&paths, setup).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            // Pi stops at a resumed chat's missing stored directory before
+            // it resolves the model flags.
+            if print_mode && let ChatTarget::Resume(Some(session_id)) = target {
+                print::check_stored_directory(&paths, session_id).await?;
+            }
+            return Err(error);
+        }
+    };
     let mut paths_to_read = Vec::new();
     let mut explicit = None;
     for argument in arguments {
@@ -778,7 +828,7 @@ async fn run_chat(
         }
     }
     // Capture attachments before creating a session. Paths are never opened by the daemon.
-    let cwd = std::env::current_dir()?;
+    let cwd = process_cwd()?;
     let mut content = tokio::task::spawn_blocking(move || {
         quip_runtime::prompt::UserPrompt::with_files(&paths_to_read, &cwd)
     })
@@ -790,9 +840,6 @@ async fn run_chat(
         return Err("combined prompt exceeds 4 MiB; supply a file for the agent to read".into());
     }
     let explicit_prompt = (!content.text.is_empty()).then_some(content);
-    let stdin_is_terminal = std::io::stdin().is_terminal();
-    let print_mode =
-        print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
     if print_mode {
         let input = if stdin_is_terminal {
             String::new()
@@ -808,7 +855,7 @@ async fn run_chat(
         let selection = match target {
             ChatTarget::New | ChatTarget::Ephemeral => print::SessionSelection::New {
                 ephemeral: target == ChatTarget::Ephemeral,
-                cwd: std::env::current_dir()?,
+                cwd: process_cwd()?,
             },
             ChatTarget::Resume(Some(session)) => print::SessionSelection::Existing(session),
             ChatTarget::Resume(None) => {
@@ -817,7 +864,7 @@ async fn run_chat(
                 );
             }
             ChatTarget::Continue => print::SessionSelection::Continue {
-                cwd: std::env::current_dir()?,
+                cwd: process_cwd()?,
             },
         };
         return print::run(
@@ -834,7 +881,7 @@ async fn run_chat(
     let launch = match target {
         ChatTarget::New | ChatTarget::Ephemeral => quip_tui::LaunchMode::New {
             ephemeral: target == ChatTarget::Ephemeral,
-            cwd: std::env::current_dir()?,
+            cwd: process_cwd()?,
             initial_prompt: explicit_prompt,
         },
         ChatTarget::Resume(session) => {
@@ -848,7 +895,7 @@ async fn run_chat(
                 return Err("enter a prompt after attaching, or use --print --continue".into());
             }
             quip_tui::LaunchMode::Continue {
-                cwd: std::env::current_dir()?,
+                cwd: process_cwd()?,
             }
         }
     };
@@ -863,8 +910,17 @@ async fn run_chat(
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
     )
-    .await?;
+    .await
+    .map_err(chat_error)?;
     Ok(())
+}
+
+/// A launch the chat refused prints Pi's red error and exits 1.
+fn chat_error(error: quip_tui::TuiError) -> Box<dyn std::error::Error> {
+    match error {
+        quip_tui::TuiError::Failure(message) => Box::new(diagnostics::Failure::new(message)),
+        error => Box::new(error),
+    }
 }
 
 /// How long a client waits for the daemon's model catalog.
@@ -1218,6 +1274,9 @@ async fn session_action(
         SessionAction::Export(_) | SessionAction::Import(_) | SessionAction::External { .. } => {
             unreachable!("transfers are handled before request dispatch")
         }
+        SessionAction::RefreshEnv(_) => {
+            unreachable!("environment refreshes are handled before request dispatch")
+        }
     })
 }
 
@@ -1251,6 +1310,8 @@ async fn fork_request(
             target,
             id: SessionId::new(),
             branch_id: BranchId::new(),
+            cwd: None,
+            environment: None,
         },
     ))))
 }
@@ -1276,6 +1337,19 @@ mod tests {
             format!("{:?}", config.crypto_provider().key_provider),
             "Ring"
         );
+    }
+
+    #[test]
+    fn a_refused_chat_launch_prints_as_a_pi_failure_and_exits_one() {
+        let message =
+            "Error: wait for the current response to finish before changing the session tree";
+        let error = chat_error(quip_tui::TuiError::Failure(message.into()));
+        let failure = error.downcast_ref::<diagnostics::Failure>().unwrap();
+        assert_eq!(failure.to_string(), message);
+        assert_eq!(exit::code_for(error.as_ref()).code(), 1);
+        let error = chat_error(quip_tui::TuiError::Unreachable("gone".into()));
+        assert!(error.downcast_ref::<diagnostics::Failure>().is_none());
+        assert_eq!(exit::code_for(error.as_ref()), exit::ExitCode::Unreachable);
     }
 
     #[test]
@@ -1622,6 +1696,7 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             archived: true,
+            binding: None,
         };
         assert_eq!(
             archive_summary(&session, false),
@@ -1634,6 +1709,57 @@ mod tests {
             archive_summary(&session, true),
             format!("Restored chat Plans ({id}).")
         );
+    }
+
+    #[test]
+    fn refresh_env_arguments_parse() {
+        let id = SessionId::new();
+        let arguments = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "refresh-env".into(),
+            id.to_string(),
+        ])
+        .unwrap();
+        assert!(chat_target(&arguments).unwrap().is_none());
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::RefreshEnv(session_env_cli::RefreshEnvArgs {
+                    id: parsed,
+                    cwd: None,
+                    revision: None,
+                    no_descendants: false,
+                    dry_run: false,
+                }),
+            }) if parsed == id
+        ));
+        let arguments = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "refresh-env".into(),
+            id.to_string(),
+            "--cwd".into(),
+            "/tmp".into(),
+            "--revision".into(),
+            "3".into(),
+            "--no-descendants".into(),
+            "--dry-run".into(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::RefreshEnv(session_env_cli::RefreshEnvArgs {
+                    cwd: Some(ref cwd),
+                    revision: Some(3),
+                    no_descendants: true,
+                    dry_run: true,
+                    ..
+                }),
+            }) if cwd == std::path::Path::new("/tmp")
+        ));
+        assert!(Arguments::try_parse_from(["quip", "session", "refresh-env"]).is_err());
     }
 
     #[test]

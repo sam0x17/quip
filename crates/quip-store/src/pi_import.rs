@@ -354,6 +354,23 @@ impl Store {
                 "environment binding requires an idle, unarchived session".into(),
             ));
         }
+        // Once the journal holds bindings, binding offline records the change
+        // as a refresh into the new directory does: the next revision, and the
+        // agent chats that shared the old snapshot or directory come along.
+        // Before that step no chat has a binding record or an override, so the
+        // chat keeps the revision it was created with.
+        if schema::environment_binding_active(&tx)? {
+            let (chat, _) = environment_binding::replace_snapshot(
+                &tx,
+                chat,
+                environment,
+                Some(cwd),
+                true,
+                now,
+            )?;
+            tx.commit()?;
+            return Ok(chat);
+        }
         chat.environment = Some(environment);
         chat.cwd = cwd.to_owned();
         chat.metadata_revision = increment(chat.metadata_revision)?;
@@ -366,6 +383,7 @@ impl Store {
                 environment,
                 cwd: chat.cwd.clone(),
                 metadata_revision: chat.metadata_revision,
+                binding: chat.binding.clone(),
             },
             now,
         )?;
@@ -880,6 +898,7 @@ fn create_imported_session(
         created_at,
         updated_at: now,
         archived: false,
+        binding: None,
     };
     tx.execute(
         "INSERT INTO sessions(id,root_id,parent_id,active_branch,metadata_revision,updated_at,archived,record)

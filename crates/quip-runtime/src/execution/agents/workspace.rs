@@ -295,7 +295,7 @@ impl Workspaces {
         self.journal
             .call(move |store| {
                 let chat = store.get_session(parent)?;
-                if chat.archived || Path::new(&chat.cwd) != cwd {
+                if chat.archived || Path::new(chat.effective_cwd()) != cwd {
                     return Err(StoreError::Conflict("parent checkout changed".into()));
                 }
                 if store.session_has_unknown_tool_effects(parent)? {

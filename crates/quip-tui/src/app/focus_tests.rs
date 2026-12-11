@@ -80,6 +80,21 @@ fn a_selector_over_the_chat_ends_focus_without_taking_the_key() {
 }
 
 #[test]
+fn a_missing_directorys_question_over_the_chat_ends_focus_without_taking_the_key() {
+    let mut app = focused();
+    let session_id = app.session.as_ref().unwrap().id;
+    app.ask_directory(Box::new(crate::network::DirectoryQuestion::for_tests(
+        session_id,
+        "/gone/project",
+        "/here",
+        false,
+    )));
+    assert!(!app.focus_allowed());
+    assert!(!app.focus_key(key(KeyCode::Up, KeyModifiers::NONE)));
+    assert!(app.focus.is_none());
+}
+
+#[test]
 fn select_takes_the_background_of_boxes_and_keeps_the_text_colors() {
     let selected = Style::new().bg(Color::Blue);
     let mut line = Line::from(vec![

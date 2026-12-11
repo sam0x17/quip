@@ -106,7 +106,7 @@ impl App {
         let mut surface = self.surface(area.width, area.height);
         let from = surface.dock.len().saturating_sub(usize::from(area.height));
         let dock_height = (surface.dock.len() - from) as u16;
-        let standalone_picker = self.screen == Screen::Picker && self.session.is_none();
+        let standalone_picker = self.dock_only();
         let document_height = if standalone_picker {
             0
         } else {
@@ -213,6 +213,14 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        if self.startup_surface() {
+            return Surface {
+                document: Vec::new(),
+                prompts: Vec::new(),
+                dock: self.startup_rows(width),
+                cursor: None,
+            };
+        }
         let (document, prompts) = self.document(width);
         if self.screen == Screen::Picker {
             let (dock, cursor) = self.picker(width, height);
@@ -278,9 +286,14 @@ impl App {
                 cursor: Some((view.cursor.0 + 2, 5)),
             };
         }
-        if let Some(prompt) = &self.import_prompt {
+        let prompt = match (&self.directory_prompt, &self.import_prompt) {
+            (Some(prompt), _) => Some(prompt.rows(width)),
+            (None, Some(prompt)) => Some(prompt.rows(width)),
+            (None, None) => None,
+        };
+        if let Some(rows) = prompt {
             let mut dock = vec![Line::raw("")];
-            dock.extend(prompt.rows(width));
+            dock.extend(rows);
             dock.extend(self.footer(width));
             return Surface {
                 document,
@@ -554,6 +567,7 @@ impl App {
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
+            && self.directory_prompt.is_none()
             && width >= 7
             && first_visible < limit
     }
@@ -587,10 +601,7 @@ impl App {
                 *line = row;
             }
         }
-        compose(
-            self.screen == Screen::Picker && self.session.is_none(),
-            surface,
-        )
+        compose(self.dock_only(), surface)
     }
 
     /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
@@ -598,10 +609,13 @@ impl App {
     /// mode writes these rows, and `/debug` records them.
     pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
         let surface = self.surface(width, height);
-        compose(
-            self.screen == Screen::Picker && self.session.is_none(),
-            surface,
-        )
+        compose(self.dock_only(), surface)
+    }
+
+    /// Whether the surface is its dock alone: the standalone picker, or the
+    /// startup surface of a missing directory's question.
+    fn dock_only(&self) -> bool {
+        (self.screen == Screen::Picker && self.session.is_none()) || self.startup_surface()
     }
 
     /// Record that the terminal shows the regular-mode document from row
@@ -661,7 +675,7 @@ impl App {
         let width = usize::from(width);
         let mut cwd = self.session.as_ref().map_or_else(
             || short_path(&self.launch_cwd.to_string_lossy()),
-            |session| short_path(&session.cwd),
+            |session| short_path(session.effective_cwd()),
         );
         if let Some(branch) = &self.git_branch {
             cwd.push_str(&format!(" ({branch})"));
@@ -1289,7 +1303,7 @@ fn render_rows(frame: &mut Frame, area: Rect, offset: u16, lines: Vec<Line<'stat
     }
 }
 
-fn visible_status(status: &str) -> bool {
+pub(super) fn visible_status(status: &str) -> bool {
     !matches!(
         status,
         "" | "Connecting to daemon..."

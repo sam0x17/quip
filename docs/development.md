@@ -328,6 +328,24 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
 
+The doctor's `environment_snapshots` check reads every environment snapshot of a
+bound state directory in one pass, from the directory and the journal
+themselves, as `quip env list --offline` does but without pages, whether or not
+the daemon runs; the journal is opened read-only. It also loads the snapshot of
+each root chat, as a turn would, for six seconds at most, and says how many it
+left unread if time runs out. It gives a notice for each chat that cannot load
+its snapshot, because the file is gone, is not a private regular file of this
+user, or, for a root chat, is not a snapshot this build can read, with the `quip
+session refresh-env CHAT_ID` command that binds it again (ten at most, then a
+count), and a line with the number of snapshot files and how many of them no
+chat names and were last modified over an hour ago, the ones `quip env purge`
+deletes. The `mcp_credentials` check uses the snapshots of root chats that
+loaded, root chats being the ones that connect to MCP servers, and gives a
+notice for each enabled MCP server whose bearer token variable they do not set,
+with the number of chats, the IDs of the first five and `/env refresh` as the
+fix. Both name snapshots and chats by ID, and servers and variables by the names
+in the settings; neither shows a snapshot's variable names or values.
+
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The
 effective ceiling is the smallest of the model limit, the backend's launch
@@ -417,6 +435,100 @@ switches the executable on PATH after the replacement daemon starts. If you
 interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
+
+### Move a state or config directory
+
+The first daemon on a state directory records the canonical state and config
+directories in its `binding.json`. A daemon started on other directories
+refuses and prints the command that changes the binding:
+
+```sh
+quip --state-dir NEW_STATE --config-dir CONFIG daemon rebind --offline
+```
+
+`quip doctor`, print mode, a terminal chat that finds no daemon, and the
+service commands print the same command. A command that needs the daemon and
+finds none there still exits 8. Rebind runs only while no daemon owns
+the state directory. When one does, the refusal names the command that stops
+it: `quip stop` with the directories the service runs on, the `launchctl` or
+`systemctl` command for a service whose state directory moved (Quip's service
+commands cannot reach it), or Ctrl-C for a daemon started with
+`quip daemon run`. On a terminal it asks for confirmation; elsewhere pass
+`--yes`. It prints a JSON report of the previous and new directories, or
+`{"rebound": false}` when the binding already names them. The binding file
+stays at version 1 and records the previous pair in `rebound_from`, which
+older builds ignore.
+
+Rebind refuses when the change would strand something, and says what to do.
+It names every refusal at once, except that a step which removes or sets aside
+a service comes only once nothing else stands in the way, so no service is
+removed for a rebind that cannot happen. A refused or declined rebind creates
+nothing; a new config directory is created only once the change is confirmed.
+
+- The new config directory has no `settings.toml`, but the previous one has.
+  Move or copy the config directory, or pass `--allow-empty-config`. Rebind
+  never copies config content.
+- The user service registered for the previous binding is still installed.
+  Quip's service commands cannot reach it once the binding changes, so the
+  refusal prints the `launchctl` or `systemctl` commands that remove it.
+  `--remove-stale-service` removes it instead: it checks that the file is a
+  registration Quip wrote for that binding, with the binding's service ID as
+  its label and its program in the previous or new config's `service/bin`,
+  then unloads it (`launchctl bootout`, or `systemctl --user disable --now`
+  followed by `daemon-reload`) and deletes it. A file it cannot verify is
+  refused with the printed commands. Run `quip daemon install` after
+  rebinding.
+- The new config's `service` directory was installed for another binding.
+  Rename it aside, then run `quip daemon install` after rebinding. When the
+  previous binding installed it, `--remove-stale-service` renames it to
+  `service.rebound-<milliseconds>`, which keeps its executables for a manual
+  rollback. When that binding is still in use, as for the original of a copy,
+  its service runs from the directory, so rebind to a config directory of
+  your own instead; the refusal prints the commands.
+- Chats work under the previous state directory, such as agents in its
+  worktrees. Finish or cancel running ones from the old location. Finished and
+  deleted ones would keep pointing there. `--rewrite-worktrees` moves them,
+  and their agents' worktree assignments, to the same places in the new state
+  directory after a journal backup; then run the
+  `git -C CHECKOUT worktree repair DIR` commands that the report lists, so
+  each repository finds its moved worktree. Each runs in the directory of the
+  chat the worktree was created from, which works whether Git linked the
+  worktree by absolute paths or, with `worktree.useRelativePaths`, by
+  relative ones. Without the flag, move the state directory back to keep
+  using them. A copy whose chats work in the original's directories cannot become a
+  separate installation, with or without the flag, because Git registers each
+  worktree at one place.
+- The previous state directory still exists and is bound to itself, so the new
+  one is a copy. `--independent-copy` makes the copy a separate installation.
+  It shares the repositories' agent worktree registrations and branch names
+  with the original, which keeps its service. When both keep one config
+  directory, only one of them can install the user service there.
+
+On a terminal, the confirmation lists what these flags will remove or move.
+They act only after it, and before the binding is written: the service first,
+then the chats. A failure leaves the previous binding in place and names the
+repairs already made and the commands they leave; rerun the command to
+finish, then run those. The report's `next_steps` lists the `git worktree
+repair` commands for the agent worktrees under a moved state directory and,
+once the previous binding's service is gone, `quip daemon install` and
+`quip start` with the new directories. A rerun after an interrupted rebind
+lists them again: the journal names the moved worktrees, and the previous
+binding's service directory, left in its config or set aside in the new one,
+shows that its service was removed. A service removed by hand counts too.
+
+A rebind interrupted before its final rename leaves the previous binding in
+place, and the next rebind removes its temporary file.
+
+A rebind that moves chats gives each one a `SessionDirectoryChanged` event
+in the journal. Clients from before environment bindings cannot read that
+event, so a page of journal events that holds one, such as `quip events`
+returns, fails for them. Environment bindings therefore use local protocol 7,
+and such a client gets a version mismatch instead. Protocol 7 also carries the
+session environment request, the snapshot purge and listing requests and the
+typed details of a refusal. A client reads a detail kind it does not know as
+unknown and still shows the message.
+Update every `quip` that talks to the daemon, and run `quip restart`, before
+rebinding with `--rewrite-worktrees`.
 
 ### Agent permissions
 
@@ -701,6 +813,12 @@ auth = { kind = "file", path = "/absolute/path/to/private-bearer-token" }
 HTTP bearer credentials can come from a private file or a variable in the
 chat's captured environment. Use HTTPS or a loopback address when sending
 bearer credentials. Each enabled server gets its own connection per root chat.
+When a chat's snapshot does not set the variable, the server is not connected
+for that chat and its tools are not offered; nothing falls back to the daemon's
+own environment. The server's last error then names the variable, as in
+`MCP server catalog: CATALOG_TOKEN is not set in this chat's environment
+snapshot. Run /env refresh from a terminal that sets it.`, and `quip doctor`
+counts the chats whose snapshot lacks it.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
 approve a server and `quip mcp status notes` to inspect its connections and last
@@ -1267,7 +1385,8 @@ from its blob store, so the original file can be gone. A successful
 reconversion writes a new import revision under the same session ID and
 advances the journal to schema 9. Both revisions can export the original
 bytes. If the chat has no environment yet, run `bind-session` as shown above
-with the current session metadata revision before restarting the daemon.
+with the current session metadata revision before restarting the daemon, or
+run `quip session refresh-env SESSION_ID --cwd DIR` once it runs.
 
 ### Chat history
 
@@ -1278,8 +1397,9 @@ original branches remain available in the tree.
 
 `/fork` opens a new chat with the history before a selected user message and
 puts that message in the draft. `/clone` copies the complete active path into a
-new chat. The copies reuse the original working directory and captured tool
-environment. They have their own IDs and record the source under `copied_from`.
+new chat. The copies reuse the directory the original runs in and its captured
+tool environment. They have their own IDs and record the source under
+`copied_from`.
 
 ```sh
 quip session tree CHAT_ID
@@ -1439,17 +1559,18 @@ Current limits:
 - Clients and daemons from before chat deletion, transfers and extensions use
   local protocol 2, those from before the chat model catalog and Claude Code
   and Codex transfers use protocol 3, those from before status mail and
-  background jobs use protocol 4, and those from before turns held for
-  unreadable settings use protocol 5; this build uses protocol 6. A protocol
-  3, 4 or 5 daemon answers every request from this client, new actions
-  included, with a version mismatch, which the client reports with a hint to
-  run `quip restart`. Only daemons from before protocol 3 close the connection
+  background jobs use protocol 4, those from before turns held for
+  unreadable settings use protocol 5, and those from before environment
+  bindings use protocol 6; this build uses protocol 7. A protocol 3, 4, 5 or
+  6 daemon answers every request from this client, new actions included, with
+  a version mismatch, which the client reports with a hint to run
+  `quip restart`. Only daemons from before protocol 3 close the connection
   on a request they cannot read; the client reports that with the same hint. A
   terminal still open from an older build gets a mismatch from an updated
   daemon; open it again. Run `quip restart` after updating.
 - A Pi file is committed before its environment is bound. If binding fails,
-  the chat stays unbound; run `quip migration bind-session` while the daemon is
-  stopped.
+  the chat stays unbound; run `quip session refresh-env SESSION_ID --cwd DIR`
+  while the daemon runs, or `quip migration bind-session` while it is stopped.
 - The HTML page has no syntax highlighting and no search, which need
   scripts. Its tree filters hide entries but keep the full tree's indentation,
   and its sidebar opens with a toggle on narrow screens.
@@ -1606,7 +1727,8 @@ restarted daemon needs a new upload. Without a TTY an import needs `--yes`
 The first foreign import migrates the journal to version 12 (after a backup,
 as other migrations do), through any earlier versions it has not reached;
 journals that never import one keep their current schema, at most 11, unless
-their first agent or background job took them to schema 16, which includes
+their first agent or background job took them to schema 16, or their first
+environment refresh or directory override to schema 17, both of which include
 this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
@@ -2497,7 +2619,9 @@ background. Quip does not stop a model's response or a started call to deliver
 mail; only `bash` moves aside.
 
 A job keeps its directory as busy as the turn that started it did, because a
-shared child that writes works alone in its checkout. While a shared child's
+shared child that writes works alone in its checkout. A job that a restarted
+daemon re-attaches holds the directory its chat runs in, the chat's override
+when it has one, as before the restart. While a shared child's
 job runs, no other chat starts a turn or a `!` command in an overlapping
 directory, and the root says `a shared child is still working in this
 directory`; while any other job runs there, a shared child that writes does
@@ -3009,7 +3133,8 @@ because its keys work only in fullscreen.
 Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
-`/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
+`/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
+turn after its blockers are resolved.
 During an active turn, Enter submits a steering message after the current
 response and tool group. Alt+Enter queues a follow-up for when the turn would
 otherwise finish. Alt+Up moves pending input back to the editor, with steering
@@ -3150,13 +3275,44 @@ text blobs before the turn is submitted. Input above the limit is rejected. Plai
 output retrieves the full final text from stored blobs when needed.
 
 Print mode prepares its turn with `quip_runtime::turn`, which the session RPC
-will share: it creates, binds or continues the chat and applies the model flags,
-giving `--name` only to the first chat a process opens, expands a prompt
-template and freezes the result with the branch revision it read, uploads large
-text and images, and reads stored text back.
+will share: it creates, binds or continues the chat, checks a persistent chat's
+stored directory as described below, and applies the model flags, giving
+`--name` only to the first chat a process opens, expands a prompt template and
+freezes the result with the branch revision it read, uploads large text and
+images, and reads stored text back.
 `turn::template_candidate` names the template a leading slash command could
 expand. Print mode, like the terminal, sends a prompt that names one of the
 terminal's built-in commands, such as `/model`, as written.
+
+Print mode attached to a chat whose stored directory no longer exists stops
+before it applies model flags or starts a turn, prints Pi's error in red on
+stderr and exits 1. Pi checks the directory before it resolves `--model` and
+`--provider`, so a chat resumed with `--session` reports its missing
+directory in place of an unknown model or a `--provider` without `--model`,
+when a daemon runs to look the chat up. The session file line names the
+journal, as `/session` does:
+
+```text
+Stored session working directory does not exist: /old/project
+Session file: /state/directory/journal.sqlite3
+Current working directory: /current/directory
+```
+
+A chat with a directory override, as after Pi's "Continue in", runs in that
+directory while it exists instead, and print mode writes `Using working
+directory DIR (stored directory is missing)` on stderr. Pi cannot record such
+a choice, so it has no such case. Once the stored directory exists again,
+print mode clears the override, for the chat and for the agent chats that
+share it, and the turn runs in the stored directory without a note, as Pi
+runs a chat there whenever it exists. Ephemeral chats are not checked, as Pi
+does not check in-memory sessions. `--continue` still matches the stored
+directory, so an override does not move a chat to another project. A chat,
+in print mode or in the terminal, started from a directory that was removed
+prints Pi's `Error: The current working directory no longer exists. Change to
+an existing directory and try again.` in red and exits 1 before any flag is
+read. `.local/verification/env-print-missing-cwd.py` compares both cases with
+Pi 1.8.0, the first also with a bad `--model` and a lone `--provider`, with
+temporary directories and a journal-only daemon.
 
 `--json` emits versioned JSONL records for session start, durable journal events,
 preview snapshots, and run end. Preview cursors and journal cursors are separate;
@@ -3415,6 +3571,303 @@ roots, it is searched only for chats whose captured environment has `HOME`.
 The key is written only while it is `false`. A build from before the built-in
 skills refuses a file that has it, so turn it back on, or remove it, before
 rolling back to one.
+
+Each chat records the revision of its environment snapshot, starting at 1, and
+`quip session show` prints it once it changes. A chat runs in its directory
+override when it has one, as after Pi's "Continue in", and otherwise in its
+stored directory, which the override leaves as it was. The `bash` tool, `!`
+commands, extensions, project instructions, prompt templates and skill
+discovery all use that directory; MCP servers keep the directory their
+settings name. A finished agent chat whose directory is gone answers its mail
+with mail tools only, from the directory its root runs in: the root's override
+when it has one that exists, else the root's stored directory, and never an
+override of the agent chat's own.
+A refresh replaces the chat's snapshot, optionally moving its
+stored directory, and an override sets or clears the directory the chat runs
+in. Both can carry the chat's agent chats along. Clients send either one as a
+session environment request; the daemon refuses them as plain journal
+commands. Before the change commits, the daemon loads a refresh's snapshot
+without returning or logging any of it, refuses a `SHELL` that is set but is
+not an existing absolute file (an unset `SHELL` is fine), and refuses a
+directory that does not exist or is not named by its canonical path. Repeating
+a request that committed returns its first receipt without the checks, even
+after the snapshot was deleted.
+
+A refresh during a turn applies from the chat's next turn or `!` command. The
+running turn, its tools and its MCP servers keep the snapshot they started
+with, and the receipt says that a turn was running (`live_run`). The next turn
+starts MCP servers again with the new values. The chat's extension processes
+keep the turn's snapshot and directory too: an extension command or command
+listing sent while the turn runs, from any client, reaches the process the
+turn is using, without reading the chat's binding, so it runs even when the
+new directory is missing. The first extension request after the turn starts
+the process again with the new binding, and a turn whose extension process was
+started with another binding (by a command that held it while the turn listed
+its tools) starts it again before calling it. That restart first checks the
+extension's settings and the agent permissions again, so an extension disabled,
+redefined or restricted while the call waited starts no process. A daemon
+restart keeps the
+snapshot, the directory and the revision. Once the journal holds bindings,
+`quip migration bind-session` binds an imported chat the way a refresh into
+the new directory does, agent chats included. Before that, it changes only the
+chat and records no revision.
+
+A turn, `!` command or goal attempt whose directory is missing, or whose
+snapshot is missing, not a private file of this user, or not a snapshot this
+build can read, is refused before anything is committed. The daemon never runs
+it in its own environment instead. The message names the recovery, and the
+refusal carries a typed detail for clients: `MissingWorkingDirectory` with the
+stored directory and override, or `EnvironmentUnavailable` with the snapshot
+ID and the problem (not bound, missing, unreadable, invalid, or a `SHELL` that
+is not an existing absolute file). Neither names a variable or value. A new
+chat or an import whose captured snapshot disappeared before its command is
+refused too, with a message to capture the environment again; only the file's
+metadata is read. An ephemeral chat keeps its environment in the daemon's
+memory, so when its `SHELL` is unusable the message asks for a new ephemeral
+chat from a terminal with a valid `SHELL` instead of a refresh. A goal whose
+attempt is refused like this blocks on dependency 2 (its directory) or 3 (its
+snapshot), with the recovery as the next action, and a refresh or override
+that fixes the chat lets the goal run again without `/goal resume`, as does a
+repeat of that request. The daemon also checks such goals when it starts and
+every 30 seconds while one stays blocked, with the same checks a turn makes,
+so a directory that comes back (a volume mounted again) or a change committed
+while no daemon with a model ran lets the goal run too. Once a refresh or
+override has committed, its reply is the receipt: a goal the daemon cannot
+re-evaluate is reported on the daemon's standard error by its chat ID and the
+error kind only. The messages name the terminal client's `/env refresh` and
+`quip session refresh-env`.
+
+```sh
+quip session refresh-env CHAT_ID --dry-run       # names that would change
+quip session refresh-env CHAT_ID                 # bind this terminal's environment
+quip session refresh-env CHAT_ID --cwd /new/dir  # and move the chat for good
+```
+
+`quip session refresh-env` captures the environment of the terminal that runs
+it and binds the chat to it from the chat's next turn, `!` command or goal
+step. It prints the receipt as JSON; `live_run` says that a running turn keeps
+the previous snapshot until it ends. `--cwd` also moves the chat's stored
+directory and clears its directory override. Agent chats that still share the
+chat's previous snapshot are rebound with it, and with `--cwd` those working in
+the chat's previous directory move with it; `--no-descendants` leaves them as
+they are. `--revision N` names the metadata revision to expect, which is
+otherwise read from the daemon. The command also gives an imported chat
+without an environment its first one, with `--cwd` for its directory.
+`--dry-run` captures and sends nothing. It prints the revision, the number of
+variables in the snapshot and in this terminal, and the names a refresh would
+add, remove or change, never a value; names that are not UTF-8 are shown
+lossily and control characters escaped. When the chat's snapshot cannot be
+read, the snapshot count is `null`, `problem` says why (`not_bound`, `missing`,
+`unreadable` or `invalid`), and every name of this terminal is listed as added.
+
+A refusal from the daemon (a failed snapshot or directory check, a revision
+conflict, which names the current revision, or an archived chat) deletes the
+snapshot the command captured and exits 3; an unknown chat exits 7, and a
+`--cwd` that does not exist exits 7 before anything is captured. After a lost
+reply, a timeout, a busy daemon or an internal error, the command sends the
+same request again, up to three times in all, so a refresh that committed
+returns its receipt. If none answers, it keeps the snapshot, since the chat may
+now be bound to it, and exits 1, or 8 when no daemon runs; check
+`quip session show CHAT_ID` before refreshing again. `quip env purge` deletes
+the snapshot later if no chat names it. A daemon that cannot read the request
+(a protocol mismatch, or a build without the request) refuses it before it
+looks for a committed command. That refusal deletes the snapshot only
+on the first attempt. After an unanswered attempt, as when the daemon restarted
+into another build, the command keeps the snapshot and exits 1 with the
+daemon's message, which says when `quip restart` helps. The command refuses to
+run where `QUIP_TOOL_PROCESS` is set; nothing sets that variable yet, and it
+will mark the processes a chat's tools start.
+
+In the terminal client, `/env` shows the environment of the chat shown: the
+environment revision and how the chat got its snapshot (captured when the chat
+was created, bound on import, refreshed at a local time, or, for an agent
+chat, inherited from the chat named by its whole ID, which `/resume` takes),
+the number of variables in the snapshot, the stored directory, the directory
+override when one is set, and how many variables this terminal adds, removes
+or sets to another value than the snapshot. It shows counts only, never a
+variable's name or value; the client reads the snapshot itself, and the
+comparison never reaches the daemon. A snapshot that
+is missing or cannot be read is named as such, with `Use /env refresh to
+capture this terminal's environment.`, and a chat without one says `Use /env
+refresh to bind this terminal's environment.`
+
+`/env refresh` binds the chat to the terminal's environment, as `quip session
+refresh-env CHAT_ID` does, with the agent chats that share its snapshot. The
+status is `Environment refreshed (revision N). It applies after the current
+turn.` while a response is being generated, which keeps its snapshot, and
+`It applies from the next turn.` otherwise, a paused turn included, with `Also
+updated K agent(s).` when agent chats followed. `/env refresh` keeps the chat's
+directory; `quip session refresh-env --cwd` moves it. A chat that another
+client changed meanwhile is read again and the refresh tried once more; a
+second change ends with `Chat changed; run /env refresh again.` A terminal
+whose `SHELL` is not an existing absolute file is refused with `This
+terminal's SHELL is not an existing absolute file; the environment was not
+refreshed.` Like `quip session refresh-env`, the client deletes the snapshot
+it captured only after a refusal that shows the change did not commit. A lost
+reply sends the same request again until an answer comes, and an internal
+error, or a retry that a daemon on another build cannot read, keeps the
+snapshot and says to check `/env` before refreshing again. In an ephemeral
+chat, whose environment stays in the daemon's memory, `/env` says so and
+`/env refresh` is refused with `Environment refresh is unavailable for
+ephemeral chats.` `/env` is a hidden built-in, like `/pause`: autocomplete
+does not offer it, and a prompt template or extension command named `env` is
+not available. Typing `/env ` does not offer `refresh` yet; that waits for the
+argument-completion hook that comes with `/mcp`. `.local/verification/env-refresh.py` creates a chat from one
+environment, opens it from a terminal where a variable differs and checks
+`/env`, `/env refresh` and a `!` command before and after, with temporary
+directories and a loopback stub endpoint that no request reaches.
+
+The terminal client asks before it shows a chat whose stored directory no
+longer exists, as Pi does: for `quip resume ID` and `--session ID`, a chat
+chosen in the launch picker or in `/resume`, and a chat opened with `/agents
+open ID` or `/agents parent`. The question is Pi's, "Session cwd does not
+exist: DIR", with "Continue in CWD (asks again next time)", "Fork into CWD
+(new session ID, original kept)" and Cancel. At launch CWD is the terminal's
+directory and the question is all the screen shows. In a chat it is the
+directory the chat shown runs in, or the terminal's when that is gone too, and
+the question takes the editor's place. Up or `k` and Down or `j` move, Enter
+selects, and Escape or Ctrl+C cancels; in a chat Ctrl+O still toggles tool
+output and Ctrl+C twice still detaches. As in Pi, only a missing path asks: a
+stored path that is a regular file opens, and its first turn is refused.
+Ephemeral and deleted chats are never asked about, and neither is the chat a
+`/tree` move, fork or clone or a branch summary's jump opens, since Pi asks
+only when it switches to or imports a session.
+
+- Continue sets the chat's directory override to CWD, also for its agent chats
+  that work in its directory, and opens it. The stored directory stays, so the
+  next client that opens the chat asks again. In a chat the status is
+  `Resumed session in CWD`.
+- Fork captures this terminal's environment and copies the chat's active path
+  into a new chat in CWD bound to it, so it also works for an imported chat
+  that was never bound. A chat with nothing to copy becomes a new empty chat
+  with its name. In a chat the status is `Forked into new session ID in CWD`.
+  Pi copies every branch of the session file; Quip copies the active path, as
+  `/clone` does, and the other branches stay in the original chat.
+- Cancel exits 0 at launch and leaves nothing on the screen. In a chat it
+  shows `Resume cancelled`, and the chat shown stays.
+
+A fork the daemon refuses, because a response is being generated or the path
+holds unresolved read-only Pi history, deletes the snapshot captured for it.
+At launch the client then prints the refusal as Pi's red `Error:` line and
+exits 1; in a chat the refusal is the status. A lost reply or a busy daemon
+sends the same command again, so a fork that committed returns its receipt.
+When the daemon fails internally, or a retry meets a daemon that cannot read
+it (another protocol version, as after a restart into an update), the fork may
+have committed: the snapshot is kept, as `quip session refresh-env` keeps its
+own, and the error adds that the fork may already exist. A chat that another
+client changed meanwhile is read again and the choice tried once more. When
+the terminal's own directory is gone too, there is nothing to offer: at launch
+the client prints Pi's error for a removed working directory and exits 1, and
+in a chat that error is the status. Opening a chat whose stored directory
+exists again clears its override, and the override of the agent chats that
+share it, without a question or a status.
+
+If a prompt, `/run-resume`, a `!` command or an extension command is refused
+because the chat's directory disappeared meanwhile, the same question opens
+with the terminal's directory, and the command goes back to the editor. After
+Continue it is sent again in the same chat, after Fork in the fork, except
+`/run-resume`, since a fork has no run to resume. It keeps the meaning it had:
+a prompt that names a prompt template is sent as that prompt, and an extension
+command goes to the same extension, without waiting for the chat's lists of
+templates and commands to load again. Cancel leaves it in the editor with
+`Session cwd does not exist: DIR` as the status. A command refused
+because the chat's snapshot cannot be used shows the daemon's message, which
+names the recovery, and also stays in the editor. Opening a chat that has no
+environment, such as an imported chat never bound, shows `This chat has no
+captured environment. Use /env refresh to bind this terminal's environment.`,
+and opening one whose snapshot file is gone shows `This chat's environment
+snapshot is missing. Use /env refresh to capture this terminal's
+environment.`
+
+The footer path and its Git branch, `/session`'s Directory, path completion
+and the directory `/new` starts in follow the directory the chat runs in,
+including an override another client sets. The picker, its grouping by
+directory, and `--continue` keep the stored directory. At launch, the question
+is drawn in place below the shell prompt in both modes, as the launch picker
+is, and fullscreen starts once a chat is shown.
+`.local/verification/env-missing-cwd-startup.py` and
+`env-missing-cwd-resume.py` compare the question, its choices and their
+statuses with Pi 1.8.0 at 80 and 50 columns, in both modes, with temporary
+directories and a journal-only daemon.
+
+```sh
+quip env list                     # the first 100 snapshots, through the daemon
+quip env list --after ID          # the page after ID, the previous page's next
+quip env list --offline           # without the daemon
+quip env purge --dry-run          # what would be deleted
+quip env purge                    # through the running daemon
+quip env purge --older-than 2d    # keep anything modified in the last two days
+quip env purge --offline          # while no daemon runs
+```
+
+`quip env list` prints the snapshots in ID order as a JSON page. Each item is
+a snapshot file with its size in bytes, its last modification time in
+milliseconds since the Unix epoch, and how many chats name it: live chats,
+agent chats included (`sessions`), the root chats among them (`root_sessions`)
+and deleted chats (`archived_sessions`). A snapshot no chat names is one a
+purge deletes once it is old enough. `missing` lists the snapshots on the page
+that chats name but whose file is gone, with the chats to refresh: a refresh
+rebinds the agent chats that share the refreshed chat's snapshot, so those are
+left out. `unreadable`, present only when there are some, lists the same for
+snapshots whose entry is not a private regular file of this user, such as a
+file others can read after a restore, another user's file or a link. Such
+chats cannot run a turn, a goal continuation, a `!` command or an extension
+command until `quip session refresh-env CHAT_ID`, or `/env refresh` in the
+chat, binds them again. `--limit` takes 1 to 500 (100 by default); when more
+follow, `next` is the last ID on the page and `--after` takes it. Only private
+snapshot files of this user are listed, from their metadata: no file is
+opened, and no other name in the directory is shown. The running daemon lists
+by default. `--offline` reads the journal read-only and the directory itself,
+so it works while no daemon runs. It writes no journal data and touches no
+snapshot, though SQLite may create the journal's `-wal` and `-shm` files
+beside it when they are absent. It is refused for a state directory without a
+binding or bound to other directories, and when the journal is missing or
+empty. Without a running daemon, `quip env list` exits 8 and names
+`--offline`.
+
+Snapshots are deleted only on request. `quip env purge` deletes the snapshot
+files in `<state>/environments` that no chat names, deleted and agent chats
+included, once they were last modified longer ago than `--older-than` (an
+hour by default, five minutes at least), and the temporary files that
+interrupted captures left after the same time. A refresh leaves the chat's
+previous snapshot behind, and a refresh, fork or import whose outcome stayed
+unknown keeps the one captured for it. Only chats name snapshots: runs, tools,
+goals and agents reach theirs through their chat, so a snapshot no chat names
+is referenced by nothing the journal keeps. A newer file is kept because the
+client that wrote it may be about to send the command that names it, and an
+older file that no chat names cannot be named again, since forks and agents
+copy their source's snapshot. Files dated in the future are kept too, and so
+is anything that is not a private regular file of this user named as a
+snapshot or temporary file, such as a symbolic link; such entries are counted
+and never named. Each file is checked again just before it is deleted.
+
+The running daemon purges by default; a turn already running keeps the
+environment it loaded and never reads its snapshot file again. `--offline`
+purges while no daemon runs: it holds the state directory's lock, so no daemon
+can start meanwhile, reads the journal without writing to it or taking a schema
+step, and is refused while a daemon or another Quip process holds the lock,
+when the state directory has no binding or is bound to other directories, and
+when its journal is missing or empty, as after moving `journal.sqlite3` aside
+before restoring a backup: such a purge cannot tell which snapshots chats name,
+so it exits 1 and deletes nothing until the journal is back.
+`--dry-run` deletes nothing. The command prints a JSON report with the IDs of
+the snapshots deleted (or, with `--dry-run`, those that would be), the number
+of temporary files removed, and how many files were kept because a chat names
+them (`kept_referenced`), because they are recent (`kept_recent`), or because
+they are not private snapshot files (`skipped`). It never opens a snapshot. A
+file that cannot be checked again or deleted, such as one made immutable, is
+kept and counted in `failed` while the others still go; the command then
+prints the report and exits 1, naming the directory to check. An
+`--older-than` under five minutes exits 2, and without a running daemon the
+command exits 8 and names `--offline`.
+
+The first refresh or override advances the journal to schema 17, the
+environment-binding step, taking any earlier step it lacks on the way, and
+saves a verified backup of the previous schema; a refused change takes no step
+and writes no backup. A build from before environment bindings refuses the
+journal by its schema version, so roll back past them only by restoring that
+backup. From this build on, every build that reads the binding schema runs
+each chat in its override directory.
 
 ### Project instructions and prompt templates
 

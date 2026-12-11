@@ -61,6 +61,7 @@ impl Chat {
                 created_at: NOW,
                 updated_at: NOW,
                 archived: false,
+                binding: None,
             },
             nodes: Vec::new(),
             mails: 0,

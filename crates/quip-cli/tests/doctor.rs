@@ -356,3 +356,204 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
         io::ErrorKind::WouldBlock
     );
 }
+
+/// The checks named `name`, as (status, detail) pairs.
+fn checks<'a>(report: &'a Value, name: &str) -> Vec<(&'a str, &'a str)> {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|check| check["name"] == name)
+        .map(|check| {
+            (
+                check["status"].as_str().unwrap(),
+                check["detail"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Environment snapshot checks through the daemon and, once it is gone,
+/// offline. The CLI runs with a cleared environment, so the snapshots its
+/// chats capture hold only the variables given here.
+#[test]
+fn doctor_names_chats_whose_snapshot_is_gone_old_unnamed_ones_and_missing_mcp_credentials() {
+    use quip_runtime::settings::McpServerSettings;
+    use quip_types::{CommandResult, EnvironmentId, ServerResult, Session, SessionId};
+    const BASE: [(&str, &str); 4] = [
+        ("HOME", "/nonexistent-home"),
+        ("PATH", "/usr/bin:/bin"),
+        ("SHELL", "/bin/sh"),
+        ("__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0"),
+    ];
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let paths = RuntimePaths::new(state, root.path().join("config")).unwrap();
+    let mut settings = Settings::default();
+    for (name, variable) in [
+        ("catalog", "QUIP_DOCTOR_CATALOG_TOKEN"),
+        ("search", "QUIP_DOCTOR_SEARCH_TOKEN"),
+    ] {
+        settings.mcp.servers.insert(
+            name.into(),
+            McpServerSettings::StreamableHttp {
+                enabled: true,
+                url: "https://catalog.example/mcp".into(),
+                auth: Some(AuthReference::Environment {
+                    name: variable.into(),
+                }),
+            },
+        );
+    }
+    SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(settings)
+        .unwrap();
+    let quip = |extra: &[(&str, &str)], arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
+        command
+            .env_clear()
+            .envs(BASE)
+            .envs(extra.iter().copied())
+            .arg("--state-dir")
+            .arg(&paths.state)
+            .arg("--config-dir")
+            .arg(&paths.config)
+            .args(arguments)
+            .current_dir(root.path())
+            .stdin(Stdio::null());
+        command
+    };
+    let mut daemon = Daemon(
+        quip(&[], &["daemon", "run"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(paths.socket()).is_err() {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
+        assert!(Instant::now() < deadline, "daemon socket did not appear");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let marker = format!("quip-doctor-marker-{}", SessionId::new().0.simple());
+    let hidden_name = format!("QUIP_DOCTOR_{}", marker.replace('-', "_").to_uppercase());
+    let new_chat = |extra: &[(&str, &str)]| -> Session {
+        let output = quip(extra, &["session", "new"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        match serde_json::from_slice(&output.stdout).unwrap() {
+            ServerResult::Command(outcome) => match outcome.result {
+                CommandResult::Session(session) => session,
+                other => panic!("expected a chat, got {other:?}"),
+            },
+            other => panic!("expected a receipt, got {other:?}"),
+        }
+    };
+    // The search token is set, to a value no report may show, and so is a
+    // variable whose name no report may show. The catalog token is not.
+    let partial = new_chat(&[
+        ("QUIP_DOCTOR_SEARCH_TOKEN", &marker),
+        (&hidden_name, &marker),
+    ]);
+    let gone = new_chat(&[]);
+    let environments = paths.state.join("environments");
+    let file = |chat: &Session| environments.join(format!("{}.json", chat.environment.unwrap()));
+    std::fs::remove_file(file(&gone)).unwrap();
+    // A snapshot others can read, as a restore with the wrong mode leaves
+    // it, and one that is not a snapshot at all: neither chat can run.
+    let shared = new_chat(&[]);
+    std::fs::set_permissions(file(&shared), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let corrupt = new_chat(&[]);
+    std::fs::write(file(&corrupt), b"not json").unwrap();
+    // A snapshot no chat names, left two hours ago.
+    let stray = environments.join(format!("{}.json", EnvironmentId::new()));
+    std::fs::write(&stray, b"{}").unwrap();
+    std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stray)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+        .unwrap();
+
+    let refresh = |chat: &Session, reason: &str| {
+        (
+            "notice",
+            format!(
+                "Chat {chat} names environment snapshot {snapshot}, {reason}, so the chat cannot \
+                 run until it is bound again. Run quip session refresh-env {chat} from a terminal \
+                 with the environment it needs, or /env refresh in that chat.",
+                chat = chat.id,
+                snapshot = chat.environment.unwrap(),
+            ),
+        )
+    };
+    let expected_snapshots = [
+        refresh(&gone, "whose file is missing"),
+        refresh(
+            &shared,
+            "whose file is not a private regular file of this user or cannot be read",
+        ),
+        refresh(&corrupt, "whose file is not a snapshot this build can read"),
+        (
+            "ok",
+            "3 environment snapshot files; 1 that no chat names was last modified over an hour \
+             ago. quip env purge deletes it."
+                .into(),
+        ),
+    ];
+    let expected_credentials = [(
+        "notice",
+        format!(
+            "MCP server catalog: QUIP_DOCTOR_CATALOG_TOKEN is not set in the environment \
+             snapshot of chat {}. Run /env refresh in that chat from a terminal that sets it.",
+            partial.id
+        ),
+    )];
+    let check = |output: Output| {
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(!text.contains(&marker), "{text}");
+        assert!(!text.contains(&hidden_name), "{text}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let owned = |checks: Vec<(&str, &str)>| {
+            checks
+                .into_iter()
+                .map(|(status, detail)| (status.to_owned(), detail.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            owned(checks(&report, "environment_snapshots")),
+            expected_snapshots
+                .iter()
+                .map(|(status, detail)| (status.to_string(), detail.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            owned(checks(&report, "mcp_credentials")),
+            expected_credentials
+                .iter()
+                .map(|(status, detail)| (status.to_string(), detail.clone()))
+                .collect::<Vec<_>>()
+        );
+    };
+    check(quip(&[], &["doctor", "--json"]).output().unwrap());
+    // The text report shows the same lines.
+    let output = quip(&[], &["doctor"]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(&format!(
+            "[notice] environment_snapshots  Chat {} names environment snapshot",
+            gone.id
+        )),
+        "{text}"
+    );
+    assert!(!text.contains(&marker) && !text.contains(&hidden_name));
+
+    drop(daemon);
+    check(quip(&[], &["doctor", "--json"]).output().unwrap());
+}

@@ -3,6 +3,7 @@
 #[cfg(not(unix))]
 compile_error!("quip-runtime currently supports macOS and Linux");
 
+pub mod binding;
 mod environment;
 #[cfg(any(feature = "client", test))]
 mod framing;
@@ -21,6 +22,8 @@ mod client;
 mod context_page;
 #[cfg(feature = "server")]
 pub mod engine;
+#[cfg(feature = "server")]
+mod environment_purge;
 #[cfg(feature = "server")]
 mod ephemeral;
 #[cfg(feature = "server")]
@@ -73,8 +76,10 @@ pub mod update_queue;
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc, reconciliation};
-pub use environment::{EnvironmentStore, SessionCreation};
+pub use client::{Client, proxy_rpc, reconciliation, refused_unread};
+pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
+#[cfg(feature = "server")]
+pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};
 #[cfg(feature = "server")]
 pub use execution::{ExecutionConfig, JobConfig};
 pub use lifecycle::read_shutdown_receipt;
@@ -93,7 +98,7 @@ pub use settings::{
     SettingsStamp, SettingsStore, SkillPreferences, applied_state,
 };
 #[cfg(feature = "server")]
-pub use state::StateGuard;
+pub use state::{RebindChange, RebindOptions, RebindReport, StateGuard};
 #[cfg(feature = "server")]
 pub use transfer::render_session_file;
 #[cfg(feature = "client")]
@@ -114,10 +119,22 @@ pub enum RuntimeError {
     ForeignPeer,
     #[error("{0}")]
     State(String),
+    /// The state directory is bound to other paths; the message names the
+    /// offline rebind command.
+    #[error("{0}")]
+    BindingMismatch(Box<binding::BindingMismatch>),
     #[error(transparent)]
     Remote(#[from] quip_types::ProtocolError),
     #[error("daemon worker stopped")]
     WorkerStopped,
+    /// A persistent chat a client selected has no directory to run in: its
+    /// stored working directory is gone and no directory override that
+    /// exists stands in for it. Each client words this as Pi does.
+    #[error("stored session working directory does not exist: {cwd}")]
+    MissingStoredDirectory {
+        session_id: quip_types::SessionId,
+        cwd: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;

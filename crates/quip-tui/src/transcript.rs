@@ -2400,6 +2400,21 @@ pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'stati
     rows.finish(width)
 }
 
+/// [`text_rows`] for one line of differently styled spans, such as Pi's key
+/// hints. Each span keeps its style; newlines become spaces. It is here
+/// beside [`text_rows`] because both use `Rows`; `app/dialog.rs`'s
+/// selector draws its options and hints with it.
+pub(crate) fn span_rows(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let spans: Vec<_> = spans
+        .iter()
+        .map(|span| Span::styled(safe_text(&span.content).replace('\n', " "), span.style))
+        .collect();
+    let mut rows = Rows::default();
+    rows.styled(&spans, width, Style::default(), true);
+    rows.finish(width)
+}
+
 /// Wrap a bounded transient preview using the same terminal-safe path as history.
 pub(crate) fn wrap_preview(text: &str, width: u16) -> Vec<Line<'static>> {
     let width = width.max(1);

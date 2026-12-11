@@ -19,6 +19,7 @@ mod preferences;
 mod protocol;
 mod retry;
 mod tool_display;
+mod tool_selection;
 mod tool_target;
 mod transfer;
 
@@ -40,6 +41,7 @@ pub use preferences::*;
 pub use protocol::*;
 pub use retry::*;
 pub use tool_display::*;
+pub use tool_selection::*;
 pub use tool_target::*;
 pub use transfer::*;
 
@@ -56,7 +58,12 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// `MailEvent::JobExited` and `MailEvent::JobLost`. Version 6 added the
 /// `WaitingForSettings` turn phase of a turn held while `settings.toml`
 /// cannot be read, which earlier clients cannot decode in a preview.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// Version 7 adds environment bindings: the `SessionDirectoryChanged`
+/// journal event, which an offline rebind writes when it moves chats
+/// (env-robustness ER11), the `SessionEnvironment` refresh and override
+/// action with typed error details (ER2), and the `Environments` snapshot
+/// purge (ER8) and listing (ER9).
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

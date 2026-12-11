@@ -11,9 +11,12 @@ Daemon and local client transport for Quip.
 Terminal, print, and RPC clients use the same private Unix-socket protocol.
 Accepted work belongs to the daemon and continues after its client disconnects.
 
-Tools use the session's captured environment and working directory. Skill
-discovery derives its global directories from that same environment and provides
-metadata first, with instruction bodies loaded through `load_skill`. Inference,
+Tools use the session's captured environment and working directory, or its
+directory override when one is set. A missing directory or an unusable snapshot
+refuses the work with a typed `ErrorDetail` before anything commits; the daemon
+never substitutes its own environment. Skill discovery derives its global
+directories from that same environment and provides metadata first, with
+instruction bodies loaded through `load_skill`. Inference,
 token counting, and compaction share admission. Run leases fence writes from
 retired executors.
 
@@ -92,6 +95,20 @@ settings persistence, and launchd and systemd user-service adapters. The service
 controller coordinates shutdown with the daemon before unloading a registration.
 Ordinary stops refuse active work. Forced stops record pause intent before
 cancelling workers and wait for a durable shutdown receipt.
+
+The first daemon on a state directory records the canonical state and config
+directories in `binding.json`, and later daemons refuse other ones with the
+command that changes them. `binding::check` reads that record without the
+lock, for clients. `StateGuard::rebind` changes the pair offline after a move,
+a copy or a new config home. It refuses while a daemon holds the lock, and
+whenever the change would strand the previous config's settings, the previous
+binding's user service, a service directory installed for another binding, or
+chats working under the previous state directory. When asked, it unloads and
+removes the previous binding's service registration through the platform
+service manager, once it has verified the file as one Quip wrote for that
+binding, and sets that binding's service directory aside. It also moves the
+finished and deleted chats under a moved state directory, with their agents'
+worktree assignments, after a journal backup.
 
 The settings store uses a revision and content digest to detect concurrent
 edits. The applied record identifies the daemon instance that loaded the saved

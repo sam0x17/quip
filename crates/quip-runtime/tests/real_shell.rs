@@ -272,6 +272,7 @@ async fn root_continues_after_a_bash_timeout() {
             expected_revision: 0,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "Run the slow check."),
+            supersede: None,
         }))),
     )
     .await;
@@ -408,7 +409,7 @@ async fn deleting_a_chat_is_refused_while_it_runs_a_shell() {
     assert!(
         matches!(
             &refused,
-            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message }))
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. }))
                 if message.contains("A shell command in this chat is still running")
         ),
         "{refused:?}\nshell: {shell:?}"

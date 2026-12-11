@@ -5,6 +5,9 @@ mod compaction;
 pub(crate) mod completion;
 mod debug;
 mod delete;
+mod dialog;
+mod directory;
+mod environment;
 mod extensions;
 mod focus;
 #[cfg(test)]
@@ -73,20 +76,7 @@ pub(crate) async fn run(
                 .into(),
         )
     })?
-    .map_err(|error| {
-        let message = format!("{error}; start quip daemon run --endpoint URL in another terminal");
-        match &error {
-            quip_runtime::RuntimeError::Io(io)
-                if matches!(
-                    io.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                TuiError::Unreachable(message)
-            }
-            _ => TuiError::Message(message),
-        }
-    })?;
+    .map_err(|error| network::binding::daemon_unavailable(&paths, error))?;
     let profile = match tokio::time::timeout(
         Duration::from_millis(250),
         client.request(ClientAction::GetDisplayProfile),
@@ -96,6 +86,7 @@ pub(crate) async fn run(
         Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
         _ => None,
     };
+    let directory_question = network::asks_at_launch(&mut client, &launch.mode).await;
     drop(client);
     let ephemeral = matches!(
         launch.mode,
@@ -105,7 +96,7 @@ pub(crate) async fn run(
         }
     );
     let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
-    let mut layout = if standalone_picker {
+    let mut layout = if standalone_picker || directory_question {
         TerminalMode::Regular
     } else {
         terminal_mode
@@ -133,6 +124,8 @@ pub(crate) async fn run(
         } else {
             Screen::Chat
         },
+        // Nothing is drawn before the question, as in Pi.
+        directory_startup: directory_question,
         ..App::default()
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;
@@ -270,6 +263,9 @@ pub(crate) async fn run(
                     dirty = false;
                 }
             },
+        }
+        if app.directory_step(&actions, &mut terminal, layout)? {
+            break;
         }
         if !app.attachments.reading {
             paste_read = None;
@@ -433,6 +429,16 @@ struct App {
     /// The chat pinned when `/delete` opened its confirmation.
     delete_dialog: Option<Session>,
     import_prompt: Option<transfer::Prompt>,
+    /// The question for a chat whose directory is missing.
+    directory_prompt: Option<directory::Prompt>,
+    /// The question was asked at launch, so until a chat is shown the
+    /// surface holds only it.
+    directory_startup: bool,
+    /// How the launch question ended the client before any chat was shown.
+    launch_end: Option<directory::LaunchEnd>,
+    /// A command refused for a missing directory, sent again once the
+    /// chat chosen for it is shown.
+    directory_resend: Option<directory::Resend>,
     editor: Editor,
     transcript: Transcript,
     /// The history page the transcript was built from, oldest first. `/debug` writes it.
@@ -557,6 +563,10 @@ impl Default for App {
             rename_dialog: None,
             delete_dialog: None,
             import_prompt: None,
+            directory_prompt: None,
+            directory_startup: false,
+            launch_end: None,
+            directory_resend: None,
             editor: Editor::new(),
             transcript: {
                 let mut transcript = Transcript::new();
@@ -832,6 +842,10 @@ impl App {
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
+                if self.directory_prompt.is_some() {
+                    // Pi's selector ignores pasted text.
+                    return (false, had_hint);
+                }
                 if let Some(search) = &mut self.search {
                     search.paste(&text);
                 } else if let Some(editor) = &mut self.rename_dialog {
@@ -1040,7 +1054,7 @@ impl App {
                 self.usage = None;
                 self.totals = TokenUsage::default();
                 self.usage_tail = None;
-                self.git_branch = git_branch(Path::new(&session.cwd));
+                self.git_branch = git_branch(Path::new(session.effective_cwd()));
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
@@ -1062,6 +1076,7 @@ impl App {
                 self.permissions_attached();
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
                 self.switching = false;
+                self.directory_attached();
             }
             Update::History {
                 branch,
@@ -1502,6 +1517,13 @@ impl App {
             }
             Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
             Update::Copied(result) => self.copied(result),
+            Update::DirectoryMissing(question) => self.ask_directory(question),
+            Update::DirectoryFailed { message, startup } => {
+                self.directory_failed(message, startup);
+            }
+            Update::StatusNotice(message) => self.directory_notice(message),
+            Update::Environment(report) => self.show_environment(*report),
+            Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
     }
 
@@ -1615,6 +1637,7 @@ impl App {
             // its modal, which closes itself when the save finishes.
             self.search = None;
             self.import_prompt = None;
+            self.directory_prompt = None;
             if !self.settings_pending() {
                 self.settings = None;
             }
@@ -1650,11 +1673,16 @@ impl App {
         {
             row.session = session.clone();
         }
-        if self
+        if let Some(current) = self
             .session
             .as_ref()
-            .is_some_and(|current| current.id == session.id)
+            .filter(|current| current.id == session.id)
         {
+            // Another client continued the chat in another directory, or a
+            // refresh moved it: the footer's branch follows where it runs.
+            if current.effective_cwd() != session.effective_cwd() {
+                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+            }
             self.session = Some(session);
         }
     }
@@ -1759,6 +1787,7 @@ impl App {
                 | Action::Picker
                 | Action::Import { .. }
                 | Action::CommitImport
+                | Action::AnswerDirectory { .. }
         );
         if switching && self.screen == Screen::Chat && !self.save_draft() {
             return false;
@@ -2091,7 +2120,9 @@ impl App {
             }
             "/new" => {
                 let cwd = match self.session.as_ref() {
-                    Some(session) => PathBuf::from(&session.cwd),
+                    // Where the chat runs, as Pi's runtime directory after
+                    // "Continue in".
+                    Some(session) => PathBuf::from(session.effective_cwd()),
                     None => match std::env::current_dir() {
                         Ok(cwd) => cwd,
                         Err(error) => {
@@ -2180,6 +2211,11 @@ impl App {
                     }
                 } else {
                     self.notice("No chat attached.".into());
+                }
+            }
+            "/env" => {
+                if !self.environment_command(argument, actions) {
+                    return false;
                 }
             }
             "/older" => {
@@ -2316,6 +2352,7 @@ mod tests {
                 created_at: 1,
                 updated_at: 2,
                 archived: false,
+                binding: None,
             }),
             branch: Branch {
                 id: branch_id,
@@ -3946,7 +3983,7 @@ mod tests {
         );
     }
 
-    fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
+    pub(super) fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -4324,6 +4361,59 @@ mod tests {
             assert!(!app.pending);
             assert!(drawn_screen(&mut app, 90, 24).contains("Import cancelled"));
         }
+    }
+
+    #[test]
+    fn the_footer_session_report_new_and_branch_follow_where_the_chat_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "--quiet", "-b", "moved-branch"])
+            .current_dir(&elsewhere)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let elsewhere = elsewhere.canonicalize().unwrap();
+        let mut app = attached();
+        let shown = drawn_screen(&mut app, 120, 24);
+        assert!(shown.contains("/project with spaces"), "{shown}");
+        // "Continue in" another directory: the stored directory stays the
+        // chat's identity, and everything that shows where it runs follows
+        // the override.
+        let mut session = app.session.clone().unwrap();
+        session.binding = Some(SessionBinding {
+            environment_revision: 1,
+            environment_bound_at: 5,
+            environment_source: EnvironmentSource::Created,
+            cwd_override: Some(elsewhere.to_str().unwrap().into()),
+        });
+        session.metadata_revision += 1;
+        app.update(Update::Session(session.clone()));
+        let shown = drawn_screen(&mut app, 120, 24);
+        let footer = shown
+            .lines()
+            .find(|row| row.contains("elsewhere"))
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(footer.contains("(moved-branch)"), "{shown}");
+        assert!(!shown.contains("/project with spaces"), "{shown}");
+
+        app.update(Update::SessionStats {
+            session_id: session.id,
+            stats: SessionStats::default(),
+        });
+        let shown = drawn_screen(&mut app, 200, 40);
+        assert!(
+            shown.contains(&format!("Directory: {}", elsewhere.display())),
+            "{shown}"
+        );
+
+        let (tx, mut rx) = mpsc::channel(1);
+        app.command("/new", &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::New { cwd, .. }) if cwd == elsewhere),
+            "/new starts where the chat runs"
+        );
     }
 
     #[test]
