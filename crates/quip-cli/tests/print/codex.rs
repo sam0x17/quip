@@ -137,7 +137,7 @@ fn provider_show_list_and_check_reach_a_bearer_gateway_directly_by_labels() {
         "  provider    gateway  (model_provider in ~/.codex/config.toml)\n".to_owned(),
         format!("  endpoint    {base}  (base_url of {source})\n"),
         format!("  credential  Bearer token  (experimental_bearer_token of {source})\n"),
-        "  default     gpt-5.5  (model in ~/.codex/config.toml)\n".to_owned(),
+        "  transport   direct\n  default     gpt-5.5  (model in ~/.codex/config.toml)\n".to_owned(),
         "  billing     unknown (custom endpoint)\n  catalog     model_catalog_json\n".to_owned(),
         "  models      gpt-5.5   272K api  258K default  128K out  low medium* high  images\n"
             .to_owned(),
@@ -207,6 +207,7 @@ fn provider_show_list_and_check_reach_a_bearer_gateway_directly_by_labels() {
             "[ok] providers.codex.cli  Codex 0.175.0 on PATH\n\
              [ok] providers.codex.credential  experimental_bearer_token of {source} -> 127.0.0.1\n\
              [ok] providers.codex.login  codex login status reports Not logged in\n\
+             [ok] providers.codex.transport  direct to the provider's endpoint\n\
              [ok] providers.codex.reachable  GET /models 200\n"
         )
     );
@@ -721,4 +722,65 @@ fn provider_show_check_and_doctor_name_the_codex_pipe_without_a_daemon() {
         "{}",
         invocations()
     );
+}
+
+/// `transport = "codex-pipe"` over a bearer gateway with no daemon: `quip
+/// provider show` and `check` report what a chat gets,
+/// `codex.pipe_daemon_not_running`, never the direct endpoint or its
+/// credential as the route, and nothing reaches the gateway.
+#[test]
+fn a_forced_pipe_over_a_bearer_gateway_reports_the_missing_daemon_and_sends_nothing() {
+    use quip_runtime::settings::CodexTransportSetting;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeResponses::start());
+    let fixture = codex_fixture(ProviderEnabled::On, false);
+    gateway(&fixture, &format!("{}/v1", fake.origin()));
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Off,
+            ..ClaudeProviderSettings::default()
+        },
+        codex: CodexProviderSettings {
+            enabled: ProviderEnabled::On,
+            transport: CodexTransportSetting::CodexPipe,
+            ..CodexProviderSettings::default()
+        },
+    });
+    let (log, _) = cli_log(&fixture);
+    let env = [("FAKE_CLI_LOG", log.as_str())];
+
+    let show = fixture.run(&["provider", "show", "codex"], &env);
+    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    assert_clean(&show);
+    let text = stdout(&show);
+    for part in [
+        "status      unavailable (codex.pipe_daemon_not_running)",
+        "Codex's app-server daemon isn't running for ~/.codex.",
+        "transport   Codex pipe (unavailable)",
+        "daemon      not running",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for absent in ["credential", "endpoint", "Bearer token", "models  "] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+    let json = fixture.run(&["provider", "show", "codex", "--json"], &env);
+    assert_clean(&json);
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["reason"]["code"], "codex.pipe_daemon_not_running");
+    assert_eq!(value["endpoint"], Value::Null);
+    assert_eq!(value["credential"]["slots"], json!([]));
+
+    let check = fixture.run(&["provider", "check", "codex"], &env);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    assert_clean(&check);
+    let text = stdout(&check);
+    assert!(
+        text.contains(
+            "[failed] providers.codex.credential  Codex's app-server daemon isn't running"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("providers.codex.reachable"), "{text}");
+    assert!(fake.requests().is_empty(), "nothing reaches the gateway");
 }

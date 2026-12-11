@@ -341,12 +341,23 @@ impl Selection {
         settings: &CodexProviderSettings,
         presence: impl FnOnce() -> DaemonPresence,
     ) -> Self {
+        let kind = LoginKind::from_code(resolved.verdict.code());
+        Self::of_kind(resolved, kind, settings, presence)
+    }
+
+    /// The transport rule for `kind`, which a caller that keeps the
+    /// verdict apart from `resolved`, as a report does with a ready one,
+    /// knows better than its code.
+    pub(crate) fn of_kind(
+        resolved: CodexCredentials,
+        kind: LoginKind,
+        settings: &CodexProviderSettings,
+        presence: impl FnOnce() -> DaemonPresence,
+    ) -> Self {
         let mut probed = None;
-        let choice = choose(
-            LoginKind::from_code(resolved.verdict.code()),
-            &policy(settings),
-            || daemon(probed.insert(presence())),
-        );
+        let choice = choose(kind, &policy(settings), || {
+            daemon(probed.insert(presence()))
+        });
         Self {
             resolved,
             choice,

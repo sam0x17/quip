@@ -311,10 +311,12 @@ async fn recheck_runs_the_codex_queries_with_the_chats_codex_home() {
             ("providers.codex.cli".to_owned(), CheckLevel::Ok),
             ("providers.codex.credential".to_owned(), CheckLevel::Ok),
             ("providers.codex.login".to_owned(), CheckLevel::Ok),
+            ("providers.codex.transport".to_owned(), CheckLevel::Ok),
             ("providers.codex.reachable".to_owned(), CheckLevel::Ok),
         ],
         "{report:#?}"
     );
+    assert_eq!(report.checks[3].detail, "direct to the provider's endpoint");
     assert_eq!(
         report.checks[2].detail,
         "codex login status reports Not logged in"
