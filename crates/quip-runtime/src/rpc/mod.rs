@@ -446,6 +446,28 @@ async fn session_head(
     }
 }
 
+/// What the first signal does.
+enum Signalled {
+    /// SIGINT: exit at once.
+    Exit(RpcExit),
+    /// SIGTERM or SIGHUP: stop reading and let the requests in flight answer.
+    Stop(RpcExit),
+}
+
+/// Reads the first signal, or notes that no signal can come.
+fn first_signal(signal: Option<RpcSignal>, signalled: &mut bool) -> Option<Signalled> {
+    match signal {
+        Some(RpcSignal::Interrupt) => Some(Signalled::Exit(RpcExit::Interrupted)),
+        Some(RpcSignal::Terminate { exit_code }) => {
+            Some(Signalled::Stop(RpcExit::Terminated { exit_code }))
+        }
+        None => {
+            *signalled = false;
+            None
+        }
+    }
+}
+
 /// Reads commands until stdin ends, stdout fails or a signal stops the
 /// process, then gives the commands in flight [`RpcTuning::drain`] to
 /// answer. Returns why it stopped and whether to flush what is queued.
@@ -456,25 +478,43 @@ async fn serve(
 ) -> (RpcExit, bool) {
     let mut tasks = JoinSet::new();
     let mut signalled = true;
-    let stop = loop {
-        tokio::select! {
+    let stop = 'read: loop {
+        let line = tokio::select! {
             biased;
-            signal = signals.recv(), if signalled => match signal {
-                Some(RpcSignal::Interrupt) => return (RpcExit::Interrupted, false),
-                Some(RpcSignal::Terminate { exit_code }) => break RpcExit::Terminated { exit_code },
-                None => signalled = false,
+            signal = signals.recv(), if signalled => match first_signal(signal, &mut signalled) {
+                Some(Signalled::Exit(exit)) => return (exit, false),
+                Some(Signalled::Stop(exit)) => break exit,
+                None => continue,
             },
             () = shared.output.closed() => return (RpcExit::OutputClosed, false),
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             line = input.next() => match line {
-                Ok(Some(line)) => {
-                    if let Some(task) = accept(shared, line).await {
-                        tasks.spawn(task);
-                    }
-                }
+                Ok(Some(line)) => line,
                 // A read error ends stdin as its end does.
                 Ok(None) | Err(_) => break RpcExit::InputClosed,
             },
+        };
+        // A line that cannot run waits here for room for its failure, so
+        // stdin is not read meanwhile, but a signal or a closed stdout still
+        // stops the process.
+        let accepting = accept(shared, line);
+        tokio::pin!(accepting);
+        loop {
+            tokio::select! {
+                biased;
+                signal = signals.recv(), if signalled => match first_signal(signal, &mut signalled) {
+                    Some(Signalled::Exit(exit)) => return (exit, false),
+                    Some(Signalled::Stop(exit)) => break 'read exit,
+                    None => {}
+                },
+                () = shared.output.closed() => return (RpcExit::OutputClosed, false),
+                task = &mut accepting => {
+                    if let Some(task) = task {
+                        tasks.spawn(task);
+                    }
+                    break;
+                }
+            }
         }
     };
     let drain = async { while tasks.join_next().await.is_some() {} };

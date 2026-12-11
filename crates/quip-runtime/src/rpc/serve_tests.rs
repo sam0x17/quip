@@ -77,3 +77,43 @@ async fn control_commands_hold_their_stdin_budget_until_their_responses_are_queu
     );
     serving.abort();
 }
+
+#[tokio::test]
+async fn signals_and_a_closed_stdout_stop_the_loop_while_a_refused_line_waits_for_room() {
+    let lines = "{\"type\":\"teleport\"}\n".repeat(200);
+    for signal in [
+        Some(RpcSignal::Terminate { exit_code: 143 }),
+        Some(RpcSignal::Interrupt),
+        None,
+    ] {
+        let fixture = fixture();
+        let (rpc_stdout, stdout) = tokio::io::duplex(64);
+        let shared = shared(&fixture, rpc_stdout).await;
+        let (mut stdin, rpc_stdin) = tokio::io::duplex(64 * 1024);
+        stdin.write_all(lines.as_bytes()).await.unwrap();
+        let (signals, receiver) = mpsc::channel(1);
+        let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+        // The unknown commands' failures fill the response budget, and the
+        // loop waits for room for the next.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!serving.is_finished());
+        let expected = match signal {
+            Some(signal) => {
+                signals.send(signal).await.unwrap();
+                match signal {
+                    RpcSignal::Interrupt => RpcExit::Interrupted,
+                    RpcSignal::Terminate { exit_code } => RpcExit::Terminated { exit_code },
+                }
+            }
+            None => {
+                drop(stdout);
+                RpcExit::OutputClosed
+            }
+        };
+        let (exit, _) = tokio::time::timeout(LIMIT, serving)
+            .await
+            .expect("the loop must stop while a response waits for room")
+            .unwrap();
+        assert_eq!(exit, expected);
+    }
+}
