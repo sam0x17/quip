@@ -14,35 +14,6 @@ pub(super) struct TreeSkill {
     pub(super) args: Option<String>,
 }
 
-/// The skill a user message's text expands, as the tree names it. Pi's tree
-/// joins the message's text parts with nothing between them. A message saved
-/// as a text blob has only its preview here, which names the skill when it
-/// opens with a block's first line.
-pub(super) fn tree_skill(message: &Message) -> Option<TreeSkill> {
-    if message.role != Role::User {
-        return None;
-    }
-    let text = joined(&message.content, "");
-    if let Some(text) = text {
-        let block = parse_skill_block(&text)?;
-        return Some(TreeSkill {
-            name: block.name.to_owned(),
-            args: block.args.map(str::to_owned),
-        });
-    }
-    match message.content.first() {
-        Some(ContentBlock::TextBlob {
-            preview,
-            kind: TextBlobKind::Text,
-            ..
-        }) => parse_skill_header(preview).map(|header| TreeSkill {
-            name: header.name.to_owned(),
-            args: None,
-        }),
-        _ => None,
-    }
-}
-
 /// The text parts of `content` joined with `separator`, or `None` without
 /// any.
 fn joined<'a>(content: &'a [ContentBlock], separator: &str) -> Option<Cow<'a, str>> {
@@ -63,6 +34,28 @@ fn joined<'a>(content: &'a [ContentBlock], separator: &str) -> Option<Cow<'a, st
 }
 
 impl<W: Write> Renderer<'_, W> {
+    /// The skill a user message's text expands, as the tree names it. Pi's
+    /// tree joins the message's text parts with nothing between them. A
+    /// message saved as a text blob is read back as its entry reads it, so
+    /// the tree names a skill, with its arguments, only when the entry shows
+    /// the skill card.
+    pub(super) fn tree_skill(&self, message: &Message) -> Result<Option<TreeSkill>> {
+        if message.role != Role::User {
+            return Ok(None);
+        }
+        let text = match joined(&message.content, "") {
+            Some(text) => text,
+            None => match self.saved_text(&message.content)? {
+                Some(text) => Cow::Owned(text),
+                None => return Ok(None),
+            },
+        };
+        Ok(parse_skill_block(&text).map(|block| TreeSkill {
+            name: block.name.to_owned(),
+            args: block.args.map(str::to_owned),
+        }))
+    }
+
     /// Render a user message whose text is a skill block, as Pi's export
     /// does, and return true; return false, writing nothing, for any other
     /// message. Pi's export joins the text parts with newlines. A message
@@ -127,6 +120,15 @@ impl<W: Write> Renderer<'_, W> {
         if let Some(text) = joined(content, "\n") {
             return Ok(Some((text, false)));
         }
+        Ok(self
+            .saved_text(content)?
+            .map(|text| (Cow::Owned(text), true)))
+    }
+
+    /// The whole text of a message without text parts that opens with text
+    /// saved as a blob, when its preview opens with a skill block's first
+    /// line and the blob is small enough for the page.
+    fn saved_text(&self, content: &[ContentBlock]) -> Result<Option<String>> {
         let Some(ContentBlock::TextBlob {
             source,
             preview,
@@ -148,9 +150,6 @@ impl<W: Write> Renderer<'_, W> {
             .by_ref()
             .take(MAX_HTML_TEXT_BLOB_BYTES)
             .read_to_end(&mut bytes)?;
-        Ok(Some((
-            Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()),
-            true,
-        )))
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 }

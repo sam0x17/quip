@@ -1662,7 +1662,7 @@ fn html_shows_a_skill_command_as_pis_skill_card_and_its_arguments_as_the_message
     for expected in [
         "<span class=\"tree-role-skill\">skill:</span> fixture \u{b7} <span class=\"tree-role-user\">user:</span> fix the **docs**</span></a>",
         "<span class=\"tree-role-skill\">skill:</span> &lt;b&gt;x&lt;/b&gt;</span></a>",
-        "<span class=\"tree-role-skill\">skill:</span> long</span></a>",
+        "<span class=\"tree-role-skill\">skill:</span> long \u{b7} <span class=\"tree-role-user\">user:</span> after the long skill</span></a>",
         "<span class=\"tree-role-user\">user:</span> &lt;skill name=&quot;near&quot;",
     ] {
         assert!(page.contains(expected), "missing {expected}");
@@ -1747,4 +1747,58 @@ fn html_keeps_saved_text_after_a_skill_commands_arguments() {
         ],
     );
     assert_eq!(body.matches("class=\"skill-user-entry\"").count(), 2);
+}
+
+#[test]
+fn html_tree_names_a_saved_skill_message_only_when_its_entry_shows_the_card() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let saved = |source: &mut Journal, text: &str| {
+        let blob = source
+            .blobs
+            .put(text.as_bytes(), "text/plain", 8 * 1024 * 1024)
+            .unwrap();
+        ContentBlock::TextBlob {
+            source: blob,
+            preview: text[..1024].into(),
+            kind: TextBlobKind::Text,
+        }
+    };
+    let block = |name: &str, body: &str| {
+        format!("<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\n{body}\n</skill>")
+    };
+    // Over the page's 4 MiB text limit, the entry shows only the preview.
+    let huge = format!(
+        "{}\n\nhuge-args",
+        block("huge", &"word ".repeat(1024 * 1024))
+    );
+    let huge = saved(&mut source, &huge);
+    append(&mut source.store, chat.id, message(Role::User, vec![huge]));
+    // A preview that opens a block whose text never closes it.
+    let open = format!(
+        "<skill name=\"open\" location=\"/x\">\n{}",
+        "word ".repeat(1024)
+    );
+    let open = saved(&mut source, &open);
+    append(&mut source.store, chat.id, message(Role::User, vec![open]));
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    assert!(!body.contains("class=\"skill-user-entry\""));
+    in_order(
+        body,
+        &[
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;huge&quot;",
+            "only the preview is shown",
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;open&quot;",
+        ],
+    );
+    assert!(!page.contains("tree-role-skill\">skill:</span>"));
+    for name in ["huge", "open"] {
+        let row = format!(
+            "<span class=\"tree-role-user\">user:</span> &lt;skill name=&quot;{name}&quot;"
+        );
+        assert!(page.contains(&row), "missing {row}");
+    }
 }

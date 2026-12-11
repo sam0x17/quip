@@ -764,7 +764,7 @@ impl<W: Write> Renderer<'_, W> {
             _ => None,
         };
         let skill = match &node.payload {
-            NodePayload::Message(message) => skill::tree_skill(message),
+            NodePayload::Message(message) => self.tree_skill(message)?,
             _ => None,
         };
         let entry = session_tree::preview(node, on_path, tool);
