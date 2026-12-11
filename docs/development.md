@@ -145,6 +145,13 @@ message or tool group, so a request whose newest message exceeds a size limit
 on its own blocks with that limit instead, as it does after automatic
 compaction. `/compact` still works.
 
+These settings reach a Claude or Codex model's policy as well. There the
+trigger is the lowest of the provider CLI's own threshold, the window less the
+output reserve and the window less a configured reserve, so a setting can only
+make compaction earlier, never later. With automatic compaction off, such a
+chat sends a request over the trigger as it is and blocks one that would need
+compaction to fit, as above.
+
 The daemon reads `[context]` again whenever a turn starts, goal and child
 turns included, so a saved change applies from the next turn without a
 restart, and a running turn keeps the policy it started with. `/compact`
@@ -2793,21 +2800,23 @@ max_concurrent_requests = 4
 - **Routes.** A Claude request takes a permit from the provider's own
   semaphore (`max_concurrent_requests`), not local admission. It compacts at
   Claude Code's threshold, the ceiling less 33,000 tokens, while keeping
-  Quip's output reserve (`CompactionPolicy::for_external`). No Claude
-  ceiling is below 49,384 tokens, Quip's smallest ceiling plus that
+  Quip's output reserve (`CompactionPolicy::for_external`). The `[context]`
+  settings apply as well: a configured reserve can only lower that trigger,
+  and with automatic compaction off the chat does not compact on its own and
+  blocks a request that would need compaction to fit, as a local chat does. No
+  Claude ceiling is below 49,384 tokens, Quip's smallest ceiling plus that
   33,000: a smaller `default_context` is refused, and a smaller
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` is raised to it.
-  A ceiling whose trigger cannot hold the system prompt and tool schemas
-  blocks the chat and names the smallest larger choice that can, as a local
-  ceiling does. Its estimate is
-  the previous reply's usage plus a Claude counter over newer messages while
-  the prefix is unchanged; otherwise Quip counts with `count_tokens` where the
-  endpoint answers it, else with the counter. A failed count falls back to
-  the estimate, except that a count that finds the request over the window
-  compacts before any request is sent. Messages record the internal
-  id. A chat whose saved Claude model its configuration no longer serves
-  blocks with `provider_unavailable: <code>` and the guidance; it is never
-  sent to a local model.
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` is raised to it. A
+  ceiling whose trigger cannot hold the system prompt and tool schemas blocks
+  the chat and names the smallest larger choice that can, as a local ceiling
+  does. Its estimate is the previous reply's usage plus a Claude counter over
+  newer messages while the prefix is unchanged; otherwise Quip counts with
+  `count_tokens` where the endpoint answers it, else with the counter. A
+  failed count falls back to the estimate, except that a count that finds the
+  request over the window compacts before any request is sent. Messages record
+  the internal id. A chat whose saved Claude model its configuration no longer
+  serves blocks with `provider_unavailable: <code>` and the guidance; it is
+  never sent to a local model.
 - **Redaction.** Every tool result and `!` command output is journaled with
   the chat's credential values replaced by `<redacted:NAME>`: secrets in its
   snapshot and every credential in the env blocks of Claude Code's settings
@@ -2946,8 +2955,11 @@ max_concurrent_requests = 4
   It compacts at Codex's auto-compact threshold while keeping Quip's output
   reserve (gpt-5.5's 258,400-token window compacts at 226,100), and also
   before 12,000 input items, with reason `request_limit`, below the API's
-  16,384-item cap. The estimate is the previous reply's usage plus an OpenAI
-  estimate over newer messages.
+  16,384-item cap. The `[context]` settings apply as well: a configured
+  reserve can only lower the token trigger, and with automatic compaction
+  off the chat compacts at neither trigger and blocks a request that would
+  need compaction to fit, as a local chat does. The estimate is the previous
+  reply's usage plus an OpenAI estimate over newer messages.
 - **Redaction.** Tool results and `!` output are redacted of the Codex
   credential values, as for Claude.
 
@@ -4054,18 +4066,20 @@ the slider selects the highlighted model's default: max for a local model,
 400K for a 1M Claude model. Enter saves the rows you changed together as one
 change. An effort row you did not change saves no level, so after a model
 switch the daemon picks the level as it does for Ctrl+P, which is the level
-the row showed. An effort row you changed saves its level with a switch to a
-local model, even a level the chat already has, unless the new model offers
-only one. Esc closes the panel without saving. If another client saves first, the
-panel stays open with the refreshed values. Rows you did not change,
-including the model, follow the other client's save, and Enter applies only
-your changes. `/model ID` switches directly when the ID matches one model.
-`/effort` opens the same panel on the effort row, and `/effort LEVEL` sets the
-level directly. `/thinking` opens the thinking selector, with its
+the row showed. For a Claude or Codex model the row does not yet show an
+effort `[thinking.models]` saves for it, and shows the model's default
+instead. An effort row you changed saves its level or effort with a model
+switch, even one the chat already has or the row showed, unless the new model
+offers only one. Esc closes the panel without saving. If another client saves
+first, the panel stays open with the refreshed values. Rows you did not
+change, including the model, follow the other client's save, and Enter applies
+only your changes. `/model ID` switches directly when the ID matches one
+model. `/effort` opens the same panel on the effort row, and `/effort LEVEL`
+sets the level directly. `/thinking` opens the thinking selector, with its
 "Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
-the default level, the chat model state's `thinking_default`, with ` · default`.
-Enter sets the chat's level. Ctrl+S sets the chat's level too, as Enter
-does, then closes the selector and opens `/settings` on the **Default
+the default level, the chat model state's `thinking_default`, with
+` · default`. Enter sets the chat's level. Ctrl+S sets the chat's level too,
+as Enter does, then closes the selector and opens `/settings` on the **Default
 thinking** list with the same level selected, so the panel's save is the only
 writer of `[thinking].default`: Enter there puts the level in the draft, and
 **Save and apply changes** saves it. Ctrl+S itself never writes the settings
@@ -4074,38 +4088,42 @@ open until the chat's receipt, and the status then reads
 `Thinking level: LEVEL · REASON`. On a Claude or Codex model the selector
 lists the model's efforts, Enter and Ctrl+S send `ChatModelChange::Effort`,
 and Ctrl+S opens the model's own page of **Thinking per model** with the
-effort selected instead, since `[thinking].default` does not reach the
-model. Ctrl+P and Shift+Tab still cycle models and levels.
+effort selected instead, since `[thinking].default` does not reach the model;
+when it cannot open, the status reads `Effort: EFFORT · REASON`. Ctrl+P and
+Shift+Tab still cycle models and levels.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of the seven levels, else
 `[thinking].default`, else the backend's default, `high`. Each is clamped to
-the levels the model offers: the level itself, else the first offered level above
-it, else the nearest below. On Quip's models `minimal` gives `low`, `medium`
-gives `high` and `max` gives `xhigh`. A chat's own level is clamped the same
-way, and a model without levels gets none. A `[thinking.models]` value that is
-not one of the seven levels, such as an external provider's effort name, is
-kept but ignored here. A model switch in a chat that does not also set
-a level, such as Ctrl+P, `/model ID` or a `/model` save with the effort row
-unchanged, drops the chat's own level when a saved level or default applies
-to the new model. The chat then follows the saved levels, so a later save
-reaches it. Otherwise the chat keeps its own level, saved clamped to the new
-model, so the next switch starts from the clamped level; a
-model without levels leaves `off`. A switch that sets a level keeps it. The
-launch flags differ: `--model` without a level on a chat with its
-own level, after `resume`, `continue` or `--session`, keeps that level clamped
-to the model. The daemon reads
-`[thinking]` again when each turn starts, so a saved change applies from the
-next turn without a restart, and a running turn keeps its levels. A chat's
-model state reports `default_thinking`, the level the chat gets on its current
-model without its own, and `thinking_default`, the saved default as saved, or
-the backend's default, which the thinking selector marks. Its `switch_thinking` gives
-the level a switch to each other model with levels would leave the chat,
+the levels the model offers: the level itself, else the first offered level
+above it, else the nearest below. On Quip's models `minimal` gives `low`,
+`medium` gives `high` and `max` gives `xhigh`. A chat's own level is clamped
+the same way, and a model without levels gets none. A `[thinking.models]`
+value that is not one of the seven levels, such as an external provider's
+effort name, is kept but ignored here. A model switch in a chat that does not
+also set a level, such as Ctrl+P, `/model ID` or a `/model` save with the
+effort row unchanged, drops the chat's own level when a saved level or default
+applies to the new model. The chat then follows the saved levels, so a later
+save reaches it. Otherwise the chat keeps its own level, saved clamped to the
+new model, so the next switch starts from the clamped level; a model without
+levels leaves `off`. A switch that sets a level keeps it. The launch flags
+differ: `--model` without a level on a chat with its own level, after
+`resume`, `continue` or `--session`, keeps that level clamped to a local
+model. A Claude or Codex model takes no effort from it, so the chat uses its
+own effort when the model offers it, else the one `[thinking.models]` saves,
+else the model's default, as after `/model`. The daemon reads `[thinking]`
+again when each turn starts, so a saved change applies from the next turn
+without a restart, and a running turn keeps its levels. A chat's model state
+reports `default_thinking`, the level the chat gets on its current model
+without its own, and `thinking_default`, the saved default as saved, or the
+backend's default, which the thinking selector marks. Its `switch_thinking`
+gives the level a switch to each other model with levels would leave the chat,
 which `/model` shows. `GetDisplayProfile` reports the level a new chat gets on
 the daemon's default model. Choose them under **Default thinking** and
 **Thinking per model** in `/settings`, or save them in the settings file or
-with `quip settings set thinking.default medium` and `quip settings set
-thinking.models.ID LEVEL`, quoting an ID that contains a dot.
+with `quip settings set thinking.default medium` and
+`quip settings set thinking.models.ID LEVEL`, quoting an ID that contains a
+dot.
 
 The launch flags choose a model and level before the chat's first turn.
 `--model PATTERN` takes an exact model ID or label, `provider/ID`,

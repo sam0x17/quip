@@ -199,8 +199,10 @@ pub struct ChatModelPreferences {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scoped_thinking: BTreeMap<String, ThinkingLevel>,
     /// The effort an external model uses: one of its
-    /// [`ExternalModelInfo::efforts`]. `None` uses the model's default. Local
-    /// models ignore it. Omitted when `None`, so older binaries ignore it.
+    /// [`ExternalModelInfo::efforts`]. `None` uses the effort
+    /// `[thinking.models]` saves for the model when the model offers it, else
+    /// the model's default. Local models ignore it. Omitted when `None`, so
+    /// older binaries ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Requested context ceilings for external models, keyed by internal
@@ -696,8 +698,9 @@ pub enum ChatModelChange {
     /// `--models a:max` is; it is clamped where it applies.
     ScopedThinking(BTreeMap<String, ThinkingLevel>),
     /// Sets the effort of the selected external model; `None` returns to
-    /// the model's default. Protocol 9 added it, so an older daemon answers
-    /// it with a version mismatch.
+    /// the effort `[thinking.models]` saves for the model when the model
+    /// offers it, else the model's default. Protocol 9 added it, so an older
+    /// daemon answers it with a version mismatch.
     Effort(Option<String>),
     /// Applies several non-batch changes in order as one revision. A thinking
     /// level or effort is validated against the model selected earlier in the

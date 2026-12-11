@@ -728,7 +728,8 @@ async fn context_settings_apply_to_a_claude_models_policy() {
     assert_eq!(policy.reserve.configured, Some(50_000));
     assert_eq!(policy.keep_recent.tokens, 20_000);
     assert!(!policy.automatic);
-    // A larger reserve than Claude Code's leaves its threshold in place.
+    // At 1M the 50,000-token reserve is still larger than Claude Code's
+    // 33,000, so it lowers the trigger to 950,000.
     let larger = change(
         &mut client,
         &chosen,

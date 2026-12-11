@@ -147,7 +147,10 @@ journal format or the library APIs.
   [Project instructions and prompt templates](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-instructions-and-prompt-templates)
 - The preference tables apply without a restart. A turn reads `[context]`
   (automatic compaction, the reserve and the recent tail) and `[thinking]`
-  (the default level and a level per model) when it starts.
+  (the default level and a level per model) when it starts. The `[context]`
+  settings apply to Claude and Codex models too, where a reserve can only
+  make compaction earlier than the provider CLI's own threshold, and with
+  automatic compaction off such a chat blocks instead of compacting.
   `[images] block_images` sends `Image reading is disabled.` in place of
   images from the next model request, `[goals] resume_after_restart = false`
   pauses running and waiting goals when the daemon next starts, and terminals
@@ -175,12 +178,11 @@ journal format or the library APIs.
   the one `[thinking.models]` saves under the model's full ID, else the
   model's default. Thinking per model lists those models by their `/model`
   labels with their efforts, and Ctrl+S on an effort in `/thinking` opens
-  the model's own page. Each
-  chat's model state reports the default level it would take and the
-  context policy at its own ceiling: whether compaction is automatic,
-  the trigger, and the reserve and recent tail in effect and as configured.
-  `GetDisplayProfile` reports the daemon's, and the footer's ` (auto)`
-  follows a saved change at once.
+  the model's own page. Each chat's model state reports the default level it
+  would take and the context policy at its own ceiling: whether compaction
+  is automatic, the trigger, and the reserve and recent tail in effect and
+  as configured. `GetDisplayProfile` reports the daemon's, and the footer's
+  ` (auto)` follows a saved change at once.
 - `/settings` shows the inference backend, the context policy and its
   budgets, the default thinking level, the thinking level per model, goal
   recovery, MCP servers and extensions.

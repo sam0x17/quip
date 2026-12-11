@@ -50,15 +50,15 @@ release profile. That binary is larger and may be slightly slower. The fresh
 install in step 7 checks the build crates.io users get.
 
 Each package ships its unit tests and the integration tests that run from the
-package alone. Integration tests that read the repository's shared `fixtures/`,
-build the example extension or share another crate's test support need the
-workspace, so the crate's `include`
-list leaves them out with a `!tests/...` pattern, and Cargo drops their targets
-from the packaged manifest; CI runs them from the workspace. A unit test that
-reads a shared fixture returns early when the fixture is missing outside a Git
-checkout. CI checks that every `include_str!` and `include_bytes!` in a package
-names a file in that package, and the package rehearsal in step 3 runs each
-package's tests from its archive.
+package alone. Integration tests that read the repository's shared
+`fixtures/`, build the example extension or share another crate's test support
+need the workspace, so the crate's `include` list leaves them out with a
+`!tests/...` pattern, and Cargo drops their targets from the packaged
+manifest; CI runs them from the workspace. A unit test that reads a shared
+fixture returns early when the fixture is missing outside a Git checkout. CI
+checks that every `include_str!` and `include_bytes!` in a package names a
+file in that package, and the package rehearsal in step 3 runs each package's
+tests from its archive.
 
 `examples/hello-extension` (`quip-hello-extension`) is not published. It is an
 example for extension authors to copy, no published crate depends on it, and
