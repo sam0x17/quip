@@ -1076,15 +1076,13 @@ impl ExternalProviders {
                     codex_path: route.codex_path.clone(),
                     ..PipeRouteSettings::new(wire, &route.provider_id, route.catalog.clone())
                 };
-                if self
-                    .pipes
-                    .first_showing(route.pipe.codex_home(), route.kind)
-                {
-                    notices.push(first_use_notice(
-                        route.kind,
-                        &route.home_label,
-                        env!("CARGO_PKG_VERSION"),
-                    ));
+                // Every route carries the notice until a client has it.
+                let home = route.pipe.codex_home();
+                if self.pipes.notice_due(home, route.kind) {
+                    let notice =
+                        first_use_notice(route.kind, &route.home_label, env!("CARGO_PKG_VERSION"));
+                    self.pipes.offer(&notice, home, route.kind);
+                    notices.push(notice);
                 }
                 (
                     ModelProvider::from(CodexPipeProvider::new(Arc::clone(&route.pipe), settings)),
@@ -1138,6 +1136,12 @@ impl ExternalProviders {
                 let _ = pipe.sweep().await;
             });
         }
+    }
+
+    /// Records as shown the one-time notices among `notices`, which a
+    /// client was just handed in a turn preview (CP §3.4).
+    pub(crate) fn notices_delivered(&self, notices: &[String]) {
+        self.pipes.delivered(notices);
     }
 
     /// Codex's concurrency permit, separate from Claude's and from local
@@ -1543,8 +1547,9 @@ mod tests {
             serde_json::from_slice(&std::fs::read(catalogs[0].path()).unwrap()).unwrap();
         assert_eq!(pure["models"].as_array().unwrap().len(), 3);
 
-        // The first route carries the notice; the next one doesn't, nor
-        // does another daemon over the same state.
+        // Every route carries the notice until a client has it: a route
+        // whose preview nobody fetched, such as a summary's or an unwatched
+        // agent's, leaves it for the next one.
         let first = route(&providers, &environment, &resolution, "codex/gpt-5.5");
         assert_eq!(first.notices.len(), 1);
         assert!(
@@ -1555,8 +1560,23 @@ mod tests {
         assert!(matches!(first.provider, ModelProvider::CodexPipe(_)));
         assert_eq!(first.permit.available_permits(), 2);
         let again = route(&providers, &environment, &resolution, "codex/gpt-chat-only");
-        assert!(again.notices.is_empty());
+        assert_eq!(again.notices, first.notices);
         assert!(Arc::ptr_eq(&first.permit, &again.permit));
+        assert!(!state.join(super::super::notices::NOTICES_FILE).exists());
+        // Another notice text a client was handed records nothing.
+        providers.notices_delivered(&["Quip is using the Codex pipe.".into()]);
+        assert_eq!(
+            route(&providers, &environment, &resolution, "codex/gpt-5.5").notices,
+            first.notices
+        );
+        // Once a client has it, no route carries it again, nor does
+        // another daemon over the same state.
+        providers.notices_delivered(&first.notices);
+        assert!(
+            route(&providers, &environment, &resolution, "codex/gpt-5.5")
+                .notices
+                .is_empty()
+        );
         let other = piped(&state, Some(DaemonPresence::Running), Some(chatgpt("plus")));
         let resolution = other.codex(&environment, &enabled(ProviderEnabled::Auto), 0);
         assert!(
@@ -1618,6 +1638,7 @@ mod tests {
         let route_ = route(&providers, &environment, &resolution, "codex/gpt-5.5");
         assert_eq!(route_.permit.available_permits(), 4);
         assert!(route_.notices[0].contains("billed to the owner"));
+        providers.notices_delivered(&route_.notices);
         // max_concurrent sets the permits whatever the login.
         settings.codex.pipe.max_concurrent = 3;
         let resolution = providers.codex(&environment, &settings, 1);

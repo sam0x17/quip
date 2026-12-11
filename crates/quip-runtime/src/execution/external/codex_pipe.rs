@@ -117,6 +117,11 @@ pub(crate) struct Pipes {
     /// open connection.
     logins: Mutex<HashMap<PathBuf, Option<AccountSummary>>>,
     failures: Mutex<HashMap<PathBuf, (Instant, &'static str, String)>>,
+    /// First-use notices routes carry that no client has fetched yet, by
+    /// text, with the home and kind each stands for. A notice counts as
+    /// shown only once a client is handed a preview that holds it; until
+    /// then every route for its home and kind carries it again.
+    offered: Mutex<HashMap<String, Vec<(PathBuf, PipeKind)>>>,
     permits: Mutex<Permits>,
     #[cfg(test)]
     pub(crate) fake: Mutex<Fake>,
@@ -252,18 +257,61 @@ impl Pipes {
         permit(&self.permits, size)
     }
 
-    /// Whether the first-use notice for `home` and `kind` has never been
-    /// shown, recording that it now is. Without Quip state it shows every
-    /// time, which only a test daemon sees.
-    pub(crate) fn first_showing(&self, home: &Path, kind: PipeKind) -> bool {
-        self.notices.as_ref().is_none_or(|store| {
-            store.first_showing(&NoticeKey {
-                scope: NOTICE_SCOPE,
-                home,
-                kind: kind.key(),
-                version: NOTICE_VERSION,
-            })
-        })
+    /// Whether a route for `home` and `kind` carries the first-use notice:
+    /// no client has had it yet. Without Quip state it always does, which
+    /// only a test daemon sees.
+    pub(crate) fn notice_due(&self, home: &Path, kind: PipeKind) -> bool {
+        self.notices
+            .as_ref()
+            .is_none_or(|store| !store.shown(&notice_key(home, kind)))
+    }
+
+    /// Notes that a route carries `text`, the first-use notice for `home`
+    /// and `kind`, so that a client fetching it records it as shown.
+    pub(crate) fn offer(&self, text: &str, home: &Path, kind: PipeKind) {
+        if self.notices.is_none() {
+            return;
+        }
+        let mut offered = lock(&self.offered);
+        if offered.len() >= MAX_HOMES && !offered.contains_key(text) {
+            offered.clear();
+        }
+        let keys = offered.entry(text.to_owned()).or_default();
+        if !keys.iter().any(|(at, of)| at == home && *of == kind) {
+            keys.push((home.to_owned(), kind));
+        }
+    }
+
+    /// Records as shown each first-use notice in `notices`, which a client
+    /// was just handed (CP §3.4).
+    pub(crate) fn delivered(&self, notices: &[String]) {
+        let Some(store) = &self.notices else {
+            return;
+        };
+        let keys: Vec<(PathBuf, PipeKind)> = {
+            let mut offered = lock(&self.offered);
+            if offered.is_empty() {
+                return;
+            }
+            notices
+                .iter()
+                .filter_map(|notice| offered.remove(notice))
+                .flatten()
+                .collect()
+        };
+        for (home, kind) in keys {
+            store.record(&notice_key(&home, kind));
+        }
+    }
+}
+
+/// The notice store's key for the first-use notice of `home` and `kind`.
+fn notice_key(home: &Path, kind: PipeKind) -> NoticeKey<'_> {
+    NoticeKey {
+        scope: NOTICE_SCOPE,
+        home,
+        kind: kind.key(),
+        version: NOTICE_VERSION,
     }
 }
 

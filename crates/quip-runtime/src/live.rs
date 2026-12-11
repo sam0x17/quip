@@ -19,13 +19,29 @@ struct Slot {
     lease: RunLease,
     preview: Option<TurnPreview>,
     completed_at: Option<u64>,
+    receipt: Option<NoticeReceipt>,
 }
+
+/// Told the notices of each preview a client is handed, so that a one-time
+/// notice counts as shown only once a client has it (CP §3.4).
+pub(crate) type NoticeReceipt = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(crate) struct LivePreviews(Arc<Mutex<State>>);
 
 impl LivePreviews {
+    #[cfg(test)]
     pub fn begin(&self, lease: RunLease) -> Arc<dyn TurnObserver> {
+        self.begin_with(lease, None)
+    }
+
+    /// The observer of `lease`'s run; `receipt` hears the notices of each
+    /// of its previews a client is handed.
+    pub fn begin_with(
+        &self,
+        lease: RunLease,
+        receipt: Option<NoticeReceipt>,
+    ) -> Arc<dyn TurnObserver> {
         if let Ok(mut state) = self.0.lock() {
             state.slots.insert(
                 lease.run_id,
@@ -33,6 +49,7 @@ impl LivePreviews {
                     lease,
                     preview: None,
                     completed_at: None,
+                    receipt,
                 },
             );
         }
@@ -67,15 +84,24 @@ impl LivePreviews {
         }
     }
 
+    /// The run's preview for a client, unless `after` says it has it. The
+    /// run's receipt hears the notices it holds.
     pub fn get(&self, run: RunId, after: Option<&PreviewCursor>) -> Option<TurnPreview> {
-        let state = self.0.lock().ok()?;
-        let preview = state.slots.get(&run)?.preview.as_ref()?;
-        if after.is_some_and(|cursor| {
-            cursor.stream_id == preview.stream_id && cursor.revision >= preview.revision
-        }) {
-            return None;
+        let (preview, receipt) = {
+            let state = self.0.lock().ok()?;
+            let slot = state.slots.get(&run)?;
+            let preview = slot.preview.as_ref()?;
+            if after.is_some_and(|cursor| {
+                cursor.stream_id == preview.stream_id && cursor.revision >= preview.revision
+            }) {
+                return None;
+            }
+            (preview.clone(), slot.receipt.clone())
+        };
+        if let Some(receipt) = receipt.filter(|_| !preview.notices.is_empty()) {
+            receipt(&preview.notices);
         }
-        Some(preview.clone())
+        Some(preview)
     }
 }
 
@@ -144,6 +170,58 @@ mod tests {
             truncated: false,
             notices: Vec::new(),
         }
+    }
+
+    /// A preview's notices reach its run's receipt each time a client is
+    /// handed it, and only then.
+    #[test]
+    fn a_client_handed_a_preview_with_notices_tells_the_receipt() {
+        let previews = LivePreviews::default();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let heard = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let receipt: NoticeReceipt = {
+            let heard = Arc::clone(&heard);
+            Arc::new(move |notices: &[String]| heard.lock().unwrap().push(notices.to_vec()))
+        };
+        let observer = previews.begin_with(lease, Some(receipt));
+        // Published but not fetched: nobody has it.
+        observer.observe(&preview(lease, 1));
+        let with_notice = TurnPreview {
+            notices: vec!["Quip is using the Codex pipe.".into()],
+            ..preview(lease, 2)
+        };
+        observer.observe(&with_notice);
+        assert!(heard.lock().unwrap().is_empty());
+        let fetched = previews.get(lease.run_id, None).unwrap();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            std::slice::from_ref(&fetched.notices)
+        );
+        // A client that has this revision is handed nothing, so nothing is
+        // heard.
+        let cursor = PreviewCursor {
+            stream_id: fetched.stream_id.clone(),
+            revision: fetched.revision,
+        };
+        assert!(previews.get(lease.run_id, Some(&cursor)).is_none());
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        // A preview without notices tells the receipt nothing.
+        let other = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let receipt: NoticeReceipt = {
+            let heard = Arc::clone(&heard);
+            Arc::new(move |notices: &[String]| heard.lock().unwrap().push(notices.to_vec()))
+        };
+        previews
+            .begin_with(other, Some(receipt))
+            .observe(&preview(other, 1));
+        assert!(previews.get(other.run_id, None).is_some());
+        assert_eq!(heard.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -412,6 +412,13 @@ impl Supervisor {
         })
     }
 
+    /// What hears the notices of each turn preview a client is handed: a
+    /// one-time provider notice counts as shown only then (CP §3.4).
+    fn notice_receipt(&self) -> crate::live::NoticeReceipt {
+        let external = Arc::clone(&self.external);
+        Arc::new(move |notices: &[String]| external.notices_delivered(notices))
+    }
+
     fn engine_available(&self) -> bool {
         self.config
             .engine_routes
@@ -1045,7 +1052,7 @@ impl Supervisor {
             request_options: self.config.request_options.clone(),
             base_system_prompt,
             custom_system_prompt: turn.custom_system_prompt,
-            observer: Some(previews.begin(lease)),
+            observer: Some(previews.begin_with(lease, Some(self.notice_receipt()))),
             skill_catalog: None,
             permissions: Some(permissions),
             permission_ceiling: Some(Arc::new(move || coordination.settings().permissions)),

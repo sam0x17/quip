@@ -34,8 +34,10 @@ the model.
 The first time a chat routes through the pipe for a `CODEX_HOME` and login kind, Quip shows a one-time notice:
 in the TUI transcript, as a `Warning:` line on stderr in print mode, and as a `notice` record in JSON mode
 (`{"version":1,"type":"notice","run_id":...,"text":...}`). The request goes ahead; the notice never blocks it.
-Quip keeps only the fact that the notice was shown, as a digest in an owner-only file under its state
-directory (`provider-notices.json`). A new notice version shows again.
+It counts as shown once a client has fetched it: requests nobody watches, such as a summary, `/compact`, a
+subagent's or a run that ended before its client looked, carry it again on the next request. Quip keeps only
+the fact that the notice was shown, as a digest in an owner-only file under its state directory
+(`provider-notices.json`). A new notice version shows again.
 
 ## Settings
 

@@ -976,23 +976,26 @@ impl App {
                 self.run = run;
             }
             Update::Preview(preview) => {
-                if self.run.as_ref().is_some_and(|run| {
-                    run.lease() == preview.lease
-                        && matches!(run.state, RunState::Running | RunState::Waiting)
-                }) {
-                    // A provider notice goes in the transcript once per run
-                    // attempt, however many previews carry it.
-                    let (lease, shown) = &mut self.preview_notices;
-                    if *lease != Some(preview.lease) {
-                        *lease = Some(preview.lease);
-                        shown.clear();
+                let Some(run) = self.run.as_ref().filter(|run| run.lease() == preview.lease) else {
+                    return;
+                };
+                let running = matches!(run.state, RunState::Running | RunState::Waiting);
+                // A provider notice goes in the transcript once per run
+                // attempt, however many previews carry it, even when the
+                // run ended before its preview arrived: the daemon counts
+                // it as shown once this client has it (CP §3.4).
+                let (lease, shown) = &mut self.preview_notices;
+                if *lease != Some(preview.lease) {
+                    *lease = Some(preview.lease);
+                    shown.clear();
+                }
+                for notice in &preview.notices {
+                    if !shown.contains(notice) {
+                        shown.push(notice.clone());
+                        self.transcript.add_notice(notice.clone(), false);
                     }
-                    for notice in &preview.notices {
-                        if !shown.contains(notice) {
-                            shown.push(notice.clone());
-                            self.transcript.add_notice(notice.clone(), false);
-                        }
-                    }
+                }
+                if running {
                     self.preview = Some(preview);
                 }
             }
@@ -4659,6 +4662,40 @@ mod tests {
         redraw(&mut app, &mut terminal);
         let text = screen(&terminal).join("\n");
         assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
+    }
+
+    /// A run that ended before its preview arrived still shows the
+    /// preview's provider notice, which the daemon now counts as shown,
+    /// but not the stale stream; another run's preview shows neither.
+    #[test]
+    fn a_provider_notice_shows_even_when_its_run_ended_first() {
+        let mut app = attached();
+        let mut run = running(&app);
+        run.state = RunState::Completed;
+        app.run = Some(run.clone());
+        let preview = |lease| TurnPreview {
+            lease,
+            stream_id: "stream".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: "stale".into(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+            notices: vec!["Quip is using your Codex login through the Codex pipe.".into()],
+        };
+        app.update(Update::Preview(preview(RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        })));
+        app.update(Update::Preview(preview(run.lease())));
+        assert!(app.preview.is_none());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
+        assert!(!text.contains("stale"), "{text}");
     }
 
     #[test]

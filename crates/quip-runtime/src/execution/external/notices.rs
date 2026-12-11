@@ -6,6 +6,10 @@
 //! owner-only file under Quip's state, written by a temporary file and a
 //! rename, read leniently (a missing or damaged file reads as empty, so the
 //! notice shows again) and bounded. A new notice version shows again.
+//!
+//! A notice counts as shown once a client has it, not when a route carries
+//! it: [`NoticeStore::shown`] asks, and [`NoticeStore::record`] keeps the
+//! answer when a client fetches a preview that holds the notice.
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -79,36 +83,48 @@ impl NoticeStore {
         }
     }
 
-    /// Whether `key`'s notice has never been shown, recording now that it
-    /// was. The caller shows it on `true`.
-    pub(crate) fn first_showing(&self, key: &NoticeKey<'_>) -> bool {
+    /// Whether `key`'s notice was shown: in this process, or by any
+    /// process over the same state.
+    pub(crate) fn shown(&self, key: &NoticeKey<'_>) -> bool {
         let digest = key.digest();
         let mut seen = self
             .seen
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if seen.contains(&digest) {
-            return false;
+            return true;
         }
-        let mut file = self.read();
-        if file.shown.contains(&digest) {
+        if self.read().shown.contains(&digest) {
             seen.insert(digest);
-            return false;
+            return true;
         }
-        file.shown.insert(digest.clone());
-        while file.shown.len() > MAX_SHOWN {
-            let oldest = file.shown.iter().next().cloned();
-            if let Some(oldest) = oldest.filter(|oldest| *oldest != digest) {
-                file.shown.remove(&oldest);
-            } else {
-                break;
+        false
+    }
+
+    /// Records that `key`'s notice was shown: a client has it.
+    pub(crate) fn record(&self, key: &NoticeKey<'_>) {
+        let digest = key.digest();
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut file = self.read();
+        if !file.shown.contains(&digest) {
+            file.shown.insert(digest.clone());
+            while file.shown.len() > MAX_SHOWN {
+                let oldest = file.shown.iter().next().cloned();
+                if let Some(oldest) = oldest.filter(|oldest| *oldest != digest) {
+                    file.shown.remove(&oldest);
+                } else {
+                    break;
+                }
             }
+            file.version = 1;
+            // A store that can't be written shows the notice again next
+            // time; this process remembers it.
+            let _ = self.write(&file);
         }
-        file.version = 1;
-        // A store that can't be written shows the notice again next time.
-        let _ = self.write(&file);
         seen.insert(digest);
-        true
     }
 
     fn read(&self) -> ShownFile {
@@ -176,16 +192,26 @@ mod tests {
         std::fs::create_dir_all(&one).unwrap();
         std::fs::create_dir_all(&two).unwrap();
         let store = NoticeStore::new(state.path());
-        assert!(store.first_showing(&key(&one, "chatgpt", 1)));
-        assert!(!store.first_showing(&key(&one, "chatgpt", 1)));
+        // Nothing is kept until a notice is recorded as shown.
+        assert!(!store.shown(&key(&one, "chatgpt", 1)));
+        assert!(!store.shown(&key(&one, "chatgpt", 1)));
+        assert!(!state.path().join(NOTICES_FILE).exists());
+        store.record(&key(&one, "chatgpt", 1));
+        assert!(store.shown(&key(&one, "chatgpt", 1)));
         // Another home, kind or version shows again.
-        assert!(store.first_showing(&key(&two, "chatgpt", 1)));
-        assert!(store.first_showing(&key(&one, "api_key_login", 1)));
-        assert!(store.first_showing(&key(&one, "chatgpt", 2)));
+        for other in [
+            key(&two, "chatgpt", 1),
+            key(&one, "api_key_login", 1),
+            key(&one, "chatgpt", 2),
+        ] {
+            assert!(!store.shown(&other));
+            store.record(&other);
+        }
+        store.record(&key(&one, "chatgpt", 1));
         // Another process over the same state remembers.
         let again = NoticeStore::new(state.path());
-        assert!(!again.first_showing(&key(&one, "chatgpt", 1)));
-        assert!(!again.first_showing(&key(&two, "chatgpt", 1)));
+        assert!(again.shown(&key(&one, "chatgpt", 1)));
+        assert!(again.shown(&key(&two, "chatgpt", 1)));
         // The file holds shown-state only: digests, no path or kind.
         let path = state.path().join(NOTICES_FILE);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -210,13 +236,16 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(state.path().join(NOTICES_FILE), b"{not json").unwrap();
         let store = NoticeStore::new(state.path());
-        assert!(store.first_showing(&key(&home, "chatgpt", 1)));
-        assert!(!NoticeStore::new(state.path()).first_showing(&key(&home, "chatgpt", 1)));
+        assert!(!store.shown(&key(&home, "chatgpt", 1)));
+        store.record(&key(&home, "chatgpt", 1));
+        assert!(NoticeStore::new(state.path()).shown(&key(&home, "chatgpt", 1)));
         // A state path that is a file can't hold the store: once per store.
         let blocked = state.path().join("blocked");
         std::fs::write(&blocked, b"").unwrap();
         let store = NoticeStore::new(&blocked);
-        assert!(store.first_showing(&key(&home, "chatgpt", 1)));
-        assert!(!store.first_showing(&key(&home, "chatgpt", 1)));
+        assert!(!store.shown(&key(&home, "chatgpt", 1)));
+        store.record(&key(&home, "chatgpt", 1));
+        assert!(store.shown(&key(&home, "chatgpt", 1)));
+        assert!(!NoticeStore::new(&blocked).shown(&key(&home, "chatgpt", 1)));
     }
 }
