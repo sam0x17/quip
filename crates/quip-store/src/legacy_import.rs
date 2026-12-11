@@ -25,6 +25,27 @@ pub(crate) const RECEIPTS: &str = "pi_import_receipts";
 /// so a replayed request still matches.
 const RECONVERT_DOMAIN: &[u8] = b"quip:reconvert-pi:";
 
+/// The start of the messages the shipped schema's triggers refuse a change
+/// of an import record with. Journals keep the triggers as they were
+/// created.
+const TRIGGER_PREFIX: &str = "Pi import ";
+
+/// `error` with a trigger message of the shipped import schema in Quip's
+/// words. Only an internal error, a write that would change an append-only
+/// import record, raises one.
+pub(crate) fn trigger_message(error: rusqlite::Error) -> rusqlite::Error {
+    match error {
+        rusqlite::Error::SqliteFailure(code, Some(message)) => {
+            let message = match message.strip_prefix(TRIGGER_PREFIX) {
+                Some(rest) => format!("Imported session {rest}"),
+                None => message,
+            };
+            rusqlite::Error::SqliteFailure(code, Some(message))
+        }
+        error => error,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LegacyImportRequest {
     pub command_id: CommandId,

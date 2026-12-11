@@ -341,3 +341,67 @@ fn table_exists(connection: &Connection, name: &str) -> bool {
         .exists([name])
         .unwrap()
 }
+
+/// A write that would change an import record of the shipped schema is
+/// refused by the trigger the journal keeps, and the store's error gives
+/// the refusal in Quip's words.
+#[test]
+fn a_refused_change_of_an_import_record_is_reported_in_quips_words() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("journal.sqlite3")).unwrap();
+    let request = LegacyImportRequest {
+        command_id: CommandId::new(),
+        expected_revision: None,
+        cwd_override: None,
+    };
+    let prepared = PreparedImport {
+        source_identity: "legacy:trigger-fixture".into(),
+        format_version: 3,
+        converter_version: 1,
+        source: BlobRef {
+            sha256: "cd".repeat(32),
+            byte_length: 64,
+            media_type: "application/x-ndjson".into(),
+        },
+        original_session_id: "trigger-fixture".into(),
+        name: None,
+        source_cwd: Some("/tmp".into()),
+        parent_session: None,
+        created_at: Some(1),
+        entries: Vec::new(),
+        reopened_head: None,
+        heads: Vec::new(),
+        issue_counts: Default::default(),
+        read_only: false,
+    };
+    store.import_legacy(&request, prepared, 1).unwrap();
+    let revisions = crate::legacy_import::REVISIONS;
+    for (statement, message) in [
+        (
+            format!("UPDATE {revisions} SET read_only = read_only"),
+            "Imported session revisions are immutable",
+        ),
+        (
+            format!("DELETE FROM {revisions}"),
+            "Imported session revisions are append-only",
+        ),
+    ] {
+        let error = StoreError::from(store.connection.execute(&statement, []).unwrap_err());
+        assert!(
+            matches!(
+                error,
+                StoreError::Database(rusqlite::Error::SqliteFailure(..))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), format!("database error: {message}"));
+    }
+    // Other database errors keep their own message.
+    let error = StoreError::from(
+        store
+            .connection
+            .execute("INSERT INTO missing VALUES (1)", [])
+            .unwrap_err(),
+    );
+    assert_eq!(error.to_string(), "database error: no such table: missing");
+}

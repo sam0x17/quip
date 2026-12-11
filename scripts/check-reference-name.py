@@ -68,14 +68,15 @@ ALLOWED = {
     "crates/quip-store/src/legacy_import.rs": {
         _(NAME, "_import_"): (5, "Table names of the shipped import schema, which existing journals hold."),
         _("reconvert-", NAME, ":"): (1, "Hash domain of reconversion requests; stored receipts hold its hashes."),
+        _('"', NAME.capitalize(), ' import "'): (1, "Start of the shipped schema's trigger messages, which trigger_message replaces before an error leaves the store."),
     },
     "crates/quip-store/src/legacy_import/schema.sql": {
         _(NAME, "_import_"): (26, "Shipped migration: table, index and trigger names that existing journals hold."),
-        _("'", NAME.capitalize(), " import "): (6, "Shipped migration: trigger messages stored in existing journals' schema."),
+        _("'", NAME.capitalize(), " import "): (6, "Shipped migration: trigger messages stored in existing journals' schema; only an internal error raises one, and trigger_message replaces it."),
     },
     "crates/quip-store/src/legacy_import/reconversion.sql": {
         _(NAME, "_import_"): (13, "Shipped migration: table, index and trigger names that existing journals hold."),
-        _("'", NAME.capitalize(), " import "): (2, "Shipped migration: trigger messages stored in existing journals' schema."),
+        _("'", NAME.capitalize(), " import "): (2, "Shipped migration: trigger messages stored in existing journals' schema; only an internal error raises one, and trigger_message replaces it."),
     },
     "crates/quip-runtime/src/migration.rs": {
         _(".local/share/qwen-", NAME): (1, "Runtime directory the earlier install wrote; the inventory reports the user's paths under it as they are on disk."),
