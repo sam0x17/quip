@@ -1,15 +1,21 @@
 //! A scripted loopback HTTP/1.1 server for tests. Each connection carries one
 //! request; the handler decides the answer from the request and every request
 //! is recorded, so tests can assert on what a client sent.
+//!
+//! Other crates' tests reach it through the `test-fixtures` feature.
 
 // Some helpers serve only the Pirate Face tests behind the `mirror` feature.
 #![cfg_attr(not(feature = "mirror"), allow(dead_code))]
 
+#[cfg(test)]
 use std::{
     io::{Read as _, Write as _},
-    net::{SocketAddr, TcpListener as StdListener},
-    sync::{Arc, Mutex},
+    net::TcpListener as StdListener,
     thread,
+};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -19,7 +25,7 @@ use tokio::{
 };
 
 #[derive(Clone, Debug)]
-pub(crate) struct Recorded {
+pub struct Recorded {
     pub method: String,
     /// Path and query.
     pub target: String,
@@ -28,18 +34,18 @@ pub(crate) struct Recorded {
 }
 
 impl Recorded {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(field, _)| field.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
 
-    pub(crate) fn path(&self) -> &str {
+    pub fn path(&self) -> &str {
         self.target.split('?').next().unwrap_or_default()
     }
 
-    pub(crate) fn query(&self, name: &str) -> Option<String> {
+    pub fn query(&self, name: &str) -> Option<String> {
         let (_, query) = self.target.split_once('?')?;
         reqwest::Url::parse(&format!("http://fixture/?{query}"))
             .ok()?
@@ -49,7 +55,7 @@ impl Recorded {
     }
 
     /// The `Host` header without its port.
-    pub(crate) fn host(&self) -> &str {
+    pub fn host(&self) -> &str {
         let host = self.header("host").unwrap_or_default();
         host.rsplit_once(':').map_or(host, |(name, _)| name)
     }
@@ -57,7 +63,7 @@ impl Recorded {
 
 /// How a reply marks the end of its body.
 #[derive(Clone, Copy)]
-pub(crate) enum Framing {
+pub enum Framing {
     /// `Content-Length` equals the body.
     Exact,
     /// `Content-Length` declares more than the body, then the connection closes.
@@ -66,7 +72,7 @@ pub(crate) enum Framing {
     CloseDelimited,
 }
 
-pub(crate) enum Action {
+pub enum Action {
     Reply {
         status: u16,
         headers: Vec<(String, String)>,
@@ -80,7 +86,7 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    pub(crate) fn status(status: u16) -> Self {
+    pub fn status(status: u16) -> Self {
         Self::Reply {
             status,
             headers: Vec::new(),
@@ -89,7 +95,7 @@ impl Action {
         }
     }
 
-    pub(crate) fn bytes(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+    pub fn bytes(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
         Self::Reply {
             status,
             headers: vec![("Content-Type".into(), content_type.into())],
@@ -98,11 +104,11 @@ impl Action {
         }
     }
 
-    pub(crate) fn json(status: u16, body: impl Into<Vec<u8>>) -> Self {
+    pub fn json(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self::bytes(status, "application/json", body)
     }
 
-    pub(crate) fn html(status: u16) -> Self {
+    pub fn html(status: u16) -> Self {
         Self::bytes(
             status,
             "text/html; charset=utf-8",
@@ -110,7 +116,7 @@ impl Action {
         )
     }
 
-    pub(crate) fn redirect(location: &str) -> Self {
+    pub fn redirect(location: &str) -> Self {
         Self::Reply {
             status: 302,
             headers: vec![("Location".into(), location.into())],
@@ -119,14 +125,14 @@ impl Action {
         }
     }
 
-    pub(crate) fn header(mut self, name: &str, value: &str) -> Self {
+    pub fn header(mut self, name: &str, value: &str) -> Self {
         if let Self::Reply { headers, .. } = &mut self {
             headers.push((name.into(), value.into()));
         }
         self
     }
 
-    pub(crate) fn framing(mut self, chosen: Framing) -> Self {
+    pub fn framing(mut self, chosen: Framing) -> Self {
         if let Self::Reply { framing, .. } = &mut self {
             *framing = chosen;
         }
@@ -136,16 +142,14 @@ impl Action {
 
 type Handler = dyn Fn(&Recorded) -> Action + Send + Sync;
 
-pub(crate) struct Server {
+pub struct Server {
     pub addr: SocketAddr,
     requests: Arc<Mutex<Vec<Recorded>>>,
     task: JoinHandle<()>,
 }
 
 impl Server {
-    pub(crate) async fn start(
-        handler: impl Fn(&Recorded) -> Action + Send + Sync + 'static,
-    ) -> Self {
+    pub async fn start(handler: impl Fn(&Recorded) -> Action + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fixture");
@@ -171,20 +175,20 @@ impl Server {
         }
     }
 
-    pub(crate) fn url(&self, path: &str) -> String {
+    pub fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
     }
 
     /// The same server under the name `localhost`, a second host for tests.
-    pub(crate) fn localhost_url(&self, path: &str) -> String {
+    pub fn localhost_url(&self, path: &str) -> String {
         format!("http://localhost:{}{path}", self.addr.port())
     }
 
-    pub(crate) fn requests(&self) -> Vec<Recorded> {
+    pub fn requests(&self) -> Vec<Recorded> {
         self.requests.lock().expect("fixture requests").clone()
     }
 
-    pub(crate) fn count(&self, matches: impl Fn(&Recorded) -> bool) -> usize {
+    pub fn count(&self, matches: impl Fn(&Recorded) -> bool) -> usize {
         self.requests()
             .iter()
             .filter(|request| matches(request))
@@ -279,6 +283,7 @@ async fn serve(stream: TcpStream, handler: Arc<Handler>, recorded: Arc<Mutex<Vec
 
 /// A loopback HTTPS listener whose certificate no client trusts. Counts the
 /// connections whose handshake it attempted.
+#[cfg(test)]
 pub(crate) struct UntrustedTls {
     pub addr: SocketAddr,
     connections: Arc<Mutex<usize>>,
@@ -286,6 +291,7 @@ pub(crate) struct UntrustedTls {
     errors: Arc<Mutex<Vec<String>>>,
 }
 
+#[cfg(test)]
 impl UntrustedTls {
     pub(crate) fn start() -> Self {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};

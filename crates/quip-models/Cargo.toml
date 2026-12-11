@@ -41,10 +41,17 @@ librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls
 librqbit-core = { version = "=9.1.0", default-features = false, optional = true }
 # The error type of librqbit's storage trait.
 anyhow = { version = "1.0.100", optional = true }
+# Only for the seeder of the `test-fixtures` feature.
+tempfile = { workspace = true, optional = true }
 
 [features]
 # The Pirate Face lookup, torrent checks and swarm transfer for model downloads.
 mirror = ["dep:sha1", "dep:librqbit", "dep:librqbit-core", "dep:anyhow"]
+# Loopback fixtures for other crates' tests of the Pirate Face fallback: a
+# scripted HTTP server, a scripted Pirate Face site, a torrent builder, an
+# in-process seeder and a fetch that uses them instead of the public site and
+# swarm. Only quip-cli's dev-dependency enables it; no release build has it.
+test-fixtures = ["mirror", "dep:tempfile"]
 
 [dev-dependencies]
 tempfile.workspace = true

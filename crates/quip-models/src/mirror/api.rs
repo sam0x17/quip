@@ -154,7 +154,7 @@ impl PirateFace {
     }
 
     /// A client for a loopback fixture, for tests only.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn for_tests(base: &str) -> Self {
         Self::build(Url::parse(base).expect("fixture origin"), Duration::ZERO).expect("client")
     }

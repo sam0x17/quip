@@ -10,8 +10,9 @@ pub mod mirror;
 mod provider;
 mod request;
 mod sse;
-#[cfg(test)]
-mod test_http;
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod test_http;
 mod token_count;
 mod types;
 pub mod vision;

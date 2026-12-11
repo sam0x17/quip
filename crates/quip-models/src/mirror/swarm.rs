@@ -425,12 +425,12 @@ pub(crate) enum SwarmNetwork {
     /// DHT, allowlisted trackers, a listener on every interface and the
     /// peer blocklist.
     Public,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     Loopback(LoopbackNetwork),
 }
 
 /// The test network: no DHT, a listener on 127.0.0.1, peers given directly.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 #[derive(Clone, Default)]
 pub(crate) struct LoopbackNetwork {
     /// Peers given to every torrent.
@@ -451,9 +451,9 @@ pub(crate) struct LoopbackNetwork {
     pub on_torrent: Option<TorrentHook>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) type SessionHook = Arc<dyn Fn(&Arc<Session>) + Send + Sync>;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) type TorrentHook = Arc<dyn Fn(&str, &Arc<PinnedShared>) + Send + Sync>;
 
 /// Address ranges no swarm peer may have: loopback, unspecified, private
@@ -519,7 +519,7 @@ pub(crate) fn session_options(
     blocklist_url: Option<String>,
 ) -> SessionOptions {
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-fixtures")),
         expect(unused_mut, reason = "only tests change the network")
     )]
     let mut options = SessionOptions {
@@ -548,7 +548,7 @@ pub(crate) fn session_options(
     };
     match network {
         SwarmNetwork::Public => {}
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fixtures"))]
         SwarmNetwork::Loopback(loopback) => {
             options.dht = loopback
                 .dht_bootstrap
@@ -620,7 +620,7 @@ pub(crate) async fn transfer(
     let pins = slots.pins.clone();
     let blocklist_wanted = match &config.network {
         SwarmNetwork::Public => true,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fixtures"))]
         SwarmNetwork::Loopback(loopback) => loopback.blocklist,
     };
     // librqbit reads the list once, while the session starts.
@@ -653,7 +653,7 @@ pub(crate) async fn transfer(
             session.map_err(|error| SwarmError::Session(format!("{error:#}")))?
         }
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     if let SwarmNetwork::Loopback(LoopbackNetwork {
         on_session: Some(hook),
         ..
@@ -942,7 +942,10 @@ impl Swarm<'_> {
                 .map(|&(pin, file)| (file, pin, pins[pin].size(), Arc::clone(&self.slots[pin]))),
             Arc::clone(&self.wake),
         ));
-        #[cfg_attr(not(test), expect(unused_mut, reason = "only tests give peers"))]
+        #[cfg_attr(
+            not(any(test, feature = "test-fixtures")),
+            expect(unused_mut, reason = "only tests give peers")
+        )]
         let mut options = AddTorrentOptions {
             only_files: Some(planned.files.iter().map(|&(_, file)| file).collect()),
             overwrite: true,
@@ -953,7 +956,7 @@ impl Swarm<'_> {
         };
         match &config.network {
             SwarmNetwork::Public => {}
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-fixtures"))]
             SwarmNetwork::Loopback(loopback) => {
                 let mut peers = loopback.peers.clone();
                 if let Some(more) = loopback.peers_for.get(&planned.infohash) {
@@ -1004,7 +1007,7 @@ impl Swarm<'_> {
             listed_seeders: planned.listed_seeders,
             rejected: false,
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fixtures"))]
         if let SwarmNetwork::Loopback(LoopbackNetwork {
             on_torrent: Some(hook),
             ..

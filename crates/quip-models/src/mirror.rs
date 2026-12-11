@@ -27,5 +27,8 @@ pub use fetch::{
     NoticeDecision, NoticeTorrent, SwarmNotice, fetch_model,
 };
 
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod testing;
 #[cfg(test)]
 mod tests;
