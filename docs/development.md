@@ -1656,6 +1656,8 @@ step as one `claude -p` resuming a temporary session file. It is
 ```text
 cwd/                          the neutral working directory, empty
 config/                       the isolated profile's CLAUDE_CONFIG_DIR
+calibration/<version>-<identity>.json
+                              one record per Claude Code binary, 0600
 run/<instance>.lock           locked while its daemon lives
 run/<instance>/step-<uuidv7>/ s/<session id>.jsonl, system.txt, overlay.json,
                               pid, debug.log
@@ -1755,10 +1757,21 @@ A request becomes a step in `ClaudeSessionProvider::stream`. `encode` builds
 the session from the direct path's projection, the Messages request builder's
 `messages` and system prompt: every message is one session entry, each
 assistant entry is stamped with the request model, only seals bound to the
-transport's endpoint key are replayed, and the calibrated context lines
-(`ClaudeSessionSettings::pinned`) open the session, so even a first message
-has a line before it to resume at. The final user message goes on stdin with
-the session's last uuid, as the file's last line holds it. The effort, the
+transport's endpoint key and the request model are replayed (`SealDrops`
+counts the rest), and the calibrated context lines open the session, so even
+a first message has a line before it to resume at. The final user message
+goes on stdin with the session's last uuid, as the file's last line holds it,
+with an empty text block after a last text block that starts with `/` (the
+slash escape). A final user message with a top-level image stays in the file
+instead: the step resumes at that line and stdin holds only
+`[{"type":"text","text":""}]` (`EMPTY_STDIN`), because Claude Code 2.1.341
+adds a `[Image: source: <path>]` block to an image it reads from stdin but
+sends images in the file as they are. `Encoded::request_messages` is what
+Claude Code sends: the file's messages with the context lines' system message
+after the first, a string, or a block list ending a one-message request. The
+goldens in `src/wire/claude_session/goldens/` hold it for the three canary
+rounds; `QUIP_BLESS_GOLDENS=1` rewrites them. The step sets `TZ=UTC`, so
+Claude Code's date is the UTC date Quip writes into the `date` line. The effort, the
 chat's, else `CLAUDE_CODE_EFFORT_LEVEL`'s (`ClaudeSessionSettings::effort_knob`,
 where `auto` sends none), else the model's default, as on the direct path,
 reaches Claude Code as `output_config.effort` in `CLAUDE_CODE_EXTRA_BODY`, and
@@ -1821,9 +1834,50 @@ files and of credential commands; milestone T3 fills it.
 
 `StepReport` keeps `system/init`'s labels (version, `apiKeySource`, tool
 names), the asks, denials and held `tools/call`s, the `terminal_reason`, the
-exit and the drift a well-behaved Claude Code never shows (`Drift`). How the
-drift reaches the user, the audit of Claude Code's request records and the
-rest of the error mapping come with milestones T2 and T3.
+exit, the last `rate_limit_event`, the drift a well-behaved Claude Code never
+shows (`Drift`), and the audit.
+
+Claude Code's own failures map through `errors::step_failure`: a
+`startup_failure_reason` is `Transport`, transient `Connect`;
+`prompt_too_long`, `blocking_limit` and `model_context_window_exceeded` are
+`ContextOverflow`; 413 and `image_error` `LimitExceeded`; 401, 403 and the
+signed-out categories `Authentication` with `SIGNED_OUT`'s guidance; 402
+`QuotaExhausted`; 429 `QuotaExhausted` with `resets_at` when the step's
+`rate_limit_event` is `rejected` or the text names a usage limit, else
+`RateLimited` with a 5 s floor; 404 "<model> isn't available to your Claude
+Code login."; an unknown terminal reason `Transport`, not retried, with an
+`UnknownReason` drift. A spawn that fails with `ETXTBSY`, a binary being
+replaced, is retried once after 200 ms.
+
+**Calibration and audit.** A provider built `with_gate(ClaudeSessionGate)`
+checks every step. Before a binary's first step for a model,
+`ClaudeSessionGate::prepare` calibrates it (`calibrate`) against `Loopback`,
+an in-process Messages server on `127.0.0.1:0` that accepts only the dummy
+`x-api-key`, answers scripted SSE, and records request bodies, never headers.
+The calibration steps are ordinary steps under the calibration profile: one
+without context lines, whose `environment`, `model` and `date` attachment
+lines Claude Code writes into the file and which become the model's
+`Templates`; three canary rounds (`canary_requests`) whose requests must be
+exactly `request_messages` with Quip's system prompt, tools, effort and
+`max_tokens`, and whose audit must be clean; and, once per binary, a round
+answered with a signature 400 whose hidden strip the audit must see. It costs
+no tokens and a few seconds. The record is keyed by `BinaryIdentity` (real
+path, size and mtime) and the Quip version. A failed record blocks the route
+with `ErrorKind::Refused` and `claude.session_calibration_failed`; a version
+below `MIN_CLAUDE_SESSION` gets `claude.session_version`; a version outside
+`TESTED_CLAUDE_SESSION` that passes gives a notice. After each step the
+audit (`audit`) reads the request records Claude Code appended to the session
+it resumed (`api-request`, `-shape`, `-blob`, `-route`, `thinking_stripped`),
+or with `audit = "debug-log"` the debug log, and checks one request, Quip's
+system prompt, tools, model, `max_tokens`, thinking and `context_management`,
+and the message digests. The gate (`ClaudeSessionGate::observe`) blocks at
+once on a changed system prompt, tool list or model, retries a changed
+conversation once (transient `ProviderFinishError`) after marking the model
+for recalibration and blocks the second time (`claude.session_drift`), falls
+back to the debug log when the records are missing, and keeps notices for a
+hidden resend, a credential label and drift (`take_notices`, or
+`ModelEvent::Notice` with `report_notices`). Blocks are saved in the record.
+A strip after a signature 400 sets the stream's `seals_stripped`.
 
 `crates/quip-models/tests/claude_session_provider.rs` runs the provider
 against the fake, which also answers the MCP handshake before `system/init`,
@@ -1840,18 +1894,34 @@ takes 15 to 100 ms, and `FAKE_CLAUDE_ECHO` is what `stderr_secret` prints
 instead of the key. One test checks that the same scripted response gives the
 direct path's events and result, another drains steps beside a 2 ms timer as
 the executor does. The ignored real-binary test runs the installed Claude Code
-the same way as the process test, through a `sandbox-exec` wrapper on macOS.
-It also checks the request: Quip's system prompt after Claude Code's two
-blocks, the history with the pinned lines as one system message after the
-first user message, the final user message from stdin, the effort and the
-thinking display. With `pinned()`'s uncalibrated lines 2.1.341 appends its
-own environment block after the final user message; the test pins that until
-milestone T2's calibrated lines remove it:
+the same way as the process test, through a `sandbox-exec` wrapper on macOS,
+behind a gate that calibrates it first. It also checks the request: Quip's
+system prompt after Claude Code's two blocks, the history with the calibrated
+context lines as one system message after the first user message, nothing
+after the final user message, a clean audit, the effort and the thinking
+display:
 
 ```sh
 QUIP_TEST_CLAUDE_BIN="$(command -v claude)" cargo test -p quip-models --all-features \
     --test claude_session_provider the_real_claude -- --ignored --nocapture
 ```
+
+The fake models 2.1.341's request and records: it reads the session up to
+the resume point, merges the stdin message into a user message before it,
+adds the image path block, renders the context lines (folding them into the
+first message for Opus and Sonnet 4.6, as 2.1.341 does), adds its own context
+line and a notice for any object it computes differently, appends the
+request records, and resends once after a 400 or 422 with the debug-log line.
+`FAKE_CLAUDE_VERSION` sets its version. More scenarios: `startup_failure`,
+`blocking_limit`, `turn_setup_failed`, `rate_limit_warning`,
+`rate_limit_rejected`, `digest_drift`, `system_drift` and `missing_records`.
+A calibration step passes the fake only `PATH`, `SHELL` and `LANG`, so
+`crates/quip-models/tests/claude_session_gate.rs` points a provider at a
+wrapper script that sets the fake's variables to stand for another binary. It
+covers the record per binary identity, a failed calibration blocking the
+route with nothing sent, the `[1m]` suffix, the version policy, recalibrating
+once and then blocking, an immediate block, hidden resends in the records and
+the debug log, missing records, the image file route and the error rows.
 
 ### Codex models in chats
 
