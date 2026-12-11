@@ -477,7 +477,11 @@ impl ProviderStatus {
             | "chatgpt"
             | "chatgpt_token"
             | "chatgpt_backend"
-            | "token_login" => ProviderAuth::Subscription,
+            | "token_login"
+            // The provider needs Codex's own login, which is a ChatGPT login
+            // unless `codex login status` says otherwise.
+            | "needs_codex_login"
+            | "not_logged_in" => ProviderAuth::Subscription,
             "keychain_key" | "api_key_login" | "missing_env_key" => ProviderAuth::ApiKey,
             "helper_relative"
             | "helper_failed"
@@ -508,7 +512,8 @@ pub enum ProviderAuth {
     /// A credential a command prints: `apiKeyHelper`, an Anthropic profile's
     /// `ant` token, or a Codex `[auth]` command.
     Account,
-    /// A Claude subscription or a ChatGPT login.
+    /// A Claude subscription or a ChatGPT login, or a Codex provider that
+    /// needs Codex's own login.
     Subscription,
 }
 
@@ -1098,6 +1103,20 @@ mod tests {
             (
                 status(Codex, Disabled, "codex.chatgpt", &[]),
                 Some(ProviderAuth::Subscription),
+            ),
+            // What the daemon lists for a ChatGPT login before a Recheck
+            // narrows it.
+            (
+                status(Codex, Unavailable, "codex.needs_codex_login", &[]),
+                Some(ProviderAuth::Subscription),
+            ),
+            (
+                status(Codex, Disabled, "codex.not_logged_in", &[]),
+                Some(ProviderAuth::Subscription),
+            ),
+            (
+                status(Codex, Unavailable, "codex.api_key_login", &[]),
+                Some(ProviderAuth::ApiKey),
             ),
             (
                 status(Claude, Unavailable, "claude.keychain_key", &[]),

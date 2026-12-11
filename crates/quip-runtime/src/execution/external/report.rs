@@ -20,7 +20,7 @@ use quip_external_config::{
         settings,
     },
     command::CredentialCache,
-    guidance::CLAUDE_SUBSCRIPTION_GATEWAY,
+    guidance::{CLAUDE_NO_USABLE_CREDENTIAL, CLAUDE_SUBSCRIPTION_GATEWAY},
     spawn::{claude_version, find_program},
 };
 use quip_models::external::http::HttpPlan;
@@ -153,6 +153,8 @@ pub struct ClaudeReport {
     /// What settling a profile on disk found, which [`Self::check_login`]
     /// gives instead of asking again.
     settled: Option<LoginCheck>,
+    /// The last answer of `claude auth status --json`, as labels.
+    login: Option<AuthStatus>,
 }
 
 impl ClaudeReport {
@@ -212,6 +214,7 @@ impl ClaudeReport {
             config: None,
             env,
             settled: None,
+            login: None,
         };
         let Ok(dir) = claude_config::config_dir(&report.env) else {
             report.code = Some("claude.no_home");
@@ -264,6 +267,7 @@ impl ClaudeReport {
                 ))
             };
             resolved = resolved.settle_profile(&outcome, &dir);
+            report.login = outcome.as_ref().ok().cloned();
             report.settled = Some(match outcome {
                 Ok(status) => match status.login() {
                     LoginState::Subscription | LoginState::KeychainKey => {
@@ -468,30 +472,17 @@ impl ClaudeReport {
             Ok(status) => status,
             Err(error) => return LoginCheck::Failed(error.to_string()),
         };
-        if self.code == Some(quip_external_config::guidance::CLAUDE_NO_USABLE_CREDENTIAL.code) {
+        self.login = Some(status.clone());
+        if self.code == Some(CLAUDE_NO_USABLE_CREDENTIAL.code) {
             let dir = self.config_dir.clone().unwrap_or_default();
-            let refined = credentials::ClaudeCredentials {
-                verdict: Verdict::NotConfigured(credentials::Reason {
-                    code: quip_external_config::guidance::CLAUDE_NO_USABLE_CREDENTIAL.code,
-                    text: self.guidance.clone().unwrap_or_default(),
-                }),
-                notices: Vec::new(),
-                user_settings: Vec::new(),
-                profile: None,
-            }
-            .refine(&status, &dir);
-            return match refined.verdict {
-                Verdict::Unsupported(reason) => {
+            let guidance = self.guidance.clone().unwrap_or_default();
+            return match narrowed(&guidance, &status, &dir) {
+                Some((verdict, reason)) => {
                     let code = reason.code;
-                    self.reason(ClaudeVerdict::Unsupported, reason);
+                    self.reason(verdict, reason);
                     LoginCheck::Refined(code)
                 }
-                Verdict::NotConfigured(reason) if reason.code != self.code.unwrap_or("") => {
-                    let code = reason.code;
-                    self.reason(ClaudeVerdict::NotConfigured, reason);
-                    LoginCheck::Refined(code)
-                }
-                _ => LoginCheck::Reported(status.label()),
+                None => LoginCheck::Reported(status.label()),
             };
         }
         match self.kind {
@@ -507,6 +498,13 @@ impl ClaudeReport {
             },
             None => LoginCheck::Reported(status.label()),
         }
+    }
+
+    /// The last answer `claude auth status --json` gave this report, from
+    /// [`Self::check_login`] or from settling a profile on disk: labels
+    /// only.
+    pub(crate) fn login(&self) -> Option<&AuthStatus> {
+        self.login.as_ref()
     }
 
     /// Whether a ready endpoint answers and accepts the credential, with
@@ -531,6 +529,36 @@ impl ClaudeReport {
             self.notices.push(notice);
         }
         Some(result)
+    }
+}
+
+/// What Claude Code's `claude auth status --json` answer narrows Quip's
+/// `claude.no_usable_credential` (with its `guidance`) into: the narrower
+/// verdict and reason, or `None` when it narrows nothing (EP §4.7).
+/// `quip provider check` narrows its report with it, and the daemon a
+/// chat's resolution with the answer the chat's last `/login` Recheck got
+/// (EP §6.5). `config_dir` is the label of Claude Code's config dir.
+pub(crate) fn narrowed(
+    guidance: &str,
+    status: &AuthStatus,
+    config_dir: &str,
+) -> Option<(ClaudeVerdict, credentials::Reason)> {
+    let refined = credentials::ClaudeCredentials {
+        verdict: Verdict::NotConfigured(credentials::Reason {
+            code: CLAUDE_NO_USABLE_CREDENTIAL.code,
+            text: guidance.to_owned(),
+        }),
+        notices: Vec::new(),
+        user_settings: Vec::new(),
+        profile: None,
+    }
+    .refine(status, config_dir);
+    match refined.verdict {
+        Verdict::Unsupported(reason) => Some((ClaudeVerdict::Unsupported, reason)),
+        Verdict::NotConfigured(reason) if reason.code != CLAUDE_NO_USABLE_CREDENTIAL.code => {
+            Some((ClaudeVerdict::NotConfigured, reason))
+        }
+        _ => None,
     }
 }
 

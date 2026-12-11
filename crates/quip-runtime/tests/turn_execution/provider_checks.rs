@@ -467,3 +467,109 @@ async fn a_recheck_shares_the_chats_credential_command() {
     assert_eq!(helper_runs(&home), 1, "the chat sends the checked value");
     daemon.stop().await;
 }
+
+/// What `claude auth status --json` and `codex login status` answer a
+/// Recheck narrows the chat's reason until the next Recheck, so `/login`'s
+/// rows, `/model` and a blocked turn say what the check found. Listing
+/// never runs either query.
+#[tokio::test]
+async fn a_recheck_narrows_the_chats_reason_with_the_login_it_found() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = ProviderEnabled::On;
+    config.providers.codex.enabled = ProviderEnabled::Auto;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let home = home_with_clis(&fixture, "subscription home");
+    let codex_home = fixture._directory.path().join("chatgpt codex home");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"gpt-5.5\"\n").unwrap();
+    // A copy, so the login can change between Rechecks.
+    let answer = home.join("auth-status.json");
+    fs::copy(auth_status("claude-ai.json"), &answer).unwrap();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            variables_with(
+                &home,
+                &answer,
+                &[
+                    ("CODEX_HOME", codex_home.to_str().unwrap().to_owned()),
+                    ("FAKE_CODEX_LOGIN", "chatgpt".to_owned()),
+                ],
+            ),
+        )
+        .await;
+    let provider = |state: &ChatModelState, id| {
+        state
+            .providers
+            .iter()
+            .find(|status| status.provider_id == id)
+            .cloned()
+            .unwrap()
+    };
+
+    let before = state(&mut client, session.id).await;
+    let claude = provider(&before, ExternalProviderId::Claude);
+    assert_eq!(claude.state, ProviderState::Unavailable);
+    assert_eq!(claude.code, "claude.no_usable_credential");
+    let codex = provider(&before, ExternalProviderId::Codex);
+    assert_eq!(codex.state, ProviderState::Disabled, "auto hides it");
+    assert_eq!(codex.code, "codex.needs_codex_login");
+    assert_eq!(codex.auth(), Some(ProviderAuth::Subscription));
+
+    let claude_report = recheck(&mut client, session.id, ExternalProviderId::Claude).await;
+    assert_eq!(
+        line(&claude_report, "providers.claude.login").detail,
+        "claude auth status narrows the reason to claude.subscription"
+    );
+    let codex_report = recheck(&mut client, session.id, ExternalProviderId::Codex).await;
+    assert_eq!(
+        line(&codex_report, "providers.codex.login").detail,
+        "codex login status narrows the reason to codex.chatgpt"
+    );
+
+    let after = state(&mut client, session.id).await;
+    let claude = provider(&after, ExternalProviderId::Claude);
+    assert_eq!(claude.state, ProviderState::Unavailable);
+    assert_eq!(claude.code, "claude.subscription");
+    assert_eq!(claude.auth(), Some(ProviderAuth::Subscription));
+    assert_eq!(
+        line(&claude_report, "providers.claude.credential").detail,
+        claude.guidance,
+        "the row and the check give one reason"
+    );
+    let codex = provider(&after, ExternalProviderId::Codex);
+    assert_eq!(codex.state, ProviderState::Unavailable, "{codex:?}");
+    assert_eq!(codex.code, "codex.chatgpt");
+    assert!(
+        codex
+            .guidance
+            .starts_with("Codex is signed in with ChatGPT."),
+        "{}",
+        codex.guidance
+    );
+    assert_eq!(
+        line(&codex_report, "providers.codex.credential").detail,
+        codex.guidance
+    );
+    let explicit = |program| {
+        runs(&home, program)
+            .into_iter()
+            .filter(|arguments| arguments == "auth status --json" || arguments == "login status")
+            .count()
+    };
+    assert_eq!(explicit("claude"), 1, "one per Recheck, none listing");
+    assert_eq!(explicit("codex"), 1);
+
+    // The next Recheck replaces the answer.
+    fs::copy(auth_status("none.json"), &answer).unwrap();
+    recheck(&mut client, session.id, ExternalProviderId::Claude).await;
+    let claude = provider(
+        &state(&mut client, session.id).await,
+        ExternalProviderId::Claude,
+    );
+    assert_eq!(claude.code, "claude.none");
+    assert_eq!(explicit("claude"), 2);
+    daemon.stop().await;
+}

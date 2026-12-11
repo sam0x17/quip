@@ -19,7 +19,7 @@ use quip_external_config::{
         catalog::CatalogSource,
         credentials::{self as resolver, CodexConfig, CodexCredentials, CodexOverrides, Verdict},
         layers::CodexInput,
-        login::{leading_phrase, login_state},
+        login::{LoginState, leading_phrase, login_state},
         provider::{ProviderChoice, ProviderSource, printable},
     },
     command::CredentialCache,
@@ -138,6 +138,8 @@ pub struct CodexReport {
     config: Option<CodexConfig>,
     statics: CodexStatics,
     env: EnvView,
+    /// What the last `codex login status` said.
+    login: Option<LoginState>,
 }
 
 impl CodexReport {
@@ -207,6 +209,7 @@ impl CodexReport {
             config: None,
             statics: CodexStatics::default(),
             env,
+            login: None,
         };
         let home = match codex_config::home(&report.env, &RealFs) {
             Ok(home) => home,
@@ -429,6 +432,8 @@ impl CodexReport {
                 Err(error) => return CodexLoginCheck::Failed(error.to_string()),
             };
         let phrase = leading_phrase(&output.stderr);
+        let state = login_state(output.status, phrase);
+        self.login = Some(state);
         if self.code != Some(CODEX_NEEDS_CODEX_LOGIN.code) {
             return CodexLoginCheck::Reported(phrase);
         }
@@ -443,10 +448,7 @@ impl CodexReport {
             }),
             notices: Vec::new(),
         }
-        .refine(
-            login_state(output.status, phrase),
-            self.codex_home.as_deref().unwrap_or("CODEX_HOME"),
-        );
+        .refine(state, self.codex_home.as_deref().unwrap_or("CODEX_HOME"));
         match refined.verdict {
             Verdict::Unsupported(reason) => {
                 let code = reason.code;
@@ -460,6 +462,11 @@ impl CodexReport {
             }
             _ => CodexLoginCheck::Reported(phrase),
         }
+    }
+
+    /// What the last [`Self::check_login`] heard from `codex login status`.
+    pub(crate) fn login(&self) -> Option<LoginState> {
+        self.login
     }
 
     /// Whether a ready endpoint answers and accepts the credential, with

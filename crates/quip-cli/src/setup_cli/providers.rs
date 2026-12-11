@@ -15,6 +15,10 @@ use quip_runtime::{
     settings::{ProviderEnabled, ProvidersSettings},
 };
 use quip_types::ExternalProviderId;
+
+/// The reasons an explicit login cross-check narrows (EP §4.7, §4.3.4).
+const CLAUDE_NO_USABLE_CREDENTIAL: &str = "claude.no_usable_credential";
+const CODEX_NEEDS_CODEX_LOGIN: &str = "codex.needs_codex_login";
 use std::{
     io::{self, BufRead, Write},
     path::Path,
@@ -33,14 +37,24 @@ pub(super) struct Found {
 
 /// Resolves both providers for `env` in `cwd` under `auto`. Nothing runs
 /// except `claude auth status --json` when an Anthropic profile on disk
-/// needs Claude Code's answer, as a chat's resolution asks it.
+/// needs Claude Code's answer, as a chat's resolution asks it, and, when
+/// Quip found no credential Claude or Codex would let it use, `claude auth
+/// status --json` or `codex login status`, whose answer narrows the reason
+/// as `quip provider check` narrows it: a claude.ai or ChatGPT login is
+/// named as such rather than as no credential.
 pub(super) fn survey(env: &EnvView, cwd: &Path, saved: &ProvidersSettings) -> [Found; 2] {
     let mut auto = saved.clone();
     auto.claude.enabled = ProviderEnabled::Auto;
     auto.codex.enabled = ProviderEnabled::Auto;
     let spawner = ProcessSpawner::new(std::env::temp_dir()).allow_explicit_queries();
-    let claude = ClaudeReport::resolve(env.clone(), cwd, &auto, &spawner);
-    let codex = CodexReport::resolve_without_catalog(env.clone(), cwd, &auto);
+    let mut claude = ClaudeReport::resolve(env.clone(), cwd, &auto, &spawner);
+    if claude.code == Some(CLAUDE_NO_USABLE_CREDENTIAL) {
+        claude.check_login(&spawner);
+    }
+    let mut codex = CodexReport::resolve_without_catalog(env.clone(), cwd, &auto);
+    if codex.code == Some(CODEX_NEEDS_CODEX_LOGIN) {
+        codex.check_login(&spawner);
+    }
     let claude = match (claude.verdict, &claude.endpoint) {
         (ClaudeVerdict::Ready, Some(endpoint)) => Found {
             provider: ExternalProviderId::Claude,
@@ -251,11 +265,10 @@ mod tests {
                 (OsString::from("HOME"), self.home.clone().into_os_string()),
                 (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
             ];
-            variables.extend(
-                extra
-                    .iter()
-                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
-            );
+            for (name, value) in extra {
+                variables.retain(|(known, _)| known != name);
+                variables.push((OsString::from(name), OsString::from(value)));
+            }
             EnvView::from_vars(variables)
         }
 
@@ -354,6 +367,63 @@ mod tests {
         let (_, output) = run(&found, &ProvidersSettings::default(), None);
         assert!(output.contains(&format!("\n    {guidance}\n")), "{output}");
         assert!(!output.contains(SETUP_TOKEN), "{output}");
+    }
+
+    /// A HOME whose `bin` holds the fake `claude` and `codex`, logging each
+    /// run to `fake-cli.log`.
+    fn fake_clis(home: &Home) -> Vec<(&'static str, String)> {
+        let bin = home.home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        for name in ["claude", "codex"] {
+            use std::os::unix::fs::PermissionsExt;
+            let program = bin.join(name);
+            fs::copy(fixtures.join("fake-cli").join(name), &program).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        vec![
+            ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+            (
+                "FAKE_CLI_LOG",
+                home.home.join("fake-cli.log").display().to_string(),
+            ),
+            (
+                "FAKE_CLAUDE_AUTH",
+                fixtures
+                    .join("claude-2.1.340/auth-status/claude-ai.json")
+                    .display()
+                    .to_string(),
+            ),
+            ("FAKE_CODEX_LOGIN", "chatgpt".into()),
+        ]
+    }
+
+    #[test]
+    fn subscription_logins_are_named_rather_than_reported_as_no_credential() {
+        let home = Home::new();
+        let codex_home = home.home.join(".codex");
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::write(codex_home.join("config.toml"), "model = \"gpt-5.5\"\n").unwrap();
+        let variables = fake_clis(&home);
+        let env: Vec<(&str, &str)> = variables
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let found = survey(&home.env(&env), &home.state, &ProvidersSettings::default());
+        assert_eq!(found[0].line, "Claude: can't be used (claude.subscription)");
+        assert!(
+            found[0].guidance.as_deref().is_some_and(
+                |text| text.starts_with("Claude Code is signed in with a Claude subscription")
+            ),
+            "{found:?}"
+        );
+        assert_eq!(found[1].line, "Codex: can't be used (codex.chatgpt)");
+        let log = fs::read_to_string(home.home.join("fake-cli.log")).unwrap();
+        let explicit: Vec<_> = log
+            .lines()
+            .filter(|line| line.ends_with("auth status --json") || line.ends_with("login status"))
+            .collect();
+        assert_eq!(explicit.len(), 2, "{log}");
     }
 
     #[test]

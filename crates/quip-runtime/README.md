@@ -91,7 +91,11 @@ fields. `CheckProvider` runs them in the daemon for `/login`'s Recheck: the
 daemon drops the chat's cached resolutions and Claude Code login answers,
 resolves the provider again from the chat's snapshot and working directory,
 runs the explicit cross-check and the probe on a blocking thread, two checks
-at a time, and returns a `ProviderCheckReport` of labels. A disabled
+at a time, with credential commands on the daemon's own cache, and returns a
+`ProviderCheckReport` of labels. It keeps the cross-check's answer for the
+chat's environment until the next Recheck, and the chat's resolution narrows
+`claude.no_usable_credential` or `codex.needs_codex_login` with it, as
+`quip provider check` narrows them. A disabled
 provider's status code says whether it is off in settings
 (`claude.disabled`, `codex.disabled`) or what `auto` found missing.
 

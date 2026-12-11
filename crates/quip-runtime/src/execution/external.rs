@@ -42,12 +42,15 @@ use quip_external_config::{
     EnvView, Platform, RealFs,
     claude::{
         self as claude_config,
+        auth_status::AuthStatus,
         credentials::{self, Billing as ClaudeBilling, ClaudeConfig, Verdict},
         knobs::{self, CacheTtl, Knobs},
         models::{self, ApiWindow, ResolvedClaudeModel},
         windows::{self, AUTOCOMPACT_BUFFER, ContextDefaultSource},
     },
+    codex::login::LoginState as CodexLoginState,
     command::{CommandCredential, CredentialCache},
+    guidance::CLAUDE_NO_USABLE_CREDENTIAL,
 };
 use quip_models::{
     ModelProvider,
@@ -424,9 +427,33 @@ pub(crate) struct ExternalProviders {
     codex_permits: Mutex<Permits>,
     codex_statics: codex::CodexStatics,
     profile_checks: profile::ProfileChecks,
+    /// What each chat environment's last `/login` Recheck heard from
+    /// `claude auth status --json` and `codex login status`, as labels: a
+    /// chat's resolution narrows `claude.no_usable_credential` and
+    /// `codex.needs_codex_login` with it, as `quip provider check` narrows
+    /// them, until the next Recheck (EP §6.5).
+    logins: Mutex<HashMap<ChatEnvironmentKey, Logins>>,
     /// How many `/login` Rechecks run now.
     checks: Arc<AtomicUsize>,
 }
+
+/// One chat environment's answers from the explicit login cross-checks.
+#[derive(Clone, Default)]
+struct Logins {
+    claude: Option<AuthStatus>,
+    codex: Option<CodexLoginState>,
+}
+
+/// What a Recheck heard from the provider's CLI about its login: `None`
+/// when it heard nothing, so an older answer goes.
+pub(crate) enum LoginAnswer {
+    Claude(Option<AuthStatus>),
+    Codex(Option<CodexLoginState>),
+}
+
+/// The most chat environments whose login answers are kept; past it they
+/// start over.
+const MAX_LOGINS: usize = 64;
 
 /// How many `/login` Rechecks may run at once, daemon-wide: each spawns the
 /// provider's CLI and may run a credential command.
@@ -508,34 +535,59 @@ impl ExternalProviders {
         let state = if settings.enabled == ProviderEnabled::Off {
             claude_off()
         } else {
-            self.endpoint(&config, &view, &dir.path, settings, &mut credentials)
+            let login = lock(&self.logins)
+                .get(&environment.key)
+                .and_then(|logins| logins.claude.clone());
+            self.endpoint(
+                &config,
+                &view,
+                &dir.path,
+                settings,
+                login.as_ref(),
+                &mut credentials,
+            )
         };
         ClaudeResolution::new(state, credentials, settings)
     }
 
     /// The usable endpoint and models, or why there are none. The values a
     /// usable endpoint sends join `credentials`. A profile on disk is
-    /// settled with Claude Code's answer first ([`profile`]).
+    /// settled with Claude Code's answer first ([`profile`]); `login`, the
+    /// chat's last Recheck answer, narrows a reason that no credential was
+    /// found.
     fn endpoint(
         &self,
         config: &ClaudeConfig,
         view: &EnvView,
         config_dir: &std::path::Path,
         settings: &ClaudeProviderSettings,
+        login: Option<&AuthStatus>,
         credentials: &mut Credentials,
     ) -> ClaudeState {
         let mut resolved = credentials::resolve(config, view, &RealFs);
+        let label = quip_external_config::label(config_dir, view);
         if resolved.profile_pending() {
             let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir())
                 .allow_explicit_queries();
             let outcome = self.profile_checks.ask(&spawner, config, view, config_dir);
-            let label = quip_external_config::label(config_dir, view);
             resolved = resolved.settle_profile(&outcome, label.as_str());
         }
         let mut endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
             Verdict::NotConfigured(reason) => {
-                return not_configured(settings, reason.code, &reason.text);
+                let narrowed = login
+                    .filter(|_| reason.code == CLAUDE_NO_USABLE_CREDENTIAL.code)
+                    .and_then(|status| report::narrowed(&reason.text, status, label.as_str()));
+                return match narrowed {
+                    None => not_configured(settings, reason.code, &reason.text),
+                    Some((report::ClaudeVerdict::NotConfigured, reason)) => {
+                        not_configured(settings, reason.code, &reason.text)
+                    }
+                    Some((_, reason)) => ClaudeState::Unavailable {
+                        code: reason.code,
+                        text: reason.text,
+                    },
+                };
             }
             Verdict::Unsupported(reason) | Verdict::Refused(reason) => {
                 return ClaudeState::Unavailable {
@@ -629,6 +681,7 @@ impl ExternalProviders {
         };
         lock(&self.cache).retain(|key, _| kept(key));
         lock(&self.codex_cache).retain(|key, _| kept(key));
+        lock(&self.logins).retain(|key, _| kept(key));
     }
 
     /// A place for one more Recheck, or `None` while [`MAX_CHECKS`] run.
@@ -657,6 +710,24 @@ impl ExternalProviders {
         lock(&self.cache).remove(&environment.key);
         lock(&self.codex_cache).remove(&environment.key);
         self.profile_checks.clear();
+    }
+
+    /// Keeps what a Recheck heard about the provider's login for the chat's
+    /// environment, in place of the last answer, and drops the chat's
+    /// cached resolutions so its next request narrows its reason with it.
+    pub(crate) fn record_login(&self, environment: &ChatEnvironment, answer: LoginAnswer) {
+        let mut logins = lock(&self.logins);
+        if logins.len() >= MAX_LOGINS && !logins.contains_key(&environment.key) {
+            logins.clear();
+        }
+        let entry = logins.entry(environment.key.clone()).or_default();
+        match answer {
+            LoginAnswer::Claude(status) => entry.claude = status,
+            LoginAnswer::Codex(state) => entry.codex = state,
+        }
+        drop(logins);
+        lock(&self.cache).remove(&environment.key);
+        lock(&self.codex_cache).remove(&environment.key);
     }
 
     /// Whether the periodic reap has anything to drop later.

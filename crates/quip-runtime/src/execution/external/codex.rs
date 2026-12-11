@@ -18,6 +18,7 @@ use quip_external_config::{
         catalog::{self, CodexWindow},
         credentials::{self as resolver, CodexConfig, CodexEndpoint, CodexOverrides},
         layers::CodexInput,
+        login::LoginState,
         models::{
             self as codex_models, CodexKnobs, CodexListing, ListedModel, ListingInput,
             PROVIDER_MAX_OUTPUT,
@@ -576,25 +577,43 @@ impl ExternalProviders {
         let state = if settings.enabled == ProviderEnabled::Off {
             codex_off()
         } else {
-            self.codex_endpoint(&config, &view, settings, &mut credentials)
+            let login = lock(&self.logins)
+                .get(&environment.key)
+                .and_then(|logins| logins.codex);
+            let home = quip_external_config::label(&home.path, &view);
+            self.codex_endpoint(
+                &config,
+                &view,
+                settings,
+                login.map(|state| (state, home.as_str())),
+                &mut credentials,
+            )
         };
         CodexResolution::new(state, credentials, settings)
     }
 
+    /// The usable endpoint and models, or why there are none. `login`, the
+    /// chat's last Recheck answer with `CODEX_HOME`'s label, narrows a
+    /// reason that the provider needs the Codex login, as `quip provider
+    /// check codex` narrows it.
     fn codex_endpoint(
         &self,
         config: &CodexConfig,
         view: &EnvView,
         settings: &CodexProviderSettings,
+        login: Option<(LoginState, &str)>,
         credentials: &mut Credentials,
     ) -> CodexState {
-        let resolved = resolver::resolve(
+        let mut resolved = resolver::resolve(
             config,
             view,
             CodexOverrides {
                 credential_env: settings.credential_env.as_deref(),
             },
         );
+        if let Some((state, home)) = login {
+            resolved = resolved.refine(state, home);
+        }
         let mut endpoint = match resolved.verdict {
             resolver::Verdict::Ready(endpoint) => endpoint,
             resolver::Verdict::NotConfigured(reason) => {

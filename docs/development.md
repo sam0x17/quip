@@ -449,9 +449,11 @@ same pinned model in qwen-pi and can reuse it from its original location.
 After the local engine steps, setup lists the external models it found, as
 a chat started in the current directory would find them under `auto`: for
 example "Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings
-env) via llm-gateway.example.com" or "Codex: not configured
-(codex.needs_codex_login)", with the full reason for a configuration Quip
-can't use. In a terminal it asks "Show Claude models in Quip? [Y/n]" and the
+env) via llm-gateway.example.com" or "Codex: can't be used (codex.chatgpt)",
+with the full reason for a configuration Quip can't use. When Quip finds no
+credential it can use, setup asks `claude auth status --json` or `codex
+login status`, as `quip provider check` does, so a claude.ai or ChatGPT
+login is named rather than reported as no credential. In a terminal it asks "Show Claude models in Quip? [Y/n]" and the
 same for Codex. Yes turns `off` into `auto` and keeps `auto` or `on`; no
 turns `auto` or `on` into `off`; any other answer changes nothing. Setup
 never asks for a credential and prints labels only. Without a terminal it
@@ -1978,7 +1980,13 @@ Enter rechecks. The daemon drops the chat's cached resolution, resolves the
 provider again from the chat's environment snapshot and directory, and runs
 `claude --version` and `claude auth status --json`, or `codex --version`,
 `codex debug models --bundled` and `codex login status`, plus the free
-reachability request; the selector then shows the new state. Escape goes
+reachability request, with any credential command run through the
+daemon's credential cache, so the check probes with the value the chat
+sends. The daemon
+keeps the login answer for the chat until its next Recheck: when Quip found
+no credential it can use, the chat's rows, `/model` and a blocked turn then
+give the narrower reason, such as `codex.chatgpt` for a ChatGPT login, and
+the selector shows it. Escape goes
 back to the selector. `/login claude` or `/login codex` opens that panel,
 and any other argument starts the search. Quip never signs in, and the panel
 shows labels, never a credential. An older daemon refuses the check and the

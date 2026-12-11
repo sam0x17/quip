@@ -8,9 +8,9 @@
 //! login status` cross-checks run only through a spawner that allows
 //! explicit queries, and only from these explicit actions (EP §4.1.4).
 
-use super::ChatEnvironment;
 use super::codex_report::{CodexLoginCheck, CodexReport, CodexVerdict};
 use super::report::{ClaudeReport, ClaudeVerdict, LoginCheck};
+use super::{ChatEnvironment, LoginAnswer};
 use crate::settings::ProvidersSettings;
 use quip_external_config::{ProcessSpawner, Spawner};
 use quip_models::wire::anthropic::Reachability;
@@ -548,14 +548,21 @@ impl CodexReport {
 }
 
 /// `/login`'s Recheck for one chat (EP §6.5): the chat's cached resolutions
-/// and Claude Code login answers go, so its next request resolves again,
-/// then the provider resolves with the chat's snapshot and directory, as
-/// `quip provider check` resolves with a shell's, and runs the same checks.
-/// The spawns, the credential commands and the reachability request run on
-/// a blocking thread, never on a runtime worker. A credential command runs
-/// through the daemon's cache, so the probe sends what the chat's next
-/// request sends, and a fresh value is not run again. A provider that is
-/// off is checked anyway, as `quip provider check <name>` checks it.
+/// and Claude Code login answers go, then the provider resolves with the
+/// chat's snapshot and directory, as `quip provider check` resolves with a
+/// shell's, and runs the same checks. The spawns, the credential commands
+/// and the reachability request run on a blocking thread, never on a
+/// runtime worker; a credential command runs through the daemon's cache, so
+/// the probe sends what the chat's next request sends.
+///
+/// What `claude auth status --json` or `codex login status` answered is
+/// kept for the chat's environment until its next Recheck, and the chat's
+/// next resolution narrows its reason with it, so `/login`'s rows, `/model`
+/// and a blocked turn give the reason the check found.
+///
+/// A provider that is off is checked too, as `quip provider check <name>`
+/// checks it: this request is explicit, and `/login` sends it for an off
+/// provider only when the user presses Enter in its panel.
 pub(crate) async fn recheck(
     providers: Arc<super::ExternalProviders>,
     environment: &ChatEnvironment,
@@ -577,18 +584,20 @@ pub(crate) async fn recheck(
                     let mut report =
                         ClaudeReport::resolve_sharing(env, &cwd, &settings, &spawner, commands);
                     let (checks, _) = claude_checks(&mut report, &spawner, Mode::Check).await;
-                    (report.provenance(), checks)
+                    let login = LoginAnswer::Claude(report.login().cloned());
+                    (report.provenance(), checks, Some(login))
                 }
                 ExternalProviderId::Codex => {
                     let mut report =
                         CodexReport::resolve_sharing(env, &cwd, &settings, &spawner, commands);
                     let (checks, _) = codex_checks(&mut report, &spawner, Mode::Check).await;
-                    (report.provenance(), checks)
+                    let login = LoginAnswer::Codex(report.login());
+                    (report.provenance(), checks, Some(login))
                 }
             }
         })
     };
-    let (provenance, checks) = match tokio::task::spawn_blocking(run).await {
+    let (provenance, checks, login) = match tokio::task::spawn_blocking(run).await {
         Ok(found) => found,
         Err(_) => (
             Vec::new(),
@@ -600,8 +609,12 @@ pub(crate) async fn recheck(
                 level: Level::Failed,
                 detail: "the check stopped before it finished".into(),
             }],
+            None,
         ),
     };
+    if let Some(login) = login {
+        providers.record_login(environment, login);
+    }
     // A request that resolved while the checks ran may hold an answer from
     // before them, so the chat's next request resolves again.
     providers.forget_environment(environment);

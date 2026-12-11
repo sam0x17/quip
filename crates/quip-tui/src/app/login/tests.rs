@@ -227,10 +227,11 @@ fn suffixes_follow_how_each_provider_is_configured_and_tags_only_differing_types
         [" → Claude ✓ configured", "   Codex • off in settings"]
     );
 
+    // Nothing to describe counts as the kind Quip can use.
     let codex_auto = status(
         ExternalProviderId::Codex,
         ProviderState::Disabled,
-        "codex.needs_codex_login",
+        "codex.home_missing",
         "",
         Vec::new(),
     );
@@ -276,10 +277,28 @@ fn suffixes_follow_how_each_provider_is_configured_and_tags_only_differing_types
             "   Codex [API key] • not configured",
         ]
     );
-    with_providers(&mut app, vec![settings_token, local]);
+    with_providers(&mut app, vec![settings_token.clone(), local]);
     assert_eq!(
         dialog(&app)[6..8],
         [" → Claude ✓ configured", "   Codex ✓ configured"]
+    );
+
+    // A provider that needs Codex's own login, as the daemon lists a
+    // ChatGPT login before a Recheck narrows it, is a subscription.
+    let codex_login = status(
+        ExternalProviderId::Codex,
+        ProviderState::Disabled,
+        "codex.needs_codex_login",
+        "",
+        Vec::new(),
+    );
+    with_providers(&mut app, vec![settings_token, codex_login]);
+    assert_eq!(
+        dialog(&app)[6..8],
+        [
+            " → Claude [API key] ✓ configured",
+            "   Codex [subscription] • not configured",
+        ]
     );
 }
 
