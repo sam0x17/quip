@@ -3824,6 +3824,7 @@ async fn a_refused_reload_fails_without_a_retry_or_an_extension_restart() {
         let (_directory, paths, listener) = fixture();
         let (session, _branch) = session();
         let id = session.id;
+        let (watched, watch) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
@@ -3837,7 +3838,16 @@ async fn a_refused_reload_fails_without_a_retry_or_an_extension_restart() {
                 }),
             )
             .await;
-            // Nothing else is asked.
+            // Restarting the extensions lists their commands on a connection of its own, and a
+            // retry after a lost connection would open one too: nothing connects again.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "a refused reload connected again"
+            );
+            let _ = watched.send(());
+            // Nothing else is asked on the worker's connection either.
             let mut line = String::new();
             assert_eq!(stream.read_line(&mut line).await.unwrap(), 0, "{line}");
         });
@@ -3858,6 +3868,9 @@ async fn a_refused_reload_fails_without_a_retry_or_an_extension_restart() {
             rx.recv().await,
             Some(Update::Reloaded { session_id, result: Err(_) }) if session_id == other
         ));
+        // The worker, whose drop would stop an extension listing, lives until the server has
+        // watched for a connection.
+        let _ = watch.await;
         drop(worker);
         server.await.unwrap();
         assert!(rx.try_recv().is_err());
