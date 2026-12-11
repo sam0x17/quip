@@ -303,22 +303,24 @@ let selected = catalog.load("fix-slop", Invocation::Model)?;
 
 Additional directories have precedence in their configured order, followed by
 the user roots (`<config>/skills`, `<pi agent>/skills`, `~/.agents/skills`),
-Codex, Claude, Claude plugins, and last the project roots (`<cwd>/.quip/skills`,
-`<cwd>/.pi/skills`, and `.agents/skills` in the working directory and each
-ancestor up to the Git root). `SkillSettings::user` and `project` turn those
-roots off. User and project roots use Pi's collection rules: Markdown files
-directly in a `skills` root, or below an `.agents/skills` root, are skills when
-they have a description. A skill without a `name` takes the name of the
-directory discovery found it in, before symlinks are resolved, in every root;
-only hidden entries and `node_modules` are skipped;
-and `.gitignore`, `.ignore` and `.fdignore` apply as Pi applies them. Project
-roots stop at a quarter of each traversal limit. Duplicate names keep the
-earlier source;
-canonical inode identity deduplicates symlinks and hard links. Directory entries
-are sorted, hidden directories are skipped except `.system`, and traversal has
-depth, entry, directory, path-byte, skill-count, and index-byte limits. A skill
-directory stops traversal below that directory. Limits and malformed metadata
-produce bounded diagnostics rather than an unbounded scan.
+Codex, Claude, Claude plugins, and last the project roots
+(`<cwd>/.quip/skills`, `<cwd>/.pi/skills`, and `.agents/skills` in the working
+directory and each ancestor up to the Git root). `SkillSettings::user` and
+`project` turn those roots off. User and project roots use Pi's collection
+rules: Markdown files directly in a `skills` root, or below an `.agents/skills`
+root, are skills when they have a description; only hidden entries and
+`node_modules` are skipped; `.gitignore`, `.ignore` and `.fdignore` apply as Pi
+applies them, parent directories first; and directories and ignore files that
+cannot be read and symlinks that cannot be followed are passed over without a
+diagnostic. Project roots stop at a quarter of each traversal limit, and the
+skill limits count only skills that load. In every root, a skill without a
+`name` takes the name of the directory discovery found it in, before symlinks
+are resolved. Duplicate names keep the earlier source; canonical inode identity
+deduplicates symlinks and hard links. Directory entries are sorted, hidden
+directories are skipped except `.system`, and traversal has depth, entry,
+directory, path-byte, skill-count, and index-byte limits. A skill directory
+stops traversal below that directory. Limits and malformed metadata produce
+bounded diagnostics rather than an unbounded scan.
 
 Plugin discovery uses `plugins/installed_plugins.json` under the supplied Claude
 directory, with `settings.json` enable flags. Only `user` records qualify. An
