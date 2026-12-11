@@ -5515,6 +5515,28 @@ a custom theme of either name and a theme with no file in either directory are
 not watched. `/reload` reads every theme file again and lists the problems it
 finds under `[Theme conflicts]`.
 
+`quip theme check [PATH...]` loads theme files by the same rules, without a
+terminal or a daemon: the saved `theme_paths`, the two `themes` directories,
+then each `PATH`, a file or a directory of `.json` files, as a `--theme` path
+loads, unless an earlier source loads that file already. A relative `PATH`
+starts at the working directory. For each theme that loads from a `PATH`, it
+prints a line such as
+`Theme "ocean" (dark): auto (user) ~/.quip/themes/ocean.json`, with the
+theme's declared or detected appearance, and a note under it when the theme
+watch would not read that file, so that edits show only at `/reload`. Then
+comes the `[Theme conflicts]` section the terminal would show for those
+files, drawn by the same code without colors or wrapping, so its lines,
+labels and shortened paths match the terminal's and control characters are
+removed, and last a count of the problems. A problem is a file that does not
+load, a name another file also defines (the whole collision is listed), a
+`PATH` that holds no theme file, a theme named `system`, which the terminal
+ignores without a note, or settings that cannot be read, reported first as
+`settings.toml error: <reason>` while the themes still load without
+`theme_paths`. Without a `PATH` it checks every theme file the terminal
+loads, and the saved theme setting too, printing the reference agent's
+`Error: Failed to load theme "<name>": <reason>` for each name in it that
+does not load. It exits 0 without problems and 1 with any.
+
 ### Print, piped input, and JSONL
 
 Print mode waits for its requested turn and writes only its final assistant text

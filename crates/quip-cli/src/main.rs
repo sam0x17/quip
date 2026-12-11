@@ -40,6 +40,7 @@ mod settings_cli;
 mod settings_tui;
 mod setup_cli;
 mod source_update;
+mod theme_cli;
 mod update_cli;
 
 use chat_flags::ChatFlags;
@@ -282,6 +283,11 @@ enum Action {
         #[arg(long)]
         probe: bool,
     },
+    /// Check theme files for the terminal.
+    Theme {
+        #[command(subcommand)]
+        command: theme_cli::ThemeAction,
+    },
     /// Manage persistent sessions.
     Session {
         #[command(subcommand)]
@@ -505,7 +511,7 @@ fn terminal_safe(text: &str) -> String {
 fn main() {
     install_tls_provider();
     if let Err(error) = launch() {
-        if error.is::<doctor_cli::ChecksFailed>() {
+        if error.is::<doctor_cli::ChecksFailed>() || error.is::<theme_cli::ProblemsFound>() {
             std::process::exit(1);
         }
         // Argument diagnostics are printed as they are, without the `quip:` prefix.
@@ -714,6 +720,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Agents(options) => agent_cli::run(paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command).await?,
         Action::Env { command } => env_cli::run(&paths, command).await?,
+        Action::Theme { command } => theme_cli::run(&paths, command)?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
@@ -798,6 +805,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Agents(_)
                 | Action::Migration { .. }
                 | Action::Env { .. }
+                | Action::Theme { .. }
                 | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate
