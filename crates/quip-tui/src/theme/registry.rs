@@ -191,6 +191,18 @@ impl Registry {
     }
 }
 
+/// What a directory scan reports under `[Theme conflicts]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// Nothing, as Pi's resource discovery reports nothing for a `theme_paths` directory.
+    Nothing,
+    /// Only Quip's file cap. Pi's discovery of its theme directory ignores read errors, such as
+    /// a `themes` that is a file or cannot be read.
+    Cap,
+    /// Read errors and the cap, as Pi's `loadThemesFromDir` reports a `--theme` directory.
+    All,
+}
+
 /// A path to load, in precedence order.
 struct Candidate {
     path: PathBuf,
@@ -257,12 +269,12 @@ impl Loader {
 
     /// The `.json` regular files of a directory, symlinks followed, sorted by name, at most
     /// [`MAX_DIRECTORY_FILES`]. `skip_dot` leaves out names starting with `.`, as Pi's resource
-    /// discovery does. A read error is reported when `report` is set, as Pi reports it.
-    fn directory(&mut self, dir: &Path, skip_dot: bool, report: bool) -> Vec<PathBuf> {
+    /// discovery does.
+    fn directory(&mut self, dir: &Path, skip_dot: bool, report: Report) -> Vec<PathBuf> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) => {
-                if report && error.kind() != std::io::ErrorKind::NotFound {
+                if report == Report::All && error.kind() != std::io::ErrorKind::NotFound {
                     self.warnings.push(Warning {
                         path: dir.to_owned(),
                         message: error.to_string(),
@@ -287,7 +299,7 @@ impl Loader {
                 continue;
             }
             if files.len() == MAX_DIRECTORY_FILES {
-                if report {
+                if report != Report::Nothing {
                     self.warnings.push(Warning {
                         path: dir.to_owned(),
                         message: DIRECTORY_FULL.into(),
@@ -323,7 +335,7 @@ pub(crate) fn build(sources: &Sources) -> Registry {
                 continue;
             };
             if metadata.is_dir() {
-                for path in loader.directory(&path, true, false) {
+                for path in loader.directory(&path, true, Report::Nothing) {
                     candidates.push(candidate(path, LABEL_SETTINGS, false));
                 }
             } else if metadata.is_file() {
@@ -331,7 +343,7 @@ pub(crate) fn build(sources: &Sources) -> Registry {
             }
         }
         for dir in &theme_dirs {
-            for path in loader.directory(dir, true, true) {
+            for path in loader.directory(dir, true, Report::Cap) {
                 candidates.push(candidate(path, LABEL_DIRECTORY, false));
             }
         }
@@ -383,7 +395,7 @@ pub(crate) fn build(sources: &Sources) -> Registry {
                 message: MISSING_PATH.into(),
             }),
             Ok(metadata) if metadata.is_dir() => {
-                for file in loader.directory(&path, false, true) {
+                for file in loader.directory(&path, false, Report::All) {
                     load(&mut loader, file, label);
                 }
             }
@@ -431,7 +443,7 @@ pub(crate) fn build(sources: &Sources) -> Registry {
     // even under `--no-themes`, and a broken one fails with its name as the label.
     let mut named = Vec::new();
     for dir in &theme_dirs {
-        for path in loader.directory(dir, false, false) {
+        for path in loader.directory(dir, false, Report::Nothing) {
             let Some(stem) = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -817,6 +829,35 @@ mod tests {
     }
 
     #[test]
+    fn theme_directories_that_cannot_be_read_are_silent_but_theme_flag_directories_report() {
+        let mut fixture = Fixture::new();
+        // A `themes` that is a file, as Pi's discovery ignores it.
+        fs::remove_dir(fixture.path("config/themes")).unwrap();
+        fixture.write("config/themes", "not a directory");
+        let registry = fixture.build();
+        assert!(!registry.has_diagnostics(), "{:?}", registry.warnings());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = fixture.path("pi/themes");
+            fixture.write("pi/themes/a.json", &theme("a"));
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            // A user who can read it anyway, such as root, has nothing to report.
+            if fs::read_dir(&locked).is_err() {
+                assert!(!fixture.build().has_diagnostics());
+                fixture.cli = vec![locked.clone()];
+                let registry = fixture.build();
+                let [warning] = registry.warnings() else {
+                    panic!("{:?}", registry.warnings());
+                };
+                assert_eq!(warning.path, locked);
+                assert!(warning.message.contains("ermission denied"), "{warning:?}");
+            }
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
     fn a_directory_loads_at_most_256_theme_files() {
         let mut fixture = Fixture::new();
         for index in 0..=MAX_DIRECTORY_FILES {
@@ -840,6 +881,24 @@ mod tests {
             registry.warnings(),
             [Warning {
                 path: fixture.path("home/many"),
+                message: DIRECTORY_FULL.into(),
+            }]
+        );
+        // A theme directory reports it too.
+        fixture.cli.clear();
+        for index in 0..=MAX_DIRECTORY_FILES {
+            fs::rename(
+                fixture.path(&format!("home/many/{index:03}.json")),
+                fixture.path(&format!("config/themes/{index:03}.json")),
+            )
+            .unwrap();
+        }
+        let registry = fixture.build();
+        assert_eq!(registry.themes().len(), MAX_DIRECTORY_FILES);
+        assert_eq!(
+            registry.warnings(),
+            [Warning {
+                path: fixture.path("config/themes"),
                 message: DIRECTORY_FULL.into(),
             }]
         );
