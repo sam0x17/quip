@@ -19,6 +19,7 @@ use quip_types::ExternalProviderId;
 /// The reasons an explicit login cross-check narrows (EP §4.7, §4.3.4).
 const CLAUDE_NO_USABLE_CREDENTIAL: &str = "claude.no_usable_credential";
 const CODEX_NEEDS_CODEX_LOGIN: &str = "codex.needs_codex_login";
+const CODEX_PIPE_DAEMON_NOT_RUNNING: &str = "codex.pipe_daemon_not_running";
 use std::{
     io::{self, BufRead, Write},
     path::Path,
@@ -72,7 +73,14 @@ pub(super) fn survey(env: &EnvView, cwd: &Path, saved: &ProvidersSettings) -> [F
         ),
         _ => not_configured(ExternalProviderId::Claude, claude.code),
     };
+    let piped = codex.pipe.as_ref().and_then(|pipe| pipe.login.clone());
     let codex = match (codex.verdict, &codex.endpoint) {
+        // Codex's own login, through the Codex pipe (CP §3.1).
+        (CodexVerdict::Ready, _) if piped.is_some() => Found {
+            provider: ExternalProviderId::Codex,
+            line: format!("Codex: ready, {} via Codex pipe", piped.unwrap_or_default()),
+            guidance: None,
+        },
         (CodexVerdict::Ready, Some(endpoint)) => Found {
             provider: ExternalProviderId::Codex,
             line: format!(
@@ -87,6 +95,13 @@ pub(super) fn survey(env: &EnvView, cwd: &Path, saved: &ProvidersSettings) -> [F
             codex.code,
             codex.guidance.clone(),
         ),
+        // The login the pipe would use, waiting on Codex's daemon.
+        (CodexVerdict::NotConfigured, _) if codex.code == Some(CODEX_PIPE_DAEMON_NOT_RUNNING) => {
+            Found {
+                guidance: codex.guidance.clone(),
+                ..not_configured(ExternalProviderId::Codex, codex.code)
+            }
+        }
         _ => not_configured(ExternalProviderId::Codex, codex.code),
     };
     [claude, codex]
@@ -417,7 +432,19 @@ mod tests {
             ),
             "{found:?}"
         );
-        assert_eq!(found[1].line, "Codex: can't be used (codex.chatgpt)");
+        // A ChatGPT login goes through the Codex pipe, which waits on
+        // Codex's daemon here.
+        assert_eq!(
+            found[1].line,
+            "Codex: not configured (codex.pipe_daemon_not_running)"
+        );
+        assert!(
+            found[1]
+                .guidance
+                .as_deref()
+                .is_some_and(|text| text.contains("codex app-server daemon start")),
+            "{found:?}"
+        );
         let log = fs::read_to_string(home.home.join("fake-cli.log")).unwrap();
         let explicit: Vec<_> = log
             .lines()
