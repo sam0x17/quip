@@ -27,8 +27,8 @@ pub(super) enum Cause {
     Mouse,
     Paste,
     /// A new terminal size, the first frame, and the frame after the
-    /// terminal is taken back from a suspended job or an external editor:
-    /// each paints the whole screen.
+    /// terminal is taken back from a suspended job or an external editor,
+    /// or a layout switch: each paints the whole screen.
     Resize,
     /// The network worker's updates, and completions that arrive later.
     Update,
@@ -114,8 +114,8 @@ impl Frames {
     }
 
     /// The terminal was taken back from a suspended job or an external
-    /// editor: the next frame paints the whole screen, as a `resize`
-    /// received now, whatever was due before.
+    /// editor, or switched layout: the next frame paints the whole screen,
+    /// as a `resize` received now, whatever was due before.
     pub(super) fn resumed(&mut self) {
         if self.trace.is_some() {
             self.received = None;

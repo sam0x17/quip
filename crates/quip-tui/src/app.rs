@@ -345,7 +345,10 @@ pub(crate) async fn run(
             dirty = true;
             frames.resumed();
         }
-        dirty |= app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)?;
+        if app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)? {
+            dirty = true;
+            frames.resumed();
+        }
     }
     app.finish_preference_writes(&actions).await;
     let size = terminal.terminal.size()?;
