@@ -9,6 +9,8 @@ mod read;
 mod session;
 mod transfers;
 
+pub(crate) use jobs::Jobs;
+
 use super::{
     Shared,
     output::Mark,
@@ -98,7 +100,7 @@ pub(crate) fn lane(command: &str) -> Option<Lane> {
         | "cycle_thinking_level"
         | "set_context_tokens" => Lane::Mutation,
         "export_html" | "export_jsonl" => Lane::Job,
-        "bash" => Lane::Background,
+        "compact" | "bash" => Lane::Background,
         _ => return None,
     })
 }
@@ -144,6 +146,7 @@ pub(crate) async fn run(
                 .await
                 .map(Answer::from);
         }
+        "compact" => return jobs::compact(shared, ticket, slot, record).await,
         "bash" => return jobs::bash(shared, request, slot, record).await,
         _ => read(shared, command, record).await?,
     };

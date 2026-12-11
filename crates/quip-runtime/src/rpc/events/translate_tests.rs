@@ -834,6 +834,122 @@ fn a_compaction_preview_starts_compaction_and_its_checkpoint_ends_it() {
     );
 }
 
+fn checkpoint(summary: &str) -> NodePayload {
+    NodePayload::Compaction {
+        summary: summary.into(),
+        first_kept: None,
+        source_revision: 0,
+        system_checkpoint: SystemPatch {
+            sections: Vec::new(),
+            text: None,
+            tools_added: Vec::new(),
+            tools_removed: Vec::new(),
+        },
+        controller_notes: None,
+    }
+}
+
+impl Chat {
+    /// Appends the node `id` with `payload` to `branch_id`.
+    fn node_at(&mut self, id: NodeId, branch_id: BranchId, payload: NodePayload) -> Vec<Value> {
+        let node = ConversationNode {
+            id,
+            session_id: self.session.id,
+            branch_id,
+            parent: None,
+            payload,
+            created_at: self.at + 5,
+        };
+        self.event(Event::NodeAppended {
+            node,
+            context_revision: 0,
+        })
+    }
+}
+
+#[test]
+fn a_compaction_this_process_started_is_manual_from_start_to_checkpoint() {
+    let mut chat = Chat::new();
+    let node = NodeId::new();
+    assert_eq!(
+        records(chat.translator.manual(Manual::Started(node))),
+        [json!({"type": "compaction_start", "reason": "manual"})]
+    );
+    // Another chat's checkpoint, or an earlier one, ends nothing.
+    let other = chat.node(checkpoint("older"));
+    assert_eq!(other[1]["reason"], "threshold", "{other:?}");
+    let branch_id = chat.session.active_branch;
+    let ended = chat.node_at(node, branch_id, checkpoint("the story so far"));
+    assert_eq!(
+        ended,
+        [json!({
+            "type": "compaction_end", "seq": chat.seq, "reason": "manual",
+            "result": {"summary": "the story so far", "firstKeptEntryId": node.to_string()},
+            "aborted": false, "willRetry": false,
+        })],
+        "the start was written when the job started"
+    );
+    // The job's end after its checkpoint writes nothing more.
+    let late = Manual::Ended {
+        node,
+        aborted: true,
+        error: None,
+    };
+    assert!(chat.translator.manual(late).is_empty());
+}
+
+#[test]
+fn a_manual_compaction_that_ends_without_a_checkpoint_says_why() {
+    let mut chat = Chat::new();
+    let cancelled = NodeId::new();
+    chat.translator.manual(Manual::Started(cancelled));
+    // A rewound stream still follows the job.
+    chat.translator.detach();
+    let aborted = Manual::Ended {
+        node: cancelled,
+        aborted: true,
+        error: Some("ignored".into()),
+    };
+    assert_eq!(
+        records(chat.translator.manual(aborted)),
+        [
+            json!({"type": "compaction_end", "reason": "manual", "aborted": true, "willRetry": false})
+        ]
+    );
+    let failed = NodeId::new();
+    let mut manual = ManualCompaction::default();
+    assert_eq!(manual.change(Manual::Started(failed)).len(), 1);
+    // A translator made after the job started follows it.
+    chat.translator.adopt(manual);
+    let error = Manual::Ended {
+        node: failed,
+        aborted: false,
+        error: Some("Nothing to compact (session too small)".into()),
+    };
+    assert_eq!(
+        records(chat.translator.manual(error)),
+        [json!({
+            "type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false,
+            "errorMessage": "Compaction failed: Nothing to compact (session too small)",
+        })]
+    );
+}
+
+#[test]
+fn a_manual_checkpoint_on_another_branch_still_ends_the_job() {
+    let mut chat = Chat::new();
+    let node = NodeId::new();
+    chat.translator.manual(Manual::Started(node));
+    let ended = chat.node_at(node, BranchId::new(), checkpoint("elsewhere"));
+    assert_eq!(kinds(&ended), ["compaction_end"]);
+    assert_eq!(ended[0]["reason"], "manual");
+    // Other branches' nodes still write nothing.
+    assert!(
+        chat.node_at(NodeId::new(), BranchId::new(), checkpoint("x"))
+            .is_empty()
+    );
+}
+
 #[test]
 fn chat_changes_write_their_records() {
     let mut chat = Chat::new();

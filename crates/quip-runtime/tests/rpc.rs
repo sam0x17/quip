@@ -2,8 +2,8 @@
 
 //! The session RPC against a daemon in this process: startup, `rpc_ready`,
 //! the read commands, `hello`, `ping`, `cancel`, the ephemeral anchor, the
-//! event stream, and the commands that bind, rename, delete and export
-//! chats or change their models.
+//! event stream, the commands that bind, rename, delete and export chats or
+//! change their models, and `compact`.
 //! The host's stdin and stdout are in-memory pipes; the model endpoint is a
 //! local fake.
 
@@ -36,6 +36,8 @@ use tokio::{
 mod ephemeral;
 #[path = "rpc/events.rs"]
 mod events;
+#[path = "rpc/jobs.rs"]
+mod jobs;
 #[path = "rpc/reads.rs"]
 mod reads;
 #[path = "rpc/sessions.rs"]

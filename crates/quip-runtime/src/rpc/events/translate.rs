@@ -19,6 +19,11 @@
 //! preview. The reply's journal node then writes each block's end with its
 //! stored content and `message_end`; a stream it finished takes no more
 //! previews. Records that come from a journal event carry its `seq`.
+//!
+//! A compaction this process started writes `compaction_start` and
+//! `compaction_end` with reason `manual`: the start when the job starts,
+//! the end with its checkpoint node, or when the job ends without one.
+//! Other checkpoints write reason `threshold`.
 
 use crate::rpc::{
     hydrate::{Binding, Hydrated},
@@ -26,7 +31,7 @@ use crate::rpc::{
 };
 use quip_types::{
     BranchId, ChatModel, ContentBlock, ConversationNode, DisplayProfile, Event, EventSequence,
-    GoalId, GoalSlot, GoalStatusKind, JournalEvent, Message, ModelRetryStatus, NodePayload,
+    GoalId, GoalSlot, GoalStatusKind, JournalEvent, Message, ModelRetryStatus, NodeId, NodePayload,
     PiThinkingLevel, QueuedInputKind, Role, Run, RunId, RunState, SessionId, TimestampMs,
     ToolInvocation, ToolState, TurnPhase, TurnPreview,
     rpc::{RPC_AGENT_END_MESSAGES_BYTES, Resync, ResyncReason, RpcEvent},
@@ -54,6 +59,70 @@ pub(crate) struct Out {
     /// The journal event it comes from; `None` for a record from a preview.
     pub seq: Option<EventSequence>,
     pub record: Value,
+}
+
+/// A change in a compaction this process runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Manual {
+    /// The job started; its checkpoint will be the node `NodeId`.
+    Started(NodeId),
+    /// The job ended without a checkpoint: cancelled when `aborted`, else
+    /// failed with `error`.
+    Ended {
+        node: NodeId,
+        aborted: bool,
+        error: Option<String>,
+    },
+}
+
+/// The compaction this process started whose end is not written yet.
+#[derive(Default)]
+pub(crate) struct ManualCompaction {
+    node: Option<NodeId>,
+}
+
+impl ManualCompaction {
+    /// The records a change writes: `compaction_start` when the job starts,
+    /// and `compaction_end` when the job it follows ends without a
+    /// checkpoint.
+    pub fn change(&mut self, change: Manual) -> Vec<Out> {
+        let record = |fields: Value| Out {
+            family: Family::Session,
+            seq: None,
+            record: fields,
+        };
+        match change {
+            Manual::Started(node) => {
+                self.node = Some(node);
+                vec![record(
+                    json!({"type": "compaction_start", "reason": "manual"}),
+                )]
+            }
+            Manual::Ended {
+                node,
+                aborted,
+                error,
+            } if self.node == Some(node) => {
+                self.node = None;
+                let mut end = json!({
+                    "type": "compaction_end",
+                    "reason": "manual",
+                    "aborted": aborted,
+                    "willRetry": false,
+                });
+                if let Some(error) = error.filter(|_| !aborted) {
+                    end["errorMessage"] = format!("Compaction failed: {error}").into();
+                }
+                vec![record(end)]
+            }
+            Manual::Ended { .. } => Vec::new(),
+        }
+    }
+
+    /// Whether `node` is the job's checkpoint.
+    fn ends_with(&self, node: NodeId) -> bool {
+        self.node == Some(node)
+    }
 }
 
 struct RunTrack {
@@ -136,6 +205,8 @@ pub(crate) struct Translator {
     goal_continues: bool,
     /// A `compaction_start` was written without `compaction_end`.
     compacting: bool,
+    /// The compaction this process started.
+    manual: ManualCompaction,
     /// A new stream may begin: something the executor answers was appended
     /// since the last reply. A preview of an unknown stream that arrives
     /// otherwise is a late preview of a reply already shown.
@@ -225,6 +296,7 @@ impl Translator {
             goal: None,
             goal_continues: goal.is_some_and(|goal| goal_goes_on(goal.status)),
             compacting: false,
+            manual: ManualCompaction::default(),
             expect_stream: false,
             finished: VecDeque::new(),
             out: Vec::new(),
@@ -245,8 +317,20 @@ impl Translator {
         (translator, out)
     }
 
+    /// Follows the compaction this process started before the translator
+    /// was made.
+    pub fn adopt(&mut self, manual: ManualCompaction) {
+        self.manual = manual;
+    }
+
+    /// Follows a change in a compaction this process runs.
+    pub fn manual(&mut self, change: Manual) -> Vec<Out> {
+        self.manual.change(change)
+    }
+
     /// Forgets the runs it followed, as after the stream rewinds: session
-    /// events resume at the next run that starts.
+    /// events resume at the next run that starts. A compaction this process
+    /// runs is still followed.
     pub fn detach(&mut self) {
         self.run = None;
         self.agent = None;
@@ -283,7 +367,9 @@ impl Translator {
         let bodies = Bodies::inline(bodies);
         match &event.event {
             Event::RunChanged(run) if run.session_id == self.session_id => self.run_changed(run),
-            Event::NodeAppended { node, .. } if node.branch_id == self.branch_id => {
+            Event::NodeAppended { node, .. }
+                if node.branch_id == self.branch_id || self.manual.ends_with(node.id) =>
+            {
                 self.node(node, &bodies);
             }
             Event::ToolChanged(tool) => self.tool(tool, event.recorded_at, &bodies),
@@ -719,16 +805,23 @@ impl Translator {
                 ..
             } => {
                 self.expect_stream = true;
-                if !self.compacting {
-                    self.session("compaction_start", json!({"reason": "threshold"}));
-                }
-                self.compacting = false;
+                // The job's start was written when it started.
+                let reason = if self.manual.ends_with(node.id) {
+                    self.manual.node = None;
+                    "manual"
+                } else {
+                    if !self.compacting {
+                        self.session("compaction_start", json!({"reason": "threshold"}));
+                    }
+                    self.compacting = false;
+                    "threshold"
+                };
                 // A compaction that keeps nothing names itself, as entries do.
                 let first_kept = first_kept.unwrap_or(node.id).to_string();
                 self.session(
                     "compaction_end",
                     json!({
-                        "reason": "threshold",
+                        "reason": reason,
                         "result": {"summary": summary, "firstKeptEntryId": first_kept},
                         "aborted": false,
                         "willRetry": false,

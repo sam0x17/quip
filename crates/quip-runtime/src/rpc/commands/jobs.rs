@@ -1,11 +1,13 @@
-//! The jobs the daemon runs for a command: `bash` and `abort_bash`.
+//! The jobs the daemon runs for a command: `compact`, `bash` and
+//! `abort_bash`.
 //!
-//! `bash` starts in the order of the changes, then gives up its place and
-//! follows the shell on general connections every 100 ms until it ends.
-//! Once started, `cancel` asks the daemon to stop the shell, and the
-//! command succeeds with `cancelled: true` when the shell has ended. A
-//! command dropped without `cancel`, as when the host leaves, leaves the
-//! shell running.
+//! `compact` and `bash` start in the order of the changes, then give up
+//! their place and follow the job on general connections until it ends:
+//! a compaction every 250 ms, a shell every 100 ms. Once started, `cancel`
+//! asks the daemon to stop the job, and the command answers when the job
+//! has ended: `compact` fails `cancelled`, while `bash` succeeds with
+//! `cancelled: true`. A command dropped without `cancel`, as when the host
+//! leaves, leaves the job running.
 //!
 //! `bash` writes the shell's output as `bash_execution_update {id, delta}`
 //! records, taken exactly from the running output's byte offsets. Output
@@ -18,21 +20,28 @@
 use super::{Answer, Data, Outcome, Request, fields};
 use crate::rpc::{
     Shared,
-    events::{Delta, delta},
+    events::{Delta, Manual, delta},
+    hydrate::chat,
     output::Mark,
     pool::Pool,
-    requests::Slot,
+    requests::{Slot, Ticket},
     unexpected,
 };
 use quip_types::{
-    BlobRef, ClientAction, CommandId, MAX_BLOB_CHUNK_BYTES, ServerResult, UserShellAction,
-    UserShellRecord, UserShellRequest, UserShellScope, UserShellStatus,
+    BlobRef, ClientAction, CommandId, CompactionAction, CompactionRequest, CompactionStatus,
+    MAX_BLOB_CHUNK_BYTES, MAX_COMPACTION_INSTRUCTIONS_BYTES, NodeId, NodePayload, ServerResult,
+    SessionId, UserShellAction, UserShellRecord, UserShellRequest, UserShellScope, UserShellStatus,
     rpc::{RpcBlobRef, RpcError, RpcErrorCode},
 };
 use serde::Deserialize;
-use serde_json::{Map, Value};
-use std::{sync::Arc, time::Duration};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+const COMPACTION_POLL: Duration = Duration::from_millis(250);
 const SHELL_POLL: Duration = Duration::from_millis(100);
 /// The first wait before a request the daemon did not answer is sent again,
 /// doubled after each failure.
@@ -40,6 +49,52 @@ const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LAST_RETRY: Duration = Duration::from_secs(2);
 /// Sends of a job's start, which holds up the changes read after it.
 const START_ATTEMPTS: usize = 5;
+
+/// The compactions this process runs, which `get_state` reports.
+#[derive(Default)]
+pub(crate) struct Jobs {
+    compactions: Mutex<HashMap<CommandId, SessionId>>,
+}
+
+impl Jobs {
+    /// Whether this process runs a compaction of the chat.
+    pub fn compacting(&self, session_id: SessionId) -> bool {
+        self.compactions
+            .lock()
+            .expect("job lock")
+            .values()
+            .any(|session| *session == session_id)
+    }
+}
+
+/// A compaction in [`Jobs`], removed when dropped.
+struct Running<'a> {
+    jobs: &'a Jobs,
+    id: CommandId,
+}
+
+impl<'a> Running<'a> {
+    fn new(jobs: &'a Jobs, request: &CompactionRequest) -> Self {
+        jobs.compactions
+            .lock()
+            .expect("job lock")
+            .insert(request.id, request.session_id);
+        Self {
+            jobs,
+            id: request.id,
+        }
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.jobs
+            .compactions
+            .lock()
+            .expect("job lock")
+            .remove(&self.id);
+    }
+}
 
 /// Whether a request may pass when sent again: the connection broke or the
 /// daemon did not answer in time.
@@ -94,6 +149,179 @@ async fn head(pool: &Arc<Pool>) -> Option<Mark> {
             Some(Mark::new(pool.binding.generation, wait.session_head))
         }
         _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Compact {
+    #[serde(default)]
+    custom_instructions: Option<String>,
+}
+
+/// `compact`: summarizes the chat's older context into a checkpoint, as
+/// `/compact` does, and answers with the summary once the job ends.
+pub(super) async fn compact(
+    shared: &Arc<Shared>,
+    ticket: &Ticket,
+    slot: &mut Slot,
+    record: Value,
+) -> Result<Answer, RpcError> {
+    let Compact {
+        custom_instructions,
+    } = fields("compact", record)?;
+    let instructions = custom_instructions.filter(|text| !text.is_empty());
+    if instructions
+        .as_ref()
+        .is_some_and(|text| text.len() > MAX_COMPACTION_INSTRUCTIONS_BYTES || text.contains('\0'))
+    {
+        return Err(RpcError::invalid_request(format!(
+            "Compaction instructions must be valid text up to {MAX_COMPACTION_INSTRUCTIONS_BYTES} bytes."
+        )));
+    }
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let (session, branch) = chat(&mut pool.general().await?, session_id).await?;
+    let request = CompactionRequest {
+        id: CommandId::new(),
+        session_id,
+        expected_revision: session.metadata_revision,
+        expected_context_revision: branch.context_revision,
+        summary_node_id: NodeId::new(),
+        instructions,
+    };
+    ticket.submit()?;
+    let _running = Running::new(&shared.jobs, &request);
+    let job = Compaction {
+        shared,
+        generation: pool.binding.generation,
+        node: request.summary_node_id,
+    };
+    shared
+        .events
+        .compaction(job.generation, Manual::Started(job.node))
+        .await;
+    let action = |action: fn(CompactionRequest) -> CompactionAction| {
+        ClientAction::Compact(Box::new(action(request.clone())))
+    };
+    let mut status = match persist(
+        &pool,
+        &action(CompactionAction::Start),
+        Some(START_ATTEMPTS),
+    )
+    .await
+    .and_then(compaction_status)
+    {
+        Ok(status) => status,
+        Err(error) => return Err(job.failed(error).await),
+    };
+    slot.leave();
+    let mut cancelling = false;
+    while status == CompactionStatus::Running {
+        let next = tokio::select! {
+            () = tokio::time::sleep(COMPACTION_POLL) => CompactionAction::Inspect,
+            () = ticket.cancelled(), if !cancelling => {
+                cancelling = true;
+                CompactionAction::Cancel
+            }
+        };
+        status = match persist(&pool, &action(next), None)
+            .await
+            .and_then(compaction_status)
+        {
+            Ok(status) => status,
+            Err(error) => return Err(job.failed(error).await),
+        };
+    }
+    let error = match status {
+        CompactionStatus::Completed(_) => return job.completed(&pool).await,
+        CompactionStatus::Cancelled => {
+            job.end(true, None).await;
+            return Err(RpcError::new(
+                RpcErrorCode::Cancelled,
+                "Compaction cancelled",
+            ));
+        }
+        CompactionStatus::NothingToCompact => RpcError::new(
+            RpcErrorCode::Conflict,
+            "Nothing to compact (session too small)",
+        ),
+        CompactionStatus::AlreadyCompacted => {
+            RpcError::new(RpcErrorCode::Conflict, "Already compacted")
+        }
+        CompactionStatus::Failed(message) => RpcError::new(RpcErrorCode::Internal, message),
+        CompactionStatus::Interrupted => RpcError::new(
+            RpcErrorCode::Internal,
+            "The compaction was interrupted before it finished; send compact again",
+        ),
+        CompactionStatus::Running => unreachable!("the loop waits until the job ends"),
+    };
+    Err(job.failed(error).await)
+}
+
+fn compaction_status(result: ServerResult) -> Result<CompactionStatus, RpcError> {
+    match result {
+        ServerResult::Compaction(status) => Ok(status),
+        _ => Err(unexpected("compaction")),
+    }
+}
+
+/// A compaction that started, whose records the event stream writes.
+struct Compaction<'a> {
+    shared: &'a Arc<Shared>,
+    generation: u64,
+    node: NodeId,
+}
+
+impl Compaction<'_> {
+    /// Writes `compaction_end` for a job that ended without a checkpoint,
+    /// before the command's answer.
+    async fn end(&self, aborted: bool, error: Option<String>) {
+        let change = Manual::Ended {
+            node: self.node,
+            aborted,
+            error,
+        };
+        self.shared.events.compaction(self.generation, change).await;
+        self.shared.output.fence().await;
+    }
+
+    async fn failed(&self, error: RpcError) -> RpcError {
+        self.end(false, Some(error.message.clone())).await;
+        error
+    }
+
+    /// The answer of a job that wrote its checkpoint, after the stream has
+    /// written the checkpoint's `compaction_end`.
+    async fn completed(&self, pool: &Arc<Pool>) -> Result<Answer, RpcError> {
+        let read = ClientAction::GetSessionNode {
+            session_id: pool.binding.session_id,
+            node_id: self.node,
+        };
+        let ServerResult::SessionNode(node) = persist(pool, &read, Some(START_ATTEMPTS)).await?
+        else {
+            return Err(unexpected("node"));
+        };
+        let NodePayload::Compaction {
+            summary,
+            first_kept,
+            ..
+        } = node.payload
+        else {
+            return Err(unexpected("checkpoint"));
+        };
+        // A compaction that keeps nothing names itself, as entries do.
+        let first_kept = first_kept.unwrap_or(node.id).to_string();
+        Ok(Answer {
+            data: Data::Value(json!({
+                "summary": summary,
+                "firstKeptEntryId": first_kept,
+                "tokensBefore": null,
+                "estimatedTokensAfter": null,
+            })),
+            receipt: None,
+            through: head(pool).await,
+        })
     }
 }
 

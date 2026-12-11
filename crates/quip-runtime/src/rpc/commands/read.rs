@@ -112,6 +112,7 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
     let thinking = PiThinkingLevel::parse(&display.thinking).unwrap_or(PiThinkingLevel::Off);
     state.insert("thinkingLevel".into(), thinking.as_str().into());
     state.insert("isStreaming".into(), working.is_some().into());
+    let compacting = compacting || shared.jobs.compacting(session_id);
     state.insert("isCompacting".into(), compacting.into());
     state.insert("steeringMode".into(), "one-at-a-time".into());
     state.insert("followUpMode".into(), "one-at-a-time".into());

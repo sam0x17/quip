@@ -24,10 +24,14 @@
 //! When the process binds another chat, the pump drops what it knew of the
 //! last one, writes `resync {reason: "session_changed"}` and `session_bound`,
 //! and streams the new chat from its head.
+//!
+//! `compact` tells the pump when the compaction it runs starts and ends
+//! without a checkpoint, so the stream writes its records with reason
+//! `manual`.
 
 mod translate;
 
-pub(crate) use translate::{Delta, delta};
+pub(crate) use translate::{Delta, Manual, delta};
 
 use super::{
     RpcTuning, daemon_error,
@@ -51,7 +55,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
-use translate::{Family, Out, Translator};
+use translate::{Family, ManualCompaction, Out, Translator};
 
 /// The first wait before connecting again, doubled after each failure.
 const FIRST_BACKOFF: Duration = Duration::from_millis(100);
@@ -134,6 +138,12 @@ enum Control {
         session: RpcSession,
         reply: oneshot::Sender<()>,
     },
+    /// A compaction this process runs in the `generation`th binding.
+    Compaction {
+        generation: u64,
+        change: Manual,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// The handle commands reach the pump through.
@@ -166,6 +176,7 @@ impl EventStream {
             watch: None,
             lost: false,
             parked: None,
+            manual: ManualCompaction::default(),
         };
         (Self { control, failed }, tokio::spawn(pump.run()))
     }
@@ -214,6 +225,21 @@ impl EventStream {
             .await
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())
+    }
+
+    /// Tells the stream about a compaction this process runs in the
+    /// `generation`th binding, and returns once the records it writes are
+    /// queued. A stream that stopped is not told.
+    pub async fn compaction(&self, generation: u64, change: Manual) {
+        let (reply, answer) = oneshot::channel();
+        let control = Control::Compaction {
+            generation,
+            change,
+            reply,
+        };
+        if self.control.send(control).await.is_ok() {
+            let _ = answer.await;
+        }
     }
 
     /// Resolves once the daemon came back speaking another protocol.
@@ -297,6 +323,8 @@ struct Pump {
     lost: bool,
     /// Why the stream stopped, until another chat is bound.
     parked: Option<RpcError>,
+    /// The compaction this process runs, until the translator is made.
+    manual: ManualCompaction,
 }
 
 impl Pump {
@@ -402,6 +430,22 @@ impl Pump {
                 let _ = reply.send(());
                 return;
             }
+            Control::Compaction {
+                generation,
+                change,
+                reply,
+            } => {
+                // A job in a chat no longer bound writes nothing.
+                if generation == self.generation {
+                    let out = match self.translator.as_mut() {
+                        Some(translator) => translator.manual(change),
+                        None => self.manual.change(change),
+                    };
+                    self.emit(out).await;
+                }
+                let _ = reply.send(());
+                return;
+            }
         };
         if let Some(error) = &self.parked {
             let _ = reply.send(Err(error.clone()));
@@ -438,6 +482,7 @@ impl Pump {
         self.pool = pool;
         self.connection = None;
         self.translator = None;
+        self.manual = ManualCompaction::default();
         self.watch = None;
         // A daemon that came back speaking another protocol still ends the
         // process.
@@ -489,7 +534,8 @@ impl Pump {
         if self.translator.is_none() {
             let connection = self.connection.as_mut().expect("connected above");
             let binding = hydrate::binding(connection, self.pool.binding.session_id).await?;
-            let (translator, out) = Translator::bind(binding, self.cursor);
+            let (mut translator, out) = Translator::bind(binding, self.cursor);
+            translator.adopt(std::mem::take(&mut self.manual));
             self.translator = Some(translator);
             self.emit(out).await;
         }

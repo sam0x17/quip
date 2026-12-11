@@ -25,8 +25,8 @@
 //! This build serves startup, the event stream, the read commands, `hello`,
 //! `ping`, `cancel`, `subscribe`, `get_events`, the commands that bind
 //! another chat, rename, delete or export it, those that change its model,
-//! thinking level and context size, `bash` and `abort_bash`. Any other
-//! command fails with `Unknown command: <type>`.
+//! thinking level and context size, `compact`, `bash` and `abort_bash`.
+//! Any other command fails with `Unknown command: <type>`.
 
 mod commands;
 mod events;
@@ -231,6 +231,8 @@ pub(crate) struct Shared {
     pub capabilities: Mutex<Vec<RpcCapability>>,
     pub tuning: RpcTuning,
     pub context: Context,
+    /// The compactions this process runs.
+    pub jobs: commands::Jobs,
     /// The generation of the newest binding.
     generation: AtomicU64,
 }
@@ -285,6 +287,7 @@ impl Shared {
             capabilities: Mutex::new(Vec::new()),
             tuning,
             context,
+            jobs: commands::Jobs::default(),
             generation,
         }
     }
