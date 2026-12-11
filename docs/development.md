@@ -1695,9 +1695,8 @@ session ID, original kept)" or Cancel. Pi also offers "Continue", which keeps
 the original session ID. Quip has no equivalent, because every import creates
 a new chat. The daemon holds the verified file while the prompt is open, for
 up to an hour, and discards it on Cancel. `quip session import` does not
-prompt. While either question is open it takes every key and ignores pastes,
-so Alt+O item focus and transcript search cannot open over it and Escape
-always answers it.
+prompt. While either question is open it ignores pastes, and Alt+O item focus
+and transcript search do not open over it, so Escape always answers it.
 
 The HTML page is one file with no scripts or remote resources. Like Pi's
 export, it has a sidebar tree of every entry, drawn with Pi's connectors and
@@ -3049,7 +3048,10 @@ the view from following new output, even when the match is already on screen.
 The draft stays unchanged. Esc or Ctrl-Shift-F closes the search and keeps the
 current scroll position. As in Pi, the search field ignores Ctrl-C, so close
 the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. Search also closes when the client suspends or opens
-the external editor.
+the external editor. Ctrl-Shift-F does not open search while a question, the
+rename or delete dialog, a settings, model or permissions panel, or the tree is
+open, so Escape reaches that first. Pi opens its search over them and the
+first Escape closes the search.
 
 While you are scrolled up in fullscreen, or after search selects a match, new
 output and committed messages do not move the view. The scrollbar and a

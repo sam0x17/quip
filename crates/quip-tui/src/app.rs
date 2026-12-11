@@ -850,9 +850,8 @@ impl App {
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
-                if self.directory_prompt.is_some() || self.import_prompt.is_some() {
-                    // A question's selector ignores pasted text, which must
-                    // not reach the search or the editor behind it either.
+                if self.directory_prompt.is_some() {
+                    // Pi's selector ignores pasted text.
                     return (false, had_hint);
                 }
                 if let Some(search) = &mut self.search {
@@ -867,6 +866,9 @@ impl App {
                             self.status.clear();
                         }
                     }
+                } else if self.import_prompt.is_some() {
+                    // Pi's selector ignores pasted text. It must not reach the
+                    // editor hidden behind the question either.
                 } else if self.delete_dialog.is_some() || self.picker_delete.is_some() {
                     // Pasted or dropped text is never a confirmation, and it must
                     // not land in the editor behind the dialog.
@@ -4278,23 +4280,32 @@ mod tests {
     }
 
     #[test]
-    fn import_questions_take_keys_before_transcript_search() {
-        // Env-robustness 4.5: an open question owns Escape, so search cannot
-        // open over it and take Escape away.
-        let mut app = attached();
-        app.fullscreen = true;
-        let (tx, mut rx) = mpsc::channel(4);
-        app.command("/import saved.jsonl", &tx);
-        assert!(app.import_prompt.is_some());
-        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
-        assert!(app.search.is_none());
-        assert!(app.import_prompt.is_some());
-        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
-        assert!(app.import_prompt.is_none());
-        assert!(rx.try_recv().is_err());
-        // With the question gone, the same key opens search again.
-        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
-        assert!(app.search.is_some());
+    fn questions_and_dialogs_take_keys_before_transcript_search() {
+        // Env-robustness 4.5: an open question or dialog owns Escape, so
+        // search cannot open over it and take Escape away.
+        for dialog in ["/import saved.jsonl", "/rename", "/delete"] {
+            let mut app = attached();
+            app.fullscreen = true;
+            let (tx, mut rx) = mpsc::channel(4);
+            app.command(dialog, &tx);
+            let open = |app: &App| {
+                app.import_prompt.is_some()
+                    || app.rename_dialog.is_some()
+                    || app.delete_dialog.is_some()
+            };
+            assert!(open(&app), "{dialog}");
+            app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+            assert!(app.search.is_none(), "{dialog}");
+            assert!(open(&app), "{dialog}");
+            app.event(Event::Paste("pasted".into()), &tx);
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+            assert!(!open(&app), "{dialog}");
+            assert!(rx.try_recv().is_err(), "{dialog}");
+            assert!(app.editor.is_empty(), "{dialog}");
+            // With the dialog gone, the same key opens search again.
+            app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+            assert!(app.search.is_some(), "{dialog}");
+        }
     }
 
     #[test]
