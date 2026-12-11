@@ -2978,7 +2978,10 @@ async fn status_mail_replaces_children_settled_prose() {
 /// other event to prompt the scheduler, and its sender is told when.
 #[tokio::test]
 async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
-    const SPACING: Duration = Duration::from_millis(600);
+    // Long enough that the child's second note, sent as soon as the root's
+    // turn settles, arrives within it on a loaded machine. Its length is not
+    // what the test checks.
+    const SPACING: Duration = Duration::from_secs(5);
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let mut config = concurrent_config(&endpoint);
@@ -2998,7 +3001,20 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
     child_call = next;
     let run = active_run(&mut client, root.id).await;
     acknowledge(&mut client, call, &run).await;
-    let settled = std::time::Instant::now();
+    // Spacing counts from when the daemon settles the turn, which it records
+    // after the run completes. A note sent before that is not deferred.
+    let settled = bounded(async {
+        loop {
+            if let Some(at) = run_origin(&mut client, run.id)
+                .await
+                .and_then(|origin| origin.settled_at)
+            {
+                break at;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
 
     reply(&mut child_call, &note(2)).await;
     let (_held, body) = request(&listener).await;
@@ -3009,12 +3025,13 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
             .contains("Sent and deferred until "),
         "the receipt names the deferral"
     );
+    // The turn cannot start before the spacing ends, so the fixture's bound
+    // on its request starts there.
+    let ends = std::time::UNIX_EPOCH + Duration::from_millis(settled) + SPACING;
+    if let Ok(left) = ends.duration_since(std::time::SystemTime::now()) {
+        sleep(left).await;
+    }
     let (call, woken) = request(&listener).await;
-    assert!(
-        settled.elapsed() >= SPACING - Duration::from_millis(50),
-        "woken after {:?}",
-        settled.elapsed()
-    );
     let run = assert_woken_by(
         &mut client,
         (root.id, child.id),
@@ -3022,6 +3039,17 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
         (MailKind::Update, AgentMailOrigin::Agent),
     )
     .await;
+    // By the daemon's own clock, which settled the first turn and started
+    // this one.
+    let started = run_origin(&mut client, run.id)
+        .await
+        .and_then(|origin| origin.started_at)
+        .expect("the woken turn started");
+    assert!(
+        started >= settled + SPACING.as_millis() as u64,
+        "woken {} ms after the first turn settled",
+        started.saturating_sub(settled)
+    );
     acknowledge(&mut client, call, &run).await;
     daemon.stop().await;
 }
