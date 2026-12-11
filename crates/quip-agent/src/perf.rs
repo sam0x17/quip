@@ -74,12 +74,15 @@ pub enum Kind {
     /// Charging the context's fixed prompt and images.
     ContextCosts,
     /// Building the model request from the projection. `items` is the
-    /// request's conservative token estimate, which the executor compares
-    /// with the compaction trigger when it cannot count tokens.
+    /// request's token estimate from its route's estimator (the conservative
+    /// local one on a local route), which the executor compares with the
+    /// compaction trigger when it does not count the request.
     PrepareRequest,
-    /// The tokenizer's count of a request, or of the system prompt and tool
-    /// schemas alone where their estimate leaves no room for a summary or a
-    /// compaction plans with them. `items` is the count when it succeeded.
+    /// A count of a request, by the local tokenizer or, for a Claude model
+    /// without a usage anchor, by a Claude endpoint that counts; or the
+    /// local tokenizer's count of the system prompt and tool schemas alone
+    /// where their estimate leaves no room for a summary or a compaction
+    /// plans with them. `items` is the count when it succeeded.
     CountTokens,
     /// Waiting for the model: the engine route, the inference gate, the
     /// admission permit and the dispatch check.

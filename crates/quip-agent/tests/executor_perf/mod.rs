@@ -241,6 +241,62 @@ async fn recorded_spans() {
         "{estimates:?}"
     );
 
+    // A Claude or Codex route's request takes the same spans. A Claude
+    // endpoint counts the first request, which has no usage to anchor on,
+    // after its estimate; Codex never counts. Block boundaries and a
+    // thinking block's seal add events but no bytes.
+    let local = FakeServer::start(Vec::new()).await;
+    let claude = FakeAnthropic::start().await;
+    claude.push(super::counted(1_234));
+    claude.push(anthropic::thinking(CLAUDE, "Plan.", "sig-1", "Done."));
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    fixture.executor.inference_router = Some(Arc::new(claude_router(
+        &claude,
+        CountTokensSupport::Supported,
+    )));
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(paths(&claude), [COUNT, MESSAGES]);
+    let claude_spans = sink.take();
+    let codex = FakeResponses::start().await;
+    codex.push(responses::text(CODEX, "Done."));
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    fixture.executor.inference_router = Some(Arc::new(codex_router(&codex)));
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(codex.requests().len(), 1);
+    let codex_spans = sink.take();
+    assert!(local.finish().await.is_empty());
+    let uncounted = [
+        Kind::Admission,
+        Kind::ContextCosts,
+        Kind::PrepareRequest,
+        Kind::Generate,
+    ];
+    for (spans, expected, bytes) in [
+        (&claude_spans, request.as_slice(), "Plan.Done.".len()),
+        (&codex_spans, uncounted.as_slice(), "Done.".len()),
+    ] {
+        let root = check(spans);
+        assert!(spans.iter().all(|span| !span.incomplete), "{spans:#?}");
+        assert_eq!(
+            kinds(spans, root.seq),
+            [
+                &[Kind::LoadContext],
+                expected,
+                // The answer and the final boundary.
+                &[Kind::Commit, Kind::Commit],
+            ]
+            .concat(),
+            "{spans:#?}"
+        );
+        // The route's estimate of the request.
+        assert!(of(spans, Kind::PrepareRequest)[0].items > 0, "{spans:#?}");
+        let generate = of(spans, Kind::Generate)[0];
+        assert!(generate.opened.is_some() && generate.first_event.is_some());
+        assert_eq!(generate.bytes, bytes as u64, "{generate:?}");
+        assert_eq!(kinds(spans, generate.seq), SUMS);
+    }
+    assert_eq!(of(&claude_spans, Kind::CountTokens)[0].items, 1_234);
+
     // A system prompt whose estimate leaves no room for a summary is
     // counted before the request is prepared, in a count span of its own.
     let server = FakeServer::start(vec![counted(), counted(), answer("Counted.")]).await;

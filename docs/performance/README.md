@@ -267,8 +267,10 @@ they were measured with. The records are:
   requested compaction one under a `branch_summary` or `compaction` span.
   Inside a run: `load_context` (projected messages), `admission` (engine
   route, inference gate, admission permit and dispatch check),
-  `context_costs`, `prepare_request`, `count_tokens` (the tokenizer's count
-  of a request, or of the system prompt and tool schemas alone for a
+  `context_costs`, `prepare_request` (with the request's estimate from its
+  route's estimator), `count_tokens` (the tokenizer's count of a request, or
+  a Claude endpoint's count of one that has no usage anchor, or the
+  tokenizer's count of the system prompt and tool schemas alone for a
   compaction's plan or where their estimate leaves no room for a summary),
   `generate` (from the request to the end of its stream, with the times to
   its opening and first event, its events and their text, reasoning and
