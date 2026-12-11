@@ -6639,8 +6639,8 @@ directory, such as `legacy project directory/prompts/review.md`,
 `earlier install/settings.json`. This holds for the resource listing below
 the startup header, with or without Ctrl+O and after `/reload`, for the
 diagnostics in it, for the trust scan's MCP entries and notes, for
-`quip migration inventory`, and for the review and model messages of
-`quip setup --import-legacy`. The inventory's JSON keeps no other path for
+`quip migration inventory`, for `quip theme check`, and for the review and
+model messages of `quip setup --import-legacy`. The inventory's JSON keeps no other path for
 these files. Chat paths in it stay relative to the earlier install's
 `sessions`, since `import-session` and `--import-chat` take them as printed.
 

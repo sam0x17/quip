@@ -19,8 +19,9 @@ a JSON schema of the format that describes every color role. Read them; never ed
 
 After every change to a theme file, run `quip theme check <file>` and fix each problem it
 reports before going on. It loads the file as the terminal does, prints the terminal's own
-`[Theme conflicts]` text and exits 1 on any problem. A broken file shows nothing in the chat
-by itself: the terminal keeps the last theme that loaded.
+`[Theme conflicts]` text and exits 1 on any problem. While a theme is shown, a broken edit
+shows nothing in the chat: the terminal keeps the last version that loaded until `/reload`,
+which lists the problem under `[Theme conflicts]`.
 
 ## Where theme files go
 
@@ -44,7 +45,7 @@ by theme name. The terminal finds new and renamed files when it starts or at `/r
   the highlighted one. Its **automatic** entry picks one theme for a light terminal and one
   for a dark one. The user does this in the chat; you cannot press keys there.
 - `quip settings set appearance.theme <name>`, or `<light>/<dark>` for a pair, saves the
-  choice. The chat applies it at `/reload`, which the user types, or in a new terminal.
+  choice. If it reports that the settings file is absent, run `quip settings init` first. The chat applies it at `/reload`, which the user types, or in a new terminal.
   `quip settings set appearance.theme --unset` returns to `system`, the theme generated from
   the terminal's own colors.
 - `quip --use-theme <name>` uses a theme for one run without saving it.
@@ -75,8 +76,9 @@ that does not load falls back to `system` with `Failed to load theme "<name>": <
   forms below names a variable, and chains of variables are followed. A missing name
   (`Variable reference not found: <name>`) or a cycle is an error.
 - `colors`: one value per color role, below.
-- `export`: optional `pageBg`, `cardBg` and `infoBg` colors for HTML exports. Quip checks
-  them but does not use them yet.
+- `export`: optional `pageBg`, `cardBg` and `infoBg` colors for HTML exports. Quip only
+  checks that each is a string or an integer from 0 to 255; it ignores a bad reference or
+  color there without a note, and does not use them yet.
 
 A color is one of six forms:
 

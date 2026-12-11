@@ -207,6 +207,7 @@ fn a_model_following_the_skill_makes_a_theme_the_terminal_loads() {
             "quip --theme PATH",
             "quip theme check",
             "quip settings set appearance.theme <name>",
+            "quip settings init",
             "quip settings set appearance.theme --unset",
             "quip --use-theme <name>",
             "quip theme check",
@@ -243,7 +244,7 @@ fn a_model_following_the_skill_makes_a_theme_the_terminal_loads() {
     fs::create_dir_all(&themes).unwrap();
     let file = themes.join("ocean.json");
     fs::write(&file, serde_json::to_string_pretty(&document).unwrap()).unwrap();
-    let check = commands[8].replace("<name>", "ocean");
+    let check = commands[9].replace("<name>", "ocean");
     assert_eq!(
         run(&fixture, &check, 0),
         "Theme \"ocean\" (dark): auto (user) ~/.quip/themes/ocean.json\n\nNo problems found.\n"
@@ -273,14 +274,17 @@ fn a_model_following_the_skill_makes_a_theme_the_terminal_loads() {
     run(&fixture, &check, 0);
 
     // Choose it, check the saved setting, and return to system.
-    run(&fixture, "quip settings init", 0);
-    run(&fixture, &commands[3].replace("<name>", "ocean"), 0);
+    // The skill says to initialize settings when `settings set` finds none.
+    let set = commands[3].replace("<name>", "ocean");
+    run(&fixture, &set, 1);
+    run(&fixture, commands[4], 0);
+    run(&fixture, &set, 0);
     let report = run(&fixture, commands[2], 0);
     assert!(
         report.contains("The theme setting \"ocean\" loads.\n"),
         "{report}"
     );
-    run(&fixture, commands[4], 0);
+    run(&fixture, commands[5], 0);
     assert!(!run(&fixture, commands[2], 0).contains("theme setting"));
 
     // Add a folder of themes kept elsewhere through theme_paths.
@@ -292,12 +296,12 @@ fn a_model_following_the_skill_makes_a_theme_the_terminal_loads() {
         paper.to_string(),
     )
     .unwrap();
-    run(&fixture, commands[12], 0);
-    assert!(run(&fixture, commands[13], 0).contains("theme_paths = [\"~/dotfiles/themes\"]"));
+    run(&fixture, commands[13], 0);
+    assert!(run(&fixture, commands[14], 0).contains("theme_paths = [\"~/dotfiles/themes\"]"));
     assert_eq!(
         run(
             &fixture,
-            &commands[14].replace("<path>", "~/dotfiles/themes"),
+            &commands[15].replace("<path>", "~/dotfiles/themes"),
             0
         ),
         "Theme \"paper\" (light): user ~/dotfiles/themes/paper.json\n  The terminal watches paper.json in a themes directory, not this file, so edits to it show after /reload.\n\nNo problems found.\n"
@@ -318,7 +322,7 @@ fn a_model_following_the_skill_makes_a_theme_the_terminal_loads() {
     // The flags the skill names parse.
     for flags in [
         commands[1].replace("PATH", "~/.quip/themes/ocean.json"),
-        commands[5].replace("<name>", "ocean"),
+        commands[6].replace("<name>", "ocean"),
     ] {
         let output = fixture.shell(&format!("{flags} --help"));
         assert!(output.status.success(), "{flags}: {output:?}");
