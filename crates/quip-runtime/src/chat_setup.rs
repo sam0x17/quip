@@ -1,6 +1,6 @@
-//! Applies a process's model flags and chat name to the chats it opens:
-//! `--provider`, `--model`, `--thinking` and `--name` apply to a new
-//! session.
+//! Applies a process's model flags, chat name and project trust flags to the
+//! chats it opens: `--provider`, `--model`, `--thinking` and `--name` apply
+//! to a new session, and `--approve` or `--no-approve` to every chat.
 //!
 //! The flags resolve once against the daemon's catalog, before any chat
 //! exists, so a bad `--model` fails without leaving an empty chat behind.
@@ -11,7 +11,8 @@
 use crate::{Client, Result, RuntimeError, model_select};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, ClientAction, Command,
-    CommandRequest, ErrorCode, ProtocolError, ServerResult, SessionId, ThinkingLevel,
+    CommandRequest, ErrorCode, ProjectTrustChoice, ProjectTrustUpdate, ProjectTrustView,
+    ProtocolError, ResourceTrustState, ServerResult, SessionId, ThinkingLevel,
 };
 
 /// `--provider`, `--model` and `--thinking` as given.
@@ -29,6 +30,9 @@ pub struct ChatSetup {
     pub models: ModelRequest,
     /// Applied once, to the first chat, as `--name` is.
     pub name: Option<String>,
+    /// `--approve` (`true`) or `--no-approve` (`false`): the chat's own
+    /// decision about its folder's project MCP servers and extensions.
+    pub approve: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +188,8 @@ fn thinking_change(
 pub struct PreparedSetup {
     pub models: ModelChoice,
     pub name: Option<String>,
+    /// As [`ChatSetup::approve`].
+    pub approve: Option<bool>,
 }
 
 /// Resolves the setup, reading the daemon's catalog only when `--model`
@@ -215,6 +221,7 @@ pub fn resolve(setup: &ChatSetup, catalog: &[ChatModel]) -> (PreparedSetup, Vec<
         PreparedSetup {
             models,
             name: setup.name.clone(),
+            approve: setup.approve,
         },
         diagnostics,
     )
@@ -235,7 +242,86 @@ pub async fn apply(
     if first && let Some(name) = &setup.name {
         rename(client, session_id, name).await?;
     }
+    if let Some(trusted) = setup.approve {
+        apply_trust(client, session_id, trusted).await?;
+    }
     Ok(())
+}
+
+/// Gives the chat its own trust decision for the folder and resources the
+/// daemon shows now: "this session only" with `--approve`, so the folder's
+/// current MCP servers and extensions start in this chat alone, or "do not
+/// trust (this session only)" with `--no-approve`. It is sent again for each
+/// chat the process opens, so a resumed chat approves what its folder holds
+/// now. A child chat follows its root chat and is left as it is.
+async fn apply_trust(client: &mut Client, session_id: SessionId, trusted: bool) -> Result<()> {
+    let mut retried = false;
+    loop {
+        let view = read_trust(client, session_id).await?;
+        if view.child_of.is_some() {
+            return Ok(());
+        }
+        let update = ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
+            session_id,
+            choice: if trusted {
+                ProjectTrustChoice::TrustSession
+            } else {
+                ProjectTrustChoice::UntrustSession
+            },
+            root: view.root,
+            expected_manifest_digest: view.manifest_digest,
+        }));
+        match client.request(update).await {
+            // The folder or its resources changed after the read.
+            Err(error) if !retried && conflict(&error) => retried = true,
+            result => return result.map(drop),
+        }
+    }
+}
+
+async fn read_trust(client: &mut Client, session_id: SessionId) -> Result<ProjectTrustView> {
+    match client
+        .request(ClientAction::GetProjectTrust { session_id })
+        .await?
+    {
+        ServerResult::ProjectTrust(view) => Ok(*view),
+        _ => Err(unexpected("project trust")),
+    }
+}
+
+/// What print mode says when a folder that is not trusted defines project
+/// resources that could start.
+pub const UNTRUSTED_NOTICE: &str = "Project MCP servers and extensions are ignored because this project is not trusted. Use --approve or quip trust allow.";
+
+/// What print mode says when a trusted folder's resources are new or changed
+/// since the decision.
+pub const CHANGED_NOTICE: &str = "Project resources changed since they were trusted; new or changed MCP servers and extensions are ignored. Run quip trust status.";
+
+/// The notice for a chat whose folder defines valid project resources that
+/// do not start, or `None` when every valid one starts. An invalid resource
+/// can never start, so it needs no decision.
+pub fn trust_notice(view: &ProjectTrustView) -> Option<&'static str> {
+    let ignored = view.resources.iter().any(|resource| {
+        !resource.admitted && !matches!(resource.state, ResourceTrustState::Invalid { .. })
+    });
+    match (ignored, view.effective_trusted) {
+        (false, _) => None,
+        (true, false) => Some(UNTRUSTED_NOTICE),
+        (true, true) => Some(CHANGED_NOTICE),
+    }
+}
+
+/// Reads the chat's project trust for [`trust_notice`]. A daemon that does
+/// not serve project trust refuses the read, and then nothing is said.
+pub async fn read_trust_notice(
+    client: &mut Client,
+    session_id: SessionId,
+) -> Result<Option<&'static str>> {
+    match read_trust(client, session_id).await {
+        Ok(view) => Ok(trust_notice(&view)),
+        Err(RuntimeError::Remote(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn apply_models(
@@ -310,7 +396,92 @@ fn unexpected(what: &str) -> RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_types::{ChatModelPreferences, DisplayProfile, ReasoningLevel};
+    use quip_types::{
+        ChangedPart, ChatModelPreferences, DecisionSource, DefaultProjectTrust, DisplayProfile,
+        FolderDecision, ProjectResourceInfo, ProjectResourceKind, ReasoningLevel,
+    };
+
+    #[test]
+    fn print_mode_names_valid_resources_that_will_not_start() {
+        let resource = |state, admitted| ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "./server.sh".into(),
+            state,
+            admitted,
+        };
+        let view = |effective_trusted, resources| ProjectTrustView {
+            session_id: SessionId::new(),
+            root: "/work".into(),
+            parent: Some("/".into()),
+            saved: None,
+            session_grant: None,
+            folder: FolderDecision {
+                trusted: effective_trusted,
+                source: DecisionSource::Policy,
+            },
+            effective_trusted,
+            child_of: None,
+            policy: DefaultProjectTrust::Ask,
+            prompt: None,
+            manifest_digest: "sha256:0".into(),
+            resources,
+            omitted_resources: 0,
+            diagnostics: Vec::new(),
+            store_problem: None,
+        };
+        let invalid = || {
+            resource(
+                ResourceTrustState::Invalid {
+                    reason: "no such file".into(),
+                },
+                false,
+            )
+        };
+        // Nothing to start, or everything valid starts.
+        assert_eq!(trust_notice(&view(false, Vec::new())), None);
+        assert_eq!(trust_notice(&view(false, vec![invalid()])), None);
+        assert_eq!(
+            trust_notice(&view(
+                true,
+                vec![resource(ResourceTrustState::Approved, true), invalid()]
+            )),
+            None
+        );
+        // `default_project_trust = "always"` starts new resources.
+        assert_eq!(
+            trust_notice(&view(true, vec![resource(ResourceTrustState::New, true)])),
+            None
+        );
+        assert_eq!(
+            trust_notice(&view(false, vec![resource(ResourceTrustState::New, false)])),
+            Some(UNTRUSTED_NOTICE)
+        );
+        assert_eq!(
+            trust_notice(&view(
+                false,
+                vec![resource(ResourceTrustState::Disabled, false)]
+            )),
+            Some(UNTRUSTED_NOTICE)
+        );
+        assert_eq!(
+            trust_notice(&view(
+                true,
+                vec![
+                    resource(ResourceTrustState::Approved, true),
+                    resource(
+                        ResourceTrustState::Changed {
+                            parts: vec![ChangedPart::Definition]
+                        },
+                        false
+                    ),
+                ]
+            )),
+            Some(CHANGED_NOTICE)
+        );
+    }
 
     fn model(provider: &str, id: &str, levels: &[ReasoningLevel]) -> ChatModel {
         ChatModel {

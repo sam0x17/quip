@@ -1234,6 +1234,22 @@ trust choice with `InvalidRequest` without sending it to the daemon. An agent
 with full access can still edit the store file, so this only keeps a model
 from deciding by accident.
 
+`-a`/`--approve` and `--no-approve`, also written `-na`, decide for each chat
+the process opens with `quip`, `resume`, `continue`, `--session` or `--print`,
+as "this session only" does: `--approve` approves the folder's current
+resources for that chat alone, and `--no-approve` starts none of them there.
+Neither saves a decision for the folder. The later of the two wins, also
+after `resume` or `continue`, and a child agent's chat keeps following its
+root chat. The terminal client applies them to the first chat it opens. In
+print mode without either flag, a folder whose valid resources will not start
+gets one line on stderr, and stdout keeps only the answer: `Project MCP
+servers and extensions are ignored because this project is not trusted. Use
+--approve or quip trust allow.` when the folder is not trusted, or `Project
+resources changed since they were trusted; new or changed MCP servers and
+extensions are ignored. Run quip trust status.` when some of a trusted
+folder's resources are new or changed. A daemon without project trust gets
+neither line.
+
 ### Native extensions
 
 A native extension is an executable that adds model tools, slash commands, and

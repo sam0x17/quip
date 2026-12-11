@@ -5459,6 +5459,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                 thinking: Some(ThinkingLevel::Minimal),
             },
             name: None,
+            approve: None,
         });
         worker.attach(id).await.unwrap();
         assert!(worker.launch_setup.is_none());
@@ -5515,6 +5516,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
                 thinking: None,
             },
             name: None,
+            approve: None,
         });
         // The fixture stops answering after the chat is shown.
         let _ = worker.attach(id).await;
@@ -5540,6 +5542,7 @@ fn launch_model_setup() -> PreparedSetup {
             thinking: None,
         },
         name: None,
+        approve: None,
     }
 }
 

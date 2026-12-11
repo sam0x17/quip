@@ -104,6 +104,7 @@ fn off() -> PreparedSetup {
             thinking: Some(ThinkingLevel::Off),
         },
         name: None,
+        approve: None,
     }
 }
 
@@ -116,6 +117,7 @@ async fn a_thinking_flag_alone_needs_no_catalog() {
                 ..ModelRequest::default()
             },
             name: None,
+            approve: None,
         };
         let (prepared, diagnostics) = chat_setup::prepare(client, &setup).await.unwrap();
         assert!(diagnostics.is_empty());
@@ -180,4 +182,139 @@ async fn a_second_conflict_is_reported() {
     )
     .await;
     assert_eq!(seen.len(), 4);
+}
+
+/// A root chat's trust view of `/work` whose resources have `digest`.
+fn trust_view(session_id: SessionId, digest: &str) -> ProjectTrustView {
+    ProjectTrustView {
+        session_id,
+        root: "/work".into(),
+        parent: Some("/".into()),
+        saved: None,
+        session_grant: None,
+        folder: FolderDecision {
+            trusted: false,
+            source: DecisionSource::Undecided,
+        },
+        effective_trusted: false,
+        child_of: None,
+        policy: DefaultProjectTrust::Ask,
+        prompt: Some(TrustPromptReason::FirstSeen),
+        manifest_digest: digest.into(),
+        resources: Vec::new(),
+        omitted_resources: 0,
+        diagnostics: Vec::new(),
+        store_problem: None,
+    }
+}
+
+fn trust(view: ProjectTrustView) -> Reply {
+    Ok(ServerResult::ProjectTrust(Box::new(view)))
+}
+
+fn approve(trusted: bool) -> PreparedSetup {
+    PreparedSetup {
+        approve: Some(trusted),
+        ..PreparedSetup::default()
+    }
+}
+
+/// The choice, folder and digest of each trust write in `seen`, and `read`
+/// for each trust read.
+fn trust_requests(seen: &[ClientAction]) -> Vec<String> {
+    seen.iter()
+        .map(|action| match action {
+            ClientAction::GetProjectTrust { .. } => "read".to_owned(),
+            ClientAction::SetProjectTrust(update) => format!(
+                "{:?} {} {}",
+                update.choice, update.root, update.expected_manifest_digest
+            ),
+            other => panic!("unexpected request {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn approve_trusts_what_the_daemon_shows_and_reads_again_once_after_a_change() {
+    let id = SessionId::new();
+    let seen = scripted(
+        vec![
+            trust(trust_view(id, "sha256:1")),
+            Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                "project resources changed; review them again",
+            )),
+            trust(trust_view(id, "sha256:2")),
+            trust(trust_view(id, "sha256:2")),
+        ],
+        async |client| {
+            chat_setup::apply(client, id, &approve(true), false)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
+    assert_eq!(
+        trust_requests(&seen),
+        [
+            "read",
+            "TrustSession /work sha256:1",
+            "read",
+            "TrustSession /work sha256:2"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn no_approve_refuses_the_folder_for_the_chat_and_leaves_a_child_to_its_root() {
+    let id = SessionId::new();
+    let seen = scripted(
+        vec![
+            trust(trust_view(id, "sha256:1")),
+            trust(trust_view(id, "sha256:1")),
+        ],
+        async |client| {
+            chat_setup::apply(client, id, &approve(false), true)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
+    assert_eq!(
+        trust_requests(&seen),
+        ["read", "UntrustSession /work sha256:1"]
+    );
+
+    let child = ProjectTrustView {
+        child_of: Some(SessionId::new()),
+        ..trust_view(id, "sha256:1")
+    };
+    let seen = scripted(vec![trust(child)], async |client| {
+        chat_setup::apply(client, id, &approve(true), false)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(trust_requests(&seen), ["read"]);
+}
+
+#[tokio::test]
+async fn a_daemon_without_project_trust_has_no_notice_but_a_lost_connection_is_an_error() {
+    let id = SessionId::new();
+    let unread = Err(ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        "the daemon cannot read this request",
+    ));
+    scripted(vec![unread], async |client| {
+        assert_eq!(
+            chat_setup::read_trust_notice(client, id).await.unwrap(),
+            None
+        );
+    })
+    .await;
+    // The scripted daemon hangs up without answering.
+    scripted(Vec::new(), async |client| {
+        assert!(chat_setup::read_trust_notice(client, id).await.is_err());
+    })
+    .await;
 }

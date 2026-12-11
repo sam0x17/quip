@@ -208,7 +208,27 @@ fn accept(listener: &UnixListener) -> BufReader<UnixStream> {
     }
 }
 
+/// The next request. A project trust read is refused first, as a daemon
+/// from before project trust refuses it, so print mode says nothing about
+/// project resources.
 fn read(stream: &mut BufReader<UnixStream>) -> ClientRequest {
+    loop {
+        let request = read_any(stream);
+        if !matches!(request.action, ClientAction::GetProjectTrust { .. }) {
+            return request;
+        }
+        refuse(
+            stream,
+            &request,
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "the daemon cannot read this request",
+            ),
+        );
+    }
+}
+
+fn read_any(stream: &mut BufReader<UnixStream>) -> ClientRequest {
     let mut line = String::new();
     assert!(stream.read_line(&mut line).unwrap() > 0);
     serde_json::from_str(&line).unwrap()

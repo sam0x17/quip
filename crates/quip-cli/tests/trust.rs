@@ -576,3 +576,156 @@ fn quip_rpc_from_a_tools_process_refuses_trust_choices_but_reads_trust() {
     assert_eq!(grant(&answers[0]), Some(true));
     assert_eq!(grant(&answers[1]), Some(true));
 }
+
+/// A chat-completions endpoint that answers every request with `Noted.`
+/// and sends each request's body to the returned receiver.
+fn model() -> (String, std::sync::mpsc::Receiver<Value>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            if let Ok(body) = serde_json::from_slice(&body)
+                && sender.send(body).is_err()
+            {
+                return;
+            }
+            let events = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"index": 0, "delta": {"content": "Noted."}, "finish_reason": "stop"}]})
+            );
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                events.len()
+            );
+        }
+    });
+    (url, receiver)
+}
+
+/// The tool names a model request offered.
+fn offered(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn print_mode_starts_project_resources_with_approve_and_says_why_it_does_not_without_it() {
+    const NOTE_TOOL: &str = "mcp__notes__write_note";
+    let fixture = Fixture::new();
+    write_project(&fixture.path("work"));
+    let (endpoint, requests) = model();
+    let _daemon = fixture.daemon(&["--endpoint", &endpoint]);
+    let print = |flags: &[&str]| {
+        let output = fixture
+            .command()
+            .args(flags)
+            .args(["-p", "Take a note."])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flags:?}: {output:?}");
+        let request = requests.recv_timeout(Duration::from_secs(30)).unwrap();
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+            offered(&request),
+        )
+    };
+    let grants = || fixture.json(&["trust", "list"])["grants"].clone();
+
+    // Nothing decides the folder: its server does not start, stderr says
+    // why, and stdout is the answer alone.
+    let (stdout, stderr, tools) = print(&[]);
+    assert_eq!(stdout, "Noted.\n");
+    assert_eq!(
+        stderr,
+        "Project MCP servers and extensions are ignored because this project is not trusted. Use --approve or quip trust allow.\n"
+    );
+    assert!(!tools.iter().any(|tool| tool == NOTE_TOOL), "{tools:?}");
+    assert_eq!(grants(), json!([]));
+
+    // --approve starts it for this chat alone.
+    let (stdout, stderr, tools) = print(&["-a"]);
+    assert_eq!((stdout.as_str(), stderr.as_str()), ("Noted.\n", ""));
+    assert!(tools.iter().any(|tool| tool == NOTE_TOOL), "{tools:?}");
+    let saved = grants();
+    assert_eq!(saved.as_array().unwrap().len(), 1, "{saved}");
+    assert_eq!(saved[0]["root"], fixture.text("work"));
+    assert_eq!(saved[0]["trusted"], true);
+    assert_eq!(saved[0]["approved_resources"], 1);
+    assert_eq!(saved[0]["archived"], false);
+    assert_eq!(fixture.json(&["trust", "list"])["records"], json!([]));
+    let approved = saved[0]["session_id"].as_str().unwrap().to_owned();
+
+    // The chat's server shows in the status of every server of its name.
+    let status = fixture.json(&["mcp", "status", "notes"]);
+    let rows = status.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{status}");
+    assert_eq!(rows[0]["source"], "project");
+    assert_eq!(rows[0]["project_root"], fixture.text("work"));
+
+    // `-na` is --no-approve, which decides without a notice.
+    let (stdout, stderr, tools) = print(&["-na"]);
+    assert_eq!((stdout.as_str(), stderr.as_str()), ("Noted.\n", ""));
+    assert!(!tools.iter().any(|tool| tool == NOTE_TOOL), "{tools:?}");
+    let saved = grants();
+    let refused: Vec<_> = saved
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|grant| grant["trusted"] == false)
+        .collect();
+    assert_eq!(refused.len(), 1, "{saved}");
+    assert_eq!(refused[0]["approved_resources"], 0);
+
+    // A trusted folder whose server changed says so.
+    fixture.json(&["trust", "allow", "--yes"]);
+    std::fs::write(
+        fixture.path("work").join("server.sh"),
+        format!("{PROJECT_SERVER}# edited\n"),
+    )
+    .unwrap();
+    let (stdout, stderr, tools) = print(&[]);
+    assert_eq!(stdout, "Noted.\n");
+    assert_eq!(
+        stderr,
+        "Project resources changed since they were trusted; new or changed MCP servers and extensions are ignored. Run quip trust status.\n"
+    );
+    assert!(!tools.iter().any(|tool| tool == NOTE_TOOL), "{tools:?}");
+
+    // A chat's own decision can be removed.
+    let removed = fixture.json(&["trust", "revoke", "--session", &approved]);
+    assert_eq!(removed["removed"]["session_id"], approved);
+    assert_eq!(grants().as_array().unwrap().len(), 1);
+}

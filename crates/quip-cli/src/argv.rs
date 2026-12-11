@@ -262,6 +262,16 @@ mod tests {
                 &["setup", "--list-models", "x"],
                 &["setup", "--list-models", "x"],
             ),
+            // `-na` is `--no-approve` wherever the chat flags are read.
+            (&["-na", "hello"], &["--no-approve", "hello"]),
+            (&["-a", "-na"], &["-a", "--no-approve"]),
+            (&["continue", "-na"], &["continue", "--no-approve"]),
+            (&["--model", "-na"], &["--model", "-na"]),
+            (&["-p", "--", "-na"], &["-p", "--", "-na"]),
+            (
+                &["session", "rename", "ID", "-na"],
+                &["session", "rename", "ID", "-na"],
+            ),
             // Without the flags that a later batch adds, the short forms stay.
             (&["-nt", "hello"], &["-nt", "hello"]),
             (&["-x", "@file.md"], &["-x", "@file.md"]),
@@ -286,7 +296,8 @@ mod tests {
             (&["--name", "-nt", "-nt"], &["--name", "-nt", "--no-tools"]),
             (&["-pn", "-nt"], &["-pn", "-nt"]),
             // Flags Quip does not define stay as typed.
-            (&["-ne", "-na"], &["-ne", "-na"]),
+            (&["-ne", "-nx"], &["-ne", "-nx"]),
+            (&["-ne", "-na"], &["-ne", "--no-approve"]),
             (&["--", "-nt"], &["--", "-nt"]),
             (&["resume", "-nt"], &["resume", "--no-tools"]),
             (
@@ -325,5 +336,10 @@ mod tests {
         );
         let resumed = parse(&["--list-models", "a", "resume", "--list-models"]);
         assert_eq!(resumed.chat_flags().list_models, Some(None));
+        let approved = parse(&["-na", "resume", "-a"]);
+        assert_eq!(approved.chat_flags().setup().0.approve, Some(true));
+        let refused = parse(&["-a", "-na", "hello"]);
+        assert_eq!(refused.chat_flags().setup().0.approve, Some(false));
+        assert_eq!(refused.prompt, ["hello"]);
     }
 }

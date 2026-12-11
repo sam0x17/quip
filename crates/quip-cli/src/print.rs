@@ -2,7 +2,7 @@
 
 use crate::diagnostics::Failure;
 use crate::exit::ExitCode;
-use quip_runtime::chat_setup::PreparedSetup;
+use quip_runtime::chat_setup::{self, PreparedSetup};
 use quip_runtime::prompt::UserPrompt;
 use quip_runtime::turn::{self, BlobChunks};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
@@ -19,6 +19,9 @@ pub use quip_runtime::turn::SessionSelection;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PAGE_SIZE: u32 = 128;
+/// How long print mode waits for the chat's project trust, which can wait
+/// for a new chat's baseline and hash its folder's files.
+const TRUST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct PrintOptions {
     pub selection: SessionSelection,
@@ -114,6 +117,19 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
             "Using working directory {} (stored directory is missing)",
             crate::terminal_safe(cwd_override)
         );
+    }
+    // Project resources that will not start are named on stderr, unless
+    // --approve or --no-approve decided them; stdout keeps only the answer.
+    if options.setup.approve.is_none() {
+        let notice = tokio::select! {
+            result = tokio::time::timeout(TRUST_TIMEOUT, chat_setup::read_trust_notice(&mut client, session.id)) => {
+                result.map_err(|_| "daemon request timed out while reading project trust")??
+            }
+            _ = interrupts.recv() => return Err(before_turn_interrupt()),
+        };
+        if let Some(notice) = notice {
+            eprintln!("{notice}");
+        }
     }
     let private_scope = ephemeral.then_some(session.id);
     let run_id = RunId::new();

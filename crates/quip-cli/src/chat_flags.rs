@@ -47,6 +47,15 @@ pub struct ChatFlags {
         overrides_with = "list_models"
     )]
     pub list_models: Option<Option<String>>,
+    /// Trust project-local files for this run
+    // Approves the folder's current project MCP servers and extensions for
+    // each chat the process opens, as "this session only" does. The later
+    // of the two flags wins.
+    #[arg(short = 'a', long, overrides_with_all = ["approve", "no_approve"])]
+    pub approve: bool,
+    /// Ignore project-local files for this run
+    #[arg(long, overrides_with_all = ["approve", "no_approve"])]
+    pub no_approve: bool,
 }
 
 impl ChatFlags {
@@ -57,11 +66,28 @@ impl ChatFlags {
     /// These flags followed by `later`'s, such as a subcommand's after the
     /// top-level ones: each value `later` gives wins.
     pub fn then(self, later: Self) -> Self {
+        let (approve, no_approve) = match later.trust() {
+            Some(_) => (later.approve, later.no_approve),
+            None => (self.approve, self.no_approve),
+        };
         Self {
             provider: later.provider.or(self.provider),
             model: later.model.or(self.model),
             thinking: self.thinking.into_iter().chain(later.thinking).collect(),
             list_models: later.list_models.or(self.list_models),
+            approve,
+            no_approve,
+        }
+    }
+
+    /// `--approve` as `Some(true)`, `--no-approve` as `Some(false)`.
+    fn trust(&self) -> Option<bool> {
+        if self.approve {
+            Some(true)
+        } else if self.no_approve {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -83,6 +109,7 @@ impl ChatFlags {
                 thinking,
             },
             name: None,
+            approve: self.trust(),
         };
         (setup, diagnostics)
     }
@@ -157,6 +184,24 @@ mod tests {
         let (setup, diagnostics) = parse(&["--thinking", ""]).setup();
         assert_eq!(setup.models.thinking, None);
         assert_eq!(diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn the_later_of_approve_and_no_approve_wins() {
+        let approve = |argv: &[&str]| parse(argv).setup().0.approve;
+        assert_eq!(approve(&[]), None);
+        assert_eq!(approve(&["-a"]), Some(true));
+        assert_eq!(approve(&["--approve", "--approve"]), Some(true));
+        assert_eq!(approve(&["--no-approve"]), Some(false));
+        assert_eq!(approve(&["-a", "--no-approve"]), Some(false));
+        assert_eq!(approve(&["--no-approve", "--approve"]), Some(true));
+        assert_eq!(approve(&["--no-approve", "--no-approve"]), Some(false));
+        let merged = |top: &[&str], later: &[&str]| parse(top).then(parse(later)).setup().0.approve;
+        assert_eq!(merged(&["-a"], &[]), Some(true));
+        assert_eq!(merged(&["-a"], &["--no-approve"]), Some(false));
+        assert_eq!(merged(&["--no-approve"], &["-a"]), Some(true));
+        assert_eq!(merged(&[], &["--no-approve"]), Some(false));
+        assert!(!parse(&["--no-approve"]).is_empty());
     }
 
     #[test]
