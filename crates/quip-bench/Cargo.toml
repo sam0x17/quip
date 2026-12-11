@@ -38,8 +38,9 @@ quip-agent.workspace = true
 # provider's stream and request stages the microbenchmarks time (bench).
 quip-models = { workspace = true, features = ["bench"] }
 # Environment snapshots for sessions that run turns, through the public store,
-# the capacity host fingerprint that matches hardware profiles (server), and
-# the daemon's journal worker for admission and benchmarks (bench).
+# the capacity host fingerprint that matches hardware profiles and the earlier
+# install's directories and variables the guard protects (server), and the
+# daemon's journal worker for admission and benchmarks (bench).
 quip-runtime = { workspace = true, features = ["client", "server", "bench"] }
 # The OpenAI stream builders the provider fakes share, and the PTY harness
 # and screen model the terminal scenarios run on (pty). A harness may depend

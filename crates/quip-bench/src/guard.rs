@@ -17,6 +17,7 @@
 //! guards what its parent guards.
 
 use crate::Error;
+use quip_runtime::migration;
 use std::{
     env,
     ffi::OsString,
@@ -29,26 +30,28 @@ use std::{
 /// `binding.json` beside it was written by a daemon the harness started.
 pub const HARNESS_MARKER: &str = "quip-perf-state";
 
-/// Directories under `HOME` that belong to live or legacy installations.
+/// Directories under `HOME` that belong to live or legacy installations. The
+/// earlier install's two are the ones the daemon's migration reads.
 const HOME_DIRECTORIES: [&str; 6] = [
     ".local/share/quip",
     ".quip",
     ".local/share/strapon",
     ".strapon",
-    ".local/share/qwen-pi",
-    ".qwen-pi",
+    migration::RUNTIME_DIR,
+    migration::CONFIG_DIR,
 ];
 
-/// Environment variables that move those directories.
+/// Environment variables that move those directories. The earlier
+/// launcher's are the ones the daemon's migration reads.
 pub const OVERRIDES: [&str; 8] = [
     "QUIP_HOME",
     "QUIP_CONFIG_HOME",
     "STRAPON_HOME",
     "STRAPON_CONFIG_HOME",
-    "QWEN_PI_HOME",
-    "QWEN4_HARNESS_HOME",
-    "HARNESS_RUNTIME_DIR",
-    "QWEN_PI_CONFIG_HOME",
+    migration::RUNTIME_VARS[0],
+    migration::RUNTIME_VARS[1],
+    migration::RUNTIME_VARS[2],
+    migration::CONFIG_VAR,
 ];
 
 /// The prefix of the variables that carry a parent harness's overrides to a
