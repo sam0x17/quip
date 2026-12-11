@@ -3,8 +3,9 @@
 Quip's performance harness: deterministic synthetic histories, cached
 fixture stores, sample statistics, reports and baselines, a fake model
 backend, a recording proxy, process metrics, qualification sampling, the
-criterion microbenchmarks and the terminal scenarios that `quip-perf smoke`
-and `quip-perf run` measure. Budgets, methods and the threshold policy are in
+criterion microbenchmarks, the terminal scenarios that `quip-perf smoke`
+and `quip-perf run` measure, and the traced pass that reads the daemon's and
+terminal's performance traces. Budgets, methods and the threshold policy are in
 [docs/performance](../../docs/performance/README.md).
 
 This package is a workspace harness like `quip-test-support`. It is never
@@ -475,8 +476,28 @@ There are three kinds of case:
 
 Problems such as timeouts, unrestored terminals, failed exits, unfinished
 turns and output in an idle window are counted in `check.<case>`. A wait
-that ends because the client exited reports its exit status. With `--keep-screens`, the screens of
-passing samples are saved as well as those of failures.
+that ends because the client exited reports its exit status. With
+`--keep-screens`, the screens of passing samples are saved as well as those
+of failures.
+
+## Traced pass (`trace_read`, `scenarios::traced`)
+
+After the cases, `scenarios::traced::run` starts a `Bench` per fixture of
+`Traced::smoke()` (`tail`, `small`) or `Traced::full()` (`medium`, `long`,
+`xl`) with `BenchOptions::trace`, which passes `QUIP_PERF_TRACE` to the
+daemon and the terminal. One terminal attaches with `quip resume <ID>`,
+waits for 2 s of quiet, sits through the idle window, types keys into the
+editor and, on the streaming fixture, types more while a turn streams; the
+harness notes on the shared monotonic clock when each step began.
+`trace_read::TraceFile::read` checks each file (a `start` record first, an
+`end` record with no drops last, every line parsed, a name that matches the
+process) and `TraceFile::leaks` that none holds a path, a fixture marker or
+the chat's ID. `idle_frames` and `attach_ipc` find the idle window's frames
+and the attach's requests, responses and daemon record bytes, and `excess`
+compares a fixture's actions with the first fixture's. The pass reports B2f
+(`frame.build[.<cause>]`), B4i (`ipc.*`, and the report's `ipc` section),
+`check.trace.idle_frames` and `check.trace`, and writes every frame with
+the step it fell in to `samples/trace.jsonl`. `--only trace` runs it alone.
 
 `tests/quip_perf.rs` runs the `__pty-exec` self-test: `stty size` reads
 `40 120`, and the child leads its own session.

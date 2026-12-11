@@ -12,8 +12,9 @@ the `smoke` and `run` commands, which run the terminal scenarios (B1-B3), the
 `__alloc-probe` and `__pty-exec`. The harness has the fake backend, the
 recording proxy, process metrics, the qualification sampling, the
 microbenchmarks and the allocation gates B4 and B4a, which every test run
-checks. CI's `perf-smoke` job runs `quip-perf smoke` on macOS and Linux.
-Tracing (B2f, B4i and the idle-frame gate) and the `live` mode come later.
+checks, and a traced pass that measures B2f, B4i and the idle-frame gate.
+CI's `perf-smoke` job runs `quip-perf smoke` on macOS and Linux. The timing
+breakdown and the `live` mode come later.
 The first qualified baselines will fill in the calibration table and the
 hardware requirements below.
 
@@ -47,10 +48,10 @@ records that binary's hash and its feature digest.
 is full and scrolled to the end, so the logo is out of view, and the traced
 pass checks that the window drew no frames. A scenario where the logo is
 visible (a new or short chat) may only see frames whose cause is `logo`.
-Until the traced pass exists, the client marks no frames (it writes no
-synchronized output), so `rss.*` report the terminal's output during the
-window as `output_chunks` and `output_bytes`, and any output fails the
-case's check: every draw writes at least the cursor's state.
+The untraced `rss.*` cases cannot see frames, since the client writes no
+synchronized output, so they report the terminal's output during the window
+as `output_chunks` and `output_bytes`, and any output fails the case's
+check: every draw writes at least the cursor's state.
 
 "Nominal tokens" are UTF-8 content bytes divided by four. Live runs report
 real tokenizer counts separately.
@@ -162,11 +163,11 @@ the history nodes the client's worker delivered in each window, and their
 size as JSON, and fails when `small`'s client received more nodes than
 `tail`'s, or more than 1 KiB more of them. Both tails are longer than the
 100-node page the client reads, so a client that reads only what it shows
-receives the same nodes from both: 100, 74,122 bytes, on an attach. This
-stands in for B4i, whose response sizes and daemon record bytes come with
-tracing (PF7). The test prints each window's peak, total and retained bytes
-and the nodes received, and runs the other scenarios once on `tail` to check
-that each raises the peak it measures.
+receives the same nodes from both: 100, 74,122 bytes, on an attach. B4i, in
+the traced pass, checks the same independence through response sizes and
+the daemon's record bytes. The test prints each window's peak, total and
+retained bytes and the nodes received, and runs the other scenarios once on
+`tail` to check that each raises the peak it measures.
 Full mode, with the scenario runner, adds `medium`, `long` and `xl`, the
 other scenarios and the B4t ratio.
 
@@ -204,7 +205,58 @@ out, terminals not restored, bad exits, unfinished turns and backend
 problems.
 
 **Tracing.** Gated passes run with tracing off. Frame causes, IPC and the
-timing breakdown come from a separate traced pass.
+timing breakdown come from a separate traced pass. A `quip` process that
+starts with `QUIP_PERF_TRACE` naming an absolute directory writes
+`<role>-<pid>-<8 hex>.jsonl` there (`quip_runtime::perf_trace`), one JSON
+record per line, each with the host's monotonic clock in microseconds
+(`t_us`), so the harness can place several processes' records on one
+timeline:
+
+- `start` (role `daemon` or `tui`, pid) first, and `end` with the number of
+  records dropped last;
+- the daemon's requests (`ipc`: the action, decode, handle and encode times,
+  response bytes, the stored record bytes the request's journal jobs read
+  and how many jobs it waited for) and journal jobs (`journal`: queue wait,
+  run time and record bytes, tagged with the request's action, or
+  `executor` for work no request waits for);
+- the client's requests (`ipc`: round trip, request and response bytes);
+- the terminal client's frames (`frame`: cause, the time from the event
+  that made it due to the start of the frame, build and draw times, the
+  transcript's rows and re-renders, and whether the logo is visible), and
+  the `attach_done` mark when an attach has delivered its history.
+
+The action is the request's tag, so a new request needs no trace change.
+Records carry sizes, times, counts and those fixed names, never content,
+paths, environment values, session names or IDs. The variable stays out of
+environment snapshots, so it never reaches tools, servers or extensions.
+
+The traced pass runs after the scenarios, on `tail` and `small` in smoke and
+on `medium`, `long` and `xl` in full mode, each with a traced daemon and
+terminal on a new copy. It attaches with `quip resume`, waits for 2 s of
+quiet, samples an idle window (5 s, full 10 s), types keys into the editor
+(20, full 100), and on `tail` (full: `long`) types as many again while a turn
+streams text and tool calls. From the traces it reports:
+
+- B2f, `frame.build` over every frame of the pass and `frame.build.<cause>`
+  per cause, with the share of frames over Pi's 16 ms and the median build
+  and draw times;
+- B4i, `ipc.attach_requests` and `ipc.attach_response_bytes` before
+  `attach_done`, and for each later fixture against the first: how much the
+  largest response of each action grew during the attach and 2 s after
+  (`ipc.attach_independence`), and how much the stored record bytes the
+  daemon read for one request of each action sent before `attach_done`
+  grew (`ipc.record_independence`, without `get_session_stats`, which reads
+  the whole session by design). The report's IPC section lists every action
+  of each fixture's window;
+- `check.trace.idle_frames`, frames other than the logo's in the idle window;
+- `check.trace`, traces missing or incomplete (no `end` record, dropped
+  records or lines that do not parse), traces that hold a path separator, a
+  fixture's content marker or the chat's ID, and steps that failed.
+
+Work the executor sends to the journal on its own, including the answers to
+requests that the executor serves (`get_chat_models`,
+`list_extension_commands`, turn control), counts as `executor`, not as the
+request's.
 
 **Qualification.** A run is qualified only when its host meets every
 precondition below. An unqualified run is still reported, with its reasons,
@@ -236,7 +288,7 @@ as a missed precondition, not a pass.
 
 | Mode | Builds | Gates |
 | --- | --- | --- |
-| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: the scenarios' checks (predicates reached, terminal restored, clean exits, turns completed, no output in an idle window), allocation and IPC; with tracing, zero idle frames and a complete trace. Latency, footprint and CPU are recorded as `info` |
+| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: the scenarios' checks (predicates reached, terminal restored, clean exits, turns completed, no output in an idle window), allocation, and from the traced pass B4i, zero idle frames and complete traces. Latency, footprint, CPU and B2f are recorded as `info` |
 | `full` | Release, on a qualified local host | Every budget, and the comparison with the profile's baseline |
 | `live` | Release, against a real local engine through a recording proxy | Reported only; it records engine versions and the effective context ceiling |
 
@@ -264,6 +316,9 @@ built with `cargo build -p quip-cli --locked`:
 | `host@20` | `attach.continue`, `attach.in_tui_switch` (30 each) |
 | `host-heavy` | `attach.continue_deep`, `attach.picker_open`, `attach.picker_select` (30 each); `keystroke.picker_search` (100) |
 
+Both then run the traced pass (see Tracing under Methodology): smoke on
+`tail` and `small`, full mode on `medium`, `long` and `xl`.
+
 Full-mode attach cases start with three untimed warm-ups; the narrow case and
 smoke's attach cases start with one. Cases run in the order listed. A case
 that runs turns (the streaming keystroke cases and `rss.idle_after_activity`)
@@ -276,11 +331,15 @@ session setup and exec, which this shows; nothing subtracts it (expected at
 most 2 ms). Both commands write
 `<OUT>/<report id>/` (default `.local/perf/` in the checkout) with
 `report.json`, `report.md`, `samples/<case>.jsonl`, the screen of every
-failed sample (all of them with `--keep-screens`) and a redacted tail of each
-daemon's log under `logs/`. They print the summary and every failure. With `--check` they exit 1 when a gated
-result fails. `--only <ID>[,<ID>...]` runs only those cases, or every case
-under an ID prefix. `run --samples <N>` takes at most N samples and one
-warm-up per case. Either option makes a full run unqualified.
+failed sample (all of them with `--keep-screens`), a redacted tail of each
+daemon's log under `logs/`, and the traced pass's files under
+`trace/<fixture>/` with its frames and attach figures in
+`samples/trace.jsonl`. They print the summary and every failure. With
+`--check` they exit 1 when a gated result fails. `--only <ID>[,<ID>...]`
+runs only those cases, or every case under an ID prefix, and the traced pass
+only when the list names `trace`. `run --samples <N>` takes at most N
+samples and one warm-up per case, and N keys in the traced pass. Either
+option makes a full run unqualified.
 
 Both commands refuse a `quip` binary that changes during the run. They record
 its size, time and inode before hashing it at the start, and before each

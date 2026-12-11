@@ -8,11 +8,12 @@
 //! first runs three turns with a tool call, opens and closes the picker and
 //! the session tree, shows `/session` and waits 5 s.
 //!
-//! An idle screen draws nothing. The client marks no frames yet (no
-//! synchronized output until PF10, no trace until PF7), so the terminal's
-//! output during the window is the redraw measure: every draw writes at
-//! least the cursor's state (ratatui hides or places it after each frame).
-//! Any output in the window counts against the case's check.
+//! An idle screen draws nothing. The client marks no frames on the terminal
+//! (no synchronized output until PF10), and these cases run untraced, so
+//! the terminal's output during the window is the redraw measure: every draw
+//! writes at least the cursor's state (ratatui hides or places it after each
+//! frame). Any output in the window counts against the case's check. The
+//! traced pass (`traced`) counts the frames themselves.
 
 use super::{
     Bench, Case, Collected, Kind, PREDICATE_TIMEOUT, Recorder,

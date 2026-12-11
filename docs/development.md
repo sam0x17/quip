@@ -2747,15 +2747,27 @@ Every case also reports `check.<case>`, the count of:
 - clients that exited badly;
 - turns that did not complete;
 - backend problems;
-- output during an idle window. The client marks no frames until PF10 and
-  traces none until PF7, and every draw writes the cursor's state, so the
-  terminal's output (`output_chunks` and `output_bytes` beside each `rss.*`
-  result) is the idle redraw measure for now.
+- output during an idle window. The client marks no frames until PF10, and
+  every draw writes the cursor's state, so the terminal's output
+  (`output_chunks` and `output_bytes` beside each `rss.*` result) is the
+  untraced cases' idle redraw measure. The traced pass below counts frames.
+
+After the cases, a traced pass (`scenarios::traced`) runs a daemon and one
+terminal per fixture (smoke: `tail` and `small`; full: `medium`, `long` and
+`xl`) with `QUIP_PERF_TRACE` naming `trace/<fixture>/` in the run directory.
+Each attaches with `quip resume`, waits for 2 s of quiet, sits through an
+idle window, types keys, and on `tail` (full: `long`) types more while a
+turn streams. `trace_read` checks each trace and reads B2f
+(`frame.build[.<cause>]`), B4i (`ipc.attach_requests`,
+`ipc.attach_response_bytes`, `ipc.attach_independence`,
+`ipc.record_independence`), `check.trace.idle_frames` and `check.trace`
+from them; [Tracing](performance/README.md#methodology) describes the
+records and figures.
 
 `check.*` results are deterministic, so they gate in smoke as well as in full
-mode. A `quip` binary that changes while the run measures it stops the run
-before the next scenario, fails `check.quip_binary` and disqualifies the run,
-and the command exits 1.
+mode, and so do B4i's. A `quip` binary that changes while the run measures it
+stops the run before the next scenario, fails `check.quip_binary` and
+disqualifies the run, and the command exits 1.
 
 A run's directory, `<out>/<report id>/`, holds:
 
@@ -2763,11 +2775,15 @@ A run's directory, `<out>/<report id>/`, holds:
 - `samples/<case>.jsonl`, with every sample;
 - the screen of each failed sample, in `samples/<case>-<sample>.screen.txt`
   (`--keep-screens` keeps every sample's screen);
-- a redacted tail of each daemon's log, under `logs/`.
+- a redacted tail of each daemon's log, under `logs/`;
+- the traced pass's trace files, under `trace/<fixture>/`, and its frames,
+  idle frames and attach figures in `samples/trace.jsonl`.
 
 `--only <ID>,...` runs only the named cases, or every case under an ID
-prefix (`attach`, `keystroke.idle_burst`). `run --samples <N>` caps each
-case's samples. Either option makes a full run unqualified.
+prefix (`attach`, `keystroke.idle_burst`), and the traced pass only when it
+names `trace` (`--only trace` runs only the pass). `run --samples <N>` caps
+each case's samples and the traced pass's keys. Either option makes a full
+run unqualified.
 `quip-perf help smoke` and `quip-perf help run` list the options. The unit
 tests check the predicates against recorded escape sequences. The `quip-perf`
 tests check the commands and the `__pty-exec` self-test: a program started
@@ -2778,6 +2794,40 @@ binary. The scenarios themselves need a built `quip`, so only
 
 ```sh
 cargo test -p quip-bench --lib --test quip_perf --locked
+```
+
+### Performance traces
+
+`quip_runtime::perf_trace` is the opt-in trace the traced pass reads
+(performance design 4.11). `quip daemon run` and the terminal client trace
+only when they start with `QUIP_PERF_TRACE` naming an absolute directory that
+the user owns, that is not a symbolic link and that not everyone can write.
+Each creates `<role>-<pid>-<8 random hex>.jsonl` there (`daemon` or `tui`)
+with `O_EXCL` and mode 0600. With any other value the process runs untraced;
+the daemon prints why to standard error, and the terminal client, whose
+screen that would garble, says nothing. Other commands never trace. Records
+reach a writer thread through a bounded channel of 4,096; a full channel
+drops the record and counts it, so tracing never blocks the work it
+measures. The writer appends an `end` record with that count when the
+process finishes, and a trace without one, or with drops, is incomplete.
+[Tracing](performance/README.md#methodology) lists the records.
+
+The hooks are `Client::exchange` and the server's connection loop for
+requests, `JournalHandle::call` and the connection's own journal calls for
+journal jobs, `quip_store::record_bytes_read`, a per-thread count of the
+stored record bytes that `check_record` validated, for record bytes, and
+`app::run`'s draws and `Worker::attach` in the terminal client. Without the
+variable a hook costs a `OnceLock` load and a branch; the record-bytes count
+is always kept. Tracing changes no output: a `quip-tui` test draws the same
+frames traced and untraced and compares the buffers. The variable stays out
+of environment snapshots, so tools, servers and extensions that a traced
+client's chat starts do not trace. The units run with the crates' tests:
+
+```sh
+cargo test -p quip-runtime --features server --lib perf_trace --locked
+cargo test -p quip-store --test record_bytes --locked
+cargo test -p quip-tui --lib frame_trace --locked
+cargo test -p quip-bench --lib trace --locked
 ```
 
 ### Microbenchmarks
