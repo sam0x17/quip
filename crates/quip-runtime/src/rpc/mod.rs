@@ -46,9 +46,9 @@ use pool::{Binding, Pool};
 use quip_types::{
     ClientAction, CommandResult, ErrorCode, EventSequence, ServerResult, Session, SessionId,
     rpc::{
-        RPC_ANCHOR_KEEPALIVE, RPC_GENERAL_IDLE_CLOSE, RPC_HANDSHAKE_TIMEOUT,
-        RPC_LARGE_RESULT_PERMITS, RpcCapability, RpcCommandHeader, RpcError, RpcErrorCode,
-        RpcEvent, RpcReady, RpcResponse, RpcSession,
+        RPC_ANCHOR_KEEPALIVE, RPC_EVENT_QUEUE_BYTES, RPC_EVENT_QUEUE_RECORDS,
+        RPC_GENERAL_IDLE_CLOSE, RPC_HANDSHAKE_TIMEOUT, RPC_LARGE_RESULT_PERMITS, RpcCapability,
+        RpcCommandHeader, RpcError, RpcErrorCode, RpcEvent, RpcReady, RpcResponse, RpcSession,
     },
 };
 use requests::{Lane, Requests};
@@ -98,7 +98,7 @@ pub enum RpcSelection {
     Continue,
 }
 
-/// Timings, which tests shorten.
+/// Timings and the event queue's size, which tests shorten.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RpcTuning {
     /// How long a new connection's `Status` may take before the daemon
@@ -113,6 +113,10 @@ pub struct RpcTuning {
     pub general_idle: Duration,
     /// How long requests in flight may take to answer after stdin ends.
     pub drain: Duration,
+    /// How many event records may wait for stdout, and how many bytes of
+    /// them. The event stream reads no more events than fit.
+    pub event_records: usize,
+    pub event_bytes: usize,
 }
 
 impl Default for RpcTuning {
@@ -123,6 +127,8 @@ impl Default for RpcTuning {
             keepalive: RPC_ANCHOR_KEEPALIVE,
             general_idle: RPC_GENERAL_IDLE_CLOSE,
             drain: Duration::from_secs(5),
+            event_records: RPC_EVENT_QUEUE_RECORDS,
+            event_bytes: RPC_EVENT_QUEUE_BYTES,
         }
     }
 }
@@ -303,7 +309,12 @@ pub async fn serve_rpc(
     let first = serde_json::to_vec(&ready).expect("rpc_ready serializes");
     let pool = Pool::new(paths.clone(), tuning, binding, control);
     let keepalive = pool.keep_alive();
-    let (output, writer) = Output::start(stdout, first, OutputLimits::default(), cursor);
+    let limits = OutputLimits {
+        event_records: tuning.event_records,
+        event_bytes: tuning.event_bytes,
+        ..OutputLimits::default()
+    };
+    let (output, writer) = Output::start(stdout, first, limits, cursor);
     let (events, pump) = EventStream::start(pool.clone(), output.clone(), tuning, cursor);
     let shared = Arc::new(Shared {
         pool,

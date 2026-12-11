@@ -41,6 +41,9 @@ pub(crate) struct FakeDaemon {
     pub blob_reads: Arc<AtomicUsize>,
     /// The events `WaitEvents` pages, oldest first.
     pub events: Arc<Mutex<Vec<JournalEvent>>>,
+    /// Each long-polling `WaitEvents`: the events it asked for at most and
+    /// those it was given.
+    pub waits: Arc<Mutex<Vec<(u32, usize)>>>,
     /// While set, `WaitEvents` fails as a daemon of another protocol does.
     pub incompatible: Arc<AtomicBool>,
 }
@@ -160,6 +163,9 @@ impl FakeDaemon {
                     .take(limit as usize)
                     .cloned()
                     .collect();
+                if wait_ms > 0 {
+                    self.waits.lock().unwrap().push((limit, page.len()));
+                }
                 if page.is_empty() && limit > 0 && wait_ms > 0 {
                     // A short wait keeps a polling client from spinning.
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;

@@ -677,15 +677,24 @@ mod tests {
         fixture: &Fixture,
         max_record: usize,
     ) -> (EventStream, JoinHandle<()>, Lines<BufReader<DuplexStream>>) {
-        let (control, pid) = pool::handshake(&fixture.paths, LIMIT).await.unwrap();
-        let tuning = RpcTuning::default();
-        let binding = Binding::saved(SessionId::new(), pid, 0);
-        let pool = Pool::new(fixture.paths.clone(), tuning, binding, control);
-        let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
         let limits = OutputLimits {
             max_record,
             ..OutputLimits::default()
         };
+        pump_with(fixture, limits, 64 * 1024).await
+    }
+
+    /// A pump writing within `limits` to a stdout pipe of `stdout_bytes`.
+    async fn pump_with(
+        fixture: &Fixture,
+        limits: OutputLimits,
+        stdout_bytes: usize,
+    ) -> (EventStream, JoinHandle<()>, Lines<BufReader<DuplexStream>>) {
+        let (control, pid) = pool::handshake(&fixture.paths, LIMIT).await.unwrap();
+        let tuning = RpcTuning::default();
+        let binding = Binding::saved(SessionId::new(), pid, 0);
+        let pool = Pool::new(fixture.paths.clone(), tuning, binding, control);
+        let (rpc_stdout, stdout) = tokio::io::duplex(stdout_bytes);
         let (output, _writer) =
             Output::start(rpc_stdout, b"{\"type\":\"rpc_ready\"}".to_vec(), limits, 0);
         let (events, task) = EventStream::start(pool, output, tuning, 0);
@@ -743,6 +752,73 @@ mod tests {
         let small = next(&mut stdout).await;
         assert_eq!(small["seq"], 2);
         assert_eq!(small["event"]["event"]["data"]["name"], "small");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_host_that_stops_reading_stops_the_pump_which_reads_only_what_the_queue_has_room_for()
+    {
+        let fixture = fixture();
+        let limits = OutputLimits {
+            event_records: 2,
+            ..OutputLimits::default()
+        };
+        // A pipe smaller than one record stalls the writer.
+        let (events, task, mut stdout) = pump_with(&fixture, limits, 64).await;
+        let journal = Change {
+            journal: Some(true),
+            ..Change::default()
+        };
+        events.subscribe(journal, None).await.unwrap();
+        let session_id = SessionId::new();
+        fixture
+            .daemon
+            .events
+            .lock()
+            .unwrap()
+            .extend((1..=20).map(|sequence| JournalEvent {
+                version: 1,
+                sequence,
+                recorded_at: 0,
+                session_id,
+                event: Event::SessionRenamed {
+                    name: format!("name {sequence}"),
+                    metadata_revision: sequence,
+                },
+            }));
+
+        // The writer holds one record it cannot finish and the queue the
+        // other; the pump waits for room without asking the daemon for more.
+        let waits = || fixture.daemon.waits.lock().unwrap().clone();
+        let stalled = tokio::time::timeout(LIMIT, async {
+            loop {
+                let before = waits();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if waits() == before && before.iter().any(|(_, given)| *given > 0) {
+                    break before;
+                }
+            }
+        })
+        .await
+        .expect("the pump stops polling");
+        let read: usize = stalled.iter().map(|(_, given)| given).sum();
+        assert_eq!(read, limits.event_records, "{stalled:?}");
+
+        // Once the host reads again, every event follows in order.
+        for sequence in 1..=20 {
+            let record = next(&mut stdout).await;
+            assert_eq!(record["type"], "journal_event");
+            assert_eq!(record["seq"], sequence);
+        }
+        let waits = waits();
+        assert!(
+            waits
+                .iter()
+                .all(|(asked, given)| (1..=2).contains(asked) && *given <= *asked as usize),
+            "each poll asks for no more than the queue has room for: {waits:?}"
+        );
+        let read: usize = waits.iter().map(|(_, given)| given).sum();
+        assert_eq!(read, 20, "each event is read once");
         task.abort();
     }
 

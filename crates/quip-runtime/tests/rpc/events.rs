@@ -280,7 +280,19 @@ async fn a_host_that_stops_reading_holds_the_stream_back_without_losing_events()
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start(&endpoint, None).await;
-    let (session, options) = saved_chat(&fixture, &mut client).await;
+    let session = fixture.session(&mut client, "rpc events").await;
+    // A queue of four records fills soon after the host stops reading, so
+    // the stream stops reading the journal and catches up from it later.
+    let tuning = RpcTuning {
+        event_records: 4,
+        event_bytes: 4096,
+        ..RpcTuning::default()
+    };
+    let options = fixture.options(
+        RpcSelection::Existing(session.id),
+        PreparedSetup::default(),
+        tuning,
+    );
     // A pipe smaller than one record stalls the writer.
     let (mut host, ready) = fixture.rpc(options, 256).await;
     let cursor = ready["eventCursor"].as_u64().unwrap();
@@ -289,10 +301,16 @@ async fn a_host_that_stops_reading_holds_the_stream_back_without_losing_events()
         .await;
     assert_eq!(data(&subscribed)["cursor"], cursor);
 
-    // The turn runs to its end while the host reads nothing.
-    let run_id = begin(&mut client, &session, said("Say hello")).await;
+    // The turn streams a reply far longer than a preview holds, in pieces,
+    // and runs to its end while the host reads nothing.
+    let run_id = begin(&mut client, &session, said("Say a lot")).await;
     let mut stream = request(&listener).await;
-    reply(&mut stream, "Hello from a stalled host.").await;
+    let piece = "0123456789abcdef".repeat(256);
+    chunked(&mut stream, &delta(json!({"content": piece}), Value::Null)).await;
+    for _ in 1..64 {
+        chunk(&mut stream, &delta(json!({"content": piece}), Value::Null)).await;
+    }
+    finish(&mut stream, "end").await;
     assert_eq!(
         finished(&mut client, run_id).await.state,
         RunState::Completed
@@ -305,9 +323,27 @@ async fn a_host_that_stops_reading_holds_the_stream_back_without_losing_events()
     assert_eq!(journal_events(&records), expected, "every event, in order");
     let sessions = session_events(&records);
     assert_eq!(kinds(&sessions)[..2], ["agent_start", "turn_start"]);
+    let gaps = sessions
+        .iter()
+        .filter(|record| record["type"] == "resync" && record["reason"] == "stream_gap")
+        .count();
+    assert!(gaps <= 1, "{gaps} gaps");
+    let text = piece.repeat(64) + "end";
+    let streamed: String = sessions
+        .iter()
+        .filter_map(|record| record["assistantMessageEvent"]["delta"].as_str())
+        .collect();
+    if gaps == 0 {
+        assert!(text.starts_with(&streamed));
+    }
+    let reply = sessions
+        .iter()
+        .find(|record| record["type"] == "message_end" && record["message"]["role"] == "assistant")
+        .expect("the reply ends");
+    assert_eq!(reply["message"]["stopReason"], "stop");
     assert_eq!(
-        sessions[sessions.len() - 4]["message"]["content"],
-        json!([{"type": "text", "text": "Hello from a stalled host."}])
+        reply["message"]["content"],
+        json!([{"type": "text", "text": text}])
     );
     assert_eq!(host.close().await, RpcExit::InputClosed);
     daemon.stop().await;
