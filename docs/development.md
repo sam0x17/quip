@@ -881,10 +881,12 @@ staging on the Mac all download through `mirror::fetch_model`. Each reads
 Hugging Face stays the only source unless it fails in one of the ways
 `fallback_reason` lists above. Lightpanda, the oMLX environment and Linux
 backend files keep the plain downloader and never fall back. The daemon
-downloads no models today and does not build the `mirror` feature; when
-daemon jobs download models (model-install MIA2), they pass
-`Fallback::Off` until the protocol can carry the notice to a client and its
-answer back.
+(`quip daemon run`) is the same binary, so `mirror` is built into it too,
+but no daemon code calls `mirror::fetch_model` today. When daemon jobs
+download models (model-install MIA2), they must pass `Fallback::Off` until
+the protocol can carry the notice to a client and its answer back. Until
+then CI fails if daemon code names the fallback
+([Feature boundaries](#feature-boundaries)).
 
 When the fallback applies, the CLI prints on their own lines, above the
 progress bar:
@@ -3080,6 +3082,13 @@ dependency exclusions current as native tools and MCP gain dependencies; the SDK
 must stay usable without either implementation. The example extension builds by
 itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
 the runtime, Tokio, the MCP client, and native search/process libraries.
+
+`quip-cli` enables the `mirror` feature of `quip-models`, and the daemon
+(`quip daemon run`) is the same binary, so no feature boundary keeps the
+Pirate Face fallback out of it. CI instead fails if `quip-cli`'s
+`daemon_cli.rs` or the sources of `quip-runtime`, `quip-agent` or
+`quip-store` name `mirror::`, `fetch_model` or `Fallback::On`, since a
+daemon job cannot show the privacy notice.
 
 The TUI's normal, build, and development dependency trees must exclude
 `quip-agent`, `quip-store`, `quip-models`, and `quip-tools`. Its
