@@ -152,12 +152,14 @@ Times turns against a real engine (performance design 4.13). Puts a
 recording proxy between <URL>, an OpenAI-compatible chat-completions
 endpoint on a loopback host, and an isolated daemon of <PATH> (cargo build
 --release --locked -p quip-cli). Reads the chat's effective context ceiling
-from that daemon and builds active@N at 0.9 of it, 2% below its compaction
-trigger, or uses a new chat with no history when the ceiling holds no
-active@N. Then runs one warm-up turn and the measured turns of a
-one-sentence prompt with the daemon traced, and divides each turn into
-backend, harness, queue, retry and tool time from the proxy's timestamps
-and the daemon's spans. A measured turn whose time to first delta exceeds 5
+from that daemon and has it count the context, with the engine's tokenizer
+or its own estimate, while the proxy refuses completions. Builds active@N
+at 0.9 of the ceiling, 2% below its compaction trigger, with the daemon's
+count and every turn's prompt and answer below the trigger, or uses a new
+chat with no history when none fits. Then runs one warm-up turn and the
+measured turns of a one-sentence prompt with the daemon traced, and divides
+each turn into backend, harness, queue, retry and tool time from the
+proxy's timestamps and the daemon's spans. A measured turn whose time to first delta exceeds 5
 times the median is a cold load: left out and counted. The engine is never
 started, stopped or reconfigured; its version comes from its read-only
 status endpoints. Nothing is gated or compared with a baseline. On Linux it
@@ -169,7 +171,8 @@ Options:
       --quip-bin <PATH>           The quip binary to measure
       --upstream <URL>            The engine's chat-completions URL
       --upstream-tokenizer <URL>  The engine's tokenizer URL, so the daemon
-                                  counts tokens with the engine's tokenizer
+                                  counts real tokens; pass it when the
+                                  daemon can count with it
       --model <NAME>              The engine's model name [default: the
                                   daemon's]
       --context-tokens <N>        The engine's context window [default: the
