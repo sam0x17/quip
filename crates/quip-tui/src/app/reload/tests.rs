@@ -1215,6 +1215,28 @@ fn theme_conflicts_list_collisions_then_failed_paths_with_their_sources() {
 }
 
 #[test]
+fn theme_paths_reach_the_terminal_without_escape_sequences() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let dir = root.join("e\u{1b}]52;c;aGk=\u{7}vil");
+    std::fs::create_dir_all(&dir).unwrap();
+    let broken = dir.join("broken.json");
+    std::fs::write(&broken, "{").unwrap();
+    let rows = theme_conflicts(&root, std::slice::from_ref(&broken));
+    assert!(
+        rows.iter()
+            .all(|row| !row.contains('\u{1b}') && !row.contains('\u{7}')),
+        "{rows:?}"
+    );
+    let shown = root.join("evil/broken.json");
+    assert_eq!(rows[1], format!("  {}", shown.display()));
+    assert!(
+        rows[2].starts_with(&format!("    Failed to parse theme {}: ", shown.display())),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn a_theme_file_loaded_twice_labels_its_skipped_copy_too() {
     let root = tempfile::tempdir().unwrap();
     // The config directory is read at its real path.

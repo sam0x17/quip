@@ -523,6 +523,23 @@ fn opening_the_panel_keeps_the_theme_this_run_shows_and_notes_a_hand_edit() {
     }
 }
 
+#[test]
+fn the_theme_row_draws_the_setting_and_the_run_theme_without_escape_sequences() {
+    let evil = "evil\u{1b}]0;title\u{7}\u{1b}[2J";
+    let (_root, mut app) = chat(Some(evil), Some(&format!("{evil}/{evil}")), false);
+    let rows = appearance_rows(&mut app);
+    assert!(
+        rows.iter()
+            .all(|row| !row.contains('\u{1b}') && !row.contains('\u{7}')),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row == " ▸ Theme         evil (this run: evil/evil)"),
+        "{rows:?}"
+    );
+}
+
 /// More presses than any page or theme list here has rows.
 const PRESS_LIMIT: usize = 20;
 
