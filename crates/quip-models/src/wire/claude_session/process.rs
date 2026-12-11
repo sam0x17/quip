@@ -11,6 +11,8 @@
 //!   cap kills the group. It is cancel safe: a partial line waits in the
 //!   step for the next call, and the watchdogs count from the spawn or the
 //!   last line, not from the call.
+//! - **Writing.** [`StepProcess::send`] writes one stdin line under the
+//!   same watchdog, so a `claude` that stops reading is killed too.
 //! - **Cancel.** Dropping a [`StepProcess`] that hasn't finished kills its
 //!   group with `SIGKILL`, removes the step directory, and reaps the child in
 //!   the background, removing the directory again once it is gone. No
@@ -139,8 +141,8 @@ pub enum LaunchError {
     Start(io::ErrorKind),
 }
 
-/// Why a stdout line couldn't be read. Every variant but [`Self::Io`]
-/// killed the group.
+/// Why a stdout line couldn't be read or a stdin line written. The
+/// timeouts and caps killed the group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StepError {
     #[error("claude printed nothing within {} s of starting", .0.as_secs_f64())]
@@ -151,8 +153,12 @@ pub enum StepError {
     LineTooLong(usize),
     #[error("claude printed more than {0} bytes")]
     OutputTooLarge(usize),
-    #[error("reading from claude failed ({0})")]
+    #[error("reading from or writing to claude failed ({0})")]
     Io(io::ErrorKind),
+    /// An earlier [`StepProcess::send`] was dropped or failed partway, so
+    /// stdin may end in part of a line; the step can't go on.
+    #[error("an earlier write to claude's stdin stopped partway")]
+    TornWrite,
 }
 
 /// Everything one step runs: the program, its arguments, its whole
@@ -314,6 +320,8 @@ pub struct StepProcess {
     partial: Vec<u8>,
     /// When the current watchdog period began: the spawn, then each line.
     last_line: Instant,
+    /// A [`Self::send`] began and didn't finish.
+    torn_write: bool,
     stderr: Option<JoinHandle<(Vec<u8>, bool)>>,
     sampler: JoinHandle<()>,
     peak_rss: Arc<AtomicU64>,
@@ -442,6 +450,7 @@ impl StepProcess {
             stdout,
             partial: Vec::new(),
             last_line: Instant::now(),
+            torn_write: false,
             stderr,
             sampler,
             peak_rss,
@@ -498,15 +507,61 @@ impl StepProcess {
         self.idle = idle;
     }
 
-    /// Writes one stdin line; `line` must not hold a newline.
-    pub async fn send(&mut self, line: &[u8]) -> io::Result<()> {
+    /// The watchdog in force: [`Limits::startup`] until the first stdout
+    /// line, then the idle limit, each counted from [`Self::last_line`].
+    fn watchdog(&self) -> (Instant, StepError, KillReason) {
+        if self.lines == 0 {
+            (
+                self.last_line + self.limits.startup,
+                StepError::StartupTimeout(self.limits.startup),
+                KillReason::StartupTimeout,
+            )
+        } else {
+            (
+                self.last_line + self.idle,
+                StepError::IdleTimeout(self.idle),
+                KillReason::IdleTimeout,
+            )
+        }
+    }
+
+    /// Writes one stdin line; `line` must not hold a newline. The write
+    /// must finish under the watchdog [`Self::next_line`] uses, the startup
+    /// limit before the first stdout line and the idle limit after it: a
+    /// `claude` that stops reading its stdin while Quip writes a large frame
+    /// is killed as one that stops printing is.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe. A dropped call can leave part of the line written,
+    /// so every later call fails with [`StepError::TornWrite`]; drop the
+    /// step instead.
+    pub async fn send(&mut self, line: &[u8]) -> Result<(), StepError> {
+        if self.torn_write {
+            return Err(StepError::TornWrite);
+        }
+        let (deadline, timed_out, reason) = self.watchdog();
         let stdin = self
             .stdin
             .as_mut()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        stdin.write_all(line).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await
+            .ok_or(StepError::Io(io::ErrorKind::BrokenPipe))?;
+        self.torn_write = true;
+        let write = async {
+            stdin.write_all(line).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await
+        };
+        match tokio::time::timeout_at(deadline, write).await {
+            Err(_) => {
+                self.kill(reason);
+                Err(timed_out)
+            }
+            Ok(Err(error)) => Err(StepError::Io(error.kind())),
+            Ok(Ok(())) => {
+                self.torn_write = false;
+                Ok(())
+            }
+        }
     }
 
     /// Closes stdin. Claude Code exits once it has finished what it is
@@ -538,24 +593,11 @@ impl StepProcess {
     /// kept for the next call, and the watchdogs keep counting from the
     /// spawn or the last line, whatever calls came between.
     pub async fn next_line(&mut self) -> Result<Option<Vec<u8>>, StepError> {
+        let (deadline, timed_out, reason) = self.watchdog();
         let Some(stdout) = self.stdout.as_mut() else {
             return Ok(None);
         };
-        let (limit, timed_out, reason) = if self.lines == 0 {
-            (
-                self.limits.startup,
-                StepError::StartupTimeout(self.limits.startup),
-                KillReason::StartupTimeout,
-            )
-        } else {
-            (
-                self.idle,
-                StepError::IdleTimeout(self.idle),
-                KillReason::IdleTimeout,
-            )
-        };
         let max_line = self.limits.max_line;
-        let deadline = self.last_line + limit;
         let read =
             tokio::time::timeout_at(deadline, read_line(stdout, &mut self.partial, max_line)).await;
         let line = match read {
@@ -1123,6 +1165,51 @@ mod tests {
         assert_eq!(result.unwrap_err(), StepError::IdleTimeout(limit));
         assert!(after < Duration::from_secs(2), "{after:?}");
         assert_eq!(process.finish().await.killed, Some(KillReason::IdleTimeout));
+    }
+
+    /// A `claude` that stops reading its stdin can't hold a large write up
+    /// past the watchdog: the group is killed as for a missed line.
+    #[tokio::test]
+    async fn a_write_nobody_reads_ends_at_the_watchdog() {
+        let limit = Duration::from_millis(300);
+        let limits = Limits {
+            startup: limit,
+            ..Limits::default()
+        };
+        let (_dir, mut process) = shell("sleep 30", limits).await;
+        let line = vec![b'x'; 1024 * 1024];
+        let started = Instant::now();
+        let sent = tokio::time::timeout(Duration::from_secs(5), process.send(&line))
+            .await
+            .expect("the watchdog ends the write");
+        assert_eq!(sent.unwrap_err(), StepError::StartupTimeout(limit));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(process.killed(), Some(KillReason::StartupTimeout));
+        assert_eq!(
+            process.finish().await.killed,
+            Some(KillReason::StartupTimeout)
+        );
+    }
+
+    /// Lines are written whole; a send dropped partway leaves stdin inside a
+    /// line, so the sends after it are refused rather than appended to it.
+    #[tokio::test]
+    async fn a_dropped_write_refuses_the_writes_after_it() {
+        let (_dir, mut process) = shell(
+            r#"read -r line; echo "got $line"; sleep 30"#,
+            Limits::default(),
+        )
+        .await;
+        process.send(b"hello").await.unwrap();
+        assert_eq!(
+            process.next_line().await.unwrap().as_deref(),
+            Some(&b"got hello"[..])
+        );
+        let line = vec![b'x'; 1024 * 1024];
+        let dropped = tokio::time::timeout(Duration::from_millis(200), process.send(&line)).await;
+        assert!(dropped.is_err(), "nobody reads the rest");
+        assert_eq!(process.send(b"{}").await.unwrap_err(), StepError::TornWrite);
+        assert_eq!(process.killed(), None);
     }
 
     fn scratch_step() -> (tempfile::TempDir, StepDir) {
