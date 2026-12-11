@@ -57,7 +57,7 @@ On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and 
 cargo install --locked quip-cli && quip setup
 ```
 
-Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Once the daemon runs, setup measures this Mac with the capacity probe, which stops the model for about 10 minutes and applies the largest context that held, without a restart. A rerun with a matching measurement skips it. Until a probe finishes, for example after Ctrl-C or `quip setup --skip-probe`, the engine uses a conservative 262,144-token context, or 131,072 below 128 GiB of memory; run `quip probe` to measure later. Run `quip doctor` to check the installation.
+Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Once the daemon runs, setup measures this Mac with the capacity probe, which stops the model for about 8 minutes, usually under 20 and at most 45, and applies the largest context that held, without a restart. A rerun with a matching measurement skips it. Until a probe finishes, for example after Ctrl-C or `quip setup --skip-probe`, the engine uses a conservative 262,144-token context, or 131,072 below 128 GiB of memory; run `quip probe` to measure later. Run `quip doctor` to check the installation.
 
 ### Linux
 
