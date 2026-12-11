@@ -37,7 +37,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
-# The performance trace's timestamps read the shared monotonic clock (time).
+# The performance trace's timestamps read the shared monotonic clock (time),
+# outside Apple systems.
 rustix = { workspace = true, features = ["fs", "time"] }
 quip-store = { workspace = true, optional = true }
 fs2 = { workspace = true, optional = true }
@@ -67,6 +68,11 @@ bench = ["server"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 sysctl = { version = "0.7.1", optional = true }
+
+# The performance trace's timestamps read the clock `Instant` reads, which
+# on Apple systems is CLOCK_UPTIME_RAW, a clock rustix does not name.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+nix = { version = "0.30.1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 # The shared MCP fakes, for tests the package leaves out.

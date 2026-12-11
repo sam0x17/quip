@@ -3148,6 +3148,7 @@ dependencies = [
  "flate2",
  "fs2",
  "lzma-rust2",
+ "nix",
  "plist",
  "quip-agent",
  "quip-external-config",

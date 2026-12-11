@@ -57,8 +57,9 @@ pub const AGREEMENT_BUDGET: f64 = 1.0;
 /// How far a served request's arrival may lie outside its `generate` span
 /// on the shared clock.
 const MATCH_SLACK_US: u64 = 1_000;
-/// How far a span's ends may stray from their order: the daemon places each
-/// span on the trace clock with its own reading of both clocks.
+/// How far a span's ends may stray from their order: the daemon places its
+/// spans on the trace clock from one reading of both clocks and rounds them
+/// to whole microseconds.
 const CLOCK_SLACK_US: u64 = 50;
 
 /// The span kinds of a turn that counts tokens and calls a tool. The

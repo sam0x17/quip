@@ -241,7 +241,10 @@ starts with `QUIP_PERF_TRACE` naming an absolute directory writes
 `<role>-<pid>-<8 hex>.jsonl` there (`quip_runtime::perf_trace`), one JSON
 record per line, each with the host's monotonic clock in microseconds
 (`t_us`), so the harness can place several processes' records on one
-timeline:
+timeline. It is the clock Rust's `Instant` reads (`CLOCK_UPTIME_RAW` on
+macOS, `CLOCK_MONOTONIC` on Linux), and the daemon places every span from
+one reading of both, so spans keep the order and nesting of the instants
+they were measured with. The records are:
 
 - `start` (role `daemon` or `tui`, pid) first, and `end` with the number of
   records dropped last;

@@ -12,7 +12,8 @@
 //! [`EXECUTOR`].
 //!
 //! The executor's spans (`quip_agent::perf`) reach the trace through
-//! [`install_spans`], one `span` record each.
+//! [`install_spans`], one `span` record each, placed on the trace clock
+//! from one reading of both clocks taken when the sink is installed.
 
 use super::{EXECUTOR, Ipc, JournalJob, Record, Span, Trace, action_of, get, micros, now_us};
 use quip_agent::perf;
@@ -218,26 +219,69 @@ impl Job {
 /// Sends the executor's spans to this process's trace. The daemon calls it
 /// once, when its trace opens.
 pub(super) fn install_spans() {
-    perf::install(Arc::new(Spans));
+    perf::install(Arc::new(Spans {
+        anchor: Anchor::now(),
+    }));
 }
 
 /// The executor's span sink: each span becomes a `span` record.
-struct Spans;
+struct Spans {
+    anchor: Anchor,
+}
 
 impl perf::SpanSink for Spans {
     fn record(&self, span: &perf::Span) {
         if let Some(trace) = get() {
-            trace.record(span_record(span, Instant::now(), now_us()));
+            trace.record(span_record(span, self.anchor));
         }
     }
 }
 
-/// The record of `span`, placed on the trace's clock by a reading of both
-/// clocks: `now` is `now_us` microseconds.
-fn span_record(span: &perf::Span, now: Instant, now_us: u64) -> Record {
+/// An instant and the trace time at it, from which every span of the
+/// process is placed. Spans are recorded as they end, a run's root seconds
+/// after its first children. Placed from a reading of both clocks at each
+/// record, a span would move by the time between the two reads and, if the
+/// clocks ran at different rates, by their drift since it began, so a run
+/// could begin after its first child. Placed from one anchor, spans keep
+/// the order and nesting of their instants.
+#[derive(Clone, Copy, Debug)]
+struct Anchor {
+    instant: Instant,
+    t_us: u64,
+}
+
+impl Anchor {
+    /// The tightest of a few readings of both clocks.
+    fn now() -> Self {
+        let read = || {
+            let before = Instant::now();
+            let t_us = now_us();
+            let gap = before.elapsed();
+            let instant = before + gap / 2;
+            (gap, Self { instant, t_us })
+        };
+        let (_, anchor) = (0..8)
+            .map(|_| read())
+            .min_by_key(|&(gap, _)| gap)
+            .unwrap_or_else(read);
+        anchor
+    }
+
+    /// `instant` on the trace clock.
+    fn at(self, instant: Instant) -> u64 {
+        if instant >= self.instant {
+            self.t_us.saturating_add(micros(instant - self.instant))
+        } else {
+            self.t_us.saturating_sub(micros(self.instant - instant))
+        }
+    }
+}
+
+/// The record of `span`, placed on the trace's clock from `anchor`.
+fn span_record(span: &perf::Span, anchor: Anchor) -> Record {
     let since = |at: Instant| micros(at.saturating_duration_since(span.start));
     Record::Span(Span {
-        t_us: now_us.saturating_sub(micros(now.saturating_duration_since(span.start))),
+        t_us: anchor.at(span.start),
         name: span.kind.name().into(),
         run: span.run,
         seq: span.seq,
@@ -272,8 +316,11 @@ mod tests {
             opened: Some(start + Duration::from_micros(100)),
             first_event: Some(start + Duration::from_micros(250)),
         };
-        let now = start + Duration::from_micros(1_000);
-        let record = span_record(&span, now, 50_000);
+        let anchor = Anchor {
+            instant: start + Duration::from_micros(1_000),
+            t_us: 50_000,
+        };
+        let record = span_record(&span, anchor);
         assert_eq!(
             record,
             Record::Span(Span {
@@ -307,12 +354,75 @@ mod tests {
                 first_event: None,
                 ..span
             },
-            now,
-            50_000,
+            anchor,
         );
         assert_eq!(
             serde_json::to_string(&root).unwrap(),
             r#"{"kind":"span","t_us":49000,"name":"run","run":3,"seq":7,"dur_us":900,"incomplete":true}"#
         );
+    }
+
+    #[test]
+    fn a_run_recorded_seconds_after_its_first_child_still_holds_it() {
+        // The hosted macOS turn that failed: its first `load_context` ended
+        // 169 ms into the run and the run 9.87 s in, while the trace clock
+        // of the time gained about 165 µs a second on `Instant`.
+        let start = Instant::now();
+        let span = |kind, seq, parent, from: u64, to: u64| perf::Span {
+            kind,
+            run: 1,
+            seq,
+            parent,
+            start: start + Duration::from_micros(from),
+            end: start + Duration::from_micros(to),
+            incomplete: false,
+            items: 0,
+            bytes: 0,
+            opened: None,
+            first_event: None,
+        };
+        let run = span(perf::Kind::Run, 1, None, 0, 9_870_693);
+        let load = span(perf::Kind::LoadContext, 2, Some(1), 20, 169_172);
+        let placed = |span: &perf::Span, anchor: Anchor| match span_record(span, anchor) {
+            Record::Span(record) => (record.t_us, record.t_us + record.dur_us),
+            other => panic!("not a span: {other:?}"),
+        };
+        let drifting = |instant: Instant| {
+            let elapsed = micros(instant - start);
+            Anchor {
+                instant,
+                t_us: 1_000_000 + elapsed + elapsed * 165 / 1_000_000,
+            }
+        };
+        // Placed from a reading of that clock as each span ended, the run
+        // began 1.6 ms after its child.
+        let (run_from, _) = placed(&run, drifting(run.end));
+        let (load_from, _) = placed(&load, drifting(load.end));
+        assert_eq!(run_from - load_from, 1_581);
+        // From one anchor, on any clock, the run holds its child.
+        for anchor in [drifting(start), Anchor::now()] {
+            let (run_from, run_to) = placed(&run, anchor);
+            let (load_from, load_to) = placed(&load, anchor);
+            assert!(
+                run_from <= load_from && load_to <= run_to,
+                "{load_from}..{load_to} outside {run_from}..{run_to}"
+            );
+        }
+        let (run_from, _) = placed(&run, drifting(start));
+        let (load_from, _) = placed(&load, drifting(start));
+        assert_eq!(load_from - run_from, 20);
+    }
+
+    #[test]
+    fn the_anchor_is_a_reading_of_the_trace_clock() {
+        let before = now_us();
+        let anchor = Anchor::now();
+        let after = now_us();
+        assert!((before..=after).contains(&anchor.t_us));
+        assert_eq!(anchor.at(anchor.instant), anchor.t_us);
+        let later = anchor.instant + Duration::from_micros(2_500);
+        assert_eq!(anchor.at(later), anchor.t_us + 2_500);
+        let earlier = anchor.instant - Duration::from_micros(2_500);
+        assert_eq!(anchor.at(earlier), anchor.t_us - 2_500);
     }
 }

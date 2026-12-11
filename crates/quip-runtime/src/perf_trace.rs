@@ -16,7 +16,9 @@
 //! content, paths, environment values, session names or IDs.
 //! `t_us` is the system's monotonic clock in microseconds ([`now_us`]),
 //! which every process on the host reads alike, so the harness can place
-//! the records of several processes in one timeline.
+//! the records of several processes in one timeline. It is the clock
+//! [`Instant`](std::time::Instant) reads, so a time measured with `Instant`
+//! keeps its place and length on it however long ago it was taken.
 //!
 //! Without the variable, a hook costs one [`OnceLock`] load and a branch.
 //! The harness sets the variable only in its traced pass; the gated
@@ -101,12 +103,39 @@ pub fn mark(name: &'static str) {
     }
 }
 
-/// Microseconds on the system's monotonic clock (`CLOCK_MONOTONIC`), which
-/// all processes on the host share.
+/// Microseconds on the system's monotonic clock that [`std::time::Instant`]
+/// reads, which all processes on the host share: `CLOCK_UPTIME_RAW` on Apple
+/// systems and `CLOCK_MONOTONIC` elsewhere.
+///
+/// macOS's `CLOCK_MONOTONIC` is another clock: the calendar clock less the
+/// boot time, which counts time asleep and runs at the rate time
+/// synchronization slews the calendar clock to. On a freshly booted hosted
+/// runner it gained about 165 µs a second on `Instant`, so a span measured
+/// with `Instant` and placed on it seconds later moved by milliseconds.
 pub fn now_us() -> u64 {
+    instant_clock_us()
+}
+
+/// `CLOCK_UPTIME_RAW`, which `rustix` does not name. `Instant::now` panics
+/// alike when it cannot be read.
+#[cfg(target_vendor = "apple")]
+fn instant_clock_us() -> u64 {
+    use nix::time::{ClockId, clock_gettime};
+    let now = clock_gettime(ClockId::from_raw(nix::libc::CLOCK_UPTIME_RAW))
+        .expect("CLOCK_UPTIME_RAW can be read");
+    timestamp(now.tv_sec(), now.tv_nsec())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn instant_clock_us() -> u64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
-    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
+    timestamp(now.tv_sec, now.tv_nsec)
+}
+
+/// Whole microseconds of a clock's seconds and nanoseconds.
+fn timestamp(seconds: impl TryInto<u64>, nanos: impl TryInto<u64>) -> u64 {
+    let seconds = seconds.try_into().unwrap_or(0);
+    let nanos = nanos.try_into().unwrap_or(0);
     seconds
         .saturating_mul(1_000_000)
         .saturating_add(nanos / 1_000)

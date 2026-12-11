@@ -36,6 +36,36 @@ fn tracing_is_off_unless_the_variable_names_a_usable_directory() {
 }
 
 #[test]
+fn the_trace_clock_is_the_clock_instants_read() {
+    // A reading of the trace clock lies between the instants around it, so
+    // a second measures the same on both clocks, give or take the gaps
+    // between the readings and their rounding to whole microseconds. macOS's
+    // CLOCK_MONOTONIC gains on them by the rate time synchronization slews
+    // the calendar clock: 9 µs a second on a workstation, 165 on a hosted
+    // runner.
+    let read = || {
+        (0..16)
+            .map(|_| {
+                let before = std::time::Instant::now();
+                let t_us = now_us();
+                (before, t_us, std::time::Instant::now())
+            })
+            .min_by_key(|(before, _, after)| *after - *before)
+            .expect("readings")
+    };
+    let (first_before, first, first_after) = read();
+    std::thread::sleep(Duration::from_secs(1));
+    let (second_before, second, second_after) = read();
+    let shortest = micros(second_before - first_after).saturating_sub(1);
+    let longest = micros(second_after - first_before) + 1;
+    assert!(
+        (shortest..=longest).contains(&(second - first)),
+        "the trace clock measured {} µs between instants {shortest} to {longest} µs apart",
+        second - first
+    );
+}
+
+#[test]
 fn hostile_directories_are_refused_before_anything_is_written() {
     let root = tempfile::tempdir().unwrap();
     let real = root.path().join("real");
