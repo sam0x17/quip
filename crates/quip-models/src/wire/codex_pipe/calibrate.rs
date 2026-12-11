@@ -13,9 +13,11 @@
 //! started exactly as the pipe starts them:
 //!
 //! 1. a fresh thread: the `thread/start` answer, the echoes of a fixed
-//!    history that exercises Codex's normalizations (ids, reasoning,
-//!    images, calls and outputs) audited as the pipe audits them, and one
-//!    request equal to the echoes apart from ids;
+//!    history that exercises Codex's normalizations (ids, history
+//!    metadata, reasoning, images, calls and outputs) audited as the pipe
+//!    audits them, and one request equal to the echoes apart from ids and
+//!    the history metadata, which Codex clears from requests to a provider
+//!    other than OpenAI;
 //! 2. two calls held and answered: one next request, equal to the first
 //!    plus the calls and their outputs, apart from ids;
 //! 3. an inject on the idle thread: the next request extends the last by
@@ -549,19 +551,11 @@ fn call(id: &str, n: u32) -> Value {
            "arguments": format!("{{\"n\":{n}}}"), "status": "completed"})
 }
 
-/// `items` without ids, for comparing what Codex sends with what it
+/// `items` without ids and Codex's history metadata
+/// ([`audit::without_ids`]), for comparing what Codex sends with what it
 /// echoed or was sent.
 fn without_ids(items: &[Value]) -> Vec<Value> {
-    items
-        .iter()
-        .map(|item| {
-            let mut item = item.clone();
-            if let Some(object) = item.as_object_mut() {
-                object.remove("id");
-            }
-            item
-        })
-        .collect()
+    items.iter().map(audit::without_ids).collect()
 }
 
 fn input(request: &Value) -> Vec<Value> {

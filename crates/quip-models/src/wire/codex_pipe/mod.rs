@@ -61,7 +61,7 @@ mod replay;
 mod session;
 mod stream;
 
-pub use audit::{AGENTS_PREFIX, Scaffold, audit, check_item};
+pub use audit::{AGENTS_PREFIX, HISTORY_METADATA, Scaffold, audit, check_item, without_ids};
 pub use calibrate::{
     CALIBRATION_DIR, CALIBRATION_LIMIT, CalibrationRecord, CalibrationStore, CalibrationTarget,
     CodexBinary, MIN_CODEX_PIPE, TESTED_CODEX_PIPE, calibrate, find_binary, tested, too_old,

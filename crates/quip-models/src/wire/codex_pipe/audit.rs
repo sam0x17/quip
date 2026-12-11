@@ -16,7 +16,8 @@
 //!    global `AGENTS.md`, which `thread/start`'s answer listed.
 //!
 //! The injected items follow, each equal to what Quip sent apart from ids,
-//! the `null` `content` and `encrypted_content` Codex gives reasoning, a
+//! Codex's history metadata on every item ([`HISTORY_METADATA`]), the
+//! `null` `content` and `encrypted_content` Codex gives reasoning, a
 //! dropped image `detail`, and the images Codex re-encodes itself, which
 //! must come out in the format and at the size Codex's rules give
 //! ([`ImageFacts::as_codex_sends`]). Anything else, such as another
@@ -165,19 +166,38 @@ fn check_tools(item: &Value, expected: &[String]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The field Codex 0.175 stamps on every item it records, apart from
+/// `additional_tools`: its own history metadata (the turn id, a creation
+/// time, each content part's kind and provenance), set where missing when
+/// the item enters the thread's history
+/// (`Session::stamp_response_item_for_history`). It holds nothing Quip
+/// sent, Codex clears it from requests to a provider other than OpenAI, and
+/// the audit leaves it out on both sides.
+pub const HISTORY_METADATA: &str = "internal_chat_message_metadata_passthrough";
+
+/// `item` without the fields every comparison leaves out: its `id`, which
+/// Codex adds where there is none, and Codex's [`HISTORY_METADATA`].
+///
+/// `status` is kept: Codex records an injected item's `status` exactly as
+/// sent and adds none (only its own output items carry one), so a status it
+/// dropped or added is a change.
+pub fn without_ids(item: &Value) -> Value {
+    let mut item = item.clone();
+    if let Some(object) = item.as_object_mut() {
+        object.remove("id");
+        object.remove(HISTORY_METADATA);
+    }
+    item
+}
+
 /// One injected item against its echo.
 pub fn check_item(sent: &Value, echo: &Value) -> Result<(), &'static str> {
     if kind(sent) != kind(echo) || role(sent) != role(echo) {
         // Not a copy of the item at all: something Codex added before it.
         return Err(extra_kind(echo));
     }
-    let mut sent = sent.clone();
-    let mut echo = echo.clone();
-    for item in [&mut sent, &mut echo] {
-        if let Some(object) = item.as_object_mut() {
-            object.remove("id");
-        }
-    }
+    let mut sent = without_ids(sent);
+    let mut echo = without_ids(echo);
     if kind(&echo) == Some("reasoning")
         && let (Some(sent), Some(echo)) = (sent.as_object(), echo.as_object_mut())
     {
@@ -509,6 +529,65 @@ mod tests {
         assert_eq!(
             check_item(&image(None, &url), &image(None, &other)),
             Err("an image Codex changed")
+        );
+    }
+
+    /// Codex 0.175's history metadata, with the keys the real daemon's
+    /// echoes carry for each kind (the CP spike's captures).
+    fn stamped(mut item: Value) -> Value {
+        let metadata = match (item["type"].as_str(), item["role"].as_str()) {
+            (Some("message"), Some("assistant")) => {
+                json!({"turn_id": "auto-compact-0", "content_item_kinds": ["unknown"]})
+            }
+            (Some("message"), _) => json!({"turn_id": "auto-compact-0",
+                "create_time": 1796978327.5, "content_item_kinds": ["unknown"]}),
+            (Some("function_call_output"), _) => {
+                json!({"turn_id": "auto-compact-0", "create_time": 1796978327.5})
+            }
+            _ => json!({"turn_id": "auto-compact-0"}),
+        };
+        item[HISTORY_METADATA] = metadata;
+        item
+    }
+
+    #[test]
+    fn codex_history_metadata_is_left_out_and_status_is_kept() {
+        let call = json!({"type": "function_call", "id": "fc_1", "status": "completed",
+                          "call_id": "call_1", "name": "read", "namespace": "quip",
+                          "arguments": "{}"});
+        let injected = [
+            user("hi"),
+            json!({"type": "reasoning", "summary": [], "encrypted_content": "gAAAA"}),
+            call.clone(),
+            json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"}),
+            json!({"type": "message", "role": "assistant", "phase": "final_answer",
+                   "content": [{"type": "output_text", "text": "Done."}]}),
+        ];
+        let mut developer = stamped(developer("You are Quip."));
+        developer[HISTORY_METADATA]["content_item_kinds"] = json!(["model.base_instructions"]);
+        developer[HISTORY_METADATA]["content_item_metadata"] =
+            json!([{"provenance": {"type": "harness", "hook": false}}]);
+        let mut echoes = vec![tools_item(quip_tools(&["edit", "read"])), developer];
+        echoes.extend(injected.iter().map(|item| {
+            let mut echo = stamped(with_id(item.clone(), "x_1"));
+            if item["type"] == "reasoning" {
+                echo["content"] = Value::Null;
+            }
+            echo
+        }));
+        assert_eq!(audit(&echoes, Some(&scaffold(true)), &injected), Ok(()));
+        // A status Codex dropped, or added, is a change.
+        let mut dropped = echoes.clone();
+        dropped[4].as_object_mut().unwrap().remove("status");
+        assert_eq!(
+            audit(&dropped, Some(&scaffold(true)), &injected),
+            Err("a tool call Codex changed")
+        );
+        let mut added = echoes.clone();
+        added[2]["status"] = json!("completed");
+        assert_eq!(
+            audit(&added, Some(&scaffold(true)), &injected),
+            Err("a user message Codex changed")
         );
     }
 
