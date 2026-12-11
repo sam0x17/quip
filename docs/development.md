@@ -300,9 +300,12 @@ comment on the removed table's header moves to the end of the file.
 It refuses a path that names a table, such as `mcp` or `agents`, so that a
 whole table and its comments are never removed by accident, and a path that
 names no setting, so that a misspelled key does not report success.
-`schema_version` and `revision` cannot be set. Every edit keeps comments and
-rejects concurrent changes to the underlying file. The custom prompt is limited
-to 64 KiB.
+`schema_version` and `revision` cannot be set. A few values are checked
+against the backend: `capacity.auto_probe` takes `prompt`, `idle` or `off`,
+`capacity.allow_partial_offload` can be `true` only on managed llama.cpp, and
+`execution.qwen4_ple_ssd_offload` (`true` or `false`) applies to managed oMLX
+only. Every edit keeps comments and rejects concurrent changes to the
+underlying file. The custom prompt is limited to 64 KiB.
 
 A running daemon reads some settings again after it starts. Each one belongs
 to an apply class:
@@ -313,7 +316,7 @@ to an apply class:
 | `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
-| `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
+| `next_daemon_start` | `[execution]`, `[capacity]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
@@ -497,8 +500,33 @@ enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
 `[ui]` rows that "Terminal preferences" below describes.
 
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
-instance count, and sets the idle unload interval in seconds. Use `0` to keep
-models loaded while the daemon runs. When you select a model whose weights are missing,
+instance count, and sets the idle unload interval in seconds. Without a capacity measurement
+for this Mac and profile, the instance picker offers the counts the RAM limit
+allows; a changed count is saved as a pin, and saving an automatic count
+unchanged keeps it automatic. With one, the row reads `Automatic (2)` or `2
+(saved; recommended 2)`, and the picker lists **Automatic** and each count up
+to the RAM limit with what the measurement's report says of it: `2: 1,048,576
+measured`, `1: 1,048,576 predicted`, or `3: unavailable, …` with the reason,
+which the picker refuses. The RAM limit stays the upper bound even when the
+report predicts more. **Automatic** removes a saved count and runs the count
+the measurement ran with until a full probe measures the recommended one, so
+after a probe under the `instances = 1` that earlier releases saved, it reads
+`Automatic (1 until a probe; recommended 2)`. Choosing a count other than
+the measured one asks first: `Changing instances invalidates the capacity
+measurement. Quip uses 262,144 until it is measured again (about 8 minutes,
+usually under 20, at most 45).` Choosing **Automatic** while it would run
+another count than the recommended one asks too: `Automatic runs 1
+instance, the measured count, until a probe measures the recommended 2
+(about 8 minutes, usually under 20, at most 45).` The duration is the one
+`quip probe` plans for the backend. **Apply and
+probe** saves and applies the draft through the settings transaction and
+then asks the daemon that runs it for a probe that lets running turns finish
+(`quip probe --status` follows it): a context-only probe at a saved count,
+and a full probe, which chooses the count, for **Automatic**. A foreground
+daemon, which applies settings only when restarted, is not probed, and the
+message names the probe to run after the restart. **Apply** saves and
+applies without a probe, and **Cancel** returns to the counts. Use `0` to
+keep models loaded while the daemon runs. When you select a model whose weights are missing,
 choose **Save and apply changes** to download and verify it. The panel shows
 bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
 again resumes a partial download when the source still matches.
@@ -526,21 +554,74 @@ limit it to 512 KiB. They refuse a larger record with `service ownership check
 failed: service file exceeds its size limit` and change nothing, so recover an
 interrupted setup before rolling back to such a build.
 
+With a managed engine, **Model memory** sets how the engine holds the Qwen4
+per-layer embeddings, and **Hardware probe** shows the measurement, such as
+`Hardware probe: measured 2026-12-09, 589,824 tokens · Re-run`, `stale:
+measured for another host or profile` or `not measured`. Enter on it opens
+the plan `/probe` shows, and nothing starts before Enter there. With unsaved
+changes it asks for them to be saved or discarded first, since the probe
+measures the saved settings. Model memory offers **Resident**,
+the default, and **SSD-backed** embeddings with what each costs. A matching
+report gives its numbers: `Resident: 58.4 GiB, 589,824 tokens measured` and
+`SSD-backed: 36.9 GiB, 1,048,576 measured, ~10% slower` after a probe with
+`--include-offload`. Without one, the row uses the benchmark below and says so:
+`36.9 GiB, ~10% slower (benchmark)`. A mode reads as measured only while a
+receipt or an unexpired candidate of that run applies to it; after the
+candidate expires the row gives the report's footprint without a context,
+such as `36.9 GiB measured, ~10% slower`. The instance picker lists the
+counts the report gives for the chosen mode. Saving uses the settings
+transaction of the instance picker. When the last probe validated the new
+mode at the instance count that will run, saving applies that measurement
+as a receipt without probing again, and the rows keep reading that run's
+report. Otherwise choosing the mode asks first, as a count does:
+`SSD-backed embeddings has no measurement at this instance count. Quip uses
+262,144 until it is measured (about 8 minutes, usually under 20, at most
+45).` with **Apply and probe**, **Apply** and **Cancel**, and a save that
+leaves the new mode at the fallback says so: `SSD-backed embeddings has no
+measurement that applies, so Quip uses 262,144 tokens until a probe measures
+it.` The probe
+never turns SSD-backed embeddings on by itself. On Linux the row reads
+`SSD-backed embeddings (always on with llama.cpp)` and cannot be changed,
+since llama.cpp maps the embeddings from the GGUF file. The row and the
+instance picker edit the same draft, which may later give each instance its
+own mode.
+
 `quip doctor` checks local setup and prints the saved settings revision,
 the revision loaded by the daemon, whether later saves are in effect or which
 paths wait for a restart, service and socket status, and the
 readiness of the configured model and tools. Its read-only checks include
 the cached verification receipt for managed model files and the startup
 configuration for an external endpoint. `quip doctor --json` emits the same
-report for scripts. Failed checks exit with status 1. Notices such as a fresh
-configuration or a stopped daemon exit with status 0 when all other checks pass.
+report for scripts. Failed checks exit with status 1. Notices and warnings,
+such as a fresh configuration, a stopped daemon or an engine `quip engine stop`
+left stopped, exit with status 0 when all other checks pass.
 When the running daemon paused goals at startup because
 `goals.resume_after_restart` is false, a `goals` notice says how many. The
 count describes that startup, so the notice stays while the daemon runs, even
 after the goals have been resumed, and its hint covers only goals still paused.
 The `providers.claude.*` and `providers.codex.*` checks are described under
 [Provider commands](#provider-commands); they fail the doctor only when that
-provider's `enabled` is `"on"`.
+provider's `enabled` is `"on"`. `quip doctor
+--probe` runs `quip probe` with its defaults first and then the report; it
+exits with the probe's status when the checks pass. With `--json`, the probe's
+`probe:` lines go to standard error, so standard output holds only the report.
+
+The doctor's first check, `version`, and `quip --version` name the build the
+same way: `quip 0.1.0 (7a1ba8403e19)`, the release and the source
+commit shortened to 12 characters. A packager can set `QUIP_BUILD_COMMIT`
+when building; a build outside a Git checkout without it says `unknown`. The
+JSON report carries the same value in `commit`. A crates.io install's update
+check accepts a new build that prints this form or the bare `quip 0.1.0` of
+the first release, so the parenthesized detail must stay the line's only
+addition (see [the update check](update-check.md)). With a managed backend, the
+`engine` check reads the `inference-engine` intent file with the parser the
+daemon uses when it starts, so the two cannot disagree: `inhibited-v1`, which
+`quip engine stop` writes, is a warning (`warn`) that names `quip engine
+start`, and a file the daemon would refuse fails with the daemon's own error.
+Only a value this build does not know comes with the advice to remove the
+file. When the state directory or the file is not private to you, or cannot
+be read, the check says to fix its ownership and permissions and to keep the
+file, which may hold an inhibition that keeps a shared GPU released.
 
 The doctor's `environment_snapshots` check reads every environment snapshot of a
 bound state directory in one pass, from the directory and the journal
@@ -560,21 +641,692 @@ with the number of chats, the IDs of the first five and `/env refresh` as the
 fix. Both name snapshots and chats by ID, and servers and variables by the names
 in the settings; neither shows a snapshot's variable names or values.
 
-The doctor's `context` check reports the context ceiling requested by the
-saved backend settings, the effective ceiling, and why they differ. The
-effective ceiling is the smallest of the model limit, the backend's launch
-limit, and a capacity measurement for this host. Without a measurement, the
-configured limit applies. Measurements are receipts in the private state
+The doctor's `capacity` check, which replaces the earlier `context` check,
+reports the context ceiling, where it comes from and the instance count, such
+as `Context ceiling 589,824 tokens (measured 2026-12-09, probe v1); requested
+automatic. 1 instance (recommended 1).` The effective ceiling is the smallest
+of the model limit, the backend's launch limit, a context pin, and a capacity
+measurement for this host. Without a matching measurement, an automatic
+managed context uses the conservative fallback: 262,144 tokens on a Mac with
+128 GiB of memory or more, 131,072 on a smaller Mac and 32,768 on Linux. The
+check is then a notice that names `quip probe`, as it is for a stale
+measurement, with the facts that changed, one below the minimum, an
+unreadable one, or a last probe that was deferred, failed, cancelled or
+interrupted. A context pin or an external endpoint uses its configured limit.
+The check ends with the memory mode, such as `Model memory: Resident.` With
+managed oMLX in resident mode, it suggests SSD-backed embeddings when memory
+limits the resident ceiling, or when another instance fits only with them,
+and gives the numbers the report measured or the benchmark's, labelled as
+such. Offload numbers read as measured only while the probe's offload
+candidate applies; otherwise they are predicted from the measured footprint:
+`Memory limits the resident ceiling of 589,824 tokens; SSD-backed
+embeddings keep 36.9 GiB per instance resident instead of 58.4 GiB and allow
+1,048,576 tokens (measured), about 10% slower: choose Model memory in
+/settings or run `quip settings set execution.qwen4_ple_ssd_offload true`.`
+`--json` adds a `data` object to the check with the effective limits, the
+receipt's state, size, date and method, the pins, the fallback and whether it
+applies, the stale fields, the last run, and `health`, the limits the last
+engine launch recorded in `applied.json` and whether it used this receipt.
+GPU UUIDs in the check, in text and JSON, keep only their last four
+characters, such as `…6789`, because doctor output gets pasted into bug
+reports. `quip status` adds the same summary as `data.capacity`, such as
+`Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · memory:
+Resident · no probe running` or `Capacity: probe validating 589,824 tokens, step 5/5, ETA 1:42`,
+and prints it at a terminal; it asks the daemon and reads the files when the
+daemon does not answer. Measurements are receipts in the private state
 directory under `capacity/`, one per backend and model. Each records the
-largest stable context, its date, and the profile it applies to: a digest
-of the platform, memory, processor and GPU models, the backend release, the
-model weights, the instance count and PLE offload. The daemon ignores a
-receipt for a different host or profile, or one below the 16,384-token
-minimum, and the doctor reports a notice. The daemon reads settings and
-receipts when it starts. When the running daemon uses a different ceiling,
-the doctor reports a notice with both values. Quip does not run capacity
-measurements yet; until a probe writes a receipt, the configured limit is
-unmeasured.
+largest stable context, its date, and the profile it applies to:
+
+- the host: a digest of the platform, memory, and processor and GPU models,
+  plus the macOS major version and `iogpu.wired_limit_mb` on a Mac, or each
+  GPU's UUID and the NVIDIA driver version on Linux;
+- the backend release, with a digest of the launch settings that change what
+  the backend allocates, apart from the context and output sizes. For
+  llama.cpp it also names the server binary and the CUDA runtime, and the
+  digest covers the installed tier's files and the rules that judge a load
+  fully on the GPU;
+- the model weights and, for GGUF weights, the installed quantization tier;
+- the instance count and PLE offload.
+
+Quip reads these facts without running another program: on a Mac from
+sysctl values, on Linux from `/proc`. On Linux, the GPU UUIDs come from the
+driver's `/proc/driver/nvidia/gpus/*/information` files. Without a persistence
+daemon, the driver lists a UUID only once something has opened the GPU since
+boot. When one is missing, Quip opens that GPU's device file once, as
+`nvidia-smi` does, and reads the file again, so the doctor and the daemon
+digest the same facts. The daemon reads the facts again each time it starts
+an engine, because some change without a reboot: after `sudo sysctl
+iogpu.wired_limit_mb=…`, the next engine start treats a receipt measured
+before the change as stale, as the doctor does. Each process opens a GPU's
+device file at most once. A process's cgroup memory limits are not host facts:
+the doctor runs in the terminal's cgroup and the daemon in its service's, so
+the limits would make every receipt look stale from one of them. They are read
+per process, as inputs to a memory budget. Inside a container with its own
+cgroup namespace, such as `docker run --memory 64g`, the container's limit sits
+at the root of the visible cgroup tree, and it counts as well.
+
+The daemon ignores a receipt for a different host or profile, or one below
+the 16,384-token minimum, and the doctor reports a notice that names the
+changed fields, such as `host and backend revision`. Receipts written before
+the macOS and driver facts joined the host digest are ignored the same way.
+An automatic instance count accepts a receipt measured with any count this
+host can run, and the launch then runs that count. The daemon reads settings
+when it starts. It reads a managed engine's receipt each time it starts the
+engine: at daemon start, `quip engine start` and `quip engine restart`. A new
+measurement therefore applies at the next engine start without a daemon
+restart, while an external endpoint's applies at the next daemon start. Chats,
+`/model` and the display profile show the limits of the engine generation
+that launched last, also while the engine is stopped. When the running engine
+or daemon uses a different ceiling, the doctor reports a notice with both
+values. It says the next engine start uses the saved settings' ceiling only
+when the running daemon applied exactly those settings; after a deferred or
+overridden settings change it names the next daemon start instead.
+`quip probe --plan` does not ask the daemon, so it gives the ceiling of an
+engine start with the settings it plans. Until `quip probe` writes a receipt,
+the conservative fallback applies.
+
+Capacity values in the settings file are pins, and a missing value is
+automatic:
+
+- Managed oMLX `instances`: without it, one instance runs until a matching
+  receipt names another count. A launch stages one model alias per instance,
+  each limited to one concurrent request, and Quip routes each request to an
+  alias through its own slot. Earlier releases always saved this key, so an
+  existing file keeps its count as a pin, which ignores a receipt measured
+  with another count. Remove the line to make the count automatic; earlier
+  builds read a missing count as one instance.
+- Managed oMLX `context_tokens`: a context pin from 16,384 tokens to the
+  model's limit. Without it, a matching receipt's ceiling applies, or else
+  262,144 tokens with 128 GiB of unified memory or more and 131,072 below.
+  Earlier builds launched an unmeasured Mac at the model's 1,048,576 tokens,
+  which a 128 GiB Mac cannot hold; after this change a chat above the
+  fallback compacts at its next turn until `quip probe` measures the Mac.
+  To get a larger context back, run `quip probe` (or `/probe` in a chat):
+  the engine then uses the largest context that held. Under the default
+  `auto_probe = "prompt"` Quip offers the probe and never starts it itself.
+  `quip update` says so after it activates a build whose daemon runs such a
+  context, and offers the probe at a terminal unless `quip engine stop`
+  stopped the engine. The automatic update that a terminal chat starts runs
+  in the background and says nothing, and an update from an earlier build
+  runs that build's update code, so the terminal chat says it instead: once
+  for each such ceiling, when it attaches a chat or finds the relaunched
+  daemon at its next refresh, it names the ceiling, the compaction of longer
+  chats and `quip probe`. Other clients, such as print mode, do not. A pin
+  keeps the old limit. Each launch writes the ceiling as every alias's
+  `max_context_window` and the sampling default, with an output limit of an
+  eighth of it, at most the model's 32,768 tokens; chat requests use the
+  same limit for the chat's ceiling. The 131,072-token fallback below 128 GiB
+  therefore allows 16,384 output tokens rather than 32,768, as any ceiling
+  below 262,144 does. Builds before this one refuse a managed oMLX file that
+  sets it, so remove the line before rolling back to one.
+- Managed llama.cpp `context_tokens`: without it, a matching receipt sets the
+  router's `ctx-size`, up to the model limit, and without one the shipped
+  default of 32,768 tokens applies.
+- Managed llama.cpp `output_tokens`: without it, `predict` is an eighth of the
+  launched context, at most 32,768 tokens, so 4,096 at the default context,
+  and each request asks for at most an eighth of the chat's ceiling. A pin
+  sets `predict` when it is below the launched context, and otherwise the
+  derived value does. It also caps every request at the pin or an eighth of
+  the chat's ceiling, whichever is smaller; the pinned llama.cpp lets a
+  request's `max_tokens` override `predict`. Earlier builds used 1,024, and
+  setup releases before the 32,768-token default saved `output_tokens = 1024`
+  explicitly, next to `context_tokens = 8192`. Setup keeps such lines, since
+  it cannot tell whether you chose them, and setup and `quip doctor` explain
+  how to remove them.
+
+- Managed llama.cpp `allow_unqualified_gpu`: `quip setup --linux-candidate
+  --allow-unqualified-gpu` saves `allow_unqualified_gpu = true`, and later
+  setups keep it. Setup's requirement check, the engine, the probe's routers,
+  `quip probe --plan` and doctor then accept an NVIDIA GPU that meets every
+  requirement but is not a qualified model, and choose the same GPU. A
+  measurement on such a GPU says so in its receipt's method (`llama Q3_K_M on
+  an unqualified GPU`). The key is written only when set. Builds before this
+  one refuse a file that sets it, so remove the line before rolling back to
+  one.
+
+An explicit value stays in the file as a pin, even when it equals the default.
+Earlier builds read the other llama.cpp keys the same way, so a rollback needs
+no edit for them.
+
+`quip probe --plan` shows what the automatic probe would choose on this host.
+It starts no daemon or engine and writes no file. It prints the host facts,
+whether the host meets the managed backend's requirements, the capacity
+receipt with the reason it is missing or stale, the pins, and the predicted
+quantization tier, context and instance count with the reasons. It also prints
+the fallback for an automatic profile without a matching receipt and how long
+a probe would stop the model: on a Mac about 8 minutes, usually under 20 and
+at most 45, and on Linux about 2 minutes per quantization and at most 20.
+`--json` prints the same plan as one `quip-probe-plan-v1` object. Both forms
+show each host fact as people read it, with GPU UUIDs and the host fingerprint
+cut to their first 8 hexadecimal digits, so a pasted plan carries no whole
+hardware ID. The receipt lookup uses the facts the plan shows. Without a saved managed backend, it plans the
+profile `quip setup` would install: managed oMLX on a Mac, managed llama.cpp on
+Linux. An external endpoint keeps its configured context and is not probed.
+
+`quip probe` without `--plan` measures through the running daemon, which runs
+the probe as an engine transition (below). It shows the start, follows the
+run until it ends and prints the context and instances before and after:
+
+- Scope. The default measures the context and, for an automatic count, the
+  instances. `--context-only` keeps the instance count. `--instances-only`
+  measures nothing on Linux and reports the one-instance bound; on a Mac it
+  compares the plan's recommendation with the running count, reports a
+  pinned count with `quip probe --unpin`, and runs a full probe only when an
+  automatic count would change. `--include-offload` also validates PLE SSD
+  offload on a Mac. The report then lists SSD-backed embeddings at every
+  instance count, the measured one validated and the others planned from
+  its measured footprint, each with the reason it fits or does not. A
+  validated offload alternative is kept as candidate `RUN-ssd-ple`, which
+  applies once the settings switch to SSD-backed embeddings, through
+  `/settings` or `quip probe --apply RUN-ssd-ple`. The run's own measurement
+  is kept beside it as `RUN-resident`, so switching back to resident
+  embeddings within 7 days applies it again without a probe.
+- Start. `--at-turn-boundary` is the default; `--when-idle` and
+  `--at-request-boundary` choose the other policies, and `--wait 90s`, `10m`
+  or `1h` bounds the drain (10 minutes by default, at most an hour).
+- `--dry-run` measures and keeps a candidate receipt under
+  `capacity/candidates/`, applying nothing, and names `quip probe --apply
+  RUN`. `--apply RUN` installs that candidate without measuring while it is
+  under 7 days old and matches the host and profile; it still drains, stops
+  and relaunches production, and a failed launch restores the previous
+  receipt.
+- `--resume` checks before the start that the last run kept a load and
+  calibration of this profile from the last 7 days, and fails without them;
+  any run reuses them anyway, so the flag sends nothing to the daemon.
+- `--status` prints the capacity in use and the latest run. `--cancel`
+  cancels the running probe, follows it to its end and exits 0; with no run
+  it says so. A second `quip probe` while one runs follows that run instead
+  of starting another, with or without a start policy or `--wait`. With
+  `--apply`, `--dry-run`, `--context-only` or `--include-offload`, which the
+  running probe would not honor, it starts nothing and exits 3, naming the
+  run, including when another client's probe starts between its status
+  request and its start.
+- `--unpin` removes pins earlier setups wrote, through the settings
+  transaction (`ServiceManager::activate_settings`), so the service daemon
+  restarts with the change and rolls back if the new one fails: managed
+  llama.cpp's explicit `context_tokens` of 8,192 or 32,768, or one equal to
+  the matching measurement, and a Mac's `instances = 1`, which earlier
+  releases always saved. It names each line first and asks at a terminal.
+  Elsewhere it needs `--yes`; without it, it names the lines and the command
+  and changes nothing. A daemon that refuses to stop for running work leaves
+  everything as it was, and so does a running capacity probe, which the
+  transaction's stop would cancel: `--unpin` asks the daemon for its probe
+  run first and sends no stop while one runs. It retries after 2 seconds,
+  then twice as long each time up to 30, for `--wait` (10 minutes by
+  default). Still busy then, it says nothing changed and exits 3; Ctrl-C
+  while it waits to retry stops it with nothing changed and exits 130.
+  Without a service daemon only the file changes, and the settings apply
+  when the daemon starts. A run whose result conflicts with a pin prints the
+  proposal. When an earlier setup wrote that pin, it offers the removal at a
+  terminal, where Ctrl-C answers no, or applies it with `--yes`; without a
+  terminal it names `quip probe --unpin --yes`. A pin you chose stays for
+  `quip settings edit`.
+- Output. At a terminal a spinner shows the step and ETA and keeps each step
+  the run moved on from as a line. The progress does not say how a step
+  ended, so the line has no outcome: a size the backend rejected is followed
+  by a smaller one, and a failed load by the failure. Elsewhere each step
+  prints a `probe:` line when it starts and again every 30 seconds while it
+  runs with an ETA. `--json` prints one `{"event":"run","run":…}` line each
+  time the run changes and the final `CapacityStatus` as the last line.
+  Ctrl-C cancels the probe and waits for production to come back; a second
+  Ctrl-C, or the first after `--cancel`, stops waiting while the daemon
+  finishes the cancel. A run in a phase this quip does not know, from a
+  newer daemon, may have ended, so it is not followed: the command says so
+  and exits 1.
+- Exit status: 0 for an applied run, a dry run or a proposal left alone, 3
+  for a deferred run (busy, GPU busy, memory pressure) or a request another
+  client's running probe would not honor, 4 for a cancelled run, 130 when a
+  second Ctrl-C stops the wait, and 1 for a failure, an interrupted run, an
+  unknown phase, a missing daemon or a refused request.
+- `--allow-partial-offload`, on managed llama.cpp only, measures one more
+  context after the ceiling: a third more than the ceiling, rounded up to a
+  multiple of 65,536 tokens and at most the model limit, so 262,144 above
+  180,224. That load runs with llama.cpp's fit, which may put part of the
+  model on the CPU, and is validated as the ceiling was. The receipt keeps
+  the ceiling measured entirely on the GPU; the larger context is reported
+  as an alternative that writes no candidate, such as `Partial offload:
+  with CPU spill: 262,144 passed, recall exact, decode 76 tokens/s at depth
+  (−38%).`, with the commands that use it: `quip settings set
+  capacity.allow_partial_offload true` and a `context_tokens` pin. Another
+  GPU job or a failure during that step is said in the alternative and
+  leaves the ceiling's result in place. On a Mac the flag is refused before
+  the daemon is asked, and a daemon from before it measures without it.
+
+Capacity settings live in a `[capacity]` table, written only when a value
+differs from its default; builds before it refuse a file that has the table,
+so remove it before rolling back. `quip daemon rollback` says so after it
+restores the registration, naming the `quip settings set` commands that
+return each key to its default, which removes the table. `quip settings set`
+changes both keys:
+
+- `auto_probe = "prompt" | "idle" | "off"`, default `"prompt"`. Under
+  `prompt` a missing or stale receipt is said in doctor, `quip status`, the
+  update notice and a TUI banner once per daemon generation, and nothing
+  runs without you. Under `idle` the daemon also starts a full probe with
+  the `--when-idle` policy by itself once no turn, summary or model request
+  has run for 10 minutes, while the receipt is missing, stale or unreadable,
+  the engine is not stopped by `quip engine stop`, no probe was deferred in
+  the last 24 hours and no automatic probe started in the last 24 hours,
+  however it ended. The probe's start gate then runs as for any probe, and
+  an automatic probe also needs the weights in the page cache, so it never
+  causes a cold load; a gate that fails defers the run, which holds the next
+  automatic one for a day. `capacity/auto-probe.json` names the last
+  automatic run, so the hold survives a daemon restart and status marks the
+  run `automatic`. The TUI banner reports the outcome while the daemon that
+  ran it is running, until it is dismissed in any terminal; after a restart
+  the unmeasured host's offer, if any, takes its place. On a shared GPU
+  host this mode still yields to other GPU jobs. Under `off` only doctor
+  mentions an unmeasured host.
+- `allow_partial_offload = true`, managed llama.cpp only: production loads
+  with llama.cpp's fit instead of full offload, so a load that does not fit
+  the free GPU memory spills part of the model to the CPU and is kept, with
+  a notice in status and the TUI that replies at that context may be
+  slower, instead of being unloaded while the request waits for GPU memory.
+  The next load after an idle unload tries the GPU again. A
+  `context_tokens` pin may then exceed the measurement. Every probe measures
+  the ceiling entirely on the GPU whatever the setting says, so the preset
+  digest that names a receipt's backend build leaves it out, and changing it
+  keeps the receipt.
+
+The daemon keeps the engine's capacity health in
+`capacity/health-<backend>-<model>.json`, for the receipt the engine runs
+with; a new receipt starts it again. It holds sizes, kinds and times only,
+never prompts or replies:
+
+- Capacity errors model requests meet (the memory guard's refusal, a context
+  overflow such as llama.cpp's `exceed_context_size_error`, a llama.cpp
+  allocation failure). Each model turn counts once, however often its retry
+  after a compaction or its token count fails, and each run once, so one
+  long request cannot set the cap by itself. Two within 24 hours at prompt
+  sizes at or below 90% of the generation's ceiling hold the ceiling at 90%
+  of the smallest failing prompt, never below the 32,768-token minimum
+  ceiling, with the notice
+  `Capacity errors at 430,000 tokens (2 in 24 h); the measured ceiling may
+  be too high for current memory use. Run /probe or choose a lower ceiling
+  in /model.` The cap lives in memory and only lowers the ceiling; the next
+  engine launch, a daemon restart or a new receipt clears it, because what
+  the Mac's guard admits depends on what else runs. Within the 24 hours one
+  more error sets it again.
+- llama.cpp loads that were Spilled or Unknown. Three within 24 hours with
+  no other compute process on the GPU mark the receipt suspect until a new
+  receipt, and status and the TUI suggest `/probe` unless `auto_probe =
+  "off"`. A load `allow_partial_offload` keeps at a context above the
+  receipt's measurement, or with no measurement, spills by design: it is
+  recorded once with its notice but never counts toward a suspect receipt.
+
+`quip status` adds `held to 387,000 tokens after capacity errors`, `partly on
+the CPU` and `re-probe suggested` to its capacity line, and doctor's
+`capacity` check names the cap the running daemon holds, read from its
+capacity status, and the suspect receipt whatever `auto_probe` says; with no
+daemon running there is no cap. Its JSON adds `capacity_errors_24h`,
+`cap_tokens` (the running daemon's), `recorded_cap_tokens` (what the
+recorded errors call for, which a relaunch may have cleared),
+`degraded_loads_24h` and `suspect` under `health`, and `auto_probe`. Older
+builds ignore the health and automatic-probe files.
+
+The prediction comes from planning estimates, not measurements, and changes no
+limit:
+
+- On a Mac, one instance is estimated at 58.4 GiB resident plus 45 KiB per
+  context token, and the memory budget is total memory less 16 GiB and 5%.
+  Each instance's context is what the budget holds with every instance running
+  a request, up to the model limit. The instance count is the largest, within
+  the existing bound of one instance per 64 GiB above a 16 GiB reserve, at
+  which each instance still holds 262,144 tokens and half the context of one
+  instance. On a 128 GiB Mac that is one instance at up to 1,048,576 tokens.
+  The probe's budget also keeps 12% of memory free beside what other
+  applications use when it starts, which the plan cannot know, so the
+  measured ceiling is lower on a busy desktop. At the model limit or a
+  measured cost per token the plan's context is therefore an upper bound: the
+  text says `at most`, and the JSON sets `prediction.upper_bound`.
+- On Linux, the plan predicts the worker's GPU memory with every layer on the
+  GPU and picks the best quantization tier that has download pins and fits
+  ([capacity planning](linux-feasibility.md#capacity-planning)). Memory held
+  by Quip's own loaded worker counts as free, because a probe stops it first;
+  other compute processes' memory does not. It always plans one instance with
+  one inference slot and says why.
+- The conservative fallback is 262,144 tokens on a Mac with 128 GiB or more,
+  131,072 on a smaller Mac, 32,768 on Linux and the configured value for an
+  external endpoint. An automatic profile without a matching receipt
+  launches with it, and the plan says which ceiling it sets now.
+
+The runtime library has a capacity probe and the parts it measures with, and
+the daemon runs it when a client asks through the protocol's `capacity`
+action (below), as `quip probe` and `quip setup` do:
+
+- Probe engines. A probe takes the managed engine's lease, so it can run only
+  while the production engine is stopped, and stages each engine generation
+  in `managed-omlx/probe-<run>/generation-*` or
+  `managed-llama/probe-<run>/generation-*` under the state directory. A
+  probe runs one engine at a time: a second probe engine is refused until
+  the first has exited. Pruning production generations never enters a probe
+  directory. The probe removes its directory when it ends, and the next
+  probe or production start removes one an interrupted probe left.
+- A probe oMLX generation has no idle timeout and stages the instance count
+  it measures, as production does with that count; a count the Mac's memory
+  does not allow is refused before anything is staged. It keeps production's
+  SSD cache settings, so it allocates the prefix cache and recurrent-state
+  snapshots production does, but caches in `ssd-cache` inside the probe
+  generation. It keeps production's prefill memory guard at the `aggressive`
+  tier, and listens on its own ephemeral port with its own key, even when the
+  settings pin a port.
+- A probe llama.cpp router runs the production preset and placement keys at
+  the candidate context, adds `--models-memory-margin 1024` so
+  `GET /v1/models` reports llama.cpp's own memory estimate (`memory.min`) and
+  the loaded worker's allocation (`memory.effective`), has no idle release,
+  and discards its output like production. The margin is the router's own
+  option, so a probe worker's VRAM record has production's key. Its process
+  group runs at nice 19, so under the BFQ and CFQ I/O schedulers a cold
+  load's reads also drop to the lowest best-effort level. The router does not
+  start, and a load is refused, when another process computes on the GPU,
+  available system memory is under 16 GiB, or free VRAM is under the weights
+  and projector it places on the GPU plus 1,536 MiB. Stopping it kills its whole process group, so
+  a worker a crashed router left dies too, and returns once no process of
+  the group runs.
+- Nothing routes chats to a probe engine.
+- The fill-and-recall request, a port of the qualification's
+  `context_probe.py`. It sends Quip's system prompt and tool schemas, then
+  seeded filler words with four random `XXXX-XXXX` markers at the start, a
+  third, two thirds and the end, one synthetic PNG at the backend's largest
+  image size (2,048 pixels a side and 4,098 tokens on oMLX, 1,472 pixels and
+  2,118 tokens on llama.cpp, counting the image delimiters), and an
+  instruction to list the markers and then count. Reasoning is off,
+  temperature 0, and the output limit 256 tokens; llama.cpp also gets
+  `ignore_eos`, so every decode sample is 256 tokens long. The prompt is sized
+  with the backend's own token count: a calibration counts the request
+  without filler and with a 32,768-token sample, and each prompt then takes
+  one to three counts to land within 64 tokens below its target. A prompt
+  passes when the response completes, the first four codes it writes are the
+  four markers in order whatever text surrounds them, and the backend's
+  reported prompt tokens equal the counted size. The layout is not judged:
+  on the RTX 4090 the model wrote the codes on one line, one per line after
+  their labels, or inside a tool call, at 6,000 tokens as at 179,000. Neither the prompt nor the
+  response is stored or logged; a probe keeps only numbers.
+- Oracles that load a probe engine and send it the request. The oMLX oracle
+  loads the model with a short request and reads oMLX's accounting of the
+  model's memory and the guard's dynamic ceiling, recording no ceiling when
+  `/health` reports one in another shape. A guard refusal becomes the
+  guard's estimate and limit in bytes, with the current, KV, ceiling and
+  margin figures of its message, and a model unloaded by the end of a
+  response fails the step as an eviction. The llama.cpp oracle loads the
+  model explicitly, reports a failed worker's exit code, checks the load's
+  placement as every production load is checked and unloads a load that is
+  not entirely on the GPU, and reads the router's memory figures. A worker
+  that exits during a request reports its exit code. A dropped connection is
+  a disconnect on both.
+- Samplers that read the host while a probe measures. A Mac sample, every
+  250 ms, has the free level (`kern.memorystatus_level`), swap use, the
+  probe engine's footprint and lifetime peak from `proc_pid_rusage`, and the
+  status of another local oMLX backend, such as the legacy Qwen harness's,
+  through a reader
+  the probe supplies. A Linux sample, every second, has the selected GPU's
+  free memory, utilization and compute processes from `nvidia-smi`, split
+  into the probe router's process group and every other process,
+  `MemAvailable`, memory pressure, the swap-in and swap-out counters, and
+  the probe worker's resident memory and `/proc/<pid>/io` `read_bytes`. The
+  Mac engine, the worker and the router's group leader are known by the
+  start time they had when the sampler was told about them, so a reused PID
+  is never taken for one, and one that had already exited is never read. A
+  value that cannot be read is left out of the sample. Samples hold numbers,
+  PIDs and command names only.
+- Start gates over at least three samples spanning 10 seconds. A Mac probe
+  needs at least 50% of memory free with the model unloaded, the other
+  backend idle or absent, and swap grown by at most 64 MiB. A Linux probe
+  needs no other compute process on the GPU, utilization under 10%, at least
+  16 GiB of `MemAvailable` and memory pressure `some avg10` under 5 in every
+  sample; a kernel without pressure information skips that condition. An
+  automatic probe also needs `fincore` to find at least 90% of the weights
+  in the page cache, and unknown residency, including no weight files at
+  all, counts as cold. A refusal lists every unmet condition once, with its
+  worst value.
+- Abort rules for each new sample. A Mac step stops when the free level
+  falls under 12%, the footprint peak passes the budget `B`, swap grows by
+  more than 1 GiB, or the other backend loads a model. `B` is the smaller of
+  total memory less 16 GiB and 5%, and 88% of total memory less what other
+  processes used when the probe started. The peak is the kernel's lifetime
+  maximum when it rose during the step, which also catches a spike between
+  two samples, and otherwise the largest sampled footprint. A Linux step
+  stops when another compute process appears, free GPU memory falls under
+  the 1,024 MiB reserve, `MemAvailable` falls under 8 GiB, memory pressure
+  `full avg10` rises over 5, or swap-in stays above 2,048 pages a second
+  for 10 seconds. Swap-out alone never stops a step, since cold loads in the
+  qualification swapped out up to 5 GiB while over 37 GiB stayed available.
+  A value unreadable in two samples in a row stops a step; one failed read
+  does not, and a sample that could not read the GPU at all lacks its free
+  memory too. Another compute process stops the probe engine at once; every
+  other abort cancels the request. From 2 seconds after the cancel, the
+  engine is stopped when the latest sample is still under 12% free or over
+  `B` with its current footprint on a Mac, or under the GPU reserve or
+  8 GiB available on Linux, when one of those values stays unreadable, or
+  once the probe's memory rises more than 64 MiB past the most it reached in
+  those 2 seconds: the footprint on a Mac, and the probe's VRAM, the GPU
+  memory in use and the worker's resident memory on Linux. The bar is that
+  most, not a steady rise, because a prefill that frees buffers after each
+  chunk grows in a sawtooth, and whether a backend abandons a cancelled
+  prefill is unverified.
+- Load costs. Before a Linux load, `fincore` predicts it warm, with at least
+  90% of the files in the page cache, cold, or unknown. After it, the
+  worker's `read_bytes` decides: a load that read at least 10% of the files
+  from storage was cold. The report's load step keeps both, with the load's
+  duration and swap traffic. A probe plans 90 seconds for a cold or unknown
+  load and 5 for a warm one until it measures one of that kind. Before a
+  load that may be cold, it says how much the load may read and how much
+  swap the last cold load caused. Its time budget runs on a clock that tests
+  control: 20 minutes soft and 45 hard on a Mac, and 8 and 20 per
+  quantization tier on Linux.
+- The Mac search. After the start gate, the probe launches its engine,
+  reads the engine's footprint before the load and takes the budget `B`
+  from total memory, the lowest free level during the gate and that
+  footprint. The load gives `R`, and calibrations at 32,768 and 131,072
+  tokens give `s`, with a third at 65,536 and a least-squares fit when the
+  slope is not positive or above four times the planning estimate. The first
+  candidate is `(B - R) / s`, capped at the model limit and, for `k`
+  instances, the context each keeps with all of them busy. A validation
+  sends `C - 1,024` tokens. A guard refusal retries at 97% of the context
+  the guard's own numbers allow. A contract abort, a recall miss after one
+  retry with new markers, or decode under 5 tokens a second steps down to
+  seven eighths. A pass whose peak stayed within 85% of `B` steps up 6.25%
+  once if the soft budget allows. After three validations without a pass,
+  the largest calibration that passed stands, 131,072 tokens when both
+  did. Calibrations reused from an earlier run are asked again first,
+  largest first, and the first that passes in this run stands; when none
+  does, the run fails. When another backend loads a model,
+  or free memory falls under 12% while the probe's own peak stayed within
+  `B`, the probe stops its engine, waits 30 seconds and retries the step
+  once if the start gate passes over the last 10 seconds; otherwise the run
+  is deferred for memory pressure. An automatic instance count is planned
+  again with the measured `R` and `s`, and a new count relaunches the
+  engine. Every engine runs with the profile's PLE SSD offload, off unless
+  pinned. Without the pin, offload is validated as an alternative only when
+  the run asks for it; with it, the resident profile is listed unmeasured.
+- The Linux search. `A` comes from the lowest `memory.free` during the
+  gate, and the first load is at the VRAM model's ceiling for `A`, each load
+  in a router of its own. A load passes when its placement was verified
+  entirely on the GPU and its short request left at least 1,056 MiB free,
+  the reserve and the creep allowance. A spilled, unknown or unreported
+  placement fails the load, and the report keeps its placement with the
+  VRAM the search predicted. Each measured load corrects the model: a line
+  through two measured points, else the planning model moved by the error
+  of the largest one, or 3% higher when a load failed before anything was
+  measured. A failed load after a measurement that missed the planning
+  prediction by more than 3% adds a load at 65,536 tokens for the second
+  point, and the next load goes to the corrected ceiling below the failure.
+  A first pass with room for at least one more 4,096-token step steps up
+  once, by as many steps as the free memory past the reserve holds. At most
+  four loads search. The validation sends `C - 1,024` tokens on the same
+  load and needs the markers back, deep decode at least 75% of the load's short
+  request, and the reserve kept throughout; a failure steps down 4,096
+  tokens once.
+- The probe controller. It refuses a run while `probe-run.json` holds an
+  unfinished one, and records each phase there before it changes and the
+  probe engine's identity once it starts. Each request carries its own
+  cancel, which the daemon keeps a clone of. It waits for the drain barrier
+  (10 minutes by default, then `Deferred: busy`), stops production,
+  measures, writes the report, and in `Applying` writes the receipt with
+  the previous one kept in the run record before launching production. A
+  cancel, deferral or failure after production stopped passes through
+  `Restoring`, which relaunches production with the receipt in place, and so
+  does a stop that failed; in `Applying`, a cancel before the launch or a
+  failed launch restores the previous receipt first. However a run ends, it
+  reopens the dispatch the drain barrier closed, last. Details are cleaned
+  of control characters and cut short before they are recorded, and a
+  backend's error keeps only its kind and HTTP status, since its own words
+  can echo the request. A dry run writes a candidate and ends `Proposed`.
+  At the hard time budget a validated result applies, and with nothing
+  validated the previous limits stay. Calibrations and VRAM points stay in
+  the run record, and a later run of the same profile within 7 days reuses
+  them and starts at the prediction.
+- Decisions. The receipt names the measured profile with the chosen
+  instance count, and its method reads `quip-probe v1 omlx resident k=1:
+  validated <C> (recall 4/4, peak <X> GiB of B <B> GiB, min free <F>%);
+  quip <version> (<commit>); run <id>`, with `omlx offload` for a pinned
+  offload, or `calibrated <C> after failed validations`,
+  cut to 1,024 bytes without control characters. Output tokens are 32,768
+  on a Mac and `min(32,768, C / 8)` on Linux. The report records the instance count, one slot, the reasons for
+  both, which on Linux name the one-router and one-slot bounds, every
+  alternative count, the memory model or the measured VRAM points, and each
+  step. A pinned context or instance count that differs from the
+  measurement is returned as a proposal; the probe never changes settings.
+- Crash recovery decisions. From `probe-run.json` and `applied.json`, an
+  unfinished run is marked `Interrupted`, and its recorded probe engine is
+  stopped when the run had stopped production. An applying run is marked
+  `Applied` instead when `applied.json` names its candidate from a launch at
+  or after the run's last record; otherwise its previous receipt is
+  restored, or its own removed when there was none. No other phase has
+  replaced the receipt.
+
+The daemon runs a probe as an engine transition, which owns the engine
+controller until production is back (design sections 2.3 and 8). A client
+sends `ClientAction::Capacity` with `start`, `status`, `cancel` or `apply`.
+An apply names a dry run's ID, with the start policy and wait; it is refused
+as not found without that candidate and as a conflict when the candidate
+expired or no longer matches, and otherwise runs as a probe that measures
+nothing, from the production stop straight to `Applying`. A start
+carries the scope (`full`, or `context_only`, which keeps the instance
+count), the start policy, a dry-run flag, the pending wait in seconds (10
+minutes by default, at most an hour, since new turns wait as long), whether
+to validate PLE SSD offload, and the trigger (`explicit`, `setup` or
+`automatic`); every field has a default, so `{}` is an explicit full probe
+at the turn boundary. Each answer is a `CapacityStatus`: the backend, the
+limits production uses, and the running or last run with its phase,
+progress, deferral reason, the limits before and after it, and any proposal.
+A second start or an apply while a probe runs is refused as `Busy` with a
+message that names the running run, which a status reports; the earlier
+answer, that run's status, let a client take another probe for its own. A
+run whose record still holds a running phase while no probe runs, because
+its end could not be written, is reported as `interrupted`. A daemon without a
+managed engine refuses a start as an invalid request, and an engine stopped
+by `quip engine stop` refuses setup's and automatic probes with a conflict.
+
+- Start policies. `turn_boundary`, the default, closes dispatch at once: the
+  supervisor starts no new turn, goal continuation, agent turn or summary.
+  Running turns go on, their later model requests included.
+  When no turn or summary runs and no local inference is active or queued,
+  the probe takes the engine's transition lock. `idle` waits for that state
+  first, then closes dispatch and checks it again. `request_boundary` takes
+  the lock at once: requests already sent finish before production stops,
+  and a running turn's next model request waits in `route_model` on the lock
+  as `WaitingForModel`, then runs against the new limit with its tool
+  results. Cancelling a waiting turn pauses it. A run that has not drained
+  within its wait ends `Deferred` for `busy`, with nothing changed.
+- Holding, not revoking. Dispatch stays closed and route requests wait until
+  production is back; then the lock is released, dispatch reopens and the
+  goal and agent schedulers wake. While a probe holds the engine, a goal is
+  not parked as if the engine were disabled, and a held continuation is not
+  charged as an attempt without progress.
+- Held turns. While dispatch is closed, `StartTurn`, `ResumeTurn` and a
+  summary start answer `Busy` with what the probe is doing and "retry the
+  same command ID", such as "a hardware probe is waiting for running work to
+  finish" during the drain and "a hardware probe is measuring the engine
+  (step 2 of 5, about 4 minutes left)" while it measures; nothing is
+  accepted. `quip_types::is_probe_hold` recognizes the refusal. The TUI
+  keeps a held prompt pending, sends the same command again and shows
+  `Waiting: <what the probe is doing>; retrying…`. Print mode, `quip
+  session prompt` and `quip run resume` send it again after 1, 2 and 4
+  seconds and then every 5 seconds, printing what the probe is doing
+  whenever that changes. The design has new turns wait in the daemon's
+  queue instead; a client asks again because print mode gives each request
+  30 seconds, and a probe runs for minutes.
+- Engine and lifecycle commands. While a probe runs, `quip engine status`
+  answers from the probe's progress: the engine as it was when the probe
+  started, without its process once production has stopped, and the run in
+  the new `probe` field. `quip engine stop` cancels the probe and waits for
+  it to end, however long its engine takes to stop, then stops and inhibits
+  the engine. A production engine the probe stopped stays stopped and is
+  inhibited when the probe ends, so it stays stopped across a daemon
+  restart even when the daemon stops before the held command runs. Other
+  engine commands answer `Busy` naming the run. A lifecycle stop or
+  restart cancels the probe first and waits up to 30 seconds for it; when
+  the daemon will stop, because the stop is forced or no work can refuse
+  it, the probe skips the production relaunch. If the stop is refused or
+  aborted after all, production is started once more; a launch that fails
+  leaves it stopped, and the run's detail ends with "Run `quip engine start`
+  to retry". Daemon shutdown cancels a probe the same way, and one that
+  does not end within 30 seconds is recovered at the next start.
+- Applying. Production launches with the new receipt, publishes the new
+  generation's capacity, so chats see the new limit without a daemon
+  restart, and stages `k` aliases for a new automatic instance count. Every
+  production launch now writes `applied.json`: at daemon start, at `quip
+  engine start` and when a probe brings production back. A failed launch
+  restores the previous receipt and launches with it. An applied run
+  appends a `capacity_applied` record with the run ID, backend, model and
+  the context, instance count and reason before and after to
+  `capacity/history.json`, which keeps the latest 32 records within 64 KiB.
+  The journal is not used, because its event rows belong to a chat.
+- An inhibited engine. An explicit probe runs only probe engines and leaves
+  production stopped and the intent `inhibited-v1`. The receipt is written,
+  chats are shown the limit the next launch resolves, the run says
+  `Applied at next engine start (engine stopped by quip engine stop).` with
+  `applies_at_next_start` set, and `quip engine start` launches with it and
+  writes `applied.json`.
+- Crash recovery. Before production launches, the daemon reads
+  `probe-run.json` and applies the decisions above. It stops a recorded
+  probe engine only when the process with that PID started at the recorded
+  time and runs the recorded executable (`/proc/<pid>/stat` and `exe` on
+  Linux, `proc_pid_rusage` and `proc_pidpath` on macOS): SIGTERM to its
+  process group when it leads one, SIGKILL after 10 seconds. It then removes
+  the engine's directory when that lies inside a `probe-*` directory, and
+  reports the recovered run as the last one.
+- Protocol. The capacity requests do not change `PROTOCOL_VERSION`. An
+  older daemon answers the new action with a decodable invalid-request error
+  that names `quip restart`, and older clients ignore the new `probe` field
+  of `EngineStatus`; a version bump would refuse every request between a new
+  client and an older daemon.
+  A run phase this client does not know, from a later daemon, reads as
+  `unknown`, so engine status still decodes during that daemon's probes.
+
+`tests/capacity_probe.rs` runs the recall request and the oMLX oracle
+against an in-process fake oMLX server that applies the guard's estimate and
+refusal body, and the Mac search through the controller with that oracle and
+fake, and the llama.cpp oracle's tests use the fake router. Its `daemon`
+module checks a daemon without a managed engine and an undecodable capacity
+request over the socket. The controller's tests run whole probes against
+simulated oMLX engines and llama.cpp routers whose memory follows a script,
+with simulated samplers on a manual clock and a fake production engine. The
+samplers' tests read a fake `/proc` tree, a scripted GPU inventory and a
+scripted Mac reader on a manual clock, and also this host's own files on
+Linux and macOS. The daemon's probe tests, in
+`engine/controller/probe/tests.rs`, run on Apple silicon Macs: a daemon in
+directories with spaces in their paths runs the mock oMLX, which forwards
+chats to an in-test model server, and a scripted measurement whose probe
+engine is a real process holding the engine lease. They cover each start
+policy with running turns and goals and the refusal a held turn gets while
+the probe drains and measures, a deferral, cancels in every phase, a failed
+and then an applied change of the instance count from one to two and a
+failed change back to one, engine and daemon stops, an engine stop that
+outlasts a slow probe end with and without a daemon stop, a daemon stop
+aborted after the probe gave way to it with every later launch failing, a
+crash in `Measuring` and in `Applying`, an inhibited engine, and a dry run
+whose candidate `apply` installs later without measuring. On Linux,
+`engine/controller/probe/llama_tests.rs` runs a daemon on managed llama.cpp
+whose production routers are the fixture router, with a scripted
+measurement: the applied receipt's `ctx-size` reaches the relaunched
+router's preset, `applied.json` and the history record it, a failed launch
+restores the previous receipt and relaunches with it, and once the engine
+stops nothing holds the lease. On Linux and macOS, the orphan stop's tests
+stop a process group by its leader's identity and leave alone a process
+whose start time or executable differs. `quip-types`'
+`tests/capacity_wire.rs` fixes the wire forms.
 
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
@@ -687,14 +1439,71 @@ running. The stop inhibits automatic loading across daemon restarts.
 `quip engine start` clears the inhibitor and starts the backend. Engine stop
 and restart refuse while inference requests are active or queued, or while a
 model is loading. Pass `--force` to interrupt Quip's inference for the operation.
+A turn waiting for the GPU counts as active and does not end on its own, so the
+refusals from engine and daemon stop or restart, and a deferred settings
+application, name the wait; cancel that turn or pass `--force`.
+While a capacity probe runs, `quip engine status` reports it, `quip engine
+stop` ends it before stopping the engine, and a daemon stop or restart ends it
+within 30 seconds (see the capacity probe above).
+
+With managed llama.cpp, Quip loads the model before it sends a request, with
+every layer on the GPU. Before the load, it checks that no other compute
+process uses the GPU and that the GPU has the free memory the load needs: the
+GPU memory the worker held after the last full load of the same launch settings
+and context, plus a 1,024 MiB reserve. Without such a load it is the capacity
+planner's estimate of the worker at the launched context, plus the reserve
+and 32 MiB for growth after new request shapes: 20,081 MiB at 32,768 tokens for
+Q3_K_M. An estimate above the GPU's total memory blocks the run, since waiting
+cannot help. Until both hold, the turn waits for the model and Quip reads the
+GPU every 5 seconds. The wait names each compute process by PID, name and
+memory, or reports non-compute GPU memory use, such as a display. A loaded
+model also waits while another compute process runs. A waiting turn does not
+hold the model: the idle unload still runs, so after the idle timeout the model
+is unloaded and loaded again once the GPU is free. Cancel the turn to stop
+waiting; the run pauses as for any cancel.
+
+If a load puts part of the model on the CPU, or its worker exits, Quip unloads
+it. The turn waits when the same load fit before or another compute process was
+running. It loads again only after free GPU memory rose above its level after
+the failure or the GPU's compute processes changed, and at most once every 5
+minutes, because each load may read the weights from disk. Later turns wait for
+the same change until a load succeeds. Otherwise the launched context does
+not fit, and the run is blocked with the reason, such as the worker's exit code
+and the GPU's free memory: free GPU memory or lower `context_tokens`, then
+retry the turn with `/run-resume`.
+If Quip cannot confirm where the model went, it unloads the model and blocks
+the run. Quip checks placement from the router's memory report, the worker's
+file-backed memory, and the worker's GPU memory against the last full load of
+the same weights, projector, launch settings and context. A worker below that
+load by more than 0.5% or 128 MiB, whichever is larger, counts as part of the
+model on the CPU. When the memory report and the file-backed memory both show
+a full load, they outrank an older record, which the new load replaces. Less
+than 16 GiB of available system memory, or a GPU Quip cannot read, blocks the
+run when the dispatch first checks. A turn already waiting waits out a dip in
+system memory, and an unreadable GPU for up to 12 readings in a row, one
+minute. llama.cpp never loads the model on its own: if its process stops
+during a turn, the next request is refused and the run is blocked until you
+resume it, when Quip loads and checks the model again. Each engine start
+removes the previous generation directories under `managed-llama/` once the
+new router is healthy. The record of full loads, `managed-llama/vram-loads.json`,
+stays. A managed oMLX start keeps the three newest previous generation
+directories under `managed-omlx/`, whose `omlx.log` files help after a crash,
+and removes older ones once the new server is healthy.
+
+The idle unload counts requests other clients send to the router directly:
+when its token, time or decode counters change, or a load Quip did not
+request appears, the idle period starts again.
 
 `quip engine status` reports the inference backend, automatic loading status,
 and available activity. For managed llama.cpp, `loaded_models` counts a model
 with weights in memory and `sleeping_models` counts a resident model process
 without weights. Both are zero when the model process has exited, as it does
-after an idle unload. External endpoints support inspection through this
-command. `quip daemon status` reports the service registration and lifecycle.
-`quip status` reports the daemon and its durable event cursor.
+after an idle unload. While a turn waits for the GPU, `gpu_wait` holds the
+reason. External endpoints support inspection through this command. `quip
+daemon status` reports the service registration and lifecycle. `quip status`
+reports the daemon and its durable event cursor, with the engine's `gpu_wait`
+while a turn waits for the GPU and the capacity line in `data.capacity`. The
+terminal chat shows the same reason in its footer.
 
 The Cargo install from the official Git repository follows `main`. Opening
 a terminal chat starts a background check at most once an hour. If a new
@@ -726,6 +1535,15 @@ switches the executable on PATH after the replacement daemon starts. If you
 interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
+
+When the activated daemon runs an automatic context without a measurement,
+`quip update` prints the conservative ceiling and the compaction it causes on
+standard error after the JSON status. At a terminal it then offers `quip
+probe`, whose lines go to standard error unless standard output is a
+terminal, so a redirected status stays JSON. The update's exit status stays
+0 whatever the probe does. While `quip engine stop` keeps the engine stopped,
+it offers no probe and says why. Automatic updates print nothing; the
+terminal chat names the ceiling instead.
 
 ### Move a state or config directory
 
@@ -1326,13 +2144,91 @@ is not sandboxed.
 
 On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
 `quip setup` prepares the pinned oMLX environment and starts the owned Quip
-daemon. It installs Lightpanda when enabled. `quip setup --model qwen4-standard`
-chooses that model for activation. A rerun uses the saved model and verifies
-existing files. If the default model directory is absent, setup looks for the
-same pinned model in the legacy harness and can reuse it from its original
-location.
+daemon. It installs Lightpanda when enabled. It ends with `Quip is ready`
+only when the engine can start with the daemon. When `quip engine stop` left
+the intent at `inhibited-v1`, the engine stays stopped, setup runs no probe,
+and it ends with ``Quip is installed. The inference engine is stopped (quip
+engine stop). Run `quip engine start` to use it, then `quip probe` to measure
+this hardware.`` An intent file it cannot read ends setup with the error and
+`quip doctor`.
 
-After the local engine steps, setup lists the external models it found, as
+Once the daemon it activated runs, setup measures the hardware unless a
+capacity measurement of this host and profile already applies. Then it prints
+``Context: 589,824 tokens (measured 2026-12-09, probe v1). Run `quip probe` to
+measure again.`` and asks the daemon for nothing, so an identical rerun keeps
+the daemon and its process. Otherwise it asks the daemon for a full probe
+that starts once no turn runs and no inference is active, and shows its
+progress on standard error as `quip probe` does. Ctrl-C cancels the probe
+alone: setup still ends normally, with the conservative limit and `quip probe`
+to measure later; a second Ctrl-C stops waiting while the daemon finishes
+the cancel. A press while setup still connects starts no probe, and one
+while it asks the daemon to start cancels the probe as soon as it runs.
+A probe the daemon refuses or that fails leaves setup successful
+with the same advice. `--skip-probe` starts no probe and says which limit
+applies until one runs, and `--reprobe` measures even when a measurement
+applies. When a measurement applies and the saved settings keep a pin an
+earlier setup wrote (a managed llama.cpp `context_tokens` of 8,192 or 32,768
+or one equal to the measurement, or a Mac's `instances = 1` when the
+measurement recommends more), setup names it and asks at a terminal whether
+to remove it through the settings transaction, retrying a busy daemon as
+`quip probe --unpin --yes` does. Ctrl-C at the question answers no, and
+Ctrl-C during the retry stops it with nothing changed; setup still ends
+normally. Elsewhere it prints `quip probe --unpin` at a terminal, or `quip
+probe --unpin --yes`.
+
+`quip setup --model qwen4-standard` chooses that model for activation. A rerun
+uses the saved model and verifies existing files. If the default model
+directory is absent, setup looks for the same pinned model in the legacy
+harness and can reuse it from its original location.
+
+Before it downloads anything, setup checks every requirement and names each
+one the machine misses with the required and found values, for example:
+
+```
+Quip's managed inference cannot run on this Mac:
+  - Unified memory: need at least 96 GiB for the resident 8-bit profile; found 64 GiB
+To use another inference server instead, set mode = "external_qwen" with `quip settings edit`.
+```
+
+An x86_64 build of Quip running under Rosetta is refused with a request to
+install the arm64 build. `quip doctor` prints the same requirements on one
+line, on a Mac and on x86_64 Linux. On Linux, facts that do not refuse the
+host, such as a GPU that drives a display, appear as notices in setup, in the
+doctor's `managed_backend_host` line and in the daemon's log.
+
+On Linux the check also plans the quantization tier from the selected GPU's
+free memory, counting Quip's own loaded worker as free, and then checks the
+disk space the chosen tier's weights still need where setup puts them, so a
+refusal lists the disk with the rest:
+
+```
+Quip's managed inference cannot run on this machine:
+  - NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer); found NVIDIA GeForce RTX 3080 (compute 8.6, 10,240 MiB, driver 560.35.03)
+  - Disk: Q3_K_M weights need 30,615,031,392 bytes in /home/u/.quip/models/qwen4-abliterated; 12,884,901,888 free
+```
+
+An eligible host gets the plan and the disk line before the downloads start,
+such as `Plan: Q3_K_M, predicted ceiling 184,320 tokens; Q4_K_M needs 24,880
+MiB …` and `Disk: Q3_K_M weights need 30,615,031,392 bytes in …; … free`, or
+`Disk: verified Q3_K_M weights in …; nothing to download`. A GPU that is
+eligible but too busy to hold the model now is a notice, not a refusal: setup
+continues and the probe waits for the memory. Only Q3_K_M has download pins,
+so it is the tier the plan chooses. `--allow-unqualified-gpu` (with
+`--linux-candidate`) accepts an NVIDIA GPU that meets every requirement but is
+not a qualified model, and saves that choice (see the settings above). When
+setup refuses such a GPU, the refusal ends with `To use the NVIDIA RTX 6000
+Ada Generation anyway, pass --allow-unqualified-gpu; its measurements will
+say the GPU is unqualified.`
+
+On Linux, setup also reads the header of each verified GGUF weights file, after
+hashing it and again when a rerun reuses it. It refuses weights whose
+GPU-resident bytes, under the placement rules of the pinned llama.cpp build,
+differ from the pinned value, because the file or those rules changed. The
+header read is bounded: at most 64 MiB, 65,536 tensors and 4,096 metadata
+entries ([capacity planning](linux-feasibility.md#capacity-planning)).
+
+After the local engine steps and before the hardware measurement, setup
+lists the external models it found, as
 a chat started in the current directory would find them under `auto`: for
 example "Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings
 env) via llm-gateway.example.com" or "Codex: can't be used (codex.chatgpt)",
@@ -1347,11 +2243,13 @@ asks nothing, keeps `[providers]` as saved, and for each provider that is off
 prints the `quip settings set providers.<name>.enabled auto` command that
 shows it. Both providers ship `off` until their live gates pass.
 
-To reduce unified memory use, run `quip settings edit` and set
-`qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
-daemon restarts, oMLX reads the Qwen4 PLE embedding rows from the existing model
-files. This keeps the 8-bit weights and can slow generation. The memory guard
-still checks each request.
+To reduce unified memory use with managed oMLX, choose **SSD-backed** in
+the **Model memory** row of `/settings`, or run `quip settings set
+execution.qwen4_ple_ssd_offload true`, which saves the setting for the next
+daemon start and names a measured candidate to apply with `quip probe
+--apply`, if there is one. oMLX then reads the Qwen4 PLE embedding rows from
+the existing model files. This keeps the 8-bit weights and can slow
+generation. The memory guard still checks each request.
 
 Resident PLE is the default. A paired benchmark on a 128 GiB M5 Max used the
 same 8-bit abliterated weights in two fresh oMLX processes per mode. The four
@@ -4086,7 +4984,7 @@ installed version and source revision with a link to the commit history.
 Other table includes Alt-O, since it works in both modes. In fullscreen mode a
 Fullscreen table follows the other tables. Regular mode leaves it out
 because its keys work only in fullscreen.
-Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/goal`, `/tree`,
+Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/probe`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
 `/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
@@ -4232,7 +5130,7 @@ a chat in the current directory would list are added. If
 the daemon refuses the request, a warning says so and the settings' models are
 listed instead.
 
-Each chat uses the daemon's effective context ceiling unless you choose a
+Each chat uses the backend's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
 smallest size whose compaction trigger, under the saved `[context]` reserve,
@@ -4241,17 +5139,63 @@ schemas, and room for a summary. Project
 instructions, skills, browser and MCP tools add to that cost per chat. When a
 chosen ceiling cannot hold them, the turn stops before calling the model, and
 `/compact` fails before summarizing. Both name the smallest ceiling that fits.
-When the daemon's own context cannot hold them, the turn stops the same way
-and names the context to configure.
-Choose it in `/model`, then use `/run-resume`. The last position, max, follows
-the daemon ceiling when it changes. A smaller ceiling starts automatic
-compaction sooner in that chat and also bounds `/compact`. If the daemon's
+Choose it in `/model`, then use `/run-resume`. When even the backend's ceiling
+cannot hold them, as a long AGENTS.md can at Linux's unmeasured 32,768 tokens,
+the turn stops the same way and names the context to configure, which a
+capacity measurement or `context_tokens` can give, or asks for a shorter
+prompt. The last position, max, follows
+the backend ceiling when it changes. A smaller ceiling starts automatic
+compaction sooner in that chat and also bounds `/compact`. If the backend's
 ceiling later falls below a saved choice, the chat uses the ceiling until it
 rises again. The footer shows the chat's ceiling. `/session` adds the
-effective daemon ceiling and why it has that value. The panel says what would
-raise the daemon ceiling: a larger `context_tokens` in the backend settings, a
-new capacity measurement, or nothing when it is the model's own limit. The
-daemon applies either change when it restarts.
+effective backend ceiling and why it has that value. The panel says what would
+raise the backend ceiling: a larger `context_tokens` in the backend settings, a
+new capacity measurement, either one for an automatic limit that was never
+measured, or nothing when it is the model's own limit. A managed engine applies
+a new measurement when it next starts, such as after `quip engine restart`. A
+settings change, or an external endpoint's measurement, applies when the
+daemon restarts. For a local model, with the slider focused, the hint reads
+`←/→ ceiling · Home
+automatic · p re-probe hardware`, and `p` opens the plan `/probe` shows
+over the panel: Enter starts the probe, and Esc returns to the panel as it
+was. While a probe runs `p` does nothing, and with a search typed it types. An
+unmeasured backend ceiling is marked `(not measured)` after the slider, and a
+stale one `(stale: host changed)` with the facts that changed. While a probe
+runs, the row reads `probing…` and cannot change; once the probe applies, the
+panel reads the new limits. The panel also shows the memory mode, such as
+`Model memory: Resident. Change it in /settings.` An external model has no
+probe control.
+
+`/probe` measures this host through the daemon, as `quip probe` does. It opens
+a dialog built from the settings components: what the probe measures and how
+long it takes, how it interrupts work, the capacity now, and the chats running
+and waiting, followed by **Start probe**, a **Start at the next request
+boundary** checkbox (`r` toggles it), on a Mac an **Include SSD-backed
+embeddings** checkbox, and **Cancel**. Running turns finish first by default.
+During the probe it shows the step, percentage, ETA and phase, and `c`
+cancels. Esc hides the dialog while the footer keeps `probe 50%`, and
+`/probe status` brings it back. The result shows the context and instances
+before and after, the reason, and whether this chat compacts at its next
+turn: it does once its context passes the compaction point of the new
+ceiling, or of its own lower ceiling, which is the window less a reserve of
+a quarter of it, at most 65,536 tokens, such as 524,288 tokens of 589,824.
+Otherwise the result names that point. `/probe context` and `/probe dry-run`
+start `quip probe --context-only` and `--dry-run`, and **Start probe** runs
+the default full probe. `/probe instances` decides as `quip probe
+--instances-only` does: for a pinned, unchanged or Linux count it says why
+and starts nothing, and when the automatic count would change it starts the
+full probe that measures it. `/probe status` and `/probe cancel` match
+`--status` and `--cancel`. The terminal also reads the daemon's capacity in
+the background once a chat opens, when `/model` opens, after a settings save
+and on a new connection, so a restarted daemon or a probe started elsewhere
+shows, and asks a running probe for its progress once a second however the
+daemon answers. A daemon that refuses a background read, such as an older
+one, is said once on the status line, not in the transcript. Once
+per daemon start, a chat on a managed engine whose
+automatic context is not measured shows `This host's capacity is not measured: chats use a conservative
+262,144-token context. /probe measures it (about 8 minutes, usually under 20,
+at most 45).` above the editor. Esc on an empty editor dismisses it for that
+daemon, also in terminals opened later.
 
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
@@ -5802,7 +6746,9 @@ directory and Cargo home. Cargo packages and builds each workspace member in
 dependency order. The script checks each archive's lockfile against the staged
 digests before adding the archive to the registry. It then unpacks each
 published archive and runs its tests with all features against the registry.
-Finally it installs `quip-cli` from the registry, checks its version and
+Finally it installs `quip-cli` from the registry, checks that `quip --version`
+names the release and the commit as `unknown`, or as the `QUIP_BUILD_COMMIT` a
+packager set, since a crate from the registry has no Git checkout, and
 verifies that `quip path` reports the supplied state and config directories.
 The script removes the temporary directory on exit. It builds and tests every
 crate from scratch in that directory; set `TMPDIR` to put it on another disk.

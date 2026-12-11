@@ -33,7 +33,9 @@ const MEMORY: &[&str] = &[
 ];
 
 /// Context overflows take the capacity path. `exceed_context_size` is
-/// llama.cpp's `exceed_context_size_error` type.
+/// llama.cpp's `exceed_context_size_error` type, and its server's messages
+/// say "request (N tokens) exceeds the available context size (M tokens)"
+/// and "input (N tokens) is larger than the max context size".
 const CONTEXT: &[&str] = &[
     "context_length_exceeded",
     "maximum context",
@@ -42,6 +44,8 @@ const CONTEXT: &[&str] = &[
     "context overflow",
     "prompt too long",
     "exceed_context_size",
+    "available context size",
+    "max context size",
 ];
 
 /// Quota, budget, and billing exhaustion: retrying cannot help. "usage limit"

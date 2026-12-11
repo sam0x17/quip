@@ -1,10 +1,27 @@
-//! Managed llama.cpp router with one lazily loaded model.
+//! Managed llama.cpp router with one model, loaded explicitly before dispatch
+//! with every layer on the GPU and checked for placement after each load.
 
+#[cfg(test)]
+mod fake_router;
 mod gpu;
 mod idle;
+mod load;
+mod placement;
+mod probe;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+mod vram;
 
+pub use placement::WeightPlacement;
+pub use probe::{
+    DeviceMemory, LlamaLoad, LlamaOracle, PROBE_MEMORY_MARGIN_MIB, PROBE_NICE, ProbePreset,
+    ProbeRouter, RouterMemory,
+};
+
+use crate::capacity::{
+    host::EligibilityOptions,
+    plan::{OverheadEstimate, VramModel},
+};
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
 use quip_models::EndpointConfig;
@@ -51,19 +68,127 @@ pub struct LlamaConfig {
     /// Unload the model this long after Quip's last inference ends. Zero keeps
     /// it loaded while the router runs.
     pub idle_timeout_seconds: u32,
+    /// Where full GPU offload puts the weights, for the post-load placement
+    /// check. The CPU-only fixture profile skips the check.
+    pub placement: WeightPlacement,
+    /// The capacity planner's estimate of the context's GPU memory for this
+    /// model on this backend build. With the placement's weights and
+    /// projector it sizes the free GPU memory a load needs until a full load
+    /// of the preset and context is recorded.
+    pub overhead: Option<OverheadEstimate>,
+    /// The backend build, part of the key for the worker VRAM records.
+    pub backend: String,
     /// An existing, empty, owner-only directory for this generation.
     pub working_directory: PathBuf,
+    /// Which GPU the router may load on, from the profile's settings.
+    pub gpu: EligibilityOptions,
+    /// `[capacity] allow_partial_offload`: llama.cpp fits the model to the
+    /// free GPU memory, putting what does not fit on the CPU, and a load
+    /// that does so is kept with a notice instead of unloaded.
+    pub allow_partial_offload: bool,
+    /// Where production loads report placements that were not full. A
+    /// probe router reports none.
+    pub health: Option<Arc<crate::capacity::health::HealthMonitor>>,
 }
 
-type LlamaGpuCheck = Arc<dyn Fn(u32) -> Result<(), String> + Send + Sync>;
+/// Where the router's worker puts the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Compute {
+    /// The CPU-only fixture profile.
+    Cpu,
+    /// Every layer on the GPU with llama.cpp's fit logic off, so a model
+    /// and context that do not fit fail to load instead of moving tensors
+    /// to the CPU without a report.
+    FullOffload,
+    /// llama.cpp fits the model to the free GPU memory and moves what does
+    /// not fit to the CPU, as before production failed loudly. Placement is
+    /// still classified after each load.
+    PartialOffload,
+}
 
-/// Check the Linux CUDA profile before downloads or model setup. This performs
-/// only a bounded nvidia-smi query and never creates a CUDA context.
-pub fn probe_llama_host() -> Result<(), LlamaError> {
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err(LlamaError::UnsupportedPlatform);
+impl Compute {
+    fn of(gpu: bool, allow_partial_offload: bool) -> Self {
+        match (gpu, allow_partial_offload) {
+            (false, _) => Self::Cpu,
+            (true, false) => Self::FullOffload,
+            (true, true) => Self::PartialOffload,
+        }
     }
-    gpu::NvidiaGpu::select().map(|_| ())
+
+    fn keys(self) -> &'static str {
+        match self {
+            Self::Cpu => "device = none\nngl = 0\n",
+            Self::FullOffload => "device = CUDA0\nn-gpu-layers = all\nfit = off\n",
+            Self::PartialOffload => "device = CUDA0\nfit-target = 1024\n",
+        }
+    }
+}
+
+type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Reads the host and GPU for a router process ID.
+type GpuRead = Arc<dyn Fn(u32) -> Result<gpu::GpuState, String> + Send + Sync>;
+
+/// The GPU that full offload uses.
+#[derive(Clone)]
+struct GpuDevice {
+    uuid: String,
+    driver: String,
+    /// A qualified model, not one the settings accept as unqualified.
+    qualified: bool,
+    read: GpuRead,
+}
+
+/// Which router a staged generation runs.
+enum Launch {
+    /// The production router, under the engine lease of the generation's
+    /// parent directory, `lease_directory`, which the caller took.
+    Production {
+        lease: File,
+        lease_directory: PathBuf,
+    },
+    /// A capacity probe's router, under the engine lease the probe holds.
+    Probe(ProbePreset),
+}
+
+impl GpuDevice {
+    /// The GPU of this host that `options` select, which full offload uses.
+    async fn select(options: EligibilityOptions) -> Result<Self, LlamaError> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(LlamaError::UnsupportedPlatform);
+        }
+        let gpu = tokio::task::spawn_blocking(move || gpu::NvidiaGpu::select(options))
+            .await
+            .map_err(|_| LlamaError::GpuUnavailable)??;
+        let gpu = Arc::new(gpu);
+        let reader = gpu.clone();
+        Ok(Self {
+            uuid: gpu.uuid().to_owned(),
+            driver: gpu.driver().to_owned(),
+            qualified: gpu.qualified(),
+            read: Arc::new(move |pid| reader.state(pid)),
+        })
+    }
+}
+
+/// The GPU a probe router loads on with `options`: its UUID, which the
+/// probe's sampler watches, and whether it is a qualified model, which the
+/// receipt's method records.
+pub(crate) async fn probe_gpu(options: EligibilityOptions) -> Result<(String, bool), LlamaError> {
+    let device = GpuDevice::select(options).await?;
+    Ok((device.uuid, device.qualified))
+}
+
+/// A staged generation, ready to start.
+struct Prepared {
+    command: Command,
+    api_key: String,
+    /// The engine lease directory, which holds the VRAM records.
+    lease_directory: PathBuf,
+    /// Identifies the launch apart from its context size, for the VRAM
+    /// records.
+    preset_digest: String,
+    /// A probe router's engine claim on its probe.
+    probe_claim: Option<crate::engine::ProbeEngineClaim>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +221,10 @@ pub enum LlamaError {
     Busy,
     #[error("timed out waiting for the managed llama.cpp router to stop")]
     ShutdownTimeout,
+    #[error("llama.cpp refused to load the model (HTTP {0})")]
+    LoadRefused(u16),
+    #[error("the capacity probe did not start llama.cpp: {0}")]
+    GpuRefused(crate::capacity::probe::GpuRefusal),
 }
 
 pub struct LlamaEngine {
@@ -106,6 +235,8 @@ pub struct LlamaEngine {
     endpoint: EndpointConfig,
     stopping: bool,
     idle: Option<IdleTask>,
+    /// Reads the router's memory reports for the placement check.
+    reports: Option<placement::SseTask>,
 }
 
 /// Aborting the controller also releases requests waiting on its unload.
@@ -125,10 +256,11 @@ pub struct LlamaShutdownPermit {
 struct LlamaGate {
     transition: Arc<RwLock<()>>,
     accepting: AtomicBool,
-    address: SocketAddrV4,
     pid: u32,
-    check_gpu: LlamaGpuCheck,
+    /// Confirms the listener still belongs to the owned router.
+    owned: ListenerCheck,
     activity: Arc<idle::Activity>,
+    loader: load::Loader,
 }
 
 impl InferenceGate for LlamaGate {
@@ -138,9 +270,7 @@ impl InferenceGate for LlamaGate {
             .clone()
             .try_read_owned()
             .map_err(|_| "llama.cpp is stopping".to_owned())?;
-        if !self.accepting.load(Ordering::Acquire)
-            || !owns_listener(self.pid, self.address).unwrap_or(false)
-        {
+        if !self.accepting.load(Ordering::Acquire) || !(self.owned)() {
             return Err("the managed llama.cpp listener is unavailable".into());
         }
         Ok(Box::new((guard, self.activity.lease())))
@@ -151,71 +281,118 @@ impl InferenceGate for LlamaGate {
             // Admission is checked against the GPU as it will be after an
             // in-progress idle unload has ended the model process.
             self.activity.settled().await;
-            if !self.accepting.load(Ordering::Acquire)
-                || !owns_listener(self.pid, self.address).unwrap_or(false)
-            {
+            if !self.accepting.load(Ordering::Acquire) || !(self.owned)() {
                 return Err("the managed llama.cpp listener is unavailable".into());
             }
-            let pid = self.pid;
-            let check_gpu = self.check_gpu.clone();
-            tokio::task::spawn_blocking(move || check_gpu(pid))
+            // The loader admits the dispatch against the GPU and waits while
+            // it is busy. Token counts and generation both follow this check,
+            // and the router never loads the model on its own, so no request
+            // reaches a worker whose placement is unchecked.
+            self.loader
+                .ensure_loaded(&self.activity)
                 .await
-                .map_err(|_| "could not verify NVIDIA GPU admission".to_owned())?
+                .map_err(|error| error.to_string())
         })
+    }
+}
+
+/// Authenticated control requests for one model, sent only after the
+/// listener is confirmed to belong to the owned router.
+struct Router {
+    control: Arc<Control>,
+    model_id: String,
+    /// Confirms the listener still belongs to the owned router before the
+    /// API key is sent to it.
+    owned: ListenerCheck,
+}
+
+impl Router {
+    fn verify(&self) -> Result<(), LlamaError> {
+        if (self.owned)() {
+            Ok(())
+        } else {
+            Err(LlamaError::ListenerUnverified)
+        }
+    }
+
+    async fn state(&self) -> Result<ModelState, LlamaError> {
+        self.verify()?;
+        self.control.model_state(&self.model_id).await
     }
 }
 
 impl LlamaEngine {
     pub async fn start(config: LlamaConfig) -> Result<Self, LlamaError> {
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err(LlamaError::UnsupportedPlatform);
-        }
-        let gpu = tokio::task::spawn_blocking(gpu::NvidiaGpu::select)
-            .await
-            .map_err(|_| LlamaError::GpuUnavailable)??;
-        let device = gpu.uuid().to_owned();
-        Self::launch(config, Some(&device), Arc::new(move |pid| gpu.admit(pid))).await
+        let device = GpuDevice::select(config.gpu).await?;
+        Self::launch(config, Some(device)).await
     }
 
-    async fn launch(
-        config: LlamaConfig,
-        device: Option<&str>,
-        check_gpu: LlamaGpuCheck,
-    ) -> Result<Self, LlamaError> {
-        let (mut command, api_key) = config.prepare(device)?;
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let address = match reservation.local_addr()? {
-            std::net::SocketAddr::V4(address) => address,
-            _ => return Err(LlamaError::Invalid("llama.cpp requires an IPv4 listener")),
+    async fn launch(config: LlamaConfig, device: Option<GpuDevice>) -> Result<Self, LlamaError> {
+        let Prepared {
+            command,
+            api_key,
+            lease_directory,
+            preset_digest,
+            ..
+        } = config.prepare(device.as_ref()).await?;
+        let Spawned {
+            child,
+            pid,
+            control,
+            endpoint,
+            owned,
+        } = Spawned::start(command, api_key)?;
+        let router = || Router {
+            control: control.clone(),
+            model_id: config.model_id.clone(),
+            owned: owned.clone(),
         };
-        let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
-            .map_err(|_| LlamaError::Invalid("invalid llama.cpp endpoint"))?
-            .with_tokenizer_endpoint(&format!(
-                "http://{address}/v1/chat/completions/input_tokens"
-            ))
-            .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
-            .with_api_key(&api_key);
-        let control = Arc::new(Control::new(address, api_key)?);
-        command.arg("--port").arg(address.port().to_string());
-
-        drop(reservation);
-        let child = command.spawn()?;
-        let pid = child.id().ok_or(LlamaError::StartupExit)?;
+        // Only GPU offload is checked for placement; the CPU profile holds
+        // everything in host memory by design.
+        let reports = device.as_ref().map(|_| placement::MemoryReports::new());
+        let offload = device
+            .zip(reports.clone())
+            .map(|(device, reports)| load::Offload {
+                placement: placement::PlacementCheck::new(config.placement, reports),
+                gpu: device.read,
+                expected: vram::ExpectedVram::open(
+                    &lease_directory,
+                    preset_digest,
+                    config.context_tokens,
+                ),
+                // The placement's GPU bytes are the weights the backend
+                // allocates, without the prediction block, and the
+                // projector, as the planner counts them.
+                estimate: config.overhead.map(|overhead| VramModel {
+                    weights_bytes: config.placement.gpu_bytes,
+                    projector_bytes: config.placement.projector_bytes,
+                    overhead,
+                }),
+            });
+        let loader = load::Loader::new(
+            router(),
+            pid,
+            config.context_tokens,
+            offload,
+            load::LOAD_TIMING,
+        )
+        .with_health(config.health.clone(), config.allow_partial_offload);
         let mut engine = Self {
             child,
             gate: Arc::new(LlamaGate {
                 transition: Arc::new(RwLock::new(())),
                 accepting: AtomicBool::new(false),
-                address,
                 pid,
-                check_gpu,
+                owned: owned.clone(),
                 activity: idle::Activity::new(),
+                loader,
             }),
-            control,
-            model_id: config.model_id,
+            control: control.clone(),
+            model_id: config.model_id.clone(),
             endpoint,
             stopping: false,
             idle: None,
+            reports: None,
         };
         let ready = timeout(STARTUP_TIMEOUT, engine.wait_for_ready())
             .await
@@ -224,17 +401,13 @@ impl LlamaEngine {
             engine.terminate(true).await?;
             return Err(error);
         }
+        engine.reports = reports.map(|reports| placement::watch_memory_reports(router(), reports));
         engine.gate.accepting.store(true, Ordering::Release);
         if config.idle_timeout_seconds > 0 {
-            let router = idle::Router {
-                control: engine.control.clone(),
-                model_id: engine.model_id.clone(),
-                owned: Arc::new(move || owns_listener(pid, address).unwrap_or(false)),
-            };
             engine.idle = Some(IdleTask(tokio::spawn(idle::run(
                 engine.gate.activity.clone(),
                 engine.gate.transition.clone(),
-                router,
+                router(),
                 Duration::from_secs(u64::from(config.idle_timeout_seconds)),
             ))));
         }
@@ -242,20 +415,14 @@ impl LlamaEngine {
     }
 
     async fn wait_for_ready(&mut self) -> Result<(), LlamaError> {
-        loop {
-            if !self.running()? {
-                return Err(LlamaError::StartupExit);
-            }
-            if self.control.owns_listener(self.gate.pid)? {
-                match self.control.model_state(&self.model_id).await {
-                    Ok(ModelState::Unloaded) => return Ok(()),
-                    Err(LlamaError::Starting | LlamaError::Unreachable) => {}
-                    Ok(_) => return Err(LlamaError::InvalidStatus),
-                    Err(error) => return Err(error),
-                }
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
+        let child = &mut self.child;
+        wait_for_router(
+            || Ok(child.try_wait()?.is_some()),
+            &self.control,
+            self.gate.pid,
+            &self.model_id,
+        )
+        .await
     }
 
     pub fn endpoint_config(&self) -> Result<EndpointConfig, LlamaError> {
@@ -270,10 +437,16 @@ impl LlamaEngine {
         self.gate.pid
     }
 
+    /// Why a dispatch is waiting for the GPU, while one is.
+    pub fn gpu_wait(&self) -> Option<String> {
+        self.gate.loader.wait_status()
+    }
+
     pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {
         let result = self.child.wait().await;
         self.gate.accepting.store(false, Ordering::Release);
         self.idle = None;
+        self.reports = None;
         result?;
         Ok(())
     }
@@ -315,7 +488,7 @@ impl LlamaEngine {
                 return Err(LlamaError::ListenerUnverified);
             }
             match self.control.model_state(&self.model_id).await? {
-                ModelState::Unloaded | ModelState::Sleeping => {}
+                ModelState::Unloaded | ModelState::Failed { .. } | ModelState::Sleeping => {}
                 ModelState::Loaded if self.control.requests(&self.model_id).await? == (0, 0) => {}
                 _ => return Err(LlamaError::Busy),
             }
@@ -343,6 +516,7 @@ impl LlamaEngine {
     async fn terminate(&mut self, force: bool) -> Result<(), LlamaError> {
         // Stopping the router stops its model child, so idle release ends here.
         self.idle = None;
+        self.reports = None;
         if !self.running()? {
             return Ok(());
         }
@@ -394,8 +568,127 @@ impl Drop for LlamaEngine {
     }
 }
 
+/// A router process started on a reserved loopback port, not yet ready.
+struct Spawned {
+    child: Child,
+    pid: u32,
+    control: Arc<Control>,
+    endpoint: EndpointConfig,
+    /// Confirms the listener belongs to this router.
+    owned: ListenerCheck,
+}
+
+impl Spawned {
+    /// Start the staged `command` on a free loopback port. The router and
+    /// its workers authenticate with `api_key`.
+    fn start(mut command: Command, api_key: String) -> Result<Self, LlamaError> {
+        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = match reservation.local_addr()? {
+            std::net::SocketAddr::V4(address) => address,
+            _ => return Err(LlamaError::Invalid("llama.cpp requires an IPv4 listener")),
+        };
+        let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
+            .map_err(|_| LlamaError::Invalid("invalid llama.cpp endpoint"))?
+            .with_tokenizer_endpoint(&format!(
+                "http://{address}/v1/chat/completions/input_tokens"
+            ))
+            .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
+            .with_api_key(&api_key);
+        let control = Arc::new(Control::new(address, api_key)?);
+        command.arg("--port").arg(address.port().to_string());
+
+        drop(reservation);
+        let child = command.spawn()?;
+        let pid = child.id().ok_or(LlamaError::StartupExit)?;
+        let owned: ListenerCheck = Arc::new(move || owns_listener(pid, address).unwrap_or(false));
+        Ok(Self {
+            child,
+            pid,
+            control,
+            endpoint,
+            owned,
+        })
+    }
+}
+
+/// Wait until the router with process ID `pid` owns its listener and
+/// reports `model_id` unloaded. `exited` says whether the router has exited.
+async fn wait_for_router(
+    mut exited: impl FnMut() -> io::Result<bool>,
+    control: &Control,
+    pid: u32,
+    model_id: &str,
+) -> Result<(), LlamaError> {
+    loop {
+        if exited()? {
+            return Err(LlamaError::StartupExit);
+        }
+        if control.owns_listener(pid)? {
+            match control.model_state(model_id).await {
+                Ok(ModelState::Unloaded) => return Ok(()),
+                Err(LlamaError::Starting | LlamaError::Unreachable) => {}
+                Ok(_) => return Err(LlamaError::InvalidStatus),
+                Err(error) => return Err(error),
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 impl LlamaConfig {
-    fn prepare(&self, device: Option<&str>) -> Result<(Command, String), LlamaError> {
+    /// Stage the production router's generation under the engine lease of
+    /// its parent directory. Production may have stopped for a probe that
+    /// just ended, so taking the lease waits for that holder to let it go.
+    async fn prepare(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
+        let lease_directory = self.production_lease_directory()?;
+        let lease = settled_engine_lease(&lease_directory).await?;
+        self.prepare_as(
+            device,
+            Launch::Production {
+                lease,
+                lease_directory,
+            },
+        )
+    }
+
+    /// [`Self::prepare`] for a synchronous test, blocking while it waits
+    /// for the lease.
+    #[cfg(test)]
+    fn prepare_blocking(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
+        let lease_directory = self.production_lease_directory()?;
+        let lease = super::generations::settled_lease_blocking(
+            || engine_lease(&lease_directory),
+            |error| matches!(error, LlamaError::PreviousEngineAlive),
+        )?;
+        self.prepare_as(
+            device,
+            Launch::Production {
+                lease,
+                lease_directory,
+            },
+        )
+    }
+
+    /// The directory whose engine lease a production router takes: the
+    /// parent of its generation directory.
+    fn production_lease_directory(&self) -> Result<PathBuf, LlamaError> {
+        if !self.working_directory.is_absolute() {
+            return Err(LlamaError::Invalid("llama.cpp paths must be absolute"));
+        }
+        self.working_directory
+            .canonicalize()?
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or(LlamaError::Invalid(
+                "llama.cpp needs a stable generation parent",
+            ))
+    }
+
+    fn prepare_as(
+        &self,
+        device: Option<&GpuDevice>,
+        launch: Launch,
+    ) -> Result<Prepared, LlamaError> {
         if self.model_id.is_empty()
             || self.model_id.len() > 96
             || !self
@@ -455,26 +748,68 @@ impl LlamaConfig {
         let parent = weights.parent().ok_or(LlamaError::Invalid(
             "llama.cpp weights need a parent directory",
         ))?;
-        let lease = engine_lease(root.parent().ok_or(LlamaError::Invalid(
+        let generation_parent = root.parent().ok_or(LlamaError::Invalid(
             "llama.cpp needs a stable generation parent",
-        ))?)?;
+        ))?;
+        let (lease, lease_directory, router_arguments, probe_claim) = match launch {
+            Launch::Production {
+                lease,
+                lease_directory,
+            } => {
+                if generation_parent != lease_directory {
+                    return Err(LlamaError::Invalid(
+                        "a llama.cpp generation belongs in its engine lease directory",
+                    ));
+                }
+                (lease, lease_directory, ROUTER_ARGUMENTS.to_vec(), None)
+            }
+            Launch::Probe(preset) => {
+                if generation_parent != preset.directory {
+                    return Err(LlamaError::Invalid(
+                        "a llama.cpp probe generation belongs in its probe directory",
+                    ));
+                }
+                let arguments = [&ROUTER_ARGUMENTS[..], &probe::ROUTER_ARGUMENTS[..]].concat();
+                (
+                    preset.lease,
+                    preset.lease_directory,
+                    arguments,
+                    Some(preset.claim),
+                )
+            }
+        };
 
         symlink(parent, root.join("weights"))?;
-        symlink(projector, root.join("projector.gguf"))?;
-        let compute = if device.is_some() {
-            "device = CUDA0\nfit-target = 1024\n"
-        } else {
-            "device = none\nngl = 0\n"
-        };
-        // Sleep keeps the child process and its CUDA context resident. Quip's
-        // idle controller unloads the model through the router instead.
-        let preset = format!(
-            "version = 1\n[{}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n\
-             ctx-size = {}\npredict = {}\nsleep-idle-seconds = -1\n\
-             lazy-mode = auto\nspec-type = none\n{compute}",
-            self.model_id, self.context_tokens, self.output_tokens,
+        symlink(&projector, root.join("projector.gguf"))?;
+        let preset = PresetText::new(
+            &self.model_id,
+            weight_name,
+            self.context_tokens,
+            self.output_tokens,
+            Compute::of(device.is_some(), self.allow_partial_offload),
         );
-        private_file(&root.join("models.ini"))?.write_all(preset.as_bytes())?;
+        private_file(&root.join("models.ini"))?.write_all(preset.text().as_bytes())?;
+        let projector_name = projector
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(LlamaError::Invalid("invalid llama.cpp projector filename"))?;
+        let preset_digest = PresetKey {
+            backend: &self.backend,
+            device: device.map(|device| (device.uuid.as_str(), device.driver.as_str())),
+            model: &preset.model,
+            runtime: &preset.runtime,
+            // A probe router's extra arguments never reach its worker: the
+            // router removes `--models-memory-margin` from a worker's
+            // arguments. Its worker allocates what production's does and
+            // shares production's records.
+            router_arguments: &ROUTER_ARGUMENTS,
+            placement: self.placement,
+            files: [
+                (weight_name, weights.metadata()?.len()),
+                (projector_name, projector.metadata()?.len()),
+            ],
+        }
+        .digest();
         let mut entropy = [0_u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
         let key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -482,22 +817,11 @@ impl LlamaConfig {
         let mut command = Command::new(executable);
         // The router strips API-key options from child presets. The private key
         // file environment variable survives spawning and authenticates both.
+        // Without autoload only the dispatch check's explicit load starts a
+        // worker, so a request after a worker exits is refused instead of
+        // loading a model whose placement nobody checked.
         command
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--models-preset",
-                "models.ini",
-                "--models-max",
-                "1",
-                "--parallel",
-                "1",
-                "--metrics",
-                "--offline",
-                "--no-webui",
-                "--cache-ram",
-                "0",
-            ])
+            .args(&router_arguments)
             .current_dir(&root)
             .env_clear()
             .env("HOME", &root)
@@ -505,16 +829,172 @@ impl LlamaConfig {
             .env("LLAMA_CACHE", root.join("cache"))
             .env("LD_LIBRARY_PATH", libraries)
             .env("LLAMA_ARG_API_KEY_FILE", root.join("api-key"))
-            .env("CUDA_VISIBLE_DEVICES", device.unwrap_or_default())
+            .env(
+                "CUDA_VISIBLE_DEVICES",
+                device.map_or("", |device| &device.uuid),
+            )
             .stdin(Stdio::from(lease))
             // Worker errors can echo a chat payload. Ephemeral sessions share this router.
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
-        Ok((command, key))
+        Ok(Prepared {
+            command,
+            api_key: key,
+            lease_directory,
+            preset_digest,
+            probe_claim,
+        })
     }
 }
+
+#[cfg(test)]
+impl LlamaConfig {
+    /// Stage this generation for a CPU router without starting it, and
+    /// return its preset.
+    pub(crate) fn staged_preset(&self) -> String {
+        drop(self.prepare_blocking(None).unwrap());
+        fs::read_to_string(self.working_directory.join("models.ini")).unwrap()
+    }
+}
+
+/// The router preset's sections: the model and its files, the context and
+/// output limits, and the runtime and placement keys.
+struct PresetText {
+    model: String,
+    limits: String,
+    runtime: String,
+}
+
+impl PresetText {
+    fn new(model_id: &str, weight_name: &str, context: u32, output: u32, compute: Compute) -> Self {
+        let compute = compute.keys();
+        // Sleep keeps the child process and its CUDA context resident. Quip's
+        // idle controller unloads the model through the router instead.
+        Self {
+            model: format!(
+                "version = 1\n[{model_id}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n"
+            ),
+            limits: format!("ctx-size = {context}\npredict = {output}\n"),
+            runtime: format!(
+                "sleep-idle-seconds = -1\nlazy-mode = auto\nspec-type = none\n{compute}"
+            ),
+        }
+    }
+
+    fn text(&self) -> String {
+        format!("{}{}{}", self.model, self.limits, self.runtime)
+    }
+}
+
+/// A digest of the launch settings that change what a GPU worker allocates,
+/// for the capacity profile's backend revision: the preset without
+/// `ctx-size` and `predict`, which the capacity receipt decides, the router's
+/// arguments, the per-image token limit, where full offload puts the
+/// installed tier's weights and projector, and the placement rules that judge
+/// a load full. `files` are that tier's files. The placement keys are
+/// always full offload's: every probe measures the ceiling with them,
+/// whatever `allow_partial_offload` says, so a receipt holds the same
+/// measurement under either setting and stays valid when it changes.
+pub(crate) fn capacity_preset_digest(
+    model_id: &str,
+    files: quip_models::catalog::LinuxModelFiles,
+) -> String {
+    // The limits are placeholders; the digest leaves them out.
+    let preset = PresetText::new(model_id, files.weights, 32_768, 1_024, Compute::FullOffload);
+    capacity_digest(
+        &preset.text(),
+        WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+    )
+}
+
+fn capacity_digest(preset: &str, placement: WeightPlacement) -> String {
+    let keys: Vec<&str> = preset
+        .lines()
+        .filter(|line| {
+            let key = line.split('=').next().unwrap_or_default().trim();
+            !matches!(key, "ctx-size" | "predict")
+        })
+        .collect();
+    let placement = format!(
+        "{} {} {}",
+        placement.gpu_bytes, placement.host_bytes, placement.projector_bytes
+    );
+    let images = quip_models::vision::ImageTokenProfile::Qwen4LlamaCpp
+        .unknown_image_tokens()
+        .to_string();
+    crate::capacity::digest(&[
+        "quip-llama-capacity-preset-v1",
+        &keys.join("\n"),
+        &ROUTER_ARGUMENTS.join(" "),
+        &images,
+        &placement,
+        &placement::rules_identity(),
+    ])
+}
+
+/// Everything apart from the context and output sizes that changes what the
+/// worker allocates, which keys the VRAM records.
+struct PresetKey<'a> {
+    backend: &'a str,
+    /// The GPU's UUID and driver version, or `None` for the CPU profile.
+    device: Option<(&'a str, &'a str)>,
+    /// The preset's model section, which names the weights file.
+    model: &'a str,
+    /// The preset's placement and runtime keys.
+    runtime: &'a str,
+    router_arguments: &'a [&'a str],
+    /// Where full offload puts the pinned weights and projector.
+    placement: WeightPlacement,
+    /// The weights and projector files by name and length, so a record never
+    /// outlives a file replaced under the same name.
+    files: [(&'a str, u64); 2],
+}
+
+impl PresetKey<'_> {
+    fn digest(&self) -> String {
+        let placement = format!(
+            "{} {} {}",
+            self.placement.gpu_bytes, self.placement.host_bytes, self.placement.projector_bytes
+        );
+        let files = self
+            .files
+            .iter()
+            .map(|(name, length)| format!("{name} {length}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        vram::digest(&[
+            "quip-llama-preset-v2",
+            self.backend,
+            self.device.map_or("cpu", |(uuid, _)| uuid),
+            self.device.map_or("", |(_, driver)| driver),
+            self.model,
+            self.runtime,
+            &self.router_arguments.join(" "),
+            &placement,
+            &files,
+        ])
+    }
+}
+
+/// Router options before `--port`.
+const ROUTER_ARGUMENTS: [&str; 14] = [
+    "--host",
+    "127.0.0.1",
+    "--models-preset",
+    "models.ini",
+    "--no-models-autoload",
+    "--models-max",
+    "1",
+    "--parallel",
+    "1",
+    "--metrics",
+    "--offline",
+    "--no-webui",
+    "--cache-ram",
+    "0",
+];
 
 fn private_directory(path: &Path) -> Result<(), LlamaError> {
     let meta = path.metadata()?;
@@ -534,7 +1014,16 @@ fn private_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn engine_lease(parent: &Path) -> Result<File, LlamaError> {
+/// [`engine_lease`], waiting for a holder that has stopped to let it go.
+pub(super) async fn settled_engine_lease(parent: &Path) -> Result<File, LlamaError> {
+    super::generations::settled_lease(
+        || engine_lease(parent),
+        |error| matches!(error, LlamaError::PreviousEngineAlive),
+    )
+    .await
+}
+
+pub(super) fn engine_lease(parent: &Path) -> Result<File, LlamaError> {
     private_directory(parent)?;
     let lease = OpenOptions::new()
         .read(true)
@@ -578,6 +1067,26 @@ impl Control {
             address,
             api_key,
         })
+    }
+
+    async fn load(&self, model_id: &str) -> Result<load::LoadRequest, LlamaError> {
+        let response = self
+            .client
+            .post(format!("http://{}/models/load", self.address))
+            .bearer_auth(&self.api_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "model": model_id }).to_string())
+            .send()
+            .await
+            .map_err(|_| LlamaError::Unreachable)?;
+        match response.status() {
+            StatusCode::OK => Ok(load::LoadRequest::Started),
+            // The router refuses a load for a model that is loading or loaded.
+            // The caller reads the model state again.
+            StatusCode::BAD_REQUEST => Ok(load::LoadRequest::AlreadyRunning),
+            StatusCode::SERVICE_UNAVAILABLE => Err(LlamaError::Starting),
+            status => Err(LlamaError::LoadRefused(status.as_u16())),
+        }
     }
 
     async fn unload(&self, model_id: &str) -> Result<(), LlamaError> {
@@ -637,26 +1146,36 @@ impl Control {
     }
 
     async fn requests(&self, model_id: &str) -> Result<(u64, u64), LlamaError> {
+        let metrics = self.metrics(model_id).await?;
+        Ok((metrics.processing, metrics.deferred))
+    }
+
+    async fn metrics(&self, model_id: &str) -> Result<Metrics, LlamaError> {
         // Metrics do not wake a sleeping worker. The autoload override
         // also prevents a teardown check from starting a missing worker.
         let bytes = self
             .get(&format!("/metrics?model={model_id}&autoload=false"))
             .await?;
-        metrics_requests(&bytes)
+        parse_metrics(&bytes)
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModelState {
     Unloaded,
     Loading,
     Loaded,
     Sleeping,
+    /// Unloaded because the model's worker exited with this nonzero code
+    /// while it loaded, for example when a CUDA allocation failed with full
+    /// GPU offload. The next load request starts a new worker.
+    Failed {
+        exit_code: i32,
+    },
 }
 
-/// Sleeping and unloaded both hold no weights. Only a sleeping model keeps its
-/// server process, CUDA context and part of its VRAM.
+/// Sleeping, unloaded and failed models hold no weights. Only a sleeping
+/// model keeps its server process, CUDA context and part of its VRAM.
 fn model_activity(state: ModelState, requests: (u64, u64)) -> quip_types::EngineActivity {
     quip_types::EngineActivity {
         loaded_models: u32::from(state == ModelState::Loaded),
@@ -679,24 +1198,92 @@ fn model_state(bytes: &[u8], model_id: &str) -> Result<ModelState, LlamaError> {
     }
     #[derive(Deserialize)]
     struct Status {
-        value: ModelState,
+        value: Value,
+        // The router adds both fields when a worker exited during its load.
+        #[serde(default)]
+        failed: bool,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    }
+    #[derive(Clone, Copy, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Value {
+        Unloaded,
+        Loading,
+        Loaded,
+        Sleeping,
     }
 
     let models: Models = serde_json::from_slice(bytes).map_err(|_| LlamaError::InvalidStatus)?;
-    match models.data.as_slice() {
-        [model] if model.id == model_id => Ok(model.status.value),
-        _ => Err(LlamaError::InvalidStatus),
+    let [model] = models.data.as_slice() else {
+        return Err(LlamaError::InvalidStatus);
+    };
+    if model.id != model_id {
+        return Err(LlamaError::InvalidStatus);
+    }
+    let status = &model.status;
+    match (status.value, status.failed, status.exit_code) {
+        (Value::Unloaded, true, Some(exit_code)) if exit_code != 0 => {
+            Ok(ModelState::Failed { exit_code })
+        }
+        // A failure is only reported for an unloaded model with its exit code.
+        (_, true, _) => Err(LlamaError::InvalidStatus),
+        (Value::Unloaded, false, _) => Ok(ModelState::Unloaded),
+        (Value::Loading, false, _) => Ok(ModelState::Loading),
+        (Value::Loaded, false, _) => Ok(ModelState::Loaded),
+        (Value::Sleeping, false, _) => Ok(ModelState::Sleeping),
     }
 }
 
-fn metrics_requests(bytes: &[u8]) -> Result<(u64, u64), LlamaError> {
+/// The worker metrics Quip reads from the router.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Metrics {
+    processing: u64,
+    deferred: u64,
+    /// `None` when the worker does not report both token counters.
+    work: Option<WorkCounters>,
+}
+
+/// The worker's running totals of its work. Requests sent to the router
+/// directly advance them too.
+///
+/// The pinned server prints each total as a `double` with six significant
+/// digits, so once a token total reaches a million a small request may leave
+/// its printed value unchanged. The time totals keep millisecond resolution
+/// until about 1,000 seconds of prompt processing or generation, and 10 ms
+/// until 10,000, so any request still advances one of them in practice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkCounters {
+    prompt_tokens: f64,
+    predicted_tokens: f64,
+    /// Seconds spent on prompts and on generation, and `llama_decode()`
+    /// calls, when the worker reports them.
+    prompt_seconds: Option<f64>,
+    predicted_seconds: Option<f64>,
+    decodes: Option<f64>,
+}
+
+fn parse_metrics(bytes: &[u8]) -> Result<Metrics, LlamaError> {
     let metrics = std::str::from_utf8(bytes).map_err(|_| LlamaError::InvalidStatus)?;
     let mut processing = None;
     let mut queued = None;
+    let mut counters = [Counter::Missing; 5];
     for line in metrics.lines() {
         let Some((name, value)) = line.split_once(' ') else {
             continue;
         };
+        let counter = match name {
+            "llamacpp:prompt_tokens_total" => Some(0),
+            "llamacpp:tokens_predicted_total" => Some(1),
+            "llamacpp:prompt_seconds_total" => Some(2),
+            "llamacpp:tokens_predicted_seconds_total" => Some(3),
+            "llamacpp:n_decode_total" => Some(4),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            counters[counter].read(value);
+            continue;
+        }
         let target = match name {
             "llamacpp:requests_processing" => &mut processing,
             "llamacpp:requests_deferred" => &mut queued,
@@ -711,8 +1298,53 @@ fn metrics_requests(bytes: &[u8]) -> Result<(u64, u64), LlamaError> {
         }
     }
     match (processing, queued) {
-        (Some(processing), Some(queued)) => Ok((processing, queued)),
+        (Some(processing), Some(deferred)) => Ok(Metrics {
+            processing,
+            deferred,
+            work: match counters {
+                [
+                    Counter::Value(prompt_tokens),
+                    Counter::Value(predicted_tokens),
+                    prompt_seconds,
+                    predicted_seconds,
+                    decodes,
+                ] => Some(WorkCounters {
+                    prompt_tokens,
+                    predicted_tokens,
+                    prompt_seconds: prompt_seconds.value(),
+                    predicted_seconds: predicted_seconds.value(),
+                    decodes: decodes.value(),
+                }),
+                _ => None,
+            },
+        }),
         _ => Err(LlamaError::InvalidStatus),
+    }
+}
+
+/// A token counter line. The pinned server prints counters as `double`
+/// values, so totals from a million up arrive in exponent notation.
+#[derive(Clone, Copy)]
+enum Counter {
+    Missing,
+    Value(f64),
+    /// Repeated or not a finite, non-negative number.
+    Invalid,
+}
+
+impl Counter {
+    fn read(&mut self, value: &str) {
+        *self = match (*self, value.trim().parse::<f64>()) {
+            (Self::Missing, Ok(value)) if value.is_finite() && value >= 0.0 => Self::Value(value),
+            _ => Self::Invalid,
+        };
+    }
+
+    fn value(self) -> Option<f64> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Missing | Self::Invalid => None,
+        }
     }
 }
 

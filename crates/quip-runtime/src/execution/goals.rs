@@ -104,6 +104,10 @@ impl Supervisor {
     }
 
     pub fn goal_deadline(&self) -> Option<TimestampMs> {
+        // A probe's end wakes goals again.
+        if self.dispatch_closed() {
+            return None;
+        }
         if !self.engine_available() || !self.at_active_work_limit() {
             self.goal_wake_at
                 .into_iter()
@@ -115,6 +119,10 @@ impl Supervisor {
     }
 
     pub async fn schedule_goals(&mut self) -> Result<()> {
+        // A probe's end wakes goals again, and the binding recheck with them.
+        if self.dispatch_closed() {
+            return Ok(());
+        }
         if self
             .binding_recheck_at
             .is_some_and(|at| at <= crate::now_ms())

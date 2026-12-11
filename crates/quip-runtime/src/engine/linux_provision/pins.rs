@@ -92,6 +92,25 @@ impl Pins {
         Ok(ArtifactManifest::new(Self::identity(), artifacts)?)
     }
 
+    /// A digest of the names and hashes of every file the packages of one
+    /// kind install, so it changes only when those files change.
+    pub fn component_identity(&self, kind: Format) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"quip-llama-components-v1\0");
+        for member in self
+            .packages
+            .iter()
+            .filter(|pkg| pkg.kind == kind)
+            .flat_map(|pkg| &pkg.members)
+        {
+            for part in [&member.name, &member.sha256] {
+                hash.update(part.as_bytes());
+                hash.update([0]);
+            }
+        }
+        hex(&hash.finalize())
+    }
+
     pub fn members(&self) -> impl Iterator<Item = &Member> {
         self.packages.iter().flat_map(|pkg| &pkg.members)
     }

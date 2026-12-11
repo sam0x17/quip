@@ -156,6 +156,12 @@ fn leading_system(request: &CompletionRequest) -> usize {
 
 /// Builds the Responses request for `request`.
 pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<ResponsesRequest> {
+    if request.ignore_eos {
+        return Err(ModelError::new(
+            ErrorKind::InvalidRequest,
+            "only llama.cpp can generate past the end-of-sequence token",
+        ));
+    }
     let leading = leading_system(request);
     let instructions = request.messages[..leading]
         .iter()

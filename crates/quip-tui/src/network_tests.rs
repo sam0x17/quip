@@ -70,6 +70,8 @@ fn worker(paths: RuntimePaths) -> Worker {
         provider_checks: Default::default(),
         viewing_older: false,
         staged_import: None,
+        gpu_wait: GpuWaitPoll::default(),
+        capacity: CapacityPoll::default(),
         tool_summaries: Default::default(),
         patches: Default::default(),
         agent_names: Default::default(),
@@ -427,6 +429,83 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
     .expect("receipt retry must finish");
 }
 
+/// While a capacity probe holds new turns, a submitted prompt stays
+/// pending with the probe's progress in the status line, and the same
+/// command is accepted once the probe has ended.
+#[tokio::test]
+async fn a_prompt_held_by_a_capacity_probe_says_so_and_retries_the_same_command() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let pending =
+            prompt_pending(session.clone(), branch.clone(), &"after the probe".into(), None)
+                .unwrap();
+        let ClientAction::StartTurn(request) = &pending.action else {
+            panic!()
+        };
+        let expected = request.clone();
+        let Command::BeginTurn { id: run_id, .. } = request.command else {
+            panic!()
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let first = read_request(&mut stream).await;
+            assert!(matches!(&first.action, ClientAction::StartTurn(command) if **command == *expected));
+            reply_result(
+                &mut stream,
+                &first,
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "a hardware probe is measuring the engine (step 2 of 5); retry \
+                              the same command ID"
+                        .into(),
+                    detail: None,
+                }),
+            )
+            .await;
+            let retry = read_request(&mut stream).await;
+            let ClientAction::StartTurn(command) = &retry.action else {
+                panic!("expected the same turn again");
+            };
+            assert_eq!(**command, *expected);
+            let run = Run {
+                id: run_id,
+                session_id: session.id,
+                branch_id: branch.id,
+                epoch: 1,
+                state: RunState::Running,
+                reason: None,
+                pause_requested: false,
+                pause_reason: None,
+                final_response: None,
+                model_retry: None,
+            };
+            let receipt = ServerResult::Command(Box::new(CommandOutcome {
+                command_id: command.id,
+                first_event: 1,
+                last_event: 2,
+                result: CommandResult::Run(run),
+            }));
+            reply(&mut stream, &retry, receipt).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.pending = Some(pending);
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some(), "the held prompt was dropped");
+        assert!(matches!(rx.recv().await, Some(Update::Status(status))
+            if status == "Waiting: a hardware probe is measuring the engine (step 2 of 5); retrying…"));
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_none());
+        assert_eq!(worker.run.as_ref().unwrap().id, run_id);
+        server.await.unwrap();
+    })
+    .await
+    .expect("the held prompt must be accepted");
+}
+
 async fn reply_to_template(
     stream: &mut BufReader<tokio::net::UnixStream>,
     session: SessionId,
@@ -489,7 +568,8 @@ async fn reply_result(
     result: Result<ServerResult, ProtocolError>,
 ) {
     let response = ServerResponse {
-        version: PROTOCOL_VERSION,
+        // Lifecycle requests have their own protocol version.
+        version: request.version,
         request_id: request.request_id,
         result,
     };
@@ -964,6 +1044,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         context_choices: vec![4_096],
                         context_reason: "configured backend limit".into(),
                         context_hint: String::new(),
+                        context_conservative: false,
                         default_thinking: None,
                         thinking_default: None,
                         switch_thinking: Default::default(),
@@ -4398,6 +4479,450 @@ async fn a_skill_command_waits_for_a_slow_expansion_on_the_same_connection() {
     .unwrap();
 }
 
+fn engine_status(gpu_wait: Option<&str>) -> ServerResult {
+    engine_status_from(EngineBackend::LlamaCpp, gpu_wait)
+}
+
+fn engine_status_from(backend: EngineBackend, gpu_wait: Option<&str>) -> ServerResult {
+    ServerResult::Engine(EngineStatus {
+        backend,
+        inhibited: false,
+        process_id: Some(4242),
+        activity: None,
+        affected_runs: Vec::new(),
+        gpu_wait: gpu_wait.map(str::to_owned),
+        probe: None,
+    })
+}
+
+#[tokio::test]
+async fn a_run_waiting_for_its_model_shows_why_the_engine_waits_for_the_gpu() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let message = "GPU has 22,018 MiB free; the 184,320-token context needs 23,968 MiB.";
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for answer in [
+                Ok(engine_status(Some(message))),
+                Ok(engine_status(None)),
+                // A busy engine shows nothing rather than failing the view.
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "an engine transition is in progress".into(),
+                    detail: None,
+                }),
+            ] {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(
+                    request.action,
+                    ClientAction::Engine(EngineCommand::Status)
+                ));
+                reply_result(&mut stream, &request, answer).await;
+            }
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+
+        // Only a run waiting for its model asks the engine.
+        worker.gpu_wait.phase = Some(TurnPhase::Generating);
+        worker.refresh_gpu_wait().await;
+        assert!(received.try_recv().is_err());
+
+        worker.gpu_wait.phase = Some(TurnPhase::WaitingForModel);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(Some(wait)) if wait == message
+        ));
+        // The engine is asked at most every two seconds.
+        worker.refresh_gpu_wait().await;
+        assert!(received.try_recv().is_err());
+        worker.gpu_wait.checked = Some(Instant::now() - GPU_WAIT_POLL);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(None)
+        ));
+
+        worker.gpu_wait.message = Some(message.into());
+        worker.gpu_wait.checked = Some(Instant::now() - GPU_WAIT_POLL);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(None)
+        ));
+        assert!(worker.client.is_some(), "a refusal keeps the connection");
+        server.await.unwrap();
+
+        // Leaving the wait clears it without asking.
+        worker.gpu_wait.message = Some(message.into());
+        worker.gpu_wait.phase = Some(TurnPhase::Generating);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(None)
+        ));
+        assert_eq!(worker.gpu_wait.checked, None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_a_managed_llama_engine_is_asked_why_a_run_waits() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::Engine(EngineCommand::Status)
+            ));
+            reply_result(
+                &mut stream,
+                &request,
+                Ok(engine_status_from(EngineBackend::Omlx, None)),
+            )
+            .await;
+            // No further request arrives on this connection.
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        worker.gpu_wait.phase = Some(TurnPhase::WaitingForModel);
+        worker.refresh_gpu_wait().await;
+        assert_eq!(worker.gpu_wait.backend, Some(EngineBackend::Omlx));
+        for _ in 0..3 {
+            worker.gpu_wait.checked = Some(Instant::now() - GPU_WAIT_POLL);
+            worker.refresh_gpu_wait().await;
+        }
+        assert!(received.try_recv().is_err());
+        worker.client = None;
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_engine_status_that_does_not_answer_is_dropped_after_two_seconds() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let message = "Another compute job is using the GPU.";
+        let server = tokio::spawn(async move {
+            // The first connection reads the request and never answers.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stalled = BufReader::new(socket);
+            read_request(&mut stalled).await;
+            // The next poll opens a new connection.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            reply_result(&mut stream, &request, Ok(engine_status(Some(message)))).await;
+            drop(stalled);
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        worker.gpu_wait.phase = Some(TurnPhase::WaitingForModel);
+        let started = Instant::now();
+        worker.refresh_gpu_wait().await;
+        assert!(started.elapsed() >= GPU_WAIT_TIMEOUT);
+        assert!(started.elapsed() < GPU_WAIT_TIMEOUT * 2);
+        assert!(worker.client.is_none());
+        assert!(received.try_recv().is_err());
+        worker.gpu_wait.checked = Some(Instant::now() - GPU_WAIT_POLL);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(Some(wait)) if wait == message
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
+    ServerResult::Capacity(Box::new(CapacityStatus {
+        backend: EngineBackend::Omlx,
+        current: None,
+        run: phase.map(|phase| CapacityRun {
+            run_id: "r1".into(),
+            phase,
+            started_at: 1,
+            updated_at: 2,
+            detail: None,
+            deferred: None,
+            progress: None,
+            before: None,
+            after: None,
+            proposal: None,
+            applies_at_next_start: false,
+            automatic: false,
+        }),
+        work: None,
+        health: None,
+        auto_probe: Default::default(),
+    }))
+}
+
+/// `/probe` and its subcommands are capacity requests over the runtime
+/// client. A started run is followed with status requests until it ends,
+/// each update naming the daemon generation for the banner; a refusal is
+/// the daemon's sentence.
+#[tokio::test]
+async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let identity = DaemonIdentity {
+            instance_id: CommandId::new(),
+            pid: 1,
+            state_dir: paths.state.clone(),
+            config_dir: paths.config.clone(),
+            executable: "/quip".into(),
+            service_id: None,
+        };
+        let generation = identity.instance_id.to_string();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut asked = Vec::new();
+            for answer in [
+                Ok(capacity_status(Some(CapacityPhase::Pending))),
+                Ok(ServerResult::Lifecycle(LifecycleStatus {
+                    identity,
+                    generation: 1,
+                    admission_open: true,
+                    operation: None,
+                    settings: None,
+                    goals_paused_at_startup: 0,
+                })),
+                Ok(capacity_status(Some(CapacityPhase::Applied))),
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "busy: a capacity probe (run r2) is running; wait for it to \
+                              finish or cancel it"
+                        .into(),
+                    detail: None,
+                }),
+            ] {
+                let request = read_request(&mut stream).await;
+                asked.push(request.action.clone());
+                reply_result(&mut stream, &request, answer).await;
+            }
+            asked
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        let start = CapacityCommand::Start(CapacityProbeRequest {
+            scope: CapacityScope::ContextOnly,
+            ..CapacityProbeRequest::default()
+        });
+        worker
+            .handle(Action::Capacity(start.clone()))
+            .await
+            .unwrap();
+        let Update::Capacity {
+            status: Ok(status),
+            generation: Some(answered),
+            requested: true,
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected a capacity update");
+        };
+        assert_eq!(status.run.unwrap().phase, CapacityPhase::Pending);
+        assert_eq!(answered, generation);
+        assert!(worker.capacity.follow);
+        // Followed at most once a second, until the run ends.
+        worker.poll_capacity().await;
+        assert!(received.try_recv().is_err());
+        worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+        worker.poll_capacity().await;
+        let Update::Capacity {
+            status: Ok(status), ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected the followed status");
+        };
+        assert_eq!(status.run.unwrap().phase, CapacityPhase::Applied);
+        assert!(!worker.capacity.follow);
+        worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+        worker.poll_capacity().await;
+        assert!(received.try_recv().is_err());
+
+        worker
+            .handle(Action::Capacity(CapacityCommand::Cancel))
+            .await
+            .unwrap();
+        let Update::Capacity {
+            status: Err(refused),
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected the refusal");
+        };
+        assert_eq!(
+            refused,
+            "a capacity probe (run r2) is running; wait for it to finish or cancel it"
+        );
+        let asked: Vec<String> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|action| serde_json::to_string(action).unwrap())
+            .collect();
+        let expected: Vec<String> = [
+            ClientAction::Capacity(Box::new(start)),
+            ClientAction::Lifecycle(LifecycleCommand::Inspect),
+            ClientAction::Capacity(Box::new(CapacityCommand::Status)),
+            ClientAction::Capacity(Box::new(CapacityCommand::Cancel)),
+        ]
+        .iter()
+        .map(|action| serde_json::to_string(action).unwrap())
+        .collect();
+        assert_eq!(asked, expected);
+    })
+    .await
+    .unwrap();
+}
+
+/// A background read, a daemon that keeps refusing it and a new
+/// connection: each answer, a refusal too, counts toward the poll
+/// interval, the updates say the user did not ask, and a new connection,
+/// which may reach a new daemon, reads its capacity again.
+#[tokio::test]
+async fn background_capacity_reads_are_throttled_and_repeated_on_a_new_connection() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let identity = DaemonIdentity {
+            instance_id: CommandId::new(),
+            pid: 1,
+            state_dir: paths.state.clone(),
+            config_dir: paths.config.clone(),
+            executable: "/quip".into(),
+            service_id: None,
+        };
+        let lifecycle = move || {
+            Ok(ServerResult::Lifecycle(LifecycleStatus {
+                identity: identity.clone(),
+                generation: 1,
+                admission_open: true,
+                operation: None,
+                settings: None,
+                goals_paused_at_startup: 0,
+            }))
+        };
+        let busy = || {
+            Err(ProtocolError {
+                code: ErrorCode::Busy,
+                message: "an engine transition is in progress".into(),
+                detail: None,
+            })
+        };
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answers in [
+                vec![
+                    Ok(capacity_status(Some(CapacityPhase::Measuring))),
+                    lifecycle(),
+                    busy(),
+                    busy(),
+                ],
+                vec![lifecycle(), Ok(capacity_status(None)), lifecycle()],
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                for answer in answers {
+                    let request = read_request(&mut stream).await;
+                    asked.push(request.action.clone());
+                    reply_result(&mut stream, &request, answer).await;
+                }
+            }
+            asked
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        worker.handle(Action::CapacityCheck).await.unwrap();
+        let Update::Capacity {
+            status: Ok(_),
+            requested: false,
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected the background read");
+        };
+        assert!(worker.capacity.follow);
+
+        for _ in 0..2 {
+            worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+            worker.poll_capacity().await;
+            let Update::Capacity {
+                status: Err(refused),
+                requested: false,
+                ..
+            } = received.try_recv().unwrap()
+            else {
+                panic!("expected the refusal");
+            };
+            assert_eq!(refused, "an engine transition is in progress");
+            // A refusal counts toward the interval.
+            worker.poll_capacity().await;
+            assert!(received.try_recv().is_err());
+        }
+
+        // A new connection reads capacity again, once.
+        worker.client = None;
+        worker.capacity.follow = false;
+        worker
+            .ask(ClientAction::Lifecycle(LifecycleCommand::Inspect))
+            .await
+            .unwrap();
+        assert!(worker.capacity.reconnected);
+        worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+        worker.poll_capacity().await;
+        let Update::Capacity {
+            status: Ok(status),
+            generation: Some(_),
+            requested: false,
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected the read of the new connection");
+        };
+        assert!(status.run.is_none());
+        worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+        worker.poll_capacity().await;
+        assert!(received.try_recv().is_err());
+
+        let status = ClientAction::Capacity(Box::new(CapacityCommand::Status));
+        let inspect = ClientAction::Lifecycle(LifecycleCommand::Inspect);
+        let asked: Vec<String> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|action| serde_json::to_string(action).unwrap())
+            .collect();
+        let expected: Vec<String> = [
+            &status, &inspect, &status, &status, &inspect, &status, &inspect,
+        ]
+        .iter()
+        .map(|action| serde_json::to_string(action).unwrap())
+        .collect();
+        assert_eq!(asked, expected);
+    })
+    .await
+    .unwrap();
+}
+
 /// `/reconcile succeeded` in the attached chat finds its one tool call
 /// whose outcome is unknown and records the user's outcome for it.
 #[tokio::test]
@@ -5484,6 +6009,7 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
         context_choices: vec![4_096],
         context_reason: String::new(),
         context_hint: String::new(),
+        context_conservative: false,
         default_thinking: Some(ReasoningLevel::High),
         thinking_default: Some("high".into()),
         switch_thinking: Default::default(),

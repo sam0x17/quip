@@ -111,6 +111,14 @@ pub struct EngineStatus {
     pub process_id: Option<u32>,
     pub activity: Option<EngineActivity>,
     pub affected_runs: Vec<RunId>,
+    /// Why a dispatch is waiting for GPU memory or for another compute job
+    /// to finish, while one is. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait: Option<String>,
+    /// The capacity probe that runs as the engine's transition, which a
+    /// held model request waits for. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Box<CapacityRun>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -789,6 +797,10 @@ pub enum ClientAction {
     ReloadSessionResources {
         session_id: SessionId,
     },
+    // auto-probe
+    /// Start, watch or cancel a capacity probe. Daemons from before it
+    /// answer `invalid_request`.
+    Capacity(Box<CapacityCommand>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -906,6 +918,8 @@ pub enum ServerResult {
     // mcp-reload
     /// A chat's resources after a reload.
     ResourcesReloaded(Box<ResourceReload>),
+    // auto-probe
+    Capacity(Box<CapacityStatus>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

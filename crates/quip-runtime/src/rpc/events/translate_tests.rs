@@ -39,6 +39,7 @@ fn models(model: &str, thinking: &str) -> ChatModelState {
         context_choices: Vec::new(),
         context_reason: String::new(),
         context_hint: String::new(),
+        context_conservative: false,
         default_thinking: None,
         providers: Vec::new(),
         switch_thinking: Default::default(),

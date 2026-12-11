@@ -315,11 +315,7 @@ impl ServiceManager {
                         return Ok(phase);
                     }
                     ShutdownPhase::Draining => {}
-                    ShutdownPhase::Refused => {
-                        return Err(ServiceError::Busy(
-                            "active work prevents ordinary stop; use --force to pause it".into(),
-                        ));
-                    }
+                    ShutdownPhase::Refused => return Err(ServiceError::Busy(refusal(&status))),
                     _ => {
                         return Err(ServiceError::Lifecycle(
                             "daemon could not prepare shutdown".into(),
@@ -494,6 +490,22 @@ impl ServiceManager {
         manifest.operation_before = None;
         ownership::save(layout, manifest)?;
         self.status_from(layout, manifest).await
+    }
+}
+
+/// The message for a refused ordinary stop, naming a turn that waits for the
+/// GPU when the daemon reports one: that turn does not end on its own.
+fn refusal(status: &LifecycleStatus) -> String {
+    let reason = status
+        .operation
+        .as_ref()
+        .and_then(|operation| operation.reason.as_deref());
+    match reason {
+        Some(reason) if reason.starts_with(crate::lifecycle::GPU_WAIT_REFUSAL) => format!(
+            "active work prevents ordinary stop; {reason} Cancel that turn, or use --force to \
+             pause it."
+        ),
+        _ => "active work prevents ordinary stop; use --force to pause it".into(),
     }
 }
 

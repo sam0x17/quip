@@ -353,6 +353,7 @@ pub fn prepare_request_from(
         reasoning: options.reasoning,
         sampling: None,
         max_output_tokens: options.max_output_tokens,
+        ignore_eos: false,
     })
 }
 
@@ -576,6 +577,7 @@ async fn summarize(
         reasoning: provider.summary_reasoning(),
         sampling: None,
         max_output_tokens: Some(max_output_tokens),
+        ignore_eos: false,
     };
     let mut fail = |error: ModelError| {
         *failed = Some(error.clone());

@@ -1,0 +1,874 @@
+//! Terminal tests of `/probe`, the probe banner, the `/model` context row
+//! during and after a probe, and the settings re-run row, drawn on a test
+//! backend as a terminal shows them.
+
+use super::*;
+use crate::settings::InstancesCheck;
+
+const GENERATION: &str = "0193a0b0-0000-7000-8000-00000000000a";
+
+fn summary(tokens: u64, measured: bool) -> CapacitySummary {
+    CapacitySummary {
+        context_tokens: tokens,
+        instances: 1,
+        automatic: true,
+        measured_at: measured.then_some(1_796_774_400_000),
+        reason: if measured {
+            "measured on 2026-12-09".into()
+        } else {
+            "conservative automatic limit; not measured on this host".into()
+        },
+        memory: vec![MemoryMode::Resident],
+    }
+}
+
+fn status(run: Option<CapacityRun>) -> CapacityStatus {
+    CapacityStatus {
+        backend: EngineBackend::Omlx,
+        current: Some(summary(262_144, false)),
+        run,
+        work: Some(CapacityWork {
+            running: vec![CapacityChat {
+                session_id: SessionId::new(),
+                name: "A chat".into(),
+            }],
+            waiting: vec![CapacityChat {
+                session_id: SessionId::new(),
+                name: "goal chat".into(),
+            }],
+        }),
+        health: None,
+        auto_probe: Default::default(),
+    }
+}
+
+fn run(phase: CapacityPhase, step: u32) -> CapacityRun {
+    CapacityRun {
+        run_id: "r1".into(),
+        phase,
+        started_at: 1,
+        updated_at: 2,
+        detail: None,
+        deferred: None,
+        progress: Some(CapacityProgress {
+            step,
+            steps: 6,
+            detail: "Validating 524,288 tokens".into(),
+            eta_seconds: Some(102),
+            notice: None,
+        }),
+        before: None,
+        after: None,
+        proposal: None,
+        applies_at_next_start: false,
+        automatic: false,
+    }
+}
+
+/// A status as the worker's background reads and polls bring it.
+fn capacity(app: &mut App, status: CapacityStatus) {
+    app.update(Update::Capacity {
+        status: Ok(Box::new(status)),
+        generation: Some(GENERATION.into()),
+        requested: false,
+    });
+}
+
+/// Whether a background status read was asked for.
+fn checked(messages: &mut mpsc::Receiver<Action>) -> bool {
+    let mut checked = false;
+    while let Ok(action) = messages.try_recv() {
+        checked |= matches!(action, Action::CapacityCheck);
+    }
+    checked
+}
+
+/// The capacity commands sent so far.
+fn sent(messages: &mut mpsc::Receiver<Action>) -> Vec<CapacityCommand> {
+    let mut commands = Vec::new();
+    while let Ok(action) = messages.try_recv() {
+        if let Action::Capacity(command) = action {
+            commands.push(command);
+        }
+    }
+    commands
+}
+
+fn press(app: &mut App, actions: &mpsc::Sender<Action>, code: KeyCode) {
+    app.key(key(code, KeyModifiers::NONE), actions);
+}
+
+/// The plan names the measurement, its duration and disruption, the
+/// capacity now and the chats it would affect; `r` switches the start
+/// policy to the next request boundary, and a Mac may include SSD-backed
+/// embeddings. Start sends the request over the runtime client and shows
+/// its progress.
+#[test]
+fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe", &actions);
+    assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Status]));
+    let screen = drawn_screen(&mut app, 110, 40);
+    for expected in [
+        " Hardware probe",
+        " Measures the largest context this host holds and, while the instance count is",
+        "About 8 minutes, usually under 20, at most 45.",
+        " Running turns finish first; new turns and goal continuations wait for the probe,",
+        " Now: 262,144 tokens (conservative default; not measured) · 1 instance · Resident",
+        " Running: A chat",
+        " Waiting: goal chat",
+        " ▸ Start probe",
+        "   [ ]  Start at the next request boundary",
+        "   [ ]  Include SSD-backed embeddings",
+        "   Cancel",
+        " ↑↓ navigate  enter select  r request boundary  escape/ctrl+c cancel",
+    ] {
+        assert!(screen.contains(expected), "{expected:?} in\n{screen}");
+    }
+
+    press(&mut app, &actions, KeyCode::Char('r'));
+    press(&mut app, &actions, KeyCode::Down);
+    press(&mut app, &actions, KeyCode::Down);
+    press(&mut app, &actions, KeyCode::Char(' '));
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        screen.contains("   [✔]  Start at the next request boundary"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(" ▸ [✔]  Include SSD-backed embeddings"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(" It starts once in-flight requests finish; a running turn's next request"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(" ↑↓ move  space/enter toggle  r request boundary  esc cancel"),
+        "{screen}"
+    );
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::Enter);
+    let commands = sent(&mut messages);
+    let [CapacityCommand::Start(request)] = &commands[..] else {
+        panic!("expected one start, got {commands:?}");
+    };
+    assert_eq!(
+        *request,
+        CapacityProbeRequest {
+            scope: CapacityScope::Full,
+            start: CapacityStart::RequestBoundary,
+            dry_run: false,
+            wait_seconds: None,
+            include_offload: true,
+            trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
+        }
+    );
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(screen.contains(" c cancel probe  esc hide"), "{screen}");
+}
+
+/// The progress view turns the shared loader with the run's step, ETA
+/// and phase; `c` cancels over the runtime client, and Escape hides the
+/// modal while the footer keeps `probe NN%`.
+#[test]
+fn probe_progress_cancels_with_c_and_escape_keeps_the_footer_segment() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe context", &actions);
+    let commands = sent(&mut messages);
+    let [CapacityCommand::Start(request)] = &commands[..] else {
+        panic!("expected one start, got {commands:?}");
+    };
+    assert_eq!(request.scope, CapacityScope::ContextOnly);
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 3))));
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(screen.contains(" Validating 524,288 tokens"), "{screen}");
+    assert!(
+        screen.contains(" Step 3 of 6 · 50% · ETA 1:42 · measuring"),
+        "{screen}"
+    );
+    assert!(screen.contains(" c cancel probe  esc hide"), "{screen}");
+    assert!(screen.contains("• probe 50%"), "{screen}");
+
+    press(&mut app, &actions, KeyCode::Char('c'));
+    assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Cancel]));
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(app.probe.modal.is_none());
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(!screen.contains("Hardware probe"), "{screen}");
+    assert!(screen.contains("• probe 50%"), "{screen}");
+    // `/probe status` brings the progress back.
+    app.command("/probe status", &actions);
+    assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Status]));
+    assert!(drawn_screen(&mut app, 110, 40).contains(" c cancel probe  esc hide"));
+}
+
+/// The result shows the capacity before and after, the instances and why,
+/// and the open chat when its context exceeds the new ceiling; the chat's
+/// limits are read again, without another event.
+#[test]
+fn the_probe_result_shows_before_after_and_the_chats_that_compact() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe context", &actions);
+    sent(&mut messages);
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 5))));
+    let mut applied = run(CapacityPhase::Applied, 6);
+    applied.before = Some(summary(262_144, false));
+    applied.after = Some(CapacitySummary {
+        instances: 2,
+        ..summary(196_608, true)
+    });
+    applied.detail = Some("applied 196,608 tokens at 2 instances".into());
+    app.usage = Some(TokenUsage {
+        input: 200_000,
+        output: 1_000,
+        cache_read: 0,
+        cache_write: 0,
+    });
+    capacity(&mut app, status(Some(applied)));
+    let screen = drawn_screen(&mut app, 120, 40);
+    for expected in [
+        " Hardware probe applied",
+        " Before: 262,144 tokens (conservative default; not measured) · 1 instance · Resident",
+        " After: 196,608 tokens (measured) · 2 instances · Resident",
+        " Instances: 1 → 2",
+        " applied 196,608 tokens at 2 instances",
+        " Chats that will compact: A chat (201,000 tokens of context, past the 147,456-token",
+        " ▸ Close",
+        " enter close  escape/ctrl+c close",
+    ] {
+        assert!(screen.contains(expected), "{expected:?} in\n{screen}");
+    }
+    app.send_probe_requests(&actions);
+    let session = app.session.as_ref().unwrap().id;
+    assert!(matches!(
+        messages.try_recv().unwrap(),
+        Action::ReadChatModels(id) if id == session
+    ));
+    // The refetch happens once.
+    app.send_probe_requests(&actions);
+    assert!(messages.try_recv().is_err());
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(app.probe.modal.is_none());
+    assert!(!drawn_screen(&mut app, 120, 40).contains("• probe"));
+}
+
+/// A chat compacts once its context passes the window less the agent's
+/// reserve, not the ceiling itself, and its own ceiling within the new
+/// limit sets the window.
+#[test]
+fn the_chats_that_compact_follow_the_compaction_trigger_and_the_chat_ceiling() {
+    let result = |used: u64, ceiling: Option<u64>, limit: u64| {
+        let mut app = attached();
+        let (actions, mut messages) = mpsc::channel(8);
+        app.command("/probe context", &actions);
+        sent(&mut messages);
+        capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 5))));
+        if let Some(ceiling) = ceiling {
+            let mut state = model_state(&app);
+            state.preferences.context_tokens = Some(ceiling);
+            chat_model_update(&mut app, &state, None);
+        }
+        let mut applied = run(CapacityPhase::Applied, 6);
+        applied.after = Some(summary(limit, true));
+        app.usage = Some(TokenUsage {
+            input: used,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+        });
+        capacity(&mut app, status(Some(applied)));
+        drawn_screen(&mut app, 140, 40)
+            .lines()
+            .find(|line| line.contains("Chats that will compact"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    // 589,824 tokens leave 65,536 for the reply: 550,000 compacts.
+    assert_eq!(
+        result(550_000, None, 589_824),
+        "Chats that will compact: A chat (550,000 tokens of context, past the 524,288-token \
+         compaction point) at its next turn."
+    );
+    assert_eq!(
+        result(500_000, None, 589_824),
+        "Chats that will compact: none open here; this chat compacts past 524,288 tokens."
+    );
+    // 196,608 tokens leave a quarter: 160,000 compacts.
+    assert!(result(160_000, None, 196_608).contains("past the 147,456-token compaction point"));
+    // A chat's own 131,072-token ceiling compacts it past 98,304.
+    assert!(result(100_000, Some(131_072), 589_824).contains("past the 98,304-token"));
+    // A ceiling above the new limit follows the limit.
+    assert!(result(100_000, Some(1_048_576), 589_824).contains("compacts past 524,288 tokens"));
+}
+
+/// `/probe` subcommands map to `quip probe`'s flags over the runtime
+/// client.
+#[test]
+fn probe_subcommands_map_to_the_cli_flags() {
+    let start = |scope, dry_run| {
+        CapacityCommand::Start(CapacityProbeRequest {
+            scope,
+            start: CapacityStart::TurnBoundary,
+            dry_run,
+            wait_seconds: None,
+            include_offload: false,
+            trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
+        })
+    };
+    for (argument, expected, modal) in [
+        ("", CapacityCommand::Status, true),
+        ("context", start(CapacityScope::ContextOnly, false), true),
+        // Without the host's decision, the plan opens with a note.
+        ("instances", CapacityCommand::Status, true),
+        ("dry-run", start(CapacityScope::Full, true), true),
+        ("status", CapacityCommand::Status, true),
+        ("cancel", CapacityCommand::Cancel, false),
+    ] {
+        let mut app = attached();
+        let (actions, mut messages) = mpsc::channel(8);
+        app.command(format!("/probe {argument}").trim_end(), &actions);
+        assert_eq!(sent(&mut messages), [expected], "/probe {argument}");
+        assert_eq!(app.probe.modal.is_some(), modal, "/probe {argument}");
+    }
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe everything", &actions);
+    assert!(sent(&mut messages).is_empty());
+    assert_eq!(
+        app.status,
+        "Usage: /probe [context|instances|dry-run|status|cancel]"
+    );
+    assert!(completion::is_builtin("probe"));
+}
+
+/// Keys and theming come from the dialog components the settings modal
+/// uses: the plan's choices and hints are exactly what they draw.
+#[test]
+fn the_probe_plan_draws_with_the_shared_dialog_components() {
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    let (actions, _messages) = mpsc::channel(8);
+    app.command("/probe", &actions);
+    let rows = app.probe.rows(100, 40, '⠋', None).unwrap();
+    let (accent, muted) = (
+        crate::palette::role("accent"),
+        crate::palette::role("muted"),
+    );
+    let options = [
+        "Start probe".to_owned(),
+        settings::checkbox("Start at the next request boundary", false),
+        settings::checkbox("Include SSD-backed embeddings", false),
+        "Cancel".to_owned(),
+    ];
+    let mut choices = Vec::new();
+    settings::push_choices(&mut choices, &options, 0, 100, 20, accent, muted);
+    let start = rows
+        .iter()
+        .position(|row| row.to_string() == choices[0].to_string())
+        .expect("the choices");
+    assert_eq!(rows[start..start + choices.len()], choices[..]);
+    let hint = settings::hint(
+        &[
+            ("↑↓", "navigate"),
+            ("enter", "select"),
+            ("r", "request boundary"),
+            ("escape/ctrl+c", "cancel"),
+        ],
+        muted,
+    );
+    assert!(rows.contains(&hint), "{rows:?}");
+}
+
+/// Once per daemon generation, an unmeasured managed engine offers
+/// `/probe` above the editor. Escape dismisses it, and neither this
+/// terminal nor a later one shows it again for that daemon; a new daemon
+/// generation shows it again, and a measured one never.
+#[test]
+fn the_probe_banner_shows_once_per_daemon_generation() {
+    let state = tempfile::tempdir().unwrap();
+    let mut app = attached();
+    app.probe = crate::app::probe::Probe::new(Some(state.path()));
+    let (actions, _messages) = mpsc::channel(8);
+    capacity(&mut app, status(None));
+    let banner = "This host's capacity is not measured: chats use a conservative 262,144-token";
+    let screen = drawn_screen(&mut app, 120, 30);
+    assert!(screen.contains(banner), "{screen}");
+    assert!(screen.contains(" /probe measure  esc dismiss"), "{screen}");
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(!drawn_screen(&mut app, 120, 30).contains(banner));
+    capacity(&mut app, status(None));
+    assert!(app.probe.banner.is_none());
+
+    // A later terminal for the same daemon remembers the dismissal.
+    let mut later = attached();
+    later.probe = crate::app::probe::Probe::new(Some(state.path()));
+    capacity(&mut later, status(None));
+    assert!(later.probe.banner.is_none());
+    // A new daemon generation offers it again; a measured engine does not.
+    later.update(Update::Capacity {
+        status: Ok(Box::new(status(None))),
+        generation: Some("0193a0b0-0000-7000-8000-00000000000b".into()),
+        requested: false,
+    });
+    assert!(later.probe.banner.is_some());
+    let mut measured = status(None);
+    measured.current = Some(summary(589_824, true));
+    capacity(&mut later, measured);
+    assert!(later.probe.banner.is_none());
+}
+
+/// `auto_probe = "off"` shows no offer and `"idle"` says the daemon
+/// measures by itself, then reports the automatic run once. The engine's
+/// capacity health shows first, each notice until dismissed; a suspect
+/// measurement's re-probe suggestion follows auto_probe.
+#[test]
+fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
+    let mut app = attached();
+    let (actions, _messages) = mpsc::channel(8);
+    let mut off = status(None);
+    off.auto_probe = AutoProbe::Off;
+    capacity(&mut app, off.clone());
+    assert!(app.probe.banner.is_none());
+
+    let mut idle = status(None);
+    idle.auto_probe = AutoProbe::Idle;
+    capacity(&mut app, idle.clone());
+    assert_eq!(
+        app.probe.banner.as_deref(),
+        Some(
+            "This host's capacity is not measured: chats use a conservative 262,144-token \
+             context. The daemon measures it once nothing has run for 10 minutes; /probe \
+             measures it now (about 8 minutes, usually under 20, at most 45)."
+        )
+    );
+    let mut measured = idle.clone();
+    measured.current = Some(summary(524_288, true));
+    measured.run = Some(CapacityRun {
+        phase: CapacityPhase::Applied,
+        progress: None,
+        before: Some(summary(262_144, false)),
+        after: Some(summary(524_288, true)),
+        automatic: true,
+        ..run(CapacityPhase::Applied, 6)
+    });
+    capacity(&mut app, measured.clone());
+    let outcome = "The daemon measured this host's capacity while it was idle: chats now use up \
+                   to 524,288 tokens.";
+    assert_eq!(app.probe.banner.as_deref(), Some(outcome));
+    press(&mut app, &actions, KeyCode::Esc);
+    capacity(&mut app, measured.clone());
+    assert!(app.probe.banner.is_none());
+
+    // Health shows whatever auto_probe says, before anything else.
+    let health = CapacityHealth {
+        cap_tokens: Some(387_000),
+        cap_notice: Some(
+            "Capacity errors at 430,000 tokens (2 in 24 h); the measured ceiling may be too \
+             high for current memory use. Run /probe or choose a lower ceiling in /model."
+                .into(),
+        ),
+        suspect: Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU".into()),
+        degraded: None,
+    };
+    off.current = Some(summary(524_288, true));
+    off.health = Some(health.clone());
+    capacity(&mut app, off.clone());
+    let screen = drawn_screen(&mut app, 120, 30);
+    assert!(
+        screen.contains("Capacity errors at 430,000 tokens (2 in 24 h)"),
+        "{screen}"
+    );
+    press(&mut app, &actions, KeyCode::Esc);
+    capacity(&mut app, off.clone());
+    // Under `off` the suspect measurement waits for doctor.
+    assert!(app.probe.banner.is_none());
+    let mut prompt = off.clone();
+    prompt.auto_probe = AutoProbe::Prompt;
+    capacity(&mut app, prompt);
+    assert_eq!(
+        app.probe.banner.as_deref(),
+        Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU")
+    );
+}
+
+/// An automatic run's outcome shows in each terminal of the daemon that
+/// ran it until one dismisses it, and then in no later terminal. A run the
+/// next daemon reads back from the record, with nothing from before it, is
+/// an earlier daemon's: its outcome gives way to the offer when that
+/// daemon runs unmeasured, as after a host change.
+#[test]
+fn an_automatic_outcome_is_dismissed_for_every_terminal_and_ends_with_its_daemon() {
+    let state = tempfile::tempdir().unwrap();
+    let terminal = || {
+        let mut app = attached();
+        app.probe = crate::app::probe::Probe::new(Some(state.path()));
+        app
+    };
+    let (actions, _messages) = mpsc::channel(8);
+    let mut measured = status(None);
+    measured.auto_probe = AutoProbe::Idle;
+    measured.current = Some(summary(524_288, true));
+    measured.run = Some(CapacityRun {
+        phase: CapacityPhase::Applied,
+        progress: None,
+        before: Some(summary(262_144, false)),
+        after: Some(summary(524_288, true)),
+        automatic: true,
+        ..run(CapacityPhase::Applied, 6)
+    });
+    let outcome = "The daemon measured this host's capacity while it was idle: chats now use up \
+                   to 524,288 tokens.";
+    let (mut first, mut second) = (terminal(), terminal());
+    capacity(&mut first, measured.clone());
+    capacity(&mut second, measured.clone());
+    assert_eq!(first.probe.banner.as_deref(), Some(outcome));
+    assert_eq!(second.probe.banner.as_deref(), Some(outcome));
+    press(&mut first, &actions, KeyCode::Esc);
+    capacity(&mut first, measured.clone());
+    assert!(first.probe.banner.is_none());
+    // A terminal opened later does not show it again.
+    let mut later = terminal();
+    capacity(&mut later, measured.clone());
+    assert!(later.probe.banner.is_none(), "{:?}", later.probe.banner);
+
+    // The next daemon reads the run back from its record, runs on the
+    // fallback after a host change, and offers a probe instead.
+    let mut restarted = status(None);
+    restarted.auto_probe = AutoProbe::Idle;
+    restarted.run = Some(CapacityRun {
+        run_id: "r2".into(),
+        phase: CapacityPhase::Applied,
+        progress: None,
+        automatic: true,
+        ..run(CapacityPhase::Applied, 6)
+    });
+    let mut next = terminal();
+    next.update(Update::Capacity {
+        status: Ok(Box::new(restarted)),
+        generation: Some("0193a0b0-0000-7000-8000-00000000000b".into()),
+        requested: false,
+    });
+    let banner = next.probe.banner.clone().unwrap();
+    assert!(
+        banner.starts_with("This host's capacity is not measured"),
+        "{banner}"
+    );
+    // The dismissals before it are kept beside the offer's.
+    press(&mut next, &actions, KeyCode::Esc);
+    let saved = std::fs::read_to_string(state.path().join("probe-banner-dismissed")).unwrap();
+    assert_eq!(saved, "r1\n0193a0b0-0000-7000-8000-00000000000b\n");
+}
+
+/// The context row names an unmeasured or stale ceiling and offers a
+/// re-probe with `p`; the panel shows the memory mode, read-only, and
+/// where to change it.
+#[test]
+fn the_context_row_names_an_unmeasured_ceiling_and_offers_a_re_probe() {
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    let mut state = model_state(&app);
+    state.context_reason =
+        "conservative automatic limit; not measured on this host; configured 1,048,576".into();
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/model", &actions);
+    press(&mut app, &actions, KeyCode::Up);
+    let text = panel_text(&app, 120);
+    let slider = text
+        .lines()
+        .find(|line| line.contains("Context  "))
+        .unwrap();
+    assert!(slider.ends_with(" (not measured)"), "{slider}");
+    assert!(
+        text.contains(" ←/→ ceiling · Home automatic · p re-probe hardware"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Model memory: Resident. Change it in /settings."),
+        "{text}"
+    );
+    state.context_reason = "configured backend limit; the saved measurement is for another \
+                            host or profile (host changed)"
+        .into();
+    chat_model_update(&mut app, &state, None);
+    let text = panel_text(&app, 120);
+    assert!(text.contains(" (stale: host changed)"), "{text}");
+
+    // A step of the slider, then `p`: the plan opens over the panel and
+    // nothing starts before Enter.
+    press(&mut app, &actions, KeyCode::Left);
+    let stepped = panel_text(&app, 120);
+    press(&mut app, &actions, KeyCode::Char('p'));
+    assert!(app.models.modal.is_some());
+    assert!(app.probe.modal.is_some());
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    let screen = drawn_screen(&mut app, 120, 40);
+    assert!(screen.contains(" ▸ Start probe"), "{screen}");
+    assert!(screen.contains(" Running turns finish first"), "{screen}");
+    // Escape returns to the panel as it was.
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(app.probe.modal.is_none());
+    assert_eq!(panel_text(&app, 120), stepped);
+    assert!(sent(&mut messages).is_empty());
+    // With a search typed, `p` types.
+    press(&mut app, &actions, KeyCode::Char('q'));
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::Char('p'));
+    assert!(app.probe.modal.is_none());
+    assert!(sent(&mut messages).is_empty());
+}
+
+/// While a probe runs, the context row reads `probing…` and cannot change;
+/// once the probe applies, the chat's limits are read again.
+#[test]
+fn the_context_row_is_read_only_while_probing_and_reread_after_applied() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.preferences.context_tokens = Some(65_536);
+    state.display.context_tokens = 65_536;
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe context", &actions);
+    sent(&mut messages);
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 2))));
+    press(&mut app, &actions, KeyCode::Esc);
+    app.command("/model", &actions);
+    press(&mut app, &actions, KeyCode::Up);
+    let text = panel_text(&app, 120);
+    assert!(text.contains("→ Context  probing…"), "{text}");
+    assert!(text.contains(" probing… · ↑↓ navigate"), "{text}");
+    // Neither the slider nor `p` does anything while a probe runs.
+    for code in [
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Home,
+        KeyCode::Char('p'),
+    ] {
+        press(&mut app, &actions, code);
+    }
+    assert!(app.probe.modal.is_none());
+    assert_eq!(panel_text(&app, 120), text);
+    assert!(sent(&mut messages).is_empty());
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(app.models.modal.is_none());
+    assert!(messages.try_recv().is_err(), "nothing changed");
+
+    let mut applied = run(CapacityPhase::Applied, 6);
+    applied.after = Some(summary(589_824, true));
+    capacity(&mut app, status(Some(applied)));
+    assert!(!app.models.probing);
+    app.send_probe_requests(&actions);
+    let session = app.session.as_ref().unwrap().id;
+    // After the read `/model` asked for when it opened.
+    assert!(matches!(
+        messages.try_recv().unwrap(),
+        Action::CapacityCheck
+    ));
+    assert!(matches!(
+        messages.try_recv().unwrap(),
+        Action::ReadChatModels(id) if id == session
+    ));
+    // Hidden, the result is a notice.
+    assert!(
+        app.transcript
+            .rows(2_000)
+            .iter()
+            .any(|row| row.to_string().contains("Hardware probe applied")),
+    );
+}
+
+/// The settings row opens the probe's plan, as `/probe` does: nothing
+/// starts before Enter.
+#[test]
+fn the_settings_probe_row_opens_the_plan() {
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    app.settings = Some(settings::probe_row_modal());
+    let (actions, mut messages) = mpsc::channel(8);
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(app.settings.is_none());
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(screen.contains(" ▸ Start probe"), "{screen}");
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(matches!(
+        sent(&mut messages)[..],
+        [CapacityCommand::Start(CapacityProbeRequest {
+            scope: CapacityScope::Full,
+            ..
+        })]
+    ));
+}
+
+/// A host that decides `/probe instances` as `quip probe --instances-only`
+/// does.
+struct Instances(InstancesCheck);
+
+impl crate::settings::Source for Instances {
+    fn open(&self, _paths: &RuntimePaths) -> Result<crate::settings::Snapshot, String> {
+        Err("not needed".into())
+    }
+
+    fn instances_only(&self, _paths: &RuntimePaths) -> Option<Result<InstancesCheck, String>> {
+        Some(Ok(self.0.clone()))
+    }
+}
+
+/// `/probe instances` starts nothing when `quip probe --instances-only`
+/// would not, and says why; when the automatic count would change it starts
+/// the full probe that measures it. Without the host's decision the plan
+/// says so before anything starts.
+#[test]
+fn probe_instances_decides_as_the_cli_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    for (message, probe) in [
+        (
+            "Recommended instances: 2; your saved setting pins 1. Run `quip probe --unpin` to let \
+             the probe choose.",
+            false,
+        ),
+        (
+            "Recommended instances: 2, production runs 1; measuring the context for the new \
+             count.",
+            true,
+        ),
+    ] {
+        let mut app = attached();
+        app.paths = Some(paths.clone());
+        app.settings_source = Some(Arc::new(Instances(InstancesCheck {
+            message: message.into(),
+            probe,
+        })));
+        let (actions, mut messages) = mpsc::channel(8);
+        // The banner's first read goes out on its own.
+        app.send_probe_requests(&actions);
+        sent(&mut messages);
+        app.command("/probe instances", &actions);
+        let commands = sent(&mut messages);
+        assert!(
+            app.transcript
+                .rows(2_000)
+                .iter()
+                .any(|row| row.to_string().contains(&message[..40])),
+        );
+        if probe {
+            let [CapacityCommand::Start(request)] = &commands[..] else {
+                panic!("expected one start, got {commands:?}");
+            };
+            assert_eq!(request.scope, CapacityScope::Full);
+            assert!(app.probe.modal.is_some());
+        } else {
+            assert!(commands.is_empty(), "{commands:?}");
+            assert!(app.probe.modal.is_none());
+        }
+    }
+
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe instances", &actions);
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        screen.contains(" This terminal cannot check the instance count by itself: Start probe"),
+        "{screen}"
+    );
+    assert!(screen.contains(" ▸ Start probe"), "{screen}");
+}
+
+/// A refused background read, such as an older daemon's, is said once on
+/// the status line and never in the transcript; a refused request the user
+/// made is a notice.
+#[test]
+fn a_refused_background_read_is_said_once_on_the_status_line() {
+    let mut app = attached();
+    let refused = |app: &mut App, requested: bool| {
+        app.update(Update::Capacity {
+            status: Err("an engine transition is in progress".into()),
+            generation: None,
+            requested,
+        });
+    };
+    let notices = |app: &mut App| {
+        app.transcript
+            .rows(2_000)
+            .iter()
+            .filter(|row| row.to_string().contains("an engine transition"))
+            .count()
+    };
+    refused(&mut app, false);
+    assert_eq!(app.status, "an engine transition is in progress");
+    app.status.clear();
+    for _ in 0..4 {
+        refused(&mut app, false);
+    }
+    assert_eq!(app.status, "");
+    assert_eq!(notices(&mut app), 0);
+    // An answer resets it, so a later refusal is said again.
+    capacity(&mut app, status(None));
+    refused(&mut app, false);
+    assert_eq!(app.status, "an engine transition is in progress");
+    assert_eq!(notices(&mut app), 0);
+    refused(&mut app, true);
+    assert_eq!(notices(&mut app), 1);
+}
+
+/// Capacity is read again in the background when `/model` opens and after
+/// a settings save, so a probe started elsewhere or a restarted daemon
+/// shows here.
+#[test]
+fn capacity_is_read_again_when_model_opens_and_after_a_settings_save() {
+    let mut app = attached();
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.send_probe_requests(&actions);
+    checked(&mut messages);
+    app.command("/model", &actions);
+    app.event(Event::Key(key(KeyCode::Down, KeyModifiers::NONE)), &actions);
+    assert!(checked(&mut messages));
+    app.event(Event::Key(key(KeyCode::Down, KeyModifiers::NONE)), &actions);
+    assert!(!checked(&mut messages));
+    app.models.modal = None;
+
+    app.settings = Some(settings::saved_modal());
+    assert!(app.poll_settings(&actions));
+    assert!(app.settings.is_none());
+    assert!(checked(&mut messages));
+}
+
+/// Escape stops a running `!` command before it dismisses the banner, as
+/// the reference agent's abort comes first.
+#[test]
+fn escape_cancels_a_running_shell_command_before_the_banner() {
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    assert!(app.probe.banner.is_some());
+    let (actions, mut messages) = mpsc::channel(8);
+    app.editor.set_text("!sleep 10").unwrap();
+    press(&mut app, &actions, KeyCode::Enter);
+    let Ok(Action::RunShell(request)) = messages.try_recv() else {
+        panic!("expected the shell command");
+    };
+    assert!(app.editor.is_empty());
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(matches!(
+        messages.try_recv(),
+        Ok(Action::CancelShell { id, .. }) if id == request.id
+    ));
+    assert!(app.probe.banner.is_some());
+}

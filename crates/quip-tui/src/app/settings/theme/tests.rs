@@ -571,7 +571,7 @@ fn expand_tool_output(app: &mut App) {
 async fn save_and_wait(app: &mut App) {
     press(app, KeyCode::Esc);
     press_until(app, KeyCode::Down, |modal| {
-        modal.selected == MainRow::Save.index()
+        modal.selected == modal.main_index(MainRow::Save)
     });
     press(app, KeyCode::Enter);
     let (actions, _receiver) = mpsc::channel::<Action>(8);

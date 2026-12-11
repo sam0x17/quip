@@ -353,9 +353,25 @@ struct InferenceProbe {
     saw_tool: AtomicBool,
     deny: bool,
     deny_dispatch: AtomicBool,
+    /// Wait in the dispatch check until the check is dropped, like a GPU
+    /// wait.
+    hold_dispatch: bool,
+    dispatch_waiting: Notify,
+    dispatch_dropped: AtomicBool,
+    /// The prompt sizes of the capacity errors the executor reported.
+    capacity_errors: std::sync::Mutex<Vec<u64>>,
 }
 
 struct ProbeLease(Arc<AtomicUsize>);
+
+/// Sets its flag when the future holding it is dropped.
+struct DropFlag<'a>(&'a AtomicBool);
+
+impl Drop for DropFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 impl Drop for ProbeLease {
     fn drop(&mut self) {
@@ -381,8 +397,18 @@ impl InferenceGate for InferenceProbe {
             if self.deny_dispatch.load(Ordering::SeqCst) {
                 return Err("host occupied during the wait".into());
             }
+            if self.hold_dispatch {
+                let _dropped = DropFlag(&self.dispatch_dropped);
+                self.dispatch_waiting.notify_one();
+                std::future::pending::<()>().await;
+            }
             Ok(())
         })
+    }
+
+    fn capacity_error(&self, prompt_tokens: u64, error: &quip_models::ModelError) {
+        assert_eq!(error.kind, quip_models::ErrorKind::ContextOverflow);
+        self.capacity_errors.lock().unwrap().push(prompt_tokens);
     }
 }
 
@@ -1669,7 +1695,9 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             },
         ])
         .await;
-        let fixture = Fixture::new(server.endpoint.clone());
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let inference = Arc::new(InferenceProbe::default());
+        fixture.executor.inference_gate = Some(inference.clone());
         let original_revision = fixture
             .journal
             .store
@@ -1705,6 +1733,13 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             })
             .collect::<Vec<_>>();
         assert_eq!(checkpoints, vec![original_revision]);
+        // The engine hears of the turn's capacity error with the prompt's
+        // size, so errors below its ceiling in later turns can lower it. The
+        // retry after compaction is the same turn: its error is not a second
+        // one, and its smaller prompt never sizes the cap.
+        let reported = inference.capacity_errors.lock().unwrap().clone();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported.iter().all(|tokens| *tokens > 0), "{reported:?}");
         assert!(history.iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User)), "raw user history must survive compaction");
         assert!(fixture.tools().is_empty());
         let requests = server.finish().await;
@@ -1729,9 +1764,48 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
     }
 }
 
+/// A token count the backend refuses for capacity, then refuses again
+/// after the compaction it caused, is one turn's error: the gate hears of
+/// the first only.
+#[tokio::test]
+async fn a_turn_whose_token_counts_fail_twice_reports_one_capacity_error() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("The user requested a file write, a read, and a report. No tools have run yet."),
+        capacity_error(),
+    ])
+    .await;
+    let endpoint = server
+        .endpoint
+        .clone()
+        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
+        .unwrap();
+    let mut fixture = Fixture::new(endpoint);
+    let inference = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(inference.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Blocked { .. }),
+        "{outcome:?}"
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    let reported = inference.capacity_errors.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+}
+
 struct CeilingRouter {
     provider: ModelProvider,
     ceiling: Option<u64>,
+    limit: Option<u64>,
     estimator: Option<Arc<dyn ContextEstimator>>,
 }
 
@@ -1745,6 +1819,7 @@ impl InferenceRouter for CeilingRouter {
                 gate: None,
                 reasoning: None,
                 context_tokens: self.ceiling,
+                context_limit: self.limit,
                 model: None,
                 policy: None,
                 larger_policies: Vec::new(),
@@ -1785,6 +1860,7 @@ async fn a_kept_failed_attempt_names_the_model_its_route_requested() {
             .unwrap()
             .into(),
             ceiling: None,
+            limit: None,
             estimator: None,
         }));
         let cancellation = Cancellation::new();
@@ -1863,6 +1939,7 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
             provider: fixture.executor.provider.clone(),
             ceiling,
+            limit: None,
             estimator: None,
         }));
         let outcome = tokio::time::timeout(
@@ -1960,6 +2037,7 @@ async fn the_route_estimator_decides_when_a_chat_compacts() {
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
             provider: fixture.executor.provider.clone(),
             ceiling: None,
+            limit: None,
             estimator: denser
                 .clone()
                 .map(|denser| denser as Arc<dyn ContextEstimator>),
@@ -2000,17 +2078,17 @@ async fn the_route_estimator_decides_when_a_chat_compacts() {
     }
 }
 
-#[tokio::test]
-async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
+/// Run one turn whose chat ceiling is `ceiling` in a generation limited to
+/// `limit`, with `rules` repetitions of a project rule in the custom prompt,
+/// and return why it was blocked.
+async fn blocked_by_ceiling(rules: usize, ceiling: u64, limit: Option<u64>) -> String {
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
-    // About 11K estimated tokens of instructions and tools: more than a 16K
-    // ceiling leaves for them and a summary before compaction, and
-    // compaction cannot remove them.
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_000);
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(rules);
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
-        ceiling: Some(16_384),
+        ceiling: Some(ceiling),
+        limit,
         estimator: None,
     }));
     let outcome = tokio::time::timeout(
@@ -2025,14 +2103,6 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
     let TurnOutcome::Blocked { reason } = outcome else {
         panic!("expected a blocked turn, got {outcome:?}");
     };
-    assert!(
-        reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
-        "{reason}"
-    );
-    assert!(
-        reason.contains("choose 32768 tokens or more in /model"),
-        "{reason}"
-    );
     // The endpoint has no tokenizer, so the costs are estimates.
     assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
     assert_eq!(fixture.saved_run().state, RunState::Blocked);
@@ -2044,6 +2114,61 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
         "a hopeless compaction must not run"
     );
     assert!(server.finish().await.is_empty(), "no model request is sent");
+    reason
+}
+
+#[tokio::test]
+async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
+    // About 11K estimated tokens of instructions and tools: more than a 16K
+    // ceiling leaves for them and a summary before compaction, and
+    // compaction cannot remove them.
+    let reason = blocked_by_ceiling(1_000, 16_384, None).await;
+    assert!(
+        reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("choose 32768 tokens or more in /model"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn the_larger_choice_a_blocked_chat_is_offered_stays_within_the_generation_limit() {
+    // About 27K estimated tokens of instructions and tools: more than a 32K
+    // ceiling holds beside a summary, but within a 64K ceiling.
+    let unbounded = blocked_by_ceiling(2_700, 16_384, None).await;
+    assert!(
+        unbounded.contains("choose 65536 tokens or more in /model"),
+        "{unbounded}"
+    );
+    // A 48K generation still holds them at its limit.
+    let bounded = blocked_by_ceiling(2_700, 16_384, Some(49_152)).await;
+    assert!(
+        bounded.contains("choose 49152 tokens or more in /model"),
+        "{bounded}"
+    );
+}
+
+#[tokio::test]
+async fn a_generation_limit_too_small_for_the_fixed_prompt_says_to_raise_it_at_any_ceiling() {
+    // About 27K estimated tokens of instructions and tools do not fit
+    // beside a summary below the 24,576-token trigger of a 32,768-token
+    // generation, Linux's unmeasured default. No chat ceiling helps,
+    // including the limit itself, and the turn is blocked before compaction
+    // with what can.
+    let advice = "raise the context to 65536 tokens or more with a capacity measurement or a \
+                  context_tokens setting, or shorten the system prompt or project instructions \
+                  such as AGENTS.md";
+    for ceiling in [16_384, 32_768] {
+        let reason = blocked_by_ceiling(2_700, ceiling, Some(32_768)).await;
+        assert!(
+            reason.starts_with(&format!(
+                "the {ceiling}-token context cannot hold the system prompt and tool schemas"
+            )) && reason.contains(advice),
+            "{reason}"
+        );
+    }
 }
 
 /// A route with its own policy and context choices, as an external model's.
@@ -2064,6 +2189,7 @@ impl InferenceRouter for PolicyRouter {
                 gate: None,
                 reasoning: None,
                 context_tokens: None,
+                context_limit: None,
                 model: None,
                 policy: Some(self.policy),
                 larger_policies: self.larger.clone(),
@@ -2585,6 +2711,50 @@ async fn host_becoming_busy_in_the_model_queue_blocks_before_dispatch() {
         fixture.saved_run().reason.as_deref(),
         Some("host occupied during the wait")
     );
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_dispatch_that_waits_for_the_gpu_pauses_without_settling_the_run() {
+    let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
+    let gate = Arc::new(InferenceProbe {
+        hold_dispatch: true,
+        ..InferenceProbe::default()
+    });
+    fixture.executor.inference_gate = Some(gate.clone());
+    let cancellation = Cancellation::new();
+    let cancel = async {
+        gate.dispatch_waiting.notified().await;
+        // A waiting dispatch keeps the run running, so no attempt of a goal
+        // is settled while it waits.
+        assert_eq!(fixture.saved_run().state, RunState::Running);
+        assert_eq!(gate.active.load(Ordering::SeqCst), 1);
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            cancel
+        )
+    })
+    .await
+    .expect("cancellation must end the wait promptly");
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "turn cancelled before model dispatch".into()
+        }
+    );
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Paused);
+    assert_eq!(
+        run.reason.as_deref(),
+        Some("turn cancelled before model dispatch")
+    );
+    assert!(gate.dispatch_dropped.load(Ordering::SeqCst));
     assert_eq!(gate.active.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.executor.admission.available_permits(), 1);
 }

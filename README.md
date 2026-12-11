@@ -57,7 +57,7 @@ On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and 
 cargo install --locked quip-cli && quip setup
 ```
 
-Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified weights from the legacy Qwen harness at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
+Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified weights from the legacy Qwen harness at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Once the daemon runs, setup measures this Mac with the capacity probe, which stops the model for about 8 minutes, usually under 20 and at most 45, and applies the largest context that held, without a restart. A rerun with a matching measurement skips it. Until a probe finishes, for example after Ctrl-C or `quip setup --skip-probe`, the engine uses a conservative 262,144-token context, or 131,072 below 128 GiB of memory; run `quip probe` to measure later. Run `quip doctor` to check the installation.
 
 ### Linux
 
@@ -67,7 +67,7 @@ On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and 
 cargo install --locked quip-cli && quip setup --linux-candidate
 ```
 
-Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 1,024 output tokens and one inference slot. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-context and idle-unload checks on an RTX 4090 at up to 184,320 context tokens. Quip cannot yet detect when llama.cpp quietly moves tensors to the CPU, so the Linux catalog entry stays unqualified. [RTX 4090 qualification](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md#rtx-4090-qualification)
+Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 4,096 output tokens and one inference slot. As on a Mac, setup then runs the capacity probe, which can raise the context, unless a measurement already matches or `--skip-probe` is given. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-context and idle-unload checks on an RTX 4090 at up to 184,320 context tokens. Quip asks llama.cpp for every layer on the GPU, so a model and context that do not fit fail to load instead of quietly moving tensors to the CPU. The Linux catalog entry stays unqualified until the shipped context is decided. [RTX 4090 qualification](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md#rtx-4090-qualification)
 
 ### When Hugging Face is unavailable
 
@@ -125,7 +125,7 @@ Agents have full access by default. `/permissions` switches all chats between th
 
 ### Models and context
 
-Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, when one has been recorded. `quip doctor` reports the limit and why it has that value.
+Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, or a conservative default until `quip probe` records one. `quip doctor` reports the limit and why it has that value, and `quip status` shows it with any running probe.
 
 At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints an error and exits before the chat opens. `--list-models [SEARCH]` prints a table of the available models, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 

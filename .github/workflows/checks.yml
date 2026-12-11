@@ -22,7 +22,7 @@ jobs:
   foundation:
     name: ${{ matrix.platform.name }} / Rust ${{ matrix.toolchain }}
     runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     strategy:
@@ -280,7 +280,9 @@ jobs:
               for filename in files:
                   path = PurePosixPath(filename)
                   assert not path.is_absolute() and ".." not in path.parts, (name, filename)
-                  allowed = filename in generated | {"README.md", "LICENSE"}
+                  # Target sources outside src/ and tests/, such as a build
+                  # script, are allowed because `required` names them.
+                  allowed = filename in generated | required
                   assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
                   if path.suffix != ".rs":
                       continue

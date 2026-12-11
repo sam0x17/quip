@@ -591,14 +591,15 @@ fn ctrl_c_during_the_build_or_the_check_cancels_the_update() {
 #[test]
 fn update_now_builds_installs_and_continues_on_the_new_binary() {
     let fixture = Fixture::new();
-    // The "new release": it answers --version as the next release and
-    // otherwise records its arguments and runs the real client with them.
+    // The "new release": it answers --version as the next release built
+    // from crates.io, without a Git checkout, and otherwise records its
+    // arguments and runs the real client with them.
     let installed = fixture.root.path().join("next-quip");
     let started = fixture.root.path().join("started-with");
     write_executable(
         &installed,
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'quip {next}'; exit 0; fi\nprintf '%s\\n' \"$@\" > '{started}'\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'quip {next} (unknown)'; exit 0; fi\nprintf '%s\\n' \"$@\" > '{started}'\nexec '{real}' \"$@\"\n",
             next = next(),
             started = started.display(),
             real = env!("CARGO_BIN_EXE_quip"),

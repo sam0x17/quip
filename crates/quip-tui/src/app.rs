@@ -23,6 +23,7 @@ mod patches;
 mod permissions;
 mod picker;
 mod preferences;
+mod probe;
 mod reload;
 pub(crate) mod render;
 mod retry;
@@ -133,6 +134,7 @@ pub(crate) async fn run(
     let mut app = App {
         ephemeral,
         profile,
+        probe: probe::Probe::new(Some(&paths.state)),
         paths: Some(paths),
         settings_source,
         screen: if standalone_picker {
@@ -289,6 +291,7 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
+                    app.send_probe_requests(&actions);
                     app.send_mcp_reconnects(&actions);
                     app.apply_login(&actions);
                     app.poll_prefetch();
@@ -298,7 +301,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
                 let mut exit = false;
                 probe.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -531,6 +534,13 @@ struct App {
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
+    /// Why the run's model dispatch waits for the GPU.
+    gpu_wait: Option<String>,
+    /// The conservative context ceiling and reason this process last
+    /// announced, so each is said once.
+    conservative_context: Option<(u64, String)>,
+    /// Capacity, the `/probe` modal, its footer segment and the banner.
+    probe: probe::Probe,
     rows: Vec<PickerRow>,
     selected: usize,
     screen: Screen,
@@ -688,6 +698,9 @@ impl Default for App {
             agent: None,
             mailbox: None,
             preview: None,
+            gpu_wait: None,
+            conservative_context: None,
+            probe: probe::Probe::default(),
             rows: Vec::new(),
             selected: 0,
             screen: Screen::Chat,
@@ -824,6 +837,60 @@ impl App {
         self.transcript.set_collapse(appearance.collapse);
     }
 
+    /// Send the capacity requests the probe state queued, read the open
+    /// chat's limits again after a probe applied a new ceiling, and ask for
+    /// the daemon's capacity in the background once a chat is open, for
+    /// the banner, and whenever the probe state wants it read again.
+    fn send_probe_requests(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.probe.status.is_none()
+            && !self.probe.asked
+            && self.session.is_some()
+            && self.paths.is_some()
+        {
+            self.probe.asked = true;
+            self.probe.check = true;
+        }
+        for command in std::mem::take(&mut self.probe.requests) {
+            let _ = actions.try_send(Action::Capacity(command));
+        }
+        if std::mem::take(&mut self.probe.check) {
+            let _ = actions.try_send(Action::CapacityCheck);
+        }
+        if std::mem::take(&mut self.probe.refetch)
+            && let Some(session) = &self.session
+        {
+            let _ = actions.try_send(Action::ReadChatModels(session.id));
+        }
+    }
+
+    /// The probe modal's loader turns while a probe runs.
+    fn probe_animating(&self) -> bool {
+        self.probe.modal.is_some() && self.probe.running().is_some()
+    }
+
+    /// Open the probe's plan, as `/probe` does, for the re-probe actions of
+    /// /settings and /model: it shows the disruption, and only Enter starts
+    /// the probe. /model stays open beneath it, so Escape returns to the
+    /// panel as it was.
+    fn open_probe_plan(&mut self, actions: &mpsc::Sender<Action>) {
+        self.probe.plan();
+        self.send_probe_requests(actions);
+    }
+
+    /// The `/probe instances` decision `quip probe --instances-only` makes,
+    /// when the host can make it here.
+    fn probe_instances(&mut self) {
+        let check = match (self.paths.as_ref(), self.settings_source.as_deref()) {
+            (Some(paths), Some(source)) => source.instances_only(paths),
+            _ => None,
+        };
+        match self.probe.instances(check) {
+            Ok(Some(message)) => self.notice(safe_text(&message)),
+            Ok(None) => {}
+            Err(error) => self.status = safe_text(&error),
+        }
+    }
+
     fn settings_pending(&self) -> bool {
         let attached = self.session.is_some();
         self.settings
@@ -881,6 +948,9 @@ impl App {
                 self.notice(message);
             }
         }
+        // A save may restart the daemon or change its memory mode.
+        self.probe.check = true;
+        self.send_probe_requests(actions);
         true
     }
 
@@ -1033,7 +1103,12 @@ impl App {
             }
         }
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let quit = self.key(key, actions);
+                // Such as the read when /model opens.
+                self.send_probe_requests(actions);
+                (quit, true)
+            }
             Event::Paste(text) => {
                 // A paste is input other than a focus key, so it leaves
                 // Alt+O's item focus, as a typed character does.
@@ -1104,7 +1179,10 @@ impl App {
                 if consumed {
                     return (false, true);
                 }
-                (false, self.mouse(mouse, actions) || hover)
+                let redraw = self.mouse(mouse, actions) || hover;
+                // A click on the settings probe row opens the plan.
+                self.send_probe_requests(actions);
+                (false, redraw)
             }
             Event::Resize(width, height) => {
                 self.note_size(width, height);
@@ -1428,8 +1506,29 @@ impl App {
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
                 {
                     self.preview = None;
+                    self.gpu_wait = None;
                 }
                 self.run = run;
+            }
+            Update::GpuWait(message) => self.gpu_wait = message,
+            Update::Capacity {
+                status,
+                generation,
+                requested,
+            } => {
+                match self.probe.update(status, generation, requested) {
+                    Some(probe::Said::Notice(message))
+                        if self.probe.modal.is_none() && self.models.modal.is_none() =>
+                    {
+                        self.notice(safe_text(&message));
+                    }
+                    Some(probe::Said::Notice(message) | probe::Said::Status(message)) => {
+                        self.status = safe_text(&message);
+                    }
+                    None => {}
+                }
+                self.models.probing = self.probe.running().is_some();
+                self.models.memory = self.probe.memory();
             }
             Update::Preview(preview) => {
                 if self.run.as_ref().is_some_and(|run| {
@@ -2265,6 +2364,16 @@ impl App {
                 }
             }
             "/settings" => self.open_settings(),
+            "/probe" => {
+                self.settings = None;
+                self.models.modal = None;
+                if matches!(argument, "instances" | "--instances-only") {
+                    self.probe_instances();
+                } else if let Some(message) = self.probe.command(argument) {
+                    self.status = message;
+                }
+                self.send_probe_requests(actions);
+            }
             "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
             "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
             "/thinking" => {
@@ -2540,6 +2649,8 @@ mod tests {
         assert!(error.to_string().contains("quip daemon run"), "{error}");
     }
 
+    mod probe;
+
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {
         let (front, hold) = logo_timing(Duration::ZERO);
@@ -2649,8 +2760,9 @@ mod tests {
             context_limit: 1_048_576,
             context_choices: vec![16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576],
             context_reason: "configured backend limit".into(),
-            context_hint: "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
+            context_hint: "Raising it requires a larger context_tokens in the backend settings."
                 .into(),
+            context_conservative: false,
             default_thinking: Some(ReasoningLevel::High),
             thinking_default: Some("high".into()),
             switch_thinking: Default::default(),
@@ -2669,6 +2781,94 @@ mod tests {
             change,
             error: None,
         });
+    }
+
+    /// A daemon at an unmeasured host's conservative ceiling is announced
+    /// once, with the compaction it causes and `quip probe`, including one
+    /// that an automatic update relaunched below the previous limit; a
+    /// measured or configured ceiling is not.
+    #[test]
+    fn a_conservative_context_ceiling_is_announced_once_per_ceiling() {
+        let announced = |app: &mut App| -> Vec<String> {
+            app.transcript
+                .rows(2_000)
+                .iter()
+                .map(ToString::to_string)
+                .filter(|row| row.contains("conservative default"))
+                .collect()
+        };
+        let mut app = attached();
+        let mut state = model_state(&app);
+        // The daemon before the update ran the configured limit.
+        chat_model_update(&mut app, &state, None);
+        assert!(announced(&mut app).is_empty());
+
+        // The relaunched daemon runs the fallback; refreshes repeat it.
+        let conservative = |state: &mut ChatModelState| {
+            state.context_limit = 262_144;
+            state.display.context_tokens = 262_144;
+            state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
+            state.context_reason =
+                "conservative automatic limit; not measured on this host; configured 1,048,576"
+                    .into();
+            state.context_conservative = true;
+        };
+        conservative(&mut state);
+        chat_model_update(&mut app, &state, None);
+        chat_model_update(&mut app, &state, None);
+        let shown = announced(&mut app);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].contains(
+                "Context ceiling: 262,144 tokens, a conservative default until `quip probe` \
+                 measures this hardware (conservative automatic limit; not measured on this \
+                 host; configured 1,048,576). A chat longer than 262,144 tokens compacts at its \
+                 next turn, which replaces older messages with a summary. Run `quip probe` in a \
+                 terminal"
+            ),
+            "{}",
+            shown[0]
+        );
+
+        // A measurement ends it, and a later fallback is announced again.
+        state.context_conservative = false;
+        state.context_reason = "measured on 2026-12-09; configured 1,048,576".into();
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app).len(), 1);
+        conservative(&mut state);
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app).len(), 2);
+    }
+
+    #[test]
+    fn the_footer_shows_why_a_working_run_waits_for_the_gpu() {
+        let mut app = attached();
+        let location = |app: &mut App| {
+            let output = app.inline_document(240, 32);
+            output[output.len() - 2].to_string()
+        };
+        let message = "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. \
+                       Process 48213 (python3) uses 2,600 MiB.";
+        app.update(Update::Run(Some(running(&app))));
+        app.update(Update::GpuWait(Some(message.into())));
+        assert!(
+            location(&mut app).ends_with(&format!(" • waiting for GPU: {message}")),
+            "{}",
+            location(&mut app)
+        );
+        // The segment is truncated with the rest of the line.
+        let narrow = app.inline_document(60, 32);
+        let narrow = narrow[narrow.len() - 2].to_string();
+        assert!(narrow.ends_with("..."), "{narrow}");
+
+        app.update(Update::GpuWait(None));
+        assert!(!location(&mut app).contains("waiting for GPU"));
+        app.update(Update::GpuWait(Some(message.into())));
+        let mut paused = running(&app);
+        paused.state = RunState::Paused;
+        app.update(Update::Run(Some(paused)));
+        assert_eq!(app.gpu_wait, None);
+        assert!(!location(&mut app).contains("waiting for GPU"));
     }
 
     #[test]
@@ -2780,8 +2980,9 @@ mod tests {
             "→ ✓ qwen-abliterated",
             "  Effort   off · low · ●high · xhigh",
             "  Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)",
-            "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger",
-            "in the backend settings and a daemon restart.",
+            "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger \
+             context_tokens",
+            "in the backend settings.",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in\n{text}");
         }

@@ -1,22 +1,65 @@
 //! Context capacity receipts and the effective context ceiling.
 //!
 //! The effective ceiling is the smallest of the model limit, the backend's
-//! launch limit, and a measured capacity receipt for this host and profile.
-//! Without a matching receipt the configured backend limit applies. A probe
-//! writes receipts with [`write_receipt`]; the daemon reads them at startup.
+//! launch limit, a context pin from the settings, and a measured capacity
+//! receipt for this host and profile. A profile without a context pin is
+//! automatic: a matching receipt sets its ceiling, and without one the
+//! conservative fallback of [`plan::conservative_fallback`] applies:
+//! 262,144 tokens on a Mac with 128 GiB or more, 131,072 on a smaller Mac
+//! and 32,768 on Linux. A probe writes receipts with
+//! [`write_receipt`]. The daemon resolves a managed engine's receipt each
+//! time it launches an engine generation, against the host facts read at
+//! that launch, and stages the resolved ceiling and instance count. It
+//! resolves an external endpoint's receipt when it starts.
+//!
+//! The probe's private records, its report, run, candidate and applied
+//! records, live beside the receipts under `<state>/capacity/`. The host's
+//! facts and the managed backends' requirements are in [`host`], and the
+//! probe's recall request and engine oracles in [`probe`].
 
-use crate::settings::{
-    ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings, Settings,
-    filesystem::Directory,
+pub mod auto_probe;
+mod fingerprint;
+pub mod gguf;
+pub mod health;
+pub mod host;
+pub mod plan;
+pub mod probe;
+mod records;
+mod stale;
+
+pub use fingerprint::{
+    HOST_FINGERPRINT_SCHEMA, HostFact, fingerprint, host_facts, host_fingerprint,
+};
+pub use records::{
+    AppliedCapacity, CANDIDATE_LIFETIME_MS, CAPACITY_HISTORY_ENTRIES,
+    CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate, CapacityEvent,
+    CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport,
+    MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
+    MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint,
+    PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementSignal, PlacementVerdict, PredictedLoad,
+    ProbeAlternative, ProbeConditions, ProbeDecision, ProbeEngine, ProbeLoad, ProbeMeasurements,
+    ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome, QuantizationCandidate,
+    RESUME_LIFETIME_MS, VramFit, VramPoint, alternative_candidate_id, append_capacity_event,
+    read_applied, read_candidate, read_capacity_history, read_probe_run, read_report, report_path,
+    write_applied, write_candidate, write_probe_run, write_report,
+};
+pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
+
+use crate::{
+    capacity::host::HostFacts,
+    engine::llama_weights::GgufTier,
+    settings::{
+        ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
+        Settings, filesystem::Directory,
+    },
 };
 use quip_types::TimestampMs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fmt::Write as _,
+    fmt::{self, Write as _},
     io,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 pub const CAPACITY_RECEIPT_SCHEMA_VERSION: u32 = 1;
@@ -28,7 +71,8 @@ const RECEIPT_DIRECTORY: &str = "capacity";
 const MAX_FIELD_BYTES: usize = 1024;
 
 /// The host and inference profile a measurement applies to. A receipt is used
-/// only when every field matches the running configuration.
+/// only when every field matches the running configuration, except that an
+/// automatic instance policy accepts any count it could choose.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapacityProfile {
@@ -36,14 +80,54 @@ pub struct CapacityProfile {
     pub host: String,
     /// `omlx`, `llama.cpp` or `external`.
     pub backend: String,
-    /// Backend release and environment identity.
+    /// Backend release, environment identity and a digest of the launch
+    /// settings that change what the backend allocates.
     pub backend_revision: String,
     pub model: String,
-    /// Quantized weights identity: repository, revision and quantization.
-    /// Empty when a user-managed endpoint does not report it.
+    /// Quantized weights identity: repository, revision and, for GGUF
+    /// weights, the installed quantization tier after the last `:`. Empty
+    /// when a user-managed endpoint does not report it.
     pub weights: String,
     pub instances: u32,
     pub ple_ssd_offload: bool,
+}
+
+impl CapacityProfile {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.backend.is_empty()
+            || self.model.is_empty()
+            || self.host.is_empty()
+            || self.instances == 0
+            || [
+                &self.host,
+                &self.backend,
+                &self.backend_revision,
+                &self.model,
+                &self.weights,
+            ]
+            .iter()
+            .any(|field| !bounded_text(field))
+        {
+            return Err("capacity profile identity is malformed");
+        }
+        Ok(())
+    }
+
+    /// A short digest of every profile field, for records that name a profile.
+    pub fn digest(&self) -> String {
+        let instances = self.instances.to_string();
+        let offload = self.ple_ssd_offload.to_string();
+        digest(&[
+            "quip-capacity-profile-v1",
+            &self.host,
+            &self.backend,
+            &self.backend_revision,
+            &self.model,
+            &self.weights,
+            &instances,
+            &offload,
+        ])
+    }
 }
 
 /// A measured stable context size. Writers must record the largest context
@@ -75,31 +159,55 @@ impl CapacityReceipt {
         }
     }
 
+    /// The digest of the receipt's compact JSON, which the applied-capacity
+    /// record names to show which measurement a generation used.
+    pub fn digest(&self) -> String {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        format!("sha256:{}", hex(&Sha256::digest(bytes)))
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
-        let profile = &self.profile;
         if self.schema_version != CAPACITY_RECEIPT_SCHEMA_VERSION {
             return Err("unsupported capacity receipt schema");
         }
         if !(2..=i64::MAX as u64).contains(&self.context_tokens) {
             return Err("capacity receipt context is out of range");
         }
-        if profile.backend.is_empty()
-            || profile.model.is_empty()
-            || profile.host.is_empty()
-            || [
-                &profile.host,
-                &profile.backend,
-                &profile.backend_revision,
-                &profile.model,
-                &profile.weights,
-                &self.method,
-            ]
-            .iter()
-            .any(|field| field.len() > MAX_FIELD_BYTES || field.chars().any(char::is_control))
-        {
+        self.profile
+            .validate()
+            .map_err(|_| "capacity receipt identity is malformed")?;
+        if !bounded_text(&self.method) {
             return Err("capacity receipt identity is malformed");
         }
         Ok(())
+    }
+}
+
+/// How many model instances a profile runs and which receipts can supply it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstancePolicy {
+    /// The settings pin this count. Only a receipt measured with exactly
+    /// this count matches.
+    Pinned(u32),
+    /// The probe chooses the count, at most `max` on this host. A receipt
+    /// measured with any count from 1 through `max` matches, and its count
+    /// becomes the effective one.
+    Automatic { max: u32 },
+}
+
+impl InstancePolicy {
+    fn accepts(self, measured: u32) -> bool {
+        match self {
+            Self::Pinned(count) => measured == count,
+            Self::Automatic { max } => (1..=max).contains(&measured),
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Self::Pinned(count) => count.to_string(),
+            Self::Automatic { max } => format!("automatic, at most {max}"),
+        }
     }
 }
 
@@ -107,91 +215,365 @@ impl CapacityReceipt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapacityTarget {
     pub profile: CapacityProfile,
-    /// The backend or engine launch limit requested by configuration.
+    /// The context pin, or the model limit when the context is automatic.
+    /// A receipt never raises the ceiling above it.
     pub configured: u64,
     /// The model's own context limit, when known.
     pub model_limit: Option<u64>,
+    /// No context pin: a matching receipt sets the ceiling, and without one
+    /// `fallback` applies.
+    pub automatic: bool,
+    /// The automatic ceiling without a matching receipt, from
+    /// [`plan::conservative_fallback`]: on managed oMLX 262,144 tokens with
+    /// 128 GiB of unified memory or more and 131,072 below that, and on
+    /// managed llama.cpp the shipped default `ctx-size`, 32,768. A pinned
+    /// context's fallback is its pin.
+    pub fallback: u64,
+    pub instances: InstancePolicy,
+    /// `[capacity] allow_partial_offload` on managed llama.cpp: a context
+    /// pin may exceed the full-offload measurement, because llama.cpp then
+    /// puts what does not fit on the CPU.
+    pub allow_partial_offload: bool,
 }
 
 impl CapacityTarget {
+    /// The target for saved settings on this host as it is now. Managed
+    /// llama.cpp names the quantization tier setup installs;
+    /// [`Self::for_installation`] reads the tier of the verified weights
+    /// instead, as the daemon does.
     pub fn for_settings(settings: &Settings) -> Option<Self> {
+        Self::for_settings_on(settings, &HostFacts::detect())
+    }
+
+    fn for_settings_on(settings: &Settings, host: &HostFacts) -> Option<Self> {
         match &settings.execution {
             ExecutionSettings::JournalOnly => None,
-            ExecutionSettings::ExternalQwen(external) => Some(Self::external(external)),
-            ExecutionSettings::ManagedOmlx(managed) => Self::omlx(managed),
-            ExecutionSettings::ManagedLlamaCpp(managed) => Self::llama(managed),
+            ExecutionSettings::ExternalQwen(external) => Some(Self::external(external, host)),
+            ExecutionSettings::ManagedOmlx(managed) => Self::omlx(managed, host),
+            ExecutionSettings::ManagedLlamaCpp(managed) => {
+                let entry = quip_models::catalog::catalog_entry(&managed.model)?;
+                Self::llama(
+                    managed,
+                    GgufTier::setup(entry),
+                    host,
+                    settings.capacity.allow_partial_offload,
+                )
+            }
         }
     }
 
-    pub(crate) fn external(external: &ExternalQwenSettings) -> Self {
+    /// The target the daemon resolves for these settings and installation
+    /// on this host as it is now: managed llama.cpp names the quantization
+    /// tier of the verified weights under `config_dir`. Without verified
+    /// weights it names the tier setup installs, because the engine cannot
+    /// start until setup verifies them.
+    pub fn for_installation(settings: &Settings, config_dir: &Path) -> Option<Self> {
+        Self::for_installation_on(settings, config_dir, &HostFacts::detect())
+    }
+
+    /// [`Self::for_installation`] on a host with the facts `host`.
+    pub(crate) fn for_installation_on(
+        settings: &Settings,
+        config_dir: &Path,
+        host: &HostFacts,
+    ) -> Option<Self> {
+        let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
+            return Self::for_settings_on(settings, host);
+        };
+        let entry = quip_models::catalog::catalog_entry(&managed.model)?;
+        let tier = settings
+            .model_storage
+            .destination(config_dir, &managed.model)
+            .ok()
+            .and_then(|weights| {
+                crate::engine::llama_weights::verified_weights(config_dir, &managed.model, &weights)
+                    .ok()
+            })
+            .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
+        Self::llama(managed, tier, host, settings.capacity.allow_partial_offload)
+    }
+
+    /// The external endpoint's target on a host with the facts `host`.
+    pub(crate) fn external(external: &ExternalQwenSettings, host: &HostFacts) -> Self {
+        let slots = external.inference_slots.try_into().unwrap_or(u32::MAX);
         Self {
             profile: CapacityProfile {
-                host: host_fingerprint().into(),
+                host: fingerprint(&host.fingerprint_facts()),
                 backend: "external".into(),
                 // The endpoint can carry private query parameters.
                 backend_revision: format!("endpoint {}", &digest(&[&external.endpoint])[..23]),
                 model: external.model.clone(),
                 weights: String::new(),
-                instances: external.inference_slots.try_into().unwrap_or(u32::MAX),
+                instances: slots,
                 ple_ssd_offload: false,
             },
             configured: external.context_tokens,
             model_limit: None,
+            automatic: false,
+            fallback: external.context_tokens,
+            instances: InstancePolicy::Pinned(slots),
+            allow_partial_offload: false,
         }
     }
 
-    pub(crate) fn omlx(managed: &ManagedOmlxSettings) -> Option<Self> {
+    pub(crate) fn omlx(managed: &ManagedOmlxSettings, host: &HostFacts) -> Option<Self> {
+        // Hosts whose memory Quip cannot read run at most one instance.
+        let maximum = crate::engine::omlx::maximum_instances().unwrap_or(1).max(1);
+        Self::omlx_with_maximum(managed, maximum, host)
+    }
+
+    /// The managed oMLX target on a host with the facts `host` that runs at
+    /// most `maximum` instances.
+    pub(crate) fn omlx_with_maximum(
+        managed: &ManagedOmlxSettings,
+        maximum: u32,
+        host: &HostFacts,
+    ) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let artifact = entry.mac_artifact;
         let environment = crate::engine::omlx::provision::environment_identity();
+        let model_limit = u64::from(entry.mac_profile.context_tokens);
+        let configured = managed.context_tokens.map_or(model_limit, u64::from);
+        let automatic = managed.context_tokens.is_none();
+        // The model limit is known to fail on a 128 GiB Mac, so an
+        // unmeasured automatic profile uses a size whose peak fits with room
+        // to spare.
+        let fallback = if automatic {
+            plan::conservative_fallback(
+                plan::FallbackHost::Mac {
+                    memory_bytes: host.mac().and_then(|mac| mac.memory_bytes),
+                },
+                configured,
+            )
+        } else {
+            configured
+        };
         Some(Self {
             profile: CapacityProfile {
-                host: host_fingerprint().into(),
+                host: fingerprint(&host.fingerprint_facts()),
                 backend: "omlx".into(),
                 backend_revision: format!(
-                    "{} {}",
+                    "{} {} preset:{}",
                     crate::engine::omlx::OMLX_VERSION,
-                    &environment[..environment.len().min(16)]
+                    &environment[..environment.len().min(16)],
+                    short_digest(&crate::engine::omlx::capacity_preset_digest(entry)),
                 ),
                 model: entry.id.into(),
                 weights: format!("{}@{}", artifact.repository, artifact.revision),
-                instances: managed.instances.get(),
+                instances: managed.instance_count().get(),
                 ple_ssd_offload: managed.qwen4_ple_ssd_offload,
             },
-            configured: u64::from(entry.mac_profile.context_tokens),
-            model_limit: Some(u64::from(entry.mac_profile.context_tokens)),
+            configured,
+            model_limit: Some(model_limit),
+            automatic,
+            fallback,
+            instances: match managed.instances {
+                Some(count) => InstancePolicy::Pinned(count.get()),
+                None => InstancePolicy::Automatic { max: maximum },
+            },
+            allow_partial_offload: false,
         })
     }
 
-    pub(crate) fn llama(managed: &ManagedLlamaSettings) -> Option<Self> {
+    /// The managed llama.cpp target on a host with the facts `host`. `tier`
+    /// is the installed quantization tier of `managed.model`. Its id names
+    /// the weights, and its files feed the preset digest.
+    /// `allow_partial_offload` lets a context pin exceed the measurement but
+    /// leaves the profile alone: every probe measures the ceiling entirely
+    /// on the GPU, so a receipt applies under either setting.
+    pub(crate) fn llama(
+        managed: &ManagedLlamaSettings,
+        tier: GgufTier,
+        host: &HostFacts,
+        allow_partial_offload: bool,
+    ) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let candidate = entry.linux_candidate;
+        let model_limit = u64::from(entry.mac_profile.context_tokens);
+        let configured = managed.context_tokens.map_or(model_limit, u64::from);
         Some(Self {
             profile: CapacityProfile {
-                host: host_fingerprint().into(),
+                host: fingerprint(&host.fingerprint_facts()),
                 backend: candidate.backend.into(),
-                backend_revision: candidate.backend_source_revision.into(),
+                backend_revision: format!(
+                    "{} bin:{} cuda:{} preset:{}",
+                    candidate.backend_source_revision,
+                    short_digest(&crate::engine::linux_provision::binary_identity()),
+                    short_digest(&crate::engine::linux_provision::runtime_identity()),
+                    short_digest(&crate::engine::llama::capacity_preset_digest(
+                        entry.id, tier.files,
+                    )),
+                ),
                 model: entry.id.into(),
                 weights: format!(
                     "{}@{}:{}",
-                    candidate.model_artifact.repository,
-                    candidate.model_artifact.revision,
-                    quip_models::catalog::LINUX_WEIGHTS_QUANTIZATION
+                    candidate.model_artifact.repository, candidate.model_artifact.revision, tier.id,
                 ),
                 instances: 1,
                 ple_ssd_offload: false,
             },
-            configured: u64::from(managed.context_tokens),
-            model_limit: Some(u64::from(entry.mac_profile.context_tokens)),
+            configured,
+            model_limit: Some(model_limit),
+            automatic: managed.context_tokens.is_none(),
+            // The pin, or the shipped default `ctx-size`.
+            fallback: u64::from(managed.configured_context_tokens()),
+            // One router drives one GPU with one slot.
+            instances: InstancePolicy::Automatic { max: 1 },
+            allow_partial_offload,
         })
     }
 
+    /// Read and classify this profile's receipt under its instance policy.
+    pub fn lookup(&self, state_dir: &Path) -> ReceiptLookup {
+        lookup_receipt(state_dir, &self.profile, self.instances)
+    }
+
     pub fn resolve(&self, state_dir: &Path) -> ContextCapacity {
-        ContextCapacity::resolve(
-            self.configured,
-            self.model_limit,
-            read_receipt(state_dir, &self.profile),
+        self.resolve_lookup(self.lookup(state_dir))
+    }
+
+    /// The effective limits for an already classified receipt.
+    pub fn resolve_lookup(&self, lookup: ReceiptLookup) -> ContextCapacity {
+        ContextCapacity::build(
+            Limits {
+                configured: self.configured,
+                model_limit: self.model_limit,
+                automatic: self.automatic,
+                fallback: self.fallback,
+                instances: self.instances,
+                measurement_bounds_pin: !self.allow_partial_offload,
+            },
+            lookup,
         )
+    }
+}
+
+/// A profile field that differs between a receipt and the current target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileField {
+    Host,
+    Backend,
+    BackendRevision,
+    Model,
+    /// The weights repository or revision.
+    Weights,
+    /// Only the quantization tier of otherwise identical weights.
+    WeightsTier,
+    Instances,
+    PleSsdOffload,
+}
+
+impl ProfileField {
+    const ALL: [Self; 8] = [
+        Self::Host,
+        Self::Backend,
+        Self::BackendRevision,
+        Self::Model,
+        Self::Weights,
+        Self::WeightsTier,
+        Self::Instances,
+        Self::PleSsdOffload,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Backend => "backend",
+            Self::BackendRevision => "backend revision",
+            Self::Model => "model",
+            Self::Weights => "weights",
+            Self::WeightsTier => "weights tier",
+            Self::Instances => "instances",
+            Self::PleSsdOffload => "PLE SSD offload",
+        }
+    }
+
+    fn bit(self) -> u16 {
+        1 << Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0)
+    }
+}
+
+/// The set of profile fields that make a receipt stale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileChanges(u16);
+
+impl ProfileChanges {
+    /// Compare a receipt's profile with the current one. `instances` decides
+    /// which measured instance counts still match.
+    pub fn between(
+        stored: &CapacityProfile,
+        current: &CapacityProfile,
+        instances: InstancePolicy,
+    ) -> Self {
+        let mut changes = Self::default();
+        let mut mark = |changed: bool, field: ProfileField| {
+            if changed {
+                changes.0 |= field.bit();
+            }
+        };
+        mark(stored.host != current.host, ProfileField::Host);
+        mark(stored.backend != current.backend, ProfileField::Backend);
+        mark(
+            stored.backend_revision != current.backend_revision,
+            ProfileField::BackendRevision,
+        );
+        mark(stored.model != current.model, ProfileField::Model);
+        if stored.weights != current.weights {
+            let tier_only = matches!(
+                (stored.weights.rsplit_once(':'), current.weights.rsplit_once(':')),
+                (Some((before, _)), Some((after, _))) if before == after
+            );
+            mark(
+                true,
+                if tier_only {
+                    ProfileField::WeightsTier
+                } else {
+                    ProfileField::Weights
+                },
+            );
+        }
+        mark(
+            !instances.accepts(stored.instances),
+            ProfileField::Instances,
+        );
+        mark(
+            stored.ple_ssd_offload != current.ple_ssd_offload,
+            ProfileField::PleSsdOffload,
+        );
+        changes
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, field: ProfileField) -> bool {
+        self.0 & field.bit() != 0
+    }
+
+    pub fn fields(self) -> impl Iterator<Item = ProfileField> {
+        ProfileField::ALL
+            .into_iter()
+            .filter(move |field| self.contains(*field))
+    }
+}
+
+/// `host`, `host and instances`, or `host, backend revision and weights tier`.
+impl fmt::Display for ProfileChanges {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let labels: Vec<&str> = self.fields().map(ProfileField::label).collect();
+        formatter.write_str(&join_labels(&labels))
+    }
+}
+
+pub(crate) fn join_labels(labels: &[&str]) -> String {
+    match labels {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -199,8 +581,12 @@ impl CapacityTarget {
 pub enum ReceiptLookup {
     Missing,
     Matched(CapacityReceipt),
-    /// A receipt for another host, backend, model or profile.
-    Stale(CapacityReceipt),
+    /// A receipt for another host, backend, model or profile, with the
+    /// fields that differ.
+    Stale {
+        receipt: CapacityReceipt,
+        changed: ProfileChanges,
+    },
     /// A matching receipt below [`MINIMUM_RECEIPT_TOKENS`].
     BelowMinimum(CapacityReceipt),
     Invalid(String),
@@ -214,21 +600,45 @@ pub struct MeasuredCapacity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IgnoredReceipt {
-    Stale,
+    /// The receipt's profile differs in these fields.
+    Stale(ProfileChanges),
     /// The measured tokens fell below [`MINIMUM_RECEIPT_TOKENS`].
     BelowMinimum(u64),
     Invalid,
 }
 
+#[derive(Clone, Copy)]
+struct Limits {
+    configured: u64,
+    model_limit: Option<u64>,
+    automatic: bool,
+    fallback: u64,
+    instances: InstancePolicy,
+    /// A measurement lowers a context pin above it. Only partial offload
+    /// lets a pin run past the full-offload measurement.
+    measurement_bounds_pin: bool,
+}
+
 /// The effective ceiling and the limits that produced it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextCapacity {
-    /// The backend launch limit requested by configuration.
+    /// The context pin or backend launch limit requested by configuration.
     pub configured: u64,
     pub model_limit: Option<u64>,
     pub measured: Option<MeasuredCapacity>,
     pub ignored: Option<IgnoredReceipt>,
     pub limit: u64,
+    /// The context follows measurements instead of a pin.
+    pub automatic: bool,
+    /// The automatic ceiling without a matching measurement.
+    pub fallback: u64,
+    /// The instance count the limit applies to: the pin, a matching
+    /// receipt's count under an automatic policy, or one.
+    pub instances: u32,
+    pub instance_policy: InstancePolicy,
+    /// A measurement lowers a context pin above it, unless partial offload
+    /// lets the pin run past the full-offload measurement.
+    pub measurement_bounds_pin: bool,
 }
 
 impl ContextCapacity {
@@ -236,38 +646,74 @@ impl ContextCapacity {
         Self::resolve(tokens, None, ReceiptLookup::Missing)
     }
 
+    /// The limits of a pinned profile, as for an external endpoint.
     pub fn resolve(configured: u64, model_limit: Option<u64>, lookup: ReceiptLookup) -> Self {
-        let (measured, ignored) = match lookup {
-            ReceiptLookup::Missing => (None, None),
+        let instances = match &lookup {
+            ReceiptLookup::Matched(receipt) => receipt.profile.instances,
+            _ => 1,
+        };
+        Self::build(
+            Limits {
+                configured,
+                model_limit,
+                automatic: false,
+                fallback: configured,
+                instances: InstancePolicy::Pinned(instances),
+                measurement_bounds_pin: true,
+            },
+            lookup,
+        )
+    }
+
+    fn build(limits: Limits, lookup: ReceiptLookup) -> Self {
+        let (measured, ignored, measured_instances) = match lookup {
+            ReceiptLookup::Missing => (None, None, None),
             ReceiptLookup::Matched(receipt) => (
                 Some(MeasuredCapacity {
                     tokens: receipt.context_tokens,
                     at_ms: receipt.measured_at_ms,
                 }),
                 None,
+                Some(receipt.profile.instances),
             ),
-            ReceiptLookup::Stale(_) => (None, Some(IgnoredReceipt::Stale)),
+            ReceiptLookup::Stale { changed, .. } => {
+                (None, Some(IgnoredReceipt::Stale(changed)), None)
+            }
             ReceiptLookup::BelowMinimum(receipt) => (
                 None,
                 Some(IgnoredReceipt::BelowMinimum(receipt.context_tokens)),
+                None,
             ),
-            ReceiptLookup::Invalid(_) => (None, Some(IgnoredReceipt::Invalid)),
+            ReceiptLookup::Invalid(_) => (None, Some(IgnoredReceipt::Invalid), None),
         };
-        let limit = [
-            Some(configured),
-            model_limit,
-            measured.map(|measured| measured.tokens),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(configured);
+        let base = if limits.automatic && measured.is_none() {
+            limits.fallback.min(limits.configured)
+        } else {
+            limits.configured
+        };
+        let bound = measured
+            .filter(|_| limits.automatic || limits.measurement_bounds_pin)
+            .map(|measured| measured.tokens);
+        let limit = [Some(base), limits.model_limit, bound]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(base);
+        let instances = match limits.instances {
+            InstancePolicy::Pinned(count) => count,
+            InstancePolicy::Automatic { .. } => measured_instances.unwrap_or(1),
+        };
         Self {
-            configured,
-            model_limit,
+            configured: limits.configured,
+            model_limit: limits.model_limit,
             measured,
             ignored,
             limit,
+            automatic: limits.automatic,
+            fallback: limits.fallback,
+            instances,
+            instance_policy: limits.instances,
+            measurement_bounds_pin: limits.measurement_bounds_pin,
         }
     }
 
@@ -276,8 +722,29 @@ impl ContextCapacity {
         Self {
             measured: None,
             ignored: Some(IgnoredReceipt::Invalid),
-            ..Self::resolve(self.configured, self.model_limit, ReceiptLookup::Missing)
+            ..Self::build(
+                Limits {
+                    configured: self.configured,
+                    model_limit: self.model_limit,
+                    automatic: self.automatic,
+                    fallback: self.fallback,
+                    instances: self.instance_policy,
+                    measurement_bounds_pin: self.measurement_bounds_pin,
+                },
+                ReceiptLookup::Missing,
+            )
         }
+    }
+
+    /// The ceiling is an automatic context's conservative fallback, below
+    /// the configured limit, because no measurement matches this host. A
+    /// chat longer than it compacts at its next turn until a probe measures
+    /// the host.
+    pub fn conservative(&self) -> bool {
+        self.measured.is_none()
+            && self.automatic
+            && self.limit == self.fallback
+            && self.fallback < self.configured
     }
 
     /// Why the effective ceiling has its value, including the configured
@@ -298,6 +765,13 @@ impl ContextCapacity {
             if measured.tokens == self.limit {
                 return format!("measured on {date}");
             }
+            if measured.tokens < self.limit {
+                return format!(
+                    "context pin with partial offload; measured {} on {date} with the model \
+                     entirely on the GPU",
+                    grouped(measured.tokens)
+                );
+            }
             let clamp = if model_clamp {
                 "clamped by the model limit"
             } else {
@@ -307,12 +781,17 @@ impl ContextCapacity {
         }
         let base = if model_clamp {
             "clamped by the model limit"
+        } else if self.conservative() {
+            "conservative automatic limit"
         } else {
             "configured backend limit"
         };
         let note = match self.ignored {
             None => "not measured on this host".into(),
-            Some(IgnoredReceipt::Stale) => {
+            Some(IgnoredReceipt::Stale(changed)) if !changed.is_empty() => {
+                format!("the saved measurement is for another host or profile ({changed} changed)")
+            }
+            Some(IgnoredReceipt::Stale(_)) => {
                 "the saved measurement is for another host or profile".into()
             }
             Some(IgnoredReceipt::BelowMinimum(tokens)) => format!(
@@ -325,7 +804,10 @@ impl ContextCapacity {
         format!("{base}; {note}")
     }
 
-    /// What raising the effective ceiling would take, by the limit that set it.
+    /// What raising the effective ceiling would take, by the limit that set
+    /// it. A managed engine applies a new measurement at its next launch and
+    /// a settings change through the settings transaction, so neither needs
+    /// a separate restart.
     pub fn raise_hint(&self) -> &'static str {
         let measured = self
             .measured
@@ -333,13 +815,15 @@ impl ContextCapacity {
         if self.model_limit == Some(self.limit) {
             "This is the largest context the model supports."
         } else if measured && self.limit < self.configured {
-            "Raising it requires a new capacity measurement and a daemon restart."
+            "Raising it requires a new capacity measurement."
         } else if measured {
-            "Raising it requires a larger context_tokens in the backend settings, a new capacity \
-             measurement and a daemon restart."
+            "Raising it requires a larger context_tokens in the backend settings and a new \
+             capacity measurement."
+        } else if self.conservative() {
+            "Raising it requires a capacity measurement or a context_tokens pin in the backend \
+             settings."
         } else {
-            "Raising it requires a larger context_tokens in the backend settings and a daemon \
-             restart."
+            "Raising it requires a larger context_tokens in the backend settings."
         }
     }
 }
@@ -352,6 +836,15 @@ pub fn receipt_path(state_dir: &Path, profile: &CapacityProfile) -> PathBuf {
 }
 
 fn receipt_name(profile: &CapacityProfile) -> String {
+    format!(
+        "{}.json",
+        profile_file_stem(&profile.backend, &profile.model)
+    )
+}
+
+/// `<backend>-<model>` with characters outside `[A-Za-z0-9_.-]` replaced,
+/// at most 96 characters each, and no leading dot.
+pub(crate) fn profile_file_stem(backend: &str, model: &str) -> String {
     let safe = |text: &str| {
         text.chars()
             .take(96)
@@ -366,12 +859,25 @@ fn receipt_name(profile: &CapacityProfile) -> String {
             })
             .collect::<String>()
     };
-    format!("{}-{}.json", safe(&profile.backend), safe(&profile.model))
+    format!("{}-{}", safe(backend), safe(model))
 }
 
-/// Read the receipt for this profile. Missing, unreadable and mismatched
-/// receipts never fail startup; the configured limit applies instead.
+/// Read the receipt for this profile and require every field to match.
+/// Missing, unreadable and mismatched receipts never fail startup; the
+/// configured limit applies instead.
 pub fn read_receipt(state_dir: &Path, profile: &CapacityProfile) -> ReceiptLookup {
+    lookup_receipt(
+        state_dir,
+        profile,
+        InstancePolicy::Pinned(profile.instances),
+    )
+}
+
+fn lookup_receipt(
+    state_dir: &Path,
+    profile: &CapacityProfile,
+    instances: InstancePolicy,
+) -> ReceiptLookup {
     let directory = match Directory::open(&state_dir.join(RECEIPT_DIRECTORY)) {
         Ok(Some(directory)) => directory,
         Ok(None) => return ReceiptLookup::Missing,
@@ -389,8 +895,17 @@ pub fn read_receipt(state_dir: &Path, profile: &CapacityProfile) -> ReceiptLooku
     if let Err(error) = receipt.validate() {
         return ReceiptLookup::Invalid(error.into());
     }
-    if receipt.profile != *profile {
-        ReceiptLookup::Stale(receipt)
+    classify(receipt, profile, instances)
+}
+
+fn classify(
+    receipt: CapacityReceipt,
+    profile: &CapacityProfile,
+    instances: InstancePolicy,
+) -> ReceiptLookup {
+    let changed = ProfileChanges::between(&receipt.profile, profile, instances);
+    if !changed.is_empty() {
+        ReceiptLookup::Stale { receipt, changed }
     } else if receipt.context_tokens < MINIMUM_RECEIPT_TOKENS {
         ReceiptLookup::BelowMinimum(receipt)
     } else {
@@ -399,7 +914,8 @@ pub fn read_receipt(state_dir: &Path, profile: &CapacityProfile) -> ReceiptLooku
 }
 
 /// Atomically replace the receipt for its profile in the private state
-/// directory. The daemon applies it at its next start.
+/// directory. A managed engine applies it at its next launch, and an
+/// external endpoint at the next daemon start.
 pub fn write_receipt(state_dir: &Path, receipt: &CapacityReceipt) -> io::Result<PathBuf> {
     receipt
         .validate()
@@ -425,6 +941,64 @@ pub fn write_receipt(state_dir: &Path, receipt: &CapacityReceipt) -> io::Result<
     Ok(receipt_path(state_dir, &receipt.profile))
 }
 
+/// Put back the receipt `previous` for `profile`'s backend and model, as it
+/// was before a probe replaced it, or remove the receipt when there was
+/// none. Unlike [`write_receipt`], a previous receipt below the minimum is
+/// restored as it was, since the reader ignores it anyway.
+pub fn restore_receipt(
+    state_dir: &Path,
+    profile: &CapacityProfile,
+    previous: Option<&CapacityReceipt>,
+) -> io::Result<()> {
+    let name = receipt_name(profile);
+    match previous {
+        Some(receipt) => {
+            receipt
+                .validate()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            if receipt_name(&receipt.profile) != name {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the previous capacity receipt names another backend or model",
+                ));
+            }
+            let bytes = serde_json::to_vec_pretty(receipt)?;
+            Directory::create(&state_dir.join(RECEIPT_DIRECTORY))
+                .map_err(settings_io)?
+                .write(&name, &bytes, || Ok(()))
+                .map_err(settings_io)
+        }
+        None => {
+            let Some(directory) =
+                Directory::open(&state_dir.join(RECEIPT_DIRECTORY)).map_err(settings_io)?
+            else {
+                return Ok(());
+            };
+            match directory.remove(&name, || Ok(())) {
+                Ok(()) => Ok(()),
+                Err(crate::settings::SettingsError::Io(error))
+                    if error.kind() == io::ErrorKind::NotFound =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(settings_io(error)),
+            }
+        }
+    }
+}
+
+/// The receipt a probe replaces: the file for `profile`'s backend and
+/// model, whatever profile it was measured for, or `None` when there is
+/// none or it cannot be read.
+pub fn current_receipt(state_dir: &Path, profile: &CapacityProfile) -> Option<CapacityReceipt> {
+    match read_receipt(state_dir, profile) {
+        ReceiptLookup::Matched(receipt)
+        | ReceiptLookup::BelowMinimum(receipt)
+        | ReceiptLookup::Stale { receipt, .. } => Some(receipt),
+        ReceiptLookup::Missing | ReceiptLookup::Invalid(_) => None,
+    }
+}
+
 fn settings_io(error: crate::settings::SettingsError) -> io::Error {
     match error {
         crate::settings::SettingsError::Io(error) => error,
@@ -432,92 +1006,34 @@ fn settings_io(error: crate::settings::SettingsError) -> io::Error {
     }
 }
 
-/// A stable digest of the hardware facts that bound context capacity: the
-/// platform, total memory, processor and GPU models. It omits host names and
-/// user identities.
-pub fn host_fingerprint() -> &'static str {
-    static FINGERPRINT: OnceLock<String> = OnceLock::new();
-    FINGERPRINT.get_or_init(|| fingerprint(&host_facts()))
+/// Short text without control characters, as identities require.
+pub(crate) fn bounded_text(text: &str) -> bool {
+    text.len() <= MAX_FIELD_BYTES && !text.chars().any(char::is_control)
 }
 
-fn fingerprint(facts: &[String]) -> String {
-    let mut parts = vec!["quip-capacity-host-v1"];
-    parts.extend(facts.iter().map(String::as_str));
-    digest(&parts)
-}
-
-fn digest(parts: &[&str]) -> String {
+/// SHA-256 over NUL-terminated parts, as `sha256:<hex>`.
+pub(crate) fn digest(parts: &[&str]) -> String {
     let mut digest = Sha256::new();
     for part in parts {
         digest.update(part.as_bytes());
         digest.update(b"\0");
     }
-    let mut text = String::from("sha256:");
-    for byte in digest.finalize() {
+    format!("sha256:{}", hex(&digest.finalize()))
+}
+
+/// The first 8 hexadecimal digits of a `sha256:` digest, for identities.
+fn short_digest(digest: &str) -> &str {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    &hex[..hex.len().min(8)]
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(text, "{byte:02x}");
     }
     text
 }
-
-fn host_facts() -> Vec<String> {
-    let mut facts = vec![
-        format!("os={}", std::env::consts::OS),
-        format!("arch={}", std::env::consts::ARCH),
-    ];
-    platform_facts(&mut facts);
-    facts
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn platform_facts(facts: &mut Vec<String>) {
-    use sysctl::Sysctl;
-    for name in ["hw.model", "machdep.cpu.brand_string", "hw.memsize"] {
-        if let Ok(value) = sysctl::Ctl::new(name).and_then(|ctl| ctl.value_string()) {
-            facts.push(format!("{name}={}", value.trim()));
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn platform_facts(facts: &mut Vec<String>) {
-    if let Ok(info) = std::fs::read_to_string("/proc/meminfo")
-        && let Some(kib) = info.lines().find_map(|line| {
-            line.strip_prefix("MemTotal:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-    {
-        // Kernel reservations shift MemTotal slightly between boots.
-        facts.push(format!("memory_gib={}", kib.div_ceil(1024 * 1024)));
-    }
-    if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo")
-        && let Some(model) = info.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            (key.trim() == "model name").then(|| value.trim().to_owned())
-        })
-    {
-        facts.push(format!("cpu={model}"));
-    }
-    let mut gpus: Vec<String> = std::fs::read_dir("/proc/driver/nvidia/gpus")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| std::fs::read_to_string(entry.path().join("information")).ok())
-        .filter_map(|info| {
-            info.lines().find_map(|line| {
-                line.strip_prefix("Model:")
-                    .map(|model| model.trim().to_owned())
-            })
-        })
-        .collect();
-    gpus.sort();
-    facts.extend(gpus.into_iter().map(|gpu| format!("gpu={gpu}")));
-}
-
-#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
-fn platform_facts(_: &mut Vec<String>) {}
 
 /// Group digits by thousands for reports, e.g. `1,048,576`.
 pub fn grouped(value: u64) -> String {
@@ -553,260 +1069,4 @@ pub fn utc_date(ms: TimestampMs) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    fn profile() -> CapacityProfile {
-        CapacityProfile {
-            host: host_fingerprint().into(),
-            backend: "omlx".into(),
-            backend_revision: "0.8.5 0123456789abcdef".into(),
-            model: "qwen4-abliterated".into(),
-            weights: "fixture/qwen4@0123".into(),
-            instances: 1,
-            ple_ssd_offload: false,
-        }
-    }
-
-    fn state() -> (tempfile::TempDir, PathBuf) {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let state = root.path().join("state");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&state)
-            .unwrap();
-        (root, state)
-    }
-
-    // 2026-12-09T00:00:00Z
-    const MEASURED_AT: TimestampMs = 1_796_774_400_000;
-
-    #[test]
-    fn written_receipts_are_private_and_read_back_for_the_same_profile() {
-        let (_root, state) = state();
-        assert_eq!(read_receipt(&state, &profile()), ReceiptLookup::Missing);
-        let receipt = CapacityReceipt::new(profile(), 262_144, MEASURED_AT, "fixture probe");
-        let path = write_receipt(&state, &receipt).unwrap();
-        assert_eq!(
-            path,
-            state.join("capacity").join("omlx-qwen4-abliterated.json")
-        );
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(
-            std::fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            read_receipt(&state, &profile()),
-            ReceiptLookup::Matched(receipt.clone())
-        );
-        let replacement = CapacityReceipt::new(profile(), 131_072, MEASURED_AT + 1, "rerun");
-        write_receipt(&state, &replacement).unwrap();
-        assert_eq!(
-            read_receipt(&state, &profile()),
-            ReceiptLookup::Matched(replacement)
-        );
-    }
-
-    #[test]
-    fn receipts_for_another_host_or_profile_are_ignored() {
-        let (_root, state) = state();
-        for changed in [
-            CapacityProfile {
-                host: fingerprint(&["os=other".into()]),
-                ..profile()
-            },
-            CapacityProfile {
-                backend_revision: "0.9.0 fedcba9876543210".into(),
-                ..profile()
-            },
-            CapacityProfile {
-                weights: "fixture/qwen4@4567".into(),
-                ..profile()
-            },
-            CapacityProfile {
-                instances: 2,
-                ..profile()
-            },
-            CapacityProfile {
-                ple_ssd_offload: true,
-                ..profile()
-            },
-        ] {
-            write_receipt(
-                &state,
-                &CapacityReceipt::new(changed, 65_536, MEASURED_AT, "probe"),
-            )
-            .unwrap();
-            let lookup = read_receipt(&state, &profile());
-            assert!(matches!(lookup, ReceiptLookup::Stale(_)), "{lookup:?}");
-            let capacity = ContextCapacity::resolve(1_048_576, Some(1_048_576), lookup);
-            assert_eq!(capacity.limit, 1_048_576);
-            assert_eq!(
-                capacity.reason(),
-                "configured backend limit; the saved measurement is for another host or profile"
-            );
-        }
-    }
-
-    #[test]
-    fn malformed_receipts_are_reported_without_failing() {
-        let (_root, state) = state();
-        let directory = Directory::create(&state.join("capacity")).unwrap();
-        for bytes in [
-            b"not json".as_slice(),
-            br#"{"schema_version":99}"#.as_slice(),
-        ] {
-            directory
-                .write("omlx-qwen4-abliterated.json", bytes, || Ok(()))
-                .unwrap();
-            assert!(matches!(
-                read_receipt(&state, &profile()),
-                ReceiptLookup::Invalid(_)
-            ));
-        }
-        let mut receipt = CapacityReceipt::new(profile(), 1, MEASURED_AT, "probe");
-        assert!(write_receipt(&state, &receipt).is_err());
-        receipt.context_tokens = 65_536;
-        receipt.method = "line\nbreak".into();
-        assert!(write_receipt(&state, &receipt).is_err());
-    }
-
-    #[test]
-    fn the_effective_limit_is_the_smallest_known_limit_and_says_why() {
-        let configured = ContextCapacity::configured(1_048_576);
-        assert_eq!(configured.limit, 1_048_576);
-        assert_eq!(
-            configured.reason(),
-            "configured backend limit; not measured on this host"
-        );
-        let receipt = |tokens| {
-            ReceiptLookup::Matched(CapacityReceipt::new(
-                profile(),
-                tokens,
-                MEASURED_AT,
-                "probe",
-            ))
-        };
-        let measured = ContextCapacity::resolve(1_048_576, Some(1_048_576), receipt(262_144));
-        assert_eq!(measured.limit, 262_144);
-        assert_eq!(
-            measured.reason(),
-            "measured on 2026-12-09; configured 1,048,576"
-        );
-        let backend = ContextCapacity::resolve(65_536, Some(1_048_576), receipt(262_144));
-        assert_eq!(backend.limit, 65_536);
-        assert_eq!(
-            backend.reason(),
-            "clamped by the backend launch limit; measured 262,144 on 2026-12-09"
-        );
-        let model = ContextCapacity::resolve(2_097_152, Some(1_048_576), ReceiptLookup::Missing);
-        assert_eq!(model.limit, 1_048_576);
-        assert_eq!(
-            model.reason(),
-            "clamped by the model limit; not measured on this host; configured 2,097,152"
-        );
-        let invalid =
-            ContextCapacity::resolve(1_048_576, None, ReceiptLookup::Invalid("unreadable".into()));
-        assert_eq!(invalid.limit, 1_048_576);
-        assert!(invalid.reason().contains("unusable"));
-
-        // The advice names what can raise the limit that applies.
-        let settings = "Raising it requires a larger context_tokens in the backend settings and \
-                        a daemon restart.";
-        assert_eq!(configured.raise_hint(), settings);
-        assert_eq!(backend.raise_hint(), settings);
-        assert_eq!(
-            measured.raise_hint(),
-            "Raising it requires a new capacity measurement and a daemon restart."
-        );
-        assert_eq!(
-            ContextCapacity::resolve(262_144, None, receipt(262_144)).raise_hint(),
-            "Raising it requires a larger context_tokens in the backend settings, a new capacity \
-             measurement and a daemon restart."
-        );
-        let model_hint = "This is the largest context the model supports.";
-        assert_eq!(model.raise_hint(), model_hint);
-        // A managed backend's configured limit is its model profile's limit.
-        let managed = ContextCapacity::resolve(1_048_576, Some(1_048_576), ReceiptLookup::Missing);
-        assert_eq!(managed.raise_hint(), model_hint);
-    }
-
-    #[test]
-    fn receipts_below_the_minimum_context_fall_back_to_the_configured_limit() {
-        let (_root, state) = state();
-        let small = CapacityReceipt::new(profile(), 4_096, MEASURED_AT, "interrupted probe");
-        assert_eq!(
-            write_receipt(&state, &small).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        // A receipt from another writer is still ignored when read.
-        Directory::create(&state.join("capacity"))
-            .unwrap()
-            .write(
-                "omlx-qwen4-abliterated.json",
-                &serde_json::to_vec(&small).unwrap(),
-                || Ok(()),
-            )
-            .unwrap();
-        let lookup = read_receipt(&state, &profile());
-        assert_eq!(lookup, ReceiptLookup::BelowMinimum(small));
-        let capacity = ContextCapacity::resolve(1_048_576, None, lookup);
-        assert_eq!(capacity.limit, 1_048_576);
-        assert_eq!(capacity.ignored, Some(IgnoredReceipt::BelowMinimum(4_096)));
-        assert_eq!(
-            capacity.reason(),
-            "configured backend limit; the saved measurement of 4,096 tokens is below the \
-             16,384-token minimum"
-        );
-        let minimum = CapacityReceipt::new(profile(), 16_384, MEASURED_AT, "probe");
-        write_receipt(&state, &minimum).unwrap();
-        assert_eq!(
-            read_receipt(&state, &profile()),
-            ReceiptLookup::Matched(minimum)
-        );
-    }
-
-    #[test]
-    fn host_fingerprints_are_stable_digests_of_hardware_facts() {
-        assert_eq!(host_fingerprint(), fingerprint(&host_facts()));
-        let memory = if cfg!(target_os = "linux") {
-            "memory_gib="
-        } else {
-            "hw.memsize="
-        };
-        if cfg!(any(
-            target_os = "linux",
-            all(target_os = "macos", target_arch = "aarch64")
-        )) {
-            assert!(
-                host_facts().iter().any(|fact| fact.starts_with(memory)),
-                "{:?}",
-                host_facts()
-            );
-        }
-        assert!(host_fingerprint().starts_with("sha256:"));
-        assert_eq!(host_fingerprint().len(), "sha256:".len() + 64);
-        assert_ne!(
-            fingerprint(&["memory_gib=24".into()]),
-            fingerprint(&["memory_gib=128".into()])
-        );
-    }
-
-    #[test]
-    fn receipt_names_cannot_escape_the_receipt_directory() {
-        let profile = CapacityProfile {
-            backend: "../external".into(),
-            model: "org/model:tag".into(),
-            ..profile()
-        };
-        assert_eq!(receipt_name(&profile), "_._external-org_model_tag.json");
-        assert_eq!(utc_date(0), "1970-01-01");
-        assert_eq!(utc_date(951_782_400_000), "2000-02-29");
-        assert_eq!(grouped(1_048_576), "1,048,576");
-        assert_eq!(grouped(999), "999");
-    }
-}
+mod tests;

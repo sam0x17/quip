@@ -13,7 +13,7 @@ pub(crate) mod reload;
 mod user_shell;
 pub(crate) use agents::MailViews;
 pub(crate) use branch_summary::SummaryHistory;
-pub(crate) use chat_models::{BackendModels, DaemonDisplay, ImportDestination};
+pub(crate) use chat_models::{BackendModels, DaemonDisplay, GenerationCapacity, ImportDestination};
 pub use jobs::JobConfig;
 
 use crate::{
@@ -82,10 +82,18 @@ pub struct ExecutionConfig {
     /// jobs may run. Constants as well.
     pub jobs: JobConfig,
     pub(crate) agents_from_settings: bool,
-    /// The effective context ceiling. `policy.context_window` matches its limit.
+    /// The effective context ceiling. For an endpoint Quip does not manage,
+    /// `policy.context_window` matches its limit. A managed engine resolves
+    /// it at each launch, and `policy` stays at the backend's maximum so
+    /// each request's route can carry the generation's ceiling.
     pub(crate) capacity: crate::capacity::ContextCapacity,
-    /// The profile whose capacity receipt can lower the configured limit.
+    /// The profile whose capacity receipt lowers an external endpoint's
+    /// configured limit at startup. Managed engines resolve their own at
+    /// each launch.
     pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
+    /// What a managed launch applied, for `capacity/applied.json`. Only a
+    /// launched generation has one.
+    pub(crate) launched: Option<crate::capacity::AppliedCapacity>,
     /// Large system prompts counted by the backend's tokenizer. One daemon
     /// shares them between its runs, its display profiles and its imports,
     /// since clones share the counts.
@@ -204,6 +212,7 @@ impl ExecutionConfig {
             context_tokens,
             output_tokens,
             capacity_target,
+            launch_target: _,
         } = backend;
         let mut config = Self::with_profile(
             endpoint,
@@ -258,6 +267,7 @@ impl ExecutionConfig {
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
+            launched: None,
             system_tokens: SystemTokenCache::default(),
         };
         config.refresh_chat_model_limits();
@@ -266,6 +276,8 @@ impl ExecutionConfig {
 
     /// Lower the configured ceiling to a matching capacity receipt in the
     /// private state directory. Without one the configured limit applies.
+    /// Only an external endpoint has a target here; a managed engine
+    /// resolves its receipt each time it launches a generation.
     pub(crate) fn apply_capacity_receipt(&mut self, state_dir: &std::path::Path) {
         let Some(target) = &self.capacity_target else {
             return;
@@ -526,6 +538,89 @@ impl Supervisor {
 
     pub fn has_owners(&self) -> bool {
         !self.active.is_empty() || self.has_tasks()
+    }
+
+    /// Turns and summaries that use the engine, which a capacity probe's
+    /// drain waits for.
+    pub fn engine_owners(&self) -> usize {
+        self.active.len() + self.branch_summaries.len()
+    }
+
+    /// Answer a capacity `status` with the chats a probe would affect, on
+    /// a task of its own: the daemon's loop polls a running probe and its
+    /// resource watchdog, so it never waits for the journal read.
+    pub(crate) fn answer_capacity_status(
+        &self,
+        mut status: CapacityStatus,
+        reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
+    ) {
+        let work = self.capacity_work();
+        tokio::spawn(async move {
+            status.work = Some(work.await);
+            let _ = reply.send(Ok(ServerResult::Capacity(Box::new(status))));
+        });
+    }
+
+    /// The chats a capacity probe would affect: those with a turn running
+    /// and those whose goal continuation is due, which a probe holds. A
+    /// journal error leaves a list empty: the answer only informs a plan.
+    /// The read holds nothing of the supervisor.
+    fn capacity_work(&self) -> impl Future<Output = CapacityWork> + Send + 'static {
+        let mut running = Vec::new();
+        for run in self.active.values() {
+            if run.ephemeral.is_none() && !running.contains(&run.session_id) {
+                running.push(run.session_id);
+            }
+        }
+        let now = crate::now_ms();
+        let journal = self.journal.clone();
+        async move {
+            journal
+                .call(move |store| {
+                    let chat = |session_id: SessionId| CapacityChat {
+                        session_id,
+                        name: store
+                            .get_session(session_id)
+                            .map(|session| session.name)
+                            .unwrap_or_default(),
+                    };
+                    let mut waiting: Vec<CapacityChat> = Vec::new();
+                    for goal in store.ready_goals(now, None, 16)? {
+                        if !running.contains(&goal.session_id)
+                            && !waiting
+                                .iter()
+                                .any(|chat| chat.session_id == goal.session_id)
+                        {
+                            waiting.push(chat(goal.session_id));
+                        }
+                    }
+                    Ok(CapacityWork {
+                        running: running.into_iter().map(chat).collect(),
+                        waiting,
+                    })
+                })
+                .await
+                .unwrap_or_default()
+        }
+    }
+
+    /// A capacity probe holds new turns, goal continuations, agent turns
+    /// and summaries until it ends.
+    pub(crate) fn dispatch_closed(&self) -> bool {
+        self.config
+            .engine_routes
+            .as_ref()
+            .is_some_and(|routes| routes.dispatch_closed())
+    }
+
+    /// Why a new turn or summary is refused while a capacity probe holds
+    /// dispatch. The phrase "retry the same command ID" makes clients
+    /// retry it.
+    pub(crate) fn probe_hold(&self) -> Option<String> {
+        self.config
+            .engine_routes
+            .as_ref()
+            .and_then(|routes| routes.probe_hold())
     }
 
     fn at_active_work_limit(&self) -> bool {
@@ -950,6 +1045,9 @@ impl Supervisor {
                 ErrorCode::Busy,
                 "active-run limit reached; retry the same command ID",
             ));
+        }
+        if let Some(hold) = self.probe_hold() {
+            return Err(protocol(ErrorCode::Busy, hold));
         }
         if let Command::ResumeRun { run_id, .. } = &request.command
             && self.active.contains_key(run_id)

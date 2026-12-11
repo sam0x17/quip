@@ -5,6 +5,7 @@
 
 mod agent;
 mod appearance;
+mod capacity;
 mod chat_models;
 mod command;
 pub mod compat;
@@ -32,6 +33,7 @@ pub mod rpc;
 
 pub use agent::*;
 pub use appearance::{Appearance, Collapse, TranscriptPreset};
+pub use capacity::*;
 pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
@@ -77,6 +79,12 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// Codex models' effort choice, `ChatModelChange::Effort`, a new variant of
 /// a change that the existing `SetChatModels` request carries, along with
 /// `/login`'s Recheck (`CheckProvider`, `ProviderCheck`).
+///
+/// Capacity requests did not change it: an older daemon answers one with a
+/// decodable `invalid_request`, a newer client reads an older daemon's
+/// engine status without the probe, and an older client ignores it. A bump
+/// would instead refuse every request between a new client and an older
+/// daemon.
 pub const PROTOCOL_VERSION: u32 = 9;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;

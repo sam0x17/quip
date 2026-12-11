@@ -27,6 +27,8 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
             queued_requests: 0,
         }),
         affected_runs: Vec::new(),
+        gpu_wait: None,
+        probe: None,
     };
     let external = EngineStatus {
         backend: EngineBackend::External,
@@ -34,14 +36,26 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         process_id: None,
         activity: None,
         affected_runs: Vec::new(),
+        gpu_wait: None,
+        probe: None,
     };
     let refuses_external_control = ProtocolError::new(
         ErrorCode::InvalidRequest,
         "the inference backend is externally managed",
     );
 
+    // `quip engine status` prints the wait; the comparison below reads it
+    // back from the output.
+    let waiting = EngineStatus {
+        backend: EngineBackend::LlamaCpp,
+        gpu_wait: Some(
+            "Another compute job is using the GPU. Process 48213 (python3) uses 600 MiB.".into(),
+        ),
+        ..managed.clone()
+    };
     for (arguments, expected, result) in [
         (&["status"][..], EngineCommand::Status, Ok(external)),
+        (&["status"][..], EngineCommand::Status, Ok(waiting)),
         (&["start"], EngineCommand::Start, Ok(managed.clone())),
         (
             &["stop"],
@@ -115,4 +129,101 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         }
     }
     assert!(!directory.path().join("config").exists());
+}
+
+#[tokio::test]
+async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
+    let message = "GPU has 22,018 MiB free; the 184,320-token context needs 23,968 MiB. \
+                   No compute process accounts for the memory in use: it is non-compute GPU \
+                   memory use (display or graphics).";
+    let waiting = EngineStatus {
+        backend: EngineBackend::LlamaCpp,
+        inhibited: false,
+        process_id: Some(4242),
+        activity: None,
+        affected_runs: Vec::new(),
+        gpu_wait: Some(message.into()),
+        probe: None,
+    };
+    let external = ProtocolError {
+        code: ErrorCode::InvalidRequest,
+        message: "no daemon-owned inference engine is configured".into(),
+        detail: None,
+    };
+    for (engine, expected) in [
+        (Ok(waiting.clone()), Some(message)),
+        (
+            Ok(EngineStatus {
+                gpu_wait: None,
+                ..waiting
+            }),
+            None,
+        ),
+        (Err(external), None),
+    ] {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let state = directory.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let listener = UnixListener::bind(state.join("daemon.sock")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
+        command
+            .env_remove("HOME")
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--config-dir")
+            .arg(directory.path().join("config"))
+            .arg("status")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(8), async {
+            let (_, output) = tokio::join!(
+                async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let status: ServerResult = serde_json::from_value(serde_json::json!({
+                        "type": "status",
+                        "data": {"journal_version": 7, "last_event": 12, "daemon_pid": 99}
+                    }))
+                    .unwrap();
+                    for (expected, result) in [
+                        (ClientAction::Status, Ok(status)),
+                        (
+                            ClientAction::Engine(EngineCommand::Status),
+                            engine.clone().map(ServerResult::Engine),
+                        ),
+                    ] {
+                        let mut line = String::new();
+                        stream.read_line(&mut line).await.unwrap();
+                        let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                        assert_eq!(
+                            serde_json::to_value(&request.action).unwrap(),
+                            serde_json::to_value(&expected).unwrap()
+                        );
+                        let response = ServerResponse {
+                            version: request.version,
+                            request_id: request.request_id,
+                            result,
+                        };
+                        let mut bytes = serde_json::to_vec(&response).unwrap();
+                        bytes.push(b'\n');
+                        stream.write_all(&bytes).await.unwrap();
+                    }
+                },
+                command.output(),
+            );
+            output.unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed["type"], "status");
+        assert_eq!(printed["data"]["daemon_pid"], 99);
+        assert_eq!(
+            printed["data"]
+                .get("gpu_wait")
+                .and_then(|wait| wait.as_str()),
+            expected
+        );
+    }
 }
