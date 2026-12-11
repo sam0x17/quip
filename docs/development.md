@@ -894,7 +894,7 @@ Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 35B A3B 
 Found 28 of 28 files on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0).
 Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 35B A3B Standard (8-bit) (62.1 GB) from the Pirate Face BitTorrent swarm.
 Trackers, DHT nodes and peers in the swarm can see your IP address and which model you are downloading.
-Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each file as soon as it is verified.
+Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each torrent as soon as all of its files are verified.
 To turn this fallback off: quip settings set pirate_face_fallback false
 ```
 
@@ -1053,11 +1053,13 @@ of that torrent published earlier in the run stay installed, and the error
 counts them. If the reject list cannot be written, the error says so, with
 the cause, instead of promising that the torrent will not be used again.
 Each torrent is deleted from the session as soon as its files are published,
-so it stops serving them, and the session stops after the last one. Nothing
-is seeded after the download. Every librqbit task of the session runs under
-a cancellation token whose drop guard the transfer holds, so a transfer
-future dropped instead of cancelled (by `select!`, a timeout or an aborted
-task) stops listening and uploading at once.
+so it stops serving them, and the session stops after the last one. Until
+then peers can still read a published file, so a verified file keeps
+uploading while the rest of its torrent downloads; the privacy notice says
+so. Nothing is seeded after the download. Every librqbit task of the
+session runs under a cancellation token whose drop guard the transfer
+holds, so a transfer future dropped instead of cancelled (by `select!`, a
+timeout or an aborted task) stops listening and uploading at once.
 
 Two timers count only payload in pieces that passed their hash, starting when
 the existing partial files have been checked. With no such byte after

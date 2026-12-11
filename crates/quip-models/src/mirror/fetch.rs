@@ -144,7 +144,7 @@ impl fmt::Display for SwarmNotice {
         )?;
         writeln!(
             f,
-            "Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each file as soon as it is verified."
+            "Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each torrent as soon as all of its files are verified."
         )?;
         write!(
             f,

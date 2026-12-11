@@ -345,7 +345,7 @@ pub(crate) fn refused_notice(model: &Model) -> [String; 4] {
             human_bytes(model.bytes())
         ),
         "Trackers, DHT nodes and peers in the swarm can see your IP address and which model you are downloading.".into(),
-        "Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each file as soon as it is verified.".into(),
+        "Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each torrent as soon as all of its files are verified.".into(),
         "To turn this fallback off: quip settings set pirate_face_fallback false".into(),
     ]
 }

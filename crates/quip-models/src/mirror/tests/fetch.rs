@@ -1740,7 +1740,7 @@ fn notices_and_errors_read_as_the_design_says() {
         notice.to_string(),
         "Hugging Face could not be reached (DNS lookup for huggingface.co failed twice), so Quip is downloading Qwen4 35B A3B (62.1 GB) from the Pirate Face BitTorrent swarm.\n\
          Trackers, DHT nodes and peers in the swarm can see your IP address and which model you are downloading.\n\
-         Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each file as soon as it is verified.\n\
+         Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each torrent as soon as all of its files are verified.\n\
          To turn this fallback off: quip settings set pirate_face_fallback false"
     );
     assert_eq!(
