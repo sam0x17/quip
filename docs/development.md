@@ -3375,12 +3375,13 @@ Current limits:
   background jobs use protocol 4, those from before turns held for
   unreadable settings use protocol 5, those from before environment bindings
   use protocol 6, those from before the per-chat MCP and reload requests
-  use protocol 7, and those from before the Claude and Codex effort choice
-  and `/login`'s Recheck use protocol 8; this build uses protocol 9. Older
-  daemons still accept lifecycle requests such as `quip restart`. A protocol
-  3 to 8 daemon answers every other request from this client, new actions
-  included, with a version mismatch, which the client reports with a hint to
-  run `quip restart`. So a daemon from before the providers answers a
+  use protocol 7, those from before the Claude and Codex effort choice and
+  `/login`'s Recheck use protocol 8, and those from before the transports'
+  one-time notices in turn previews use protocol 9; this build uses protocol
+  10. Older daemons still accept lifecycle requests such as `quip restart`. A
+  protocol 3 to 9 daemon answers every other request from this client, new
+  actions included, with a version mismatch, which the client reports with a
+  hint to run `quip restart`. So a daemon from before the providers answers a
   Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
   with that mismatch and hint, as it answers this client's other requests. Only
   daemons from before protocol 3 close the connection on a request they cannot

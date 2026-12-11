@@ -125,7 +125,10 @@ checks; the reply is a `ProviderCheckReport` of provenance fields and check
 lines, all labels. Protocol 9 added the action, along with
 `ChatModelChange::Effort`, the effort choice of a Claude or Codex model, so a
 daemon from before them answers both with a version mismatch, as it answers
-every request from a protocol 9 client.
+every request from a protocol 9 or later client. Protocol 10 added
+`TurnPreview::notices`, the one-time notices of the Claude and Codex
+transports, which the daemon counts as shown once a client has them, and
+`ProviderStatus::transport`.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,
