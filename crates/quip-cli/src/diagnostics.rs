@@ -92,7 +92,9 @@ pub fn defer(diagnostics: Vec<Diagnostic>) -> Result<Deferred, CliDiagnostics> {
 /// the chat flags' own diagnostics in `flags`.
 ///
 /// A short option the command does not define, or one without its value,
-/// gives `Unknown option: -x` each time. `--name` without its value gives
+/// gives `Unknown option: -x` each time, the latter as typed, as in
+/// `Unknown option: -xt` or `Unknown option: -pt`. `-n` or `--name` without
+/// its value gives
 /// `--name requires a value`, and `--tui-mode` without a value or with
 /// another gives its own error. These follow `flags`. Long options the
 /// command does not define, or that lack their value, give one error that
@@ -282,14 +284,26 @@ mod tests {
                     unknown("-x"),
                     unknown("--foo"),
                     missing("-t"),
-                    unknown("-x")
+                    unknown("-x"),
+                    missing("-xt"),
+                    missing("-pn"),
                 ],
             )),
             [
                 "Error: Unknown option: -x",
                 "Error: Unknown option: -t",
                 "Error: Unknown option: -x",
+                "Error: Unknown option: -xt",
+                "Error: Unknown option: -pn",
             ]
+        );
+        // A short one after another error too.
+        assert_eq!(
+            texts(with_refused(
+                vec![Diagnostic::error("-t: bad")],
+                vec![missing("-xt"), missing("--exclude-tools")],
+            )),
+            ["Error: -t: bad", "Error: Unknown option: -xt"]
         );
         assert_eq!(
             texts(with_refused(
@@ -303,6 +317,7 @@ mod tests {
                 Vec::new(),
                 vec![
                     missing("--name"),
+                    missing("-n"),
                     missing("--tui-mode"),
                     Refused::InvalidValue {
                         flag: "--tui-mode".into(),
@@ -311,6 +326,7 @@ mod tests {
                 ],
             )),
             [
+                "Error: --name requires a value",
                 "Error: --name requires a value",
                 "Error: --tui-mode requires regular or fullscreen",
                 "Error: Invalid TUI mode \"wide\". Valid values: regular, fullscreen",

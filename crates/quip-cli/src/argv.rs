@@ -49,6 +49,9 @@ const LIST_MODELS: &str = "list-models";
 pub struct Line {
     /// The arguments, the program name first.
     pub args: Vec<OsString>,
+    /// The index in `args` of each multi-character short flag rewritten as
+    /// its long flag, with the flag as typed.
+    typed: Vec<(usize, OsString)>,
     /// The indices in `args` of the arguments to refuse as unknown options,
     /// in order.
     unknown: Vec<usize>,
@@ -67,6 +70,14 @@ impl Line {
             .map(|&index| Refused::Unknown(self.args[index].to_string_lossy().into_owned()))
             .collect()
     }
+
+    /// The argument at `index` in `args` as typed.
+    fn typed(&self, index: usize) -> &OsStr {
+        self.typed
+            .iter()
+            .find(|(rewritten, _)| *rewritten == index)
+            .map_or(self.args[index].as_os_str(), |(_, typed)| typed)
+    }
 }
 
 /// Returns `args`, the program name first, in the form `command` parses,
@@ -75,6 +86,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
     command.build();
     let mut args = args.into_iter().peekable();
     let mut normalized: Vec<OsString> = args.next().into_iter().collect();
+    let mut typed = Vec::new();
     let mut unknown = Vec::new();
     let mut scope = &command;
     while let Some(arg) = args.next() {
@@ -119,6 +131,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
                 .find(|(short, _)| *short == text)
                 .and_then(|(_, long)| find_long(scope, long))
             {
+                typed.push((normalized.len(), arg.clone()));
                 normalized.push(format!("--{}", flag.get_long().unwrap_or_default()).into());
                 skip_values(flag, &mut args, &mut normalized);
                 continue;
@@ -152,6 +165,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
     }
     Line {
         args: normalized,
+        typed,
         unknown,
     }
 }
@@ -224,8 +238,8 @@ pub enum Refused {
     /// An option the command does not define, as clap names it: `--name`
     /// for `--name=value`, and `-x` for the `x` of a cluster such as `-px`.
     Unknown(String),
-    /// An option without the value it takes, by its long spelling, or by
-    /// its short one when it has no long one.
+    /// An option without the value it takes, as typed: `--model`, `-e`,
+    /// `-xt`, or a cluster such as `-pt` that ends with it.
     MissingValue(String),
     /// An option with a fixed set of values given another one.
     InvalidValue { flag: String, value: String },
@@ -263,7 +277,7 @@ pub fn read_leniently(line: &Line, mut command: Command) -> Option<(ArgMatches, 
         };
         let failure = Failure::of(&error);
         let at = stopped_at(&mut command, &args, &failure);
-        let (problem, range) = classify(&error, &args, at)?;
+        let (problem, range) = classify(&error, &args, at, line.typed(positions[at]))?;
         refused.push((positions[range.start], problem));
         args.drain(range.clone());
         positions.drain(range);
@@ -315,9 +329,15 @@ fn stopped_at(command: &mut Command, args: &[OsString], failure: &Failure) -> us
     at
 }
 
-/// What clap refused at the argument `at`, and the arguments to leave out
-/// for it: the option, with its value when it has one.
-fn classify(error: &clap::Error, args: &[OsString], at: usize) -> Option<(Refused, Range<usize>)> {
+/// What clap refused at the argument `at`, which was typed as `typed`, and
+/// the arguments to leave out for it: the option, with its value when it
+/// has one.
+fn classify(
+    error: &clap::Error,
+    args: &[OsString],
+    at: usize,
+    typed: &OsStr,
+) -> Option<(Refused, Range<usize>)> {
     let named = context(error, ContextKind::InvalidArg)?;
     // A value of an option, such as `--tui-mode <TUI_MODE>`, is named with
     // its value names.
@@ -354,7 +374,12 @@ fn classify(error: &clap::Error, args: &[OsString], at: usize) -> Option<(Refuse
                 Some(ContextValue::Strings(values)) if !values.is_empty()
             );
             match given {
-                None if value.is_empty() => Some((Refused::MissingValue(flag), range)),
+                // Named as typed, so that a short option, `-xt` among them,
+                // reads as one.
+                None if value.is_empty() => Some((
+                    Refused::MissingValue(typed.to_string_lossy().into_owned()),
+                    range,
+                )),
                 Some(value) if fixed => Some((Refused::InvalidValue { flag, value }, range)),
                 _ => None,
             }
@@ -624,8 +649,16 @@ mod tests {
             // Only the last `--model` lacks its value.
             (&["--model", "a", "--model"], vec![missing("--model")], &[]),
             (&["hi", "-t"], vec![missing("-t")], &["hi"]),
-            (&["-n"], vec![missing("--name")], &[]),
+            (&["-n"], vec![missing("-n")], &[]),
+            (&["--name"], vec![missing("--name")], &[]),
             (&["--session"], vec![missing("--session")], &[]),
+            // A short option, as typed, also one the normalizer rewrote,
+            // or the cluster that ends with it.
+            (&["-e"], vec![missing("-e")], &[]),
+            (&["hi", "-xt"], vec![missing("-xt")], &["hi"]),
+            (&["--exclude-tools"], vec![missing("--exclude-tools")], &[]),
+            (&["-pt"], vec![missing("-pt")], &[]),
+            (&["-pn"], vec![missing("-pn")], &[]),
             // A fixed set of values: missing, empty, or another.
             (&["--tui-mode"], vec![missing("--tui-mode")], &[]),
             (&["--tui-mode", "", "hi"], vec![invalid("")], &["hi"]),

@@ -179,6 +179,16 @@ fn an_unknown_option_or_a_missing_value_exits_1_in_the_reference_words() {
             &["-p", "hi", "-t"],
             "Error: Unknown option: -t\n".to_owned(),
         ),
+        // A short one as typed, on its own line, also a flag Quip does not
+        // implement and a multi-character short flag.
+        (&["-e"], "Error: Unknown option: -e\n".to_owned()),
+        (&["-xt"], "Error: Unknown option: -xt\n".to_owned()),
+        (&["-pt"], "Error: Unknown option: -pt\n".to_owned()),
+        (&["-pn"], "Error: Unknown option: -pn\n".to_owned()),
+        (
+            &["--exclude-tools"],
+            "Error: Unknown option: --exclude-tools\n".to_owned(),
+        ),
         (&["--name"], "Error: --name requires a value\n".to_owned()),
         (&["hi", "-n"], "Error: --name requires a value\n".to_owned()),
         (
@@ -211,6 +221,12 @@ fn an_unknown_option_or_a_missing_value_exits_1_in_the_reference_words() {
         (
             &["-t", "read,+grep", "--foo"],
             "Error: -t: tool names cannot be mixed with +name or -name entries\n".to_owned(),
+        ),
+        (
+            &["-t", "read,+grep", "-xt"],
+            "Error: -t: tool names cannot be mixed with +name or -name entries\n\
+             Error: Unknown option: -xt\n"
+                .to_owned(),
         ),
         (&["-x", "--foo"], "Error: Unknown option: -x\n".to_owned()),
         (
