@@ -8422,35 +8422,41 @@ async fn a_refresh_whose_outcome_is_unknown_is_sent_again_and_keeps_its_snapshot
 /// directory (os error 2)`. A prompt sent while the daemon drains, and
 /// while no daemon listens, stays pending with the service's state in the
 /// progress row, and the same command goes to the daemon that starts next.
+/// Writes the records of a user service updating the daemon to build
+/// `1e0240e8`, as the service writes them before it stops the daemon.
+pub(crate) fn record_update(paths: &RuntimePaths) {
+    let service = paths.config.join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    let digest = "b3eb849f5e13ec24cda96b188bc5336383677b16ea47004a5307f33457dbc899";
+    std::fs::write(
+        service.join("owner.json"),
+        serde_json::json!({
+            "current": {"installed": true, "enabled": true, "inhibited": false},
+            "pending": "stopping",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        service.join("update.json"),
+        serde_json::json!({
+            "candidate": {"executable": service.join("bin").join(digest).join("quip")},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        paths.config.join(format!("source-update-{digest}.rev")),
+        "1e0240e8bf3d5156d7f26d8d4d7cbfc599012a06\n",
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_prompt_sent_during_an_update_waits_for_the_next_daemon() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();
-        let service = paths.config.join("service");
-        std::fs::create_dir_all(&service).unwrap();
-        let digest = "b3eb849f5e13ec24cda96b188bc5336383677b16ea47004a5307f33457dbc899";
-        std::fs::write(
-            service.join("owner.json"),
-            serde_json::json!({
-                "current": {"installed": true, "enabled": true, "inhibited": false},
-                "pending": "stopping",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            service.join("update.json"),
-            serde_json::json!({
-                "candidate": {"executable": service.join("bin").join(digest).join("quip")},
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            paths.config.join(format!("source-update-{digest}.rev")),
-            "1e0240e8bf3d5156d7f26d8d4d7cbfc599012a06\n",
-        )
-        .unwrap();
+        record_update(&paths);
         let (session, branch) = session();
         let pending = prompt_pending(
             session.clone(),
@@ -8597,5 +8603,146 @@ async fn a_daemon_updated_while_the_chat_was_open_says_to_reopen_it() {
             "Quip was updated while this chat was open, and this terminal cannot talk to the new daemon. Quit with Ctrl+C, then run `quip resume {}` to continue with the updated build.",
             session.id
         )
+    );
+}
+
+/// What the status line, a reply or an error says in `update`, if anything.
+fn said(update: &Update) -> Option<&str> {
+    match update {
+        Update::Error { message, .. } => Some(message),
+        Update::Status(message) => Some(message),
+        Update::Capacity {
+            status: Err(message),
+            ..
+        } => Some(message),
+        Update::ChatModels {
+            error: Some(message),
+            ..
+        } => Some(message),
+        _ => None,
+    }
+}
+
+/// What a worker attached to `session` emits for `actions` while no daemon
+/// listens at its socket and the records say an update is installing, and
+/// whether a prompt still waits to be sent. The terminal sends these when
+/// the user presses Enter.
+pub(crate) async fn during_an_update(
+    paths: RuntimePaths,
+    session: Session,
+    branch: Branch,
+    actions: Vec<Action>,
+) -> (Vec<Update>, bool) {
+    record_update(&paths);
+    let _ = std::fs::remove_file(paths.socket());
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(64);
+    worker.updates = updates;
+    worker.attached = Some(session);
+    worker.branch = Some(branch);
+    for action in actions {
+        if let Err(error) = worker.handle(action).await
+            && !worker.connection_failed(&error).await
+        {
+            worker.error(error, None).await;
+        }
+    }
+    (drain(&mut rx), worker.pending.is_some())
+}
+
+/// The owner's report after the first fix: pressing Enter during an update
+/// sent the background capacity read the terminal makes, and its
+/// connection error reached the status line above the update's progress
+/// row. Background reads now say nothing while the daemon is away; reads
+/// the user asked for name the service's state.
+#[tokio::test]
+async fn reads_during_an_update_name_the_update_instead_of_the_connection_error() {
+    let (_directory, paths, listener) = fixture();
+    drop(listener);
+    let (session, branch) = session();
+    let away = "Updating Quip to 1e0240e8… Try again when the daemon is back.";
+    let (updates, pending) = during_an_update(
+        paths,
+        session.clone(),
+        branch.clone(),
+        vec![
+            Action::ReadChatModels(session.id),
+            Action::CapacityCheck,
+            Action::Capacity(CapacityCommand::Status),
+            Action::Submit {
+                session,
+                branch,
+                text: "during the update".into(),
+                attachments: Vec::new(),
+            },
+            Action::CapacityCheck,
+        ],
+    )
+    .await;
+    assert!(pending, "the prompt waits for the next daemon");
+    let states: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            Update::Connection(Some(view)) => Some(view.label()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, ["Updating Quip to 1e0240e8"]);
+    let said: Vec<_> = updates.iter().filter_map(said).collect();
+    // The chat model read and the probe status the user opened, in order;
+    // neither background capacity read says anything.
+    assert_eq!(said, [away, away]);
+    assert!(updates.iter().any(|update| matches!(
+        update,
+        Update::Capacity {
+            status: Err(_),
+            requested: true,
+            ..
+        }
+    )));
+    assert!(
+        !updates
+            .iter()
+            .any(|update| matches!(update, Update::Error { .. } | Update::Status(_))),
+        "no error and no status line"
+    );
+}
+
+/// A request on a connection of its own, as extension commands and
+/// resource reads make, names the service's state too; a daemon nobody
+/// starts keeps the error, with what to do.
+#[tokio::test]
+async fn side_requests_name_the_update_and_a_stopped_service_says_what_to_do() {
+    let (_directory, paths, listener) = fixture();
+    drop(listener);
+    std::fs::remove_file(paths.socket()).unwrap();
+    let missing = || {
+        TuiError::Runtime(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "could not connect to the Quip daemon at /x/daemon.sock: No such file or directory (os error 2)",
+        )))
+    };
+    let draining = TuiError::Runtime(RuntimeError::Remote(ProtocolError::new(
+        ErrorCode::Busy,
+        SHUTDOWN_ADMISSION_CLOSED,
+    )));
+    assert_eq!(
+        away_from_tui(&paths, &TuiError::Message("other".into())),
+        None
+    );
+    // No service: the error and the foreground daemon to start.
+    assert_eq!(
+        away_from_tui(&paths, &missing()).unwrap(),
+        "could not connect to the Quip daemon at /x/daemon.sock: No such file or directory (os error 2); start `quip daemon run --endpoint <chat-completions-url>` first."
+    );
+    // A draining daemon is restarting, whatever the records say.
+    assert_eq!(
+        away_from_tui(&paths, &draining).unwrap(),
+        "Restarting the daemon… Try again when the daemon is back."
+    );
+    record_update(&paths);
+    assert_eq!(
+        away_from_tui(&paths, &missing()).unwrap(),
+        "Updating Quip to 1e0240e8… Try again when the daemon is back."
     );
 }

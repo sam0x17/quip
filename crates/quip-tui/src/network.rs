@@ -26,7 +26,10 @@ pub(crate) use environment::{EnvironmentReport, SnapshotState};
 pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
 pub(crate) use outage::ConnectionView;
+use outage::{away_from, away_from_tui};
 pub(crate) use picker::PickerRow;
+#[cfg(test)]
+pub(crate) use tests::during_an_update;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
 use quip_runtime::chat_setup::{self, PreparedSetup};
@@ -949,15 +952,27 @@ impl Worker {
     /// the background, and report the answer. A refusal is the daemon's
     /// sentence; the daemon generation is read once per connection for the
     /// banner. Every answer counts toward the poll interval, so a daemon
-    /// that keeps refusing is asked once a second at most.
+    /// that keeps refusing is asked once a second at most. While the daemon
+    /// is away, as during an update, a background read reports nothing: the
+    /// progress row already says what the service is doing, and a request
+    /// the user made says that instead of the connection error.
     async fn capacity(&mut self, command: CapacityCommand, requested: bool) {
         self.capacity.asked = true;
         let answer = self.ask(ClientAction::Capacity(Box::new(command))).await;
         let status = match answer {
             Ok(ServerResult::Capacity(status)) => Ok(status),
             Ok(_) => Err("The daemon answered the probe request with something else.".into()),
-            Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
-            Err(error) => Err(error.to_string()),
+            Err(error) => match self.away(&error).await {
+                Some(_) if !requested => {
+                    self.capacity.checked = Some(Instant::now());
+                    return;
+                }
+                Some(away) => Err(away),
+                None => Err(match error {
+                    TuiError::Runtime(RuntimeError::Remote(error)) => refusal(&error),
+                    error => error.to_string(),
+                }),
+            },
         };
         self.capacity.checked = Some(Instant::now());
         self.capacity.reconnected = false;
@@ -1014,7 +1029,7 @@ impl Worker {
             }
             result => {
                 let message = match result {
-                    Err(error) => error.to_string(),
+                    Err(error) => self.said(&error).await,
                     Ok(_) => "Unexpected chat model response.".into(),
                 };
                 // A competing client may have changed the revision, or the
@@ -1203,7 +1218,7 @@ impl Worker {
     async fn emit(&self, update: Update) {
         let _ = self.updates.send(update).await;
     }
-    async fn error(&self, error: TuiError, draft: Option<String>) {
+    async fn error(&mut self, error: TuiError, draft: Option<String>) {
         // A daemon updated while this chat was open speaks a protocol this
         // process cannot; only a new process can talk to it.
         let message = match &error {
@@ -1216,7 +1231,9 @@ impl Worker {
                         .filter(|session| self.private_scope != Some(session.id)),
                 )
             }
-            _ => error.to_string(),
+            // While the daemon is away the progress row shows the service's
+            // state, and the status line says to try again.
+            _ => self.said(&error).await,
         };
         self.emit(Update::Error { message, draft }).await;
     }

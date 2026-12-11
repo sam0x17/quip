@@ -163,6 +163,68 @@ mod tests {
         assert_eq!(app.connection_progress(), None);
     }
 
+    /// The owner's report after the first fix, drawn: Enter during an
+    /// update sends the prompt and the background capacity read, and the
+    /// worker, with no daemon to reach, answers them. The dock shows the
+    /// update and the waiting prompt, and nothing shows the connection
+    /// error.
+    #[tokio::test]
+    async fn enter_during_an_update_shows_the_update_and_no_connection_error() {
+        let directory = tempfile::Builder::new()
+            .prefix("quip-ui-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths =
+            quip_runtime::RuntimePaths::new(directory.path(), directory.path().join("config"))
+                .unwrap();
+        let mut app = app();
+        // The worker stamps the outage with the wall clock.
+        app.clock = Clock::Fixed {
+            since_start: Duration::ZERO,
+            now_ms: quip_runtime::now_ms(),
+        };
+        app.paths = Some(paths.clone());
+        app.editor.set_text("during the update").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        app.event(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            &tx,
+        );
+        let actions: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, crate::network::Action::Submit { .. }))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, crate::network::Action::CapacityCheck))
+        );
+        let session = app.session.clone().unwrap();
+        let branch = app.branch.clone().unwrap();
+        let (updates, pending) =
+            crate::network::during_an_update(paths, session, branch, actions).await;
+        assert!(pending);
+        for update in updates {
+            app.update(update);
+        }
+        let dock = document(&mut app);
+        assert!(
+            dock.contains("Updating Quip to 1e0240e8… (0s · your prompt is sent when it is back)"),
+            "{dock}"
+        );
+        assert!(
+            !dock.contains("os error") && !dock.contains("could not connect"),
+            "{dock}"
+        );
+        // The status line keeps the terminal's own word for the prompt.
+        assert_eq!(app.status, "Submitting prompt...");
+    }
+
     #[test]
     fn the_connection_state_is_drawn_above_the_editor() {
         let mut app = app();

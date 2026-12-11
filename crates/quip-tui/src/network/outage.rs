@@ -49,6 +49,46 @@ impl ConnectionView {
     }
 }
 
+impl ConnectionView {
+    /// What a request the user made says when it failed for want of a
+    /// daemon: the service's state, or, for a daemon nobody is starting,
+    /// `error` and what to do. Never the bare connection error.
+    pub(crate) fn away(&self, error: &str) -> String {
+        match self.transition {
+            DaemonTransition::Stopped | DaemonTransition::NoService
+                if !self.draining && !error.is_empty() =>
+            {
+                format!("{error}; {}.", self.transition.advice())
+            }
+            _ => format!("{}… Try again when the daemon is back.", self.label()),
+        }
+    }
+}
+
+/// [`ConnectionView::away`] for a request on a connection of its own, as
+/// extension commands and resource reads use, with the service's state read
+/// now. `None` when `error` is not a missing or draining daemon.
+pub(super) fn away_from(paths: &RuntimePaths, error: &RuntimeError) -> Option<String> {
+    let draining = is_draining(error);
+    if !(draining || is_daemon_absent(error)) {
+        return None;
+    }
+    let view = ConnectionView {
+        transition: daemon_transition(paths),
+        since_ms: 0,
+        draining,
+    };
+    Some(view.away(&error.to_string()))
+}
+
+/// [`away_from`] for the worker's error type.
+pub(super) fn away_from_tui(paths: &RuntimePaths, error: &TuiError) -> Option<String> {
+    match error {
+        TuiError::Runtime(error) => away_from(paths, error),
+        _ => None,
+    }
+}
+
 /// How the worker treats a failed request.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -132,6 +172,31 @@ impl Worker {
             }
             Failure::Quiet => true,
             Failure::Show => false,
+        }
+    }
+
+    /// Notes a failed request as [`connection_failed`](Self::connection_failed)
+    /// does. When the connection failed, returns what a request the user made
+    /// shows in place of the connection error: the service's state during an
+    /// outage, or the error itself after a first drop. A background read shows
+    /// nothing then, since the progress row says what the service is doing.
+    /// `None` for any other error, which the caller shows as it is.
+    pub(super) async fn away(&mut self, error: &TuiError) -> Option<String> {
+        if !self.connection_failed(error).await {
+            return None;
+        }
+        Some(match &self.link.outage {
+            Some(outage) => outage.view.away(&outage.error),
+            None => error.to_string(),
+        })
+    }
+
+    /// What a request the user made shows when it failed: [`away`](Self::away)
+    /// when the connection failed, or else the error.
+    pub(super) async fn said(&mut self, error: &TuiError) -> String {
+        match self.away(error).await {
+            Some(away) => away,
+            None => error.to_string(),
         }
     }
 

@@ -620,11 +620,14 @@ async fn view(
 }
 
 /// A reply, the daemon's refusal as its sentence, or `None` when the
-/// connection failed or the daemon took too long.
+/// connection failed or the daemon took too long. A daemon that drains to
+/// stop, as for an update, is going away like a lost connection.
 async fn reply(client: &mut Client, action: ClientAction) -> Result<ServerResult, Option<String>> {
     match tokio::time::timeout(REPLY_TIMEOUT, client.request(action)).await {
         Ok(Ok(result)) => Ok(result),
-        Ok(Err(RuntimeError::Remote(error))) => Err(Some(refusal(&error))),
+        Ok(Err(RuntimeError::Remote(error))) if !is_shutdown_refusal(&error) => {
+            Err(Some(refusal(&error)))
+        }
         Ok(Err(_)) | Err(_) => Err(None),
     }
 }
