@@ -154,6 +154,8 @@ These flags open a chat or set it up, in the terminal and with `--print`. All bu
 | `-nbt`, `--no-builtin-tools` | Turn the built-in tools off and keep agent, Git, MCP, browser and extension tools |
 | `--no-mcp` | Start no MCP servers and offer none of their tools |
 
+`load_skill` stays on while `read` or `bash` does, so `--tools read` offers it too, unless `--exclude-tools` names it. A sub-agent, and a chat that can start sub-agents, always keeps the agent tools that carry messages between them, whatever the tool flags or `tools.exclude` say.
+
 A prompt after `-c`, `-r`, `--session` or `--fork` is sent to that chat once it opens: `quip -c 'Run the tests again'`. An unknown option, a flag's invalid value, an unknown model or a chat that cannot be found is reported on stderr, and the command exits 1 before the terminal changes. Two of `-c`, `-r`, `--session` and `--ephemeral` (`--no-session`) given together keep the parser's own error and exit 2.
 
 The tool flags save a selection with the chat, so its later turns, goals and sub-agents keep it, and sub-agents cannot widen it. Opening a chat without tool flags keeps its saved selection and says so; `quip session tools ID` shows it, replaces it or, with `--reset`, clears it. `[tools]` in `settings.toml` narrows every chat: `tools.default` sets the built-in tools each root chat starts from and `tools.exclude` turns tools off everywhere. A change to either reaches running chats at their next tool call, without a restart. A tool selection never widens the agent permissions. [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
