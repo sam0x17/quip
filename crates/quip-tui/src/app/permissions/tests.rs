@@ -167,9 +167,8 @@ fn the_selector_follows_the_thinking_selector_rows() {
     assert_eq!(rows.len(), thinking.len());
     let thinking_text = text(&thinking);
     assert_eq!(thinking_text[1], " Thinking Level");
-    // The thinking selector's hint also names Ctrl+S, which saves the level
-    // as the default.
-    for index in [0, 3, 4, rows.len() - 2] {
+    let last = rows.len() - 1;
+    for index in [0, 3, 4, last - 1] {
         assert_eq!(text(&rows)[index], thinking_text[index], "row {index}");
     }
     // Rows, then the selected and an unselected item, styled alike.
@@ -177,13 +176,24 @@ fn the_selector_follows_the_thinking_selector_rows() {
         let spans: Vec<_> = line.spans.iter().map(|span| span.style).collect();
         (line.style, spans)
     };
-    for index in [0, 1, 2, 3, 4, rows.len() - 2] {
+    for index in [0, 1, 2, 3, 4, last - 1] {
         assert_eq!(
             styles(&rows[index]),
             styles(&thinking[index]),
             "row {index}"
         );
     }
+    // The last row is each selector's hint. The thinking selector's is
+    // Pi's, which also names Ctrl+S to save the level as the default, in
+    // Pi's dim color; this one keeps its own hint, whose text is checked
+    // above, in the muted color of both selectors' context row.
+    assert!(
+        thinking_text[last].contains("to set as default"),
+        "{}",
+        thinking_text[last]
+    );
+    assert_eq!(styles(&rows[last]), styles(&rows[2]));
+    assert_eq!(styles(&rows[last]), styles(&thinking[2]));
     let item = |rows: &[Line<'static>], selected: bool| {
         rows[5..rows.len() - 2]
             .iter()
