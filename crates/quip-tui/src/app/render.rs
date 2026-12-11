@@ -9,8 +9,7 @@ use crate::{
     agents,
     goal::status_label,
     palette::{editor_border, logo, role},
-    theme::registry::Registry,
-    transcript::{safe_text, text_lines, wrap_preview},
+    transcript::{safe_text, wrap_preview},
 };
 use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
@@ -345,8 +344,8 @@ impl App {
             self.logo_frame,
             &self.resources,
             &self.extension_issues,
-            self.theme.registry(),
         );
+        lines.extend(super::theme_conflicts::rows(self.theme.registry(), width));
         let offset = lines.len();
         lines.extend_from_slice(self.transcript.rows(width));
         let mut prompts: Vec<usize> = self
@@ -1068,7 +1067,6 @@ fn header(
     frame: usize,
     resources: &ResourceInventory,
     extension_issues: &[String],
-    themes: &Registry,
 ) -> Vec<Line<'static>> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
@@ -1194,67 +1192,7 @@ fn header(
             .map(|line| pad_line(line, role("dim"))),
     );
     lines.push(Line::raw(""));
-    lines.extend(theme_conflicts(themes, width));
     lines
-}
-
-/// Pi's `[Theme conflicts]` section, which follows the header whether or not it is expanded,
-/// as Pi shows diagnostics even when startup is quiet. Its lines are Pi's `formatDiagnostics`:
-/// each name that several files define, with the winning file under its source label, then each
-/// theme path that loaded nothing, with why. A blank line follows it.
-fn theme_conflicts(themes: &Registry, width: u16) -> Vec<Line<'static>> {
-    if !themes.has_diagnostics() {
-        return Vec::new();
-    }
-    let (warning, dim) = (role("warning"), role("dim"));
-    let path = |path: &Path| short_path(&path.to_string_lossy());
-    let mut lines = text_lines(&[Span::styled("[Theme conflicts]", warning)], width);
-    let mut add = |spans: &[Span<'_>]| lines.extend(text_lines(spans, width));
-    // Pi nests the mark's color in the line's `dim`; closing it resets the foreground, so the
-    // rest of the line takes the terminal's default color.
-    let marked = |mark: &'static str, color: &str, rest: String| {
-        let (mark_style, rest_style) = nested(dim, role(color));
-        [
-            Span::styled("    ", dim),
-            Span::styled(mark, mark_style),
-            Span::styled(rest, rest_style),
-        ]
-    };
-    for collision in themes.collisions() {
-        add(&[Span::styled(
-            format!("  \"{}\" collision:", collision.name),
-            warning,
-        )]);
-        add(&marked(
-            "✓",
-            "success",
-            format!(" {} {}", collision.winner_label, path(&collision.winner)),
-        ));
-        for loser in &collision.losers {
-            add(&marked(
-                "✗",
-                "warning",
-                format!(" {} (skipped)", path(loser)),
-            ));
-        }
-    }
-    for item in themes.warnings() {
-        add(&[Span::styled(format!("  {}", path(&item.path)), warning)]);
-        add(&[Span::styled(format!("    {}", item.message), warning)]);
-    }
-    lines.push(Line::raw(""));
-    lines
-}
-
-/// The styles of Pi's `theme.fg(outer, … + theme.fg(inner, mark) + rest)`: the mark takes the
-/// inner color over the outer style, and the inner close (`39m`, with `22m` for a faint token)
-/// leaves `rest` in the default color, faint only if the outer token is and the inner is not.
-fn nested(outer: Style, inner: Style) -> (Style, Style) {
-    let mut modifiers = outer.add_modifier;
-    if inner.add_modifier.contains(Modifier::DIM) {
-        modifiers.remove(Modifier::DIM);
-    }
-    (outer.patch(inner), Style::new().add_modifier(modifiers))
 }
 
 fn wide_logo(width: u16, expanded: bool) -> bool {
@@ -1400,17 +1338,10 @@ mod header_tests {
     fn expanded_header_lists_extension_issues() {
         let issues = ["Extension broken: extension could not start: NotFound".to_owned()];
         let rows = |expanded| -> Vec<String> {
-            header(
-                100,
-                expanded,
-                0,
-                &ResourceInventory::default(),
-                &issues,
-                &Registry::default(),
-            )
-            .iter()
-            .map(|line| line.to_string().trim().to_owned())
-            .collect()
+            header(100, expanded, 0, &ResourceInventory::default(), &issues)
+                .iter()
+                .map(|line| line.to_string().trim().to_owned())
+                .collect()
         };
         let expanded = rows(true);
         let label = expanded
@@ -1418,137 +1349,8 @@ mod header_tests {
             .position(|row| row == "[Extension issues]")
             .expect("extension issues section");
         assert_eq!(expanded[label + 1], issues[0]);
-        let lines = header(
-            100,
-            true,
-            0,
-            &ResourceInventory::default(),
-            &issues,
-            &Registry::default(),
-        );
+        let lines = header(100, true, 0, &ResourceInventory::default(), &issues);
         assert_eq!(lines[label].style, role("warning"));
         assert!(!rows(false).iter().any(|row| row.contains("Extension")));
-    }
-
-    #[test]
-    fn theme_conflicts_follow_the_header_collapsed_and_expanded() {
-        use crate::theme::{
-            BUILTINS,
-            registry::{self, Sources},
-        };
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("themes");
-        std::fs::create_dir_all(&dir).unwrap();
-        let theme = |name: &str| {
-            let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
-            document["name"] = name.into();
-            document.to_string()
-        };
-        // Theme names are drawn without the terminal sequences they may hold.
-        let name = "e\u{1b}]52;c;aGk=\u{7}vil";
-        let winner = dir.join("a.json");
-        let loser = root.path().join("flag.json");
-        let broken = dir.join("broken.json");
-        std::fs::write(&winner, theme(name)).unwrap();
-        std::fs::write(&loser, theme(name)).unwrap();
-        std::fs::write(&broken, "{").unwrap();
-        let themes = registry::build(&Sources {
-            config: root.path(),
-            pi_agent_dir: None,
-            home: None,
-            cwd: root.path(),
-            settings: &[],
-            cli: std::slice::from_ref(&loser),
-            no_themes: false,
-        });
-        let issues = ["Extension broken: extension could not start".to_owned()];
-        let lines = |expanded| {
-            header(
-                200,
-                expanded,
-                0,
-                &ResourceInventory::default(),
-                &issues,
-                &themes,
-            )
-        };
-        for expanded in [false, true] {
-            let lines = lines(expanded);
-            let rows: Vec<String> = lines.iter().map(Line::to_string).collect();
-            assert!(rows.iter().all(|row| !row.contains('\u{1b}')), "{rows:?}");
-            let intro = rows
-                .iter()
-                .position(|row| row.contains("Quip can explain"))
-                .unwrap();
-            let section = &rows[intro + 1..];
-            assert_eq!(
-                section[..5],
-                [
-                    String::new(),
-                    "[Theme conflicts]".into(),
-                    "  \"evil\" collision:".into(),
-                    format!("    ✓ auto (user) {}", winner.display()),
-                    format!("    ✗ {} (skipped)", loser.display()),
-                ]
-            );
-            assert_eq!(section[5], format!("  {}", broken.display()));
-            assert!(
-                section[6]
-                    .starts_with(&format!("    Failed to parse theme {}: ", broken.display())),
-                "{}",
-                section[6]
-            );
-            assert_eq!(section[7..], [String::new()]);
-            assert_eq!(
-                rows.iter().any(|row| row == "[Extension issues]"),
-                expanded,
-                "{rows:?}"
-            );
-            let heading = &lines[intro + 2];
-            assert_eq!(heading.spans[0].style, role("warning"));
-            let (mark, rest) = nested(role("dim"), role("success"));
-            let styles: Vec<_> = lines[intro + 4]
-                .spans
-                .iter()
-                .map(|span| span.style)
-                .collect();
-            assert_eq!(styles, [role("dim"), mark, rest]);
-            assert_eq!(lines[intro + 7].spans[0].style, role("warning"));
-        }
-        // Without diagnostics, nothing follows the header.
-        let rows = header(
-            200,
-            false,
-            0,
-            &ResourceInventory::default(),
-            &[],
-            &Registry::default(),
-        );
-        assert_eq!(rows.last().map(Line::to_string), Some(String::new()));
-        assert!(
-            rows[rows.len() - 2]
-                .to_string()
-                .contains("Quip can explain")
-        );
-    }
-
-    #[test]
-    fn a_nested_mark_resets_the_rest_of_the_line_to_the_default_color() {
-        use ratatui::style::Color;
-        let dim = Style::new()
-            .fg(Color::Indexed(8))
-            .add_modifier(Modifier::DIM);
-        let plain = Style::new().fg(Color::Indexed(2));
-        assert_eq!(
-            nested(dim, plain),
-            (
-                Style::new()
-                    .fg(Color::Indexed(2))
-                    .add_modifier(Modifier::DIM),
-                Style::new().add_modifier(Modifier::DIM)
-            )
-        );
-        let faint = plain.add_modifier(Modifier::DIM);
-        assert_eq!(nested(dim, faint).1, Style::new());
     }
 }

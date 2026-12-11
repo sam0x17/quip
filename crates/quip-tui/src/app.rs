@@ -16,6 +16,7 @@ mod selection;
 mod service;
 mod settings;
 mod shell;
+mod theme_conflicts;
 mod transfer;
 mod tree;
 

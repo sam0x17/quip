@@ -68,7 +68,6 @@ pub(crate) struct Registered {
 pub(crate) struct Collision {
     pub name: String,
     pub winner: PathBuf,
-    pub winner_label: &'static str,
     pub losers: Vec<PathBuf>,
 }
 
@@ -77,6 +76,31 @@ pub(crate) struct Collision {
 pub(crate) struct Warning {
     pub path: PathBuf,
     pub message: String,
+}
+
+/// A loaded theme file and Pi's label for where it came from, in the shape of mcp MR11's
+/// `ClientSource`. As in Pi, it labels each diagnostic path at or under it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ThemeSource<'a> {
+    pub path: &'a Path,
+    pub label: &'static str,
+}
+
+/// One of Pi's theme diagnostics (`ResourceDiagnostic`), in the shape of mcp MR11's: a path
+/// that loaded nothing, with why, or a name collision with its winner and one skipped file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ThemeDiagnostic<'a> {
+    pub path: &'a Path,
+    pub message: String,
+    pub collision: Option<ThemeCollision<'a>>,
+}
+
+/// The files of a name collision, as Pi's `ResourceCollision` names them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ThemeCollision<'a> {
+    pub name: &'a str,
+    pub winner_path: &'a Path,
+    pub loser_path: &'a Path,
 }
 
 /// A `.json` file in a theme directory, which Pi loads by its file name.
@@ -176,11 +200,13 @@ impl Registry {
     }
 
     /// Names defined by more than one file, in the order the first collision of each was found.
+    #[cfg(test)]
     pub(crate) fn collisions(&self) -> &[Collision] {
         &self.collisions
     }
 
     /// Theme paths that loaded nothing, in load order.
+    #[cfg(test)]
     pub(crate) fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
@@ -188,6 +214,38 @@ impl Registry {
     /// Whether Pi would show a `[Theme conflicts]` section.
     pub(crate) fn has_diagnostics(&self) -> bool {
         !self.collisions.is_empty() || !self.warnings.is_empty()
+    }
+
+    /// Every loaded theme file with its label, as Pi adds each loaded theme to the sources
+    /// that label its listing's diagnostics.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = ThemeSource<'_>> {
+        self.themes.iter().map(|entry| ThemeSource {
+            path: &entry.path,
+            label: entry.label,
+        })
+    }
+
+    /// Pi's theme diagnostics: each path that loaded nothing, in load order, then a collision
+    /// for each file that a name's first file kept from loading, grouped by name in the order
+    /// Pi lists them.
+    pub(crate) fn diagnostics(&self) -> Vec<ThemeDiagnostic<'_>> {
+        let warnings = self.warnings.iter().map(|warning| ThemeDiagnostic {
+            path: &warning.path,
+            message: warning.message.clone(),
+            collision: None,
+        });
+        let collisions = self.collisions.iter().flat_map(|collision| {
+            collision.losers.iter().map(move |loser| ThemeDiagnostic {
+                path: loser,
+                message: format!("name \"{}\" collision", collision.name),
+                collision: Some(ThemeCollision {
+                    name: &collision.name,
+                    winner_path: &collision.winner,
+                    loser_path: loser,
+                }),
+            })
+        });
+        warnings.chain(collisions).collect()
     }
 }
 
@@ -433,7 +491,6 @@ pub(crate) fn build(sources: &Sources) -> Registry {
             None => collisions.push(Collision {
                 name: theme.name,
                 winner: winner.path.clone(),
-                winner_label: winner.label,
                 losers: vec![path],
             }),
         }
@@ -581,6 +638,14 @@ mod tests {
         }
     }
 
+    /// The label of the theme loaded from `path`.
+    fn label<'a>(registry: &'a Registry, path: &Path) -> Option<&'a str> {
+        registry
+            .sources()
+            .find(|source| source.path == path)
+            .map(|source| source.label)
+    }
+
     fn source(registry: &Registry, name: &str) -> Option<PathBuf> {
         registry
             .themes()
@@ -613,24 +678,24 @@ mod tests {
             [
                 Collision {
                     name: "one".into(),
-                    winner: settings,
-                    winner_label: "user",
+                    winner: settings.clone(),
                     losers: vec![config],
                 },
                 Collision {
                     name: "two".into(),
-                    winner: config_two,
-                    winner_label: "auto (user)",
+                    winner: config_two.clone(),
                     losers: vec![pi],
                 },
                 Collision {
                     name: "three".into(),
-                    winner: pi_three,
-                    winner_label: "auto (user)",
+                    winner: pi_three.clone(),
                     losers: vec![cli],
                 },
             ]
         );
+        assert_eq!(label(&registry, &settings), Some("user"));
+        assert_eq!(label(&registry, &config_two), Some("auto (user)"));
+        assert_eq!(label(&registry, &pi_three), Some("auto (user)"));
         assert!(registry.warnings().is_empty());
     }
 
@@ -695,11 +760,23 @@ mod tests {
             registry.collisions(),
             [Collision {
                 name: "solarized".into(),
-                winner: first,
-                winner_label: "auto (user)",
-                losers: vec![second, third],
+                winner: first.clone(),
+                losers: vec![second.clone(), third.clone()],
             }]
         );
+        assert_eq!(label(&registry, &first), Some("auto (user)"));
+        // Pi's diagnostics carry one collision for each skipped file.
+        let diagnostics = registry.diagnostics();
+        let collision = |loser| ThemeDiagnostic {
+            path: loser,
+            message: "name \"solarized\" collision".into(),
+            collision: Some(ThemeCollision {
+                name: "solarized",
+                winner_path: &first,
+                loser_path: loser,
+            }),
+        };
+        assert_eq!(diagnostics, [collision(&second), collision(&third)]);
         assert!(source(&registry, "other").is_some());
     }
 
@@ -812,7 +889,8 @@ mod tests {
         fixture.write("pi/themes/z.json", &theme("solo-pi"));
         fixture.no_themes = true;
         let registry = fixture.build();
-        assert_eq!(registry.collisions()[0].winner_label, "path (temp)");
+        let winner = registry.collisions()[0].winner.clone();
+        assert_eq!(label(&registry, &winner), Some("path (temp)"));
         assert_eq!(
             source(&registry, "solo-pi"),
             Some(fixture.path("pi/themes/z.json"))
