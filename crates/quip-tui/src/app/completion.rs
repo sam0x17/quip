@@ -73,7 +73,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "delete",
         "Delete (archive) the current chat after a y/N confirmation",
     ),
-    ("appearance", "Change transcript display preferences"),
+    (
+        "appearance",
+        "Change the theme and transcript display preferences",
+    ),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "List, message and control coordinated agents"),
     (
