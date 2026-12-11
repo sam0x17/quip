@@ -740,7 +740,7 @@ that are already open stay open. A `[tools]` table with a key this build does
 not know, or with a list it refuses, holds turns the same way, named as
 `tools.default is invalid` or `tools.allow is unknown`, and the table last in
 force stays so meanwhile. These messages name keys or a line number, never a
-value.
+value, and a quoted key with spaces or control characters appears as `<key>`.
 
 #### Goals that need a permission
 
