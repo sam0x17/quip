@@ -5,8 +5,15 @@
 //! - **Command line.** Exactly the transport's flag set (CT §5.2), or exit
 //!   97 with "unexpected invocation".
 //! - **Environment.** No variable the transport removes, `CLAUDE_CODE_TMPDIR`
-//!   the step's `cc-tmp`, and every overlay variable also in the process
-//!   environment with the same value, or exit 98 naming the variable only.
+//!   an empty, owner-only directory of this user's outside the step
+//!   directory, and every overlay variable also in the process environment
+//!   with the same value, or exit 98 naming the variable only.
+//! - **Socket.** As Claude Code 2.1.341 does, it binds a Unix socket at
+//!   `$XDG_RUNTIME_DIR/cc-socks/<pid>.sock` when that is set, else at
+//!   `$CLAUDE_CODE_TMPDIR/cc-socks/<pid>.sock`, when the path fits
+//!   `sun_path`, and otherwise in a shared per-user directory, here
+//!   `$FAKE_CLAUDE_SHARED_SOCKS` when set. It removes the socket when it
+//!   exits normally; a killed fake leaves it, as Claude Code does.
 //! - **Files.** An owner-only step directory and files, an empty working
 //!   directory, and a session whose lines form one chain, whose file stem is
 //!   its session id and whose line before the last is the
@@ -14,8 +21,9 @@
 //! - **Record.** One JSON line per run, appended to `$FAKE_CLAUDE_LOG`, or
 //!   to `$CLAUDE_CONFIG_DIR/fake-claude.jsonl` when only that is set (a
 //!   calibration step passes no other variable): the arguments, the
-//!   environment's names (never a value), the working directory, its process
-//!   and group ids and those of its grandchild.
+//!   environment's names (never a value), the working directory, its
+//!   `CLAUDE_CODE_TMPDIR` and socket, its process and group ids and those of
+//!   its grandchild.
 //! - **Protocol.** Answers `initialize`, prints `system/init`, reads the user
 //!   message, then makes one request to `$ANTHROPIC_BASE_URL/v1/messages`
 //!   (loopback only, or exit 96) built from the session and the stdin
@@ -45,10 +53,13 @@ use std::{
     env,
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpStream,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        net::UnixListener,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio, exit},
-    sync::mpsc,
+    sync::{OnceLock, mpsc},
     thread,
     time::Duration,
 };
@@ -73,6 +84,11 @@ const REMOVED: &[&str] = &[
     "CLAUDE_CODE_SIMPLE",
 ];
 const REMOVED_PREFIXES: &[&str] = &["CLAUDE_CODE_CHILD_", "CLAUDE_CODE_RETRY_WATCHDOG"];
+/// The longest Unix socket path, less its NUL.
+const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+/// The socket this run bound, and its listener, kept open until exit.
+static SOCKET: OnceLock<(PathBuf, UnixListener)> = OnceLock::new();
 
 /// What the command line named.
 struct Invocation {
@@ -90,6 +106,37 @@ fn fail(code: i32, message: &str) -> ! {
     exit(code)
 }
 
+/// Exits as Claude Code does when it ends normally, removing its socket.
+fn finish(code: i32) -> ! {
+    if let Some((path, _)) = SOCKET.get() {
+        let _ = std::fs::remove_file(path);
+    }
+    exit(code)
+}
+
+/// Binds the messaging socket where Claude Code 2.1.341 would: under
+/// `XDG_RUNTIME_DIR`, or `CLAUDE_CODE_TMPDIR` without it, when the path
+/// fits, else in the shared directory.
+fn bind_socket() {
+    let pid = std::process::id();
+    let own = env::var_os("XDG_RUNTIME_DIR")
+        .or_else(|| env::var_os("CLAUDE_CODE_TMPDIR"))
+        .map(|tmp| PathBuf::from(tmp).join("cc-socks"))
+        .filter(|dir| dir.join(format!("{pid}.sock")).as_os_str().len() <= MAX_SOCKET_PATH);
+    let Some(dir) = own.or_else(|| env::var_os("FAKE_CLAUDE_SHARED_SOCKS").map(PathBuf::from))
+    else {
+        return;
+    };
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    let path = dir.join(format!("{pid}.sock"));
+    match UnixListener::bind(&path) {
+        Ok(listener) => {
+            let _ = SOCKET.set((path, listener));
+        }
+        Err(_) => fail(95, "fake claude: the socket could not be bound"),
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args_os()
         .skip(1)
@@ -105,6 +152,7 @@ fn main() {
     }
     let session = check_files(&invocation)
         .unwrap_or_else(|why| fail(99, &format!("unexpected files: {why}")));
+    bind_socket();
     let scenario = env::var("FAKE_CLAUDE_SCENARIO").unwrap_or_else(|_| "text".into());
     let grandchild = (env::var("FAKE_CLAUDE_GRANDCHILD").as_deref() == Ok("1")).then(|| {
         Command::new("sleep")
@@ -253,9 +301,14 @@ fn check_environment(invocation: &Invocation) -> Result<(), String> {
             return Err(name.into_owned());
         }
     }
-    let tmp = env::var_os("CLAUDE_CODE_TMPDIR").ok_or("CLAUDE_CODE_TMPDIR")?;
-    let cc_tmp = invocation.step.join("cc-tmp");
-    if Path::new(&tmp) != cc_tmp || mode(&cc_tmp) != Some(0o700) {
+    let tmp = PathBuf::from(env::var_os("CLAUDE_CODE_TMPDIR").ok_or("CLAUDE_CODE_TMPDIR")?);
+    let private = std::fs::symlink_metadata(&tmp).is_ok_and(|metadata| {
+        metadata.file_type().is_dir()
+            && metadata.mode() & 0o777 == 0o700
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+    });
+    let empty = std::fs::read_dir(&tmp).is_ok_and(|mut entries| entries.next().is_none());
+    if !tmp.is_absolute() || !private || !empty || tmp.starts_with(&invocation.step) {
         return Err("CLAUDE_CODE_TMPDIR".into());
     }
     let overlay: Value = std::fs::read(&invocation.overlay)
@@ -347,6 +400,8 @@ fn record(invocation: &Invocation, scenario: &str, grandchild: Option<u32>) {
         "args": invocation.args,
         "env": names,
         "cwd": env::current_dir().ok(),
+        "tmpdir": env::var_os("CLAUDE_CODE_TMPDIR").map(PathBuf::from),
+        "socket": SOCKET.get().map(|(path, _)| path),
         "pid": pid,
         "pgid": group,
         "scenario": scenario,
@@ -407,7 +462,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
                 "response": {"commands": [], "models": [], "output_style": "default"}}}),
             );
         }
-        Event::StdinClosed => exit(0),
+        Event::StdinClosed => finish(0),
         _ => fail(94, "fake claude: expected initialize"),
     }
     emit(
@@ -420,7 +475,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
         match next() {
             Event::Stdin(frame) if frame["type"] == "user" => break frame,
             Event::Stdin(_) => {}
-            _ => exit(0),
+            _ => finish(0),
         }
     };
 
@@ -485,7 +540,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
             stdin_open = false;
         }
     }
-    exit(0)
+    finish(0)
 }
 
 /// The request: the session's messages up to the resume point, then the

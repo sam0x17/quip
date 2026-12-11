@@ -21,7 +21,7 @@ use quip_models::wire::claude_session::{
 };
 use serde_json::{Value, json};
 use std::{
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -36,9 +36,11 @@ const MODEL: &str = "claude-opus-5-5";
 const SYSTEM: &str = "You are Quip, a coding agent.";
 
 /// One test's layout: Quip's state, a `bin/claude` symlink to the fake, a
-/// `HOME`, the fake's record and `FakeAnthropic`.
+/// `HOME`, the fake's record and `FakeAnthropic`, and a scratch root of its
+/// own, short and in `/tmp`, for the steps' `CLAUDE_CODE_TMPDIR`.
 struct Rig {
     dir: tempfile::TempDir,
+    scratch: tempfile::TempDir,
     host: ClaudeSessionHost,
     fake: FakeAnthropic,
     key: Sentinel,
@@ -47,19 +49,27 @@ struct Rig {
 impl Rig {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["bin", "home", "user-config", "state"] {
+        for sub in ["bin", "home", "user-config", "state", "shared-socks", "xdg"] {
             std::fs::create_dir(dir.path().join(sub)).unwrap();
         }
+        let scratch = tempfile::Builder::new()
+            .prefix("qcs")
+            .tempdir_in("/tmp")
+            .unwrap();
         std::os::unix::fs::symlink(
             env!("CARGO_BIN_EXE_quip-fake-claude"),
             dir.path().join("bin/claude"),
         )
         .unwrap();
-        let (host, report) =
-            ClaudeSessionHost::open(dir.path().join("state/claude-session")).unwrap();
+        let (host, report) = ClaudeSessionHost::open_with_scratch(
+            dir.path().join("state/claude-session"),
+            std::fs::canonicalize(scratch.path()).unwrap().join("root"),
+        )
+        .unwrap();
         assert_eq!(report, SweepReport::default());
         Self {
             dir,
+            scratch,
             host,
             fake: FakeAnthropic::start().await,
             key: Sentinel::new(),
@@ -68,6 +78,30 @@ impl Rig {
 
     fn root(&self) -> PathBuf {
         self.dir.path().join("state/claude-session")
+    }
+
+    fn scratch_root(&self) -> PathBuf {
+        std::fs::canonicalize(self.scratch.path())
+            .unwrap()
+            .join("root")
+    }
+
+    /// Where the fake binds its socket when `CLAUDE_CODE_TMPDIR` is too long
+    /// for it, as Claude Code binds it in `/tmp/cc-socks-<uid>`.
+    fn shared_socks(&self) -> PathBuf {
+        self.dir.path().join("shared-socks")
+    }
+
+    /// The snapshot's `XDG_RUNTIME_DIR`, as a Linux session has one, where
+    /// the fake binds its socket unless the step points it elsewhere.
+    fn session_runtime(&self) -> PathBuf {
+        self.dir.path().join("xdg")
+    }
+
+    /// Opens another host on this rig's state and scratch, as a daemon
+    /// starting would.
+    fn reopen(&self) -> (ClaudeSessionHost, SweepReport) {
+        ClaudeSessionHost::open_with_scratch(self.root(), self.scratch_root()).unwrap()
     }
 
     fn log(&self) -> PathBuf {
@@ -90,6 +124,14 @@ impl Rig {
             ("ANTHROPIC_API_KEY", self.key.as_str().to_owned()),
             ("FAKE_CLAUDE_SCENARIO", scenario.into()),
             ("FAKE_CLAUDE_LOG", self.log().display().to_string()),
+            (
+                "FAKE_CLAUDE_SHARED_SOCKS",
+                self.shared_socks().display().to_string(),
+            ),
+            (
+                "XDG_RUNTIME_DIR",
+                self.session_runtime().display().to_string(),
+            ),
             ("CLAUDECODE", "1".into()),
             ("CLAUDE_CODE_ENTRYPOINT", "cli".into()),
             ("CLAUDE_CODE_SESSION_ID", "outer".into()),
@@ -168,15 +210,26 @@ impl Rig {
         Self::records_at(&self.log())
     }
 
-    /// The instance directory holds nothing.
+    /// The instance directory and its scratch hold nothing, and no socket
+    /// went to the shared directory.
     async fn no_steps_left(&self) {
+        let empty = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true)
+        };
         until("the step directory is removed", || {
-            std::fs::read_dir(self.host.instance_dir())
-                .unwrap()
-                .next()
-                .is_none()
+            empty(self.host.instance_dir()) && empty(self.host.instance_scratch())
         })
         .await;
+        assert!(
+            empty(&self.shared_socks()),
+            "a socket in the shared directory"
+        );
+        assert!(
+            empty(&self.session_runtime()),
+            "a socket in the session's runtime directory"
+        );
     }
 }
 
@@ -386,15 +439,17 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
         .launch_with(&snapshot, Profile::UserConfig, &session, Limits::default())
         .await;
     let step = process.step().to_owned();
+    let cc_tmp = process.cc_tmp();
     begin(&mut process).await;
 
     // While it runs: the layout, owner-only.
     assert_eq!(step.parent().unwrap(), rig.host.instance_dir());
+    assert_eq!(cc_tmp.parent().unwrap(), rig.host.instance_scratch());
     let session_file = step.join("s").join(&session.file_name);
     for (path, expected) in [
         (step.clone(), 0o700),
         (step.join("s"), 0o700),
-        (step.join("cc-tmp"), 0o700),
+        (cc_tmp.clone(), 0o700),
         (session_file.clone(), 0o600),
         (step.join("system.txt"), 0o600),
         (step.join("overlay.json"), 0o600),
@@ -416,6 +471,17 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
     assert_eq!(overlay["cleanupPeriodDays"], 30);
     // The credential is in no step file.
     rig.key.assert_absent_in_dir(&step);
+    // Claude Code's socket is in the step's scratch, not the shared
+    // directory.
+    let socket = cc_tmp.join(format!("cc-socks/{}.sock", process.pid()));
+    assert!(
+        std::fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    assert_eq!(std::fs::read_dir(rig.shared_socks()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(rig.session_runtime()).unwrap().count(), 0);
 
     let result = until_frame(&mut process, |frame| frame["type"] == "result").await;
     assert_eq!(result["result"], "Nine at night.");
@@ -428,6 +494,7 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
     assert!(peak > 256 * 1024, "{peak} bytes");
     drop(exit);
     assert!(!step.exists());
+    assert!(!cc_tmp.exists());
     rig.no_steps_left().await;
     // A child the step left behind went with its group.
     let grandchild = rig.records()[0]["grandchild"].as_u64().unwrap() as u32;
@@ -437,6 +504,8 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
     let records = rig.records();
     assert_eq!(records.len(), 1);
     let record = &records[0];
+    assert_eq!(Path::new(record["tmpdir"].as_str().unwrap()), cc_tmp);
+    assert_eq!(Path::new(record["socket"].as_str().unwrap()), socket);
     let expected = args(&StepArgs {
         session_file: &session_file,
         resume_at: session.entry_uuids[1],
@@ -474,7 +543,7 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
         .filter(|name| !is_removed(name))
         .map(|name| name.to_str().unwrap().to_owned())
         .chain(
-            control_variables(&controls(), &step.join("cc-tmp"))
+            control_variables(&controls(), &cc_tmp)
                 .into_iter()
                 .map(|(name, _)| name.to_owned()),
         )
@@ -531,7 +600,7 @@ async fn each_profile_gets_its_own_config_dir_and_environment() {
         let mut process = rig
             .launch_with(&snapshot, profile.clone(), &session, Limits::default())
             .await;
-        let cc_tmp = process.step().join("cc-tmp");
+        let cc_tmp = process.cc_tmp();
         begin(&mut process).await;
         until_frame(&mut process, |frame| frame["type"] == "result").await;
         process.close_stdin();
@@ -634,6 +703,7 @@ async fn a_failed_step_leaves_its_status_and_no_directory() {
     let rig = Rig::new().await;
     let mut process = rig.launch("crash_before_init", Limits::default()).await;
     let step = process.step().to_owned();
+    let cc_tmp = process.cc_tmp();
     assert_eq!(next(&mut process).await, None);
     let exit = process.finish().await;
     assert_eq!(exit.status.unwrap().code(), Some(1));
@@ -645,7 +715,9 @@ async fn a_failed_step_leaves_its_status_and_no_directory() {
     );
     drop(exit);
     assert!(!step.exists());
+    assert!(!cc_tmp.exists(), "with the socket the crash left");
     assert!(rig.fake.requests().is_empty());
+    rig.no_steps_left().await;
 }
 
 /// A credential `claude` prints to stderr, whole or across the cut to 512
@@ -684,6 +756,7 @@ async fn a_cancel_at_any_moment_leaves_no_process_and_no_directory() {
             .await;
         let pid = process.pid();
         let step = process.step().to_owned();
+        let cc_tmp = process.cc_tmp();
         match moment {
             "0 ms" => {}
             "30 ms" => tokio::time::sleep(Duration::from_millis(30)).await,
@@ -710,13 +783,20 @@ async fn a_cancel_at_any_moment_leaves_no_process_and_no_directory() {
             .await;
         }
         until(&format!("{moment}: the directory is gone"), || {
-            !step.exists()
+            !step.exists() && !cc_tmp.exists()
         })
         .await;
         rig.no_steps_left().await;
         assert!(rig.fake.requests().len() <= 1, "{moment}");
         if moment == "mid-stream" {
-            assert!(rig.records()[0]["grandchild"].is_u64());
+            let record = &rig.records()[0];
+            assert!(record["grandchild"].is_u64());
+            assert!(
+                record["socket"]
+                    .as_str()
+                    .is_some_and(|socket| Path::new(socket).starts_with(&cc_tmp)),
+                "the killed step's socket was in its scratch"
+            );
         }
     }
 }
@@ -827,6 +907,32 @@ fn run_entries(rig: &Rig) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// The names under the scratch root.
+fn scratch_entries(rig: &Rig) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(rig.scratch_root())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .collect()
+}
+
+/// The scratch directories of instances other than `rig.host`'s: before the
+/// sweep, the dead daemon's.
+fn others_scratch(rig: &Rig) -> Vec<String> {
+    let own = rig
+        .host
+        .instance_dir()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    scratch_entries(rig)
+        .into_iter()
+        .filter(|name| name != own)
+        .collect()
+}
+
 /// The names live hosts keep under `run/`: each instance and its lock.
 fn instances(hosts: &[&ClaudeSessionHost]) -> std::collections::BTreeSet<String> {
     hosts
@@ -852,7 +958,7 @@ async fn daemon_stand_in() {
     };
     let orders: Value = serde_json::from_str(&orders).unwrap();
     let path = |name: &str| PathBuf::from(orders[name].as_str().unwrap());
-    let (host, _) = ClaudeSessionHost::open(path("root")).unwrap();
+    let (host, _) = ClaudeSessionHost::open_with_scratch(path("root"), path("scratch")).unwrap();
     let snapshot = EnvView::from_vars(
         orders["env"]
             .as_object()
@@ -904,7 +1010,8 @@ fn start_daemon(rig: &Rig, snapshot: &EnvView, wait_for_delta: bool) -> (std::pr
             )
         })
         .collect();
-    let orders = json!({"root": rig.root(), "env": env, "wait_for_delta": wait_for_delta});
+    let orders = json!({"root": rig.root(), "scratch": rig.scratch_root(), "env": env,
+        "wait_for_delta": wait_for_delta});
     let mut daemon = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "daemon_stand_in", "--ignored", "--nocapture"])
         .env(DAEMON_ENV, orders.to_string())
@@ -943,7 +1050,8 @@ async fn a_step_outlives_a_dead_daemon_only_until_its_request_ends() {
     );
 
     assert!(has_leftovers(&rig.root()));
-    let (host, report) = ClaudeSessionHost::open(rig.root()).unwrap();
+    assert_eq!(others_scratch(&rig).len(), 1, "the dead daemon's scratch");
+    let (host, report) = rig.reopen();
     assert_eq!(
         report,
         SweepReport {
@@ -956,6 +1064,10 @@ async fn a_step_outlives_a_dead_daemon_only_until_its_request_ends() {
     );
     assert!(!has_leftovers(&rig.root()));
     assert_eq!(run_entries(&rig), instances(&[&rig.host, &host]));
+    assert!(
+        others_scratch(&rig).is_empty(),
+        "the sweep removed its scratch"
+    );
 }
 
 /// A step whose request never ends outlives its dead daemon; the next
@@ -977,7 +1089,14 @@ async fn the_start_up_sweep_kills_what_a_dead_daemon_left_running() {
     assert!(running(pid), "a held request keeps the step alive");
     assert!(running(grandchild));
 
-    let (host, report) = ClaudeSessionHost::open(rig.root()).unwrap();
+    let dead = others_scratch(&rig);
+    assert_eq!(dead.len(), 1, "the dead daemon's scratch");
+    let socket = rig
+        .scratch_root()
+        .join(&dead[0])
+        .join(format!("1/cc-socks/{pid}.sock"));
+    assert!(socket.exists(), "its step's socket is in its scratch");
+    let (host, report) = rig.reopen();
     assert_eq!(
         report,
         SweepReport {
@@ -992,6 +1111,12 @@ async fn the_start_up_sweep_kills_what_a_dead_daemon_left_running() {
     until("its grandchild too", || !running(grandchild)).await;
     assert!(members(pid).is_empty());
     assert_eq!(run_entries(&rig), instances(&[&rig.host, &host]));
+    assert!(
+        others_scratch(&rig).is_empty(),
+        "the sweep removed its scratch"
+    );
+    assert_eq!(std::fs::read_dir(rig.shared_socks()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(rig.session_runtime()).unwrap().count(), 0);
 }
 
 /// The sweep signals a recorded group only when its leader is the process
@@ -1018,7 +1143,7 @@ async fn the_sweep_never_signals_a_process_that_reused_the_id() {
         let record = json!({"version": 1, "pid": pid, "pgid": pid, "start": start});
         std::fs::write(step.join(PID_FILE), record.to_string()).unwrap();
     }
-    let (_host, report) = ClaudeSessionHost::open(rig.root()).unwrap();
+    let (_host, report) = rig.reopen();
     assert_eq!(report.instances, 3);
     assert_eq!(report.steps, 3);
     assert_eq!(report.killed, 0);
@@ -1034,6 +1159,14 @@ async fn the_sweep_never_signals_a_process_that_reused_the_id() {
 /// memory: with stdin closed mid-request, Claude Code finishes the request
 /// and exits; with the request held, it stays until killed. It prints the
 /// peak memory, and checks that the shared `/tmp/claude-<uid>` gains nothing.
+///
+/// It also checks where Claude Code binds its messaging socket: in the
+/// step's scratch, `CLAUDE_CODE_TMPDIR/cc-socks/<pid>.sock`, while the step
+/// runs, even with `XDG_RUNTIME_DIR` set (to a decoy here, as a Linux
+/// session's would be), and never as `<pid>.sock` in a shared directory,
+/// `/tmp/cc-socks*`, `$TMPDIR/cc-socks` or `/run/user/<uid>/cc-socks`,
+/// including after the held step is killed. A socket it finds there for its
+/// own step it removes before failing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_real_claude_finishes_its_request_after_stdin_closes() {
     let Some(binary) = std::env::var_os("QUIP_TEST_CLAUDE_BIN") else {
@@ -1069,6 +1202,30 @@ async fn the_real_claude_finishes_its_request_after_stdin_closes() {
         names
     };
     let shared_before = shared();
+    let uid = rustix::process::geteuid().as_raw();
+    let decoy = rig.session_runtime();
+    std::fs::set_permissions(&decoy, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut shared_socks: Vec<PathBuf> = vec![
+        "/tmp/cc-socks".into(),
+        format!("/tmp/cc-socks-{uid}").into(),
+        std::env::temp_dir().join("cc-socks"),
+        format!("/run/user/{uid}/cc-socks").into(),
+        decoy.join("cc-socks"),
+    ];
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        shared_socks.push(PathBuf::from(runtime).join("cc-socks"));
+    }
+    // Removes and returns this step's sockets in a shared directory.
+    let strays = |pid: u32| -> Vec<PathBuf> {
+        shared_socks
+            .iter()
+            .map(|dir| dir.join(format!("{pid}.sock")))
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .inspect(|path| {
+                let _ = std::fs::remove_file(path);
+            })
+            .collect()
+    };
     for held_request in [false, true] {
         rig.fake.push(if held_request {
             held()
@@ -1091,6 +1248,13 @@ async fn the_real_claude_finishes_its_request_after_stdin_closes() {
                 snapshot: &snapshot,
             })
             .unwrap();
+        let cc_tmp = step.cc_tmp();
+        // A session's runtime directory, first, as a snapshot's variable
+        // would be: the step's own value comes after it and wins.
+        command.env.insert(
+            0,
+            ("XDG_RUNTIME_DIR".into(), decoy.clone().into_os_string()),
+        );
         if cfg!(target_os = "macos") {
             let profile = format!(
                 "(version 1)(allow default)(deny network-outbound)\
@@ -1120,9 +1284,22 @@ async fn the_real_claude_finishes_its_request_after_stdin_closes() {
         process.send(user.to_string().as_bytes()).await.unwrap();
         let mut closed_at = None;
         let mut result_after_close = false;
+        let mut socket_checked = false;
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
-            if held_request && closed_at.is_none() && rig.fake.requests().len() == 1 {
+            if !socket_checked && rig.fake.requests().len() == usize::from(held_request) + 1 {
+                // The request is in flight, so Claude Code is long set up.
+                socket_checked = true;
+                let stray = strays(pid);
+                assert!(stray.is_empty(), "the socket went to {stray:?}");
+                let socket = cc_tmp.join(format!("cc-socks/{pid}.sock"));
+                assert!(
+                    std::fs::symlink_metadata(&socket)
+                        .is_ok_and(|metadata| metadata.file_type().is_socket()),
+                    "no socket in the step's scratch"
+                );
+            }
+            if held_request && closed_at.is_none() && rig.fake.requests().len() == 2 {
                 process.close_stdin();
                 closed_at = Some(Instant::now());
             }
@@ -1169,10 +1346,14 @@ async fn the_real_claude_finishes_its_request_after_stdin_closes() {
             }
         }
         let closed_at = closed_at.expect("the request started");
+        assert!(socket_checked, "the socket was looked for");
         if held_request {
             assert!(running(pid), "a held request keeps claude alive after EOF");
             drop(process);
             until("the group is gone", || members(pid).is_empty()).await;
+            until("the scratch is gone", || !cc_tmp.exists()).await;
+            let stray = strays(pid);
+            assert!(stray.is_empty(), "the killed step left {stray:?}");
         } else {
             assert!(result_after_close, "the request finished after EOF");
             let exit = process.finish().await;

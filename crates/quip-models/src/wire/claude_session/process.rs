@@ -32,7 +32,7 @@
 
 use super::{
     command::{Audit, Controls, Overlay, Profile, StepArgs, args, control_variables, environment},
-    step::{ClaudeSessionHost, StepDir},
+    step::{ClaudeSessionHost, MAX_SOCKET_PATH, StepDir, socket_path_len},
 };
 use quip_external_config::{EnvView, claude::transport::SettingSources, scrub::Scrubber};
 use quip_external_session::claude::write::RenderedSession;
@@ -139,6 +139,11 @@ pub enum LaunchError {
     /// `claude` couldn't be started.
     #[error("claude could not be started ({0})")]
     Start(io::ErrorKind),
+    /// Claude Code's messaging socket, `<scratch>/cc-socks/<pid>.sock`, would
+    /// be this many bytes, more than [`MAX_SOCKET_PATH`], so it would bind
+    /// the socket in a shared directory instead (CT §5.1).
+    #[error("the step's scratch directory is too long for claude's socket ({0} bytes)")]
+    ScratchTooLong(usize),
 }
 
 /// Why a stdout line couldn't be read or a stdin line written. The
@@ -260,6 +265,10 @@ impl ClaudeSessionHost {
             .ok_or(LaunchError::NoResumePoint)?;
         let failed = |error: io::Error| LaunchError::StepDir(error.kind());
         let step = self.step().map_err(failed)?;
+        let socket = socket_path_len(&step.cc_tmp());
+        if socket > MAX_SOCKET_PATH {
+            return Err(LaunchError::ScratchTooLong(socket));
+        }
         let session_file = step.write_session(launch.session).map_err(failed)?;
         let system_file = step.write_system(launch.system_prompt).map_err(failed)?;
         let control = control_variables(launch.controls, &step.cc_tmp());
@@ -489,6 +498,11 @@ impl StepProcess {
     /// The step's directory.
     pub fn step(&self) -> &Path {
         self.step_dir().path()
+    }
+
+    /// The step's scratch directory, its `CLAUDE_CODE_TMPDIR`.
+    pub fn cc_tmp(&self) -> PathBuf {
+        self.step_dir().cc_tmp()
     }
 
     /// The leader's id, which is also its group's.
@@ -888,7 +902,9 @@ pub(crate) fn start_identity(_pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::claude_session::step::{STATE_DIR, testing::Layout};
     use quip_external_config::scrub::REDACTED;
+    use std::fs;
 
     #[test]
     fn this_process_has_a_stable_start_identity() {
@@ -908,7 +924,7 @@ mod tests {
 
     /// The exit of a step that printed `stderr`, the first
     /// [`STDERR_WINDOW`] bytes of a longer stream when `cut`.
-    fn exit_with_stderr(stderr: &str, cut: bool) -> (tempfile::TempDir, StepExit) {
+    fn exit_with_stderr(stderr: &str, cut: bool) -> (Layout, StepExit) {
         let (dir, step) = scratch_step();
         let exit = StepExit {
             status: None,
@@ -1025,8 +1041,8 @@ mod tests {
             ("ANTHROPIC_API_KEY", key),
             ("CLAUDE_CODE_OAUTH_TOKEN", token),
         ]);
-        let state = tempfile::tempdir().unwrap();
-        let (host, _) = ClaudeSessionHost::open(state.path().join("cs")).unwrap();
+        let layout = Layout::new();
+        let (host, _) = layout.open();
         let session = private_session(&host);
         let controls = Controls::default();
         let launch = Launch {
@@ -1078,14 +1094,73 @@ mod tests {
         assert!(shown.contains("stderr_bytes"));
     }
 
+    /// Under a long home the step directory alone is longer than a socket
+    /// path can be, but the step's `CLAUDE_CODE_TMPDIR` is in the scratch
+    /// and leaves room for Claude Code's socket. A scratch root too long for
+    /// it is refused before anything starts, and nothing is left.
+    #[test]
+    fn the_socket_fits_under_a_long_home_and_a_long_scratch_is_refused() {
+        let layout = Layout::new();
+        let home = layout
+            .state
+            .path()
+            .join("Users/firstname.lastname-in-a-directory-service");
+        let root = home.join(".local/share/quip").join(STATE_DIR);
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        let (host, _) = layout.open_at(&root);
+        let session = private_session(&host);
+        let snapshot = EnvView::from_vars([("PATH", "/usr/bin:/bin")]);
+        let controls = Controls::default();
+        let launch = Launch {
+            program: Path::new("/usr/bin/true"),
+            session: &session,
+            system_prompt: "You are Quip.",
+            model: "claude-opus-5-5",
+            controls: &controls,
+            profile: Profile::UserConfig,
+            setting_sources: SettingSources::None,
+            audit: Audit::Records,
+            cleanup_period_days: None,
+            enabled_plugins: &[],
+            snapshot: &snapshot,
+        };
+        let (step, command) = host.prepare(&launch).unwrap();
+        assert!(
+            socket_path_len(step.path()) > MAX_SOCKET_PATH,
+            "the step directory is too long for the socket"
+        );
+        assert!(socket_path_len(&step.cc_tmp()) <= MAX_SOCKET_PATH);
+        let tmp = command
+            .env
+            .iter()
+            .find(|(name, _)| name == "CLAUDE_CODE_TMPDIR")
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap();
+        assert_eq!(tmp, step.cc_tmp());
+        assert!(tmp.starts_with(host.instance_scratch()));
+        drop((step, host));
+
+        let long = fs::canonicalize(layout.scratch_parent.path())
+            .unwrap()
+            .join("x".repeat(MAX_SOCKET_PATH - 60));
+        let (host, _) = ClaudeSessionHost::open_with_scratch(&root, &long).unwrap();
+        let refused = host.prepare(&launch).unwrap_err();
+        assert!(
+            matches!(refused, LaunchError::ScratchTooLong(bytes) if bytes > MAX_SOCKET_PATH),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_dir(host.instance_dir()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(host.instance_scratch()).unwrap().count(), 0);
+    }
+
     /// `/bin/sh -c script` as a step, in a scratch step directory.
-    async fn shell(script: &str, limits: Limits) -> (tempfile::TempDir, StepProcess) {
+    async fn shell(script: &str, limits: Limits) -> (Layout, StepProcess) {
         let (dir, step) = scratch_step();
         let command = StepCommand {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
-            cwd: dir.path().to_owned(),
+            cwd: dir.state.path().to_owned(),
         };
         let process = StepProcess::spawn(command, step, limits).await.unwrap();
         (dir, process)
@@ -1212,10 +1287,10 @@ mod tests {
         assert_eq!(process.killed(), None);
     }
 
-    fn scratch_step() -> (tempfile::TempDir, StepDir) {
-        let state = tempfile::tempdir().unwrap();
-        let (host, _) = ClaudeSessionHost::open(state.path().join("cs")).unwrap();
+    fn scratch_step() -> (Layout, StepDir) {
+        let layout = Layout::new();
+        let (host, _) = layout.open();
         let step = host.step().unwrap();
-        (state, step)
+        (layout, step)
     }
 }

@@ -110,8 +110,11 @@ pub struct Controls {
 
 /// The step's control variables (CT §5.3), in a fixed order. They go both
 /// in the overlay's `env` block and in the process environment, because
-/// some may be read before settings load. `cc_tmp` is the step's
-/// `CLAUDE_CODE_TMPDIR`.
+/// some may be read before settings load. `cc_tmp` is the step's scratch
+/// directory, its `CLAUDE_CODE_TMPDIR` and its `XDG_RUNTIME_DIR`: Claude
+/// Code 2.1.341 binds its messaging socket in `$XDG_RUNTIME_DIR/cc-socks/`
+/// when that is set, ahead of `CLAUDE_CODE_TMPDIR`, so a Linux session's
+/// runtime directory would otherwise get it.
 pub fn control_variables(controls: &Controls, cc_tmp: &Path) -> Vec<(&'static str, String)> {
     let mut variables = vec![("CLAUDE_CODE_EFFORT_LEVEL", "auto".to_owned())];
     if let Some(effort) = &controls.effort {
@@ -146,6 +149,7 @@ pub fn control_variables(controls: &Controls, cc_tmp: &Path) -> Vec<(&'static st
         variables.push((name, value.to_owned()));
     }
     variables.push(("CLAUDE_CODE_TMPDIR", cc_tmp.display().to_string()));
+    variables.push(("XDG_RUNTIME_DIR", cc_tmp.display().to_string()));
     variables
 }
 
@@ -459,6 +463,7 @@ mod tests {
                 "CLAUDE_CODE_DISABLE_POLICY_SKILLS=1",
                 "CLAUDE_CODE_STARTUP_FAILURE_RESULTS=1",
                 "CLAUDE_CODE_TMPDIR=/step/cc-tmp",
+                "XDG_RUNTIME_DIR=/step/cc-tmp",
             ]
         );
         let without = control_variables(&Controls::default(), Path::new("/t"));
@@ -503,6 +508,7 @@ mod tests {
             ("CLAUDE_CODE_SIMPLE", "1"),
             ("CLAUDE_CODE_RETRY_WATCHDOG", "1"),
             ("CLAUDE_CODE_RETRY_WATCHDOG_MS", "5"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
         ])
     }
 
@@ -545,7 +551,8 @@ mod tests {
         expected.sort();
         assert_eq!(names(&env), expected);
         // The user's own config dir and credentials pass unchanged; Quip's
-        // control values win over the snapshot's.
+        // control values win over the snapshot's, the session's runtime
+        // directory included.
         assert_eq!(
             value(&env, "CLAUDE_CONFIG_DIR").unwrap(),
             "/home/u/.claude-work"
@@ -554,6 +561,10 @@ mod tests {
         assert_eq!(value(&env, "CLAUDE_CODE_MAX_RETRIES").unwrap(), "0");
         assert_eq!(
             value(&env, "CLAUDE_CODE_TMPDIR").unwrap(),
+            "/state/claude-session/run/i/step-1/cc-tmp"
+        );
+        assert_eq!(
+            value(&env, "XDG_RUNTIME_DIR").unwrap(),
             "/state/claude-session/run/i/step-1/cc-tmp"
         );
     }

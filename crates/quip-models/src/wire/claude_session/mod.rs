@@ -8,10 +8,12 @@
 //!
 //! - **Directories** ([`ClaudeSessionHost`], [`StepDir`]): an owner-only
 //!   step directory per request under `$QUIP_STATE/claude-session/run/`,
-//!   holding the session, Quip's system prompt, the settings overlay, Claude
-//!   Code's `CLAUDE_CODE_TMPDIR` and the child's `pid` record; the shared,
-//!   empty neutral working directory; the isolated profile's config dir;
-//!   and a calibration run's fresh `HOME` and config dir.
+//!   holding the session, Quip's system prompt, the settings overlay and the
+//!   child's `pid` record, and a short owner-only scratch directory under
+//!   `/tmp/quip-cs-<uid>/` for Claude Code's `CLAUDE_CODE_TMPDIR`, whose
+//!   messaging socket must fit a Unix socket path; the shared, empty
+//!   neutral working directory; the isolated profile's config dir; and a
+//!   calibration run's fresh `HOME` and config dir.
 //! - **Command** ([`args`], [`environment`], [`control_variables`],
 //!   [`Overlay`]): the fixed flag set with nothing secret or large on it,
 //!   and the environment of each profile ([`Profile`]) without the
@@ -20,8 +22,8 @@
 //!   stdout read line by line under the startup and idle watchdogs and the
 //!   size caps, the group killed with `SIGKILL` on a cancel, a watchdog or a
 //!   cap, and again before the leader is reaped; its peak memory.
-//! - **Sweep** ([`sweep()`]): at start, the children and step directories of
-//!   a daemon that ended without cleaning up.
+//! - **Sweep** ([`sweep()`]): at start, the children, step directories and
+//!   scratch directories of a daemon that ended without cleaning up.
 //!
 //! The stream-json and control protocol, the per-event SSE mapping, the
 //! tool-call return and `ModelProvider::ClaudeSession` are the second half
@@ -43,8 +45,8 @@ pub use process::{
     find_claude,
 };
 pub use step::{
-    CALIBRATION_PREFIX, CC_TMP_DIR, CONFIG_DIR, CWD_DIR, CalibrationDirs, ClaudeSessionHost,
-    DEBUG_FILE, LOCK_SUFFIX, OVERLAY_FILE, PID_FILE, RUN_DIR, SESSION_DIR, STATE_DIR, STEP_PREFIX,
-    SYSTEM_FILE, StepDir,
+    CALIBRATION_PREFIX, CONFIG_DIR, CWD_DIR, CalibrationDirs, ClaudeSessionHost, DEBUG_FILE,
+    LOCK_SUFFIX, MAX_SOCKET_PATH, OVERLAY_FILE, PID_FILE, RUN_DIR, SCRATCH_PREFIX, SESSION_DIR,
+    STATE_DIR, STEP_PREFIX, SYSTEM_FILE, StepDir, default_scratch_root, socket_path_len,
 };
-pub use sweep::{KEPT_BACKUPS, SweepReport, has_leftovers, sweep};
+pub use sweep::{KEPT_BACKUPS, SweepReport, has_leftovers, sweep, sweep_with_scratch};

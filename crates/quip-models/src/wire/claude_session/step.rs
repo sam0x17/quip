@@ -1,6 +1,7 @@
-//! The transport's directories under Quip's state (CT §5.1, §14): the
+//! The transport's directories (CT §5.1, §14): under Quip's state, the
 //! neutral working directory, the isolated profile's config dir, and one
-//! owner-only directory per step, removed when the step ends.
+//! owner-only directory per step; under `/tmp`, each step's scratch
+//! directory for `CLAUDE_CODE_TMPDIR`. A step's directories go when it ends.
 //!
 //! ```text
 //! $QUIP_STATE/claude-session/            0700
@@ -13,27 +14,43 @@
 //!         s/<session id>.jsonl           0600  the session
 //!         system.txt                     0600  Quip's system prompt
 //!         overlay.json                   0600  the settings overlay
-//!         cc-tmp/                        0700  CLAUDE_CODE_TMPDIR
 //!         debug.log                            only with audit = "debug-log"
 //!         pid                            0600  the child, for the sweep
 //!       calibration-<uuidv7>/            0700  a calibration's HOME and config
+//! /tmp/quip-cs-<uid>/                    0700  the scratch root, this user's
+//!   <instance>/                          0700  made with the instance's first step
+//!     <n>/                               0700  step n's CLAUDE_CODE_TMPDIR
 //! ```
+//!
+//! **Scratch.** Claude Code binds its messaging socket at
+//! `$CLAUDE_CODE_TMPDIR/cc-socks/<pid>.sock`, and when that path is longer
+//! than a Unix socket's path can be (104 bytes on macOS, 108 on Linux) it
+//! binds it in a shared per-user directory instead, where a killed step
+//! leaves it behind. A directory in the step directory is far too long for
+//! that under a real home, so each step's `CLAUDE_CODE_TMPDIR` is a short,
+//! numbered directory under the scratch root, owner-only, refused when it
+//! isn't this user's ([`MAX_SOCKET_PATH`], [`socket_path_len`]). It goes
+//! with its step, the instance's with the instance, and the sweep removes an
+//! ended instance's by its name.
 //!
 //! Each daemon instance holds an exclusive advisory lock on its
 //! `<instance>.lock` for as long as it lives, and the kernel drops it when
 //! the process dies. The lock file is locked under a temporary name and then
-//! renamed into place, and it is created before the instance's directory and
-//! removed after it, so a directory whose lock can be taken, or which has no
-//! lock file, belongs to a daemon that is gone ([`super::sweep`]).
+//! renamed into place, and it is created before the instance's directories
+//! and removed after them, so a directory whose lock can be taken, or which
+//! has no lock file, belongs to a daemon that is gone ([`super::sweep`]).
 
 use super::sweep::{self, SweepReport};
 use quip_external_session::{claude::write::RenderedSession, fs::create_new};
 use std::{
     fs,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use uuid::Uuid;
 
@@ -60,11 +77,38 @@ pub const PID_FILE: &str = "pid";
 pub const SESSION_DIR: &str = "s";
 pub const SYSTEM_FILE: &str = "system.txt";
 pub const OVERLAY_FILE: &str = "overlay.json";
-pub const CC_TMP_DIR: &str = "cc-tmp";
 pub const DEBUG_FILE: &str = "debug.log";
 
+/// The scratch root's name in `/tmp`, before this user's id.
+pub const SCRATCH_PREFIX: &str = "quip-cs-";
+
+/// The longest path a Unix socket can have, less its terminating NUL:
+/// `sun_path` holds 108 bytes on Linux and 104 on macOS.
+pub const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+/// How long the path of Claude Code's messaging socket is for the
+/// `CLAUDE_CODE_TMPDIR` `cc_tmp`: `<cc_tmp>/cc-socks/<pid>.sock`, with the
+/// longest process id. Claude Code binds the socket in a shared per-user
+/// directory instead when this is over [`MAX_SOCKET_PATH`].
+pub fn socket_path_len(cc_tmp: &Path) -> usize {
+    const SUFFIX: usize = "/cc-socks/".len() + "4294967295".len() + ".sock".len();
+    cc_tmp.as_os_str().len() + SUFFIX
+}
+
+/// The scratch root [`ClaudeSessionHost::open`] uses: `quip-cs-<uid>` in
+/// `/tmp`, by its realpath, so that no step's socket path runs through a
+/// symbolic link.
+pub fn default_scratch_root() -> PathBuf {
+    let tmp = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+    tmp.join(format!(
+        "{SCRATCH_PREFIX}{}",
+        rustix::process::geteuid().as_raw()
+    ))
+}
+
 /// Creates `path` owner-only, or makes an existing directory owner-only.
-/// Refuses a symbolic link or anything that isn't a directory.
+/// Refuses a symbolic link, anything that isn't a directory, and a
+/// directory another user owns, as one in a shared `/tmp` can be.
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
@@ -76,6 +120,12 @@ pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
                     "not a directory",
                 ));
             }
+            if metadata.uid() != rustix::process::geteuid().as_raw() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "another user's directory",
+                ));
+            }
             if metadata.permissions().mode() & 0o077 != 0 {
                 fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
             }
@@ -85,8 +135,24 @@ pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The transport's directories, and this daemon's instance under `run/`.
-/// Clones share the instance.
+/// `path` when it is a directory, not a link, that this user owns.
+pub(crate) fn own_dir(path: &Path) -> Option<&Path> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    (metadata.file_type().is_dir() && metadata.uid() == rustix::process::geteuid().as_raw())
+        .then_some(path)
+}
+
+/// Removes `path` and everything in it, never following a link. Whether
+/// it is gone.
+pub(crate) fn remove_all(path: &Path) -> bool {
+    match fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// The transport's directories, and this daemon's instance under `run/`
+/// and the scratch root. Clones share the instance.
 #[derive(Clone, Debug)]
 pub struct ClaudeSessionHost {
     root: PathBuf,
@@ -95,12 +161,19 @@ pub struct ClaudeSessionHost {
     instance: Arc<Instance>,
 }
 
-/// One daemon's directory under `run/`, and the lock it holds. Removed,
-/// with the lock file after it, when the last step and the host are gone.
+/// One daemon's directory under `run/` and under the scratch root, and the
+/// lock it holds. Removed, with the lock file after them, when the last step
+/// and the host are gone.
 #[derive(Debug)]
 pub(crate) struct Instance {
     dir: PathBuf,
     lock_path: PathBuf,
+    /// The scratch root, `/tmp/quip-cs-<uid>` but for tests.
+    scratch_root: PathBuf,
+    /// `<scratch root>/<instance>`, made with the first step.
+    scratch: PathBuf,
+    /// Steps begun, which number their scratch directories.
+    steps: AtomicU64,
     /// Held, never read: the lock lives as long as the file is open.
     _lock: fs::File,
 }
@@ -109,10 +182,10 @@ impl Instance {
     /// Takes a new instance under `run`. A daemon starting at the same
     /// moment can sweep a lock file still under its temporary name, so a
     /// failed attempt is retried with a new name.
-    fn create(run: &Path) -> io::Result<Self> {
+    fn create(run: &Path, scratch_root: &Path) -> io::Result<Self> {
         let mut attempt = 0;
         loop {
-            match Self::try_create(run) {
+            match Self::try_create(run, scratch_root) {
                 Err(error) if attempt < 3 && error.kind() != io::ErrorKind::PermissionDenied => {
                     attempt += 1;
                 }
@@ -121,7 +194,7 @@ impl Instance {
         }
     }
 
-    fn try_create(run: &Path) -> io::Result<Self> {
+    fn try_create(run: &Path, scratch_root: &Path) -> io::Result<Self> {
         let id = Uuid::now_v7().simple().to_string();
         let temporary = run.join(format!(".{id}{LOCK_TEMPORARY_SUFFIX}"));
         let lock_path = run.join(format!("{id}{LOCK_SUFFIX}"));
@@ -146,16 +219,42 @@ impl Instance {
         Ok(Self {
             dir,
             lock_path,
+            scratch_root: scratch_root.to_owned(),
+            scratch: scratch_root.join(&id),
+            steps: AtomicU64::new(0),
             _lock: lock,
         })
+    }
+
+    /// Makes a step's scratch directory, and the root and the instance's
+    /// directory above it when they are missing: a `/tmp` cleaner, or
+    /// another daemon removing the root it found empty, can take them
+    /// between steps.
+    fn make_scratch(&self, step: &Path) -> io::Result<()> {
+        let mut attempt = 0;
+        loop {
+            let made = private_dir(&self.scratch_root)
+                .and_then(|()| private_dir(&self.scratch))
+                .and_then(|()| fs::DirBuilder::new().mode(0o700).create(step));
+            match made {
+                Err(error) if error.kind() == io::ErrorKind::NotFound && attempt < 3 => {
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
     }
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        // The directory first, then the lock file: a directory without a
-        // lock file is a leftover the next sweep removes.
-        if fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+        // The directories first, then the lock file: a directory without a
+        // lock file is a leftover the next sweep removes, and the sweep
+        // finds the scratch by the instance's name. The scratch root goes
+        // too when no other instance has anything in it.
+        let scratch = remove_all(&self.scratch);
+        let _ = fs::remove_dir(&self.scratch_root);
+        if remove_all(&self.dir) && scratch {
             let _ = fs::remove_file(&self.lock_path);
         }
     }
@@ -164,9 +263,21 @@ impl Drop for Instance {
 impl ClaudeSessionHost {
     /// Opens `root` (`$QUIP_STATE/claude-session`): creates its directories
     /// owner-only, sweeps what ended daemons left ([`sweep::sweep`]), and
-    /// takes a new instance. Returns the sweep's report with the host.
+    /// takes a new instance, its scratch under [`default_scratch_root`].
+    /// Returns the sweep's report with the host.
     pub fn open(root: impl Into<PathBuf>) -> io::Result<(Self, SweepReport)> {
+        Self::open_with_scratch(root, default_scratch_root())
+    }
+
+    /// [`Self::open`] with the steps' scratch under `scratch_root`, a
+    /// realpath short enough for [`socket_path_len`], instead of
+    /// [`default_scratch_root`]: for tests, which keep theirs apart.
+    pub fn open_with_scratch(
+        root: impl Into<PathBuf>,
+        scratch_root: impl Into<PathBuf>,
+    ) -> io::Result<(Self, SweepReport)> {
         let root = root.into();
+        let scratch_root = scratch_root.into();
         private_dir(&root)?;
         let cwd = root.join(CWD_DIR);
         let config = root.join(CONFIG_DIR);
@@ -174,8 +285,8 @@ impl ClaudeSessionHost {
         for dir in [&cwd, &config, &run] {
             private_dir(dir)?;
         }
-        let report = sweep::sweep(&root);
-        let instance = Arc::new(Instance::create(&run)?);
+        let report = sweep::sweep_with_scratch(&root, &scratch_root);
+        let instance = Arc::new(Instance::create(&run, &scratch_root)?);
         // Claude Code records the working directory it was started in, so
         // the realpath is the one every step names.
         let cwd = fs::canonicalize(&cwd)?;
@@ -211,22 +322,35 @@ impl ClaudeSessionHost {
         &self.instance.dir
     }
 
-    /// A new, empty step directory with its `s/` and `cc-tmp/`.
+    /// The scratch root.
+    pub fn scratch_root(&self) -> &Path {
+        &self.instance.scratch_root
+    }
+
+    /// This daemon's directory under the scratch root, which holds its
+    /// steps' scratch directories once it has had one.
+    pub fn instance_scratch(&self) -> &Path {
+        &self.instance.scratch
+    }
+
+    /// A new, empty step directory with its `s/`, and the step's new,
+    /// empty scratch directory.
     pub fn step(&self) -> io::Result<StepDir> {
         let path = self
             .instance
             .dir
             .join(format!("{STEP_PREFIX}{}", Uuid::now_v7()));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let number = self.instance.steps.fetch_add(1, Ordering::Relaxed) + 1;
         let step = StepDir {
             path,
+            scratch: self.instance.scratch.join(format!("{number:x}")),
             _instance: Arc::clone(&self.instance),
         };
-        for dir in [SESSION_DIR, CC_TMP_DIR] {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(step.path.join(dir))?;
-        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(step.path.join(SESSION_DIR))?;
+        self.instance.make_scratch(&step.scratch)?;
         Ok(step)
     }
 
@@ -251,11 +375,13 @@ impl ClaudeSessionHost {
     }
 }
 
-/// One step's directory, removed with everything in it when dropped, on
-/// every path: success, error, cancel and panic.
+/// One step's directory and its scratch directory, removed with
+/// everything in them when dropped, on every path: success, error, cancel
+/// and panic.
 #[derive(Debug)]
 pub struct StepDir {
     path: PathBuf,
+    scratch: PathBuf,
     _instance: Arc<Instance>,
 }
 
@@ -264,9 +390,11 @@ impl StepDir {
         &self.path
     }
 
-    /// `CLAUDE_CODE_TMPDIR`.
+    /// `CLAUDE_CODE_TMPDIR`: the step's scratch directory, under the
+    /// scratch root rather than in the step directory, so that Claude Code's
+    /// socket path fits ([`socket_path_len`]).
     pub fn cc_tmp(&self) -> PathBuf {
-        self.path.join(CC_TMP_DIR)
+        self.scratch.clone()
     }
 
     pub fn system_file(&self) -> PathBuf {
@@ -324,12 +452,15 @@ impl StepDir {
         }
     }
 
-    /// Removes the directory now. Dropping it tries again.
+    /// Removes the directory and the scratch directory now. Dropping it
+    /// tries again.
     pub fn remove(&self) -> io::Result<()> {
-        match fs::remove_dir_all(&self.path) {
+        let gone = |removed: io::Result<()>| match removed {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
-        }
+        };
+        let scratch = gone(fs::remove_dir_all(&self.scratch));
+        gone(fs::remove_dir_all(&self.path)).and(scratch)
     }
 }
 
@@ -366,10 +497,53 @@ impl Drop for CalibrationDirs {
     }
 }
 
+/// Test layouts with a scratch root of their own.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A test's state and scratch: the scratch root is short, in `/tmp`, a
+    /// realpath, and removed with the guards.
+    pub(crate) struct Layout {
+        pub state: tempfile::TempDir,
+        pub scratch_parent: tempfile::TempDir,
+    }
+
+    impl Layout {
+        pub(crate) fn new() -> Self {
+            Self {
+                state: tempfile::tempdir().unwrap(),
+                scratch_parent: tempfile::Builder::new()
+                    .prefix("qcs")
+                    .tempdir_in("/tmp")
+                    .unwrap(),
+            }
+        }
+
+        /// `$QUIP_STATE/claude-session`.
+        pub(crate) fn root(&self) -> PathBuf {
+            self.state.path().join(STATE_DIR)
+        }
+
+        pub(crate) fn scratch_root(&self) -> PathBuf {
+            fs::canonicalize(self.scratch_parent.path())
+                .unwrap()
+                .join("root")
+        }
+
+        pub(crate) fn open(&self) -> (ClaudeSessionHost, SweepReport) {
+            self.open_at(&self.root())
+        }
+
+        pub(crate) fn open_at(&self, root: &Path) -> (ClaudeSessionHost, SweepReport) {
+            ClaudeSessionHost::open_with_scratch(root, self.scratch_root()).unwrap()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use super::{testing::Layout, *};
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o777
@@ -377,9 +551,9 @@ mod tests {
 
     #[test]
     fn the_layout_is_owner_only() {
-        let state = tempfile::tempdir().unwrap();
-        let root = state.path().join(STATE_DIR);
-        let (host, report) = ClaudeSessionHost::open(&root).unwrap();
+        let layout = Layout::new();
+        let root = layout.root();
+        let (host, report) = layout.open();
         assert_eq!(report, SweepReport::default());
         for dir in [
             &root,
@@ -398,6 +572,15 @@ mod tests {
         let instance = host.instance_dir().file_name().unwrap().to_str().unwrap();
         let lock = root.join(RUN_DIR).join(format!("{instance}{LOCK_SUFFIX}"));
         assert_eq!(mode(&lock), 0o600);
+        assert_eq!(host.scratch_root(), layout.scratch_root());
+        assert_eq!(
+            host.instance_scratch(),
+            layout.scratch_root().join(instance)
+        );
+        assert!(
+            !host.scratch_root().exists(),
+            "the scratch comes with the first step"
+        );
 
         let step = host.step().unwrap();
         assert!(step.path().starts_with(host.instance_dir()));
@@ -406,7 +589,16 @@ mod tests {
         assert_eq!(Uuid::parse_str(id).unwrap().get_version_num(), 7);
         assert_eq!(mode(step.path()), 0o700);
         assert_eq!(mode(&step.path().join(SESSION_DIR)), 0o700);
-        assert_eq!(mode(&step.cc_tmp()), 0o700);
+        assert_eq!(step.cc_tmp(), host.instance_scratch().join("1"));
+        for dir in [host.scratch_root(), host.instance_scratch(), &step.cc_tmp()] {
+            assert_eq!(mode(dir), 0o700, "{}", dir.display());
+        }
+        assert_eq!(fs::read_dir(step.cc_tmp()).unwrap().count(), 0);
+        assert!(socket_path_len(&step.cc_tmp()) <= MAX_SOCKET_PATH);
+        assert_eq!(
+            host.step().unwrap().cc_tmp(),
+            host.instance_scratch().join("2")
+        );
         step.write_system("You are Quip.").unwrap();
         step.write_overlay(b"{}\n").unwrap();
         step.write_pid(b"{}").unwrap();
@@ -430,17 +622,45 @@ mod tests {
         assert_eq!(fs::read_dir(host.neutral_cwd()).unwrap().count(), 0);
     }
 
+    /// The default scratch root is this user's directory in `/tmp`, by its
+    /// realpath, and a step's scratch under it leaves room for the longest
+    /// socket path even with the longest user id and step number.
+    #[test]
+    fn the_default_scratch_root_fits_any_step_socket() {
+        let root = default_scratch_root();
+        let uid = rustix::process::geteuid().as_raw();
+        assert_eq!(
+            root.file_name().unwrap().to_str().unwrap(),
+            format!("{SCRATCH_PREFIX}{uid}")
+        );
+        assert_eq!(root.parent().unwrap(), fs::canonicalize("/tmp").unwrap());
+        let longest = root
+            .parent()
+            .unwrap()
+            .join(format!("{SCRATCH_PREFIX}{}", u32::MAX))
+            .join(Uuid::now_v7().simple().to_string())
+            .join(format!("{:x}", u32::MAX));
+        assert!(
+            socket_path_len(&longest) <= MAX_SOCKET_PATH,
+            "{} bytes",
+            socket_path_len(&longest)
+        );
+    }
+
     #[test]
     fn a_step_and_a_calibration_leave_nothing_when_dropped() {
-        let state = tempfile::tempdir().unwrap();
-        let (host, _) = ClaudeSessionHost::open(state.path().join(STATE_DIR)).unwrap();
+        let layout = Layout::new();
+        let (host, _) = layout.open();
         let step = host.step().unwrap();
         let path = step.path().to_owned();
+        let scratch = step.cc_tmp();
         step.write_system("x").unwrap();
-        fs::create_dir_all(step.cc_tmp().join("claude-501/deep")).unwrap();
-        fs::write(step.cc_tmp().join("claude-501/deep/f"), b"x").unwrap();
+        fs::create_dir_all(scratch.join("claude-501/deep")).unwrap();
+        fs::write(scratch.join("claude-501/deep/f"), b"x").unwrap();
         drop(step);
         assert!(!path.exists());
+        assert!(!scratch.exists());
+        assert_eq!(fs::read_dir(host.instance_scratch()).unwrap().count(), 0);
 
         let calibration = host.calibration_dirs().unwrap();
         let path = calibration.path().to_owned();
@@ -454,13 +674,15 @@ mod tests {
 
     #[test]
     fn the_instance_goes_with_its_last_step() {
-        let state = tempfile::tempdir().unwrap();
-        let root = state.path().join(STATE_DIR);
-        let (host, _) = ClaudeSessionHost::open(&root).unwrap();
+        let layout = Layout::new();
+        let root = layout.root();
+        let (host, _) = layout.open();
         let instance = host.instance_dir().to_owned();
+        let scratch = host.instance_scratch().to_owned();
         let step = host.step().unwrap();
         drop(host);
         assert!(instance.exists(), "a live step keeps its instance");
+        assert!(scratch.exists());
         drop(step);
         assert!(!instance.exists());
         assert_eq!(
@@ -468,20 +690,78 @@ mod tests {
             0,
             "the lock file went after the directory"
         );
+        assert!(
+            !layout.scratch_root().exists(),
+            "the scratch root goes once it is empty"
+        );
+    }
+
+    /// The scratch root, and the instance's directory in it, are made again
+    /// when a `/tmp` cleaner or another daemon removed them between steps;
+    /// another daemon's instance keeps the root.
+    #[test]
+    fn the_scratch_is_made_again_and_shared_roots_stay() {
+        let layout = Layout::new();
+        let (host, _) = layout.open();
+        drop(host.step().unwrap());
+        fs::remove_dir_all(layout.scratch_root()).unwrap();
+        let step = host.step().unwrap();
+        assert!(step.cc_tmp().is_dir());
+
+        let (other, _) = layout.open();
+        let theirs = other.step().unwrap();
+        drop(step);
+        drop(host);
+        assert!(theirs.cc_tmp().is_dir(), "another instance keeps the root");
+        drop(theirs);
+        drop(other);
+        assert!(!layout.scratch_root().exists());
+    }
+
+    /// A scratch root that is a link, or not a directory, is refused, and
+    /// nothing is made through it.
+    #[test]
+    fn a_scratch_root_that_is_not_a_private_directory_is_refused() {
+        let layout = Layout::new();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), layout.scratch_root()).unwrap();
+        let (host, _) = layout.open();
+        let refused = host.step().unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_dir(host.instance_dir()).unwrap().count(),
+            0,
+            "the step directory went too"
+        );
+        drop(host);
+
+        fs::remove_file(layout.scratch_root()).unwrap();
+        fs::write(layout.scratch_root(), b"").unwrap();
+        let (host, _) = layout.open();
+        assert!(host.step().is_err());
+
+        // An existing root with group or other bits is made owner-only.
+        fs::remove_file(layout.scratch_root()).unwrap();
+        fs::create_dir(layout.scratch_root()).unwrap();
+        fs::set_permissions(layout.scratch_root(), fs::Permissions::from_mode(0o755)).unwrap();
+        let step = host.step().unwrap();
+        assert_eq!(mode(&layout.scratch_root()), 0o700);
+        drop(step);
     }
 
     #[test]
     fn an_existing_state_dir_is_made_owner_only_and_a_symlink_is_refused() {
-        let state = tempfile::tempdir().unwrap();
-        let root = state.path().join(STATE_DIR);
+        let layout = Layout::new();
+        let root = layout.root();
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        let (_host, _) = ClaudeSessionHost::open(&root).unwrap();
+        let (_host, _) = layout.open();
         assert_eq!(mode(&root), 0o700);
 
         let other = tempfile::tempdir().unwrap();
-        let linked = state.path().join("linked");
+        let linked = layout.state.path().join("linked");
         std::os::unix::fs::symlink(other.path(), &linked).unwrap();
-        assert!(ClaudeSessionHost::open(&linked).is_err());
+        assert!(ClaudeSessionHost::open_with_scratch(&linked, layout.scratch_root()).is_err());
     }
 }
