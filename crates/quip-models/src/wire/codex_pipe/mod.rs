@@ -49,8 +49,11 @@
 //! again after a backoff, and [`CodexPipe::recalibrate`] forgets a version's
 //! records. A Codex that refuses raw events runs on the degrade path only on a
 //! version whose calibration allowed it (CP §12.4). Each notice is handed out
-//! once ([`CodexPipe::take_notices`]). Selection and the surfaces are milestone
-//! C3's.
+//! once ([`CodexPipe::take_notices`]). The pipe keeps the login
+//! `account/read` reported per connection ([`CodexPipe::account`]) until
+//! Codex says it changed or a step is unauthorized, and the plan usage Codex
+//! reports ([`CodexPipe::plan_usage`]). Selection, the notices' delivery and
+//! the surfaces are in `quip-runtime` (CP §3, milestone C3).
 
 mod audit;
 mod calibrate;
@@ -82,7 +85,8 @@ pub use errors::{LOGIN, LOGIN_MESSAGE, RATE_LIMIT_FLOOR_MS, retried_error, turn_
 pub use lease::{LEASE_DIR, LeaseRecord, has_leftovers};
 pub use loopback::{Loopback, MAX_REQUESTS, Reply};
 pub use pipe::{
-    CALIBRATION_FAILED, CALIBRATION_UNFINISHED, CodexPipe, PipeNotice, SweepReport, VERSION_BLOCKED,
+    CALIBRATION_FAILED, CALIBRATION_UNFINISHED, CodexPipe, DaemonPresence, PipeNotice, PlanUsage,
+    SweepReport, VERSION_BLOCKED,
 };
 pub use project::{
     CHUNK_BYTES, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, MAX_ITEM_BYTES, Projected, check_items,
@@ -92,7 +96,7 @@ pub use provider::{
     BUILT_IN_PROVIDERS, CodexPipeProvider, CodexPipeSettings, ECHO_WAIT, Expected,
     GLOBAL_INSTRUCTIONS, check_started,
 };
-pub use quip_codex_pipe::ServiceTier;
+pub use quip_codex_pipe::{AccountKind, AccountSummary, ServerInfo, ServiceTier};
 pub use session::{
     CALIBRATION_RETRY, CALIBRATION_RETRY_MAX, CANCEL_WAIT, CONNECTION_IDLE, IDLE_TTL,
     MAX_LIVE_THREADS, PipeOptions, RPC_WATCHDOG,

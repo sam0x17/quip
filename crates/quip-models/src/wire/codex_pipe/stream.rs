@@ -724,6 +724,11 @@ impl CodexPipeStream {
     }
 
     fn fail(&mut self, error: ModelError) {
+        // Codex refused its own login: the kept answer may be stale (CP
+        // §3.1).
+        if error.provider_code.as_deref() == Some(errors::LOGIN) {
+            self._step.forget_account();
+        }
         // Dropping the thread releases it; dropping the ending frees the
         // chat's key.
         self.thread = None;

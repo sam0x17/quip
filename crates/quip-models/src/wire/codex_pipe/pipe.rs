@@ -9,6 +9,11 @@
 //! - **Sessions.** At most [`PipeOptions::max_live_threads`] live session
 //!   threads; a parked one unused for [`PipeOptions::idle_ttl`] is released.
 //!   A background task does both, and stops with the pipe.
+//! - **Login.** `account/read {refreshToken: false}` is asked once per
+//!   connection and kept: its type and plan only (CP §3.1). An
+//!   `account/updated` notification, an unauthorized step or the
+//!   connection's end forgets it. `account/rateLimits/updated` keeps the
+//!   plan's usage for the footer (CP §11.3).
 //! - **Sweep.** Every lease of this `CODEX_HOME` that no live pipe holds,
 //!   the leftovers of a Quip that crashed or of a connection that was lost,
 //!   gets `turn/interrupt` when it names a turn, then `thread/unsubscribe`,
@@ -29,7 +34,8 @@ use super::{
 use crate::{ErrorKind, ModelError};
 use quip_codex_pipe::CodexVersion;
 use quip_codex_pipe::{
-    ConnectOptions, Connection, Error as PipeError, ThreadId, TurnId,
+    AccountSummary, ConnectOptions, Connection, ConnectionEvent, Error as PipeError, ServerInfo,
+    ThreadId, TurnId,
     socket::{self, TrustedSocket},
 };
 use std::{
@@ -145,6 +151,7 @@ impl CodexPipe {
                 notices: Mutex::new((Vec::new(), HashSet::new())),
                 gate: tokio::sync::Mutex::new(None),
                 drifted: AtomicBool::new(false),
+                account: Arc::new(Mutex::new(AccountState::default())),
             }),
         }
     }
@@ -192,6 +199,64 @@ impl CodexPipe {
         }
     }
 
+    /// The login's type and plan, from `account/read {refreshToken:
+    /// false}`, which never refreshes a token (CP §3.1): asked once per
+    /// connection, which this opens if needed, and kept until an
+    /// `account/updated` notification, an unauthorized step or the
+    /// connection's end. `None` when Codex has no login.
+    pub async fn account(&self) -> Result<Option<AccountSummary>, PipeError> {
+        let (live, _) = self.inner.connection().await?;
+        if let Some(answer) = self.inner.kept_account(live.epoch) {
+            return Ok(answer);
+        }
+        let answer = session::watch(
+            &live.connection,
+            self.inner.options.rpc_watchdog,
+            "account/read request",
+            live.connection.account(),
+        )
+        .await?;
+        let mut account = lock(&self.inner.account);
+        if account.epoch == live.epoch && account.open {
+            account.login = Some(answer.clone());
+        }
+        Ok(answer)
+    }
+
+    /// The login [`Self::account`] read on the open connection, without
+    /// connecting: `None` when nothing is kept.
+    pub fn cached_account(&self) -> Option<Option<AccountSummary>> {
+        let account = lock(&self.inner.account);
+        account.open.then(|| account.login.clone()).flatten()
+    }
+
+    /// Forgets the kept login, so the next [`Self::account`] asks again.
+    pub fn forget_account(&self) {
+        lock(&self.inner.account).login = None;
+    }
+
+    /// The plan's usage windows from the last `account/rateLimits/updated`
+    /// Codex sent on the pipe's connection, if any (CP §11.3). A login
+    /// change forgets them.
+    pub fn plan_usage(&self) -> Option<PlanUsage> {
+        lock(&self.inner.account).usage
+    }
+
+    /// `initialize`'s answer on the open connection, without connecting.
+    pub fn connected_info(&self) -> Option<ServerInfo> {
+        let account = lock(&self.inner.account);
+        account.open.then(|| account.info.clone()).flatten()
+    }
+
+    /// `initialize`'s answer: the daemon's user agent, from which its Codex
+    /// version and originator come, and its `CODEX_HOME`. Connects if
+    /// needed, which sweeps.
+    pub async fn server_info(&self) -> Result<ServerInfo, PipeError> {
+        let _step = self.inner.begin_step();
+        let (live, _) = self.inner.connection().await?;
+        Ok(live.connection.info().clone())
+    }
+
     /// Releases the threads Quip left in the daemon (CP §14.2): connects if
     /// needed, which sweeps, and sweeps once more. Doctor's `--release` and
     /// the daemon's start run it. It counts as a step, so a connection it
@@ -207,6 +272,105 @@ impl CodexPipe {
             kept: again.kept,
         })
     }
+}
+
+/// Whether `codex_home`'s daemon socket is there, by the checks Codex's own
+/// clients make (CP §3.3): files only, no connect, so a socket that is
+/// there may still not answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DaemonPresence {
+    Running,
+    NotRunning,
+    /// The socket fails a check; the label says which.
+    Untrusted(String),
+}
+
+impl DaemonPresence {
+    pub fn of(codex_home: &Path) -> Self {
+        match socket::verify(codex_home) {
+            Ok(_) => Self::Running,
+            Err(PipeError::SocketUntrusted(reason)) => Self::Untrusted(reason.to_string()),
+            Err(_) => Self::NotRunning,
+        }
+    }
+}
+
+/// The plan's usage windows, in percent (CP §11.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanUsage {
+    /// The short window's, such as five hours.
+    pub primary_percent: Option<u8>,
+    /// The long window's, such as a week.
+    pub secondary_percent: Option<u8>,
+}
+
+/// What the open connection said about the daemon and the login.
+#[derive(Default)]
+struct AccountState {
+    /// The connection these answers belong to.
+    epoch: u64,
+    /// Whether that connection is still open.
+    open: bool,
+    info: Option<ServerInfo>,
+    /// `account/read`'s answer, until something forgets it.
+    login: Option<Option<AccountSummary>>,
+    usage: Option<PlanUsage>,
+}
+
+/// A percentage Codex reported, clamped to 0-100; `None` for a negative
+/// one.
+fn percent(value: Option<i64>) -> Option<u8> {
+    value
+        .filter(|value| *value >= 0)
+        .map(|value| u8::try_from(value.min(100)).unwrap_or(100))
+}
+
+/// Reads `connection`'s connection-wide events until it closes: a login
+/// change forgets the kept login and usage, a rate-limit update keeps the
+/// usage, and the end forgets what the connection said.
+fn watch_events(connection: &Connection, epoch: u64, account: &Arc<Mutex<AccountState>>) {
+    {
+        let mut state = lock(account);
+        state.epoch = epoch;
+        state.open = true;
+        state.info = Some(connection.info().clone());
+        state.login = None;
+    }
+    let Some(mut events) = connection.events() else {
+        return;
+    };
+    let account = Arc::clone(account);
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            let mut state = lock(&account);
+            if state.epoch != epoch {
+                return;
+            }
+            match event {
+                ConnectionEvent::AccountUpdated { .. } => {
+                    state.login = None;
+                    state.usage = None;
+                }
+                ConnectionEvent::RateLimits {
+                    primary_used_percent,
+                    secondary_used_percent,
+                } => {
+                    state.usage = Some(PlanUsage {
+                        primary_percent: percent(primary_used_percent),
+                        secondary_percent: percent(secondary_used_percent),
+                    });
+                }
+                ConnectionEvent::Closed(_) => break,
+                _ => {}
+            }
+        }
+        let mut state = lock(&account);
+        if state.epoch == epoch {
+            state.open = false;
+            state.info = None;
+            state.login = None;
+        }
+    });
 }
 
 /// A connection and its epoch.
@@ -250,6 +414,8 @@ pub(crate) struct PipeInner {
     /// Drift was seen (CP §12.4): the next step recalibrates, once per
     /// version.
     drifted: AtomicBool,
+    /// The open connection's server info, login and plan usage.
+    account: Arc<Mutex<AccountState>>,
 }
 
 /// The version policy's verdict for one Codex version.
@@ -364,6 +530,19 @@ impl PipeInner {
         if notices.1.insert(notice.clone()) {
             notices.0.push(notice);
         }
+    }
+
+    /// The login kept for connection `epoch`, if any.
+    fn kept_account(&self, epoch: u64) -> Option<Option<AccountSummary>> {
+        let account = lock(&self.account);
+        (account.epoch == epoch && account.open)
+            .then(|| account.login.clone())
+            .flatten()
+    }
+
+    /// Forgets the kept login: a step found it unauthorized (CP §3.1).
+    pub(crate) fn forget_account(&self) {
+        lock(&self.account).login = None;
     }
 
     /// Quip's version, as it introduces itself to Codex.
@@ -559,6 +738,7 @@ impl PipeInner {
         let connection =
             Connection::connect_to(&socket, &self.codex_home, self.connect.clone()).await?;
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        watch_events(&connection, epoch, &self.account);
         let live = Live {
             connection: Arc::new(connection),
             epoch,
@@ -754,6 +934,13 @@ impl fmt::Debug for StepGuard {
     }
 }
 
+impl StepGuard {
+    /// Forgets the pipe's kept login: the step was unauthorized.
+    pub(crate) fn forget_account(&self) {
+        self.inner.forget_account();
+    }
+}
+
 impl Drop for StepGuard {
     fn drop(&mut self) {
         {
@@ -816,6 +1003,14 @@ pub(crate) fn live_thread(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn usage_percentages_are_clamped() {
+        assert_eq!(percent(Some(42)), Some(42));
+        assert_eq!(percent(Some(250)), Some(100));
+        assert_eq!(percent(Some(-1)), None);
+        assert_eq!(percent(None), None);
+    }
 
     #[test]
     fn calibration_retries_wait_longer_each_time_up_to_an_hour() {

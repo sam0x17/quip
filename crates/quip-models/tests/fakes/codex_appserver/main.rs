@@ -33,9 +33,14 @@
 //!
 //! Standard input is its control channel: `dump` writes the record to
 //! `--record` (atomically) and prints `dumped`; `drop` closes every
-//! connection, as a daemon restart would, and prints `dropped`; end of
-//! input stops it and removes the socket and the link, so it never outlives
-//! the test.
+//! connection, as a daemon restart would, and prints `dropped`; `account
+//! <type> [plan]` (or `account none`) changes the login `account/read`
+//! reports, a ChatGPT `plus` login at first, and broadcasts
+//! `account/updated`; `rate_limits <primary> <secondary>` broadcasts
+//! `account/rateLimits/updated`; both print `done`. End of input stops it
+//! and removes the socket and the link, so it never outlives the test.
+//! `account/read` answers carry an email and an account id, which the
+//! client must never keep, and count as `account_reads`.
 //!
 //! It speaks the observable 0.175.0 protocol for the pipe's methods and
 //! records what Codex's own checks would refuse, and what the pipe must
@@ -347,7 +352,44 @@ async fn daemon(args: &Args) {
                 std::io::stdout().flush().unwrap();
             }
             "exit" => break,
-            _ => {}
+            command => {
+                // `account <type> [plan]` changes the login, `none` signs
+                // out, and tells every client as Codex does;
+                // `rate_limits <primary> <secondary>` reports the plan's
+                // usage windows to every client.
+                let words: Vec<&str> = command.split_whitespace().collect();
+                let mut state = lock(&state);
+                match words.as_slice() {
+                    ["account", kind, rest @ ..] => {
+                        let plan = rest.first().map(|plan| (*plan).to_owned());
+                        state.account = (*kind != "none").then(|| ((*kind).to_owned(), plan));
+                        let (mode, plan) = match &state.account {
+                            Some((kind, plan)) => (json!(kind), json!(plan)),
+                            None => (Value::Null, Value::Null),
+                        };
+                        state.broadcast(
+                            "account/updated",
+                            &json!({"authMode": mode, "planType": plan, "reason": null}),
+                        );
+                    }
+                    ["rate_limits", primary, secondary] => {
+                        let window = |used: &str| {
+                            json!({"usedPercent": used.parse::<i64>().unwrap_or(0),
+                                   "windowDurationMins": 300, "resetsAt": null})
+                        };
+                        state.broadcast(
+                            "account/rateLimits/updated",
+                            &json!({"rateLimits": {"limitId": null, "limitName": null,
+                                    "primary": window(primary), "secondary": window(secondary),
+                                    "credits": null, "planType": null}}),
+                        );
+                    }
+                    _ => continue,
+                }
+                drop(state);
+                println!("done");
+                std::io::stdout().flush().unwrap();
+            }
         }
     }
     accept.abort();
@@ -587,6 +629,8 @@ struct State {
     /// The requests [`Scenario::OverloadedInterrupt`] or
     /// [`Scenario::OverloadedUnsubscribe`] has yet to refuse.
     overloads_left: u32,
+    /// The login `account/read` reports: its type and plan, or none.
+    account: Option<(String, Option<String>)>,
 }
 
 impl State {
@@ -632,6 +676,7 @@ impl State {
             record,
             later: Vec::new(),
             overloads_left: OVERLOADED_INTERRUPTS,
+            account: Some(("chatgpt".into(), Some("plus".into()))),
         }
     }
 
@@ -825,10 +870,19 @@ fn handle(state: &mut State, client: usize, frame: Value, bytes: usize) {
             if *params != json!({"refreshToken": false}) {
                 state.violation(format!("account/read params {params}"));
             }
+            state.bump("account_reads");
+            // Fields beyond the type and plan, which the client must never
+            // keep.
+            let account = match &state.account {
+                Some((kind, plan)) => json!({
+                    "type": kind, "planType": plan,
+                    "email": "fake-user@example.invalid", "accountId": "fake-account"}),
+                None => Value::Null,
+            };
             state.reply(
                 client,
                 id,
-                json!({"account": null, "requiresOpenaiAuth": true}),
+                json!({"account": account, "requiresOpenaiAuth": true}),
             );
         }
         "modelProvider/list" => state.reply(

@@ -188,6 +188,26 @@ impl Fake {
         assert_eq!(line.trim(), "dropped");
     }
 
+    /// Sends a control command and waits for the fake's `done`.
+    fn control(&mut self, command: &str) {
+        writeln!(self.stdin, "{command}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "done", "{command}");
+    }
+
+    /// Changes the login `account/read` reports (`none` signs out) and
+    /// broadcasts `account/updated`, as Codex does after a login change.
+    pub fn set_account(&mut self, kind: &str, plan: Option<&str>) {
+        self.control(&format!("account {kind} {}", plan.unwrap_or_default()));
+    }
+
+    /// Broadcasts `account/rateLimits/updated` with these usage windows.
+    pub fn rate_limits(&mut self, primary: i64, secondary: i64) {
+        self.control(&format!("rate_limits {primary} {secondary}"));
+    }
+
     /// The leases in Quip's state directory, by file name.
     pub fn leases(&self) -> Vec<(String, LeaseRecord)> {
         let directory = self.state().join(LEASE_DIR);

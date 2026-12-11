@@ -44,6 +44,11 @@ name = "codex_pipe_calibration"
 path = "tests/codex_pipe_calibration.rs"
 required-features = ["fake-codex-appserver"]
 
+[[test]]
+name = "codex_pipe_login"
+path = "tests/codex_pipe_login.rs"
+required-features = ["fake-codex-appserver"]
+
 [dependencies]
 quip-types.workspace = true
 # Fits images to Codex's limits before the pipe sends them (CP §6.4).
