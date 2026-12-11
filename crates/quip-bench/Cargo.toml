@@ -61,7 +61,7 @@ serde_json.workspace = true
 sha2.workspace = true
 # Linux clock ticks, to read process CPU time from /proc; signals to stop
 # the daemons and terminals that scenarios start.
-rustix = { workspace = true, features = ["param", "process"] }
+rustix = { workspace = true, features = ["fs", "param", "process"] }
 # Fixtures build in a temporary directory beside their final one, and
 # reports are written through one.
 tempfile.workspace = true

@@ -178,7 +178,9 @@ Options:
       --auth-env <NAME>           Give the daemon the engine credential in
                                   this variable; the status queries send it
                                   too
-      --auth-file <PATH>          Have the daemon read the credential here
+      --auth-file <PATH>          Have the daemon read the credential here,
+                                  a private file of this user; the status
+                                  queries send it too
       --turns <N>                 Measured turns after the warm-up [default:
                                   5]
       --turn-timeout <SECONDS>    How long one turn may take [default: 1800]

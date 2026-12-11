@@ -20,11 +20,16 @@
 //! 5. The host's names become `<host>` and the user's names `<user>`, as
 //!    whole words, ignoring case. Generic names (`localhost`, `root`) are
 //!    kept.
+//!
+//! Before all of these, every secret the run holds ([`Redactor::with_secret`],
+//! such as a live engine's credential) becomes `<redacted>` wherever it
+//! appears.
 
 use super::Report;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    fmt,
     net::{Ipv4Addr, Ipv6Addr},
     path::Path,
     process::Command,
@@ -47,6 +52,18 @@ pub struct Redactor {
     hosts: Vec<String>,
     /// User names, longest first.
     users: Vec<String>,
+    /// Secrets, longest first.
+    secrets: Vec<Secret>,
+}
+
+/// A secret to redact, which `Debug` never shows.
+#[derive(Clone, PartialEq, Eq)]
+struct Secret(String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<secret>")
+    }
 }
 
 impl Redactor {
@@ -88,7 +105,19 @@ impl Redactor {
             homes,
             hosts,
             users,
+            secrets: Vec::new(),
         }
+    }
+
+    /// This redactor, which also turns `secret` into `<redacted>` wherever
+    /// it appears, before every other step. An empty secret is ignored.
+    pub fn with_secret(mut self, secret: &str) -> Self {
+        if !secret.is_empty() && !self.secrets.iter().any(|known| known.0 == secret) {
+            self.secrets.push(Secret(secret.to_owned()));
+            self.secrets
+                .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        }
+        self
     }
 
     /// A redactor for this process's `HOME`, host and user, as the system
@@ -131,7 +160,8 @@ impl Redactor {
     /// Steps 1-4 of [`text`](Self::text): everything but host and user
     /// names.
     fn paths_and_addresses(&self, text: &str) -> String {
-        let text = urls(text);
+        let text = self.secrets(text);
+        let text = urls(&text);
         let text = self.home_paths(&text);
         let text = other_homes(&text);
         addresses(&text)
@@ -246,6 +276,12 @@ impl Redactor {
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
+    }
+
+    fn secrets(&self, text: &str) -> String {
+        self.secrets.iter().fold(text.to_owned(), |text, secret| {
+            text.replace(&secret.0, REDACTED)
+        })
     }
 
     fn home_paths(&self, text: &str) -> String {
@@ -648,6 +684,26 @@ mod tests {
         assert_eq!(redactor.text("/home/runner/work"), "/home/<user>/work");
         assert_eq!(redactor.text("/Users/Shared/x"), "/Users/Shared/x");
         assert_eq!(redactor.text("/usr/bin/true"), "/usr/bin/true");
+    }
+
+    #[test]
+    fn secrets_are_redacted_first_and_never_shown() {
+        let redactor = redactor()
+            .with_secret("sk-live-7f3a")
+            .with_secret("")
+            .with_secret("sk-live-7f3a9");
+        assert_eq!(
+            redactor.text("Authorization: Bearer sk-live-7f3a9 and sk-live-7f3a for sam"),
+            "Authorization: Bearer <redacted> and <redacted> for <user>"
+        );
+        // Inside a URL or a home path, the secret goes before the other
+        // steps see it.
+        assert_eq!(
+            redactor.text("http://127.0.0.1:8000/v1?key=x /Users/sam/sk-live-7f3a"),
+            "http://127.0.0.1:8000/v1?<redacted> ~/<redacted>"
+        );
+        let shown = format!("{redactor:?}");
+        assert!(!shown.contains("sk-live"), "{shown}");
     }
 
     #[test]

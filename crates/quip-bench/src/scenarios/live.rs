@@ -179,6 +179,64 @@ pub fn loopback_authority(url: &str) -> Result<String, String> {
     Ok(parsed.authority())
 }
 
+/// The longest credential file, and credential, the daemon reads.
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 8_194;
+const MAX_CREDENTIAL_BYTES: usize = 8_192;
+
+/// The credential in `path`, read under the rules the daemon applies to its
+/// `--auth-file`: an absolute path to a regular file that is not a link, is
+/// owned by this user, is closed to everyone else and has one name, holding
+/// at most 8,192 bytes of UTF-8 after one final line break, with no control
+/// character. A live run sends it only to the loopback engine's status
+/// endpoints, as it sends an `--auth-env` value, and redacts it everywhere.
+pub fn read_credential(path: &Path) -> Result<String, String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    let refused = || {
+        format!(
+            "--auth-file {}: cannot read a private, bounded credential file",
+            path.display()
+        )
+    };
+    if !path.is_absolute() {
+        return Err(refused());
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut file =
+        fs::File::from(rustix::fs::open(path, flags, Mode::empty()).map_err(|_| refused())?);
+    let private = |metadata: &fs::Metadata| {
+        metadata.is_file()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0
+            && metadata.nlink() == 1
+            && metadata.len() <= MAX_CREDENTIAL_FILE_BYTES
+    };
+    let metadata = file.metadata().map_err(|_| refused())?;
+    if !private(&metadata) {
+        return Err(refused());
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| refused())?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err(refused());
+    }
+    let mut value = String::from_utf8(bytes).map_err(|_| refused())?;
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    if value.is_empty() || value.len() > MAX_CREDENTIAL_BYTES || value.chars().any(char::is_control)
+    {
+        return Err(refused());
+    }
+    Ok(value)
+}
+
 /// The `N` of the `active@N` a live run measures at a `ceiling`-token
 /// context: [`CEILING_SHARE_PERCENT`] of the ceiling, at most what stays
 /// [`admission::MARGIN_PERCENT`]% below its compaction trigger with
@@ -376,6 +434,13 @@ pub fn run(options: &LiveOptions) -> Result<Outcome, Error> {
         }
         LiveEngine::Fake => None,
     };
+    // The engine credential, for the status queries and so that nothing
+    // the run keeps can hold it.
+    let credential = match &options.auth {
+        Some(Auth::Environment { value, .. }) => value.to_str().map(str::to_owned),
+        Some(Auth::File(path)) => Some(read_credential(path).map_err(Error::Fixture)?),
+        None => None,
+    };
     let guard = Guard::from_environment()?;
     let cache = FixtureCache::open(&options.fixture_cache, guard)?;
     let checkout = options
@@ -397,7 +462,11 @@ pub fn run(options: &LiveOptions) -> Result<Outcome, Error> {
     fs::create_dir_all(directory.join("samples"))?;
     let recorder = Recorder {
         directory: directory.clone(),
-        redactor: Redactor::from_environment(),
+        redactor: credential
+            .iter()
+            .fold(Redactor::from_environment(), |redactor, secret| {
+                redactor.with_secret(secret)
+            }),
         keep_screens: false,
     };
     let mut notes = Vec::new();
@@ -551,11 +620,7 @@ pub fn run(options: &LiveOptions) -> Result<Outcome, Error> {
             version: env!("CARGO_PKG_VERSION").into(),
         }],
         (Some(authority), None) => {
-            let bearer = match &options.auth {
-                Some(Auth::Environment { value, .. }) => value.to_str().map(str::to_owned),
-                _ => None,
-            };
-            let engines = runtime.block_on(engine_versions(authority, bearer.as_deref()));
+            let engines = runtime.block_on(engine_versions(authority, credential.as_deref()));
             if engines.is_empty() {
                 notes.push(
                     "Live: the engine answered neither /props nor /api/status, so its version \
@@ -638,7 +703,10 @@ pub fn run(options: &LiveOptions) -> Result<Outcome, Error> {
     // The trace.
     let mut trace_problems = Vec::new();
     let files = trace_read::read_directory(&traces)?;
-    let private = [trace_read::PRIVATE, &[("the chat's ID", target.as_str())]].concat();
+    let mut private = [trace_read::PRIVATE, &[("the chat's ID", target.as_str())]].concat();
+    if let Some(credential) = &credential {
+        private.push(("the engine credential", credential.as_str()));
+    }
     for file in &files {
         trace_problems.extend(file.leaks(&private)?);
     }
@@ -1106,6 +1174,51 @@ mod tests {
             assert_eq!(
                 ProxyRoute::new(PROXY_COMPLETIONS, url).unwrap().authority(),
                 loopback_authority(url).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn credential_files_are_read_under_the_daemons_rules() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let write = |name: &str, bytes: &[u8], mode: u32| {
+            let path = root.join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let key = write("key", b"sk-test-1234\r\n", 0o600);
+        assert_eq!(read_credential(&key).unwrap(), "sk-test-1234");
+        assert_eq!(
+            read_credential(&write("bare", b"sk-test", 0o400)).unwrap(),
+            "sk-test"
+        );
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        let hard = root.join("hard");
+        fs::hard_link(write("shared", b"sk", 0o600), &hard).unwrap();
+        let long = "k".repeat(MAX_CREDENTIAL_BYTES + 1);
+        for path in [
+            write("open", b"sk-test", 0o640),
+            write("empty", b"", 0o600),
+            write("newline", b"\n", 0o600),
+            write("control", b"sk\ttest", 0o600),
+            write("two-lines", b"sk\ntest\n", 0o600),
+            write("binary", &[0xff, 0xfe], 0o600),
+            write("long", long.as_bytes(), 0o600),
+            link,
+            hard,
+            root.clone(),
+            root.join("missing"),
+            PathBuf::from("relative/key"),
+        ] {
+            let error = read_credential(&path).unwrap_err();
+            assert!(
+                error.contains("cannot read a private, bounded credential file"),
+                "{}: {error}",
+                path.display()
             );
         }
     }
