@@ -4305,13 +4305,16 @@ each chat in its override directory.
 ### Project instructions and prompt templates
 
 Quip reads instructions when a turn starts or resumes. It puts the custom
-system prompt after its built-in instructions, then adds files from the legacy
-agent directory, the Quip config directory, and each ancestor of the chat's
-working directory, ending with the working directory itself. The legacy agent
-directory is the reference agent's global configuration directory, which the
-legacy harness also uses. Its default location is under the chat's captured
-`HOME`, and the reference agent's directory variable in the chat's captured
-environment overrides it.
+system prompt after its built-in instructions, then adds files from the
+compatible agent directory, the Quip config directory, and each ancestor of
+the chat's working directory, ending with the working directory itself. The
+compatible agent directory is the global configuration directory of the
+reference agent named at the top of this guide, so files you keep there for
+that agent also apply in Quip, whether or not you ever used the legacy
+harness. Quip finds it as that agent does: its documented default under the
+chat's captured `HOME`, unless the chat's captured environment sets the
+agent's directory variable. The agent's configuration documentation gives
+the default path and the variable's name.
 
 Each directory contributes its first readable instruction file. Quip checks
 `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, and `CLAUDE.MD`
@@ -4322,9 +4325,9 @@ supersedes the main checkout's file of the same name.
 System prompt files work as user overrides. A global `SYSTEM.md`
 replaces Quip's built-in instructions, and a global `APPEND_SYSTEM.md`
 follows the custom system prompt. Quip reads each from `~/.quip`, or from
-the legacy agent directory when `~/.quip` has none. Only the first file that
+the compatible agent directory when `~/.quip` has none. Only the first file that
 exists is used, so an empty `~/.quip/SYSTEM.md` keeps the built-in
-instructions even when the legacy agent directory has a `SYSTEM.md`. A
+instructions even when the compatible agent directory has a `SYSTEM.md`. A
 delegated agent's assignment follows `SYSTEM.md` as it follows the built-in
 instructions. In the directory where you launch the chat,
 `.quip/APPEND_SYSTEM.md`, or the `APPEND_SYSTEM.md` in the reference agent's
@@ -4363,7 +4366,7 @@ enters the conversation.
 
 Quip looks for `*.md` directly under the working directory's `.quip/prompts`
 and the `prompts` folder of the reference agent's project folder, then under
-`prompts` in the Quip config and legacy agent directories. The first matching
+`prompts` in the Quip config and compatible agent directories. The first matching
 name wins. Built-in commands keep their names, including Quip's own, such as
 `/permissions`, `/goal` and `/agents`: a template with one of those names
 needs another name.
@@ -4774,7 +4777,7 @@ Shift also matches when the terminal reports the Shift, which the reference
 agent's CSI-u reading does not.
 
 At startup the terminal reads `keybindings.toml` or `keybindings.json` from the
-config directory, or else `keybindings.json` from the legacy agent directory
+config directory, or else `keybindings.json` from the compatible agent directory
 (see [Project instructions and prompt
 templates](#project-instructions-and-prompt-templates)). It notes each entry
 that the reference agent would ignore, and each key that two actions on the same screen both claim when the

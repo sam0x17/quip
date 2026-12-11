@@ -71,10 +71,13 @@ journal format or the library APIs.
   `quip doctor` on a moved directory print the rebind command.
   [Move a state or config directory](https://github.com/sam0x17/quip/blob/main/docs/development.md#move-a-state-or-config-directory)
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
-  global `SYSTEM.md` in `~/.quip` or the legacy agent directory replaces Quip's
-  built-in instructions, a global `APPEND_SYSTEM.md` follows the custom
-  prompt, and a project `APPEND_SYSTEM.md` comes first among the project
-  instructions. A project `SYSTEM.md` only produces a diagnostic.
+  global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the
+  global configuration directory of the coding agent whose v3 sessions Quip
+  imports, replaces Quip's built-in instructions, a global
+  `APPEND_SYSTEM.md` follows the custom prompt, and a project
+  `APPEND_SYSTEM.md` comes first among the project instructions. A project
+  `SYSTEM.md` only produces a diagnostic.
+  [Project instructions and prompt templates](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-instructions-and-prompt-templates)
 - The preference tables apply without a restart. A turn reads `[context]`
   (automatic compaction, the reserve and the recent tail) and `[thinking]`
   (the default level and a level per model) when it starts.
