@@ -87,6 +87,8 @@ pub(crate) struct ProjectTrust {
     workers: Arc<Semaphore>,
     /// Baselines still running, by chat.
     baselines: Mutex<HashMap<SessionId, watch::Receiver<bool>>>,
+    /// How long an evaluation waits for its chat's baseline.
+    baseline_wait: Duration,
     /// The diagnostic of each chat whose baseline failed, oldest first.
     failures: Mutex<VecDeque<(SessionId, String)>>,
 }
@@ -105,6 +107,7 @@ impl ProjectTrust {
             policy: Mutex::new(None),
             workers: Arc::new(Semaphore::new(WORKERS)),
             baselines: Mutex::default(),
+            baseline_wait: BASELINE_WAIT,
             failures: Mutex::default(),
         }
     }
@@ -385,7 +388,7 @@ impl ProjectTrust {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {}
-            _ = tokio::time::timeout(BASELINE_WAIT, wait.wait_for(|done| *done)) => {}
+            _ = tokio::time::timeout(self.baseline_wait, wait.wait_for(|done| *done)) => {}
         }
     }
 

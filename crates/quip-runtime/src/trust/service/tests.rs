@@ -1,10 +1,11 @@
 use super::*;
-use crate::{journal::Job, trust::DecidedBy};
+use crate::{ephemeral::EphemeralChats, journal::Job, trust::DecidedBy};
 use quip_types::{
-    BranchId, Command, CommandRequest, EffectKind, Message, NodeId, ProjectResourceInfo,
-    ProjectTrustView, ResourceTrustState, Role, Run, RunId, ToolInvocationId,
+    BranchId, Command, CommandRequest, EffectKind, InlineEnvironment, Message, NodeId,
+    ProjectResourceInfo, ProjectTrustChoice, ProjectTrustView, ResourceTrustState, Role, Run,
+    RunId, ToolInvocationId,
 };
-use std::fs;
+use std::{fs, sync::mpsc as std_mpsc, time::Instant};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
@@ -48,23 +49,23 @@ impl Fixture {
         }
     }
 
+    /// A command that creates a root chat in the project folder.
+    fn create(&self) -> CommandRequest {
+        CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: self.root.to_str().unwrap().into(),
+            name: "baseline fixture".into(),
+            environment: None,
+        })
+    }
+
     /// A journal that holds a new root chat in the project folder, after
     /// `then` has run on it.
     fn chat(&self, then: impl FnOnce(&mut Store, &Session)) -> (JournalHandle, Session) {
         let mut store = Store::in_memory().unwrap();
-        let outcome = store
-            .execute(
-                &CommandRequest::new(Command::CreateSession {
-                    id: SessionId::new(),
-                    branch_id: BranchId::new(),
-                    parent_id: None,
-                    cwd: self.root.to_str().unwrap().into(),
-                    name: "baseline fixture".into(),
-                    environment: None,
-                }),
-                1000,
-            )
-            .unwrap();
+        let outcome = store.execute(&self.create(), 1000).unwrap();
         let CommandResult::Session(session) = outcome.result else {
             panic!("expected the chat");
         };
@@ -89,14 +90,40 @@ impl Fixture {
 }
 
 /// Serves `store` on a worker thread, as a daemon's journal does.
-fn worker(mut store: Store) -> JournalHandle {
+fn worker(store: Store) -> JournalHandle {
+    let (open, gate) = std_mpsc::channel();
+    open.send(()).unwrap();
+    gated(store, gate)
+}
+
+/// Serves `store` on a worker thread once `gate` receives or closes, so
+/// every job before then waits.
+fn gated(mut store: Store, gate: std_mpsc::Receiver<()>) -> JournalHandle {
     let (sender, mut receiver) = mpsc::channel::<Job>(16);
     std::thread::spawn(move || {
+        let _ = gate.recv();
         while let Some(job) = receiver.blocking_recv() {
             job(&mut store);
         }
     });
     JournalHandle::new(sender)
+}
+
+/// A journal for the chats whose grants the store keeps, which holds no
+/// chat and answers only once `open` sends, and a grant in the store for a
+/// chat elsewhere, so that a baseline asks that journal about it and waits.
+fn held_grants(fixture: &Fixture) -> (JournalHandle, std_mpsc::Sender<()>) {
+    fixture
+        .trust
+        .store
+        .update(&|_| ChatPresence::Unknown, |change| {
+            let elsewhere = fixture.top.join("elsewhere");
+            change.set_grant(SessionId::new(), elsewhere.to_str().unwrap(), false, None);
+            Ok(())
+        })
+        .unwrap();
+    let (open, gate) = std_mpsc::channel();
+    (gated(Store::in_memory().unwrap(), gate), open)
 }
 
 /// Starts a turn in the chat: a run that has not reached the model yet.
@@ -119,6 +146,13 @@ fn begin_turn(store: &mut Store, session: &Session) -> Run {
         panic!("expected the run");
     };
     run
+}
+
+/// Fails a test whose `future` waits far past the baseline wait.
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("the wait for a baseline must end")
 }
 
 fn view(result: Result<ServerResult, ProtocolError>) -> ProjectTrustView {
@@ -175,4 +209,162 @@ async fn a_tool_call_the_chats_agent_prepared_prevents_the_baseline() {
     assert!(!notes(&view).admitted);
     assert!(view.diagnostics.is_empty(), "{:?}", view.diagnostics);
     assert_eq!(fixture.record(), None);
+}
+
+#[tokio::test]
+async fn an_evaluation_waits_for_the_chats_baseline() {
+    let fixture = Fixture::new();
+    let (durable, open) = held_grants(&fixture);
+    let (journal, session) = fixture.chat(|_, _| {});
+    fixture
+        .trust
+        .begin_baseline(session.clone(), journal.clone(), durable, None);
+    let mut read = tokio::spawn({
+        let (trust, journal) = (fixture.trust.clone(), journal.clone());
+        async move { trust.view(&journal, None, session.id).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut read)
+            .await
+            .is_err(),
+        "the view must wait for the baseline"
+    );
+    open.send(()).unwrap();
+    let view = view(read.await.unwrap());
+    assert_eq!(notes(&view).state, ResourceTrustState::Approved);
+    assert!(notes(&view).admitted);
+    assert_eq!(
+        fixture.record(),
+        Some(DecidedBy::Baseline(fixture.top.to_str().unwrap().into()))
+    );
+}
+
+#[tokio::test]
+async fn an_evaluation_waits_for_a_baseline_only_so_long() {
+    let mut fixture = Fixture::new();
+    let wait = Duration::from_millis(200);
+    Arc::get_mut(&mut fixture.trust).unwrap().baseline_wait = wait;
+    let (durable, open) = held_grants(&fixture);
+    let (journal, session) = fixture.chat(|_, _| {});
+    fixture
+        .trust
+        .begin_baseline(session.clone(), journal.clone(), durable, None);
+
+    // A turn's scan and a view go on without the baseline once the wait
+    // ends, with the resources still pending.
+    let started = Instant::now();
+    let cancellation = Cancellation::new();
+    let context = ChatSource::new(session.clone(), None)
+        .context(&fixture.trust.paths)
+        .unwrap();
+    let TurnScan::Scanned(scan) =
+        bounded(fixture.trust.scan_for_turn(&context, &cancellation)).await
+    else {
+        panic!("expected the folder's scan");
+    };
+    assert!(started.elapsed() >= wait);
+    let evaluation = fixture.trust.evaluate_scan(&context, &scan);
+    assert_eq!(evaluation.entries.len(), 1);
+    assert!(!evaluation.entries[0].info.admitted);
+    let started = Instant::now();
+    let pending = view(bounded(fixture.trust.view(&journal, None, session.id)).await);
+    assert!(started.elapsed() >= wait);
+    assert_eq!(notes(&pending).state, ResourceTrustState::New);
+    assert!(!notes(&pending).admitted);
+
+    // The baseline still records the folder once it can.
+    open.send(()).unwrap();
+    bounded(async {
+        while lock(&fixture.trust.baselines).contains_key(&session.id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let recorded = view(fixture.trust.view(&journal, None, session.id).await);
+    assert!(notes(&recorded).admitted);
+}
+
+#[tokio::test]
+async fn a_failed_baseline_gives_its_reason_in_the_chats_view() {
+    let fixture = Fixture::new();
+    // The file turns invalid after the service read it.
+    let path = fixture.trust.store.path();
+    fs::write(&path, "{").unwrap();
+    let (journal, session) = fixture.chat(|_, _| {});
+    let failed = fixture.baseline(&journal, &session).await;
+    let reason = format!(
+        "could not record the parent folder baseline: trust store is invalid; move it aside: {}",
+        path.display()
+    );
+    assert_eq!(failed.diagnostics.first(), Some(&reason));
+    assert_eq!(notes(&failed).state, ResourceTrustState::New);
+    assert!(!notes(&failed).admitted);
+    assert_eq!(fixture.record(), None);
+    // Later views keep the reason; other chats do not get it.
+    let again = view(fixture.trust.view(&journal, None, session.id).await);
+    assert_eq!(again.diagnostics.first(), Some(&reason));
+    let (other, session) = fixture.chat(|_, _| {});
+    let unrelated = view(fixture.trust.view(&other, None, session.id).await);
+    assert!(!unrelated.diagnostics.contains(&reason));
+}
+
+#[tokio::test]
+async fn nothing_but_an_ephemeral_chat_keeps_its_grant() {
+    let fixture = Fixture::new();
+    fixture
+        .trust
+        .store
+        .update(&|_| ChatPresence::Unknown, |change| {
+            change.remove_record(fixture.top.to_str().unwrap());
+            Ok(())
+        })
+        .unwrap();
+    let durable = worker(Store::in_memory().unwrap());
+    let chats = EphemeralChats::default();
+    let (chat, receipt) = chats
+        .open(fixture.create(), InlineEnvironment(String::new()), &durable)
+        .await
+        .unwrap();
+    let session = created_session(&receipt).unwrap().clone();
+    fixture.trust.begin_baseline(
+        session.clone(),
+        chat.journal.clone(),
+        durable.clone(),
+        Some(&chat),
+    );
+    let pending = view(
+        fixture
+            .trust
+            .view(&chat.journal, Some(&chat), session.id)
+            .await,
+    );
+    assert!(!notes(&pending).admitted);
+    let granted = view(
+        fixture
+            .trust
+            .choose(
+                &durable,
+                &chat.journal,
+                Some(&chat),
+                ProjectTrustUpdate {
+                    session_id: session.id,
+                    choice: ProjectTrustChoice::TrustSession,
+                    root: pending.root.clone(),
+                    expected_manifest_digest: pending.manifest_digest.clone(),
+                },
+            )
+            .await,
+    );
+    assert_eq!(granted.session_grant, Some(true));
+    assert!(notes(&granted).admitted);
+    assert!(fixture.trust.store.snapshot().file.sessions.is_empty());
+
+    // The service keeps no copy: the grant goes with the chat.
+    let grant = Arc::downgrade(&chat.trust_grant);
+    drop(chat);
+    assert!(
+        grant.upgrade().is_none(),
+        "only the chat may keep its grant"
+    );
+    assert!(!chats.contains(session.id).await);
 }

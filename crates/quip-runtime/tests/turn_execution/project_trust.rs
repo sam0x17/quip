@@ -127,6 +127,33 @@ async fn turn(client: &mut Client, session: &Session) -> Run {
     ))
 }
 
+/// Starts a turn on a chat no turn has run in yet, without reading anything
+/// first.
+async fn first_turn(client: &mut Client, session: &Session) -> Run {
+    receipt_run(&command(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(prompt(session, 0))),
+        )
+        .await,
+    ))
+}
+
+/// Opens the ephemeral chat `id` in `cwd`, with a new command each time.
+fn open_ephemeral(cwd: &Path, id: SessionId) -> ClientAction {
+    ClientAction::OpenEphemeral {
+        request: Box::new(CommandRequest::new(Command::CreateSession {
+            id,
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: cwd.to_str().unwrap().into(),
+            name: String::new(),
+            environment: None,
+        })),
+        environment: InlineEnvironment(String::new()),
+    }
+}
+
 async fn completed(client: &mut Client, run: &Run) {
     let finished = finished_run(client, run.id).await;
     assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
@@ -363,9 +390,10 @@ async fn a_chats_grant_lasts_as_long_as_the_chat() {
     ));
 
     // An ephemeral chat's grant is never saved, and goes with the chat.
+    let id = SessionId::new();
     let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
     let CommandResult::Session(ephemeral) =
-        command(ask(&mut owner, fixture.ephemeral_create()).await).result
+        command(ask(&mut owner, open_ephemeral(&fixture.cwd, id)).await).result
     else {
         panic!("expected the ephemeral chat");
     };
@@ -375,43 +403,40 @@ async fn a_chats_grant_lasts_as_long_as_the_chat() {
     assert_eq!(granted.session_grant, Some(true));
     assert!(notes(&granted).admitted);
     assert!(store.snapshot().grant(ephemeral.id).is_none());
-    let run = receipt_run(&command(
-        ask(
-            &mut owner,
-            ClientAction::StartTurn(Box::new(prompt(&ephemeral, 0))),
-        )
-        .await,
-    ));
+    let run = first_turn(&mut owner, &ephemeral).await;
     let (mut stream, first) = request(&listener).await;
     assert!(has_tool(&first));
     reply(&mut stream, &done()).await;
     completed(&mut owner, &run).await;
     drop(owner);
-    bounded(async {
-        while !matches!(
-            ask(&mut client, ClientAction::ListEphemeral).await,
-            ServerResult::Sessions(rows) if rows.is_empty()
-        ) {
-            sleep(Duration::from_millis(5)).await;
+
+    // Once the chat has ended its id is free again, and a chat opened with
+    // it starts with no grant.
+    let mut next = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let reopened = bounded(async {
+        loop {
+            match next.request(open_ephemeral(&fixture.cwd, id)).await {
+                Ok(created) => break command(created),
+                Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Conflict => {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                Err(error) => panic!("expected the chat, got {error:?}"),
+            }
         }
     })
     .await;
-    let mut next = bounded(Client::connect(&fixture.paths)).await.unwrap();
-    let CommandResult::Session(later) =
-        command(ask(&mut next, fixture.ephemeral_create()).await).result
-    else {
+    let CommandResult::Session(reopened) = reopened.result else {
         panic!("expected the ephemeral chat");
     };
-    let fresh = trust_view(&mut next, later.id).await;
+    assert_eq!(reopened.id, id);
+    let fresh = trust_view(&mut next, id).await;
     assert_eq!(fresh.session_grant, None);
     assert!(!notes(&fresh).admitted);
-    assert!(
-        next.request(ClientAction::GetProjectTrust {
-            session_id: ephemeral.id
-        })
-        .await
-        .is_err()
-    );
+    let run = first_turn(&mut next, &reopened).await;
+    let (mut stream, first) = request(&listener).await;
+    assert!(!has_tool(&first));
+    reply(&mut stream, &done()).await;
+    completed(&mut next, &run).await;
     drop(next);
     daemon.stop().await;
 }
@@ -539,18 +564,6 @@ async fn a_new_chat_under_a_trusted_parent_admits_what_its_folder_had() {
     daemon.stop().await;
 }
 
-/// Starts a turn on a chat no turn has run in yet, without reading anything
-/// first.
-async fn first_turn(client: &mut Client, session: &Session) -> Run {
-    receipt_run(&command(
-        ask(
-            client,
-            ClientAction::StartTurn(Box::new(prompt(session, 0))),
-        )
-        .await,
-    ))
-}
-
 #[tokio::test]
 async fn a_first_turn_sent_at_once_offers_what_the_new_chats_folder_had() {
     let fixture = Fixture::new();
@@ -577,17 +590,7 @@ async fn a_first_turn_sent_at_once_offers_what_the_new_chats_folder_had() {
     let third = fixture.cwd.join("third");
     write_project(&third);
     let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
-    let open = ClientAction::OpenEphemeral {
-        request: Box::new(CommandRequest::new(Command::CreateSession {
-            id: SessionId::new(),
-            branch_id: BranchId::new(),
-            parent_id: None,
-            cwd: third.to_str().unwrap().into(),
-            name: String::new(),
-            environment: None,
-        })),
-        environment: InlineEnvironment(String::new()),
-    };
+    let open = open_ephemeral(&third, SessionId::new());
     let CommandResult::Session(ephemeral) = command(ask(&mut owner, open).await).result else {
         panic!("expected the ephemeral chat");
     };
