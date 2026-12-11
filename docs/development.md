@@ -2757,16 +2757,18 @@ terminal per fixture (smoke: `tail` and `small`; full: `medium`, `long` and
 `xl`) with `QUIP_PERF_TRACE` naming `trace/<fixture>/` in the run directory.
 Each attaches with `quip resume`, waits for 2 s of quiet, sits through an
 idle window, types keys, and on `tail` (full: `long`) types more while a
-turn streams. `trace_read` checks each trace and reads B2f
-(`frame.build[.<cause>]`), B4i (`ipc.attach_requests`,
+turn streams. Full mode then runs one more traced daemon and terminal on
+`long-active`, which only start a turn. `trace_read` checks each trace and
+reads B2f (`frame.build[.<cause>]`), B4i (`ipc.attach_requests`,
 `ipc.attach_response_bytes`, `ipc.attach_independence`,
-`ipc.record_independence`), `check.trace.idle_frames` and `check.trace`
-from them. From the streaming turn's daemon spans, `scenarios::timing`
-builds the report's `turn.<fixture>` timing row, the validation results
-`timing.residual_pct` and `timing.generate_agreement` (each `generate` span
-against the request the fake backend served during it), and
-`check.trace.timing`; [Tracing](performance/README.md#methodology) describes
-the records and figures.
+`ipc.record_independence`), `check.trace.idle_frames` and `check.trace` from
+them. From the timing turn's daemon spans (smoke: `tail`'s streaming turn;
+full: `long-active`'s), `scenarios::timing` builds the report's
+`turn.<fixture>` timing row, the validation results `timing.residual_pct`
+and `timing.generate_agreement` (each `generate` span against the request
+the fake backend served during it), and `check.trace.timing`;
+[Tracing](performance/README.md#methodology) describes the records and
+figures.
 
 `check.*` results are deterministic, so they gate in smoke as well as in full
 mode, and so do B4i's. A `quip` binary that changes while the run measures it

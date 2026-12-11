@@ -18,12 +18,18 @@
 //!   daemon read for one request of each action the attach sent
 //!   (`ipc.record_independence`). `get_session_stats` reads the whole
 //!   session by design, so its record bytes are only reported.
-//! - The streaming turn's timing breakdown (design 4.10, [`timing`]): a
+//! - The timing turn's breakdown (design 4.10, [`timing`]): a
 //!   `turn.<fixture>` row of the report's timings from the daemon's
 //!   executor spans, `timing.residual_pct` and `timing.generate_agreement`
 //!   against the fake backend's timestamps (gated in full mode), and
 //!   `check.trace.timing`, the span kinds or served requests the turn's
-//!   trace lacks.
+//!   trace lacks. In smoke the streaming turn on `tail` is the timing
+//!   turn; in full mode it runs on `long-active` (design Q12: 900K active
+//!   tokens and no checkpoint, the context projection, request building and
+//!   the turn's harness time are measured on), with a traced daemon and
+//!   terminal of its own after the fixtures, which attaches, starts the turn
+//!   and detaches. That run is checked as the others are, but adds no frames
+//!   or attach figures.
 //! - `check.trace`: traces that are missing or incomplete, including any
 //!   with dropped records, traces holding a path, a fixture's content
 //!   marker or the chat's ID, steps that failed, and record bytes that
@@ -36,6 +42,7 @@
 //! window, types keys into the editor and, on the streaming fixture, types
 //! more while a turn streams text and calls tools. It then detaches and
 //! stops the daemon, which ends both traces, and checks the turn completed.
+//! A timing fixture that is not one of them only starts its turn.
 
 use super::{
     Bench, BenchOptions, Case, Collected, Keys, Kind, Measured, PREDICATE_TIMEOUT, Recorder, SIZE,
@@ -86,6 +93,10 @@ pub struct Traced {
     pub fixtures: Vec<Profile>,
     /// The fixture whose run also streams a turn; it must run turns.
     pub streaming: Option<Profile>,
+    /// The fixture whose turn the timing breakdown reads; it must run
+    /// turns. The streaming fixture's own turn when they match, otherwise
+    /// a run of its own after the fixtures, which only runs the turn.
+    pub timing: Option<Profile>,
     /// The idle window.
     pub idle: Duration,
     /// Keys typed while idle, and again while the turn streams.
@@ -94,22 +105,25 @@ pub struct Traced {
 
 impl Traced {
     /// CI's: `tail` against `small`, a 5 s idle window, 20 keys idle and 20
-    /// while a turn streams on `tail`.
+    /// while a turn streams on `tail`, the timing turn.
     pub fn smoke() -> Self {
         Self {
             fixtures: vec![Profile::Tail, Profile::Small],
             streaming: Some(Profile::Tail),
+            timing: Some(Profile::Tail),
             idle: Duration::from_secs(5),
             keys: 20,
         }
     }
 
     /// Full mode's: `medium`, `long` and `xl`, a 10 s idle window and 100
-    /// keys each way, the turn on `long`.
+    /// keys each way, the streaming turn on `long` and the timing turn on
+    /// `long-active`.
     pub fn full() -> Self {
         Self {
             fixtures: vec![Profile::Medium, Profile::Long, Profile::Xl],
             streaming: Some(Profile::Long),
+            timing: Some(Profile::LongActive),
             idle: Duration::from_secs(10),
             keys: 100,
         }
@@ -168,10 +182,9 @@ pub(super) fn run(
     measured: &mut Measured,
     notes: &mut Vec<String>,
 ) -> Result<Option<String>, Error> {
-    eprintln!(
-        "quip-perf: traced pass ({} fixtures)",
-        traced.fixtures.len()
-    );
+    let mut profiles = traced.fixtures.clone();
+    profiles.extend(traced.timing.filter(|timing| !profiles.contains(timing)));
+    eprintln!("quip-perf: traced pass ({} fixtures)", profiles.len());
     let traces = directory.join("trace");
     daemon::private_directory(&traces)?;
     let mut problems = Vec::new();
@@ -180,7 +193,9 @@ pub(super) fn run(
     let mut rows = Vec::new();
     let mut turns = Vec::new();
     let mut refused = None;
-    for &profile in &traced.fixtures {
+    for &profile in &profiles {
+        // A timing fixture of its own only runs the turn.
+        let ui = traced.fixtures.contains(&profile);
         if let Some(change) = measured.changed() {
             refused = Some(change);
             break;
@@ -217,9 +232,15 @@ pub(super) fn run(
         );
         let mut collected = Collected::new("ms");
         let mut steps = Steps::default();
-        if let Err(failure) =
-            fixture_steps(&bench, traced, &case, recorder, &mut collected, &mut steps)
-        {
+        if let Err(failure) = fixture_steps(
+            &bench,
+            traced,
+            &case,
+            ui,
+            recorder,
+            &mut collected,
+            &mut steps,
+        ) {
             fail(recorder, &case, "setup", failure, &mut collected);
         }
         bench.stop();
@@ -275,7 +296,7 @@ pub(super) fn run(
         if let Some(attach) = &run.attach {
             rows.push(json!({"fixture": profile.to_string(), "attach": attach}));
         }
-        if traced.streaming == Some(profile) {
+        if traced.timing == Some(profile) {
             let turn = timing::turn(&format!("turn.{label}"), &files, &served);
             rows.push(json!({
                 "fixture": profile.to_string(),
@@ -285,11 +306,13 @@ pub(super) fn run(
             }));
             turns.push(turn);
         }
-        runs.push(run);
+        if ui {
+            runs.push(run);
+        }
     }
     frames(&runs, report);
     attach_figures(&runs, report);
-    let expected = usize::from(traced.streaming.is_some() && refused.is_none());
+    let expected = usize::from(traced.timing.is_some() && refused.is_none());
     let (timings, results) = timing::results(&turns, expected);
     if !timings.is_empty() {
         notes.push(timing::OVERLAP.into());
@@ -327,11 +350,13 @@ pub(super) fn run(
     Ok(refused)
 }
 
-/// Attach, idle, keys, the streaming turn and detach, on one terminal.
+/// Attach, idle, keys, the streaming turn and detach, on one terminal;
+/// without `ui`, only attach, start the turn and detach.
 fn fixture_steps(
     bench: &Bench,
     traced: &Traced,
     case: &Case,
+    ui: bool,
     recorder: &Recorder,
     collected: &mut Collected,
     steps: &mut Steps,
@@ -352,14 +377,16 @@ fn fixture_steps(
             QUIET_LIMIT.as_secs()
         ));
     }
-    let from = perf_trace::now_us();
-    std::thread::sleep(traced.idle);
-    steps.idle = Some((from, perf_trace::now_us()));
+    if ui {
+        let from = perf_trace::now_us();
+        std::thread::sleep(traced.idle);
+        steps.idle = Some((from, perf_trace::now_us()));
 
-    steps.keys = Some(perf_trace::now_us());
-    keys::type_into_editor(&terminal, case, recorder, collected)?;
+        steps.keys = Some(perf_trace::now_us());
+        keys::type_into_editor(&terminal, case, recorder, collected)?;
+    }
     let mut run = None;
-    let streaming = traced.streaming == Some(bench.profile);
+    let streaming = traced.streaming == Some(bench.profile) || !ui;
     let streaming_case = Case::new(
         &format!("{}.streaming", case.id),
         Kind::Keys(Keys::StreamingTools),
@@ -369,7 +396,9 @@ fn fixture_steps(
     if streaming {
         steps.streaming = Some(perf_trace::now_us());
         run = keys::start_turn(bench, &terminal, Keys::StreamingTools, traced.keys)?;
-        keys::type_into_editor(&terminal, &streaming_case, recorder, collected)?;
+        if ui {
+            keys::type_into_editor(&terminal, &streaming_case, recorder, collected)?;
+        }
     }
     steps.detach = Some(perf_trace::now_us());
     detach(&mut terminal, false)?;

@@ -488,7 +488,11 @@ After the cases, `scenarios::traced::run` starts a `Bench` per fixture of
 daemon and the terminal. One terminal attaches with `quip resume <ID>`,
 waits for 2 s of quiet, sits through the idle window, types keys into the
 editor and, on the streaming fixture, types more while a turn streams; the
-harness notes on the shared monotonic clock when each step began.
+harness notes on the shared monotonic clock when each step began. A timing
+fixture outside the list (`Traced::timing`, full mode's `long-active`) gets
+a traced daemon and terminal of its own after them, which attaches, starts
+the turn and detaches; its traces are checked, but it adds no frames or
+attach figures.
 `trace_read::TraceFile::read` checks each file (a `start` record first, an
 `end` record with no drops last, every line parsed, a name that matches the
 process) and `TraceFile::leaks` that none holds a path, a fixture marker or
@@ -504,7 +508,7 @@ records are under half of its page, or a job went untagged, and writes every
 frame with the step it fell in to `samples/trace.jsonl`. `--only trace` runs
 it alone.
 
-`scenarios::timing` reads the streaming fixture's daemon spans
+`scenarios::timing` reads the timing fixture's daemon spans
 (`TraceFile::spans`). Before the bench is dropped, the pass reads the fake
 backend's `RequestRecord`s and places each finished completion request on
 the trace clock through a `Clock`, a reading of `Instant::now` and
@@ -519,7 +523,7 @@ adds `OVERLAP`, what backend time still holds, to the report's notes. `results` 
 `timing.residual_pct`, `timing.generate_agreement` and
 `check.trace.timing`, which counts missing span kinds (`TURN_KINDS`),
 unmatched `generate` spans, spans that overlap the one before them or lie
-outside their run, and a streaming fixture without a turn.
+outside their run, and a timing fixture without a turn.
 
 `tests/quip_perf.rs` runs the `__pty-exec` self-test: `stty size` reads
 `40 120`, and the child leads its own session.

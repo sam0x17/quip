@@ -13,7 +13,7 @@ the `smoke` and `run` commands, which run the terminal scenarios (B1-B3), the
 recording proxy, process metrics, the qualification sampling, the
 microbenchmarks and the allocation gates B4 and B4a, which every test run
 checks, and a traced pass that measures B2f, B4i, the idle-frame gate and
-the streaming turn's timing breakdown. CI's `perf-smoke` job runs
+a turn's timing breakdown. CI's `perf-smoke` job runs
 `quip-perf smoke` on macOS and Linux. The `live` mode comes later.
 The first qualified baselines will fill in the calibration table and the
 hardware requirements below.
@@ -253,7 +253,10 @@ on `medium`, `long` and `xl` in full mode, each with a traced daemon and
 terminal on a new copy. It attaches with `quip resume`, waits for 2 s of
 quiet, samples an idle window (5 s, full 10 s), types keys into the editor
 (20, full 100), and on `tail` (full: `long`) types as many again while a turn
-streams text and tool calls. From the traces it reports:
+streams text and tool calls. In full mode one more traced daemon and terminal
+run on `long-active`, 900K active tokens with no checkpoint (design Q12):
+they attach, start the same turn and detach, and add no frames or attach
+figures. From the traces it reports:
 
 - B2f, `frame.build` over every frame of the pass and `frame.build.<cause>`
   per cause, with the share of frames over Pi's 16 ms and the median build
@@ -276,8 +279,9 @@ streams text and tool calls. From the traces it reports:
   `read_branch`, records under half of `read_branch`'s page, or a journal
   job tagged `executor` that was queued and ran while the daemon handled a
   request of the attach window;
-- the streaming turn's timing breakdown (design 4.10), the report's
-  `turn.<fixture>` timing row. The spans directly inside each `run` span
+- the timing turn's breakdown (design 4.10), the report's
+  `turn.<fixture>` timing row: `turn.tail` in smoke, from its streaming
+  turn, and `turn.long-active` in full mode. The spans directly inside each `run` span
   follow one another and divide its wall time: backend is `generate` less
   its `request_send` and `preview`, `count_tokens` and the part of a
   `compaction` the fake backend spent serving its summary request; harness

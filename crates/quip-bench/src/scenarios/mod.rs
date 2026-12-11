@@ -977,12 +977,18 @@ mod tests {
         for traced in [Traced::smoke(), Traced::full()] {
             let streaming = traced.streaming.expect("a streaming fixture");
             assert!(traced.fixtures.contains(&streaming));
-            assert!(
-                crate::fixtures::admission::runs_turns(streaming),
-                "{streaming:?}"
-            );
+            let timing = traced.timing.expect("a timing fixture");
+            for turns in [streaming, timing] {
+                assert!(crate::fixtures::admission::runs_turns(turns), "{turns:?}");
+            }
             assert!(traced.fixtures.len() >= 2, "B4i compares two fixtures");
         }
+        // Smoke times its streaming turn; full mode times a turn on the
+        // 900K-token active context (design Q12), apart from the attach
+        // fixtures.
+        assert_eq!(Traced::smoke().timing, Traced::smoke().streaming);
+        assert_eq!(Traced::full().timing, Some(Profile::LongActive));
+        assert!(!Traced::full().fixtures.contains(&Profile::LongActive));
 
         let only = Plan::smoke().only(&[TRACED.into()]).unwrap();
         assert_eq!(only.cases().count(), 0);
