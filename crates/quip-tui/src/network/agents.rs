@@ -64,11 +64,12 @@ impl Worker {
         }
     }
 
-    /// A chat's name for a notice, or the start of its ID.
+    /// A chat's name for a notice, or the end of its ID that the terminal
+    /// shows for mail.
     pub(super) async fn chat_name(&mut self, id: SessionId) -> String {
         match self.ask(ClientAction::GetSession { session_id: id }).await {
             Ok(ServerResult::Session(session)) if !session.name.trim().is_empty() => session.name,
-            _ => id.to_string().chars().take(8).collect(),
+            _ => agents::short(id),
         }
     }
 
@@ -147,10 +148,11 @@ impl Worker {
         session: Session,
         action: agents::Action,
         draft: &str,
+        ceiling: Option<AgentPermissions>,
     ) -> Result<(), TuiError> {
         match action {
             agents::Action::Help => self.emit(Update::AgentNotice(agents::HELP.into())).await,
-            agents::Action::List(after) => self.agent_list(&session, after).await?,
+            agents::Action::List(after) => self.agent_list(&session, after, ceiling).await?,
             agents::Action::Inbox { all, before } => {
                 let items = self
                     .inbox_page(session.id, !all, before, ACTIVITY_PAGE)
@@ -761,10 +763,15 @@ impl Worker {
     /// `/agents`: each direct agent with its state, why it is paused,
     /// whether it is answering mail, unread mail each way and open
     /// questions between it and this chat.
+    ///
+    /// `ceiling` is the agent permissions in the settings, when the
+    /// terminal could read them: each child's row shows what it can use
+    /// now, its cap within them.
     async fn agent_list(
         &mut self,
         session: &Session,
         after: Option<AgentId>,
+        ceiling: Option<AgentPermissions>,
     ) -> Result<(), TuiError> {
         let ServerResult::Agents(records) = self
             .ask(ClientAction::ListAgents {
@@ -803,6 +810,7 @@ impl Worker {
                 record.id.to_string(),
                 agent_lines::agent_state(record),
             ];
+            columns.extend(agents::permissions_label(record.permissions, ceiling));
             if answering {
                 columns.push("answering mail".into());
             }

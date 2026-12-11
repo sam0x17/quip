@@ -91,6 +91,40 @@ pub enum Command {
         target: SessionForkTarget,
         id: SessionId,
         branch_id: BranchId,
+        /// The copy's stored directory; the source's effective directory
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// A snapshot for the copy; the source's when absent. Supplying one
+        /// lets an imported chat that was never bound be copied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<EnvironmentId>,
+    },
+    /// Replace a chat's environment snapshot from the next execution epoch,
+    /// optionally moving its stored directory. Accepted only through the
+    /// runtime, which checks the snapshot file and directory first.
+    RefreshSessionEnvironment {
+        session_id: SessionId,
+        expected_revision: Revision,
+        environment: EnvironmentId,
+        /// Permanently rebind the stored directory; clears any override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Also rebind agent descendants that still share the old snapshot
+        /// and, with `cwd`, move those that share the old stored directory.
+        descendants: bool,
+    },
+    /// Run a chat in another directory while its stored one stays its
+    /// identity, as the "Continue in" choice does. Accepted only through the runtime.
+    SetSessionCwdOverride {
+        session_id: SessionId,
+        expected_revision: Revision,
+        /// `None` clears the override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Give the same override to agent descendants that share the
+        /// stored directory.
+        descendants: bool,
     },
     BeginRun {
         id: RunId,
@@ -113,6 +147,11 @@ pub enum Command {
         expected_revision: Revision,
         user_node_id: NodeId,
         message: Message,
+        /// Cancel this paused or interrupted one-off run and start the turn
+        /// in its place, as after an abort. Refused until the store
+        /// implements it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supersede: Option<RunLease>,
     },
     QueueInput {
         session_id: SessionId,
@@ -253,4 +292,12 @@ pub enum CommandResult {
     Tool(ToolInvocation),
     Mail(MailItem),
     Mailbox(MailboxCursor),
+    /// A refresh or directory override. `descendants` lists the agent chats
+    /// that changed with it; `live_run` says whether a running or waiting
+    /// turn keeps the previous binding until it ends.
+    EnvironmentBound {
+        session: Session,
+        descendants: Vec<SessionId>,
+        live_run: bool,
+    },
 }

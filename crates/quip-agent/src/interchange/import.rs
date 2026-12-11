@@ -256,7 +256,7 @@ impl PreparedForeign {
     pub fn start_notice(&self) -> Option<&str> {
         self.entries.first().and_then(|entry| match &entry.payload {
             NodePayload::CustomMessage { content, .. } => match content.first() {
-                Some(ContentBlock::Text { text }) => Some(text.as_str()),
+                Some(ContentBlock::Text { text, .. }) => Some(text.as_str()),
                 _ => None,
             },
             _ => None,
@@ -376,7 +376,7 @@ pub fn prepare_codex(
             }
             codex::ItemKind::Reasoning { text } => {
                 let text = builder.redact(text);
-                builder.assistant_blocks(vec![ContentBlock::Thinking { text }], None, &origin);
+                builder.assistant_blocks(vec![ContentBlock::thinking(text)], None, &origin);
             }
             codex::ItemKind::FunctionCall {
                 call_id,
@@ -622,7 +622,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Prompt or assistant text: inline up to the preview limit, else a
-    /// text blob with a preview, as the Pi importer stores long text.
+    /// text blob with a preview, as the legacy session importer stores long text.
     fn text_block(&self, text: &str) -> Result<ContentBlock, ImportError> {
         Ok(text_or_blob(
             self.blobs,
@@ -653,7 +653,7 @@ impl<'a> Builder<'a> {
         ])
     }
 
-    /// Admits an image as the Pi importer does; a rejected one leaves a
+    /// Admits an image as the legacy session importer does; a rejected one leaves a
     /// placeholder instead of failing the import.
     fn image(&mut self, media_type: &str, data: &str) -> Result<ContentBlock, ImportError> {
         match admit_image(self.blobs, media_type, data, self.options.max_image_bytes)? {
@@ -810,9 +810,7 @@ impl<'a> Builder<'a> {
                     if text.trim().is_empty() {
                         self.findings.empty_thinking += 1;
                     } else {
-                        content.push(ContentBlock::Thinking {
-                            text: self.redact(text),
-                        });
+                        content.push(ContentBlock::thinking(self.redact(text)));
                     }
                 }
                 claude::AssistantBlock::RedactedThinking => self.findings.redacted_thinking += 1,
@@ -829,6 +827,7 @@ impl<'a> Builder<'a> {
                         call_id: id.clone(),
                         name: tool_name(name),
                         arguments,
+                        item: None,
                     });
                     content.extend(resources);
                 }
@@ -903,6 +902,7 @@ impl<'a> Builder<'a> {
             call_id: call_id.to_owned(),
             name: tool_name(name),
             arguments,
+            item: None,
         }];
         blocks.extend(resources);
         self.assistant_blocks(blocks, None, origin);

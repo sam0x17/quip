@@ -1,4 +1,4 @@
-use super::{DiscoveryLimits, LoadedSkill, SkillDescriptor, SkillError, metadata};
+use super::{DiscoveryLimits, Invocation, LoadedSkill, SkillDescriptor, SkillError, metadata};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -63,28 +63,28 @@ pub(super) fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, SkillEr
     Ok(bytes)
 }
 
+/// Reads the skill file at `path`, whose name, when its frontmatter gives
+/// none, is `fallback_name`: the name of the directory discovery found it
+/// in, which `None` reports as not UTF-8.
 pub(super) fn inspect(
     path: &Path,
+    fallback_name: Option<&str>,
     limit: usize,
 ) -> Result<(metadata::Metadata, Fingerprint, String), SkillError> {
     let file = open(path)?;
     let before = Fingerprint::new(&file.metadata()?);
     let header = metadata::header(&mut BufReader::new(&file), limit)?;
-    let fallback = path
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .ok_or(SkillError::Invalid("skill directory name must be UTF-8"))?;
-    let metadata = metadata::parse(&header, fallback)?;
+    let metadata = metadata::parse(header.yaml(), fallback_name)?;
     if before != Fingerprint::new(&file.metadata()?) {
         return Err(SkillError::Changed);
     }
-    Ok((metadata, before, digest(&header)))
+    Ok((metadata, before, digest(&header.source)))
 }
 
 pub(super) fn load(
     skill: &SkillDescriptor,
     limits: &DiscoveryLimits,
+    invocation: Invocation,
 ) -> Result<LoadedSkill, SkillError> {
     if fs::canonicalize(&skill.origin).map_err(|_| SkillError::Changed)? != skill.path {
         return Err(SkillError::Changed);
@@ -110,12 +110,20 @@ pub(super) fn load(
         return Err(SkillError::Changed);
     }
     let header = metadata::header(&mut bytes.as_slice(), limits.max_frontmatter_bytes)?;
-    if digest(&header) != skill.header_digest {
+    if digest(&header.source) != skill.header_digest {
         return Err(SkillError::Changed);
     }
     let sha256 = digest(&bytes);
-    let markdown =
-        String::from_utf8(bytes).map_err(|_| SkillError::Invalid("skill body is not UTF-8"))?;
+    let markdown = match String::from_utf8(bytes) {
+        Ok(markdown) => markdown,
+        // Node's UTF-8 decoder, which the reference agent reads the file
+        // with, writes U+FFFD for each invalid sequence where
+        // `from_utf8_lossy` does.
+        Err(error) if invocation == Invocation::User => {
+            String::from_utf8_lossy(error.as_bytes()).into_owned()
+        }
+        Err(_) => return Err(SkillError::Invalid("skill body is not UTF-8")),
+    };
     Ok(LoadedSkill {
         skill: skill.clone(),
         markdown,

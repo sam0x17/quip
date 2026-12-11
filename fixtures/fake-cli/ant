@@ -1,0 +1,35 @@
+#!/bin/sh
+# Synthetic stand-in for the Anthropic `ant` CLI in Quip's tests.
+#
+# It answers `auth print-credentials --access-token` only, the one command
+# Quip runs for an Anthropic profile (EP §4.4). Every other invocation exits
+# 97 ("unexpected invocation"), which enforces the spawn allowlist. Each run
+# appends one line to $FAKE_CLI_LOG (when set):
+#
+#   ant<TAB>PWD=<working directory><TAB><arguments>
+#
+# The token comes from $FAKE_ANT_TOKEN_FILE when it names a file (so a test
+# can change it between runs), else from $FAKE_ANT_TOKEN. FAKE_ANT_FAIL set
+# to a message makes the run print that message on stderr and exit 1, as a
+# signed-out `ant` does.
+
+if [ -n "${FAKE_CLI_LOG-}" ]; then
+    printf 'ant\tPWD=%s\t%s\n' "$(pwd -P)" "$*" >> "$FAKE_CLI_LOG"
+fi
+
+if [ "$#" -eq 3 ] && [ "$1" = "auth" ] && [ "$2" = "print-credentials" ] \
+    && [ "$3" = "--access-token" ]; then
+    if [ -n "${FAKE_ANT_FAIL-}" ]; then
+        echo "$FAKE_ANT_FAIL" >&2
+        exit 1
+    fi
+    if [ -n "${FAKE_ANT_TOKEN_FILE-}" ] && [ -f "$FAKE_ANT_TOKEN_FILE" ]; then
+        cat "$FAKE_ANT_TOKEN_FILE"
+    else
+        printf '%s\n' "${FAKE_ANT_TOKEN-}"
+    fi
+    exit 0
+fi
+
+echo "fake ant: unexpected invocation" >&2
+exit 97

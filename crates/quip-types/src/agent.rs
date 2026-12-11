@@ -53,6 +53,210 @@ impl AgentPermissions {
             && (!requested.browser || self.browser)
             && (!requested.spawn || self.spawn)
     }
+
+    /// What these permissions leave out of full access, in words, such as
+    /// `read files, no shell commands`, or `full access`.
+    pub fn summary(self) -> String {
+        let mut parts = Vec::new();
+        match self.files {
+            AgentFileAccess::None => parts.push("no file access"),
+            AgentFileAccess::Read => parts.push("read files"),
+            AgentFileAccess::ReadWrite => {}
+        }
+        for (allowed, off) in [
+            (self.shell, "no shell commands"),
+            (self.browser, "no browser tools"),
+            (self.spawn, "no sub-agents"),
+        ] {
+            if !allowed {
+                parts.push(off);
+            }
+        }
+        if parts.is_empty() {
+            "full access".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+
+    /// Files, the browser and sub-agents, without shell commands.
+    pub const NO_SHELL: Self = Self {
+        shell: false,
+        ..Self::FULL
+    };
+
+    /// The presets `/permissions` and `quip settings permissions` set, by
+    /// name. `read-only` is [`AgentPermissions::RESEARCH`].
+    pub const PRESETS: [(&'static str, Self); 3] = [
+        ("full", Self::FULL),
+        ("no-shell", Self::NO_SHELL),
+        ("read-only", Self::RESEARCH),
+    ];
+
+    /// The preset called `name`.
+    pub fn preset(name: &str) -> Option<Self> {
+        Self::PRESETS
+            .iter()
+            .find(|(preset, _)| *preset == name)
+            .map(|(_, permissions)| *permissions)
+    }
+
+    /// The name of the preset these permissions equal, if any.
+    pub fn preset_name(self) -> Option<&'static str> {
+        Self::PRESETS
+            .iter()
+            .find(|(_, permissions)| *permissions == self)
+            .map(|(name, _)| *name)
+    }
+
+    /// What the user should know after setting these permissions in place
+    /// of `previous` (`None` when those could not be read), as sentences:
+    /// that a narrowing stops no command already running, and that goals
+    /// cannot verify the files they change without shell commands. Empty
+    /// when there is nothing to add.
+    pub fn change_notes(self, previous: Option<Self>) -> String {
+        let narrowed = previous.map_or(self != Self::FULL, |previous| !self.allows(previous));
+        let mut notes = Vec::new();
+        if narrowed {
+            notes.push("Commands already running are not stopped.");
+        }
+        if self.files == AgentFileAccess::ReadWrite && !self.shell {
+            notes.push("Goals that change files need shell commands to verify them.");
+        }
+        notes.join(" ")
+    }
+}
+
+/// The permissions a spawn asks for. A field left out keeps the spawner's
+/// own, within the child's workspace, so a spawn that names only
+/// `{"shell": false}` restricts the shell and nothing else. A complete
+/// request reads and writes as [`AgentPermissions`] does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPermissionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<AgentFileAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+}
+
+impl AgentPermissionRequest {
+    /// The permissions asked for, with each field left out taken from
+    /// `limit`. A shell needs file writes, so a request for narrower file
+    /// access that leaves the shell out gets none.
+    pub fn within(self, limit: AgentPermissions) -> AgentPermissions {
+        let files = self.files.unwrap_or(limit.files);
+        AgentPermissions {
+            files,
+            shell: self
+                .shell
+                .unwrap_or(limit.shell && files == AgentFileAccess::ReadWrite),
+            browser: self.browser.unwrap_or(limit.browser),
+            spawn: self.spawn.unwrap_or(limit.spawn),
+        }
+    }
+
+    /// The cap a spawn stores for this request: the request
+    /// [`within`](Self::within) `limit`, except that a field that only
+    /// repeats what `settings` already take away keeps `limit`'s value. The
+    /// settings are never written into a cap, so a child whose request
+    /// copied them still widens with them; only a restriction below the
+    /// settings stays. A shell without file writes stays as asked, for the
+    /// checks to refuse.
+    pub fn cap(self, limit: AgentPermissions, settings: AgentPermissions) -> AgentPermissions {
+        let requested = self.within(limit);
+        if requested.shell && requested.files != AgentFileAccess::ReadWrite {
+            return requested;
+        }
+        let live = limit.intersect(settings);
+        let files = if requested.files == live.files {
+            limit.files
+        } else {
+            requested.files
+        };
+        let repeated = |requested: bool, live: bool, limit: bool| !requested && !live && limit;
+        AgentPermissions {
+            files,
+            shell: requested.shell
+                || (repeated(requested.shell, live.shell, limit.shell)
+                    && files == AgentFileAccess::ReadWrite),
+            browser: requested.browser || repeated(requested.browser, live.browser, limit.browser),
+            spawn: requested.spawn || repeated(requested.spawn, live.spawn, limit.spawn),
+        }
+    }
+
+    /// Whether `cap` may be what a spawn stored for this request: it has
+    /// each field the request names, or more where the request repeated
+    /// the settings.
+    pub fn admits(self, cap: AgentPermissions) -> bool {
+        cap.allows(self.within(cap))
+    }
+}
+
+impl From<AgentPermissions> for AgentPermissionRequest {
+    fn from(permissions: AgentPermissions) -> Self {
+        Self {
+            files: Some(permissions.files),
+            shell: Some(permissions.shell),
+            browser: Some(permissions.browser),
+            spawn: Some(permissions.spawn),
+        }
+    }
+}
+
+/// One thing the agent permissions allow or not, as a refusal names it.
+/// Serialized as its [`key`](Self::key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentCapability {
+    FileRead,
+    FileWrite,
+    /// The shell flag alone. Running a command also needs `FileWrite`.
+    Shell,
+    Browser,
+    Spawn,
+    /// MCP and extension tools, which need every permission.
+    FullAccess,
+}
+
+impl AgentCapability {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::FileRead => "file_read",
+            Self::FileWrite => "file_write",
+            Self::Shell => "shell",
+            Self::Browser => "browser",
+            Self::Spawn => "spawn",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// What the capability lets an agent use, in a sentence's words.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FileRead => "reading files",
+            Self::FileWrite => "file writes",
+            Self::Shell => "shell commands",
+            Self::Browser => "browser tools",
+            Self::Spawn => "sub-agents",
+            Self::FullAccess => "MCP and extension tools",
+        }
+    }
+
+    pub fn allowed_by(self, permissions: AgentPermissions) -> bool {
+        match self {
+            Self::FileRead => permissions.files >= AgentFileAccess::Read,
+            Self::FileWrite => permissions.files == AgentFileAccess::ReadWrite,
+            Self::Shell => permissions.shell,
+            Self::Browser => permissions.browser,
+            Self::Spawn => permissions.spawn,
+            Self::FullAccess => permissions == AgentPermissions::FULL,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -929,10 +1133,13 @@ impl MailBadges {
     }
 }
 
-/// What a mail node of format 2 shows beside its messages: who they are
-/// from, when they arrived and what the recipient owes and awaits. It is
+/// What a mail node of format 2 or 3 shows beside its messages: who they
+/// are from, when they arrived and what the recipient owes and awaits. It is
 /// captured when the node is staged, so the node's text never changes.
-/// Nodes without it render as format 1.
+/// Nodes without it render as format 1. Format 3 names messages by the last
+/// eight characters of their IDs, which are random; format 2 named them by
+/// the first eight, which are the time an ID was made and are shared by IDs
+/// made within about a minute.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailEnvelope {
     pub format: u8,
@@ -960,7 +1167,7 @@ pub struct MailEnvelope {
 }
 
 impl MailEnvelope {
-    pub const FORMAT: u8 = 2;
+    pub const FORMAT: u8 = 3;
 }
 
 /// Which part of its recipient's run staged a mail node, so that a
@@ -1148,7 +1355,9 @@ pub struct AgentSpawnArgs {
     pub objective: String,
     pub model: Option<String>,
     pub workspace: Option<AgentWorkspaceChoice>,
-    pub permissions: Option<AgentPermissions>,
+    /// Left out, the child gets the spawner's own permissions within its
+    /// workspace, and the settings limit it live like any agent.
+    pub permissions: Option<AgentPermissionRequest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

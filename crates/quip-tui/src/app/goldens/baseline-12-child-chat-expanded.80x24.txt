@@ -1,0 +1,24 @@
+
+ agent_send main · update
+
+ Started: reading notes.txt now.
+ Sent to main · mail ccd4089a
+
+
+ Read the notes first.
+
+
+ read notes.txt
+
+ The fixture value is 42.
+
+
+ The fixture value is 42.
+
+ Tool output: expanded
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main) • Surveyor • agent complete
+↑6.1k ↓192 0.2%/1.0M (auto)                                   local-qwen4 • high

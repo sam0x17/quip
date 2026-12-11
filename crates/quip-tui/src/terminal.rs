@@ -10,13 +10,16 @@ use crossterm::{
     execute, queue,
     style::{Attribute, Print, SetAttribute, SetStyle},
     terminal::{
-        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-        enable_raw_mode,
+        BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen,
+        LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
     },
 };
 use ratatui::{Terminal, backend::CrosstermBackend, prelude::IntoCrossterm, text::Line};
 use std::io::{self, IsTerminal, Write};
 use unicode_width::UnicodeWidthStr;
+
+#[cfg(test)]
+pub(crate) mod model;
 
 pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<()> {
     use std::{env, process::Stdio, time::Duration};
@@ -77,10 +80,169 @@ pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<()> {
 pub(crate) struct TerminalGuard {
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,
     mode: TerminalMode,
-    previous_inline: Vec<Line<'static>>,
-    inline_width: u16,
+    inline: Inline,
     keyboard: bool,
     active: bool,
+}
+
+/// How regular mode brings the terminal from the last document it printed to
+/// the next one. The cursor rests at the start of the row after the document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InlinePlan {
+    /// The document and terminal size are unchanged.
+    Unchanged,
+    /// Same width and row count: repaint these rows where they stand.
+    InPlace(Vec<usize>),
+    /// Move up `rewind` rows, clear to the end of the screen and print the
+    /// document from row `from`.
+    From { rewind: usize, from: usize },
+    /// The upstream full render: clear the screen and scrollback, then print the
+    /// whole document from the top of the screen, in one synchronized
+    /// update.
+    Full,
+}
+
+/// The document regular mode last printed, the terminal size it printed it
+/// at, and how many of its last rows are still on the screen above the
+/// cursor.
+#[derive(Default)]
+pub(crate) struct Inline {
+    previous: Vec<Line<'static>>,
+    width: u16,
+    height: u16,
+    on_screen: usize,
+}
+
+impl Inline {
+    /// The rows the cursor can rewind over on a terminal `height` rows tall:
+    /// the document's last rows still on the screen. That is at most
+    /// `height - 1`, and fewer after the document shrinks, because the rows
+    /// above have already scrolled into scrollback.
+    fn window(&self, height: u16) -> usize {
+        self.on_screen.min(usize::from(height.saturating_sub(1)))
+    }
+
+    /// How many of the document's last rows are on the screen after the last
+    /// update.
+    pub(crate) fn on_screen(&self) -> usize {
+        self.on_screen
+    }
+
+    /// How many of the document's last rows `plan` leaves on the screen.
+    fn on_screen_after(&self, plan: &InlinePlan, height: u16, length: usize) -> usize {
+        let fits = usize::from(height.saturating_sub(1));
+        let window = self.window(height);
+        match *plan {
+            InlinePlan::Unchanged | InlinePlan::InPlace(_) => window,
+            // The rows left above the cursor, then the printed rows, of which
+            // the screen keeps at most `height - 1` above the cursor.
+            InlinePlan::From { rewind, from } => (window - rewind + (length - from)).min(fits),
+            InlinePlan::Full => length.min(fits),
+        }
+    }
+
+    /// Plan the update to `lines` on a `width` x `height` terminal. Rows
+    /// inside the window are rewritten where they stand. As upstream does's
+    /// `doRender`, a change above the window, or a new terminal size, takes
+    /// a full render, since rows in scrollback cannot be rewritten. Clearing
+    /// to an empty document, as before suspending, only rewinds.
+    pub(crate) fn plan(&self, width: u16, height: u16, lines: &[Line<'static>]) -> InlinePlan {
+        let resized = !self.previous.is_empty() && (width != self.width || height != self.height);
+        if !resized && lines == self.previous.as_slice() {
+            return InlinePlan::Unchanged;
+        }
+        let prefix = if resized {
+            0
+        } else {
+            self.previous
+                .iter()
+                .zip(lines)
+                .take_while(|(old, new)| old == new)
+                .count()
+        };
+        let window = self.window(height);
+        if !self.previous.is_empty()
+            && !lines.is_empty()
+            && (resized || prefix < self.previous.len() - window)
+        {
+            return InlinePlan::Full;
+        }
+        if self.previous.len() == lines.len() {
+            // For in-place changes (including header animation), repaint only
+            // changed rows. Leave the shell cursor below the document.
+            InlinePlan::InPlace(
+                (prefix..lines.len())
+                    .filter(|&index| self.previous[index] != lines[index])
+                    .collect(),
+            )
+        } else {
+            let rewind = (self.previous.len() - prefix).min(window);
+            let from = (self.previous.len() - rewind).min(lines.len());
+            InlinePlan::From { rewind, from }
+        }
+    }
+
+    /// Plan and write the update to `lines`, then remember them.
+    pub(crate) fn draw(
+        &mut self,
+        output: &mut impl Write,
+        width: u16,
+        height: u16,
+        lines: Vec<Line<'static>>,
+    ) -> io::Result<InlinePlan> {
+        let plan = self.plan(width, height, &lines);
+        write_plan(output, &plan, width, &lines)?;
+        self.on_screen = self.on_screen_after(&plan, height, lines.len());
+        if plan != InlinePlan::Unchanged {
+            self.previous = lines;
+            self.width = width;
+            self.height = height;
+        }
+        Ok(plan)
+    }
+}
+
+fn write_plan(
+    output: &mut impl Write,
+    plan: &InlinePlan,
+    width: u16,
+    lines: &[Line<'static>],
+) -> io::Result<()> {
+    match plan {
+        InlinePlan::Unchanged => Ok(()),
+        InlinePlan::InPlace(rows) => {
+            for &index in rows {
+                let distance = (lines.len() - index) as u16;
+                queue!(output, MoveUp(distance), MoveToColumn(0))?;
+                write_row(output, width, &lines[index])?;
+                queue!(output, MoveToColumn(0), MoveDown(distance))?;
+            }
+            output.flush()
+        }
+        &InlinePlan::From { rewind, from } => {
+            if rewind > 0 {
+                queue!(output, MoveUp(rewind as u16))?;
+            }
+            queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+            write_rows(output, width, &lines[from..])
+        }
+        InlinePlan::Full => {
+            // The upstream order: clear the screen, home, then clear the scrollback.
+            queue!(
+                output,
+                BeginSynchronizedUpdate,
+                Clear(ClearType::All),
+                MoveTo(0, 0),
+                Clear(ClearType::Purge)
+            )?;
+            for line in lines {
+                write_row(output, width, line)?;
+                queue!(output, Print("\r\n"))?;
+            }
+            queue!(output, EndSynchronizedUpdate)?;
+            output.flush()
+        }
+    }
 }
 
 impl TerminalGuard {
@@ -95,7 +257,7 @@ impl TerminalGuard {
         let mut keyboard = false;
         let setup = (|| -> io::Result<_> {
             let mut output = io::stdout();
-            // Like Pi's alternate screen, fullscreen also reports focus
+            // Like the upstream alternate screen, fullscreen also reports focus
             // changes, so a drag the terminal loses ends there.
             if mode == TerminalMode::Fullscreen {
                 execute!(
@@ -116,8 +278,7 @@ impl TerminalGuard {
             Ok(terminal) => Ok(Self {
                 terminal,
                 mode,
-                previous_inline: Vec::new(),
-                inline_width: 0,
+                inline: Inline::default(),
                 keyboard,
                 active: true,
             }),
@@ -150,54 +311,74 @@ impl TerminalGuard {
         Ok(())
     }
 
+    /// Leaves fullscreen for the regular layout, keeping raw mode. The main
+    /// screen still holds the regular document drawn before fullscreen, if
+    /// any, with the cursor below it, so the next inline draw repaints only
+    /// what changed since, as the upstream main-screen renderer restores its render
+    /// state.
+    pub fn activate_regular(&mut self) -> Result<(), TuiError> {
+        let mut output = io::stdout();
+        if self.keyboard {
+            execute!(output, PopKeyboardEnhancementFlags)?;
+            self.keyboard = false;
+        }
+        self.mode = TerminalMode::Regular;
+        execute!(
+            output,
+            DisableFocusChange,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            Hide
+        )?;
+        enable_keyboard(&mut output)?;
+        self.keyboard = true;
+        self.terminal = Terminal::new(CrosstermBackend::new(output))?;
+        Ok(())
+    }
+
+    /// Switches a running chat's layout, as the upstream `switchTuiMode` does. Unlike
+    /// [`TerminalGuard::activate_fullscreen`], entering fullscreen leaves the
+    /// regular document on the main screen, where returning to the regular
+    /// layout, or [`TerminalGuard::finish`], finds it.
+    pub fn switch_layout(&mut self, mode: TerminalMode) -> Result<(), TuiError> {
+        if mode == self.mode {
+            return Ok(());
+        }
+        if mode == TerminalMode::Regular {
+            return self.activate_regular();
+        }
+        let mut output = io::stdout();
+        if self.keyboard {
+            execute!(output, PopKeyboardEnhancementFlags)?;
+            self.keyboard = false;
+        }
+        self.mode = TerminalMode::Fullscreen;
+        execute!(
+            output,
+            EnterAlternateScreen,
+            Clear(ClearType::All),
+            MoveTo(0, 0),
+            EnableMouseCapture,
+            EnableFocusChange,
+            Hide
+        )?;
+        enable_keyboard(&mut output)?;
+        self.keyboard = true;
+        self.terminal = Terminal::new(CrosstermBackend::new(output))?;
+        Ok(())
+    }
+
+    /// Draw `lines` in regular mode and return how many of their last rows
+    /// are on the screen.
     pub fn draw_inline(
         &mut self,
         width: u16,
         height: u16,
         lines: Vec<Line<'static>>,
-    ) -> Result<(), TuiError> {
-        let same_width = width == self.inline_width;
-        if same_width && lines == self.previous_inline {
-            return Ok(());
-        }
-        let prefix = if same_width {
-            self.previous_inline
-                .iter()
-                .zip(&lines)
-                .take_while(|(old, new)| old == new)
-                .count()
-        } else {
-            0
-        };
-        let maximum_rewind = usize::from(height.saturating_sub(1));
-        // For in-place changes (including header animation), repaint only
-        // changed visible rows. Leave the shell cursor below the document.
-        if same_width && self.previous_inline.len() == lines.len() {
-            let mut output = io::stdout().lock();
-            let start = prefix.max(lines.len().saturating_sub(maximum_rewind));
-            for (index, line) in lines.iter().enumerate().skip(start) {
-                if self.previous_inline[index] != *line {
-                    let distance = (lines.len() - index) as u16;
-                    queue!(output, MoveUp(distance), MoveToColumn(0))?;
-                    write_row(&mut output, width, line)?;
-                    queue!(output, MoveToColumn(0), MoveDown(distance))?;
-                }
-            }
-            output.flush()?;
-            self.previous_inline = lines;
-            return Ok(());
-        }
-        let rewind = (self.previous_inline.len() - prefix).min(maximum_rewind);
-        let from = (self.previous_inline.len() - rewind).min(lines.len());
-        let mut output = io::stdout().lock();
-        if rewind > 0 {
-            queue!(output, MoveUp(rewind as u16))?;
-        }
-        queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
-        write_rows(&mut output, width, &lines[from..])?;
-        self.previous_inline = lines;
-        self.inline_width = width;
-        Ok(())
+    ) -> Result<usize, TuiError> {
+        self.inline
+            .draw(&mut io::stdout().lock(), width, height, lines)?;
+        Ok(self.inline.on_screen())
     }
 
     pub fn finish(
@@ -206,8 +387,15 @@ impl TerminalGuard {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> Result<(), TuiError> {
+        // `switch_layout` kept a regular document on the main screen. The
+        // exit lines replace it there, as the upstream `stopInteractiveTui` returns
+        // to the regular layout and renders over its saved state.
+        let kept = self.mode == TerminalMode::Fullscreen && !self.inline.previous.is_empty();
+        if kept {
+            self.activate_regular()?;
+        }
         let lines = if self.mode == TerminalMode::Regular {
-            if !lines.is_empty() {
+            if kept || !lines.is_empty() {
                 self.draw_inline(width, height, lines)?;
             }
             Vec::new()

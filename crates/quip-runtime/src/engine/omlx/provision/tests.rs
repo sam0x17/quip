@@ -53,7 +53,7 @@ fn the_environment_lock_is_exclusive_and_explicitly_released() {
     let directory = tempfile::tempdir().unwrap();
     let root = open_root(&directory.path().join("engine")).unwrap();
     let guard = operation_lock(&root).unwrap();
-    let duplicate = guard.0.try_clone().unwrap();
+    let duplicate = guard.file().try_clone().unwrap();
     assert!(matches!(operation_lock(&root), Err(ProvisionError::Busy)));
     drop(guard);
     assert!(operation_lock(&root).is_ok());

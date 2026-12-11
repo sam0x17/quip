@@ -35,9 +35,9 @@ const LABEL_USER: &str = "user";
 /// A file that a theme directory's scan found.
 const LABEL_DIRECTORY: &str = "auto (user)";
 /// A `--theme` file under the working directory's `.quip/themes` or `.pi/themes`.
-const LABEL_PROJECT: &str = "project";
+pub(crate) const LABEL_PROJECT: &str = "project";
 /// Any other `--theme` file.
-const LABEL_TEMPORARY: &str = "path (temp)";
+pub(crate) const LABEL_TEMPORARY: &str = "path (temp)";
 
 /// Where the registry looks for theme files.
 pub(crate) struct Sources<'a> {
@@ -239,7 +239,8 @@ impl Registry {
         &self.warnings
     }
 
-    /// Whether Pi would show a `[Theme conflicts]` section.
+    /// Whether the listing shows a `[Theme conflicts]` section.
+    #[cfg(test)]
     pub(crate) fn has_diagnostics(&self) -> bool {
         !self.collisions.is_empty() || !self.warnings.is_empty()
     }

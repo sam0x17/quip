@@ -11,8 +11,8 @@
 
 use quip_types::{
     AttemptFailure, BlobRef, ChatModel, CheckpointNotes, ContentBlock, ConversationNode,
-    ImportedMetadata, Message, NodePayload, PiThinkingLevel, ReasoningLevel, Role, SystemPatch,
-    TextBlobKind, TimestampMs, TokenUsage, UserShellResult, rpc::RpcBlobRef,
+    ImportedMetadata, Message, NodePayload, ReasoningLevel, Role, SystemPatch, TextBlobKind,
+    ThinkingLevel, TimestampMs, TokenUsage, UserShellResult, rpc::RpcBlobRef,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -54,10 +54,10 @@ pub(crate) fn thinking_levels(model: Option<&ChatModel>) -> Vec<&'static str> {
         .map(|model| model.thinking_levels.as_slice())
         .unwrap_or_default()
         .iter()
-        .map(|level| PiThinkingLevel::from(*level).as_str())
+        .map(|level| ThinkingLevel::from(*level).as_str())
         .collect();
     if levels.is_empty() {
-        vec![PiThinkingLevel::Off.as_str()]
+        vec![ThinkingLevel::Off.as_str()]
     } else {
         levels
     }
@@ -249,12 +249,13 @@ impl<'a> Shaper<'a> {
                 .expect("blob references serialize")
         };
         match block {
-            ContentBlock::Text { text } => json!({"type": "text", "text": text}),
-            ContentBlock::Thinking { text } => json!({"type": "thinking", "thinking": text}),
+            ContentBlock::Text { text, .. } => json!({"type": "text", "text": text}),
+            ContentBlock::Thinking { text, .. } => json!({"type": "thinking", "thinking": text}),
             ContentBlock::TextBlob {
                 source,
                 preview,
                 kind,
+                ..
             } => {
                 let (kind, key) = match kind {
                     TextBlobKind::Text => ("text", "text"),
@@ -287,6 +288,7 @@ impl<'a> Shaper<'a> {
                 call_id,
                 name,
                 arguments,
+                ..
             } => json!({"type": "toolCall", "id": call_id, "name": name, "arguments": arguments}),
             ContentBlock::Resource {
                 source,
@@ -384,7 +386,7 @@ impl<'a> Shaper<'a> {
                 // Pi's flag replaces the marker; what follows it, after one
                 // line break, stays as the first block.
                 let (first, rest, error) = match message.content.split_first() {
-                    Some((ContentBlock::Text { text }, rest)) => {
+                    Some((ContentBlock::Text { text, .. }, rest)) => {
                         match text.strip_prefix(TOOL_ERROR_MARKER) {
                             Some(after) => {
                                 let after = after.strip_prefix('\n').unwrap_or(after);

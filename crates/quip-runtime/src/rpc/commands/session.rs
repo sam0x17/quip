@@ -235,6 +235,9 @@ async fn copy(
             target,
             id: copy,
             branch_id: BranchId::new(),
+            // The copy keeps the source's directory and environment.
+            cwd: None,
+            environment: None,
         });
         if attempt == 0 {
             ticket.submit()?;

@@ -1,0 +1,47 @@
+{
+  "repoId": "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+  "revision": "e5f9144f581c49e996fcd679039991ca77d894e1",
+  "source": "community",
+  "status": "approved",
+  "seeders": 0,
+  "leechers": 0,
+  "files": [
+    {
+      "path": ".gitattributes",
+      "sha256": "b5a78230f17b11e4c2ecaab5e9aae86bb52a4a2a648c5828360545b3058d1c43"
+    },
+    {
+      "path": "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ1_M.gguf",
+      "sha256": "3d09b2d11353620abe4855c65fdeb810bf50d696223349d2c4ccbcbfad7b0c61"
+    },
+    {
+      "path": "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ2_M.gguf",
+      "sha256": "9ce29aaaff03e66549eb29af37655c821b8fb55727010b942daa3bc9cbe65126"
+    }
+  ],
+  "hf": true,
+  "quant": "22593ed58fde1e34e612413651fce333",
+  "quants": [
+    {
+      "quant": "22593ed58fde1e34e612413651fce333",
+      "revision": "e5f9144f581c49e996fcd679039991ca77d894e1",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "sha256": "b5a78230f17b11e4c2ecaab5e9aae86bb52a4a2a648c5828360545b3058d1c43"
+        },
+        {
+          "path": "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ1_M.gguf",
+          "sha256": "3d09b2d11353620abe4855c65fdeb810bf50d696223349d2c4ccbcbfad7b0c61"
+        },
+        {
+          "path": "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ2_M.gguf",
+          "sha256": "9ce29aaaff03e66549eb29af37655c821b8fb55727010b942daa3bc9cbe65126"
+        }
+      ]
+    }
+  ],
+  "infohash": "73a2088e39f24e082203038d24e1b63d8ad24886",
+  "magnet": "magnet:?xt=urn:btih:73a2088e39f24e082203038d24e1b63d8ad24886&xt=urn:btmh:1220b8ce5d3062dae45f253ad5092fb928619f1f4b6674a430805d7bf0c10ce1083a&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2Fbartowski%2FOpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF%2Fe5f9144f581c49e996fcd679039991ca77d894e1%2F",
+  "torrent": "/api/torrents/73a2088e39f24e082203038d24e1b63d8ad24886.torrent"
+}

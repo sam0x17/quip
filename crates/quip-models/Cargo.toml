@@ -11,13 +11,29 @@ documentation = "https://docs.rs/quip-models"
 keywords = ["llm", "openai", "qwen", "inference", "quip"]
 categories = ["artificial-intelligence", "web-programming::http-client", "development-tools"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that share quip-external-config's test support need the
+    # workspace; they run in CI, not from the package.
+    "!tests/anthropic_provider.rs",
+    "!tests/credential_commands.rs",
+    "!tests/external_http.rs",
+    "!tests/harness.rs",
+    "!tests/responses_provider.rs",
+    "!tests/support/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true
 
 [dependencies]
 quip-types.workspace = true
+quip-external-config = { workspace = true, features = ["credentials"] }
+quip-secrets.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -29,6 +45,31 @@ sha2.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 fs2.workspace = true
 tokio-util = { version = "0.7.18", features = ["rt"] }
+# Only for recognizing TLS failures in a transport error's source chain. The
+# provider stays reqwest's choice, so this enables no features.
+rustls = { version = "0.23.48", default-features = false }
+sha1 = { version = "0.11.0", default-features = false, optional = true }
+# BitTorrent for the Pirate Face fallback. `rust-tls` keeps OpenSSL out of the
+# Linux build; it brings aws-lc-rs, so quip-cli installs ring as the process
+# default rustls provider.
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"], optional = true }
+# Only to name the piece index in librqbit's storage trait.
+librqbit-core = { version = "=9.1.0", default-features = false, optional = true }
+# The error type of librqbit's storage trait.
+anyhow = { version = "1.0.100", optional = true }
+# Only for the seeder of the `test-fixtures` feature.
+tempfile = { workspace = true, optional = true }
+
+[features]
+# The Pirate Face lookup, torrent checks and swarm transfer for model downloads.
+mirror = ["dep:sha1", "dep:librqbit", "dep:librqbit-core", "dep:anyhow"]
+# Loopback fixtures for other crates' tests of the Pirate Face fallback: a
+# scripted HTTP server, a scripted Pirate Face site, a torrent builder, an
+# in-process seeder and a fetch that uses them instead of the public site and
+# swarm. Only quip-cli's dev-dependency enables it; no release build has it.
+test-fixtures = ["mirror", "dep:tempfile"]
 
 [dev-dependencies]
 tempfile.workspace = true
+# Only the self-signed TLS fixture, with the provider reqwest already uses.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }

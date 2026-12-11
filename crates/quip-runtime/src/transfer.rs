@@ -13,12 +13,12 @@ use crate::{
     interchange_render,
     journal::JournalHandle,
     lifecycle::Activity,
-    migration::{SessionImportError, prepare_pi_file},
+    migration::{FILE_PREFIX, SessionImportError, prepare_legacy_file},
     now_ms,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use quip_store::{
-    BlobStore, HtmlHeader, InspectedSessionExport, PiImportRequest, PreparedImport,
+    BlobStore, HtmlHeader, InspectedSessionExport, LegacyImportRequest, PreparedImport,
     SessionImportRequest, Store, inspect_session_export, is_session_export_header,
 };
 use quip_types::*;
@@ -34,12 +34,12 @@ use tokio::sync::Semaphore;
 
 type Reply<T> = std::result::Result<T, ProtocolError>;
 
-const MAX_PI_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LEGACY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const STAGED_SUFFIX: &str = ".transfer";
 /// How long the daemon waits for a client's next frame.
 const IDLE_CLIENT: std::time::Duration = std::time::Duration::from_secs(60);
 /// A client holding a verified import may be waiting for its user to choose a
-/// directory, as Pi asks when the recorded one is missing.
+/// directory, as it is asked when the recorded one is missing.
 const IDLE_STAGED_IMPORT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Create the private staging directory and discard files a crash left behind.
@@ -67,6 +67,9 @@ pub(crate) fn prepare_staging(state: &Path) -> std::io::Result<PathBuf> {
 #[derive(Clone)]
 pub(crate) struct TransferServices {
     pub(crate) database: PathBuf,
+    /// The state directory, whose `environments` hold the snapshots a new
+    /// import binds.
+    pub(crate) state: PathBuf,
     pub(crate) staging: PathBuf,
     pub(crate) journal: JournalHandle,
     pub(crate) blobs: Arc<BlobStore>,
@@ -158,9 +161,8 @@ fn internal(error: impl std::fmt::Display) -> ProtocolError {
 fn import_error(error: SessionImportError) -> ProtocolError {
     match error {
         SessionImportError::Store(error) => store_error(error),
-        error @ (SessionImportError::InvalidPiFile { .. } | SessionImportError::Conversion(_)) => {
-            invalid(error.to_string())
-        }
+        error @ (SessionImportError::InvalidLegacyFile { .. }
+        | SessionImportError::Conversion(_)) => invalid(error.to_string()),
         error => internal(error),
     }
 }
@@ -200,42 +202,42 @@ fn detect(reader: impl BufRead) -> Reply<SessionImportFormat> {
         return Ok(interchange::format_of(agent));
     }
     #[derive(serde::Deserialize)]
-    struct PiHeader<'a> {
+    struct LegacyHeader<'a> {
         #[serde(rename = "type", borrow)]
         kind: &'a str,
         version: Option<u64>,
     }
-    match serde_json::from_slice::<PiHeader<'_>>(&first) {
-        Ok(PiHeader {
+    match serde_json::from_slice::<LegacyHeader<'_>>(&first) {
+        Ok(LegacyHeader {
             kind: "session",
             version: Some(3),
-        }) => Ok(SessionImportFormat::PiV3),
-        Ok(PiHeader {
+        }) => Ok(SessionImportFormat::LegacyV3),
+        Ok(LegacyHeader {
             kind: "session", ..
         }) => Err(invalid(
-            "only Pi v3 session files can be imported; open the session in Pi 1.8 to upgrade it",
+            "only version 3 session files can be imported; open the session in the agent that wrote it to upgrade it",
         )),
         _ => Err(invalid(
-            "the file is neither a Quip session export nor a Pi v3 session",
+            "the file is neither a Quip session export nor a version 3 session",
         )),
     }
 }
 
-fn read_pi(file: &StagedFile, length: u64) -> Reply<Vec<u8>> {
-    read_pi_bytes(file.reader().map_err(internal)?, length)
+fn read_legacy(file: &StagedFile, length: u64) -> Reply<Vec<u8>> {
+    read_legacy_bytes(file.reader().map_err(internal)?, length)
 }
 
-fn read_pi_bytes(reader: impl Read, length: u64) -> Reply<Vec<u8>> {
-    if length > MAX_PI_FILE_BYTES {
-        return Err(invalid("a Pi session file can be at most 64 MiB"));
+fn read_legacy_bytes(reader: impl Read, length: u64) -> Reply<Vec<u8>> {
+    if length > MAX_LEGACY_FILE_BYTES {
+        return Err(invalid("a session file can be at most 64 MiB"));
     }
     let mut bytes = Vec::with_capacity(length as usize);
     reader
-        .take(MAX_PI_FILE_BYTES + 1)
+        .take(MAX_LEGACY_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(internal)?;
-    if bytes.len() as u64 > MAX_PI_FILE_BYTES {
-        return Err(invalid("a Pi session file can be at most 64 MiB"));
+    if bytes.len() as u64 > MAX_LEGACY_FILE_BYTES {
+        return Err(invalid("a session file can be at most 64 MiB"));
     }
     Ok(bytes)
 }
@@ -445,12 +447,12 @@ impl Transfer {
                             };
                             Ok((preview, Some(Arc::new(inspected))))
                         }
-                        SessionImportFormat::PiV3 => {
+                        SessionImportFormat::LegacyV3 => {
                             let sha256 = digest(&staged)?;
-                            let bytes = read_pi(&staged, length)?;
-                            let prepared =
-                                prepare_pi_file(&bytes, &sha256, &blobs).map_err(import_error)?;
-                            Ok((pi_preview(&prepared, sha256), None))
+                            let bytes = read_legacy(&staged, length)?;
+                            let prepared = prepare_legacy_file(&bytes, &sha256, &blobs)
+                                .map_err(import_error)?;
+                            Ok((legacy_preview(&prepared, sha256), None))
                         }
                         SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
                             Err(foreign_action())
@@ -464,8 +466,8 @@ impl Transfer {
                     .journal
                     .call(move |store| match format {
                         SessionImportFormat::Quip => store.session_import(&sha256),
-                        SessionImportFormat::PiV3 => Ok(store
-                            .latest_pi_import(&format!("pi-file:{sha256}"))?
+                        SessionImportFormat::LegacyV3 => Ok(store
+                            .latest_legacy_import(&format!("{FILE_PREFIX}{sha256}"))?
                             .map(|revision| revision.session_id)),
                         SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => Ok(None),
                     })
@@ -502,8 +504,8 @@ impl Transfer {
                         commit_native(services, file.clone(), verified.clone(), binding, activity)
                             .await?
                     }
-                    SessionImportFormat::PiV3 => {
-                        commit_pi(
+                    SessionImportFormat::LegacyV3 => {
+                        commit_legacy(
                             services,
                             file.clone(),
                             *expected,
@@ -598,9 +600,9 @@ impl Transfer {
     }
 }
 
-fn pi_preview(prepared: &PreparedImport, sha256: String) -> SessionImportPreview {
+fn legacy_preview(prepared: &PreparedImport, sha256: String) -> SessionImportPreview {
     SessionImportPreview {
-        format: SessionImportFormat::PiV3,
+        format: SessionImportFormat::LegacyV3,
         sha256,
         name: prepared.name.clone().unwrap_or_default(),
         cwd: prepared.source_cwd.clone(),
@@ -621,6 +623,17 @@ fn binding_required() -> ProtocolError {
     invalid("a new import requires a captured environment and a working directory")
 }
 
+/// A new import binds a snapshot its client captured; one that disappeared
+/// or is not a private file of this user is refused before anything
+/// commits. Only the file's metadata is read.
+pub(crate) fn check_snapshot(state: &Path, environment: EnvironmentId) -> Reply<()> {
+    crate::EnvironmentStore::check_file(state, environment).map_err(|_| {
+        invalid(
+            "the captured environment snapshot disappeared or is not a private file of this user; capture the environment again and retry",
+        )
+    })
+}
+
 async fn commit_native(
     services: &TransferServices,
     file: Arc<StagedFile>,
@@ -629,6 +642,7 @@ async fn commit_native(
     activity: Option<Activity>,
 ) -> Reply<SessionImportReceipt> {
     let blobs = services.blobs.clone();
+    let state = services.state.clone();
     let reader = file.reader().map_err(internal)?;
     let (session, applied) = services
         .journal
@@ -641,6 +655,9 @@ async fn commit_native(
             let Some((environment, cwd)) = binding else {
                 return Ok(Err(binding_required()));
             };
+            if let Err(error) = check_snapshot(&state, environment) {
+                return Ok(Err(error));
+            }
             let Some(export) = verified.native.as_deref() else {
                 return Ok(Err(invalid("inspect the import before committing it")));
             };
@@ -666,7 +683,7 @@ async fn commit_native(
     })
 }
 
-async fn commit_pi(
+async fn commit_legacy(
     services: &TransferServices,
     file: Arc<StagedFile>,
     length: u64,
@@ -674,11 +691,11 @@ async fn commit_pi(
     binding: Option<(EnvironmentId, String)>,
     activity: Option<Activity>,
 ) -> Reply<SessionImportReceipt> {
-    let identity = format!("pi-file:{}", verified.sha256);
+    let identity = format!("{FILE_PREFIX}{}", verified.sha256);
     let lookup = identity.clone();
     let existing = services
         .journal
-        .call(move |store| store.latest_pi_import(&lookup))
+        .call(move |store| store.latest_legacy_import(&lookup))
         .await
         .map_err(store_error)?;
     let prepared = if existing.is_some() {
@@ -688,7 +705,7 @@ async fn commit_pi(
         let sha256 = verified.sha256.clone();
         Some(
             blocking(&services.permits, move || {
-                let bytes = read_pi(&file, length)?;
+                let bytes = read_legacy(&file, length)?;
                 if digest(&file)? != sha256 {
                     return Err(protocol(
                         ErrorCode::Conflict,
@@ -696,7 +713,7 @@ async fn commit_pi(
                     ));
                 }
                 let mut prepared =
-                    prepare_pi_file(&bytes, &sha256, &blobs).map_err(import_error)?;
+                    prepare_legacy_file(&bytes, &sha256, &blobs).map_err(import_error)?;
                 // A file from elsewhere must not set this machine's system prompt.
                 for entry in &mut prepared.entries {
                     let payload = std::mem::replace(
@@ -713,6 +730,7 @@ async fn commit_pi(
     if prepared.is_some() && binding.is_none() {
         return Err(binding_required());
     }
+    let state = services.state.clone();
     let (session, applied) = services
         .journal
         .call(move |store| {
@@ -720,17 +738,22 @@ async fn commit_pi(
             let now = now_ms();
             let (session_id, applied) = match prepared {
                 Some(prepared) => {
-                    let request = PiImportRequest {
+                    if let Some((environment, _)) = &binding
+                        && let Err(error) = check_snapshot(&state, *environment)
+                    {
+                        return Ok(Err(error));
+                    }
+                    let request = LegacyImportRequest {
                         command_id: CommandId::new(),
                         expected_revision: None,
                         cwd_override: binding.as_ref().map(|(_, cwd)| cwd.clone()),
                     };
-                    let outcome = store.import_pi(&request, prepared, now)?;
+                    let outcome = store.import_legacy(&request, prepared, now)?;
                     (outcome.revision.session_id, outcome.applied)
                 }
                 None => (
                     store
-                        .latest_pi_import(&identity)?
+                        .latest_legacy_import(&identity)?
                         .map(|revision| revision.session_id)
                         .ok_or_else(|| {
                             quip_store::StoreError::Conflict(
@@ -746,6 +769,9 @@ async fn commit_pi(
             if session.environment.is_none()
                 && let Some((environment, cwd)) = &binding
             {
+                if let Err(error) = check_snapshot(&state, *environment) {
+                    return Ok(Err(error));
+                }
                 session = store.bind_imported_environment(
                     session_id,
                     session.metadata_revision,
@@ -754,13 +780,13 @@ async fn commit_pi(
                     now,
                 )?;
             }
-            Ok((session, applied))
+            Ok(Ok((session, applied)))
         })
         .await
-        .map_err(store_error)?;
+        .map_err(store_error)??;
     Ok(SessionImportReceipt {
         session,
-        format: SessionImportFormat::PiV3,
+        format: SessionImportFormat::LegacyV3,
         applied,
     })
 }
@@ -782,8 +808,8 @@ fn reply_error(error: ProtocolError) -> crate::RuntimeError {
     crate::RuntimeError::State(error.message)
 }
 
-/// Render a Quip export or Pi v3 session file as HTML without a daemon, as
-/// Pi's `--export` does. The file is imported into a private scratch journal
+/// Render a Quip export or version 3 session file as HTML without a daemon, as
+/// `--export` does. The file is imported into a private scratch journal
 /// that is deleted afterwards; nothing in it runs. The page names the session
 /// recorded in the file. The returned path is `output` as given.
 pub fn render_session_file(input: &Path, output: &Path) -> crate::Result<crate::ExportedSession> {
@@ -836,23 +862,23 @@ pub fn render_session_file(input: &Path, output: &Path) -> crate::Result<crate::
                 .id;
             (session, header)
         }
-        SessionImportFormat::PiV3 => {
-            let bytes = read_pi_bytes(reader()?, length).map_err(reply_error)?;
+        SessionImportFormat::LegacyV3 => {
+            let bytes = read_legacy_bytes(reader()?, length).map_err(reply_error)?;
             let sha256 = digest_reader(&bytes[..]).map_err(reply_error)?;
-            let prepared = prepare_pi_file(&bytes, &sha256, &blobs)
+            let prepared = prepare_legacy_file(&bytes, &sha256, &blobs)
                 .map_err(|error| crate::RuntimeError::State(error.to_string()))?;
-            // Pi's export names the session recorded in its header.
+            // The export names the session recorded in its header.
             let header = HtmlHeader {
                 session_id: prepared.original_session_id.clone(),
                 updated_at: None,
             };
-            let request = PiImportRequest {
+            let request = LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
             };
             let session = store
-                .import_pi(&request, prepared, now)
+                .import_legacy(&request, prepared, now)
                 .map_err(store_error)?
                 .revision
                 .session_id;

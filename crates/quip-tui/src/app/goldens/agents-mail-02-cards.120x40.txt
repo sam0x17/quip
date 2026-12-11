@@ -1,0 +1,40 @@
+ 4. Is step 4 of the migration reversible?
+ 5. Is step 5 of the migration reversible?
+ 6. Is step 6 of the migration reversible?
+ 7. Is step 7 of the migration reversible?
+ 8. Is step 8 of the migration reversible?
+ 9. Is step 9 of the migration reversible?
+ 10. Is step 10 of the migration reversible?
+ 11. Is step 11 of the migration reversible?
+ 12. Is step 12 of the migration reversible?
+
+
+
+ Agent activity
+
+ Agent answer from Tester · 36df743f
+
+ Yes: the fixtures cover the backfill.
+
+
+
+ Agent activity
+
+ Agent result from Tester · b629f054
+
+ All 212 store tests pass.
+
+
+
+ Agent activity
+
+ Legacy update from agent 799e5cbd · 35746c69
+
+ Mail from before agent-comms.
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                                      local-qwen4 • high

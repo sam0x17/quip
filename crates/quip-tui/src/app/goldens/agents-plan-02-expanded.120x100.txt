@@ -1,0 +1,100 @@
+ ctrl+d to exit (empty)
+ ctrl+z to suspend
+ ctrl+k to delete to end
+ shift+tab to cycle thinking level
+ ctrl+p/shift+ctrl+p to cycle models
+ ctrl+l to select model
+ ctrl+o to expand tools
+ ctrl+t to expand thinking
+ ctrl+g for external editor
+ / for commands
+ ! to run bash
+ !! to run bash (no context)
+ option+enter to queue follow-up
+ option+up to edit all queued messages
+ ctrl+v to paste files on macOS, images, or text
+ drop files to attach
+
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
+
+
+
+ Plan the migration, take 1.
+
+
+
+ propose_plan 3 steps · 2 sub-agents on other models
+
+ Summary: Split the store migration into three reversible steps.
+ Steps:
+ 1. Add the new column
+ 2. Backfill it in batches
+ 3. Drop the old column
+ Sub-agents:
+ 2 × gpt-oss-120b · effort high · context 128k: Review each step
+ 1 × local-qwen4: Run the store tests
+ Approved at 14:03 (plan 7f3a91c2).
+
+
+
+ Plan the migration, take 2.
+
+
+
+ propose_plan 3 steps · 2 sub-agents on other models
+
+ Summary: Split the store migration into three reversible steps.
+ Steps:
+ 1. Add the new column
+ 2. Backfill it in batches
+ 3. Drop the old column
+ Sub-agents:
+ 2 × gpt-oss-120b · effort high · context 128k: Review each step
+ 1 × local-qwen4: Run the store tests
+ The user did not approve the plan. Keep planning.
+
+
+
+ Plan the migration, take 3.
+
+
+
+ propose_plan 3 steps · 2 sub-agents on other models
+
+ Summary: Split the store migration into three reversible steps.
+ Steps:
+ 1. Add the new column
+ 2. Backfill it in batches
+ 3. Drop the old column
+ Sub-agents:
+ 2 × gpt-oss-120b · effort high · context 128k: Review each step
+ 1 × local-qwen4: Run the store tests
+ The user declined the plan.
+
+
+
+ Plan the migration, take 4.
+
+
+
+ propose_plan 3 steps · 2 sub-agents on other models
+
+ Summary: Split the store migration into three reversible steps.
+ Steps:
+ 1. Add the new column
+ 2. Backfill it in batches
+ 3. Drop the old column
+ Sub-agents:
+ 2 × gpt-oss-120b · effort high · context 128k: Review each step
+ 1 × local-qwen4: Run the store tests
+
+ Not shown: no client was attached to approve it.
+
+
+ Tool output: expanded
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                                      local-qwen4 • high

@@ -10,7 +10,7 @@ fn setup() -> PreparedSetup {
     PreparedSetup {
         models: ModelChoice {
             model: None,
-            thinking: Some(PiThinkingLevel::High),
+            thinking: Some(ThinkingLevel::High),
         },
         name: Some("rpc ephemeral".into()),
     }

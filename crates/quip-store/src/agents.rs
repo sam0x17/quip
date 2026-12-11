@@ -237,6 +237,10 @@ pub struct AgentPolicy {
     pub max_fan_out: NonZeroU16,
     pub max_depth: NonZeroU16,
     pub max_pending_mail: NonZeroU16,
+    /// The settings ceiling, which the runtime applies to every agent live.
+    /// It only decides whether a child may be started at all: a child's
+    /// stored permissions are bounded by its parent's, or by full access
+    /// under a root chat, so a later widening reaches it.
     pub root_permissions: AgentPermissions,
     pub model: String,
     /// Whether the engine admits new turns. Mail to an idle recipient is
@@ -450,7 +454,7 @@ impl Store {
         mail::reply_recipient(&self.connection, sender, reply_to)
     }
 
-    /// The format 2 envelope of the mail batch `id` is about to read at
+    /// The envelope of the mail batch `id` is about to read at
     /// `now`, or `None` where agent mail does not exist.
     pub fn mail_envelope(
         &self,
@@ -724,8 +728,26 @@ fn spawn(
         },
         now,
     )?;
+    // A child that names no model runs on its parent's selection; one that
+    // names the daemon's model runs on it: naming a model drops the
+    // parent's choice.
+    if spec.model.is_none() {
+        chat_models::inherit(tx, parent.id, spec.id)?;
+    }
     if !active_schema {
         schema::activate_agents(tx, path)?;
+    }
+    // A child working in its parent's directory also runs where the parent
+    // does; a worktree child has a directory of its own.
+    if matches!(
+        spec.workspace,
+        AgentWorkspace::Research | AgentWorkspace::Shared
+    ) && let Some(cwd_override) = parent
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.as_deref())
+    {
+        environment_binding::inherit_override(tx, path, spec.id, parent.id, cwd_override, now)?;
     }
     let agent = AgentRecord {
         id: spec.id,
@@ -807,7 +829,7 @@ fn check_spawn(
             agent.permissions,
             agent.model.as_str(),
         ),
-        None if parent.parent_id.is_none() => (1, policy.root_permissions, policy.model.as_str()),
+        None if parent.parent_id.is_none() => (1, AgentPermissions::FULL, policy.model.as_str()),
         None => {
             return Err(StoreError::Invalid(
                 "delegation requires a registered parent or a root chat".into(),
@@ -821,13 +843,16 @@ fn check_spawn(
             policy.max_depth.get()
         )));
     }
-    if !inherited.spawn
-        || !policy.root_permissions.spawn
-        || !inherited.allows(spec.permissions)
-        || !policy.root_permissions.allows(spec.permissions)
-    {
+    // The child's cap is bounded by its parent's, never by the settings,
+    // which limit every agent live; they only decide whether one may start.
+    if !inherited.spawn || !inherited.allows(spec.permissions) {
         return Err(StoreError::Invalid(
-            "child permissions must be within the parent and root policy".into(),
+            "child permissions must be within the parent's".into(),
+        ));
+    }
+    if !policy.root_permissions.spawn {
+        return Err(StoreError::Invalid(
+            "sub-agents are turned off in the agent permissions".into(),
         ));
     }
     if spec.permissions.shell && spec.permissions.files != AgentFileAccess::ReadWrite {
@@ -1151,7 +1176,11 @@ fn cancel_family(
     }
 }
 
-fn put_agent(connection: &Connection, child: &mut AgentRecord, now: TimestampMs) -> Result<()> {
+pub(super) fn put_agent(
+    connection: &Connection,
+    child: &mut AgentRecord,
+    now: TimestampMs,
+) -> Result<()> {
     child.revision = increment(child.revision)?;
     child.updated_at = child.updated_at.max(now);
     connection.execute(
@@ -1447,10 +1476,15 @@ fn peer_label(c: &Connection, viewer: SessionId, peer: SessionId) -> Result<Stri
     session_label(c, peer)
 }
 
-/// The leading characters of an ID, for prose that also names it in full or
-/// that echoes an ID the reader supplied.
+/// The last eight characters of an ID, for prose that also names it in full
+/// or that echoes an ID the reader supplied. IDs are UUIDv7s, whose first
+/// eight characters are the time they were made and are shared by every ID
+/// made within about a minute; the last eight are random. The terminal shows
+/// the same eight.
 fn short_id(id: impl std::fmt::Display) -> String {
-    id.to_string().chars().take(8).collect()
+    let id = id.to_string();
+    let skip = id.chars().count().saturating_sub(8);
+    id.chars().skip(skip).collect()
 }
 
 /// The first `chars` characters of `text` on one line, marked when cut.

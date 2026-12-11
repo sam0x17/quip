@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_wire_names_and_sampling_match_pi_configuration() {
+    fn reasoning_wire_names_and_sampling_match_the_reference_configuration() {
         assert_eq!(ReasoningLevel::default(), ReasoningLevel::High);
         assert_eq!(
             QWEN_REASONING_LEVELS.map(ReasoningLevel::as_str),
@@ -238,6 +238,23 @@ mod tests {
                     top_k: Some(20)
                 }
             );
+        }
+    }
+
+    /// The Pirate Face planner maps each torrent file to one pin by SHA-256
+    /// and refuses a pin set with repeated content, so no manifest may have one.
+    #[test]
+    fn every_manifest_pins_distinct_content() {
+        for entry in &MODEL_CATALOG {
+            for manifest in [
+                mac_download_manifest(entry).unwrap(),
+                linux_download_manifest(entry).unwrap(),
+            ] {
+                let artifacts = manifest.artifacts();
+                let hashes: std::collections::BTreeSet<&str> =
+                    artifacts.iter().map(|artifact| artifact.sha256()).collect();
+                assert_eq!(hashes.len(), artifacts.len(), "{}", entry.id);
+            }
         }
     }
 

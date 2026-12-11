@@ -1,3 +1,8 @@
+pub use quip_types::SYSTEM_OVERRIDE_SECTION;
+
+/// The section that holds the user's custom prompt, appended to the base
+/// text.
+pub const CUSTOM_PROMPT_SECTION: &str = "custom_prompt";
 use quip_types::{SystemPatch, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,9 +23,26 @@ impl SystemState {
         *self = state.finish();
     }
 
+    /// The text the prompt starts with: the override section when present,
+    /// otherwise `content`.
+    pub fn base_text(&self) -> &str {
+        self.sections
+            .iter()
+            .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
+            .map_or(self.content.as_str(), |(_, value)| value.as_str())
+    }
+
+    /// The section values the prompt carries after [`Self::base_text`].
+    pub fn prompt_sections(&self) -> impl Iterator<Item = &str> {
+        self.sections
+            .iter()
+            .filter(|(name, _)| name != SYSTEM_OVERRIDE_SECTION)
+            .map(|(_, value)| value.as_str())
+    }
+
     pub fn render_prompt(&self) -> String {
-        std::iter::once(self.content.as_str())
-            .chain(self.sections.iter().map(|(_, value)| value.as_str()))
+        std::iter::once(self.base_text())
+            .chain(self.prompt_sections())
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n")

@@ -27,6 +27,9 @@ fn models() -> Vec<ChatModel> {
         context_tokens: 65_536,
         output_tokens: 4096,
         images: true,
+        context: None,
+        display_id: None,
+        external: None,
     }]
 }
 
@@ -170,11 +173,15 @@ fn stored_text_is_inline_or_a_preview_with_its_reference() {
                 source: thinking.clone(),
                 preview: "deep…".into(),
                 kind: TextBlobKind::Thinking,
+                item: None,
+                seal: None,
             },
             ContentBlock::TextBlob {
                 source: text.clone(),
                 preview: "hel…".into(),
                 kind: TextBlobKind::Text,
+                item: None,
+                seal: None,
             },
         ],
         tool_call_id: None,
@@ -217,11 +224,13 @@ fn assistant_messages_name_the_models_provider_and_their_stop_reason() {
         content: vec![
             ContentBlock::Thinking {
                 text: "plan".into(),
+                seal: None,
             },
             ContentBlock::ToolCall {
                 call_id: "call-1".into(),
                 name: "read".into(),
                 arguments: json!({"path": "a.txt"}),
+                item: None,
             },
         ],
         tool_call_id: None,
@@ -398,6 +407,8 @@ fn interrupted_replies_are_aborted_or_failed_assistant_messages() {
         message: "HTTP 500".into(),
         cause: None,
         retry_attempt: None,
+        provider_code: None,
+        status: None,
     })));
     assert_eq!(failed["message"]["stopReason"], "error");
     assert_eq!(failed["message"]["errorMessage"], "HTTP 500");

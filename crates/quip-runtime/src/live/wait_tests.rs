@@ -215,6 +215,7 @@ fn preview(lease: RunLease, stream_id: &str, revision: u64) -> TurnPreview {
         truncated: false,
         text_offset: 0,
         thinking_offset: 0,
+        settings_keys: None,
     }
 }
 
@@ -451,10 +452,12 @@ async fn a_later_phase_of_the_followed_stream_is_answered_with_the_commits_befor
     let mut head = fixture.head(id).await;
     // The executor publishes each of these phases in the stream it was
     // generating, after it commits: the stream's message and the tool's
-    // start, the tool's result, compaction, the run's end.
+    // start, the tool's result, a hold for an unreadable settings file,
+    // compaction, the run's end.
     for phase in [
         TurnPhase::ExecutingTool,
         TurnPhase::WaitingForModel,
+        TurnPhase::WaitingForSettings,
         TurnPhase::CountingTokens,
         TurnPhase::Compacting,
         TurnPhase::Paused,

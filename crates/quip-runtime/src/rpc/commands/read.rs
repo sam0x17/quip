@@ -12,8 +12,8 @@ use crate::rpc::{
 };
 use quip_types::{
     BlobRef, BranchId, ChatModel, ClientAction, ContentBlock, ContextMessage, ConversationNode,
-    MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, PiThinkingLevel, QueuedInputKind, Role,
-    RunState, ServerResult, SessionId, TextBlobKind, TokenUsage, TurnPhase,
+    MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, QueuedInputKind, Role, RunState,
+    ServerResult, SessionId, TextBlobKind, ThinkingLevel, TokenUsage, TurnPhase,
     rpc::{MAX_RPC_OUTPUT_RECORD_BYTES, RpcBlobRef, RpcError, RpcErrorCode},
 };
 use serde::Deserialize;
@@ -109,7 +109,7 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
     if let Some(model) = models.models.iter().find(|model| model.id == display.model) {
         state.insert("model".into(), shape::model(model));
     }
-    let thinking = PiThinkingLevel::parse(&display.thinking).unwrap_or(PiThinkingLevel::Off);
+    let thinking = ThinkingLevel::parse(&display.thinking).unwrap_or(ThinkingLevel::Off);
     state.insert("thinkingLevel".into(), thinking.as_str().into());
     state.insert("isStreaming".into(), working.is_some().into());
     let compacting = compacting || shared.jobs.compacting(session_id);
@@ -300,7 +300,7 @@ pub(super) async fn stored_text(
 ) -> Result<HashMap<String, Vec<u8>>, RpcError> {
     let bytes = text_blocks(contents.iter().copied()).fold(0_u64, |bytes, block| {
         bytes.saturating_add(match block {
-            ContentBlock::Text { text } => text.len() as u64,
+            ContentBlock::Text { text, .. } => text.len() as u64,
             ContentBlock::TextBlob { source, .. } => source.byte_length,
             _ => 0,
         })
@@ -323,7 +323,7 @@ pub(super) fn text_of(content: &[ContentBlock], bodies: &HashMap<String, Vec<u8>
     let mut text = String::new();
     for block in text_blocks([content]) {
         match block {
-            ContentBlock::Text { text: part } => text.push_str(part),
+            ContentBlock::Text { text: part, .. } => text.push_str(part),
             ContentBlock::TextBlob { source, .. } => {
                 if let Some(body) = bodies.get(&source.sha256) {
                     text.push_str(&String::from_utf8_lossy(body));
@@ -398,11 +398,12 @@ pub(super) async fn get_fork_messages(shared: &Arc<Shared>) -> Outcome {
 /// of a short text, is blank.
 fn has_text(content: &[ContentBlock]) -> bool {
     content.iter().any(|block| match block {
-        ContentBlock::Text { text } => !text.trim().is_empty(),
+        ContentBlock::Text { text, .. } => !text.trim().is_empty(),
         ContentBlock::TextBlob {
             source,
             preview,
             kind: TextBlobKind::Text,
+            ..
         } => !preview.trim().is_empty() || source.byte_length > preview.len() as u64,
         _ => false,
     })
@@ -960,8 +961,7 @@ mod tests {
             partial_response: Value::Null,
             failure: failed.then(|| AttemptFailure {
                 message: "HTTP 500".into(),
-                cause: None,
-                retry_attempt: None,
+                ..AttemptFailure::default()
             }),
         }
     }
@@ -971,12 +971,14 @@ mod tests {
             call_id: "call-1".into(),
             name: "bash".into(),
             arguments: json!({"command": "ls"}),
+            item: None,
         }
     }
 
     fn thinking() -> ContentBlock {
         ContentBlock::Thinking {
             text: "plan".into(),
+            seal: None,
         }
     }
 
@@ -989,6 +991,8 @@ mod tests {
             },
             preview: preview.into(),
             kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
         }
     }
 

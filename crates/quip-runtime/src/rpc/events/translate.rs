@@ -32,7 +32,7 @@ use crate::rpc::{
 use quip_types::{
     BranchId, ChatModel, ContentBlock, ConversationNode, DisplayProfile, Event, EventSequence,
     GoalId, GoalSlot, GoalStatusKind, JournalEvent, Message, ModelRetryStatus, NodeId, NodePayload,
-    PiThinkingLevel, QueuedInputKind, Role, Run, RunId, RunState, SessionId, TimestampMs,
+    QueuedInputKind, Role, Run, RunId, RunState, SessionId, ThinkingLevel, TimestampMs,
     ToolInvocation, ToolState, TurnPhase, TurnPreview,
     rpc::{RPC_AGENT_END_MESSAGES_BYTES, Resync, ResyncReason, RpcEvent},
 };
@@ -237,8 +237,8 @@ fn goal_goes_on(status: GoalStatusKind) -> bool {
     matches!(status, GoalStatusKind::Running | GoalStatusKind::Waiting)
 }
 
-fn thinking(display: &DisplayProfile) -> PiThinkingLevel {
-    PiThinkingLevel::parse(&display.thinking).unwrap_or(PiThinkingLevel::Off)
+fn thinking(display: &DisplayProfile) -> ThinkingLevel {
+    ThinkingLevel::parse(&display.thinking).unwrap_or(ThinkingLevel::Off)
 }
 
 fn now_ms() -> TimestampMs {

@@ -1,0 +1,12 @@
+ ⏺ Reviewer reporte
+ ⏺ Tester reported
+
+ Both agents
+ finished; the
+ migration is safe.
+
+────────────────────
+
+────────────────────
+/work/fixture/pro...
+0.0%/1.0M (auto)  lo

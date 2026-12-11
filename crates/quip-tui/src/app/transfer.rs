@@ -1,104 +1,80 @@
-//! Pi 1.8.0's `/import` confirmations: "Replace current session" before the
+//! The upstream 1.8.0 `/import` confirmations: "Replace current session" before the
 //! upload, and the missing working directory choice before the chat is made.
 
-use super::{Action, App};
-use crate::palette::role;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{style::Modifier, text::Line};
+use super::{
+    Action, App,
+    dialog::{Selector, SelectorKey},
+};
+use crossterm::event::KeyEvent;
+use ratatui::text::Line;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 const CANCELLED: &str = "Import cancelled";
 
 pub(super) enum Prompt {
-    /// Pi asks before every import because it replaces the open chat.
+    /// Upstream asks before every import because it replaces the open chat.
     Confirm {
-        /// The path as typed, which Pi shows in its messages.
+        /// The path as typed, which upstream shows in its messages.
         display: String,
         path: PathBuf,
-        selected: usize,
+        selector: Selector,
     },
     /// The file records a directory that does not exist here. The daemon
     /// holds the verified file until the user chooses.
-    MissingDirectory {
-        recorded: String,
-        fallback: String,
-        selected: usize,
-    },
+    MissingDirectory { selector: Selector },
 }
 
 impl Prompt {
-    fn title(&self) -> Vec<String> {
-        match self {
-            Self::Confirm { display, .. } => vec![
-                "Import session".into(),
-                format!("Replace current session with {display}?"),
-            ],
-            Self::MissingDirectory { recorded, .. } => {
-                vec![format!("Session cwd does not exist: {recorded}")]
-            }
+    /// The upstream `showExtensionConfirm`: the title and the question on two lines.
+    fn confirm(display: String, path: PathBuf) -> Self {
+        Self::Confirm {
+            selector: Selector::new(
+                format!("Import session\nReplace current session with {display}?"),
+                vec!["Yes".into(), "No".into()],
+            ),
+            display,
+            path,
         }
     }
 
     /// A Quip import always creates a new chat with new IDs bound to a local
-    /// directory, which is Pi's "Fork" choice. Pi's "Continue" keeps the
+    /// directory, which is the upstream "Fork" choice. The upstream "Continue" keeps the
     /// original session ID, so it has no equivalent here.
-    fn options(&self) -> Vec<String> {
-        match self {
-            Self::Confirm { .. } => vec!["Yes".into(), "No".into()],
-            Self::MissingDirectory { fallback, .. } => vec![
-                format!("Fork into {fallback} (new session ID, original kept)"),
-                "Cancel".into(),
-            ],
+    fn missing_directory(recorded: &str, fallback: &str) -> Self {
+        Self::MissingDirectory {
+            selector: Selector::new(
+                format!("Session cwd does not exist: {recorded}"),
+                vec![
+                    format!("Fork into {fallback} (new session ID, original kept)"),
+                    "Cancel".into(),
+                ],
+            ),
         }
     }
 
-    fn selected(&mut self) -> &mut usize {
+    fn selector(&self) -> &Selector {
         match self {
-            Self::Confirm { selected, .. } | Self::MissingDirectory { selected, .. } => selected,
+            Self::Confirm { selector, .. } | Self::MissingDirectory { selector } => selector,
         }
     }
 
-    /// Pi draws the title, each option and the hint with `Text`, which wraps
-    /// a long path instead of cutting it off.
+    fn selector_mut(&mut self) -> &mut Selector {
+        match self {
+            Self::Confirm { selector, .. } | Self::MissingDirectory { selector } => selector,
+        }
+    }
+
     pub(super) fn rows(&self, width: u16) -> Vec<Line<'static>> {
-        let text = |text: &str, style| crate::transcript::text_rows(text, width, style);
-        let rule = Line::styled("─".repeat(usize::from(width)), role("border"));
-        let accent = role("accent");
-        let mut lines = vec![rule.clone(), Line::raw("")];
-        lines.extend(text(
-            &self.title().join("\n"),
-            accent.add_modifier(Modifier::BOLD),
-        ));
-        lines.push(Line::raw(""));
-        let selected = match self {
-            Self::Confirm { selected, .. } | Self::MissingDirectory { selected, .. } => *selected,
-        };
-        for (index, option) in self.options().iter().enumerate() {
-            if index == selected {
-                lines.extend(text(&format!("→ {option}"), accent));
-            } else {
-                lines.extend(text(&format!("  {option}"), role("text")));
-            }
-        }
-        lines.push(Line::raw(""));
-        lines.extend(text(
-            "↑↓ navigate  enter select  escape/ctrl+c cancel",
-            role("muted"),
-        ));
-        lines.extend([Line::raw(""), rule]);
-        lines
+        self.selector().render(width)
     }
 }
 
 impl App {
-    /// Open Pi's confirmation for `/import PATH`.
+    /// Open the upstream confirmation for `/import PATH`.
     pub(super) fn confirm_import(&mut self, display: String) {
-        self.import_prompt = Some(Prompt::Confirm {
-            path: quip_runtime::normalize_path(&display),
-            display,
-            selected: 0,
-        });
+        let path = quip_runtime::normalize_path(&display);
+        self.import_prompt = Some(Prompt::confirm(display, path));
         self.status.clear();
     }
 
@@ -107,31 +83,16 @@ impl App {
         self.pending = false;
         self.switching = false;
         self.status.clear();
-        self.import_prompt = Some(Prompt::MissingDirectory {
-            recorded,
-            fallback,
-            selected: 0,
-        });
+        self.import_prompt = Some(Prompt::missing_directory(&recorded, &fallback));
     }
 
     pub(super) fn import_prompt_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
         let Some(prompt) = self.import_prompt.as_mut() else {
             return;
         };
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let count = prompt.options().len();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !control && !alt => {
-                let selected = prompt.selected();
-                *selected = selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') if !control && !alt => {
-                let selected = prompt.selected();
-                *selected = (*selected + 1).min(count - 1);
-            }
-            KeyCode::Enter | KeyCode::Char('\n') => {
-                let choice = *prompt.selected();
+        match prompt.selector_mut().key(key) {
+            SelectorKey::Confirm => {
+                let choice = prompt.selector().selected_index();
                 match self.import_prompt.take() {
                     Some(Prompt::Confirm { display, path, .. }) if choice == 0 => {
                         if self.send(actions, Action::Import { path, display }) {
@@ -149,17 +110,13 @@ impl App {
                     None => {}
                 }
             }
-            KeyCode::Esc => {
+            SelectorKey::Cancel => {
                 if let Some(prompt) = self.import_prompt.take() {
                     self.cancel_import(prompt, actions);
                 }
             }
-            KeyCode::Char('c') if control && !alt => {
-                if let Some(prompt) = self.import_prompt.take() {
-                    self.cancel_import(prompt, actions);
-                }
-            }
-            _ => {}
+            SelectorKey::ToggleTools => self.toggle_tool_output(),
+            SelectorKey::Moved | SelectorKey::Ignored => {}
         }
     }
 
@@ -170,5 +127,24 @@ impl App {
         }
         self.status.clear();
         self.transcript.add_notice(CANCELLED.into(), true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{attached, key};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn ctrl_o_in_an_import_question_expands_tool_output_as_upstream_does() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/import saved.jsonl", &tx);
+        let tools = app.tools;
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        assert_eq!(app.tools, !tools);
+        assert!(app.import_prompt.is_some());
+        assert!(rx.try_recv().is_err());
     }
 }

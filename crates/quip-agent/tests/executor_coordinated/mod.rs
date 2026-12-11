@@ -105,6 +105,7 @@ async fn restoring_a_settled_wait_neither_restarts_the_tool_nor_invokes_the_mode
                 call_id: call_id.clone(),
                 name: "agent_wait".into(),
                 arguments: arguments.clone(),
+                item: None,
             }],
             tool_call_id: None,
             model: None,
@@ -265,7 +266,7 @@ fn known_errors(fixture: &Fixture) -> Vec<String> {
             assert_ne!(outcome.structured_content["outcome_unknown"], true);
             assert_ne!(outcome.structured_content["agent_wait_registered"], true);
             match &outcome.content[..] {
-                [ContentBlock::Text { text }] => text.clone(),
+                [ContentBlock::Text { text, .. }] => text.clone(),
                 other => panic!("unexpected tool result content {other:?}"),
             }
         })
@@ -374,7 +375,7 @@ async fn coordination_call_cancelled_before_dispatch_is_not_unknown() {
 /// Delegates to the fixture journal, and accepts the next queued message to
 /// the root chat just before each final boundary, as if it arrived while the
 /// final response streamed.
-struct LateMail {
+pub(super) struct LateMail {
     inner: Arc<MemoryJournal>,
     blobs: Arc<BlobStore>,
     actor: AgentActor,
@@ -382,11 +383,14 @@ struct LateMail {
     late: Mutex<VecDeque<(MailKind, String)>>,
 }
 
-const LATE: &str = "Late note: the fixture moved to the archive.";
+pub(super) const LATE: &str = "Late note: the fixture moved to the archive.";
 
 impl LateMail {
     /// Mail from a running child's own turn arrives at each final boundary.
-    fn install(fixture: &mut Fixture, late: impl IntoIterator<Item = (MailKind, String)>) {
+    pub(super) fn install(
+        fixture: &mut Fixture,
+        late: impl IntoIterator<Item = (MailKind, String)>,
+    ) {
         let child = child_of(fixture);
         let actor = running_child(fixture, child);
         let route = (child, fixture.run.session_id);
@@ -466,7 +470,7 @@ impl Journal for LateMail {
 
 /// Where the run that staged each mail node on the fixture's branch says it
 /// staged it, oldest first.
-fn stagings(fixture: &Fixture) -> Vec<Option<MailStaging>> {
+pub(super) fn stagings(fixture: &Fixture) -> Vec<Option<MailStaging>> {
     fixture
         .history()
         .into_iter()
@@ -745,6 +749,7 @@ fn assistant_calls(fixture: &Fixture, calls: &[(&str, &str, Value)]) {
                 call_id: (*call_id).into(),
                 name: (*name).into(),
                 arguments: arguments.clone(),
+                item: None,
             })
             .collect(),
         tool_call_id: None,
@@ -1040,6 +1045,69 @@ async fn answer_mode_refuses_mutating_and_extension_tools_as_results() {
     assert!(!fixture.root.path().join("a.txt").exists());
     assert!(!fixture.root.path().join("b.txt").exists());
     assert_eq!(fixture.saved_run().state, RunState::Paused);
+}
+
+/// An answer run's own limits come before the agent permissions: a call
+/// both refuse reads the answer run's text, and is decided before it
+/// starts, so it settles from prepared and needs no reconciliation.
+#[tokio::test]
+async fn answer_mode_refuses_before_the_permissions_and_before_the_call_starts() {
+    let calls = json!([
+        {"index": 0, "id": "w", "type": "function", "function": {"name": "write", "arguments": json!({"path": "a.txt", "content": "a"}).to_string()}},
+        {"index": 1, "id": "b", "type": "function", "function": {"name": "bash", "arguments": json!({"command": "touch b.txt"}).to_string()}},
+        {"index": 2, "id": "l", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+    ]);
+    let server = FakeServer::start(vec![
+        Reply {
+            bytes: [
+                delta(json!({ "tool_calls": calls }), json!("tool_calls")),
+                b"data: [DONE]\n\n".to_vec(),
+            ]
+            .concat(),
+            hold_open: false,
+            status: 200,
+        },
+        answer("I can only answer while paused."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    // The settings allow reading only, and the parent gave no shell.
+    fixture.executor.permissions = Some(AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    });
+    fixture.executor.permission_ceiling = Some(Arc::new(|| {
+        quip_agent::executor::Ceiling::Ready(AgentPermissions::RESEARCH)
+    }));
+    let mode = answer_run(&mut fixture, paused);
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    assert_eq!(server.finish().await.len(), 2);
+    for tool in fixture.tools() {
+        assert_eq!(tool.state, ToolState::Settled, "{}", tool.name);
+        let outcome = tool.outcome.unwrap();
+        if tool.name == "ls" {
+            assert!(!outcome.is_error, "{outcome:?}");
+            continue;
+        }
+        let text = serde_json::to_string(&outcome.content).unwrap();
+        assert!(
+            text.contains("Not available while you are answering mail"),
+            "{}: {text}",
+            tool.name
+        );
+        assert!(outcome.not_started(), "{}: {outcome:?}", tool.name);
+        assert_eq!(
+            outcome.structured_content,
+            json!({"permission_denied": {"source": "answer_run"}, "not_started": true}),
+            "{}",
+            tool.name
+        );
+    }
+    assert!(!fixture.root.path().join("a.txt").exists());
+    assert!(!fixture.root.path().join("b.txt").exists());
 }
 
 #[tokio::test]

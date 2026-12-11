@@ -1,14 +1,15 @@
 //! The client's presentation files, loaded before the first frame: the keybinding file with its
-//! diagnostics, and the theme files with Pi's. Reads are blocking and bounded by each file's
+//! diagnostics, and the theme files with their diagnostics. Reads are blocking and bounded by each file's
 //! cap.
 
 use crate::{
     Presentation,
     keymap::{Keymap, Platform, conflicts, file},
-    settings::{Snapshot, Source},
+    settings::Snapshot,
     theme::registry::{self, Registry, Sources},
 };
 use quip_runtime::RuntimePaths;
+use quip_types::compat::{AGENT_DIR_VAR, HOME_AGENT_DIR};
 use std::{
     env,
     ffi::OsString,
@@ -18,36 +19,35 @@ use std::{
 /// Everything [`load`] read.
 pub(crate) struct Loaded {
     pub keybindings: Keybindings,
-    /// The saved settings, when the host has them and they can be read.
-    pub snapshot: Option<Snapshot>,
     /// The theme files of the saved `theme_paths`, the theme directories and `--theme`.
     pub themes: Registry,
-    /// The saved `theme_paths` the themes were loaded from: those of `snapshot`, or the ones
-    /// kept from the last settings read when these could not be read.
+    /// The saved `theme_paths` the themes were loaded from: those of the settings read, or the
+    /// ones kept from the last settings read when these could not be read.
     pub theme_paths: Vec<PathBuf>,
 }
 
 /// The keybinding file in use, what it sets, and what is wrong with it. Messages leave out the
-/// file's path: `path` heads them wherever they are listed, as Pi heads a theme's diagnostics.
+/// file's path: `path` heads them wherever they are listed, as a theme's diagnostics are headed.
 pub(crate) struct Keybindings {
-    /// The file the keymap came from: `<config>/keybindings.toml` or `.json`, or Pi's
+    /// The file the keymap came from: `<config>/keybindings.toml` or `.json`, or the compatible
     /// `<agent dir>/keybindings.json`. `None` when there is no file.
     pub path: Option<PathBuf>,
-    /// Pi's defaults for the platform with the file applied, or why the file could not be read,
+    /// The upstream defaults for the platform with the file applied, or why the file could not be read,
     /// such as a parse error with the parser's line and column.
     pub keymap: Result<Keymap, String>,
     /// Entries the file sets that have no effect, conflicts, and an ignored second file.
     pub issues: Vec<String>,
 }
 
-/// Read the presentation files for `paths`, finding Pi's agent directory and the home directory
-/// from this process's environment. Without settings, or with settings that cannot be read,
-/// themes still load from the theme directories and `--theme`, and from `kept_theme_paths`,
-/// the saved `theme_paths` of the last settings read, as Pi keeps its last settings when they
-/// cannot be read again.
+/// Read the presentation files for `paths` with `settings`, the saved settings just read,
+/// finding the compatible agent directory and the home directory from this process's
+/// environment. Without settings, or with settings that could not be read, themes still load
+/// from the theme directories and `--theme`, and from `kept_theme_paths`, the saved
+/// `theme_paths` of the last settings read, so the last settings that loaded stay in use when
+/// they cannot be read again.
 pub(crate) fn load(
     paths: &RuntimePaths,
-    source: Option<&dyn Source>,
+    settings: Option<&Snapshot>,
     options: &Presentation,
     platform: Platform,
     kept_theme_paths: &[PathBuf],
@@ -55,7 +55,7 @@ pub(crate) fn load(
     let cwd = env::current_dir().unwrap_or_default();
     load_in(
         paths,
-        source,
+        settings,
         options,
         platform,
         kept_theme_paths,
@@ -67,25 +67,24 @@ pub(crate) fn load(
 /// [`load`] with the environment and working directory given.
 pub(crate) fn load_in(
     paths: &RuntimePaths,
-    source: Option<&dyn Source>,
+    settings: Option<&Snapshot>,
     options: &Presentation,
     platform: Platform,
     kept_theme_paths: &[PathBuf],
     var: impl Fn(&str) -> Option<OsString>,
     cwd: &Path,
 ) -> Loaded {
-    let pi = pi_agent_dir(&var);
+    let agent_dir = compat_agent_dir(&var);
     let home = var("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
-    let snapshot = source.and_then(|source| source.open(paths).ok());
-    let theme_paths = snapshot.as_ref().map_or_else(
+    let theme_paths = settings.map_or_else(
         || kept_theme_paths.to_vec(),
-        |snapshot| snapshot.theme_paths.clone(),
+        |settings| settings.theme_paths.clone(),
     );
     let themes = registry::build(&Sources {
         config: &paths.config,
-        pi_agent_dir: pi.as_deref(),
+        pi_agent_dir: agent_dir.as_deref(),
         home: home.as_deref(),
         cwd,
         settings: &theme_paths,
@@ -93,8 +92,7 @@ pub(crate) fn load_in(
         no_themes: options.no_themes,
     });
     Loaded {
-        keybindings: keybindings(&paths.config, pi.as_deref(), platform),
-        snapshot,
+        keybindings: keybindings(&paths.config, agent_dir.as_deref(), platform),
         themes,
         theme_paths,
     }
@@ -103,10 +101,10 @@ pub(crate) fn load_in(
 /// Read the first keybinding file that exists (see [`file::locate`]).
 pub(crate) fn keybindings(
     config: &Path,
-    pi_agent_dir: Option<&Path>,
+    compat_agent_dir: Option<&Path>,
     platform: Platform,
 ) -> Keybindings {
-    let located = file::locate(config, pi_agent_dir);
+    let located = file::locate(config, compat_agent_dir);
     let mut issues = Vec::new();
     if located.ignored_json {
         issues.push(file::IGNORED_JSON.to_owned());
@@ -131,17 +129,17 @@ pub(crate) fn keybindings(
     }
 }
 
-/// Pi's agent directory, by the daemon's rule: `PI_CODING_AGENT_DIR` with a leading `~`
-/// expanded, else `$HOME/.pi/agent`. Empty variables count as unset.
-pub(crate) fn pi_agent_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+/// The compatible agent directory, by the daemon's rule: [`AGENT_DIR_VAR`] with a leading `~`
+/// expanded, else [`HOME_AGENT_DIR`] under `$HOME`. Empty variables count as unset.
+pub(crate) fn compat_agent_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let get = |name: &str| {
         var(name)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
     let home = get("HOME");
-    let Some(dir) = get("PI_CODING_AGENT_DIR") else {
-        return home.map(|home| home.join(".pi/agent"));
+    let Some(dir) = get(AGENT_DIR_VAR) else {
+        return home.map(|home| home.join(HOME_AGENT_DIR));
     };
     match (home, dir.strip_prefix("~")) {
         (Some(home), Ok(tail)) => Some(home.join(tail)),
@@ -160,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_pi_agent_dir_as_the_daemon_does() {
+    fn finds_the_compatible_agent_dir_as_the_daemon_does() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 pairs
@@ -170,35 +168,26 @@ mod tests {
             }
         };
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u")])),
-            Some(PathBuf::from("/home/u/.pi/agent"))
+            compat_agent_dir(env(&[("HOME", "/home/u")])),
+            Some(Path::new("/home/u").join(HOME_AGENT_DIR))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u"), ("PI_CODING_AGENT_DIR", "")])),
-            Some(PathBuf::from("/home/u/.pi/agent"))
+            compat_agent_dir(env(&[("HOME", "/home/u"), (AGENT_DIR_VAR, "")])),
+            Some(Path::new("/home/u").join(HOME_AGENT_DIR))
         );
         assert_eq!(
-            pi_agent_dir(env(&[
-                ("HOME", "/home/u"),
-                ("PI_CODING_AGENT_DIR", "~/π agent")
-            ])),
+            compat_agent_dir(env(&[("HOME", "/home/u"), (AGENT_DIR_VAR, "~/π agent")])),
             Some(PathBuf::from("/home/u/π agent"))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u"), ("PI_CODING_AGENT_DIR", "~pi")])),
-            Some(PathBuf::from("~pi"))
+            compat_agent_dir(env(&[("HOME", "/home/u"), (AGENT_DIR_VAR, "~other")])),
+            Some(PathBuf::from("~other"))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("PI_CODING_AGENT_DIR", "/srv/pi")])),
-            Some(PathBuf::from("/srv/pi"))
+            compat_agent_dir(env(&[(AGENT_DIR_VAR, "/srv/agent")])),
+            Some(PathBuf::from("/srv/agent"))
         );
-        assert_eq!(pi_agent_dir(env(&[])), None);
-    }
-
-    /// A settings host whose saved theme is `setting` and whose `theme_paths` are `paths`.
-    struct Saved {
-        setting: Option<&'static str>,
-        paths: Vec<PathBuf>,
+        assert_eq!(compat_agent_dir(env(&[])), None);
     }
 
     struct Unsaved;
@@ -216,26 +205,18 @@ mod tests {
         }
     }
 
-    /// A settings host whose settings cannot be read.
-    struct Unreadable;
-
-    impl Source for Unreadable {
-        fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
-            Err("settings.toml: expected `=`".into())
-        }
-    }
-
-    impl Source for Saved {
-        fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
-            let mut draft = crate::settings::Draft::default();
-            draft.appearance.theme = self.setting.map(str::to_owned);
-            Ok(Snapshot {
-                draft,
-                models: Vec::new(),
-                max_instances: None,
-                session: std::sync::Arc::new(Unsaved),
-                theme_paths: self.paths.clone(),
-            })
+    /// Saved settings whose theme is `setting` and whose `theme_paths` are `paths`.
+    fn saved(setting: Option<&str>, paths: Vec<PathBuf>) -> Snapshot {
+        let mut draft = crate::settings::Draft::default();
+        draft.appearance.theme = setting.map(str::to_owned);
+        Snapshot {
+            draft,
+            models: Vec::new(),
+            max_instances: None,
+            session: std::sync::Arc::new(Unsaved),
+            theme_paths: paths,
+            preferences: Default::default(),
+            overview: Default::default(),
         }
     }
 
@@ -271,10 +252,7 @@ mod tests {
             theme_paths: vec!["~/flag.json".into()],
             ..Presentation::default()
         };
-        let source = Saved {
-            setting: Some("saved"),
-            paths: vec!["saved".into()],
-        };
+        let settings = saved(Some("saved"), vec!["saved".into()]);
         let names = |loaded: &Loaded| -> Vec<String> {
             loaded
                 .themes
@@ -286,7 +264,7 @@ mod tests {
         let kept = [PathBuf::from("kept")];
         let loaded = load_in(
             &paths,
-            Some(&source),
+            Some(&settings),
             &options,
             Platform::default(),
             &kept,
@@ -295,12 +273,10 @@ mod tests {
         );
         assert_eq!(names(&loaded), ["saved", "configured", "from-pi", "flag"]);
         assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
-        let snapshot = loaded.snapshot.unwrap();
-        assert_eq!(snapshot.draft.appearance.theme.as_deref(), Some("saved"));
         // Settings that cannot be read keep the `theme_paths` of the last ones read.
         let loaded = load_in(
             &paths,
-            Some(&Unreadable),
+            None,
             &options,
             Platform::default(),
             &[PathBuf::from("saved")],
@@ -309,8 +285,7 @@ mod tests {
         );
         assert_eq!(names(&loaded), ["saved", "configured", "from-pi", "flag"]);
         assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
-        assert!(loaded.snapshot.is_none());
-        // Without a settings host, everything else still loads.
+        // Without settings or kept `theme_paths`, everything else still loads.
         let loaded = load_in(
             &paths,
             None,
@@ -321,7 +296,6 @@ mod tests {
             root.path(),
         );
         assert_eq!(names(&loaded), ["configured", "from-pi", "flag"]);
-        assert!(loaded.snapshot.is_none());
         assert_eq!(
             loaded.keybindings.keymap.unwrap().keys(Action::AppExit)[0].raw(),
             "ctrl+d"
@@ -338,16 +312,16 @@ mod tests {
     }
 
     #[test]
-    fn reads_pi_keybindings_when_quip_has_none() {
+    fn reads_compatible_keybindings_when_quip_has_none() {
         let config = tempfile::tempdir().unwrap();
-        let pi = tempfile::tempdir().unwrap();
-        let path = pi.path().join("keybindings.json");
+        let agent_dir = tempfile::tempdir().unwrap();
+        let path = agent_dir.path().join("keybindings.json");
         fs::write(
             &path,
             r#"{"app.session.new": "ctrl+l", "selectModel": "alt+m", "app.sesion.new": "x"}"#,
         )
         .unwrap();
-        let loaded = keybindings(config.path(), Some(pi.path()), Platform::default());
+        let loaded = keybindings(config.path(), Some(agent_dir.path()), Platform::default());
         assert_eq!(loaded.path, Some(path));
         let keymap = loaded.keymap.unwrap();
         assert_eq!(keys(&keymap, Action::AppSessionNew), ["ctrl+l"]);

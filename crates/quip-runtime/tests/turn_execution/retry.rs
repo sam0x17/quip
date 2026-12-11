@@ -36,6 +36,7 @@ async fn restart_interrupts_a_scheduled_retry_without_a_request_and_resume_clear
                             message: "Service Unavailable".into(),
                             cause: Some(TransientCause::ServerError),
                             retry_attempt: Some(1),
+                            ..AttemptFailure::default()
                         }),
                     },
                     lease: Some(run.lease()),

@@ -16,6 +16,12 @@ pub enum ApplyClass {
     Unused,
     /// Read by clients. The terminal that saved it applies it.
     Client,
+    /// Read by the daemon at every check: each tool dispatch and the tool
+    /// list of each model request, including a request already waiting for
+    /// an inference slot. Work that waits for a permission is checked again
+    /// when it changes, and the settings editor writes it before any change
+    /// that waits for a restart.
+    Immediate,
     /// Read by the daemon each time it is used, such as before a tool
     /// dispatch or a prompt lookup.
     NextUse,
@@ -32,6 +38,7 @@ impl ApplyClass {
         match self {
             Self::Unused => "unused",
             Self::Client => "client",
+            Self::Immediate => "immediate",
             Self::NextUse => "next_use",
             Self::NextTurn => "next_turn",
             Self::DaemonStart => "next_daemon_start",
@@ -47,7 +54,11 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("external_editor", ApplyClass::Client),
     ("appearance", ApplyClass::Client),
     ("theme_paths", ApplyClass::Client),
-    ("lightpanda", ApplyClass::NextUse),
+    ("lightpanda", ApplyClass::Immediate),
+    // The longest entry wins, so the rest of `[agents]` keeps its own class.
+    ("agents.permissions", ApplyClass::Immediate),
+    // A project-trust read takes it from the file each time.
+    ("default_project_trust", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
@@ -55,17 +66,26 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
+    ("providers", ApplyClass::NextUse),
+    // Every model download reads it when it starts.
+    ("pirate_face_fallback", ApplyClass::NextUse),
     ("system_prompt", ApplyClass::NextTurn),
     ("skills", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
-    ("context", ApplyClass::Unused),
-    ("thinking", ApplyClass::Unused),
-    ("goals", ApplyClass::Unused),
-    ("ui", ApplyClass::Unused),
-    ("images", ApplyClass::Unused),
+    ("context", ApplyClass::NextTurn),
+    ("thinking", ApplyClass::NextTurn),
+    // Goal recovery reads it when the daemon starts. That is a use, not a
+    // restart the save waits for, so no restart is reported for it.
+    ("goals", ApplyClass::NextUse),
+    // The terminal reads it when it starts.
+    ("ui", ApplyClass::Client),
+    // Runs read it before each model request.
+    ("images", ApplyClass::NextUse),
+    // Quip has no image resizer, so nothing reads it.
+    ("images.auto_resize", ApplyClass::Unused),
 ];
 
 /// The table entry for `path`, if one covers it.
@@ -119,9 +139,12 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         goals: _,
         ui: _,
         images: _,
+        providers: _,
         lightpanda: _,
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
+        pirate_face_fallback: _,
+        default_project_trust: _,
     } = after;
     let before = settings_for_merge(before)?;
     let after = settings_for_merge(after)?;
@@ -135,7 +158,10 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
     Ok(changes)
 }
 
-/// The changed paths that take effect only at the next daemon start.
+/// The changed paths that take effect only at the next daemon start. A
+/// daemon reports these and nothing else as waiting for a restart, so
+/// `immediate`, `next_use` and `next_turn` changes saved since it started,
+/// such as the agent permissions, never make it look out of date.
 pub fn restart_pending(before: &Settings, after: &Settings) -> SettingsResult<Vec<String>> {
     Ok(changes(before, after)?
         .into_iter()
@@ -151,6 +177,13 @@ pub fn activation(changes: &[SettingsChange]) -> &'static str {
         .map(|change| change.class)
         .max()
         .map_or("none", ApplyClass::label)
+}
+
+/// Whether the settings editor writes `change` in its live part, before the
+/// changes that wait for a restart: every change below `next_turn`, and the
+/// prompt and skills when the daemon reads them at each turn (`reads_turn`).
+pub fn applies_live(change: &SettingsChange, reads_turn: bool) -> bool {
+    change.class < ApplyClass::NextTurn || (change.class == ApplyClass::NextTurn && reads_turn)
 }
 
 fn diff(
@@ -199,6 +232,20 @@ fn record(path: &[String], changes: &mut Vec<SettingsChange>) {
         path: render(path),
         class: class_of(path),
     });
+}
+
+/// Whether two dotted keys name the same setting, however each quotes its
+/// keys, such as `thinking.models."qwen4"` and `thinking.models.qwen4`. A
+/// key that does not parse names none.
+pub fn same_path(first: &str, second: &str) -> bool {
+    let keys = |path: &str| {
+        toml_edit::Key::parse(path).ok().map(|keys| {
+            keys.iter()
+                .map(|key| key.get().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    keys(first).is_some_and(|first| Some(first) == keys(second))
 }
 
 /// A dotted key, quoting each key that is not bare.
@@ -264,8 +311,12 @@ pub enum AppliedState {
     AppliedLive,
     /// These saved changes take effect at the next daemon start.
     RestartRequired { paths: Vec<String> },
-    /// The daemon runs with command-line overrides of the saved settings.
-    Overrides,
+    /// The daemon runs with command-line overrides of `[execution]`, so the
+    /// saved execution settings apply only when it starts without them. It
+    /// reads the rest of the file as any daemon does, and `changes_applied`
+    /// says whether every change saved since it started is in effect, as a
+    /// change to the agent permissions always is.
+    Overrides { changes_applied: bool },
     /// The daemon cannot read the saved settings and keeps the last valid
     /// ones. The message names keys, never values.
     Invalid { error: String },
@@ -294,9 +345,22 @@ pub fn applied_state(
     let Some(record) = record.filter(|record| record.daemon == status.identity) else {
         return AppliedState::Unrecorded;
     };
+    let saved = saved_state(desired, record, status);
     if record.ran_with_overrides() {
-        return AppliedState::Overrides;
+        return AppliedState::Overrides {
+            changes_applied: saved.is_applied(),
+        };
     }
+    saved
+}
+
+/// [`applied_state`] for the daemon that wrote `record`, apart from its
+/// overrides.
+fn saved_state(
+    desired: Option<&SettingsStamp>,
+    record: &AppliedSettings,
+    status: &LifecycleStatus,
+) -> AppliedState {
     let invalid = || {
         let error = status.settings.as_ref()?.error.clone()?;
         Some(AppliedState::Invalid { error })
@@ -335,6 +399,21 @@ pub fn applied_state(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_path_names_one_setting_however_it_quotes_its_keys() {
+        assert!(same_path(
+            "thinking.models.\"qwen4\"",
+            "thinking.models.qwen4"
+        ));
+        assert!(same_path(
+            "thinking.models.\"qwen3.5\"",
+            &render(&["thinking".into(), "models".into(), "qwen3.5".into()])
+        ));
+        assert!(!same_path("thinking.models.qwen4", "thinking.models"));
+        assert!(!same_path("ui.tui_mode", "ui.tui_mode."));
+        assert!(!same_path("ui.", "ui."));
+    }
+
     fn paths(changes: &[SettingsChange]) -> Vec<(&str, ApplyClass)> {
         changes
             .iter()
@@ -356,13 +435,21 @@ external_editor = "editor"
 lightpanda = false
 lightpanda_executable = "/bin/lightpanda"
 lightpanda_idle_timeout_seconds = 120
+pirate_face_fallback = false
+default_project_trust = "never"
 "#,
         ) + r#"
 [appearance]
-hide_thinking = true
+hide_thinking = false
 
 [skills]
 codex = false
+
+[agents.permissions]
+files = "read_write"
+shell = false
+browser = true
+spawn = true
 
 [agents]
 max_depth = 5
@@ -379,6 +466,9 @@ url = "http://127.0.0.1:1/mcp"
 
 [extensions.example]
 command = "/bin/true"
+
+[providers.claude]
+enabled = "auto"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
         settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
@@ -422,27 +512,34 @@ command = "/bin/true"
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
         ("theme_paths", ApplyClass::Client),
-        ("lightpanda", ApplyClass::NextUse),
+        ("lightpanda", ApplyClass::Immediate),
+        ("default_project_trust", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
         ("prompt_paths", ApplyClass::NextUse),
+        ("providers", ApplyClass::NextUse),
+        ("pirate_face_fallback", ApplyClass::NextUse),
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
         ("execution", ApplyClass::DaemonStart),
         ("model_storage", ApplyClass::DaemonStart),
         ("lightpanda_executable", ApplyClass::DaemonStart),
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
-        ("context", ApplyClass::Unused),
-        ("thinking", ApplyClass::Unused),
-        ("goals", ApplyClass::Unused),
-        ("ui", ApplyClass::Unused),
-        ("images", ApplyClass::Unused),
+        ("context", ApplyClass::NextTurn),
+        ("thinking", ApplyClass::NextTurn),
+        ("goals", ApplyClass::NextUse),
+        ("ui", ApplyClass::Client),
+        ("images", ApplyClass::NextUse),
     ];
 
     /// Keys inside a field that have a row of their own, with the class
     /// docs/development.md gives them.
-    const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[("agents.mail", ApplyClass::NextUse)];
+    const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[
+        ("agents.mail", ApplyClass::NextUse),
+        ("agents.permissions", ApplyClass::Immediate),
+        ("images.auto_resize", ApplyClass::Unused),
+    ];
 
     #[test]
     fn every_settings_field_has_a_row_with_its_documented_class() {
@@ -459,7 +556,7 @@ command = "/bin/true"
         let mut rows = top;
         rows.sort_unstable();
         assert_eq!(rows, fields, "every field needs exactly one row");
-        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(field, _)| *field).collect();
+        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(path, _)| *path).collect();
         documented.sort_unstable();
         assert_eq!(documented, fields, "every field needs a documented class");
         for (field, class) in DOCUMENTED.iter().chain(DOCUMENTED_NESTED) {
@@ -519,18 +616,65 @@ command = "/bin/true"
             class_of(&path("mcp.servers.x.enabled")),
             ApplyClass::NextUse
         );
-        assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Unused);
+        assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Client);
+        assert_eq!(class_of(&path("images.block_images")), ApplyClass::NextUse);
+        assert_eq!(class_of(&path("images.auto_resize")), ApplyClass::Unused);
+        assert_eq!(
+            class_of(&path("context.reserve_tokens")),
+            ApplyClass::NextTurn
+        );
+        assert_eq!(class_of(&path("thinking.default")), ApplyClass::NextTurn);
+        assert_eq!(
+            class_of(&path("goals.resume_after_restart")),
+            ApplyClass::NextUse
+        );
+        assert_eq!(
+            class_of(&path("thinking.models.local-qwen4")),
+            ApplyClass::NextTurn
+        );
         assert_eq!(class_of(&path("appearance.theme")), ApplyClass::Client);
         assert_eq!(class_of(&path("theme_paths")), ApplyClass::Client);
         assert_eq!(
             class_of(&path("lightpanda_executable")),
             ApplyClass::DaemonStart
         );
-        assert_eq!(class_of(&path("lightpanda")), ApplyClass::NextUse);
-        assert_eq!(class_of(&path("providers.x")), ApplyClass::DaemonStart);
+        assert_eq!(class_of(&path("lightpanda")), ApplyClass::Immediate);
+        assert_eq!(class_of(&path("unknown_table.x")), ApplyClass::DaemonStart);
+        // A chat reads `[providers]` again at every model request.
+        assert_eq!(
+            class_of(&path("providers.claude.enabled")),
+            ApplyClass::NextUse
+        );
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);
+        assert!(ApplyClass::NextUse > ApplyClass::Immediate);
+        assert!(ApplyClass::Immediate > ApplyClass::Client);
         assert!(ApplyClass::Client > ApplyClass::Unused);
+    }
+
+    #[test]
+    fn blocking_images_applies_at_the_next_request_and_auto_resize_is_only_saved() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.images.block_images = true;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [("images.block_images", ApplyClass::NextUse)]
+        );
+        assert_eq!(activation(&found), "next_use");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+
+        after.images.auto_resize = false;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("images.auto_resize", ApplyClass::Unused),
+                ("images.block_images", ApplyClass::NextUse),
+            ]
+        );
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
     #[test]
@@ -544,7 +688,7 @@ command = "/bin/true"
             paths(&found),
             [
                 ("system_prompt", ApplyClass::NextTurn),
-                ("thinking.models.\"qwen3.5\"", ApplyClass::Unused),
+                ("thinking.models.\"qwen3.5\"", ApplyClass::NextTurn),
             ]
         );
         assert_eq!(activation(&found), "next_turn");
@@ -560,6 +704,170 @@ command = "/bin/true"
         );
         assert!(changes(&after, &after).unwrap().is_empty());
         assert_eq!(activation(&[]), "none");
+    }
+
+    /// The entries match whole keys, so `agents.permissions` covers its
+    /// leaves and no other `[agents]` key.
+    #[test]
+    fn agent_permissions_have_their_own_class_within_agents() {
+        let path = |text: &str| -> Vec<String> { text.split('.').map(str::to_owned).collect() };
+        assert_eq!(
+            class_of(&path("agents.permissions.shell")),
+            ApplyClass::Immediate
+        );
+        assert_eq!(class_of(&path("agents.permissions")), ApplyClass::Immediate);
+        for other in [
+            "agents.max_depth",
+            "agents.max_fan_out",
+            "agents.default_workspace",
+            "agents.permissionsx",
+        ] {
+            assert_eq!(class_of(&path(other)), ApplyClass::NextUse, "{other}");
+        }
+    }
+
+    /// T29. One save changes leaves of every live class and one read at
+    /// startup. Each keeps its class, the slowest names the activation, and
+    /// the settings editor's live part leaves the startup leaf for the rest,
+    /// with the prompt when the daemon reads it only at startup.
+    #[test]
+    fn a_save_splits_into_its_live_leaves_and_those_read_at_startup() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.agents.permissions.shell = false;
+        after.lightpanda = false;
+        after.agents.max_depth = 5u16.try_into().unwrap();
+        after.system_prompt = "new".into();
+        after.lightpanda_idle_timeout_seconds = 5;
+        let found = changes(&before, &after).unwrap();
+        let mut sorted = paths(&found);
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            [
+                ("agents.max_depth", ApplyClass::NextUse),
+                ("agents.permissions.shell", ApplyClass::Immediate),
+                ("lightpanda", ApplyClass::Immediate),
+                ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
+                ("system_prompt", ApplyClass::NextTurn),
+            ]
+        );
+        assert_eq!(activation(&found), "next_daemon_start");
+        assert_eq!(
+            restart_pending(&before, &after).unwrap(),
+            ["lightpanda_idle_timeout_seconds"]
+        );
+
+        // The live part the editor writes first, for a daemon that reads the
+        // prompt at each turn and for one that reads it only at startup, and
+        // the rest it saves after it.
+        let restart = ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart);
+        for (reads_turn, slowest, rest) in [
+            (true, "next_turn", vec![restart]),
+            (
+                false,
+                "next_use",
+                vec![restart, ("system_prompt", ApplyClass::NextTurn)],
+            ),
+        ] {
+            let live = before
+                .with_changes(&before, &after, |change| applies_live(change, reads_turn))
+                .unwrap();
+            assert_eq!(
+                activation(&changes(&before, &live).unwrap()),
+                slowest,
+                "{reads_turn}"
+            );
+            assert!(restart_pending(&before, &live).unwrap().is_empty());
+            let left = changes(&live, &after).unwrap();
+            let mut left = paths(&left);
+            left.sort_unstable();
+            assert_eq!(left, rest, "{reads_turn}");
+        }
+    }
+
+    /// T29. A daemon reports a restart only for the saved leaves it reads at
+    /// startup, so live changes saved since it started leave it applied.
+    #[test]
+    fn only_leaves_read_at_startup_wait_for_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::open(root.path().join("config")).unwrap();
+        let startup = store.initialize(Settings::default()).unwrap();
+        let daemon = crate::settings::LiveSettings::new(crate::settings::SettingsBaseline::new(
+            store.clone(),
+            Some(startup.clone()),
+            startup.settings.clone(),
+        ));
+        let state_of = |saved: &crate::settings::SettingsSnapshot| {
+            let current = status(Some(daemon.status()));
+            let started = record(&current, Some(startup.stamp.clone()));
+            applied_state(Some(&saved.stamp), Some(&started), &current)
+        };
+
+        let mut settings = startup.settings.clone();
+        settings.agents.permissions.shell = false;
+        settings.lightpanda = false;
+        settings.agents.max_depth = 5u16.try_into().unwrap();
+        settings.system_prompt = "new".into();
+        settings.lightpanda_idle_timeout_seconds = 5;
+        let saved = store.update(&startup.stamp, settings.clone()).unwrap();
+        assert_eq!(
+            state_of(&saved),
+            AppliedState::RestartRequired {
+                paths: vec!["lightpanda_idle_timeout_seconds".into()]
+            }
+        );
+
+        settings.lightpanda_idle_timeout_seconds = startup.settings.lightpanda_idle_timeout_seconds;
+        let saved = store.update(&saved.stamp, settings).unwrap();
+        assert_ne!(saved.settings.agents, startup.settings.agents);
+        assert_eq!(state_of(&saved), AppliedState::AppliedLive);
+    }
+
+    /// A daemon run with overrides of `[execution]` reads the agent
+    /// permissions from the file as any other does, so it reports them in
+    /// effect, and still names its overrides.
+    #[test]
+    fn a_daemon_run_with_overrides_says_whether_the_changes_saved_since_are_in_effect() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::open(root.path().join("config")).unwrap();
+        let startup = store.initialize(Settings::default()).unwrap();
+        let daemon = crate::settings::LiveSettings::new(crate::settings::SettingsBaseline::new(
+            store.clone(),
+            Some(startup.clone()),
+            startup.settings.clone(),
+        ));
+        let state_of = |saved: &crate::settings::SettingsSnapshot| {
+            let current = status(Some(daemon.status()));
+            let started = AppliedSettings {
+                has_overrides: true,
+                ..record(&current, Some(startup.stamp.clone()))
+            };
+            assert!(started.ran_with_overrides());
+            applied_state(Some(&saved.stamp), Some(&started), &current)
+        };
+        let applied = AppliedState::Overrides {
+            changes_applied: true,
+        };
+        assert_eq!(state_of(&startup), applied);
+        assert!(
+            !applied.is_applied(),
+            "the saved execution settings are not"
+        );
+
+        let mut settings = startup.settings.clone();
+        settings.agents.permissions.shell = false;
+        let saved = store.update(&startup.stamp, settings.clone()).unwrap();
+        assert_eq!(state_of(&saved), applied);
+
+        settings.lightpanda_idle_timeout_seconds = 5;
+        let saved = store.update(&saved.stamp, settings).unwrap();
+        assert_eq!(
+            state_of(&saved),
+            AppliedState::Overrides {
+                changes_applied: false
+            }
+        );
     }
 
     #[test]
@@ -598,7 +906,9 @@ command = "/bin/true"
         assert!(overridden.ran_with_overrides());
         assert_eq!(
             applied_state(Some(&stamp), Some(&overridden), &current),
-            AppliedState::Overrides
+            AppliedState::Overrides {
+                changes_applied: true
+            }
         );
     }
 
@@ -632,7 +942,7 @@ command = "/bin/true"
             .unwrap();
         assert_eq!(
             paths(&changes(&after.settings, &moved.settings).unwrap()),
-            [("ui.autocomplete_max_visible", ApplyClass::Unused)]
+            [("ui.autocomplete_max_visible", ApplyClass::Client)]
         );
     }
 
@@ -650,6 +960,7 @@ command = "/bin/true"
             admission_open: true,
             operation: None,
             settings,
+            goals_paused_at_startup: 0,
         }
     }
 
@@ -718,7 +1029,9 @@ command = "/bin/true"
         let overrides = record(&current, None);
         assert_eq!(
             applied_state(Some(&stamp(1)), Some(&overrides), &current),
-            AppliedState::Overrides
+            AppliedState::Overrides {
+                changes_applied: false
+            }
         );
         // Without a readable saved file, the daemon's error explains it.
         let removed = status(live(1, &[], Some("the settings file was removed")));

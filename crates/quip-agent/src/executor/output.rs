@@ -5,44 +5,11 @@ impl Executor {
         &self,
         blocks: Vec<ContentBlock>,
     ) -> Result<Vec<ContentBlock>, ExecutorError> {
-        let mut result = Vec::new();
-        for block in blocks {
-            let thinking = matches!(&block, ContentBlock::Thinking { .. });
-            match block {
-                ContentBlock::Text { text } | ContentBlock::Thinking { text }
-                    if text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES =>
-                {
-                    let source =
-                        self.blobs
-                            .put(text.as_bytes(), "text/plain", text.len() as u64)?;
-                    let mut end = MAX_TEXT_BLOB_PREVIEW_BYTES;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    result.push(ContentBlock::TextBlob {
-                        source,
-                        preview: text[..end].to_owned(),
-                        kind: if thinking {
-                            TextBlobKind::Thinking
-                        } else {
-                            TextBlobKind::Text
-                        },
-                    });
-                }
-                block => result.push(block),
-            }
-        }
-        Ok(result)
+        Ok(bound_content(&self.blobs, blocks)?)
     }
 
     pub(super) fn bound_message(&self, message: &mut Message) -> Result<(), ExecutorError> {
-        message.content = self.bound_content(std::mem::take(&mut message.content))?;
-        if serialized_size(&message, quip_store::MAX_RECORD_BYTES / 2).is_none() {
-            return Err(ExecutorError::Invariant(
-                "assistant tool arguments exceed journal record capacity; no calls executed".into(),
-            ));
-        }
-        Ok(())
+        bound_message(&self.blobs, message)
     }
 
     pub(super) async fn persist_rejected_message(
@@ -59,6 +26,7 @@ impl Executor {
                 call_id,
                 name,
                 arguments,
+                ..
             } = block
             {
                 let bytes = serde_json::to_vec(arguments)
@@ -68,7 +36,11 @@ impl Executor {
                         .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
                 calls.push(serde_json::json!({"id":call_id,"name":name,"arguments_blob":source}));
             } else {
-                content.push(block.clone());
+                // A rejected response is never sent again, so its seals
+                // would only take room its record may not have.
+                let mut block = block.clone();
+                take_seal(&mut block);
+                content.push(block);
             }
         }
         *branch = self
@@ -89,22 +61,21 @@ impl Executor {
         Ok(())
     }
 
-    /// Keep a failed or cancelled attempt as non-executable history. Partial
-    /// tool arguments stay in blobs and are never projected. `failure`
-    /// classifies a model failure; a cancellation or engine stop has none.
+    /// Keep a failed or cancelled attempt as non-executable history, named
+    /// with `model`, the model its route requested. Partial tool arguments
+    /// stay in blobs and are never projected. `failure` classifies a model
+    /// failure; a cancellation or engine stop has none.
     pub(super) async fn persist_partial(
         &self,
         lease: RunLease,
         branch: &mut Branch,
-        partial: &PartialResponse,
+        (partial, model): (&PartialResponse, &str),
         reason: &str,
         failure: Option<AttemptFailure>,
     ) -> Result<(), ExecutorError> {
         let mut content = Vec::new();
         if !partial.thinking.is_empty() {
-            content.push(ContentBlock::Thinking {
-                text: partial.thinking.clone(),
-            });
+            content.push(ContentBlock::thinking(partial.thinking.clone()));
         }
         if !partial.text.is_empty() {
             content.push(ContentBlock::text(&partial.text));
@@ -121,7 +92,7 @@ impl Executor {
         let payload = NodePayload::InterruptedAssistant {
             run_id: lease.run_id,
             content: self.bound_content(content)?,
-            model: Some(self.provider.profile().model.clone()),
+            model: Some(model.to_owned()),
             usage: Some(partial.usage.clone()),
             reason: reason.to_owned(),
             partial_response: serde_json::json!({"tool_calls":calls,"finish_reason":format!("{:?}",partial.finish_reason)}),
@@ -129,5 +100,396 @@ impl Executor {
         };
         *branch = self.append(lease, branch, payload).await?;
         Ok(())
+    }
+}
+
+/// Largest serialized assistant message, so that its node fits a journal
+/// record.
+const MAX_MESSAGE_BYTES: usize = quip_store::MAX_RECORD_BYTES / 2;
+
+/// Bound an assistant message for the journal. Long text and thinking move
+/// into blobs. When the message is still too large, its seals are dropped,
+/// largest first, until it fits: each block keeps its readable text and
+/// loses only the opaque reasoning, so the response is kept and the turn
+/// continues. Only content without seals, in practice tool arguments, can
+/// make the message too large to keep.
+fn bound_message(blobs: &BlobStore, message: &mut Message) -> Result<(), ExecutorError> {
+    message.content = bound_content(blobs, std::mem::take(&mut message.content))?;
+    fit_seals(message, MAX_MESSAGE_BYTES);
+    if serialized_size(&message, MAX_MESSAGE_BYTES).is_none() {
+        return Err(ExecutorError::Invariant(
+            "assistant tool arguments exceed journal record capacity; no calls executed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Drop seals, largest first, until `message` serializes in at most `limit`
+/// bytes or has no seal left.
+fn fit_seals(message: &mut Message, limit: usize) {
+    if serialized_size(&message, limit).is_some() {
+        return;
+    }
+    let Some(mut excess) =
+        serialized_size(&message, usize::MAX).map(|length| length.saturating_sub(limit))
+    else {
+        return;
+    };
+    let mut sealed = message
+        .content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| Some((sealed_bytes(block.seal()?), index)))
+        .collect::<Vec<_>>();
+    // Stable, so equal seals go in block order.
+    sealed.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    for (bytes, index) in sealed {
+        if excess == 0 {
+            break;
+        }
+        take_seal(&mut message.content[index]);
+        excess = excess.saturating_sub(bytes);
+    }
+}
+
+/// Bytes a seal adds to its block's JSON: `,"seal":` and the seal.
+fn sealed_bytes(seal: &ReasoningSeal) -> usize {
+    serialized_size(seal, usize::MAX).map_or(usize::MAX, |length| length + 8)
+}
+
+fn take_seal(block: &mut ContentBlock) {
+    if let ContentBlock::Thinking { seal, .. } | ContentBlock::TextBlob { seal, .. } = block {
+        *seal = None;
+    }
+}
+
+/// Move long text and thinking into blobs, keeping a short preview. A
+/// thinking block's seal and a text block's item tag move with their text,
+/// and a seal over [`MAX_SEAL_PAYLOAD_BYTES`] is dropped while its text is
+/// kept.
+fn bound_content(
+    blobs: &BlobStore,
+    blocks: Vec<ContentBlock>,
+) -> Result<Vec<ContentBlock>, StoreError> {
+    let mut result = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text, item } if text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES => {
+                result.push(text_blob(blobs, text, TextBlobKind::Text, None, item)?);
+            }
+            ContentBlock::Thinking { text, seal } => {
+                let seal = seal.filter(|seal| seal.byte_length() <= MAX_SEAL_PAYLOAD_BYTES);
+                result.push(if text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
+                    text_blob(blobs, text, TextBlobKind::Thinking, seal, None)?
+                } else {
+                    ContentBlock::Thinking { text, seal }
+                });
+            }
+            block => result.push(block),
+        }
+    }
+    Ok(result)
+}
+
+fn text_blob(
+    blobs: &BlobStore,
+    text: String,
+    kind: TextBlobKind,
+    seal: Option<Box<ReasoningSeal>>,
+    item: Option<Box<ItemTag>>,
+) -> Result<ContentBlock, StoreError> {
+    let source = blobs.put(text.as_bytes(), "text/plain", text.len() as u64)?;
+    let mut end = MAX_TEXT_BLOB_PREVIEW_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(ContentBlock::TextBlob {
+        source,
+        preview: text[..end].to_owned(),
+        kind,
+        seal,
+        item,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seal(payload: String) -> Box<ReasoningSeal> {
+        Box::new(ReasoningSeal {
+            family: SealFamily::Anthropic,
+            model: "claude-opus-5-5".into(),
+            endpoint: "3f9c0a61d2b84e07".into(),
+            kind: SealKind::Signature,
+            payload,
+            item_id: None,
+            summary: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_seal_moves_with_long_thinking_into_its_blob_and_survives_the_store() {
+        let blobs = BlobStore::in_memory();
+        let long = "λ".repeat(MAX_TEXT_BLOB_PREVIEW_BYTES);
+        let short = seal("SIG-SHORT".into());
+        let moved = seal("SIG-LONG".into());
+        let bounded = bound_content(
+            &blobs,
+            vec![
+                ContentBlock::Thinking {
+                    text: "brief".into(),
+                    seal: Some(short.clone()),
+                },
+                ContentBlock::Thinking {
+                    text: long.clone(),
+                    seal: Some(moved.clone()),
+                },
+                ContentBlock::text(long.clone()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            bounded[0],
+            ContentBlock::Thinking {
+                text: "brief".into(),
+                seal: Some(short),
+            }
+        );
+        let ContentBlock::TextBlob {
+            source,
+            preview,
+            kind: TextBlobKind::Thinking,
+            seal: Some(kept),
+            ..
+        } = &bounded[1]
+        else {
+            panic!(
+                "long thinking becomes a sealed reasoning blob: {:?}",
+                bounded[1]
+            );
+        };
+        assert_eq!(kept, &moved);
+        assert!(preview.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES && long.starts_with(preview.as_str()));
+        assert_eq!(
+            blobs.read_range(source, 0, long.len()).unwrap(),
+            long.as_bytes()
+        );
+        assert!(matches!(
+            &bounded[2],
+            ContentBlock::TextBlob {
+                kind: TextBlobKind::Text,
+                seal: None,
+                ..
+            }
+        ));
+        // The stored form keeps both seals byte for byte.
+        let stored = serde_json::to_string(&bounded).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<ContentBlock>>(&stored).unwrap(),
+            bounded
+        );
+    }
+
+    #[test]
+    fn an_item_tag_moves_with_long_text_into_its_blob() {
+        let blobs = BlobStore::in_memory();
+        let long = "final answer ".repeat(MAX_TEXT_BLOB_PREVIEW_BYTES / 8);
+        let item = ItemTag {
+            id: Some("msg_1".into()),
+            phase: Some("final_answer".into()),
+        }
+        .boxed();
+        let short = ContentBlock::Text {
+            text: "preamble".into(),
+            item: item.clone(),
+        };
+        let bounded = bound_content(
+            &blobs,
+            vec![
+                short.clone(),
+                ContentBlock::Text {
+                    text: long.clone(),
+                    item: item.clone(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(bounded[0], short);
+        let ContentBlock::TextBlob {
+            source,
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: kept,
+            ..
+        } = &bounded[1]
+        else {
+            panic!("long text becomes a text blob: {:?}", bounded[1]);
+        };
+        assert_eq!(kept, &item);
+        assert_eq!(
+            blobs.read_range(source, 0, long.len()).unwrap(),
+            long.as_bytes()
+        );
+    }
+
+    #[test]
+    fn an_oversized_seal_is_dropped_and_its_text_kept() {
+        let blobs = BlobStore::in_memory();
+        let payload = "x".repeat(MAX_SEAL_PAYLOAD_BYTES);
+        for text in [
+            "short".to_owned(),
+            "y".repeat(MAX_TEXT_BLOB_PREVIEW_BYTES + 1),
+        ] {
+            let bounded = bound_content(
+                &blobs,
+                vec![ContentBlock::Thinking {
+                    text: text.clone(),
+                    seal: Some(seal(payload.clone())),
+                }],
+            )
+            .unwrap();
+            assert_eq!(bounded[0].seal(), None);
+            match &bounded[0] {
+                ContentBlock::Thinking { text: kept, .. } => assert_eq!(kept, &text),
+                ContentBlock::TextBlob { source, .. } => {
+                    assert_eq!(source.byte_length, text.len() as u64)
+                }
+                other => panic!("unexpected block {other:?}"),
+            }
+        }
+    }
+
+    fn sealed_thinking(text: &str, payload_bytes: usize) -> ContentBlock {
+        ContentBlock::Thinking {
+            text: text.into(),
+            seal: Some(seal("x".repeat(payload_bytes))),
+        }
+    }
+
+    fn assistant(content: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            tool_call_id: None,
+            model: Some("claude/claude-opus-5-5".into()),
+            usage: None,
+        }
+    }
+
+    fn kept_seals(message: &Message) -> Vec<usize> {
+        message
+            .content
+            .iter()
+            .map(|block| block.seal().map_or(0, |seal| seal.payload.len()))
+            .collect()
+    }
+
+    #[test]
+    fn seals_are_dropped_largest_first_until_the_message_fits_its_record() {
+        let blobs = BlobStore::in_memory();
+        const KIB: usize = 1024;
+        // One seal larger than a message can hold, as long reasoning gives.
+        let mut single = assistant(vec![
+            sealed_thinking("reasoning one", 600 * KIB),
+            ContentBlock::text("answer"),
+        ]);
+        bound_message(&blobs, &mut single).unwrap();
+        assert_eq!(kept_seals(&single), [0, 0]);
+        assert_eq!(
+            single.content,
+            [
+                ContentBlock::thinking("reasoning one"),
+                ContentBlock::text("answer")
+            ]
+        );
+
+        // Several seals that fit alone but not together: the largest go
+        // first, and only as many as needed.
+        let mut several = assistant(vec![
+            sealed_thinking("a", 100 * KIB),
+            sealed_thinking("b", 200 * KIB),
+            sealed_thinking("c", 150 * KIB),
+            sealed_thinking("d", 200 * KIB),
+            ContentBlock::ToolCall {
+                call_id: "call_1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}),
+                item: None,
+            },
+        ]);
+        bound_message(&blobs, &mut several).unwrap();
+        assert_eq!(
+            kept_seals(&several),
+            [100 * KIB, 0, 150 * KIB, 200 * KIB, 0]
+        );
+        let ContentBlock::Thinking { text, .. } = &several.content[1] else {
+            panic!("thinking expected");
+        };
+        assert_eq!(text, "b");
+        let size = serialized_size(&several, usize::MAX).unwrap();
+        assert!(size <= MAX_MESSAGE_BYTES, "{size}");
+
+        // A seal at the per-seal limit is dropped, because no message can
+        // hold it; one that leaves the message exactly at its limit is kept.
+        let mut at_seal_limit =
+            assistant(vec![sealed_thinking("long", 0), ContentBlock::text("ok")]);
+        let ContentBlock::Thinking {
+            seal: Some(seal), ..
+        } = &mut at_seal_limit.content[0]
+        else {
+            unreachable!();
+        };
+        seal.payload = "x".repeat(MAX_SEAL_PAYLOAD_BYTES - seal.byte_length());
+        let mut exact = at_seal_limit.clone();
+        bound_message(&blobs, &mut at_seal_limit).unwrap();
+        assert_eq!(kept_seals(&at_seal_limit), [0, 0]);
+        let overhead = serialized_size(&exact, usize::MAX).unwrap() - MAX_MESSAGE_BYTES;
+        let ContentBlock::Thinking {
+            seal: Some(seal), ..
+        } = &mut exact.content[0]
+        else {
+            unreachable!();
+        };
+        seal.payload.truncate(seal.payload.len() - overhead);
+        let fits = exact.clone();
+        bound_message(&blobs, &mut exact).unwrap();
+        assert_eq!(exact, fits);
+        assert_eq!(serialized_size(&exact, usize::MAX), Some(MAX_MESSAGE_BYTES));
+        let ContentBlock::Thinking {
+            seal: Some(seal), ..
+        } = &mut exact.content[0]
+        else {
+            unreachable!();
+        };
+        seal.payload.push('x');
+        bound_message(&blobs, &mut exact).unwrap();
+        assert_eq!(kept_seals(&exact), [0, 0]);
+
+        // Every message the bound keeps fits a journal record as a node.
+        for message in [single, several, at_seal_limit, fits] {
+            let node = serde_json::to_vec(&NodePayload::Message(message)).unwrap();
+            assert!(node.len() < quip_store::MAX_RECORD_BYTES);
+        }
+    }
+
+    #[test]
+    fn tool_arguments_too_large_for_a_record_are_refused() {
+        let blobs = BlobStore::in_memory();
+        let mut message = assistant(vec![
+            sealed_thinking("plan", 64),
+            ContentBlock::ToolCall {
+                call_id: "call_1".into(),
+                name: "write".into(),
+                arguments: serde_json::json!({"content": "y".repeat(MAX_MESSAGE_BYTES)}),
+                item: None,
+            },
+        ]);
+        let error = bound_message(&blobs, &mut message).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "executor invariant: assistant tool arguments exceed journal record capacity; \
+             no calls executed"
+        );
     }
 }

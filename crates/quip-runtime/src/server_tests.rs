@@ -58,13 +58,14 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
     let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
     let admission = Admission::new();
     let services = ConnectionServices {
-        resources: crate::resources::SessionResources::new(&paths),
+        resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle::new(sender),
         display_profile: None,
         control: None,
         mail_views: None,
         previews: None,
+        settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: admission.clone(),
@@ -73,6 +74,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         idle_limit: None,
         transfer: TransferServices {
             database: guard.paths.database(),
+            state: guard.paths.state.clone(),
             staging: guard.paths.state.clone(),
             journal: JournalHandle::new(mpsc::channel(1).0),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
@@ -80,6 +82,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
+        state: guard.paths.state.clone(),
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));
@@ -128,13 +131,14 @@ async fn a_test_idle_limit_closes_a_silent_client_sooner() {
     let guard = StateGuard::acquire(&paths).unwrap();
     let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
     let services = ConnectionServices {
-        resources: crate::resources::SessionResources::new(&paths),
+        resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle::new(mpsc::channel(1).0),
         display_profile: None,
         control: None,
         mail_views: None,
         previews: None,
+        settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: Admission::new(),
@@ -143,6 +147,7 @@ async fn a_test_idle_limit_closes_a_silent_client_sooner() {
         idle_limit: Some(Duration::from_millis(200)),
         transfer: TransferServices {
             database: guard.paths.database(),
+            state: guard.paths.state.clone(),
             staging: guard.paths.state.clone(),
             journal: JournalHandle::new(mpsc::channel(1).0),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
@@ -150,6 +155,7 @@ async fn a_test_idle_limit_closes_a_silent_client_sooner() {
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
+        state: guard.paths.state.clone(),
     };
     let (_client, server) = UnixStream::pair().unwrap();
     let started = std::time::Instant::now();
@@ -177,13 +183,14 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let (control, mut controls) = mpsc::channel(4);
     let admission = Admission::new();
     let services = ConnectionServices {
-        resources: crate::resources::SessionResources::new(&paths),
+        resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle::new(sender),
         display_profile: None,
         control: Some(control),
         mail_views: None,
         previews: None,
+        settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: admission.clone(),
@@ -192,6 +199,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         idle_limit: None,
         transfer: TransferServices {
             database: guard.paths.database(),
+            state: guard.paths.state.clone(),
             staging: guard.paths.state.clone(),
             journal: JournalHandle::new(mpsc::channel(1).0),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
@@ -199,6 +207,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
+        state: guard.paths.state.clone(),
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));
@@ -222,6 +231,63 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     drop(queued);
     assert_eq!(admission.pending(), 0);
     assert!(admission.enter().is_err());
+}
+
+#[test]
+fn request_pace_admits_four_at_once_then_four_a_second() {
+    let start = Instant::now();
+    let mut pace = RequestPace::default();
+    let at = |millis| start + Duration::from_millis(millis);
+    for _ in 0..4 {
+        assert!(pace.admit(at(0), 4));
+    }
+    assert!(!pace.admit(at(0), 4));
+    assert!(!pace.admit(at(249), 4));
+    // The bucket refills by one request every 250 ms.
+    assert!(pace.admit(at(250), 4));
+    assert!(!pace.admit(at(499), 4));
+    assert!(pace.admit(at(500), 4));
+    // A refused request takes nothing from it.
+    for _ in 0..10 {
+        assert!(!pace.admit(at(600), 4));
+    }
+    assert!(pace.admit(at(750), 4));
+    // After a quiet second it holds four again, and no more.
+    for _ in 0..4 {
+        assert!(pace.admit(at(2000), 4));
+    }
+    assert!(!pace.admit(at(2000), 4));
+}
+
+/// The terminal asks at most once per 250 ms refresh tick, some time after
+/// the tick, depending on the requests the refresh made before.
+#[test]
+fn request_pace_never_refuses_a_request_per_quarter_second_tick() {
+    let start = Instant::now();
+    let at = |tick: u64, delay: u64| start + Duration::from_millis(tick * 250 + delay);
+    // Five History refreshes in a row, the first asking 10 ms after its
+    // tick and the rest 5 ms after theirs: the fifth comes 995 ms after the
+    // first, which a count of the last second refused.
+    let mut pace = RequestPace::default();
+    let admitted = [10, 5, 5, 5, 5]
+        .into_iter()
+        .enumerate()
+        .map(|(tick, delay)| pace.admit(at(tick as u64, delay), 4))
+        .collect::<Vec<_>>();
+    assert_eq!(admitted, [true; 5]);
+    // Any delay within a tick, over a long run with every tick asking.
+    let mut pace = RequestPace::default();
+    for tick in 0..400 {
+        let delay = (tick * 37 + tick * tick * 11) % 249;
+        assert!(pace.admit(at(tick, delay), 4), "tick {tick}");
+    }
+    // A client asking five times a second, over 9.8 s, gets the four the
+    // bucket held and one more each 250 ms.
+    let mut pace = RequestPace::default();
+    let admitted = (0..50)
+        .filter(|&request| pace.admit(start + Duration::from_millis(request * 200), 4))
+        .count();
+    assert_eq!(admitted, 4 + 9800 / 250);
 }
 
 #[test]

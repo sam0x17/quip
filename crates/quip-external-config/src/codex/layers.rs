@@ -1,12 +1,16 @@
 //! Codex configuration layers, read through an allowlist.
 //!
 //! Layers, lowest precedence first: `/etc/codex/config.toml`,
-//! `$CODEX_HOME/config.toml`, the trusted `.codex/config.toml` project layers
-//! from the project root down to the cwd, and `/etc/codex/managed_config.toml`.
-//! `/etc/codex/requirements.toml` can pin the provider, and so can the managed
-//! layer, which nothing overrides. Only the keys in
-//! [`LayerValues`] are read; provider tables contribute their ids and never
-//! their contents, which hold base URLs, headers and tokens.
+//! `$CODEX_HOME/config.toml`, the profile Quip's `[providers.codex] profile`
+//! selects (`$CODEX_HOME/<name>.config.toml`), the trusted
+//! `.codex/config.toml` project layers from the project root down to the
+//! cwd, and `/etc/codex/managed_config.toml`. `/etc/codex/requirements.toml`
+//! can pin the provider, and so can the managed layer, which nothing
+//! overrides. Only the keys in [`LayerValues`] are read; provider tables
+//! contribute their ids and never their contents, which hold base URLs,
+//! headers and tokens. With the `credentials` feature,
+//! `codex::credentials::CodexConfig` reads those contents from the same
+//! single read of each file.
 
 use super::{CodexHome, catalog::AutoCompactScope, catalog::WindowConfig};
 use crate::{
@@ -31,6 +35,9 @@ const DEFAULT_ROOT_MARKERS: [&str; 1] = [".git"];
 pub enum LayerKind {
     System,
     User,
+    /// `$CODEX_HOME/<name>.config.toml`, read only when Quip's
+    /// `[providers.codex] profile` names it.
+    Profile,
     Project,
     Managed,
 }
@@ -40,6 +47,7 @@ impl LayerKind {
         match self {
             Self::System => "system config",
             Self::User => "user config",
+            Self::Profile => "profile config",
             Self::Project => "project config",
             Self::Managed => "managed config",
         }
@@ -54,9 +62,9 @@ pub enum TrustLevel {
     Other,
 }
 
-/// The allowlisted keys of one layer. Project layers fill only `model`,
-/// `model_context_window` and `model_auto_compact_token_limit`: Codex strips
-/// the provider and profile keys from them, and nothing else is needed here.
+/// The allowlisted keys of one layer. Project layers fill only `model`, the
+/// window keys and the reasoning keys: Codex strips the provider, base URL
+/// and profile keys from them, and nothing else is needed here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerValues {
     /// A legacy top-level `profile = "x"`.
@@ -70,6 +78,9 @@ pub struct LayerValues {
     pub model_context_window: Option<u64>,
     pub model_auto_compact_token_limit: Option<u64>,
     pub auto_compact_scope: Option<AutoCompactScope>,
+    pub model_reasoning_effort: Option<String>,
+    pub model_reasoning_summary: Option<String>,
+    pub model_verbosity: Option<String>,
     pub model_catalog_json: Option<String>,
     pub project_root_markers: Option<Vec<String>>,
     pub projects: Vec<(String, TrustLevel)>,
@@ -98,7 +109,32 @@ pub struct CodexInput<'a> {
     /// The folder a `codex` started here would run in.
     pub cwd: &'a Path,
     pub platform: Platform,
+    /// Quip's `[providers.codex] profile`: Codex's `--profile <name>`. Only a
+    /// [`is_profile_name`] name is read.
+    pub profile: Option<&'a str>,
 }
+
+/// Codex 0.175's profile names: `^[A-Za-z0-9_-]+$`.
+pub fn is_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Which file a [`LayerVisitor`] is shown.
+#[cfg_attr(not(feature = "credentials"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisitedFile {
+    Requirements,
+    Layer(LayerKind),
+}
+
+/// Shown each parsed file's document once, in the same read, so the
+/// credential pass never reads a file a second time: what it is, its path
+/// (for paths relative to it), its label, its text and its root table.
+pub(crate) type LayerVisitor<'v> =
+    dyn FnMut(VisitedFile, &Path, &PathLabel, &str, &dyn TableLike) + 'v;
 
 /// Everything Quip reads from Codex configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,12 +149,24 @@ pub struct CodexConfigView {
     pub notices: Vec<Notice>,
     /// Unreadable or invalid files (skipped) and wrong-typed keys (dropped).
     pub errors: Vec<ConfigError>,
+    /// The first of `errors` that Codex 0.175 refuses to start with: a
+    /// requirements or layer file it can't read or parse, or a key of the
+    /// wrong type. Codex exits on any of them, so nothing read here may be
+    /// used while one is set.
+    pub refusal: Option<ConfigError>,
 }
 
 impl CodexConfigView {
-    /// Reads every layer. Problems become `errors` and notices; a broken
-    /// layer is skipped, as Codex skips it.
+    /// Reads every layer. Problems become `errors` and notices. A broken
+    /// layer is skipped and recorded in `refusal`, because Codex 0.175
+    /// refuses to start with it (`load_config_toml_for_required_layer_raw`).
     pub fn load(input: &CodexInput<'_>) -> Self {
+        Self::load_visiting(input, &mut |_, _, _, _, _| {})
+    }
+
+    /// [`Self::load`], showing `visit` each parsed requirements and layer
+    /// file.
+    pub(crate) fn load_visiting(input: &CodexInput<'_>, visit: &mut LayerVisitor<'_>) -> Self {
         let mut view = Self {
             home: input.home.path.clone(),
             layers: Vec::new(),
@@ -127,14 +175,16 @@ impl CodexConfigView {
             trusted: false,
             notices: Vec::new(),
             errors: Vec::new(),
+            refusal: None,
         };
-        let read = |path: PathBuf, kind: LayerKind, errors: &mut Vec<ConfigError>| {
-            read_layer(input, path, kind, errors)
+        let mut problems = Problems::default();
+        let mut read = |path: PathBuf, kind: VisitedFile, problems: &mut Problems| {
+            read_layer(input, path, kind, problems, visit)
         };
         if let Some(layer) = read(
             PathBuf::from(REQUIREMENTS),
-            LayerKind::Managed,
-            &mut view.errors,
+            VisitedFile::Requirements,
+            &mut problems,
         ) && let Some(id) = layer.values.model_provider
         {
             view.pin = Some(ProviderPin {
@@ -144,21 +194,32 @@ impl CodexConfigView {
         }
         let system = read(
             PathBuf::from(SYSTEM_CONFIG),
-            LayerKind::System,
-            &mut view.errors,
+            VisitedFile::Layer(LayerKind::System),
+            &mut problems,
         );
         let user = read(
             input.home.path.join("config.toml"),
-            LayerKind::User,
-            &mut view.errors,
+            VisitedFile::Layer(LayerKind::User),
+            &mut problems,
         );
+        let profile = input
+            .profile
+            .filter(|name| is_profile_name(name))
+            .and_then(|name| {
+                read(
+                    input.home.path.join(format!("{name}.config.toml")),
+                    VisitedFile::Layer(LayerKind::Profile),
+                    &mut problems,
+                )
+            });
         let managed = read(
             PathBuf::from(MANAGED_CONFIG),
-            LayerKind::Managed,
-            &mut view.errors,
+            VisitedFile::Layer(LayerKind::Managed),
+            &mut problems,
         );
         view.layers.extend(system);
         view.layers.extend(user);
+        view.layers.extend(profile);
 
         let markers = view
             .layers
@@ -206,8 +267,11 @@ impl CodexConfigView {
                 continue;
             }
             if view.trusted {
-                view.layers
-                    .extend(read(path, LayerKind::Project, &mut view.errors));
+                view.layers.extend(read(
+                    path,
+                    VisitedFile::Layer(LayerKind::Project),
+                    &mut problems,
+                ));
             } else {
                 view.notices.push(Notice {
                     code: guidance::CODEX_PROJECT_UNTRUSTED.code,
@@ -220,6 +284,8 @@ impl CodexConfigView {
         }
         view.project_root = Some(root);
         view.layers.extend(managed);
+        view.errors = problems.errors;
+        view.refusal = problems.refusal;
         if input.platform == Platform::MacOs
             && input.fs.kind(Path::new(MACOS_MANAGED_PREFERENCES)).is_ok()
         {
@@ -275,6 +341,22 @@ impl CodexConfigView {
             .iter()
             .filter_map(|layer| layer.values.model.as_deref().map(|model| (model, layer)))
             .next_back()
+    }
+
+    /// The highest layer's `model_reasoning_effort`, `model_reasoning_summary`
+    /// and `model_verbosity`, project layers included.
+    pub fn reasoning(&self) -> ReasoningConfig<'_> {
+        let last = |key: fn(&LayerValues) -> Option<&String>| {
+            self.layers
+                .iter()
+                .filter_map(|layer| key(&layer.values).map(String::as_str))
+                .next_back()
+        };
+        ReasoningConfig {
+            effort: last(|values| values.model_reasoning_effort.as_ref()),
+            summary: last(|values| values.model_reasoning_summary.as_ref()),
+            verbosity: last(|values| values.model_verbosity.as_ref()),
+        }
     }
 
     /// The window keys from the highest layers that set them. The scope comes
@@ -337,6 +419,14 @@ impl CodexConfigView {
     }
 }
 
+/// The reasoning keys Codex's layers set, as written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReasoningConfig<'a> {
+    pub effort: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub verbosity: Option<&'a str>,
+}
+
 fn legacy_profile(layer: &CodexLayer, name: &str) -> ConfigError {
     ConfigError::new(
         layer.file.clone(),
@@ -346,40 +436,73 @@ fn legacy_profile(layer: &CodexLayer, name: &str) -> ConfigError {
     )
 }
 
+/// What reading the layers found wrong.
+#[derive(Default)]
+struct Problems {
+    errors: Vec<ConfigError>,
+    /// The first error Codex refuses to start with.
+    refusal: Option<ConfigError>,
+}
+
+impl Problems {
+    /// An error Codex 0.175 refuses to start with.
+    fn refuse(&mut self, error: ConfigError) {
+        if self.refusal.is_none() {
+            self.refusal = Some(error.clone());
+        }
+        self.errors.push(error);
+    }
+}
+
+/// Reads one file. Codex reads every one of these strictly: one it can't
+/// read or parse is fatal (`load_config_toml_for_required_layer_raw`,
+/// `read_config_from_path`, `load_requirements_toml`, and a trusted project
+/// layer in `load_project_layers`), so each such failure is a refusal.
 fn read_layer(
     input: &CodexInput<'_>,
     path: PathBuf,
-    kind: LayerKind,
-    errors: &mut Vec<ConfigError>,
+    visited: VisitedFile,
+    problems: &mut Problems,
+    visit: &mut LayerVisitor<'_>,
 ) -> Option<CodexLayer> {
+    let kind = match visited {
+        VisitedFile::Requirements => LayerKind::Managed,
+        VisitedFile::Layer(kind) => kind,
+    };
     let file = label(&path, input.env);
     let bytes = match input.fs.read(&path, MAX_CONFIG_BYTES) {
         Ok(bytes) => bytes,
         Err(ReadError::NotFound) => return None,
         Err(error) => {
-            errors.push(read_error(file, error));
+            problems.refuse(read_error(file, error));
             return None;
         }
     };
     let Ok(text) = String::from_utf8(bytes) else {
-        errors.push(ConfigError::new(file, ConfigErrorKind::InvalidToml));
+        problems.refuse(ConfigError::new(file, ConfigErrorKind::InvalidToml));
         return None;
     };
-    match parse_layer(&text, &file, kind) {
-        Ok((values, problems)) => {
-            errors.extend(problems);
-            Some(CodexLayer {
-                kind,
-                file,
-                path,
-                values,
-            })
-        }
+    let document = match toml_edit::Document::parse(text.as_str()) {
+        Ok(document) => document,
         Err(error) => {
-            errors.push(error);
-            None
+            problems.refuse(ConfigError::from_toml(file, &text, &error));
+            return None;
         }
+    };
+    let parsed = parse_document(&document, &text, &file, kind);
+    if let Some(refusal) = parsed.refusal
+        && problems.refusal.is_none()
+    {
+        problems.refusal = Some(refusal);
     }
+    problems.errors.extend(parsed.problems);
+    visit(visited, &path, &file, &text, document.as_table());
+    Some(CodexLayer {
+        kind,
+        file,
+        path,
+        values: parsed.values,
+    })
 }
 
 /// Parses one layer's allowlisted keys. A syntax error rejects the file; a
@@ -391,16 +514,46 @@ pub fn parse_layer(
 ) -> Result<(LayerValues, Vec<ConfigError>), ConfigError> {
     let document = toml_edit::Document::parse(text)
         .map_err(|error| ConfigError::from_toml(file.clone(), text, &error))?;
+    let parsed = parse_document(&document, text, file, kind);
+    Ok((parsed.values, parsed.problems))
+}
+
+/// One parsed layer's allowlisted keys and problems.
+struct Parsed {
+    values: LayerValues,
+    problems: Vec<ConfigError>,
+    /// The first problem Codex refuses to start with.
+    refusal: Option<ConfigError>,
+}
+
+fn parse_document(
+    document: &toml_edit::Document<&str>,
+    text: &str,
+    file: &PathLabel,
+    kind: LayerKind,
+) -> Parsed {
     let mut reader = Reader {
         text,
         file,
         problems: Vec::new(),
+        refusal: None,
     };
     let root: &dyn TableLike = document.as_table();
     let mut values = LayerValues {
         model: reader.string(root, "model", "model"),
         model_context_window: reader.count(root, "model_context_window"),
         model_auto_compact_token_limit: reader.count(root, "model_auto_compact_token_limit"),
+        model_reasoning_effort: reader.string(
+            root,
+            "model_reasoning_effort",
+            "model_reasoning_effort",
+        ),
+        model_reasoning_summary: reader.string(
+            root,
+            "model_reasoning_summary",
+            "model_reasoning_summary",
+        ),
+        model_verbosity: reader.string(root, "model_verbosity", "model_verbosity"),
         ..LayerValues::default()
     };
     if kind != LayerKind::Project {
@@ -422,24 +575,41 @@ pub fn parse_layer(
         values.project_root_markers = reader.strings(root, "project_root_markers");
         values.projects = reader.projects(root);
     }
-    Ok((values, reader.problems))
+    Parsed {
+        values,
+        problems: reader.problems,
+        refusal: reader.refusal,
+    }
 }
 
 struct Reader<'a> {
     text: &'a str,
     file: &'a PathLabel,
     problems: Vec<ConfigError>,
+    refusal: Option<ConfigError>,
 }
 
 impl Reader<'_> {
+    /// A value of the wrong TOML type, which Codex's typed configuration
+    /// refuses to deserialize, so Codex refuses to start.
     fn wrong(&mut self, item: &Item, key_path: &str) {
+        let error = self.problem(item, key_path);
+        if self.refusal.is_none() {
+            self.refusal = Some(error);
+        }
+    }
+
+    /// Records a dropped key and returns its error.
+    fn problem(&mut self, item: &Item, key_path: &str) -> ConfigError {
         let kind = ConfigErrorKind::WrongType {
             key_path: key_path.to_owned(),
         };
-        self.problems.push(match item.span() {
+        let error = match item.span() {
             Some(span) => ConfigError::at_offset(self.file.clone(), self.text, span.start, kind),
             None => ConfigError::new(self.file.clone(), kind),
-        });
+        };
+        self.problems.push(error.clone());
+        error
     }
 
     fn string(&mut self, table: &dyn TableLike, key: &str, key_path: &str) -> Option<String> {
@@ -453,13 +623,18 @@ impl Reader<'_> {
         }
     }
 
+    /// A token count. Codex reads these as `i64`, so a negative integer is
+    /// dropped and reported here but doesn't stop Codex.
     fn count(&mut self, table: &dyn TableLike, key: &str) -> Option<u64> {
         let item = table.get(key)?;
-        match item
-            .as_integer()
-            .and_then(|value| u64::try_from(value).ok())
-        {
-            Some(value) => Some(value),
+        match item.as_integer() {
+            Some(value) => match u64::try_from(value) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    self.problem(item, key);
+                    None
+                }
+            },
             None => {
                 self.wrong(item, key);
                 None

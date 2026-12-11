@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::InstallationName;
+use crate::binding::InstallationName;
 use std::{fs, os::unix::fs::PermissionsExt, sync::Mutex};
 
 const BEFORE: &[u8] = b"fixture executable one";
@@ -201,6 +201,7 @@ impl CommandRunner for FakeDaemon {
                             admission_open: true,
                             operation: None,
                             settings: None,
+                            goals_paused_at_startup: 0,
                         });
                     }
                 }

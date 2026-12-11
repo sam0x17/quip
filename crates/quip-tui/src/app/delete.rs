@@ -31,7 +31,7 @@ const ACTIVE: &str = "Cannot delete the currently active session";
 const PROMPT_LABEL: usize = 40;
 
 /// A picker delete's outcome in the header's first hint row, shown once as
-/// Pi shows it: a refusal in red for three seconds, a result for two.
+/// upstream shows it: a refusal in red for three seconds, a result for two.
 pub(super) struct Flash {
     pub(super) text: String,
     pub(super) kind: FlashKind,
@@ -330,7 +330,7 @@ impl App {
         lines
     }
 
-    /// The picker's confirmation for the row awaiting deletion. Pi shows its
+    /// The picker's confirmation for the row awaiting deletion. Upstream shows its
     /// keys and no name; Quip names the chat, so only the name shortens to
     /// fit, and the keys keep their own row.
     pub(super) fn picker_delete_hint(

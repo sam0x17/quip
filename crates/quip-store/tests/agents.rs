@@ -118,6 +118,12 @@ impl Fixture {
     }
 }
 
+/// The eight characters Quip's prose shows for an ID: its random end.
+fn short_id(id: impl std::fmt::Display) -> String {
+    let id = id.to_string();
+    id[id.len() - 8..].to_owned()
+}
+
 fn child_request(parent: SessionId) -> AgentRequest {
     AgentRequest {
         id: CommandId::new(),
@@ -266,6 +272,249 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
         fixture.operation(actor, &child_request(root)),
         Err(StoreError::Conflict(_))
     ));
+}
+
+#[test]
+fn a_spawned_child_runs_on_its_parents_selected_model() {
+    let mut fixture = Fixture::new();
+    // A parent with no selection leaves its child on the first listed model.
+    let first = fixture.spawn(fixture.root);
+    assert_eq!(
+        fixture.store.chat_model_preferences(first.id).unwrap(),
+        ChatModelPreferences::default()
+    );
+    let opus = "claude/claude-opus-5-5";
+    fixture
+        .store
+        .set_chat_model_preferences(
+            fixture.root,
+            ChatModelPreferences {
+                revision: 0,
+                model: Some(opus.into()),
+                thinking: Some(ReasoningLevel::Low),
+                context_tokens: Some(32_768),
+                scoped_models: vec![opus.into(), "fixture-qwen".into()],
+                scoped_thinking: [("fixture-qwen".into(), ThinkingLevel::High)].into(),
+                effort: Some("max".into()),
+                context_by_model: [
+                    (opus.into(), 1_000_000),
+                    ("claude/claude-haiku-4-5".into(), 200_000),
+                ]
+                .into(),
+            },
+            3,
+        )
+        .unwrap();
+    let child = fixture.spawn(fixture.root);
+    let inherited = ChatModelPreferences {
+        revision: 0,
+        model: Some(opus.into()),
+        thinking: Some(ReasoningLevel::Low),
+        context_tokens: Some(32_768),
+        scoped_models: Vec::new(),
+        scoped_thinking: Default::default(),
+        effort: Some("max".into()),
+        context_by_model: [(opus.into(), 1_000_000)].into(),
+    };
+    assert_eq!(
+        fixture.store.chat_model_preferences(child.id).unwrap(),
+        inherited
+    );
+    // The scheduler's claim check still reads the daemon's model (CM 3.5).
+    assert_eq!(child.model, fixture.policy.model);
+    // A grandchild inherits through its parent, and a replayed spawn writes
+    // nothing new.
+    let grandchild = fixture.spawn(child.id);
+    assert_eq!(
+        fixture.store.chat_model_preferences(grandchild.id).unwrap(),
+        inherited
+    );
+    // A child that names the daemon's model runs on it.
+    let mut named = child_request(fixture.root);
+    let AgentCommand::Spawn(spec) = &mut named.command else {
+        unreachable!()
+    };
+    spec.model = Some(fixture.policy.model.clone());
+    let named_id = spec.id;
+    fixture.operation(AgentActor::User, &named).unwrap();
+    assert_eq!(
+        fixture.store.chat_model_preferences(named_id).unwrap(),
+        ChatModelPreferences::default()
+    );
+    // The parent's later change does not move a running child.
+    let parent = fixture.store.chat_model_preferences(fixture.root).unwrap();
+    fixture
+        .store
+        .set_chat_model_preferences(
+            fixture.root,
+            ChatModelPreferences {
+                model: Some("fixture-qwen".into()),
+                ..parent
+            },
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.store.chat_model_preferences(child.id).unwrap(),
+        inherited
+    );
+}
+
+#[test]
+fn a_child_is_bounded_by_its_parent_and_not_by_the_settings_ceiling() {
+    fn full(parent: SessionId) -> AgentRequest {
+        let mut request = child_request(parent);
+        let AgentCommand::Spawn(spec) = &mut request.command else {
+            panic!("expected spawn");
+        };
+        spec.permissions = AgentPermissions::FULL;
+        spec.workspace = AgentWorkspace::Shared;
+        request
+    }
+    fn started(fixture: &mut Fixture, request: &AgentRequest) -> AgentRecord {
+        let outcome = fixture
+            .operation(AgentActor::User, request)
+            .unwrap()
+            .outcome;
+        let AgentCommandResult::Agent(agent) = outcome.result else {
+            panic!("expected agent receipt");
+        };
+        *agent
+    }
+    let mut fixture = Fixture::new();
+    // Settings without the shell, which the runtime applies live.
+    fixture.policy.root_permissions.shell = false;
+    let root = fixture.root;
+    let child = started(&mut fixture, &full(root));
+    assert_eq!(child.permissions, AgentPermissions::FULL);
+    let grandchild = started(&mut fixture, &full(child.id));
+    assert_eq!(grandchild.permissions, AgentPermissions::FULL);
+    // A research parent's cap still bounds its children.
+    let research = fixture.spawn(root);
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &full(research.id)),
+        Err(StoreError::Invalid(_))
+    ));
+    fixture.policy.root_permissions.spawn = false;
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &child_request(root)),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+/// The preflight a spawn makes before it prepares a worktree compares the
+/// child's cap with its parent's, or full access under a root chat, never
+/// with the settings, and still refuses any child while the settings turn
+/// sub-agents off. It registers nothing.
+#[test]
+fn spawn_preflight_compares_with_the_parents_cap_and_refuses_while_spawn_is_off() {
+    fn spec(parent: SessionId, permissions: AgentPermissions) -> SpawnAgent {
+        let AgentCommand::Spawn(mut spec) = child_request(parent).command else {
+            panic!("expected spawn");
+        };
+        spec.permissions = permissions;
+        spec.workspace = AgentWorkspace::Shared;
+        *spec
+    }
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    // Read-only settings, which the runtime applies live.
+    fixture.policy.root_permissions = RESEARCH;
+    let preflight = |fixture: &Fixture, spec: &SpawnAgent| {
+        fixture
+            .store
+            .preflight_agent_spawn(AgentActor::User, &fixture.policy, spec)
+    };
+    let full = spec(root, AgentPermissions::FULL);
+    preflight(&fixture, &full).unwrap();
+    assert!(matches!(
+        fixture.store.get_agent(full.id),
+        Err(StoreError::NotFound { .. })
+    ));
+
+    let research = fixture.spawn(root);
+    assert_eq!(research.permissions, RESEARCH);
+    preflight(&fixture, &spec(research.id, RESEARCH)).unwrap();
+    let wider = preflight(&fixture, &spec(research.id, AgentPermissions::FULL));
+    assert!(
+        matches!(&wider, Err(StoreError::Invalid(reason)) if reason == "child permissions must be within the parent's"),
+        "{wider:?}"
+    );
+
+    fixture.policy.root_permissions.spawn = false;
+    let off = preflight(&fixture, &full);
+    assert!(
+        matches!(&off, Err(StoreError::Invalid(reason)) if reason == "sub-agents are turned off in the agent permissions"),
+        "{off:?}"
+    );
+    fixture.policy.root_permissions = AgentPermissions::FULL;
+    preflight(&fixture, &full).unwrap();
+}
+
+/// A spawn that named only some permissions is recovered after a restart
+/// like a complete one when the child has each field it named, or more,
+/// as a request that repeated the settings stores, and its result is the
+/// receipt. One whose child lacks a field it named stays unknown.
+#[test]
+fn restart_recovers_a_spawn_that_named_only_some_permissions() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let lease = fixture.run(root, fixture.branch);
+    let no_shell = AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    };
+    let spawn = |fixture: &mut Fixture, named: serde_json::Value| {
+        let objective = format!("Edit the fixture without {named}.");
+        let id = tool_call(
+            fixture,
+            lease,
+            "agent_spawn",
+            serde_json::json!({"objective": objective, "workspace": "shared",
+                "permissions": named}),
+            EffectKind::Mutating,
+        );
+        let receipt = fixture
+            .operation(
+                AgentActor::Session { id: root, lease },
+                &AgentRequest {
+                    id: CommandId(id.0),
+                    command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        id: SessionId(id.0),
+                        parent_id: root,
+                        branch_id: BranchId(id.0),
+                        parent_goal: None,
+                        name: "Agent".into(),
+                        objective,
+                        model: None,
+                        permissions: no_shell,
+                        workspace: AgentWorkspace::Shared,
+                    })),
+                },
+            )
+            .unwrap()
+            .outcome;
+        (id, receipt)
+    };
+    let named = spawn(&mut fixture, serde_json::json!({"shell": false}));
+    let repeated = spawn(&mut fixture, serde_json::json!({"browser": false}));
+    let contradicted = spawn(&mut fixture, serde_json::json!({"shell": true}));
+
+    fixture.reopen();
+    fixture.store.recover_interrupted(13).unwrap();
+    for (id, receipt) in [named, repeated] {
+        let recovered = fixture.store.get_tool(id).unwrap();
+        assert_eq!(recovered.state, ToolState::Settled);
+        let outcome = recovered.outcome.unwrap();
+        assert!(!outcome.is_error);
+        let receipt = serde_json::to_value(receipt).unwrap();
+        assert_eq!(outcome.structured_content, receipt);
+        assert_eq!(outcome.content, [ContentBlock::text(receipt.to_string())]);
+    }
+    assert_eq!(
+        fixture.store.get_tool(contradicted.0).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
 }
 
 #[test]
@@ -1679,7 +1928,7 @@ fn settled_error(fixture: &Fixture, id: ToolInvocationId) -> String {
     assert_eq!(tool.state, ToolState::Settled, "{}", tool.name);
     let outcome = tool.outcome.unwrap();
     assert!(outcome.is_error, "{}", tool.name);
-    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+    let [ContentBlock::Text { text, .. }] = &outcome.content[..] else {
         panic!("expected one text block: {outcome:?}");
     };
     text.clone()
@@ -2035,7 +2284,15 @@ fn child_wait_is_admitted_while_the_question_is_unread() {
         .register_agent_wait(root_lease, read, &wait, 10)
         .unwrap_err();
     let id = question.context.id;
-    let short: String = id.to_string().chars().take(8).collect();
+    let short = short_id(id);
+    // The question and the child were made within the same minute, so the
+    // first eight characters of their IDs, the time, are the same; the
+    // short ID is the random end of the question's.
+    assert!(
+        !child.id.to_string().contains(&short),
+        "{short} {}",
+        child.id
+    );
     assert!(
         matches!(&error, StoreError::Conflict(text) if *text == format!(
             "Not waiting: answer question {short} from Research child first. Research child is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{id}\", \"body\": \"...\"}}.",
@@ -2486,7 +2743,7 @@ fn cycle_notice(
 /// The first cycle notice's text: what the recipient owes, why nothing else
 /// would wake either side, and the call that answers.
 fn first_notice(asker: &str, asker_id: SessionId, question: MailId) -> String {
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = short_id(question);
     format!(
         "Question {short} from {asker} is still unanswered. {asker} is waiting for your answer, and you are waiting for {asker}, so neither of you would run again. Reply with agent_send {{\"recipient\": \"{asker_id}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}."
     )
@@ -3087,7 +3344,7 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
         .store
         .register_agent_wait(lease, refused, &wrong, 9)
         .unwrap_err();
-    let short: String = update.context.id.to_string().chars().take(8).collect();
+    let short = short_id(update.context.id);
     assert!(
         matches!(&error, StoreError::Invalid(text) if *text == format!(
             "Not waiting: {short} is not a question you sent. Your open questions: {}.",

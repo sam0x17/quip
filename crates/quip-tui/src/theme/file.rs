@@ -1,5 +1,5 @@
-//! Pi's theme files: JSON with an optional byte order mark, checked against Pi's schema with
-//! Pi's messages (`validateThemeJson`), then resolved as Pi's `createTheme` does.
+//! Theme files: JSON with an optional byte order mark, checked against the upstream schema with
+//! its messages (`validateThemeJson`), then resolved as the upstream `createTheme` does.
 
 use super::{
     Appearance,
@@ -11,9 +11,9 @@ use ratatui::style::Style;
 use serde_json::{Map, Value};
 use std::{io::Read, path::Path};
 
-/// Theme files larger than this are skipped (Quip's bound; Pi has none).
+/// Theme files larger than this are skipped (Quip's bound; upstream has none).
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
-/// Theme names longer than this fail validation (Quip's bound; Pi has none).
+/// Theme names longer than this fail validation (Quip's bound; upstream has none).
 pub(crate) const MAX_NAME_BYTES: usize = 1024;
 
 /// A theme file after validation, variable resolution and fallbacks.
@@ -27,7 +27,7 @@ pub(crate) struct ResolvedTheme {
     export: ExportColors,
 }
 
-/// Pi's `getThemeExportColors`: the optional HTML export colors, as hex where Pi converts them
+/// The upstream `getThemeExportColors`: the optional HTML export colors, as hex where upstream converts them
 /// and verbatim otherwise.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ExportColors {
@@ -51,7 +51,7 @@ impl ResolvedTheme {
     }
 
     /// One style per token: foreground tokens set `fg`, background tokens set `bg`, and the
-    /// terminal default resets the color, as Pi's `39m` and `49m` do inside a styled panel.
+    /// terminal default resets the color, as the upstream `39m` and `49m` do inside a styled panel.
     pub(crate) fn style_table(&self, truecolor: bool) -> StyleTable {
         let mut table = [Style::default(); crate::palette::ROLE_COUNT];
         for (token, color) in TOKENS.iter().zip(self.colors) {
@@ -81,7 +81,7 @@ pub(crate) fn read(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Parse, validate and resolve one theme document, as Pi's `loadThemeFromPath` does. Invalid
+/// Parse, validate and resolve one theme document, as the upstream `loadThemeFromPath` does. Invalid
 /// UTF-8 is replaced, as Node's decoder replaces it, and one leading byte order mark is dropped.
 /// Unlike `JSON.parse`, serde_json refuses lone surrogate escapes, numbers beyond `f64` and
 /// nesting deeper than 128, so those files fail to parse here (see docs/development.md).
@@ -94,7 +94,7 @@ pub(crate) fn parse(label: &str, bytes: &[u8]) -> Result<ResolvedTheme, String> 
     resolve(&document)
 }
 
-/// Pi's `validateThemeJson`.
+/// The upstream `validateThemeJson`.
 fn validate(label: &str, document: &Value) -> Result<(), String> {
     if let Some(name) = document.get("name").and_then(Value::as_str)
         && name.contains('/')
@@ -140,7 +140,7 @@ fn validate(label: &str, document: &Value) -> Result<(), String> {
     Err(message)
 }
 
-/// The errors typebox collects for Pi's schema, in its order and with its cap.
+/// The errors typebox collects for the upstream schema, in its order and with its cap.
 #[derive(Default)]
 struct Errors {
     list: Vec<Error>,
@@ -153,7 +153,7 @@ struct Error {
 
 enum Message {
     Text(String),
-    /// A `required` error on `/colors`, which Pi lists separately.
+    /// A `required` error on `/colors`, which upstream lists separately.
     MissingTokens(Vec<&'static str>),
 }
 
@@ -179,7 +179,7 @@ impl Errors {
     }
 }
 
-/// A hand port of Pi's typebox schema, visiting keywords in typebox's order: `type`, then for
+/// A hand port of the upstream typebox schema, visiting keywords in typebox's order: `type`, then for
 /// objects `required`, `additionalProperties`, `patternProperties` and `properties`, then for
 /// strings `pattern`, for numbers `maximum` and `minimum`, then `const` and `anyOf`. Each
 /// `anyOf` branch collects into its own list; if every branch fails, their errors are copied in
@@ -219,7 +219,7 @@ mod schema {
             && let Some(vars) = object(errors, "/vars", value)
         {
             // `patternProperties: { "^.*$": … }`: JavaScript's `.` skips line terminators, so
-            // Pi leaves variables whose names contain one unchecked.
+            // upstream leaves variables whose names contain one unchecked.
             for (key, value) in js_entries(vars) {
                 if !key.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
                     color_value(errors, &format!("/vars/{key}"), value);
@@ -334,7 +334,7 @@ mod schema {
         any_of(errors, "/appearance", branches);
     }
 
-    /// Pi's color value: `anyOf: [{ type: "string" }, { type: "integer", minimum: 0, maximum: 255 }]`.
+    /// The upstream color value: `anyOf: [{ type: "string" }, { type: "integer", minimum: 0, maximum: 255 }]`.
     fn color_value(errors: &mut Errors, path: &str, value: &Value) {
         if errors.full() {
             return;
@@ -392,7 +392,7 @@ fn js_entries(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
     entries
 }
 
-/// Pi's `createTheme`: resolve variables for every token in file order, fill the optional
+/// The upstream `createTheme`: resolve variables for every token in file order, fill the optional
 /// tokens from their fallbacks, then parse foreground colors before background colors.
 fn resolve(document: &Value) -> Result<ResolvedTheme, String> {
     let empty = Map::new();
@@ -447,7 +447,7 @@ fn resolve(document: &Value) -> Result<ResolvedTheme, String> {
     })
 }
 
-/// Pi's `resolveVarRefs`: numbers, `""`, `#…`, `okhsl(…` and `oklch(…` are literal colors and
+/// The upstream `resolveVarRefs`: numbers, `""`, `#…`, `okhsl(…` and `oklch(…` are literal colors and
 /// anything else names a variable. Chains are followed without a depth limit.
 fn resolve_reference<'a>(
     value: &'a Value,
@@ -461,7 +461,7 @@ fn resolve_reference<'a>(
             Value::String(text) if is_literal(text) => return Ok(value),
             Value::String(name) => name.as_str(),
             // Only variables whose names contain a line break escape validation (see `schema`),
-            // and Pi fails on their non-color values with these JavaScript errors.
+            // and upstream fails on their non-color values with these JavaScript errors.
             Value::Null => {
                 return Err("Cannot read properties of null (reading 'startsWith')".into());
             }
@@ -471,7 +471,7 @@ fn resolve_reference<'a>(
             return Err(format!("Circular variable reference detected: {name}"));
         }
         let Some(next) = vars.get(name) else {
-            // Pi's `name in vars` also finds the members every object inherits, and then fails
+            // The upstream `name in vars` also finds the members every object inherits, and then fails
             // on the function or object it reads instead of a color.
             if OBJECT_PROTOTYPE.contains(&name) {
                 return Err("value.startsWith is not a function".into());
@@ -508,7 +508,7 @@ fn is_literal(text: &str) -> bool {
     text.is_empty() || text.starts_with('#') || function("oklch(") || function("okhsl(")
 }
 
-/// A resolved token value as Pi's `Theme` constructor reads it.
+/// A resolved token value as the upstream `Theme` constructor reads it.
 fn token_color(value: &Value) -> Result<ColorValue, String> {
     match value {
         Value::String(text) if text.is_empty() => Ok(ColorValue::Default),
@@ -517,7 +517,7 @@ fn token_color(value: &Value) -> Result<ColorValue, String> {
     }
 }
 
-/// Pi's `detectAppearance`: compare the average lightness of the foreground and background
+/// The upstream `detectAppearance`: compare the average lightness of the foreground and background
 /// colors. Palette indexes 0-15 follow the user's terminal, so they are left out.
 fn detect_appearance(foregrounds: &[ColorValue], backgrounds: &[ColorValue]) -> Option<Appearance> {
     let average = |colors: &[ColorValue]| {
@@ -542,7 +542,7 @@ fn detect_appearance(foregrounds: &[ColorValue], backgrounds: &[ColorValue]) -> 
     })
 }
 
-/// Pi's `getThemeExportColors`. Any failure drops all three colors, as Pi's `catch` does.
+/// The upstream `getThemeExportColors`. Any failure drops all three colors, as its `catch` does.
 fn export_colors(document: &Value, vars: &Map<String, Value>) -> ExportColors {
     let Some(export) = document.get("export").and_then(Value::as_object) else {
         return ExportColors::default();

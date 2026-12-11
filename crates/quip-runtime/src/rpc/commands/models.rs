@@ -381,12 +381,16 @@ mod tests {
                 thinking: thinking.into(),
                 context_tokens: 65_536,
                 automatic_compaction: true,
+                context_policy: None,
             },
             context_limit: 65_536,
             context_choices: vec![32_768, 65_536],
             context_reason: String::new(),
             context_hint: String::new(),
             default_thinking: Some(ReasoningLevel::High),
+            providers: Vec::new(),
+            switch_thinking: Default::default(),
+            thinking_default: None,
         }
     }
 

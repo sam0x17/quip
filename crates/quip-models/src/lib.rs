@@ -5,14 +5,23 @@ mod assembler;
 pub mod catalog;
 mod classify;
 pub mod download;
+pub mod external;
+#[cfg(feature = "mirror")]
+pub mod mirror;
+mod model_provider;
 mod provider;
 mod request;
 mod sse;
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod test_http;
 mod token_count;
 mod types;
 pub mod vision;
+pub mod wire;
 
 pub use classify::MAX_RETRY_AFTER_MS;
+pub use model_provider::ModelProvider;
 pub use provider::{CompletionStream, EndpointConfig, OpenAiProvider, ProxyPolicy};
-pub use request::{CompletionRequest, ImageSource, RequestMessage, UserContent};
+pub use request::{ChatAssistant, CompletionRequest, ImageSource, RequestMessage, UserContent};
 pub use types::*;

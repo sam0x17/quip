@@ -23,6 +23,9 @@ fn models(model: &str, thinking: &str) -> ChatModelState {
                 context_tokens: 65_536,
                 output_tokens: 4096,
                 images: false,
+                context: None,
+                display_id: None,
+                external: None,
             })
             .collect(),
         display: DisplayProfile {
@@ -30,12 +33,16 @@ fn models(model: &str, thinking: &str) -> ChatModelState {
             thinking: thinking.into(),
             context_tokens: 65_536,
             automatic_compaction: true,
+            context_policy: None,
         },
         context_limit: 65_536,
         context_choices: Vec::new(),
         context_reason: String::new(),
         context_hint: String::new(),
         default_thinking: None,
+        providers: Vec::new(),
+        switch_thinking: Default::default(),
+        thinking_default: None,
     }
 }
 
@@ -75,6 +82,7 @@ impl Chat {
             goal: goal.map(|status| GoalCard {
                 objective: "ship it".into(),
                 status,
+                blocked_on: None,
             }),
             models: models("qwen", "high"),
         };
@@ -158,7 +166,10 @@ impl Chat {
     fn tool_result(&mut self, text: &str) -> Vec<Value> {
         self.node(NodePayload::Message(Message {
             role: Role::Tool,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text {
+                text: text.into(),
+                item: None,
+            }],
             tool_call_id: Some(TOOL_CALL.into()),
             model: None,
             usage: None,
@@ -169,6 +180,7 @@ impl Chat {
         let outcome = (state == ToolState::Settled).then(|| ToolOutcome {
             content: vec![ContentBlock::Text {
                 text: "file.txt".into(),
+                item: None,
             }],
             is_error: false,
             structured_content: json!({"exitCode": 0}),
@@ -204,6 +216,7 @@ impl Chat {
             truncated: false,
             text_offset: preview.text_offset,
             thinking_offset: 0,
+            settings_keys: None,
         };
         records(self.translator.preview(&preview, self.seq))
     }
@@ -271,7 +284,10 @@ fn find<'a>(records: &'a [Value], kind: &str) -> &'a Value {
 }
 
 fn text_block(text: &str) -> ContentBlock {
-    ContentBlock::Text { text: text.into() }
+    ContentBlock::Text {
+        text: text.into(),
+        item: None,
+    }
 }
 
 #[test]
@@ -350,12 +366,14 @@ fn a_reply_no_preview_streamed_gets_each_block_start_from_the_stored_message() {
     let reply = chat.reply(vec![
         ContentBlock::Thinking {
             text: "use ls".into(),
+            seal: None,
         },
         text_block("Listing."),
         ContentBlock::ToolCall {
             call_id: TOOL_CALL.into(),
             name: "bash".into(),
             arguments: json!({"command": "ls"}),
+            item: None,
         },
     ]);
     assert_eq!(
@@ -457,6 +475,7 @@ fn streamed_tool_calls_end_at_the_index_their_deltas_used() {
             call_id: TOOL_CALL.into(),
             name: "bash".into(),
             arguments: json!({"command": "ls"}),
+            item: None,
         },
     ]);
     assert_eq!(
@@ -502,6 +521,7 @@ fn a_late_preview_of_a_finished_stream_after_its_tool_result_is_ignored() {
             call_id: TOOL_CALL.into(),
             name: "bash".into(),
             arguments: json!({"command": "ls"}),
+            item: None,
         },
     ]);
     chat.tool(ToolState::Started);
@@ -579,6 +599,8 @@ fn an_interrupted_reply_ends_with_its_failure() {
             message: "HTTP 500".into(),
             cause: None,
             retry_attempt: None,
+            provider_code: None,
+            status: None,
         }),
     });
     assert_eq!(kinds(&interrupted), ["message_end", "turn_end"]);
@@ -718,6 +740,7 @@ fn an_unknown_tool_outcome_ends_the_tool_and_the_turn_without_its_result() {
         call_id: TOOL_CALL.into(),
         name: "bash".into(),
         arguments: json!({}),
+        item: None,
     }]);
     chat.tool(ToolState::Started);
     let unknown = chat.tool(ToolState::OutcomeUnknown);

@@ -1,4 +1,4 @@
-//! Pi's theme setting: one theme name, or `light/dark` to follow the terminal's appearance
+//! The upstream theme setting: one theme name, or `light/dark` to follow the terminal's appearance
 //! (`parseAutoThemeSetting`, `resolveThemeSetting` and `detectColorFgBgTheme` in `theme.js`).
 
 use super::{Appearance, js_trim};
@@ -11,7 +11,7 @@ pub(crate) enum ThemeSelection<'a> {
 }
 
 impl<'a> ThemeSelection<'a> {
-    /// Read a setting as Pi does. Any `/` other than one separating two non-empty names makes the
+    /// Read a setting as upstream does. Any `/` other than one separating two non-empty names makes the
     /// setting unusable, and the caller then uses `system` without a notice. A single name is
     /// used as written, untrimmed.
     pub(crate) fn parse(setting: &'a str) -> Option<Self> {
@@ -34,7 +34,7 @@ impl<'a> ThemeSelection<'a> {
     }
 }
 
-/// Pi's `parseAutoThemeSetting`: exactly one `/`, with a non-empty name on each side once
+/// The upstream `parseAutoThemeSetting`: exactly one `/`, with a non-empty name on each side once
 /// trimmed.
 pub(crate) fn parse_auto(setting: &str) -> Option<(&str, &str)> {
     let (light, dark) = setting.split_once('/')?;
@@ -45,17 +45,16 @@ pub(crate) fn parse_auto(setting: &str) -> Option<(&str, &str)> {
     (!light.is_empty() && !dark.is_empty()).then_some((light, dark))
 }
 
-/// Pi's `resolveThemeSetting`.
+/// The upstream `resolveThemeSetting`.
 pub(crate) fn resolve(setting: &str, terminal: Appearance) -> Option<&str> {
     ThemeSelection::parse(setting).map(|selection| selection.name(terminal))
 }
 
 /// Check the value of `--use-theme`, a theme name or `light/dark`, which is used as written.
 ///
-/// Pi refuses the flag with `--use-theme requires a theme name` when no value follows it or the
-/// next argument starts with `-`, which it reads as the next flag. Quip refuses an empty value
-/// with the same message, where Pi would try to load a theme named `""` and fall back to
-/// `system`.
+/// The flag is refused with `--use-theme requires a theme name` when no value follows it or the
+/// next argument starts with `-`, which is read as the next flag. An empty value gets the same
+/// message, where upstream would try to load a theme named `""` and fall back to `system`.
 pub fn parse_use_theme(text: &str) -> Result<String, String> {
     if text.is_empty() || text.starts_with('-') {
         Err("--use-theme requires a theme name".into())
@@ -64,7 +63,7 @@ pub fn parse_use_theme(text: &str) -> Result<String, String> {
     }
 }
 
-/// Pi's `detectColorFgBgTheme`: the last `;` field of `COLORFGBG` names the background's palette
+/// The upstream `detectColorFgBgTheme`: the last `;` field of `COLORFGBG` names the background's palette
 /// index. Indexes 0-6 and 8 are dark, 7 and 9-15 are light, and anything else is unknown.
 pub(crate) fn colorfgbg(value: Option<&str>) -> Option<Appearance> {
     let background = js_trim(value?.rsplit(';').next()?);

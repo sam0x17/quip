@@ -3,12 +3,12 @@
 use quip_runtime::{
     RuntimePaths, StateGuard,
     migration::{
-        ChatImportSelection, ImportSessionRequest, InventoryLimits, QwenPiSource,
+        AGENT_DIR, ChatImportSelection, ImportSessionRequest, InventoryLimits, LegacySource,
         ReviewedChatBatch, SessionImportError, bind_imported_session, list_imported_branches,
         write_imported_jsonl,
     },
 };
-use quip_store::{PiImportOutcome, Store, StoreError};
+use quip_store::{LegacyImportOutcome, Store, StoreError};
 use quip_types::{
     BranchId, Command, CommandId, CommandRequest, ImportedMetadata, Message, NodeId, NodePayload,
     Role, RunId, SessionId,
@@ -20,18 +20,18 @@ const TIMESTAMP: &str = "2026-03-06T12:00:00Z";
 
 struct Fixture {
     root: tempfile::TempDir,
-    source: QwenPiSource,
+    source: LegacySource,
     paths: RuntimePaths,
 }
 
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let source = QwenPiSource {
+        let source = LegacySource {
             runtime: root.path().join("source"),
             config: root.path().join("source-config"),
         };
-        fs::create_dir_all(source.runtime.join("pi/sessions/project")).unwrap();
+        fs::create_dir_all(source.runtime.join(AGENT_DIR).join("sessions/project")).unwrap();
         let paths =
             RuntimePaths::new(root.path().join("quip"), root.path().join("config")).unwrap();
         Self {
@@ -47,7 +47,15 @@ impl Fixture {
             .chain(entries)
             .map(|entry| format!("{entry}\r\n"))
             .collect();
-        fs::write(self.source.runtime.join("pi/sessions").join(path), &source).unwrap();
+        fs::write(
+            self.source
+                .runtime
+                .join(AGENT_DIR)
+                .join("sessions")
+                .join(path),
+            &source,
+        )
+        .unwrap();
         source
     }
 
@@ -71,7 +79,7 @@ impl Fixture {
         sha256: &str,
         command_id: CommandId,
         expected_revision: Option<u64>,
-    ) -> Result<PiImportOutcome, SessionImportError> {
+    ) -> Result<LegacyImportOutcome, SessionImportError> {
         self.source.import_session(
             &self.paths,
             &ImportSessionRequest {
@@ -211,7 +219,7 @@ fn chat_batch_recovers_an_acknowledgement_without_rereading_the_committed_source
         .unwrap();
         assert_eq!(exported, reviewed_bytes.as_bytes());
     }
-    let sessions = fixture.source.runtime.join("pi/sessions");
+    let sessions = fixture.source.runtime.join(AGENT_DIR).join("sessions");
     assert_eq!(
         fs::read_to_string(sessions.join("a.jsonl")).unwrap(),
         changed
@@ -334,7 +342,15 @@ fn reviewed_import_is_idempotent_and_retains_exact_source() {
     .unwrap();
     assert_eq!(exported, original.as_bytes());
     assert_eq!(
-        fs::read(fixture.source.runtime.join("pi/sessions").join(path)).unwrap(),
+        fs::read(
+            fixture
+                .source
+                .runtime
+                .join(AGENT_DIR)
+                .join("sessions")
+                .join(path)
+        )
+        .unwrap(),
         exported
     );
     assert!(
@@ -419,7 +435,7 @@ fn divergent_source_revision_keeps_native_branch_and_updates_cross_branch_refere
     );
     let mapping = |revision| {
         store
-            .pi_import_entry_mappings(&first.source_identity, revision)
+            .legacy_import_entry_mappings(&first.source_identity, revision)
             .unwrap()
             .into_iter()
             .map(|entry| (entry.source_id, entry.node_id))
@@ -432,7 +448,7 @@ fn divergent_source_revision_keeps_native_branch_and_updates_cross_branch_refere
     assert_ne!(before["right"], after["right"]);
     assert_ne!(before["label"], after["label"]);
     let branches = store
-        .pi_import_branches(&second.source_identity, second.revision, None, 10)
+        .legacy_import_branches(&second.source_identity, second.revision, None, 10)
         .unwrap();
     let label_branch = branches
         .iter()
@@ -470,6 +486,7 @@ fn imported_turn_requires_explicit_binding_and_daemon_lock() {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "new turn"),
+        supersede: None,
     });
     let mut store = Store::open(fixture.paths.database()).unwrap();
     assert!(matches!(

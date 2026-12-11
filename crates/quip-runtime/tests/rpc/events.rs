@@ -63,6 +63,7 @@ async fn begin(client: &mut Client, session: &Session, content: Vec<ContentBlock
             model: None,
             usage: None,
         },
+        supersede: None,
     });
     let ServerResult::Command(_) = ask(client, ClientAction::StartTurn(Box::new(turn))).await
     else {
@@ -72,7 +73,10 @@ async fn begin(client: &mut Client, session: &Session, content: Vec<ContentBlock
 }
 
 fn said(text: &str) -> Vec<ContentBlock> {
-    vec![ContentBlock::Text { text: text.into() }]
+    vec![ContentBlock::Text {
+        text: text.into(),
+        item: None,
+    }]
 }
 
 async fn finished(client: &mut Client, run_id: RunId) -> Run {
@@ -370,6 +374,7 @@ async fn image_blocks_in_events_are_references_unless_subscribed_inline() {
         vec![
             ContentBlock::Text {
                 text: "Describe it".into(),
+                item: None,
             },
             ContentBlock::Image {
                 source: image.clone(),

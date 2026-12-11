@@ -34,8 +34,7 @@ const MORE_NEWS: &str = "The second directory has two fixtures.";
 /// `bash` call that may detach after 200 ms.
 fn job_config(fixture: &Fixture, endpoint: &str, (runs, slots): (usize, usize)) -> ExecutionConfig {
     let helper = fixture.paths.state.with_file_name("exec-helper");
-    fs::write(&helper, EXEC_HELPER).unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable(&helper, EXEC_HELPER);
     let mut config = ExecutionConfig::qwen(endpoint, "fixture-qwen", helper, 65_536, 4096).unwrap();
     config.max_active_runs = runs;
     config.inference_slots = slots;
@@ -257,6 +256,25 @@ async fn detached(client: &mut Client, call: &ToolInvocation) -> JobRecord {
     assert_eq!(shown["pid"], job.process.pid);
     assert_eq!(job.state, JobState::Running);
     assert_eq!(Some(&job.process), tool.process.as_ref());
+    // The call's display facts say that its command still runs as the job,
+    // with no exit of its own yet.
+    match bounded(client.request(ClientAction::GetToolSummaries {
+        session_id: tool.session_id,
+        call_ids: vec![tool.call_id.clone()],
+    }))
+    .await
+    {
+        Ok(ServerResult::ToolSummaries { summaries, .. }) => {
+            assert_eq!(
+                summaries
+                    .iter()
+                    .map(|summary| (summary.job, summary.exit_code, summary.is_error))
+                    .collect::<Vec<_>>(),
+                [(Some(job.id), None, Some(false))]
+            );
+        }
+        other => panic!("expected tool summaries, got {other:?}"),
+    }
     job
 }
 
@@ -436,7 +454,7 @@ async fn update_mail_never_detaches() {
     let outcome = tool_now(&mut client, &build).await.outcome.unwrap();
     assert_eq!(outcome.structured_content["exit_code"], 0, "{outcome:?}");
     assert!(outcome.structured_content.get("status").is_none());
-    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+    let [ContentBlock::Text { text, .. }] = &outcome.content[..] else {
         panic!("expected one text block: {outcome:?}");
     };
     assert!(text.contains("built"), "{text}");
@@ -573,7 +591,7 @@ async fn a_paused_chat_shows_its_held_job_exit() {
     let note = &shown.unread[0];
     assert_eq!((note.from, note.to), (root.id, root.id));
     assert_eq!(note.origin, AgentMailOrigin::System);
-    let short = job.id.to_string().chars().take(8).collect::<String>();
+    let short = &job.id.to_string()[28..];
     assert!(
         note.preview.starts_with(&format!(
             "Background job {short} failed with exit code 7: echo building;"
@@ -914,9 +932,13 @@ async fn detached_job_timeout_is_a_known_failure() {
     start_turn(&mut client, &root).await;
     let (mut call, _) = requests.root().await;
     const SLOW: &str = "echo started; sleep 30";
+    // The call must still run when the test sees it start and when the mail
+    // detaches it, each a step with the fixture's bound, so its timeout is
+    // as long as one such bound. The timeout's length is not what the test
+    // checks.
     reply(
         &mut call,
-        &tool("slow", "bash", json!({"command": SLOW, "timeout": 2})),
+        &tool("slow", "bash", json!({"command": SLOW, "timeout": 10})),
     )
     .await;
     let (_, build) = running_bash(&mut client, root.id).await;
@@ -925,6 +947,12 @@ async fn detached_job_timeout_is_a_known_failure() {
     let job = detached(&mut client, &build).await;
     close(&mut client, root.id, call, "It runs.").await;
 
+    // The job cannot exit before its timeout, so the fixture's bound on the
+    // notice starts there.
+    let ends = std::time::UNIX_EPOCH + Duration::from_millis(job.timeout_at);
+    if let Ok(left) = ends.duration_since(std::time::SystemTime::now()) {
+        sleep(left).await;
+    }
     let (call, body) = requests.root().await;
     let (event, text) = job_notice(&mut client, root.id, &body).await;
     assert!(
@@ -937,7 +965,7 @@ async fn detached_job_timeout_is_a_known_failure() {
     );
     assert!(
         text.starts_with(&format!(
-            "Your background command `{SLOW}` (job {}) reached its timeout and was stopped, a failure. Its call's 2-second limit still applied",
+            "Your background command `{SLOW}` (job {}) reached its timeout and was stopped, a failure. Its call's 10-second limit still applied",
             job.id
         )),
         "{text}"
@@ -1015,7 +1043,7 @@ async fn cancel_and_delete_kill_jobs() {
     assert!(
         matches!(
             &refused,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. })
                 if message == "a shared child is still working in this directory"
         ),
         "{refused:?}"
@@ -1341,7 +1369,7 @@ async fn an_idle_root_answers_mail_beside_a_shared_writer() {
     assert!(
         matches!(
             &refused,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::Conflict, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::Conflict, message, .. })
                 if message.ends_with("a shared child is still working in this directory")
         ),
         "{refused:?}"
@@ -1819,6 +1847,83 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
     daemon.stop().await;
 }
 
+/// A job that a restarted daemon re-attaches keeps busy the directory its
+/// chat runs in, as it did before the restart: for a root whose stored
+/// directory is gone, its override. A shared child that writes there, which
+/// inherits that override, waits for the job's end.
+#[tokio::test]
+async fn a_reattached_job_holds_its_chats_override() {
+    const EDIT: &str = "Edit the fixture.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let (root, _) = super::answers::overridden_root(&fixture, &mut client, "override").await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("build", &gate.quiet_build())).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (call, _) = requests.root().await;
+    let build = detached(&mut client, &build).await;
+    close(&mut client, root.id, call, "The build runs.").await;
+
+    // The build outlives the daemon, and the next one re-attaches it.
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let running = jobs(&mut client, None).await;
+    assert_eq!(
+        running.iter().map(|job| job.id).collect::<Vec<_>>(),
+        [build.id]
+    );
+
+    // A new shared child that writes in the override waits for the build.
+    let writer = spawn_shared_child(&mut client, root.id, EDIT).await;
+    requests.none(Duration::from_millis(300)).await;
+    assert_eq!(
+        child_at(&mut client, writer.id, AgentState::Pending)
+            .await
+            .state,
+        AgentState::Pending
+    );
+
+    // The build's end wakes the root and lets the writer start.
+    gate.open().await;
+    let (mut built, mut reported, mut wrote) = (false, false, false);
+    while !(built && reported) {
+        let (mut call, body) = request(&listener).await;
+        if from_child(&body) {
+            assert!(text(&body).contains(EDIT), "{}", text(&body));
+            assert!(jobs(&mut client, Some(root.id)).await.is_empty());
+            say(&mut call, RESULT).await;
+            wrote = true;
+        } else {
+            let text = text(&body);
+            built |= text.contains("Its exit code is unknown: Quip restarted while it ran.");
+            // The finished child's report is there already.
+            reported |= text.matches("completed its assignment").count() == 2;
+            say(&mut call, "Noted.").await;
+        }
+    }
+    assert!(wrote);
+    child_at(&mut client, writer.id, AgentState::Complete).await;
+    bounded(async {
+        while !client_idle(&mut client, root.id).await {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id, writer.id]).await;
+    daemon.stop().await;
+}
+
 /// A restart, which every update makes, neither stops a job that keeps
 /// writing nor loses what it wrote: its output goes to a spool while no
 /// daemon runs, and the next daemon reports its end from there, also for a
@@ -1873,9 +1978,17 @@ async fn a_chatty_job_keeps_writing_across_a_restart() {
         }
     })
     .await;
-    sleep(Duration::from_millis(800)).await;
+    // The spool grows by more than four ticks. A loaded machine can take
+    // hundreds of milliseconds a tick, so the test waits for the ticks
+    // rather than for a time that would hold enough of them.
+    bounded(async {
+        while spooled() <= before + 20 {
+            assert_eq!(liveness(&chatty.process), Liveness::Running);
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     assert_eq!(liveness(&chatty.process), Liveness::Running);
-    assert!(spooled() > before + 20, "{before} {}", spooled());
 
     // The next daemon reports the ended job with its output.
     let (daemon, mut client) = fixture

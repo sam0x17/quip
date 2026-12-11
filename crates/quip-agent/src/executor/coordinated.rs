@@ -1,9 +1,12 @@
-use super::{Executor, Future, NativeProjection, Pin, ToolError, ToolResult};
+use super::{
+    Executor, ExecutorError, Future, LoadedContext, NativeProjection, NodePayload, Pin, ToolError,
+    ToolResult,
+};
 use quip_tools::native::Cancellation;
 use quip_types::{
-    AGENT_REASON_BYTES, AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs,
-    AgentWait, AgentWorkspaceChange, AgentWorkspaceChangeKind, MailId, RunLease, SystemPatch,
-    ToolDefinition, ToolInvocation, ToolInvocationId,
+    AGENT_REASON_BYTES, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
+    AgentWorkspaceChange, AgentWorkspaceChangeKind, MailId, RunLease, SystemPatch, ToolDefinition,
+    ToolInvocation, ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -198,14 +201,14 @@ impl ModelTool {
         };
         let mut definition = match self {
             Self::Spawn => schema(
-                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory. Its messages, questions and result arrive automatically and wake you; do not poll.",
+                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory. Its messages, questions and result arrive automatically and wake you; do not poll. Omit permissions to give the child your own; Quip settings limits apply to it automatically and lift when the user changes them. Set permissions only to restrict the child on purpose; an omitted field keeps yours, within the workspace's limits, and a field that only repeats a settings limit lifts with it.",
                 json!({"objective": text(), "name": text(), "model": text(),
                     "workspace": {"enum": ["worktree", "research", "shared"]},
                     "permissions": {"type": "object", "properties": {
                         "files": {"enum": ["none", "read", "read_write"]},
                         "shell": {"type": "boolean"}, "browser": {"type": "boolean"},
                         "spawn": {"type": "boolean"}
-                    }, "required": ["files", "shell", "browser", "spawn"], "additionalProperties": false}}),
+                    }, "additionalProperties": false}}),
                 &["objective"],
             ),
             Self::List => schema(
@@ -299,43 +302,124 @@ pub(super) fn refusal(message: impl Into<String>) -> ToolResult {
     result
 }
 
+/// What the permission check before a model request found.
+pub(super) enum Recheck {
+    /// The context's tools match these permissions; prepare the request.
+    Ready(Option<AgentPermissions>),
+    /// The tool list cannot be patched; block the run with this reason.
+    Blocked(String),
+    /// The settings cannot be read for these keys; nothing was patched.
+    Held(String),
+}
+
 impl Executor {
-    pub(super) fn current_permissions(&self) -> Option<AgentPermissions> {
-        match &self.permission_ceiling {
-            Some(current) => Some(
-                self.permissions
+    /// Sample the permissions again before a model request, which may have
+    /// waited for admission, a compaction or token counting. When they differ
+    /// from `initialized`, the permissions the context's tools were last
+    /// computed for, patch the tools in place. Any number of changes since
+    /// then give one patch for the net state, or none when nothing differs.
+    /// The same patch removes the tools of Lightpanda, or of the only MCP
+    /// server or extension, switched off in settings since they were
+    /// discovered.
+    ///
+    /// The request holds its inference permit here, so the tools of a newly
+    /// permitted browser, MCP server or extension are not discovered: the
+    /// check right after admission already gave up the permit for a family
+    /// allowed during the wait, a held request discovers before it queues
+    /// again, and one allowed during a compaction or token count is added at
+    /// the loop top, for the next request.
+    pub(super) async fn recheck_permissions(
+        &self,
+        lease: RunLease,
+        loaded: &mut LoadedContext,
+        initialized: &mut Option<Option<AgentPermissions>>,
+    ) -> Result<Recheck, ExecutorError> {
+        let latest = match self.current_permissions() {
+            Ok(latest) => latest,
+            Err(keys) => return Ok(Recheck::Held(keys)),
+        };
+        let off = self.switched_off_patch(&loaded.projection, latest);
+        // One that reads as off because the settings broke since `latest`
+        // was read waits for them instead.
+        if off.is_some()
+            && let Err(keys) = self.current_permissions()
+        {
+            return Ok(Recheck::Held(keys));
+        }
+        let mut patch = SystemPatch::default();
+        if *initialized != Some(latest) {
+            if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch, latest) {
+                return Ok(Recheck::Blocked(error.to_string()));
+            }
+            self.tool_scope_patch(&loaded.projection, &mut patch, latest);
+            *initialized = Some(latest);
+        }
+        for name in off.into_iter().flat_map(|off| off.tools_removed) {
+            if !patch.tools_removed.contains(&name) {
+                patch.tools_removed.push(name);
+            }
+        }
+        if patch != SystemPatch::default() {
+            self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
+                .await?;
+            *loaded = self.load_context(loaded.branch.id).await?;
+        }
+        Ok(Recheck::Ready(latest))
+    }
+
+    /// Whether a request prepared under `prepared` may still be sent: the
+    /// permissions are the same, and no external family with tools in
+    /// `projection` was switched off while it was prepared or counted.
+    pub(super) fn still_prepared(
+        &self,
+        projection: &NativeProjection,
+        prepared: Option<AgentPermissions>,
+    ) -> bool {
+        self.current_permissions() == Ok(prepared)
+            && self.switched_off_patch(projection, prepared).is_none()
+    }
+
+    /// The chat's cap within the global ceiling, or the settings keys that
+    /// cannot be read while the ceiling is held.
+    pub(super) fn current_permissions(&self) -> Result<Option<AgentPermissions>, String> {
+        match self.permission_ceiling.as_ref().map(|current| current()) {
+            Some(
+                super::Ceiling::Ready(ceiling)
+                | super::Ceiling::Limited {
+                    permissions: ceiling,
+                    ..
+                },
+            ) => Ok(Some(
+                self.cap()
                     .unwrap_or(AgentPermissions::FULL)
-                    .intersect(current()),
-            ),
-            None => self.permissions,
+                    .intersect(ceiling),
+            )),
+            Some(super::Ceiling::Held { keys }) => Err(keys),
+            None => Ok(self.cap()),
         }
     }
 
+    /// What in the settings cannot be read while the ceiling is what the
+    /// rest allows, so a widening there waits.
+    pub(super) fn settings_unread(&self) -> Option<String> {
+        match self.permission_ceiling.as_ref().map(|current| current()) {
+            Some(super::Ceiling::Limited { unread, .. }) => Some(unread),
+            _ => None,
+        }
+    }
+
+    /// Whether `permissions` let this chat offer `name`. `None` permits
+    /// everything.
     pub(super) fn tool_permitted(&self, name: &str, permissions: Option<AgentPermissions>) -> bool {
         let Some(permissions) = permissions else {
             return true;
         };
-        match name {
-            "read" | "grep" | "find" | "ls" | "load_skill" => {
-                permissions.files >= AgentFileAccess::Read
-            }
-            "write" | "edit" => permissions.files == AgentFileAccess::ReadWrite,
-            "bash" | "git_integrate" | "git_worktree" => {
-                permissions.shell && permissions.files == AgentFileAccess::ReadWrite
-            }
-            "agent_spawn" | "agent_follow_up" => permissions.spawn,
-            _ if ModelTool::named(name).is_some() => true,
-            _ if super::browser::is_browser_tool(name) => permissions.browser,
-            _ if super::browser::is_mcp_tool(name) => {
-                self.mcp.is_some() && permissions == AgentPermissions::FULL
-            }
-            _ if super::browser::is_extension_tool(name) => {
-                self.extensions.is_some() && permissions == AgentPermissions::FULL
-            }
-            _ => false,
-        }
+        self.needs(name, None)
+            .is_some_and(|needs| needs.iter().all(|need| need.allowed_by(permissions)))
     }
 
+    /// Patches the tools `permissions` add or remove, and the section that
+    /// describes them while they are restricted.
     pub(super) fn tool_scope_patch(
         &self,
         projection: &NativeProjection,
@@ -366,6 +450,7 @@ impl Executor {
                 patch.tools_removed.push(tool.name.clone());
             }
         }
+        self.permissions_section_patch(projection, patch, permissions);
     }
 
     fn add_tool_changes(

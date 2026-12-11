@@ -1,24 +1,40 @@
 //! Bounded transcript previews. The journal remains the full source of history.
 
+mod agent;
+mod compact;
+mod diff;
+mod group;
+mod notices;
 mod session;
 mod shell;
+mod skill;
 mod tool;
+mod word_diff;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
+use notices::Place;
 
+use group::CallView;
 use quip_types::{
-    AnswerRun, BlobRef, ContentBlock, ConversationNode, MailEnvelope, MailStaging, NodeId,
-    NodePayload, Role, SessionId, TextBlobKind, image::ImageDimensions,
+    AnswerRun, BlobRef, Collapse, ContentBlock, ConversationNode, MailEnvelope, MailStaging,
+    NodeId, NodePayload, Role, SessionId, TextBlobKind, ToolSummary, image::ImageDimensions,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use skill::{SkillCard, skill_card};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
+    ops::Range,
+    sync::Arc,
 };
-use tool::{call_details, render_tool, tool_argument_preview};
+use tool::{BoxState, call_details, render_tool, tool_argument_preview};
+
+pub(crate) use agent::{AgentNames, names_in};
+pub(crate) use diff::{DiffView, EditFile};
+pub(crate) use group::Live;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -38,8 +54,8 @@ const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchan
 const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
 
 /// Styles shared by journal entries and the live preview, from the installed theme's tokens.
-/// Before the terminal reports its colors, they are Pi's ANSI palette fallbacks.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Before the terminal reports its colors, they are the ANSI palette fallbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TranscriptTheme {
     /// The [`crate::palette::generation`] these styles came from. Rows that look tokens up as
     /// they draw, such as Markdown, are cached, so a new generation redraws them.
@@ -47,7 +63,7 @@ pub(crate) struct TranscriptTheme {
     pub(crate) user: Style,
     /// The background of custom message cards, which every row of a card carries.
     pub(crate) custom: Style,
-    /// Pi's `customMessageText`: the text of custom message cards. Labels do not inherit it.
+    /// The `customMessageText` token: the text of custom message cards. Labels do not inherit it.
     pub(crate) custom_text: Style,
     pub(crate) tool_pending: Style,
     pub(crate) tool_success: Style,
@@ -57,11 +73,14 @@ pub(crate) struct TranscriptTheme {
     pub(crate) tool_title: Style,
     pub(crate) accent: Style,
     pub(crate) muted: Style,
-    /// Pi's bold `customMessageLabel`: the `[label]` of custom messages, skills and panels.
+    /// The bold `customMessageLabel` token: the `[label]` of custom messages, skills and panels.
     pub(crate) custom_label: Style,
     pub(crate) dim: Style,
     pub(crate) error: Style,
     pub(crate) warning: Style,
+    pub(crate) diff_added: Style,
+    pub(crate) diff_removed: Style,
+    pub(crate) diff_context: Style,
 }
 
 impl TranscriptTheme {
@@ -85,6 +104,9 @@ impl TranscriptTheme {
             dim: role("dim"),
             error: role("error"),
             warning: role("warning"),
+            diff_added: role("toolDiffAdded"),
+            diff_removed: role("toolDiffRemoved"),
+            diff_context: role("toolDiffContext"),
         }
     }
 
@@ -97,6 +119,129 @@ impl TranscriptTheme {
             Tone::Error => self.error,
             Tone::CustomLabel => self.custom_label,
         }
+    }
+}
+
+/// What an edit's box shows below its title: the diff.
+#[derive(Clone, Debug)]
+pub(crate) enum EditDiff {
+    /// The patch was asked for and has not arrived.
+    Loading,
+    /// The daemon is too old to send patches.
+    Unavailable,
+    /// The daemon could not send the patch.
+    Failed,
+    Ready(Arc<DiffView>),
+}
+
+impl PartialEq for EditDiff {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Loading, Self::Loading)
+            | (Self::Unavailable, Self::Unavailable)
+            | (Self::Failed, Self::Failed) => true,
+            (Self::Ready(left), Self::Ready(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+/// A transcript item and the rows it covers, where a click toggles it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Region {
+    /// Rows of [`Transcript::rows`].
+    pub(crate) rows: Range<usize>,
+    /// Whether the first and last columns are left out, as they are from
+    /// the inside of a tool box.
+    pub(crate) inner: bool,
+    pub(crate) item: Item,
+    /// Whether the item is drawn open: a box expanded, a row opened into
+    /// its boxes, thinking shown or a card's body shown.
+    pub(crate) open: bool,
+    /// The row a box stands for when a click on it returns to that row
+    /// instead of toggling the box: a single call's row opened into its
+    /// box, which is at its most detailed level (design 3.1).
+    pub(crate) closes: Option<Item>,
+    /// The single call's row a box was opened from, at either of its
+    /// levels, which Alt+O's focus follows from the row to its box.
+    pub(crate) from: Option<Item>,
+}
+
+/// An item as the last [`Transcript::rows`] and [`Transcript::live_rows`]
+/// calls drew it, with rows counted from the transcript's first row as
+/// drawn with the live calls in place.
+pub(crate) struct Drawn<'a> {
+    /// The rows a click on the item reaches.
+    pub(crate) rows: Range<usize>,
+    /// Every row the item takes: a box's or card's rows with the padding
+    /// rows above and below them.
+    pub(crate) covers: Range<usize>,
+    pub(crate) region: &'a Region,
+}
+
+impl<'a> Drawn<'a> {
+    /// `region` drawn `by` rows further down than it was rendered.
+    fn at(region: &'a Region, by: usize) -> Self {
+        let covers = if region.inner {
+            region.rows.start.saturating_sub(1)..region.rows.end + 1
+        } else {
+            region.rows.clone()
+        };
+        Self {
+            rows: region.rows.start + by..region.rows.end + by,
+            covers: covers.start + by..covers.end + by,
+            region,
+        }
+    }
+}
+
+/// What a click toggles, as the upstream `MouseRegion`s do.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Item {
+    /// A settled tool call's box, by call ID: its collapsed or expanded
+    /// level.
+    Tool(String),
+    /// An activity or change row, by its first call's message and section:
+    /// folded, or opened into tool boxes.
+    Row { node: NodeId, section: usize },
+    /// The `run`th thinking run of an assistant message.
+    Thinking { node: NodeId, run: usize },
+    /// A skill card: its message and section.
+    Skill { node: NodeId, section: usize },
+    /// A compaction or branch-summary card.
+    Card(NodeId),
+    /// The `item`th message of a mail node: its row, or its card.
+    Mail { node: NodeId, item: usize },
+}
+
+impl Item {
+    fn node(&self) -> Option<NodeId> {
+        match self {
+            Self::Tool(_) => None,
+            Self::Row { node, .. }
+            | Self::Thinking { node, .. }
+            | Self::Skill { node, .. }
+            | Self::Card(node)
+            | Self::Mail { node, .. } => Some(*node),
+        }
+    }
+}
+
+/// How entries are drawn besides the width: the Ctrl+T and Ctrl+O states,
+/// and items a click set apart from those states.
+struct Display<'a> {
+    thinking: bool,
+    tools: bool,
+    overrides: &'a HashMap<Item, bool>,
+}
+
+impl Display<'_> {
+    /// Whether `item` is expanded: thinking shown, or a box or card open.
+    fn expanded(&self, item: &Item) -> bool {
+        self.overrides.get(item).copied().unwrap_or(match item {
+            Item::Thinking { .. } => self.thinking,
+            _ => self.tools,
+        })
     }
 }
 
@@ -124,7 +269,8 @@ enum Kind {
     Plain,
     Markdown,
     Reasoning,
-    Skill,
+    /// The reference agent's skill card, titled with the skill's name.
+    Skill(SkillCard),
     Tool(ToolPreview),
 }
 
@@ -134,7 +280,7 @@ struct Section {
     body: String,
     kind: Kind,
     tone: Tone,
-    /// A tool-result image, whose body is Pi's fallback line. The line gains the image's
+    /// A tool-result image, whose body is the fallback line. The line gains the image's
     /// dimensions once the client reads them from its stored header.
     image: Option<BlobRef>,
 }
@@ -144,15 +290,38 @@ struct ToolPreview {
     id: Option<String>,
     detail: String,
     range: String,
+    /// What the call acts on, named as every view names it (`tool_target`).
+    target: Option<String>,
+    /// What an agent tool's arguments say.
+    agent: Option<Box<agent::AgentCall>>,
 }
 
+/// `Failed` holds a failed model attempt's sanitized diagnostic and the
+/// error result each of its tool calls shows; the entry is drawn as upstream draws
+/// an assistant message whose `stopReason` is `"error"`.
 enum EntryKind {
     User,
     Assistant,
+    Failed {
+        message: String,
+        result: Box<Entry>,
+    },
     Diagnostic,
-    Custom { collapsed: Option<&'static str> },
-    Tool { id: Option<String>, failed: bool },
+    Custom {
+        collapsed: Option<&'static str>,
+    },
+    Tool {
+        id: Option<String>,
+        failed: bool,
+        /// A failed result's last non-blank output line, which a failed
+        /// command's `⎿` line shows.
+        last_line: Option<String>,
+        /// What an agent tool's result recorded.
+        receipt: Option<Box<agent::Receipt>>,
+    },
     Shell(shell::Card),
+    /// Delivered agent mail, one message per row or card.
+    Mail(Vec<agent::MailView>),
 }
 
 struct Entry {
@@ -160,6 +329,9 @@ struct Entry {
     kind: EntryKind,
     sections: Vec<Section>,
     bytes: usize,
+    /// The model that wrote an assistant message, which an agent it starts
+    /// on another model is compared with.
+    model: Option<String>,
     turn: TurnMark,
 }
 
@@ -190,8 +362,107 @@ enum TurnMark {
     Ends,
 }
 
+/// The labels drawn around turns that agent mail started and around
+/// one-turn answer runs, read from the window's entries in order.
+struct Turns {
+    /// Whether a turn is open. An unseen start of history may be mid-turn,
+    /// so the first mail in the window gets no header then.
+    open: bool,
+    /// The open answer run's return.
+    back: Option<&'static str>,
+    /// The model requests the open answer run made.
+    requests: u8,
+}
+
+impl Turns {
+    fn new(earlier_history: bool) -> Self {
+        Self {
+            open: earlier_history,
+            back: None,
+            requests: 0,
+        }
+    }
+
+    /// The labels drawn before an entry marked `mark`.
+    fn before(&mut self, mark: &TurnMark) -> Vec<String> {
+        let mut labels = Vec::new();
+        match mark {
+            TurnMark::User => {
+                self.close(&mut labels);
+                self.open = true;
+            }
+            TurnMark::InTurn => self.open = true,
+            TurnMark::Request => {
+                // An answer run that ended without a final response, at its
+                // request limit, is closed by the next request.
+                if self.back.is_some() && self.requests >= AnswerRun::REQUEST_LIMIT {
+                    self.close(&mut labels);
+                }
+                self.requests = self.requests.saturating_add(1);
+                self.open = true;
+            }
+            TurnMark::Mail {
+                senders,
+                answer,
+                staging,
+            } => {
+                if let Some((start, end)) = answer {
+                    self.close(&mut labels);
+                    labels.push(start.clone());
+                    self.back = Some(end);
+                    self.requests = 0;
+                } else {
+                    // A work run staged it, so an answer run before it has
+                    // ended, stopped or not.
+                    if matches!(
+                        staging,
+                        Some(MailStaging::Turn | MailStaging::FinalBoundary)
+                    ) {
+                        self.close(&mut labels);
+                    }
+                    // Mail at a final boundary continues the turn before it
+                    // rather than starting one.
+                    if !self.open && *staging != Some(MailStaging::FinalBoundary) {
+                        labels.push(crate::agent_lines::mail_turn(senders));
+                    }
+                }
+                self.open = true;
+            }
+            TurnMark::Framing(start, end) => {
+                self.close(&mut labels);
+                labels.push(start.clone());
+                self.back = Some(end);
+                self.requests = 0;
+                self.open = true;
+            }
+            TurnMark::Ends | TurnMark::Other => {}
+        }
+        labels
+    }
+
+    /// The label drawn after an entry marked `mark`: a reply that ends a
+    /// turn ends the answer run it was part of.
+    fn after(&mut self, mark: &TurnMark) -> Option<String> {
+        if !matches!(mark, TurnMark::Ends) {
+            return None;
+        }
+        self.open = false;
+        let mut labels = Vec::new();
+        self.close(&mut labels);
+        labels.pop()
+    }
+
+    fn close(&mut self, labels: &mut Vec<String>) {
+        if let Some(end) = self.back.take() {
+            labels.push(format!("Back to {end}"));
+        }
+    }
+}
+
 struct Notice {
+    /// The entry the notice follows, or `None` before the window's first.
     after: Option<NodeId>,
+    place: Place,
     content: NoticeContent,
 }
 
@@ -199,9 +470,8 @@ enum NoticeContent {
     Session(session::SessionInfo),
     Text(String),
     Status(String),
-    /// Pi's `showWarning` line. The message excludes the `Warning: ` prefix.
-    Warning(String),
     Error(String),
+    Warning(String),
     Panel(Panel),
     /// Whether the fullscreen keys apply.
     Hotkeys(bool),
@@ -209,7 +479,7 @@ enum NoticeContent {
     DebugLog(String),
 }
 
-/// A declarative extension panel, shown like Pi's custom message card.
+/// A declarative extension panel, shown like a custom message card.
 struct Panel {
     label: String,
     title: String,
@@ -220,6 +490,9 @@ struct Panel {
 pub(crate) struct Transcript {
     entries: VecDeque<Entry>,
     notices: VecDeque<Notice>,
+    /// The tool calls of the reply streaming below the window, while one
+    /// streams.
+    reply: Option<usize>,
     bytes: usize,
     earlier_history: bool,
     thinking: bool,
@@ -228,6 +501,30 @@ pub(crate) struct Transcript {
     cached_width: Option<u16>,
     cached_rows: Vec<Line<'static>>,
     cached_prompts: Vec<usize>,
+    cached_regions: Vec<Region>,
+    /// What each edit's box shows, by call ID.
+    diffs: HashMap<String, EditDiff>,
+    /// Items a click expanded or collapsed against Ctrl+T or Ctrl+O, which
+    /// clear them, as the upstream toggles reset its components.
+    overrides: HashMap<Item, bool>,
+    /// Which kinds of successful call fold into rows.
+    collapse: Collapse,
+    /// Display facts of the window's calls, by call ID.
+    summaries: HashMap<String, ToolSummary>,
+    /// Whether the chat is ephemeral, whose unknown outcomes the command
+    /// line can settle.
+    ephemeral: bool,
+    /// Rows of the pieces the last `rows` call drew.
+    cache: group::Cache,
+    /// A run is live, so the calls of the last message that have not
+    /// settled are drawn on every frame (design 3.6).
+    live: bool,
+    /// The row of the last `rows` call where those calls go.
+    cached_live: Option<usize>,
+    /// Those calls as the last `live_rows` call drew them.
+    overlay: Overlay,
+    /// The names of the chat's parent and child agents.
+    names: AgentNames,
     /// Dimensions of tool-result images by SHA-256, read from the first chunk of each stored
     /// image. `None` records a header that named none or a read the daemon refused.
     image_sizes: HashMap<String, Option<ImageDimensions>>,
@@ -237,11 +534,25 @@ pub(crate) struct Transcript {
     unread_images: bool,
 }
 
+/// The live calls as last drawn into the rows: where, how many rows, and
+/// the items they show.
+#[derive(Default)]
+struct Overlay {
+    at: usize,
+    rows: usize,
+    regions: Vec<Region>,
+    /// The last of them is a live row, which a row after it joins.
+    ends_with_row: bool,
+    /// Each call's ID and the first of its rows, counted from `at`.
+    calls: Vec<(String, usize)>,
+}
+
 impl Default for Transcript {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
             notices: VecDeque::new(),
+            reply: None,
             bytes: 0,
             earlier_history: false,
             thinking: true,
@@ -250,6 +561,18 @@ impl Default for Transcript {
             cached_width: None,
             cached_rows: Vec::new(),
             cached_prompts: Vec::new(),
+            cached_regions: Vec::new(),
+            diffs: HashMap::new(),
+            overrides: HashMap::new(),
+            // The full transcript until the app applies the appearance.
+            collapse: Collapse::none(),
+            summaries: HashMap::new(),
+            ephemeral: false,
+            cache: group::Cache::default(),
+            live: false,
+            cached_live: None,
+            overlay: Overlay::default(),
+            names: AgentNames::new(),
             image_sizes: HashMap::new(),
             reading_images: HashSet::new(),
             unread_images: false,
@@ -272,6 +595,14 @@ impl Transcript {
         for node in &nodes[start..] {
             self.append(node);
         }
+        // Clicks hold for items still in the window, as upstream keeps the
+        // components of the session it shows.
+        let mut overrides = std::mem::take(&mut self.overrides);
+        overrides.retain(|item, _| match item.node() {
+            Some(node) => self.contains_node(node),
+            None => matches!(item, Item::Tool(id) if self.shows_call(id)),
+        });
+        self.overrides = overrides;
     }
 
     /// Immutable nodes already present in the window are ignored.
@@ -282,6 +613,7 @@ impl Transcript {
         if self.entries.is_empty() && node.parent.is_some() {
             self.earlier_history = true;
         }
+        let previous = self.latest_id();
         let mut entry = preview(node);
         size_images(&mut entry, &self.image_sizes);
         self.unread_images |= entry.images().any(|source| {
@@ -290,6 +622,7 @@ impl Transcript {
         });
         self.bytes += entry.bytes;
         self.entries.push_back(entry);
+        self.settle_notices(previous);
         while self.entries.len() > MAX_NODES || self.bytes > MAX_WINDOW_BYTES {
             if let Some(entry) = self.entries.pop_front() {
                 self.bytes -= entry.bytes;
@@ -333,13 +666,17 @@ impl Transcript {
             self.reading_images.remove(&sha256);
             self.image_sizes.insert(sha256, dimensions);
         }
+        let mut changed = HashSet::new();
         for entry in &mut self.entries {
             let before = entry.bytes;
             if size_images(entry, &self.image_sizes) {
                 self.bytes = self.bytes.saturating_sub(before) + entry.bytes;
                 self.cached_width = None;
+                changed.insert(entry.id);
             }
         }
+        // A result's image lines are drawn with the call that it answers.
+        self.forget_entries(&changed);
         if self.image_sizes.len() > MAX_IMAGE_SIZES {
             let shown: HashSet<&str> = self
                 .entries
@@ -352,12 +689,262 @@ impl Transcript {
         }
     }
 
+    /// Set the Ctrl+T and Ctrl+O states. A change clears what clicks set on
+    /// the items it covers: thinking runs for Ctrl+T, boxes and cards for
+    /// Ctrl+O.
     pub(crate) fn set_visibility(&mut self, thinking: bool, tools: bool) {
         if self.thinking != thinking || self.tools != tools {
+            let (cleared_thinking, cleared_tools) =
+                (self.thinking != thinking, self.tools != tools);
+            self.overrides.retain(|item, _| match item {
+                Item::Thinking { .. } => !cleared_thinking,
+                _ => !cleared_tools,
+            });
             self.thinking = thinking;
             self.tools = tools;
             self.cached_width = None;
         }
+    }
+
+    /// Show one more level of the item drawn at `column` of transcript row
+    /// `row`, as the last `rows` call drew it `width` columns wide, or the
+    /// least once it shows everything (design 3.1). A row opens into the
+    /// collapsed boxes and an open group's row closes it; a box, thinking
+    /// run or card toggles as the upstream click does, except that a single call's
+    /// box at its last level returns to its row. Returns whether an item was
+    /// there. Inside a box or card, the padding columns are not part of it.
+    /// Rows count from the transcript's first as drawn with the live
+    /// calls ([`Transcript::live_rows`]).
+    pub(crate) fn click(&mut self, row: usize, column: u16, width: u16) -> bool {
+        let Some(region) = self
+            .drawn()
+            .find(|drawn| {
+                drawn.rows.contains(&row)
+                    && (!drawn.region.inner || (1..width.saturating_sub(1)).contains(&column))
+            })
+            .map(|drawn| drawn.region.clone())
+        else {
+            return false;
+        };
+        self.open_one_more(&region);
+        self.cached_width = None;
+        true
+    }
+
+    /// Show one more level of `item` as drawn last, as a click on it does.
+    /// Returns whether the item was drawn.
+    pub(crate) fn toggle(&mut self, item: &Item) -> bool {
+        let Some(region) = self.drawn_item(item) else {
+            return false;
+        };
+        self.open_one_more(&region);
+        self.cached_width = None;
+        true
+    }
+
+    /// The edits [`Transcript::edits`] would list once [`Transcript::toggle`]
+    /// showed one more level of `item`. Nothing drawn changes.
+    pub(crate) fn edits_toggling(&mut self, item: &Item) -> Vec<String> {
+        let Some(region) = self.drawn_item(item) else {
+            return self.edits();
+        };
+        let overrides = self.overrides.clone();
+        self.open_one_more(&region);
+        let edits = self.edits_in(&self.group());
+        self.overrides = overrides;
+        edits
+    }
+
+    fn drawn_item(&self, item: &Item) -> Option<Region> {
+        self.drawn()
+            .find(|drawn| drawn.region.item == *item)
+            .map(|drawn| drawn.region.clone())
+    }
+
+    /// Set what a click on `region` changes: a single call's box at its
+    /// last level returns to its row, and any other item toggles.
+    fn open_one_more(&mut self, region: &Region) {
+        match &region.closes {
+            Some(row) => {
+                self.overrides.remove(&region.item);
+                self.overrides.insert(row.clone(), false);
+            }
+            None => {
+                self.overrides.insert(region.item.clone(), !region.open);
+            }
+        }
+    }
+
+    /// The items the last [`Transcript::rows`] and [`Transcript::live_rows`]
+    /// calls drew, in row order. Nothing is allocated.
+    pub(crate) fn drawn(&self) -> impl DoubleEndedIterator<Item = Drawn<'_>> + '_ {
+        let overlay = &self.overlay;
+        let at = overlay.at;
+        self.cached_regions
+            .iter()
+            .filter(move |region| region.rows.start < at)
+            .map(|region| Drawn::at(region, 0))
+            .chain(
+                overlay
+                    .regions
+                    .iter()
+                    .map(move |region| Drawn::at(region, at)),
+            )
+            .chain(
+                self.cached_regions
+                    .iter()
+                    .filter(move |region| region.rows.start >= at)
+                    .map(move |region| Drawn::at(region, overlay.rows)),
+            )
+    }
+
+    /// Draw again what changed since the last frame `width` columns wide,
+    /// so that [`Transcript::drawn`] holds every click and key so far. The
+    /// live calls are drawn without spinner frames or times, which change
+    /// no row's place.
+    pub(crate) fn refresh(&mut self, width: u16) {
+        if width == 0 || self.cached_width == Some(width) {
+            return;
+        }
+        self.rows(width);
+        let live = Live {
+            spinner: &|_| ' ',
+            elapsed: &|_| None,
+        };
+        self.live_rows(width, &live);
+    }
+
+    /// Set what each edit's box shows below its title.
+    pub(crate) fn set_diffs(&mut self, diffs: HashMap<String, EditDiff>) {
+        if self.diffs != diffs {
+            self.diffs = diffs;
+            self.cached_width = None;
+        }
+    }
+
+    /// Set which kinds of successful call fold into rows.
+    pub(crate) fn set_collapse(&mut self, collapse: Collapse) {
+        if self.collapse != collapse {
+            self.collapse = collapse;
+            self.cached_width = None;
+        }
+    }
+
+    /// Which kinds of successful call fold into rows.
+    pub(crate) fn collapse(&self) -> Collapse {
+        self.collapse
+    }
+
+    /// Set the display facts of the window's calls, by call ID.
+    pub(crate) fn set_summaries(&mut self, summaries: &HashMap<String, ToolSummary>) {
+        if self.summaries != *summaries {
+            self.summaries.clone_from(summaries);
+            self.cached_width = None;
+        }
+    }
+
+    /// Set whether a run is live, which draws the calls of the last message
+    /// that have not settled on every frame ([`Transcript::live_rows`]).
+    pub(crate) fn set_live(&mut self, live: bool) {
+        if self.live != live {
+            self.live = live;
+            self.cached_width = None;
+        }
+    }
+
+    /// Set the names agent rows and mail rows give the chat's parent and
+    /// child agents. Only the rows that name an agent whose name changed are
+    /// drawn again.
+    pub(crate) fn set_agent_names(&mut self, names: &AgentNames) {
+        let names: AgentNames = names
+            .iter()
+            .map(|(id, name)| (*id, fragment_of(name, 64)))
+            .collect();
+        if self.names != names {
+            let changed: HashSet<_> = self
+                .names
+                .keys()
+                .chain(names.keys())
+                .filter(|id| self.names.get(id) != names.get(id))
+                .copied()
+                .collect();
+            self.names = names;
+            self.forget_names(&changed);
+            self.cached_width = None;
+        }
+    }
+
+    /// Set whether the attached chat is ephemeral.
+    pub(crate) fn set_ephemeral(&mut self, ephemeral: bool) {
+        if self.ephemeral != ephemeral {
+            self.ephemeral = ephemeral;
+            self.cached_width = None;
+        }
+    }
+
+    /// Call IDs of the window's edits that succeeded and are drawn in the full
+    /// box, which shows the diff, newest first. An edit on a change row
+    /// needs only its counts. The pieces of the last `rows` call are used
+    /// while nothing has changed since.
+    pub(crate) fn edits(&self) -> Vec<String> {
+        if self.cached_width.is_some() {
+            self.edits_in(&self.cache.last)
+        } else {
+            self.edits_in(&self.group())
+        }
+    }
+
+    /// The edits [`Transcript::edits`] would list with Ctrl+O at `tools`
+    /// and the switches of `collapse`, after a change of Ctrl+O cleared what
+    /// clicks set. Nothing drawn changes.
+    pub(crate) fn edits_with(&mut self, tools: bool, collapse: Collapse) -> Vec<String> {
+        let overrides = self.overrides.clone();
+        if tools != self.tools {
+            self.overrides
+                .retain(|item, _| matches!(item, Item::Thinking { .. }));
+        }
+        let saved = (
+            std::mem::replace(&mut self.tools, tools),
+            std::mem::replace(&mut self.collapse, collapse),
+        );
+        let edits = self.edits_in(&self.group());
+        (self.tools, self.collapse) = saved;
+        self.overrides = overrides;
+        edits
+    }
+
+    fn edits_in(&self, pieces: &[group::Piece]) -> Vec<String> {
+        let index = self.entry_index();
+        let mut edits = Vec::new();
+        for piece in pieces.iter().rev() {
+            if let group::Piece::Box { call, .. } = piece
+                && let Some(entry) = index.get(&call.node).map(|&entry| &self.entries[entry])
+                && let Some(section) = entry.sections.get(call.section)
+                && let Kind::Tool(ToolPreview { id: Some(id), .. }) = &section.kind
+                && section.title == "edit"
+                && call
+                    .result
+                    .and_then(|result| index.get(&result))
+                    .is_some_and(|&result| {
+                        matches!(
+                            self.entries[result].kind,
+                            EntryKind::Tool { failed: false, .. }
+                        )
+                    })
+            {
+                edits.push(id.clone());
+            }
+        }
+        edits
+    }
+
+    /// Whether the window holds the call `call_id`, settled or not.
+    pub(crate) fn shows_call(&self, call_id: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.sections.iter().any(|section| {
+                matches!(&section.kind, Kind::Tool(ToolPreview { id: Some(id), .. }) if id == call_id)
+            })
+        })
     }
 
     pub(crate) fn assistant_preview_rows(
@@ -372,16 +959,28 @@ impl Transcript {
         builder.reasoning("", thinking, 2048, 0);
         builder.section("", text, Kind::Markdown, Tone::Default);
         let entry = builder.finish(NodeId::new(), EntryKind::Assistant);
-        entry.render(&mut rows, width, show_thinking, false, |_| None);
+        let display = Display {
+            thinking: show_thinking,
+            tools: false,
+            overrides: &HashMap::new(),
+        };
+        entry.render_text(&mut rows, width, &display, false);
         rows.finish(width)
     }
 
+    /// A call the model is still streaming, or one the window does not
+    /// hold yet, drawn as [`Transcript::live_rows`] draws the window's.
+    /// `spaced`: a blank row separates a live row from what is above.
+    /// Returns the rows and whether they are a live row.
     pub(crate) fn tool_preview_rows(
         &self,
         name: &str,
         arguments: &str,
         width: u16,
-    ) -> Vec<Line<'static>> {
+        spaced: bool,
+        live: &Live<'_>,
+        call_id: &str,
+    ) -> (Vec<Line<'static>>, bool) {
         let mut rows = Rows::new(self.theme);
         let name = fragment(name);
         let arguments = safe_text(arguments);
@@ -390,6 +989,10 @@ impl Transcript {
             .as_ref()
             .map(|json| call_details(&name, json))
             .unwrap_or_default();
+        let target = parsed
+            .as_ref()
+            .and_then(|json| quip_types::tool_target(&name, json))
+            .map(|target| fragment_of(&target, 512));
         let arguments = if name == "write" {
             parsed
                 .as_ref()
@@ -398,13 +1001,58 @@ impl Transcript {
         } else {
             arguments
         };
-        let call = ToolPreview {
+        let agent = parsed
+            .as_ref()
+            .and_then(|json| agent::AgentCall::parse(&name, json))
+            .map(Box::new);
+        let preview = ToolPreview {
             id: None,
             detail,
             range,
+            target,
+            agent,
         };
-        render_tool(&mut rows, width, &name, &call, &arguments, None, self.tools);
-        rows.finish(width)
+        let call = CallView {
+            name: &name,
+            preview: &preview,
+            args: &arguments,
+            result: None,
+            summary: None,
+            names: &self.names,
+            spawner: None,
+        };
+        let row = self.live_call(
+            &mut rows,
+            width.max(1),
+            &call,
+            None,
+            spaced,
+            (live.spinner)(Some(call_id)),
+            (live.elapsed)(call_id),
+        );
+        (rows.finish(width.max(1)), row)
+    }
+
+    /// The calls of the window's last message that have not settled while
+    /// a run is live, drawn on every frame for the spinner and the elapsed
+    /// times. They go at transcript row [`Transcript::live_row`] of the last
+    /// `rows` call, which must be for the same `width`, and clicks count
+    /// rows with them in place.
+    pub(crate) fn live_rows(&mut self, width: u16, live: &Live<'_>) -> Vec<Line<'static>> {
+        let (rows, overlay) = self.render_live(width.max(1), live);
+        self.overlay = overlay;
+        rows
+    }
+
+    /// The row of the last `rows` call where [`Transcript::live_rows`] go.
+    pub(crate) fn live_row(&self) -> Option<usize> {
+        self.cached_live
+    }
+
+    /// The ID of each call the last [`Transcript::live_rows`] drew, with
+    /// the first of its rows, counted from where they go.
+    pub(crate) fn live_call_rows(&self) -> &[(String, usize)] {
+        &self.overlay.calls
     }
 
     pub(crate) fn shell_preview_rows(
@@ -437,6 +1085,8 @@ impl Transcript {
     }
 
     /// The first prompt's text, when the window starts where the chat does.
+    /// A `/skill:` command's message goes by its text, block included, as the
+    /// chat's picker row does.
     pub(crate) fn first_prompt(&self) -> Option<&str> {
         if self.earlier_history {
             return None;
@@ -446,7 +1096,10 @@ impl Transcript {
             .find(|entry| matches!(entry.kind, EntryKind::User))?
             .sections
             .iter()
-            .map(|section| section.body.as_str())
+            .map(|section| match &section.kind {
+                Kind::Skill(card) => card.prompt().unwrap_or_default(),
+                _ => section.body.as_str(),
+            })
             .find(|body| !body.trim().is_empty())
     }
 
@@ -481,25 +1134,47 @@ impl Transcript {
         self.push_notice(NoticeContent::Hotkeys(fullscreen));
     }
 
-    /// Pi's notice after `/debug`: a padded check line in `accent` and the log's path in `muted`.
+    /// The notice after `/debug`: a padded check line in `accent` and the log's path in `muted`.
     pub(crate) fn add_debug_log(&mut self, path: &str) {
         self.push_notice(NoticeContent::DebugLog(safe_text(path)));
     }
 
-    /// Pi shows command and extension failures as error-colored lines.
+    /// Command and extension failures show as error-colored lines.
     pub(crate) fn add_error(&mut self, message: String) {
         self.push_notice(NoticeContent::Error(safe_text(&message)));
     }
 
-    /// Pi's `showWarning`: `Warning: <message>` in the warning color, with
-    /// every line of a multi-line message padded. Unlike status lines,
-    /// warnings never replace each other.
+    /// Move the newest error line reading `message` below the entry `after`,
+    /// for an error added before that entry reached the window.
+    pub(crate) fn move_error(&mut self, message: &str, after: NodeId) {
+        let message = safe_text(message);
+        let index = self.notices.iter().rposition(
+            |notice| matches!(&notice.content, NoticeContent::Error(text) if *text == message),
+        );
+        if let Some(mut notice) = index.and_then(|index| self.notices.remove(index)) {
+            notice.after = Some(after);
+            self.notices.push_back(notice);
+            self.cached_width = None;
+        }
+    }
+
+    /// The upstream `showWarning`: a `Warning: ` line in the warning color.
     pub(crate) fn add_warning(&mut self, message: String) {
         self.push_notice(NoticeContent::Warning(safe_text(&message)));
     }
 
-    /// An error shown ahead of the chat's history, as Pi shows a startup error before the
-    /// messages it renders after it.
+    /// Removes the warning lines [`Transcript::add_warning`] added for
+    /// `message`.
+    pub(crate) fn remove_warning(&mut self, message: &str) {
+        let message = safe_text(message);
+        self.notices.retain(
+            |notice| !matches!(&notice.content, NoticeContent::Warning(text) if *text == message),
+        );
+        self.cached_width = None;
+    }
+
+    /// An error shown ahead of the chat's history, as a startup error shows
+    /// before the messages rendered after it.
     pub(crate) fn add_error_before_history(&mut self, message: String) {
         self.cached_width = None;
         if self.notices.len() == 32 {
@@ -507,6 +1182,7 @@ impl Transcript {
         }
         self.notices.push_back(Notice {
             after: None,
+            place: Place::After,
             content: NoticeContent::Error(safe_text(&message)),
         });
     }
@@ -525,11 +1201,13 @@ impl Transcript {
 
     fn push_notice(&mut self, content: NoticeContent) {
         let after = self.latest_id();
+        let place = self.place(after);
         self.cached_width = None;
         if matches!(content, NoticeContent::Status(_))
             && let Some(last) = self.notices.back_mut()
             && matches!(last.content, NoticeContent::Status(_))
             && last.after == after
+            && last.place == place
         {
             last.content = content;
             return;
@@ -537,29 +1215,29 @@ impl Transcript {
         if self.notices.len() == 32 {
             self.notices.pop_front();
         }
-        self.notices.push_back(Notice { after, content });
+        self.notices.push_back(Notice {
+            after,
+            place,
+            content,
+        });
     }
 
-    fn render_notices(&self, rows: &mut Rows, width: u16, after: Option<NodeId>) {
-        for notice in self.notices.iter().filter(|notice| notice.after == after) {
+    /// Draws the notices `shown` picks, in the order they arrived.
+    fn render_notices(&self, rows: &mut Rows, width: u16, shown: impl Fn(&Notice) -> bool) {
+        for notice in self.notices.iter().filter(|notice| shown(notice)) {
             rows.push(Line::raw(""));
-            // Pi draws these with `Text`, which wraps at word boundaries, so a
+            // These are drawn as a `Text` component, which wraps at word boundaries, so a
             // URL or config key stays on one row when it fits.
             match &notice.content {
                 NoticeContent::Status(message) | NoticeContent::Text(message) => {
                     rows.padded(message, width, rows.theme.dim, Style::default(), true);
                 }
-                NoticeContent::Warning(message) => {
-                    rows.padded(
-                        &format!("Warning: {message}"),
-                        width,
-                        rows.theme.warning,
-                        Style::default(),
-                        true,
-                    );
-                }
                 NoticeContent::Error(message) => {
                     rows.padded(message, width, rows.theme.error, Style::default(), true);
+                }
+                NoticeContent::Warning(message) => {
+                    let message = format!("Warning: {message}");
+                    rows.padded(&message, width, rows.theme.warning, Style::default(), true);
                 }
                 NoticeContent::Panel(panel) => {
                     let (card, text) = (rows.theme.custom, rows.theme.custom_text);
@@ -585,7 +1263,7 @@ impl Transcript {
                 }
                 NoticeContent::Hotkeys(fullscreen) => rows.hotkeys(width, *fullscreen),
                 NoticeContent::Session(info) => info.render(rows, width),
-                // Pi's `Text` with one row of padding above and below.
+                // A `Text` component with one row of padding above and below.
                 NoticeContent::DebugLog(path) => {
                     rows.push(Line::raw(""));
                     let (accent, muted) = (rows.theme.accent, rows.theme.muted);
@@ -597,7 +1275,8 @@ impl Transcript {
         }
     }
 
-    /// Rewrapping occurs only when the window, visibility, or width changes.
+    /// The grouping pass runs again whenever the window, a switch, a fact or
+    /// a click changes, and draws only the pieces it changed (design 3.14).
     pub(crate) fn rows(&mut self, width: u16) -> &[Line<'static>] {
         let width = width.max(1);
         if self.cached_width != Some(width) {
@@ -607,104 +1286,30 @@ impl Transcript {
                 rows.wrapped(HISTORY_NOTICE, width, dim);
             }
             if !self.earlier_history {
-                self.render_notices(&mut rows, width, None);
+                self.render_notices(&mut rows, width, |notice| {
+                    notice.after.is_none() && notice.place == Place::After
+                });
             }
-            let (results, consumed_results) = self.tool_results();
-            // An unseen start of history may be mid-turn, so the first mail
-            // in the window gets no header then.
-            let mut turn_open = self.earlier_history;
-            // The open answer run's return, and the model requests it made.
-            let mut back: Option<&'static str> = None;
-            let mut requests = 0u8;
-            // An answer run that ended without a final response, at its
-            // request limit or stopped, is closed by the next entry that
-            // another run wrote.
-            let close = |rows: &mut Rows, back: &mut Option<&'static str>| {
-                if let Some(end) = back.take() {
-                    turn_label(rows, &format!("Back to {end}"), width);
-                }
-            };
-            for (entry_index, entry) in self.entries.iter().enumerate() {
-                match &entry.turn {
-                    TurnMark::User => {
-                        close(&mut rows, &mut back);
-                        turn_open = true;
-                    }
-                    TurnMark::InTurn => turn_open = true,
-                    TurnMark::Request => {
-                        if back.is_some() && requests >= AnswerRun::REQUEST_LIMIT {
-                            close(&mut rows, &mut back);
-                        }
-                        requests = requests.saturating_add(1);
-                        turn_open = true;
-                    }
-                    TurnMark::Mail {
-                        senders,
-                        answer,
-                        staging,
-                    } => {
-                        if let Some((start, end)) = answer {
-                            close(&mut rows, &mut back);
-                            turn_label(&mut rows, start, width);
-                            back = Some(end);
-                            requests = 0;
-                        } else {
-                            // A work run staged it, so an answer run before
-                            // it has ended.
-                            if matches!(
-                                staging,
-                                Some(MailStaging::Turn | MailStaging::FinalBoundary)
-                            ) {
-                                close(&mut rows, &mut back);
-                            }
-                            // Mail at a final boundary continues the turn
-                            // before it rather than starting one.
-                            if !turn_open && *staging != Some(MailStaging::FinalBoundary) {
-                                turn_label(
-                                    &mut rows,
-                                    &crate::agent_lines::mail_turn(senders),
-                                    width,
-                                );
-                            }
-                        }
-                        turn_open = true;
-                    }
-                    TurnMark::Framing(start, end) => {
-                        close(&mut rows, &mut back);
-                        turn_label(&mut rows, start, width);
-                        back = Some(end);
-                        requests = 0;
-                        turn_open = true;
-                    }
-                    TurnMark::Ends | TurnMark::Other => {}
-                }
-                if !consumed_results.contains(&entry_index) {
-                    entry.render(
-                        &mut rows,
-                        width,
-                        self.thinking,
-                        self.tools,
-                        |section_index| {
-                            results
-                                .get(&(entry_index, section_index))
-                                .map(|&index| &self.entries[index])
-                        },
-                    );
-                }
-                if matches!(entry.turn, TurnMark::Ends) {
-                    close(&mut rows, &mut back);
-                    turn_open = false;
-                }
-                self.render_notices(&mut rows, width, Some(entry.id));
-            }
-            (self.cached_rows, self.cached_prompts) = rows.finish_with_marks(width);
+            let pieces = self.group();
+            self.assemble(&pieces, width, &mut rows);
+            self.cache.last = pieces;
+            let finished = rows.finish_with_marks(width);
+            self.cached_rows = finished.rows;
+            self.cached_prompts = finished.marks;
+            self.cached_regions = finished.regions;
+            self.cached_live = finished.live;
             self.cached_width = Some(width);
         }
         &self.cached_rows
     }
 
-    /// Rows from the last `rows` call where Pi places an OSC 133 prompt
-    /// mark: the first row of each user message and of each assistant
+    /// The items in the rows from the last `rows` call, in row order.
+    pub(crate) fn regions(&self) -> &[Region] {
+        &self.cached_regions
+    }
+
+    /// Rows from the last `rows` call where an OSC 133 prompt
+    /// mark goes: the first row of each user message and of each assistant
     /// message without tool calls. Fullscreen prompt jumps stop there.
     pub(crate) fn prompt_rows(&self) -> &[usize] {
         &self.cached_prompts
@@ -735,43 +1340,74 @@ impl Transcript {
 }
 
 impl Entry {
+    /// The error result each tool call of a failed reply shows.
+    fn failure(&self) -> Option<&Entry> {
+        match &self.kind {
+            EntryKind::Failed { result, .. } => Some(result),
+            _ => None,
+        }
+    }
+
     fn images(&self) -> impl Iterator<Item = &BlobRef> {
         self.sections
             .iter()
             .filter_map(|section| section.image.as_ref())
     }
 
-    fn render<'a>(
-        &self,
-        rows: &mut Rows,
-        width: u16,
-        thinking: bool,
-        tools: bool,
-        result: impl Fn(usize) -> Option<&'a Entry>,
-    ) {
+    /// Draw the entry without its tool calls, which are pieces of their own.
+    /// `absorb` leaves out hidden thinking inside a folded run.
+    fn render_text(&self, rows: &mut Rows, width: u16, display: &Display<'_>, absorb: bool) {
         if self.sections.is_empty()
-            && !matches!(self.kind, EntryKind::Tool { .. } | EntryKind::Shell(_))
+            && !matches!(
+                self.kind,
+                EntryKind::Tool { .. } | EntryKind::Shell(_) | EntryKind::Failed { .. }
+            )
         {
             return;
         }
         let base = crate::palette::role("text");
         match &self.kind {
             EntryKind::User => {
+                // The reference agent draws a `/skill:` command's block as a
+                // skill card, and the command's arguments after it as a user
+                // message.
+                let mut sections = self.sections.as_slice();
+                if let [
+                    skill @ Section {
+                        kind: Kind::Skill(card),
+                        ..
+                    },
+                    rest @ ..,
+                ] = sections
+                {
+                    rows.blank(base);
+                    let item = Item::Skill {
+                        node: self.id,
+                        section: 0,
+                    };
+                    let expanded = display.expanded(&item);
+                    skill_card(rows, width, skill, card, item, expanded);
+                    if rest.is_empty() {
+                        return;
+                    }
+                    sections = rest;
+                }
                 let style = rows.theme.user;
                 rows.blank(base);
                 let first = rows.pushed;
                 rows.blank(style);
                 rows.mark(first);
-                for section in &self.sections {
+                for section in sections {
                     rows.markdown(&section.body, width, style, true);
                 }
                 rows.blank(style);
             }
-            EntryKind::Assistant | EntryKind::Diagnostic => {
+            EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. } => {
                 let first = rows.pushed;
                 let mut needs_spacer = true;
-                let mut sections = self.sections.iter().peekable();
-                while let Some(section) = sections.next() {
+                let mut run = 0;
+                let mut sections = self.sections.iter().enumerate().peekable();
+                while let Some((index, section)) = sections.next() {
                     match &section.kind {
                         Kind::Tool(_) => {}
                         Kind::Reasoning => {
@@ -781,22 +1417,27 @@ impl Entry {
                                 .collect();
                             while sections
                                 .peek()
-                                .is_some_and(|next| matches!(next.kind, Kind::Reasoning))
+                                .is_some_and(|(_, next)| matches!(next.kind, Kind::Reasoning))
                             {
-                                if let Some(next) = sections.next() {
+                                if let Some((_, next)) = sections.next() {
                                     let body = next.body.trim();
                                     if !body.is_empty() {
                                         paragraphs.push(body);
                                     }
                                 }
                             }
-                            if paragraphs.is_empty() {
+                            if paragraphs.is_empty() || absorb {
                                 continue;
                             }
                             if needs_spacer {
                                 rows.blank(base);
                             }
-                            if thinking {
+                            // A click toggles one run, across its width.
+                            let item = Item::Thinking { node: self.id, run };
+                            run += 1;
+                            let start = rows.pushed;
+                            let open = display.expanded(&item);
+                            if open {
                                 rows.markdown(
                                     &paragraphs.join("\n\n"),
                                     width,
@@ -806,24 +1447,17 @@ impl Entry {
                             } else {
                                 rows.padded("Thinking...", width, rows.theme.thinking, base, false);
                             }
+                            rows.region(start..rows.pushed, false, item, open);
                             needs_spacer = true;
                         }
-                        Kind::Skill => {
+                        Kind::Skill(card) => {
                             rows.blank(base);
-                            let (card, text) = (rows.theme.custom, rows.theme.custom_text);
-                            rows.blank(card);
-                            let mut label = vec![
-                                Span::styled("[skill] ", rows.theme.custom_label),
-                                Span::styled(section.title.as_str(), text),
-                            ];
-                            if !tools {
-                                label.push(Span::styled(" (ctrl+o to expand)", text.patch(MUTED)));
-                            }
-                            rows.styled(&label, width, card, true);
-                            if tools {
-                                rows.padded(&section.body, width, text, card, true);
-                            }
-                            rows.blank(card);
+                            let item = Item::Skill {
+                                node: self.id,
+                                section: index,
+                            };
+                            let expanded = display.expanded(&item);
+                            skill_card(rows, width, section, card, item, expanded);
                             needs_spacer = true;
                         }
                         Kind::Markdown | Kind::Plain => {
@@ -852,24 +1486,33 @@ impl Entry {
                         }
                     }
                 }
-                // Pi renders the assistant's whole message before its tool cards,
-                // even when the provider interleaves calls and text in one response.
-                let mut tool_calls = false;
-                for (index, section) in self.sections.iter().enumerate() {
-                    if let Kind::Tool(call) = &section.kind {
-                        tool_calls = true;
-                        render_tool(
-                            rows,
-                            width,
-                            &section.title,
-                            call,
-                            &section.body,
-                            result(index),
-                            tools,
-                        );
-                    }
-                }
+                // The assistant's whole message renders before its tool cards,
+                // even when the provider interleaves calls and text in one
+                // response. The calls are pieces of their own.
+                let tool_calls = self
+                    .sections
+                    .iter()
+                    .any(|section| matches!(section.kind, Kind::Tool(_)));
                 if matches!(self.kind, EntryKind::Assistant) && !tool_calls {
+                    rows.mark(first);
+                }
+                // A failed reply without tool calls ends with its error.
+                if let EntryKind::Failed { message, .. } = &self.kind
+                    && !tool_calls
+                {
+                    let message = if message.is_empty() {
+                        "Unknown error"
+                    } else {
+                        message
+                    };
+                    rows.blank(base);
+                    rows.padded(
+                        &format!("Error: {message}"),
+                        width,
+                        rows.theme.error,
+                        base,
+                        true,
+                    );
                     rows.mark(first);
                 }
             }
@@ -877,12 +1520,16 @@ impl Entry {
                 let (card, text) = (rows.theme.custom, rows.theme.custom_text);
                 rows.blank(base);
                 rows.blank(card);
+                // Compaction and branch-summary cards toggle on a click.
+                let item = Item::Card(self.id);
+                let expanded = display.expanded(&item);
+                let start = rows.pushed;
                 for section in &self.sections {
                     if !section.title.is_empty() {
                         rows.padded(&section.title, width, rows.theme.custom_label, card, true);
                         rows.blank(card);
                     }
-                    if let Some(label) = collapsed.filter(|_| !tools) {
+                    if let Some(label) = collapsed.filter(|_| !expanded) {
                         let spans = [
                             Span::styled(label, text),
                             Span::styled("ctrl+o", text.patch(MUTED)),
@@ -891,23 +1538,97 @@ impl Entry {
                         rows.styled(&spans, width, card, true);
                         break;
                     }
-                    // Pi colors a card's Markdown text, not its headings, quotes or code.
+                    // A card colors its Markdown text, not its headings, quotes or code.
                     let options = MarkdownOptions::default().text(text);
                     rows.markdown_with(&section.body, width, card, options);
+                }
+                if collapsed.is_some() {
+                    rows.region(start..rows.pushed, true, item, expanded);
                 }
                 rows.blank(card);
             }
             EntryKind::Tool { id, .. } => {
-                let call = ToolPreview {
+                let preview = ToolPreview {
                     id: None,
                     detail: id.as_deref().map(fragment).unwrap_or_default(),
                     range: String::new(),
+                    target: None,
+                    agent: None,
                 };
-                render_tool(rows, width, "Tool result", &call, "", Some(self), tools);
+                let call = CallView {
+                    name: "Tool result",
+                    preview: &preview,
+                    args: "",
+                    result: Some(self),
+                    summary: None,
+                    names: &AgentNames::new(),
+                    spawner: None,
+                };
+                let state = BoxState {
+                    expanded: display.tools,
+                    ..BoxState::default()
+                };
+                render_tool(rows, width, &call, &state);
             }
-            EntryKind::Shell(card) => card.render(rows, width, tools, ' '),
+            EntryKind::Shell(card) => card.render(rows, width, display.tools, ' '),
+            // Each message is a piece of its own.
+            EntryKind::Mail(_) => {}
         }
     }
+}
+
+/// The error result given to each tool call of a failed reply.
+fn failed_result(message: &str) -> Entry {
+    let body = if message.is_empty() { "Error" } else { message };
+    Entry {
+        id: NodeId::new(),
+        kind: EntryKind::Tool {
+            id: None,
+            failed: true,
+            last_line: body
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .map(str::to_owned),
+            receipt: None,
+        },
+        sections: vec![Section {
+            title: String::new(),
+            body: body.to_owned(),
+            kind: Kind::Plain,
+            tone: Tone::Default,
+            image: None,
+        }],
+        bytes: 0,
+        model: None,
+        turn: TurnMark::default(),
+    }
+}
+
+/// The tool calls a failed reply had started, as the executor saves them in
+/// `partial_response.tool_calls`. Each is drawn as a tool box whose result is
+/// the failure. Their partial arguments stay in saved blobs, so a box shows
+/// the tool's name only. No box keeps its call ID, so no result pairs with it.
+fn failed_calls(builder: &mut Builder, partial_response: &serde_json::Value) {
+    let calls = partial_response
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for call in calls.iter().take(MAX_BLOCKS) {
+        let name = call
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let call = ToolPreview {
+            id: None,
+            detail: String::new(),
+            range: String::new(),
+            target: None,
+            agent: None,
+        };
+        builder.section(&fragment(name), "", Kind::Tool(call), Tone::Warning);
+    }
+    builder.omitted |= calls.len() > MAX_BLOCKS;
 }
 
 fn bounded_call_id(id: &str) -> Option<String> {
@@ -923,6 +1644,18 @@ struct Rows {
     pushed: usize,
     /// Pushed-row positions where a prompt starts.
     marks: Vec<usize>,
+    /// Items by pushed-row positions.
+    regions: Vec<Region>,
+    /// The pushed-row position where the live overlay goes.
+    live: Option<usize>,
+}
+
+/// Rows rendered once, with where prompts start and where items lie.
+struct Finished {
+    rows: Vec<Line<'static>>,
+    marks: Vec<usize>,
+    regions: Vec<Region>,
+    live: Option<usize>,
 }
 
 impl Rows {
@@ -959,7 +1692,7 @@ impl Rows {
     }
 
     fn hotkeys(&mut self, width: u16, fullscreen: bool) {
-        // Pi 1.8.0 interactive-mode.js uses a bordered, padded Markdown table.
+        // The upstream 1.8.0 interactive-mode.js uses a bordered, padded Markdown table.
         let border = Line::styled(
             "─".repeat(usize::from(width)),
             crate::palette::role("border"),
@@ -975,7 +1708,7 @@ impl Rows {
         self.push(Line::raw(""));
         self.push(Line::raw(""));
         let mut bindings = include_str!("transcript/hotkeys.md").to_owned();
-        // Pi has no fullscreen mode. Quip adds its keys only where they work.
+        // Upstream has no fullscreen mode. Quip adds its keys only where they work.
         if fullscreen {
             bindings.push('\n');
             bindings.push_str(include_str!("transcript/hotkeys-fullscreen.md"));
@@ -984,7 +1717,7 @@ impl Rows {
             bindings = bindings.replace("Alt+", "Option+");
         }
         if crate::keymap::Platform::detect().wsl {
-            // Pi 1.8.0 binds fewer fullscreen keys on Windows and WSL.
+            // Upstream 1.8.0 binds fewer fullscreen keys on Windows and WSL.
             for (key, windows) in [
                 ("Ctrl+Up/Ctrl+Shift+Up", "Ctrl+Up"),
                 ("Ctrl+Down/Ctrl+Shift+Down", "Ctrl+Down"),
@@ -1116,11 +1849,38 @@ impl Rows {
         }
     }
 
-    fn finish(self, width: u16) -> Vec<Line<'static>> {
-        self.finish_with_marks(width).0
+    /// Record an item over `rows`, values of `pushed`, drawn `open` or not.
+    fn region(&mut self, rows: Range<usize>, inner: bool, item: Item, open: bool) {
+        self.closing_region(rows, inner, item, open, (None, None));
     }
 
-    fn finish_with_marks(mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
+    /// Record a box opened `from` a single call's row, whose click may
+    /// return it to the row `closes`.
+    fn closing_region(
+        &mut self,
+        rows: Range<usize>,
+        inner: bool,
+        item: Item,
+        open: bool,
+        (closes, from): (Option<Item>, Option<Item>),
+    ) {
+        if rows.start < rows.end && rows.end <= self.pushed {
+            self.regions.push(Region {
+                rows,
+                inner,
+                item,
+                open,
+                closes,
+                from,
+            });
+        }
+    }
+
+    fn finish(self, width: u16) -> Vec<Line<'static>> {
+        self.finish_with_marks(width).rows
+    }
+
+    fn finish_with_marks(mut self, width: u16) -> Finished {
         let mut dropped = self.pushed - self.rows.len();
         let mut shift = 0;
         if self.omitted {
@@ -1140,7 +1900,23 @@ impl Rows {
             .filter(|&&row| row >= dropped)
             .map(|row| row - dropped + shift)
             .collect();
-        (self.rows.into_iter().collect(), marks)
+        let regions = self
+            .regions
+            .into_iter()
+            .filter(|region| region.rows.end > dropped)
+            .map(|region| Region {
+                rows: region.rows.start.max(dropped) - dropped + shift
+                    ..region.rows.end - dropped + shift,
+                ..region
+            })
+            .collect();
+        let live = self.live.map(|row| row.saturating_sub(dropped) + shift);
+        Finished {
+            rows: self.rows.into_iter().collect(),
+            marks,
+            regions,
+            live,
+        }
     }
 }
 
@@ -1164,7 +1940,7 @@ struct Builder {
     reasoning_remaining: usize,
     reasoning_scan_remaining: usize,
     omitted: bool,
-    /// Draw images as Pi's tool-result fallback lines rather than Quip's blob marker.
+    /// Draw images as the tool-result fallback lines rather than Quip's blob marker.
     tool_result: bool,
 }
 
@@ -1255,8 +2031,8 @@ impl Builder {
             .take(MAX_BLOCKS)
             .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
             .count();
-        // Pi's getTextOutput lists a tool result's images after all of its text, so their lines go
-        // right after the last text. Lines Pi lacks, such as resource references, keep their place.
+        // The upstream getTextOutput lists a tool result's images after all of its text, so their lines go
+        // right after the last text. Lines upstream lacks, such as resource references, keep their place.
         let images: Vec<&BlobRef> = blocks
             .iter()
             .take(MAX_BLOCKS)
@@ -1278,7 +2054,7 @@ impl Builder {
                 .scan_remaining
                 .saturating_sub(pending_calls.min(8) * 512 + images.len().min(8) * 128);
             match block {
-                ContentBlock::Text { text } => self.limited_section(
+                ContentBlock::Text { text, .. } => self.limited_section(
                     "",
                     text,
                     kind,
@@ -1289,6 +2065,7 @@ impl Builder {
                     source,
                     preview,
                     kind: blob_kind,
+                    ..
                 } => {
                     let reference = format!(
                         "[Full saved text: {} bytes; blob {}]",
@@ -1317,17 +2094,24 @@ impl Builder {
                         self.section("", &reference, Kind::Plain, tone);
                     }
                 }
-                ContentBlock::Thinking { text } => {
+                ContentBlock::Thinking { text, .. } => {
                     self.reasoning("Reasoning", text, reserved, 0);
                 }
                 ContentBlock::ToolCall {
                     call_id,
                     name,
                     arguments,
+                    ..
                 } => {
                     pending_calls = pending_calls.saturating_sub(1);
                     let name = fragment(name);
                     let (detail, range) = call_details(&name, arguments);
+                    let target = quip_types::tool_target(&name, arguments)
+                        .map(|target| fragment_of(&target, 512))
+                        .filter(|target| {
+                            target.len() + detail.len() + range.len() + name.len() + 64
+                                <= self.remaining()
+                        });
                     let (detail, range) =
                         if detail.len() + range.len() + name.len() + 64 <= self.remaining() {
                             (detail, range)
@@ -1340,11 +2124,26 @@ impl Builder {
                                 <= self.remaining()
                         })
                         .filter(|_| !interrupted);
-                    self.bytes += id.as_ref().map_or(0, String::len) + detail.len() + range.len();
+                    let agent = agent::AgentCall::parse(&name, arguments)
+                        .filter(|agent| agent.bytes() + 256 <= self.remaining());
+                    self.bytes += id.as_ref().map_or(0, String::len)
+                        + detail.len()
+                        + range.len()
+                        + target.as_ref().map_or(0, String::len)
+                        + agent.as_ref().map_or(0, agent::AgentCall::bytes);
                     let (title, kind) = if interrupted {
                         (format!("Unexecuted tool fragment: {name}"), Kind::Plain)
                     } else {
-                        (name, Kind::Tool(ToolPreview { id, detail, range }))
+                        (
+                            name,
+                            Kind::Tool(ToolPreview {
+                                id,
+                                detail,
+                                range,
+                                target,
+                                agent: agent.map(Box::new),
+                            }),
+                        )
                     };
                     let body_limit = self
                         .remaining()
@@ -1398,7 +2197,12 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section(&fragment(name), &body, Kind::Skill, tone);
+                    self.section(
+                        &fragment(name),
+                        &body,
+                        Kind::Skill(SkillCard::loaded()),
+                        tone,
+                    );
                 }
             }
             if matches!(
@@ -1443,6 +2247,7 @@ impl Builder {
             kind,
             sections: self.sections,
             bytes: self.bytes,
+            model: None,
             turn: TurnMark::Other,
         }
     }
@@ -1485,7 +2290,7 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
                 .filter(|item| item.item.mail.from != item.item.mail.to)
             {
                 let name = mail_party(envelope.as_deref(), item.item.mail.from)
-                    .unwrap_or_else(|| item.item.mail.from.to_string().chars().take(8).collect());
+                    .unwrap_or_else(|| crate::agents::short(item.item.mail.from));
                 if !senders.contains(&name) {
                     senders.push(name);
                 }
@@ -1500,7 +2305,7 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
             let text = content
                 .iter()
                 .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
                 .collect::<String>();
@@ -1523,23 +2328,47 @@ fn mail_party(envelope: Option<&MailEnvelope>, id: SessionId) -> Option<String> 
 fn entry(node: &ConversationNode) -> Entry {
     let mut builder = Builder::new();
     let mut kind = EntryKind::Diagnostic;
+    let mut model = None;
     match &node.payload {
         NodePayload::Message(message) => match message.role {
             Role::User => {
                 kind = EntryKind::User;
-                builder.content(&message.content, true, Tone::Default, false);
+                if !builder.skill_invocation(&message.content) {
+                    builder.content(&message.content, true, Tone::Default, false);
+                }
             }
             Role::Assistant => {
                 kind = EntryKind::Assistant;
+                model = message.model.as_deref().map(fragment);
+                builder.bytes += model.as_ref().map_or(0, String::len);
                 builder.content(&message.content, true, Tone::Default, false);
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
-                let failed = matches!(message.content.first(), Some(ContentBlock::Text { text })
+                let failed = matches!(message.content.first(), Some(ContentBlock::Text { text, .. })
                     if text.trim_end_matches('\n') == "Tool reported an error:");
-                builder.bytes += id.as_ref().map_or(0, String::len);
+                let last_line = failed
+                    .then(|| last_output_line(&message.content[1..]))
+                    .flatten();
+                // A receipt takes at most half the node's bytes; one larger
+                // is cut, not dropped, so its box still says what it read.
+                let receipt = (!failed)
+                    .then(|| agent::Receipt::parse(&message.content))
+                    .flatten()
+                    .map(|mut receipt| {
+                        receipt.fit(MAX_NODE_BYTES / 2);
+                        receipt
+                    });
+                builder.bytes += id.as_ref().map_or(0, String::len)
+                    + last_line.as_ref().map_or(0, String::len)
+                    + receipt.as_ref().map_or(0, agent::Receipt::bytes);
                 builder.tool_result = true;
-                kind = EntryKind::Tool { id, failed };
+                kind = EntryKind::Tool {
+                    id,
+                    failed,
+                    last_line,
+                    receipt: receipt.map(Box::new),
+                };
                 builder.content(
                     &message.content[usize::from(failed)..],
                     false,
@@ -1553,6 +2382,25 @@ fn entry(node: &ConversationNode) -> Entry {
             let card = shell::Card::saved(result);
             builder.bytes = card.bytes();
             kind = EntryKind::Shell(card);
+        }
+        NodePayload::InterruptedAssistant {
+            content,
+            partial_response,
+            failure: Some(failure),
+            ..
+        } => {
+            // A failed assistant message: the partial content, then the
+            // error, with no interrupted-output header. The store keeps tool
+            // calls out of `content`; the calls the reply had started are in
+            // `partial_response`.
+            builder.content(content, true, Tone::Default, true);
+            failed_calls(&mut builder, partial_response);
+            let message = safe_text(&failure.message);
+            builder.bytes += message.len();
+            kind = EntryKind::Failed {
+                result: Box::new(failed_result(&message)),
+                message,
+            };
         }
         NodePayload::InterruptedAssistant {
             content,
@@ -1608,55 +2456,28 @@ fn entry(node: &ConversationNode) -> Entry {
         NodePayload::AgentMail {
             items, envelope, ..
         } => {
-            kind = EntryKind::Custom { collapsed: None };
-            builder.section("Agent activity", "", Kind::Plain, Tone::CustomLabel);
-            for item in items.iter().take(MAX_BLOCKS) {
-                if builder.remaining() < 64 || builder.scan_remaining == 0 {
-                    builder.omitted = true;
-                    break;
-                }
-                let mail = &item.item.mail;
-                let context = item.context.as_ref();
-                // Kind, origin, sender and the eight characters of the ID
-                // that `/agents reply` takes. A chat's note to itself names
-                // no sender.
-                let from = if mail.from == mail.to {
-                    String::new()
-                } else {
-                    format!(
-                        " from {}",
-                        mail_party(envelope.as_deref(), mail.from)
-                            .unwrap_or_else(|| mail.from.to_string())
-                    )
-                };
-                let mut title = format!(
-                    "{} {}{from} · {}",
-                    crate::agent_lines::origin_label(context.map(|context| context.origin)),
-                    crate::agent_lines::kind_label(mail.kind),
-                    crate::agents::short(mail.id)
-                );
-                if context.is_some_and(|context| context.sent_from.is_some()) {
-                    title.push_str(" · sent from a one-turn answer run");
-                }
-                builder.section(&title, &mail.body, Kind::Markdown, Tone::Default);
-            }
-            builder.omitted |= items.len() > MAX_BLOCKS;
+            let (views, bytes) =
+                agent::MailView::of(items, envelope.as_deref(), builder.remaining(), MAX_BLOCKS);
+            builder.bytes += bytes;
+            kind = EntryKind::Mail(views);
         }
         NodePayload::ImportedMetadata(_) => {}
         NodePayload::ImportedOpaque { source_format, .. } => builder.section(
             "Imported entry",
             &format!(
                 "Unsupported {} payload remains in saved history.",
-                fragment(source_format)
+                fragment(quip_types::source_format_name(source_format))
             ),
             Kind::Plain,
             Tone::Dim,
         ),
     }
-    builder.finish(node.id, kind)
+    let mut entry = builder.finish(node.id, kind);
+    entry.model = model;
+    entry
 }
 
-/// Pi's `imageFallback` for a tool-result image, without a file name.
+/// The upstream `imageFallback` for a tool-result image, without a file name.
 fn image_fallback(media_type: &str, dimensions: Option<ImageDimensions>) -> String {
     let media_type = fragment(media_type);
     match dimensions {
@@ -1696,8 +2517,44 @@ fn turn_label(rows: &mut Rows, text: &str, width: u16) {
 }
 
 fn fragment(text: &str) -> String {
-    let mut scan = 1024;
-    let (text, _) = sanitize(text, 160, &mut scan);
+    fragment_of(text, 160)
+}
+
+/// The last non-blank line of a failed result's output: its first text
+/// block, which a shell command fills with the tail of what it printed. It
+/// is read from the node, not the preview, so neither the preview's byte
+/// limit nor a resource block after the output hides it. Output over 16 KiB
+/// reaches the node as a text blob that holds only its head, so its last
+/// line is unknown. Only the last `MAX_SCAN_BYTES` of the output are read,
+/// and the line is kept to 1 KiB.
+fn last_output_line(blocks: &[ContentBlock]) -> Option<String> {
+    const LIMIT: usize = 1024;
+    let Some(ContentBlock::Text { text, .. }) = blocks.first() else {
+        return None;
+    };
+    let mut start = text.len().saturating_sub(MAX_SCAN_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].lines().rev().find_map(|line| {
+        let mut scan = line.len();
+        let (line, cut) = sanitize(line, LIMIT, &mut scan);
+        let line = line.replace('\n', " ");
+        let line = line.trim();
+        (!line.is_empty()).then(|| {
+            if cut {
+                format!("{line}…")
+            } else {
+                line.to_owned()
+            }
+        })
+    })
+}
+
+/// Terminal-safe text on one line, at most `limit` bytes.
+fn fragment_of(text: &str, limit: usize) -> String {
+    let mut scan = limit.saturating_mul(4).max(1024);
+    let (text, _) = sanitize(text, limit, &mut scan);
     text.replace('\n', " ")
 }
 
@@ -1717,7 +2574,7 @@ pub(crate) fn safe_text(text: &str) -> String {
     output
 }
 
-/// Rows for Pi's `Text` component with one column of padding: terminal-safe
+/// Rows for a `Text` component with one column of padding: terminal-safe
 /// text wrapped at word boundaries, a long word broken where it must be.
 pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
     let width = width.max(1);
@@ -1726,7 +2583,7 @@ pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'stati
     rows.finish(width)
 }
 
-/// Rows for Pi's `Text` with no padding: each span made terminal-safe and kept in its style,
+/// Rows for a `Text` component with no padding: each span made terminal-safe and kept in its style,
 /// each line break starting a new row in the same style, and long rows wrapped at word
 /// boundaries.
 pub(crate) fn text_lines(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
@@ -1749,6 +2606,21 @@ pub(crate) fn text_lines(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
     for spans in &logical {
         rows.wrap_spans(spans, width, Style::default(), true, false);
     }
+    rows.finish(width)
+}
+
+/// [`text_rows`] for one line of differently styled spans, such as the key
+/// hints. Each span keeps its style; newlines become spaces. It is here
+/// beside [`text_rows`] because both use `Rows`; `app/dialog.rs`'s
+/// selector draws its options and hints with it.
+pub(crate) fn span_rows(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let spans: Vec<_> = spans
+        .iter()
+        .map(|span| Span::styled(safe_text(&span.content).replace('\n', " "), span.style))
+        .collect();
+    let mut rows = Rows::default();
+    rows.styled(&spans, width, Style::default(), true);
     rows.finish(width)
 }
 
@@ -1967,7 +2839,7 @@ mod tests {
     }
 
     #[test]
-    fn notices_wrap_at_word_boundaries_like_pi_text() {
+    fn notices_wrap_at_word_boundaries_like_text_components() {
         let mut transcript = Transcript::new();
         let url = "https://github.com/sam0x17/quip/issues";
         transcript.add_notice(format!("Report bugs and feature requests at {url}"), false);
@@ -2061,6 +2933,7 @@ mod tests {
             call_id: "read-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"note.txt"}),
+            item: None,
         });
         let reply = Message::text(Role::Assistant, "Final answer");
         let mut transcript = Transcript::new();
@@ -2102,7 +2975,9 @@ mod tests {
             }
         }
         rows.mark(rows.pushed);
-        let (lines, marks) = rows.finish_with_marks(80);
+        let Finished {
+            rows: lines, marks, ..
+        } = rows.finish_with_marks(80);
         assert_eq!(lines.len(), MAX_ROWS);
         assert!(
             lines[0]
@@ -2119,29 +2994,25 @@ mod tests {
     }
 
     #[test]
-    fn assistant_and_tool_rows_match_the_pi_reference_geometry() {
+    fn assistant_and_tool_rows_match_the_reference_geometry() {
         let user = Message::text(Role::User, "Read note.txt then reply.");
         let mut assistant = Message::text(Role::Assistant, "");
         assistant.content = vec![
-            ContentBlock::Thinking {
-                text: "I should use the fixture.".into(),
-            },
+            ContentBlock::thinking("I should use the fixture."),
             ContentBlock::ToolCall {
                 call_id: "read-1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"note.txt"}),
+                item: None,
             },
         ];
         let mut tool = Message::text(Role::Tool, "A synthetic fixture line.");
         tool.tool_call_id = Some("read-1".into());
         let mut final_answer =
             Message::text(Role::Assistant, "Oracle **reply**.\n\n- alpha\n- beta");
-        final_answer.content.insert(
-            0,
-            ContentBlock::Thinking {
-                text: "I should use the fixture.".into(),
-            },
-        );
+        final_answer
+            .content
+            .insert(0, ContentBlock::thinking("I should use the fixture."));
         let mut transcript = Transcript::new();
         transcript.replace(&[
             node(NodePayload::Message(user)),
@@ -2220,11 +3091,13 @@ mod tests {
                 call_id: "call\x1b[31m".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"first.txt"}),
+                item: None,
             },
             ContentBlock::ToolCall {
                 call_id: "call".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"second.txt"}),
+                item: None,
             },
         ];
         let results = [
@@ -2253,16 +3126,14 @@ mod tests {
     #[test]
     fn reasoning_and_tool_bodies_collapse_without_hiding_their_presence() {
         let mut assistant = Message::text(Role::Assistant, "final text");
-        assistant.content.insert(
-            0,
-            ContentBlock::Thinking {
-                text: "private reasoning body".into(),
-            },
-        );
+        assistant
+            .content
+            .insert(0, ContentBlock::thinking("private reasoning body"));
         assistant.content.push(ContentBlock::ToolCall {
             call_id: "call-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"requested-file"}),
+            item: None,
         });
         let mut tool = Message::text(Role::Tool, "tool output body");
         tool.tool_call_id = Some("call-1".into());
@@ -2292,19 +3163,17 @@ mod tests {
             format!("\x1b]{}", "x".repeat(MAX_SCAN_BYTES)),
         ] {
             let mut assistant = Message::text(Role::Assistant, "THE ANSWER");
-            assistant.content.insert(
-                0,
-                ContentBlock::Thinking {
-                    text: reasoning.clone(),
-                },
-            );
             assistant
                 .content
-                .insert(0, ContentBlock::Thinking { text: reasoning });
+                .insert(0, ContentBlock::thinking(reasoning.clone()));
+            assistant
+                .content
+                .insert(0, ContentBlock::thinking(reasoning));
             assistant.content.push(ContentBlock::ToolCall {
                 call_id: "call-1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"next"}),
+                item: None,
             });
             let mut transcript = Transcript::new();
             transcript.append(&node(NodePayload::Message(assistant)));
@@ -2321,6 +3190,7 @@ mod tests {
             call_id: "call-2".into(),
             name: "write".into(),
             arguments: serde_json::json!({"path":"next"}),
+            item: None,
         });
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(assistant)));
@@ -2333,6 +3203,7 @@ mod tests {
             call_id: "call-3".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"next"}),
+            item: None,
         });
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(assistant)));
@@ -2360,6 +3231,7 @@ mod tests {
                         call_id: "incomplete".into(),
                         name: "write".into(),
                         arguments: serde_json::json!({"path":"not-executed"}),
+                        item: None,
                     },
                 ],
                 model: None,
@@ -2394,6 +3266,193 @@ mod tests {
         assert!(lines(&mut transcript, 120).contains("retained summary"));
     }
 
+    fn failed_attempt(content: Vec<ContentBlock>, message: &str) -> ConversationNode {
+        node(NodePayload::InterruptedAssistant {
+            run_id: RunId::new(),
+            content,
+            model: None,
+            usage: None,
+            reason: format!("Backend: {message}"),
+            partial_response: serde_json::json!({"raw_tool_argument":"secret fragment"}),
+            failure: Some(quip_types::AttemptFailure {
+                message: message.into(),
+                cause: Some(quip_types::TransientCause::ServerError),
+                retry_attempt: Some(1),
+                ..Default::default()
+            }),
+        })
+    }
+
+    fn trimmed(transcript: &mut Transcript, width: u16) -> Vec<String> {
+        transcript
+            .rows(width)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn failed_attempts_end_with_an_error_line_after_their_partial_content() {
+        let mut transcript = Transcript::new();
+        transcript.set_theme(TranscriptTheme {
+            error: Style::new().fg(Color::Rgb(204, 102, 102)),
+            ..TranscriptTheme::default()
+        });
+        transcript.replace(&[failed_attempt(
+            vec![
+                ContentBlock::thinking("Planning the answer."),
+                ContentBlock::text("Partial answer"),
+            ],
+            "Service Unavailable\x1b[31m",
+        )]);
+        let rows = trimmed(&mut transcript, 80);
+        assert_eq!(
+            rows,
+            [
+                "",
+                " Planning the answer.",
+                "",
+                " Partial answer",
+                "",
+                " Error: Service Unavailable",
+            ]
+        );
+        let lines = transcript.rows(80);
+        let error = lines.last().unwrap();
+        assert!(
+            error
+                .spans
+                .iter()
+                .any(|span| span.content == "Error: Service Unavailable"
+                    && span.style.fg == Some(Color::Rgb(204, 102, 102))),
+            "{error:?}"
+        );
+        // Like an accepted reply without tool calls, the failure is a prompt stop.
+        assert_eq!(transcript.prompt_rows(), [0]);
+
+        // A request that failed before any output shows only the error, and
+        // an empty diagnostic reads as the fallback.
+        transcript.replace(&[failed_attempt(Vec::new(), "")]);
+        assert_eq!(trimmed(&mut transcript, 80), ["", " Error: Unknown error"]);
+    }
+
+    /// A failed attempt as the executor's `persist_partial` saves it: tool
+    /// calls only in `partial_response`, each with its arguments in a blob.
+    fn failed_tool_attempt(text: &str, calls: &[(&str, &str)], message: &str) -> ConversationNode {
+        let calls: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name))| {
+                let blob = BlobRef {
+                    sha256: "a".repeat(64),
+                    byte_length: 24,
+                    media_type: "text/plain".into(),
+                };
+                serde_json::json!({"index":index,"id":id,"name":name,"arguments_blob":blob})
+            })
+            .collect();
+        let mut node = failed_attempt(vec![ContentBlock::text(text)], message);
+        if let NodePayload::InterruptedAssistant {
+            partial_response,
+            failure: Some(failure),
+            ..
+        } = &mut node.payload
+        {
+            *partial_response = serde_json::json!({"tool_calls":calls,"finish_reason":"None"});
+            failure.cause = Some(quip_types::TransientCause::StreamTruncated);
+        }
+        node
+    }
+
+    #[test]
+    fn failed_attempt_tool_fragments_are_error_boxes_with_the_failure() {
+        let mut transcript = Transcript::new();
+        let error = Style::new().fg(Color::Rgb(204, 102, 102));
+        let error_background = Color::Rgb(60, 30, 30);
+        transcript.set_theme(TranscriptTheme {
+            error,
+            tool_error: Style::new().bg(error_background),
+            ..TranscriptTheme::default()
+        });
+        transcript.replace(&[failed_tool_attempt(
+            "Writing the file.",
+            &[("fragment-1", "write"), ("fragment-2", "read")],
+            "stream ended before [DONE]",
+        )]);
+        let rows = trimmed(&mut transcript, 80);
+        assert_eq!(
+            rows,
+            [
+                "",
+                " Writing the file.",
+                "",
+                "",
+                " write",
+                "",
+                " stream ended before [DONE]",
+                "",
+                "",
+                "",
+                " read",
+                "",
+                " stream ended before [DONE]",
+                "",
+            ]
+        );
+        let lines = transcript.rows(80);
+        for row in [3, 4, 5, 6, 7, 9, 10, 11, 12, 13] {
+            assert_eq!(lines[row].style.bg, Some(error_background), "row {row}");
+        }
+        // A failed write's result is colored as an error.
+        assert!(
+            lines[6]
+                .spans
+                .iter()
+                .any(|span| span.content == "stream ended before [DONE]"
+                    && span.style.fg == error.fg),
+            "{:?}",
+            lines[6]
+        );
+        // A reply with tool calls is not a prompt stop.
+        assert!(transcript.prompt_rows().is_empty());
+
+        // Expanded tool output shows nothing more: the arguments stay saved.
+        transcript.set_visibility(true, true);
+        assert_eq!(trimmed(&mut transcript, 80), rows);
+    }
+
+    #[test]
+    fn failed_attempt_boxes_never_take_a_tool_result() {
+        // A result with the failed call's ID and no accepted call to own it
+        // stays a result of its own; the failed box keeps the failure.
+        let mut result = Message::text(Role::Tool, "orphan output");
+        result.tool_call_id = Some("call_0".into());
+        let mut transcript = Transcript::new();
+        transcript.replace(&[
+            failed_tool_attempt("Reading.", &[("call_0", "read")], "Service Unavailable"),
+            node(NodePayload::Message(result)),
+        ]);
+        transcript.set_visibility(true, true);
+        let rows = trimmed(&mut transcript, 80);
+        let failed = rows
+            .iter()
+            .position(|row| row == " read")
+            .expect("failed call box");
+        assert_eq!(rows[failed + 2], " Service Unavailable", "{rows:#?}");
+        let result = rows
+            .iter()
+            .position(|row| row == " Tool result call_0")
+            .expect("the result renders on its own");
+        assert!(result > failed);
+        assert_eq!(rows[result + 2], " orphan output", "{rows:#?}");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("orphan output"))
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn coordinated_mail_renders_as_agent_activity_with_typed_provenance() {
         let recipient = SessionId::new();
@@ -2418,7 +3477,9 @@ mod tests {
                 state: None,
             }
         };
+        // With `mail` off, as in the full preset, each message is its card.
         let mut transcript = Transcript::new();
+        transcript.set_collapse(Collapse::none());
         transcript.append(&node(NodePayload::AgentMail {
             items: vec![
                 mail(
@@ -2434,15 +3495,17 @@ mod tests {
             envelope: None,
         }));
         assert!(matches!(
-            transcript.entries[0].kind,
-            EntryKind::Custom { collapsed: None }
+            &transcript.entries[0].kind,
+            EntryKind::Mail(items) if items.len() == 3
         ));
 
         let output = lines(&mut transcript, 120);
-        assert!(output.contains("Agent activity"));
+        assert_eq!(output.matches("Agent activity").count(), 3);
+        // An agent the client has no name for is its short ID.
         for label in ["Agent question", "User answer", "Legacy update"] {
-            assert!(output.contains(&format!("{label} from {sender}")));
+            assert!(output.contains(&format!("{label} from agent {}", agent::short(sender))));
         }
+        assert!(!output.contains(&sender.to_string()));
         assert!(output.contains("Can we use UTF-8?"));
         assert!(output.contains("Earlier correspondence."));
         assert!(!output.contains("hidden title"));
@@ -2471,13 +3534,14 @@ mod tests {
                 call_id: (*path).into(),
                 name: "read".into(),
                 arguments: serde_json::json!({ "path": path }),
+                item: None,
             })
             .collect();
         node(NodePayload::Message(request))
     }
 
     #[test]
-    fn tool_result_images_show_pi_fallback_text_and_gain_their_dimensions_once_read() {
+    fn tool_result_images_show_fallback_text_and_gain_their_dimensions_once_read() {
         let png = image('a', "image/png");
         let jpeg = image('c', "image/jpeg");
         let mut user = Message::text(Role::User, "describe this");
@@ -2513,7 +3577,7 @@ mod tests {
         transcript.replace(&nodes);
         transcript.set_visibility(true, true);
         let before = lines(&mut transcript, 160);
-        // User messages keep Quip's marker; Pi shows only their text.
+        // User messages keep Quip's marker, where upstream shows only their text.
         assert!(
             before.contains(&format!(
                 "[Image: image/png, 120 bytes, blob {}]",
@@ -2559,7 +3623,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_images_follow_all_of_the_result_text_as_in_pi() {
+    fn tool_result_images_follow_all_of_the_result_text() {
         let first = image('a', "image/png");
         let second = image('b', "image/gif");
         let nodes = [
@@ -2683,7 +3747,7 @@ mod tests {
         assert!(shown.contains("[Image: [image/webp]]"), "{shown}");
     }
 
-    /// Mail from `from` to `to`, named in a format 2 envelope.
+    /// Mail from `from` to `to`, named in a mail envelope.
     fn named_mail(
         (from, from_name): (SessionId, &str),
         to: SessionId,
@@ -2843,6 +3907,7 @@ mod tests {
             call_id: format!("call-{name}"),
             name: name.into(),
             arguments: serde_json::json!({}),
+            item: None,
         }];
         NodePayload::Message(message)
     }
@@ -3026,6 +4091,8 @@ mod tests {
                 source: reference.clone(),
                 preview: "saved reasoning preview".into(),
                 kind: TextBlobKind::Thinking,
+                seal: None,
+                item: None,
             },
             ContentBlock::Skill {
                 name: "fix-slop".into(),
@@ -3046,6 +4113,184 @@ mod tests {
         assert!(shown.contains("saved reasoning preview"));
         assert!(shown.contains("Source: /skills/fix-slop/SKILL.md"));
         assert!(shown.contains("Full saved text: 1000000 bytes"));
+    }
+
+    /// The transcript of a turn with each item a click toggles: two thinking
+    /// runs, a skill card, a settled read, an unsettled bash call, and a
+    /// compaction card.
+    fn clickable() -> (Transcript, Vec<ConversationNode>) {
+        let reference = BlobRef {
+            sha256: "c".repeat(64),
+            byte_length: 10,
+            media_type: "text/plain".into(),
+        };
+        let mut request = Message::text(Role::Assistant, "");
+        request.content = vec![
+            ContentBlock::Thinking {
+                text: "First run of thought.".into(),
+                seal: None,
+            },
+            ContentBlock::text("Between the runs."),
+            ContentBlock::Thinking {
+                text: "Second run of thought.".into(),
+                seal: None,
+            },
+            ContentBlock::Skill {
+                name: "fix-slop".into(),
+                source_path: "/skills/fix-slop/SKILL.md".into(),
+                source: reference,
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_read".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+                item: None,
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_bash".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "make"}),
+                item: None,
+            },
+        ];
+        let mut result = Message::text(
+            Role::Tool,
+            (1..=12).map(|n| format!("line {n}\n")).collect::<String>(),
+        );
+        result.tool_call_id = Some("call_read".into());
+        let nodes = vec![
+            node(NodePayload::Message(request)),
+            node(NodePayload::Message(result)),
+            node(NodePayload::Compaction {
+                summary: "The summary of earlier work.".into(),
+                first_kept: None,
+                source_revision: 1,
+                system_checkpoint: SystemPatch::default(),
+                controller_notes: None,
+            }),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        transcript.set_visibility(false, false);
+        (transcript, nodes)
+    }
+
+    /// The row of the first region whose item satisfies `which`, and the item.
+    fn region_row(transcript: &mut Transcript, which: impl Fn(&Item) -> bool) -> (usize, Item) {
+        transcript.rows(80);
+        let region = transcript
+            .regions()
+            .iter()
+            .find(|region| which(&region.item))
+            .expect("a region");
+        (region.rows.start, region.item.clone())
+    }
+
+    #[test]
+    fn items_are_clickable_where_they_are_drawn() {
+        let (mut transcript, nodes) = clickable();
+        let rows: Vec<String> = transcript
+            .rows(80)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let regions = transcript.regions().to_vec();
+        let text = |region: &Region| rows[region.rows.clone()].join("\n");
+        let [first, second, skill, read, card] = regions.as_slice() else {
+            panic!("{regions:?}\n{}", rows.join("\n"));
+        };
+        // Thinking runs, across the whole width.
+        assert_eq!(
+            first.item,
+            Item::Thinking {
+                node: nodes[0].id,
+                run: 0
+            }
+        );
+        assert_eq!(
+            second.item,
+            Item::Thinking {
+                node: nodes[0].id,
+                run: 1
+            }
+        );
+        assert!(!first.inner && text(first).trim() == "Thinking...");
+        // Cards and boxes, between their padding rows and columns.
+        assert!(matches!(skill.item, Item::Skill { node, .. } if node == nodes[0].id));
+        assert!(skill.inner && text(skill).contains("[skill] fix-slop"));
+        assert_eq!(read.item, Item::Tool("call_read".into()));
+        assert!(read.inner && text(read).starts_with(" read a.txt"));
+        assert!(rows[read.rows.start - 1].trim().is_empty());
+        assert!(rows[read.rows.end].trim().is_empty());
+        assert_eq!(card.item, Item::Card(nodes[2].id));
+        assert!(card.inner && text(card).contains("[compaction]"));
+        // The unsettled bash call is not clickable.
+        assert!(rows.iter().any(|row| row.contains("$ make")));
+        // Padding columns of a box are not part of it; a thinking run's are.
+        assert!(!transcript.click(read.rows.start, 0, 80));
+        assert!(!transcript.click(read.rows.start, 79, 80));
+        assert!(transcript.click(first.rows.start, 0, 80));
+        assert!(!transcript.click(read.rows.end, 5, 80));
+    }
+
+    #[test]
+    fn a_click_toggles_one_item_until_its_global_toggle_resets_it() {
+        let (mut transcript, nodes) = clickable();
+        let shown = |transcript: &mut Transcript| lines(transcript, 80);
+        // One thinking run opens; the other stays folded.
+        let (row, _) = region_row(&mut transcript, |item| {
+            matches!(item, Item::Thinking { run: 1, .. })
+        });
+        assert!(transcript.click(row, 3, 80));
+        let output = shown(&mut transcript);
+        assert!(output.contains("Second run of thought."));
+        assert!(!output.contains("First run of thought."));
+        assert_eq!(output.matches("Thinking...").count(), 1);
+        // A read opens to its whole output, and the skill and compaction
+        // cards to their bodies.
+        let (row, _) = region_row(&mut transcript, |item| matches!(item, Item::Tool(_)));
+        assert!(transcript.click(row, 3, 80));
+        let (row, _) = region_row(&mut transcript, |item| matches!(item, Item::Skill { .. }));
+        assert!(transcript.click(row, 3, 80));
+        let (row, _) = region_row(&mut transcript, |item| matches!(item, Item::Card(_)));
+        assert!(transcript.click(row, 3, 80));
+        let output = shown(&mut transcript);
+        assert!(output.contains("line 12"));
+        assert!(output.contains("Source: /skills/fix-slop/SKILL.md"));
+        assert!(output.contains("The summary of earlier work."));
+        // A second click closes it again.
+        let (row, _) = region_row(&mut transcript, |item| matches!(item, Item::Card(_)));
+        assert!(transcript.click(row, 3, 80));
+        assert!(!shown(&mut transcript).contains("The summary of earlier work."));
+        // Paging the same nodes keeps the clicks.
+        transcript.replace(&nodes);
+        assert!(shown(&mut transcript).contains("line 12"));
+        // Ctrl+O resets boxes and cards; the thinking run keeps its click.
+        transcript.set_visibility(false, true);
+        transcript.set_visibility(false, false);
+        let output = shown(&mut transcript);
+        assert!(!output.contains("line 12"));
+        assert!(!output.contains("Source: /skills"));
+        assert!(output.contains("Second run of thought."));
+        // Ctrl+T resets thinking runs.
+        transcript.set_visibility(true, false);
+        transcript.set_visibility(false, false);
+        assert!(!shown(&mut transcript).contains("Second run of thought."));
+        // With everything expanded, a click collapses one item.
+        transcript.set_visibility(true, true);
+        let (row, _) = region_row(&mut transcript, |item| {
+            matches!(item, Item::Thinking { run: 0, .. })
+        });
+        assert!(transcript.click(row, 3, 80));
+        let output = shown(&mut transcript);
+        assert!(!output.contains("First run of thought."));
+        assert!(output.contains("Second run of thought."));
+        // Another chat drops them.
+        transcript.replace(&[node(NodePayload::Message(Message::text(
+            Role::User,
+            "other",
+        )))]);
+        assert!(transcript.overrides.is_empty());
     }
 
     #[test]
@@ -3141,9 +4386,9 @@ mod tests {
     }
 
     #[test]
-    fn notices_and_labels_draw_with_pi_theme_tokens() {
+    fn notices_and_labels_draw_with_theme_tokens() {
         use crate::palette::{self, ActiveStyles, fixtures, role};
-        // Each row Quip once drew in a fixed color uses the token of its Pi counterpart, both
+        // Each row Quip once drew in a fixed color uses the token of its upstream counterpart, both
         // with the ANSI fallback and with colors solved from the terminal's reports.
         let check = || {
             let bold = |name| role(name).add_modifier(Modifier::BOLD);
@@ -3191,7 +4436,7 @@ mod tests {
             };
             // Card rows carry only the card's background. Labels are bold customMessageLabel,
             // never faint card text, and Markdown headings, code and quotes keep their own
-            // styles, as in Pi's Box with a Markdown default text color.
+            // styles, as in the upstream Box with a Markdown default text color.
             let card = |style: Style| role("customMessageBg").patch(style);
             let text = role("customMessageText");
             assert_eq!(cell("[skill]"), card(bold("customMessageLabel")));
@@ -3218,7 +4463,7 @@ mod tests {
                 card(role("mdQuote").add_modifier(Modifier::ITALIC))
             );
             assert_eq!(cell("[hello]"), card(bold("customMessageLabel")));
-            // A panel's title is bold card text, as Pi draws a `**title**` in a card.
+            // A panel's title is bold card text, as upstream draws a `**title**` in a card.
             assert_eq!(cell("Greeting"), card(text.add_modifier(Modifier::BOLD)));
             assert_eq!(cell("panel line"), card(text));
             assert_eq!(cell("[Preview truncated"), role("text").patch(role("dim")));
@@ -3243,7 +4488,7 @@ mod tests {
             assert!(matches!(role("text").fg, Some(Color::Rgb(..))));
             check();
         });
-        // Pi's themes share colors between some tokens; a theme with one color per token tells
+        // The upstream themes share colors between some tokens; a theme with one color per token tells
         // custom labels from the accent and dim text from muted text.
         palette::with_styles(fixtures::distinct(), || {
             assert_ne!(role("customMessageLabel"), role("accent"));

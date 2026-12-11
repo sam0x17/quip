@@ -1,0 +1,321 @@
+//! The terminal preferences of `[ui]`, read from the settings snapshot when
+//! the terminal starts.
+
+use super::App;
+use crate::{
+    TerminalMode,
+    editor::{Editor, EditorView},
+    settings::Snapshot,
+};
+use quip_types::{QuietStartup, UiPreferences};
+use ratatui::text::{Line, Span};
+
+/// The `[ui]` preferences this terminal follows.
+#[derive(Default)]
+pub(super) struct Preferences {
+    /// The saved `[ui]` table, as this terminal last read it.
+    pub(super) ui: UiPreferences,
+    /// Upstream reads `quietStartup` only when it starts, so the header keeps the
+    /// value read then.
+    pub(super) quiet_startup: QuietStartup,
+    /// Why the settings could not be read at startup. The status line shows
+    /// it once a chat opens, since attaching replaces the status.
+    pub(super) startup_error: Option<String>,
+}
+
+/// The layout a terminal starts in: the command line's choice, then the
+/// saved `[ui].tui_mode`, then fullscreen. Unreadable settings leave the
+/// default.
+pub(super) fn startup_layout(
+    requested: Option<TerminalMode>,
+    snapshot: Option<&Result<Snapshot, String>>,
+) -> TerminalMode {
+    requested.unwrap_or_else(|| match snapshot {
+        Some(Ok(snapshot)) => snapshot.preferences.ui.tui_mode.into(),
+        Some(Err(_)) | None => TerminalMode::Fullscreen,
+    })
+}
+
+/// The editor's columns at a terminal width, as the upstream `Editor.render` lays
+/// them out: `[ui].editor_padding_x` blank columns on each side, at most
+/// half the width less one. Without padding, the last column is kept for
+/// the cursor; with padding, the cursor may stand in the right padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EditorColumns {
+    pub(super) padding: u16,
+    /// The text and completion menu between the padding.
+    pub(super) content: u16,
+    /// Where the text wraps.
+    pub(super) layout: u16,
+}
+
+impl EditorColumns {
+    fn new(width: u16, padding: u8) -> Self {
+        let padding = u16::from(padding).min(width.saturating_sub(1) / 2);
+        let content = width.saturating_sub(padding * 2).max(1);
+        let layout = if padding == 0 {
+            content.saturating_sub(1).max(1)
+        } else {
+            content
+        };
+        Self {
+            padding,
+            content,
+            layout,
+        }
+    }
+
+    /// The draft's rows between the padding. As upstream does, a cursor at the end
+    /// of a full row stands in the right padding or the reserved column,
+    /// unless the terminal is too narrow for either.
+    pub(super) fn view(self, editor: &Editor, height: u16) -> EditorView {
+        if self.padding > 0 || self.layout < self.content {
+            editor.display_with_cursor_column(self.layout, height)
+        } else {
+            editor.display(self.layout, height)
+        }
+    }
+
+    /// `line` after the left padding, which keeps the line's own style off
+    /// the padding.
+    pub(super) fn indent(self, line: Line<'static>) -> Line<'static> {
+        if self.padding == 0 {
+            return line;
+        }
+        let style = line.style;
+        let mut spans = vec![Span::raw(" ".repeat(usize::from(self.padding)))];
+        spans.extend(
+            line.spans
+                .into_iter()
+                .map(|span| Span::styled(span.content, style.patch(span.style))),
+        );
+        Line::from(spans)
+    }
+}
+
+/// How many completion rows show at once, `[ui].autocomplete_max_visible`,
+/// clamped to 3 to 20 as the upstream editor clamps `autocompleteMaxVisible`. Page
+/// keys move by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MaxVisible(usize);
+
+impl MaxVisible {
+    pub(super) fn new(rows: u8) -> Self {
+        Self(usize::from(rows.clamp(
+            UiPreferences::MIN_AUTOCOMPLETE_MAX_VISIBLE,
+            UiPreferences::MAX_AUTOCOMPLETE_MAX_VISIBLE,
+        )))
+    }
+
+    pub(super) fn rows(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for MaxVisible {
+    fn default() -> Self {
+        Self::new(UiPreferences::DEFAULT_AUTOCOMPLETE_MAX_VISIBLE)
+    }
+}
+
+impl App {
+    /// The editor's columns at `width` with the saved padding.
+    pub(super) fn editor_columns(&self, width: u16) -> EditorColumns {
+        EditorColumns::new(width, self.preferences.ui.editor_padding_x)
+    }
+
+    /// Applies the settings a terminal read when it started. Without them,
+    /// every preference keeps its default and the status line says why.
+    pub(super) fn apply_startup_settings(&mut self, snapshot: Result<Snapshot, String>) {
+        match snapshot {
+            Ok(snapshot) => {
+                self.apply_appearance(snapshot.draft.appearance);
+                self.preferences.quiet_startup = snapshot.preferences.ui.quiet_startup;
+                self.apply_ui(snapshot.preferences.ui);
+            }
+            Err(error) => {
+                self.preferences.startup_error = Some(format!(
+                    "Could not read settings: {}. Terminal preferences use their defaults.",
+                    crate::transcript::safe_text(&error)
+                ));
+            }
+        }
+    }
+
+    /// Applies a `[ui]` table. The tree filter and the double-Escape action
+    /// are read when they are used, the editor padding at each frame.
+    pub(super) fn apply_ui(&mut self, ui: UiPreferences) {
+        self.preferences.ui = ui;
+        self.input.menu.max_visible = MaxVisible::new(ui.autocomplete_max_visible);
+    }
+
+    /// The status line takes a startup settings error once a chat opens.
+    pub(super) fn show_startup_error(&mut self) {
+        if let Some(error) = self.preferences.startup_error.take() {
+            self.status = error;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Draft, Preferences as Saved, SaveFuture, Session};
+    use quip_types::TuiMode;
+    use std::sync::Arc;
+
+    struct Refusing;
+
+    impl Session for Refusing {
+        fn validate(&self, _: &Draft) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save(self: Arc<Self>, _: Option<Draft>) -> SaveFuture {
+            Box::pin(async { Err("unused".into()) })
+        }
+    }
+
+    fn snapshot(ui: UiPreferences) -> Result<Snapshot, String> {
+        Ok(Snapshot {
+            draft: Draft::default(),
+            models: Vec::new(),
+            max_instances: None,
+            session: Arc::new(Refusing),
+            preferences: Saved {
+                ui,
+                ..Saved::default()
+            },
+            overview: Default::default(),
+            theme_paths: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn the_flag_wins_then_the_saved_mode_then_fullscreen() {
+        let regular = snapshot(UiPreferences {
+            tui_mode: TuiMode::Regular,
+            ..UiPreferences::default()
+        });
+        assert_eq!(startup_layout(None, Some(&regular)), TerminalMode::Regular);
+        assert_eq!(
+            startup_layout(Some(TerminalMode::Fullscreen), Some(&regular)),
+            TerminalMode::Fullscreen
+        );
+        let fullscreen = snapshot(UiPreferences::default());
+        assert_eq!(
+            startup_layout(Some(TerminalMode::Regular), Some(&fullscreen)),
+            TerminalMode::Regular
+        );
+        assert_eq!(
+            startup_layout(None, Some(&fullscreen)),
+            TerminalMode::Fullscreen
+        );
+        let unreadable = Err("invalid settings: unknown fields or invalid field types".into());
+        assert_eq!(
+            startup_layout(None, Some(&unreadable)),
+            TerminalMode::Fullscreen
+        );
+        assert_eq!(startup_layout(None, None), TerminalMode::Fullscreen);
+    }
+
+    #[test]
+    fn unreadable_settings_keep_the_defaults_and_show_why_once_a_chat_opens() {
+        let mut app = App::default();
+        app.apply_startup_settings(Err("invalid settings: \u{1b}[31mbad".into()));
+        assert_eq!(app.preferences.ui, UiPreferences::default());
+        assert_eq!(
+            app.thinking,
+            !quip_types::Appearance::default().hide_thinking
+        );
+        // Attaching replaces the status, so the error waits for the first
+        // chat to open, and only that chat shows it.
+        let template = super::super::tests::attached();
+        let attach = |app: &mut App| {
+            app.update(super::super::Update::Attached {
+                ephemeral: false,
+                session: Box::new(template.session.clone().unwrap()),
+                branch: template.branch.clone().unwrap(),
+                nodes: Vec::new(),
+                run: None,
+                summaries: Vec::new(),
+                names: Default::default(),
+            });
+        };
+        attach(&mut app);
+        assert_eq!(
+            app.status,
+            "Could not read settings: invalid settings: bad. Terminal preferences use their \
+             defaults."
+        );
+        attach(&mut app);
+        assert_eq!(
+            app.status,
+            "Attached. /quit detaches; Esc pauses active work."
+        );
+    }
+
+    #[test]
+    fn editor_columns_follow_upstream_padding_rules() {
+        let columns = |width, padding| {
+            let EditorColumns {
+                padding,
+                content,
+                layout,
+            } = EditorColumns::new(width, padding);
+            (padding, content, layout)
+        };
+        // Without padding the last column holds the cursor, as before.
+        assert_eq!(columns(80, 0), (0, 80, 79));
+        assert_eq!(columns(80, 3), (3, 74, 74));
+        // Padding takes at most half the width less one column.
+        assert_eq!(columns(5, 3), (2, 1, 1));
+        assert_eq!(columns(4, 3), (1, 2, 2));
+        assert_eq!(columns(1, 3), (0, 1, 1));
+        assert_eq!(columns(0, 0), (0, 1, 1));
+
+        // The cursor ends a full row in the padding or the reserved column,
+        // and wraps when the terminal has room for neither.
+        let mut editor = Editor::new();
+        editor.set_text("xy").unwrap();
+        assert_eq!(EditorColumns::new(3, 0).view(&editor, 3).cursor, (2, 0));
+        assert_eq!(EditorColumns::new(6, 2).view(&editor, 3).cursor, (2, 0));
+        editor.set_text("x").unwrap();
+        for width in [0, 1] {
+            let view = EditorColumns::new(width, 0).view(&editor, 3);
+            assert_eq!(view.lines, ["x", ""]);
+            assert_eq!(view.cursor, (0, 1));
+        }
+    }
+
+    #[test]
+    fn the_menu_size_is_clamped_as_upstream_clamps_it() {
+        assert_eq!(MaxVisible::default().rows(), 5);
+        assert_eq!(MaxVisible::new(1).rows(), 3);
+        assert_eq!(MaxVisible::new(3).rows(), 3);
+        assert_eq!(MaxVisible::new(20).rows(), 20);
+        assert_eq!(MaxVisible::new(99).rows(), 20);
+    }
+
+    #[test]
+    fn saved_preferences_apply_at_startup() {
+        let mut app = App::default();
+        let ui = UiPreferences {
+            quiet_startup: QuietStartup::Header,
+            editor_padding_x: 2,
+            autocomplete_max_visible: 3,
+            ..UiPreferences::default()
+        };
+        app.apply_startup_settings(snapshot(ui));
+        assert_eq!(app.preferences.ui, ui);
+        assert_eq!(app.preferences.quiet_startup, QuietStartup::Header);
+        assert!(app.preferences.startup_error.is_none());
+        app.editor.set_text("/").unwrap();
+        app.refresh_completion();
+        let shown = app.completion_rows(100, Default::default(), Default::default());
+        assert_eq!(shown.len(), 4);
+        // A later `[ui]` table leaves the header as it started.
+        app.apply_ui(UiPreferences::default());
+        assert_eq!(app.preferences.quiet_startup, QuietStartup::Header);
+    }
+}

@@ -38,6 +38,7 @@ impl Fixture {
         });
         let services = TransferServices {
             database,
+            state: state.clone(),
             staging: crate::transfer::prepare_staging(&state).unwrap(),
             journal: JournalHandle::new(sender),
             blobs: Arc::new(BlobStore::open(state.join("blobs")).unwrap()),
@@ -359,6 +360,41 @@ async fn a_commit_reuses_its_inspection_and_a_repeat_creates_nothing() {
 }
 
 #[tokio::test]
+async fn a_commit_whose_snapshot_disappeared_is_refused_before_it_stores_anything() {
+    let fixture = Fixture::new();
+    let bytes = claude_bundle(&claude_lines(&conversation()), &[]);
+    let environment = fixture.environment(&[("PATH", "/usr/bin")]);
+    let mut transfer = Transfer::default();
+    fixture.upload(&mut transfer, &bytes).await;
+    let preview = fixture
+        .inspect(&mut transfer, inspect_at(WORK, Some(environment)))
+        .await
+        .unwrap();
+    std::fs::remove_file(
+        fixture
+            .state
+            .join("environments")
+            .join(format!("{environment}.json")),
+    )
+    .unwrap();
+    let error = fixture
+        .commit(&mut transfer, commit_for(&preview, Some(environment)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "the captured environment snapshot disappeared or is not a private file of this user; capture the environment again and retry"
+    );
+    assert!(
+        fixture
+            .call(|store| store.list_sessions(10))
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn a_lost_or_changed_conversion_is_converted_again() {
     let fixture = Fixture::new();
     let bytes = claude_bundle(&claude_lines(&conversation()), &[]);
@@ -457,7 +493,7 @@ async fn a_corrupted_upload_is_refused_whole() {
     );
     assert_eq!(fixture.conversions(), 0);
 
-    // A bundle is never inspected or rendered as a Quip or Pi file.
+    // A bundle is never inspected or rendered as a Quip or version 3 session file.
     let bytes = claude_bundle(&claude_lines(&conversation()), &[]);
     fixture.upload(&mut transfer, &bytes).await;
     let error = transfer

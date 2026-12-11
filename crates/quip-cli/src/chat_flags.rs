@@ -1,9 +1,9 @@
-//! Pi's chat flags, accepted for a new chat and after `resume` and
-//! `continue`. A repeated flag's last value wins, as in Pi.
+//! The upstream chat flags, accepted for a new chat and after `resume` and
+//! `continue`. A repeated flag's last value wins.
 
 use clap::{ArgAction, ArgMatches, Args, Command, FromArgMatches};
 use quip_runtime::chat_setup::{ChatSetup, Diagnostic, ModelRequest};
-use quip_types::PiThinkingLevel;
+use quip_types::ThinkingLevel;
 use std::{
     iter,
     path::{Path, PathBuf},
@@ -27,7 +27,7 @@ pub struct ChatFlags {
     pub provider: Option<String>,
     /// The model pattern or ID, which may name its provider and end with a
     /// thinking level.
-    // Pi's help text, which rustdoc would read as an HTML tag.
+    // The upstream help text, which rustdoc would read as an HTML tag.
     #[arg(
         long,
         value_name = "PATTERN",
@@ -37,8 +37,8 @@ pub struct ChatFlags {
     )]
     pub model: Option<String>,
     /// Set thinking level: off, minimal, low, medium, high, xhigh, max
-    // Every occurrence is kept: Pi warns about each invalid level and keeps
-    // the last valid one.
+    // Every occurrence is kept: each invalid level is warned about, and the
+    // last valid one is kept.
     #[arg(
         long,
         value_name = "LEVEL",
@@ -47,7 +47,7 @@ pub struct ChatFlags {
     )]
     pub thinking: Vec<String>,
     /// List available models (with optional fuzzy search)
-    // Pi takes the next argument as the search unless it starts with `-` or
+    // The next argument is the search unless it starts with `-` or
     // `@`; the argument normalizer attaches it with `=` before clap parses.
     #[arg(
         long = "list-models",
@@ -122,10 +122,10 @@ impl ChatFlags {
         }
     }
 
-    /// The chat setup the flags ask for, with Pi's argument diagnostics in
-    /// command-line order, as Pi reports them while it reads the arguments:
-    /// an unknown thinking level is a warning, and that occurrence is
-    /// ignored, and each `--use-theme` without a theme name is an error.
+    /// The chat setup the flags ask for, with the argument diagnostics in
+    /// command-line order, as the arguments are read: an unknown thinking
+    /// level is a warning, and that occurrence is ignored, and each
+    /// `--use-theme` without a theme name is an error.
     pub fn setup(&self) -> (ChatSetup, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
         let mut thinking = None;
@@ -141,7 +141,7 @@ impl ChatFlags {
             match flag {
                 Diagnosed::Thinking => match levels
                     .next()
-                    .map(|level| level.parse::<PiThinkingLevel>())
+                    .map(|level| level.parse::<ThinkingLevel>())
                 {
                     Some(Ok(level)) => thinking = Some(level),
                     Some(Err(error)) => diagnostics.push(Diagnostic::warning(error.to_string())),
@@ -281,11 +281,11 @@ mod tests {
         assert_eq!(flags.provider.as_deref(), Some("q"));
         let (setup, diagnostics) = parse(&["--thinking", "low", "--thinking", "max"]).setup();
         assert!(diagnostics.is_empty());
-        assert_eq!(setup.models.thinking, Some(PiThinkingLevel::Max));
+        assert_eq!(setup.models.thinking, Some(ThinkingLevel::Max));
     }
 
     #[test]
-    fn values_may_start_with_a_dash_as_pi_takes_the_next_argument() {
+    fn values_may_start_with_a_dash_as_the_next_argument_is_taken() {
         let flags = parse(&["--model", "-x", "--provider", "--print"]);
         assert_eq!(flags.model.as_deref(), Some("-x"));
         assert_eq!(flags.provider.as_deref(), Some("--print"));
@@ -302,7 +302,7 @@ mod tests {
             "High",
         ])
         .setup();
-        assert_eq!(setup.models.thinking, Some(PiThinkingLevel::High));
+        assert_eq!(setup.models.thinking, Some(ThinkingLevel::High));
         assert_eq!(
             diagnostics
                 .iter()
@@ -325,10 +325,7 @@ mod tests {
         let merged = top.clone().then(later);
         assert_eq!(merged.model.as_deref(), Some("b"));
         assert_eq!(merged.provider.as_deref(), Some("p"));
-        assert_eq!(
-            merged.setup().0.models.thinking,
-            Some(PiThinkingLevel::High)
-        );
+        assert_eq!(merged.setup().0.models.thinking, Some(ThinkingLevel::High));
         assert_eq!(top.clone().then(ChatFlags::default()), top);
         assert!(ChatFlags::default().is_empty() && !top.is_empty());
     }
@@ -490,7 +487,7 @@ mod tests {
         );
         let (setup, diagnostics) = parse(&["--thinking", "low", "--use-theme", "dark"]).setup();
         assert!(diagnostics.is_empty());
-        assert_eq!(setup.models.thinking, Some(PiThinkingLevel::Low));
+        assert_eq!(setup.models.thinking, Some(ThinkingLevel::Low));
     }
 
     #[test]

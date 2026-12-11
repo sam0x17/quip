@@ -215,8 +215,7 @@ mod linux {
              shift\ndone\nexec '{}' --exact engine::llama::tests::linux::router_fixture_child\n",
             runner.to_str().unwrap().replace('\'', "'\\''")
         );
-        fs::write(&config.executable, wrapper).unwrap();
-        fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_executable(&config.executable, &wrapper);
 
         LlamaEngine::launch(config, None, check_gpu).await.unwrap()
     }

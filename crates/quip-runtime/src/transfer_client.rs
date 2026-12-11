@@ -21,7 +21,7 @@ pub struct ExportedSession {
     pub sha256: String,
 }
 
-/// Pi names exports `<app>-session-<name>.html` in the current directory.
+/// Exports are named `<app>-session-<name>.html` in the current directory.
 /// Path separators and control characters never reach the file name.
 pub fn default_export_name(name: &str, format: SessionExportFormat) -> String {
     let safe: String = name
@@ -41,7 +41,7 @@ pub fn default_export_name(name: &str, format: SessionExportFormat) -> String {
     )
 }
 
-/// Pi's `normalizePath` for command arguments: `~` and `~/...` name the home
+/// The upstream `normalizePath` for command arguments: `~` and `~/...` name the home
 /// directory and a `file://` URL names its local path. Anything else,
 /// including a malformed URL, stays as written.
 pub fn normalize_path(input: &str) -> PathBuf {
@@ -133,7 +133,7 @@ pub async fn export_session(
     let directory = destination
         .parent()
         .ok_or_else(|| state("export destination has no parent directory"))?;
-    // Pi creates missing directories for a JSONL export but not for HTML.
+    // Missing directories are created for a JSONL export but not for HTML.
     if format == SessionExportFormat::Jsonl {
         fs::create_dir_all(directory)?;
     }
@@ -228,7 +228,7 @@ pub fn import_directory(explicit: Option<&Path>, recorded: Option<&str>) -> Resu
     Ok(directory)
 }
 
-/// Upload a Quip export or Pi v3 session, then create a chat bound to a new
+/// Upload a Quip export or version 3 session, then create a chat bound to a new
 /// environment snapshot captured from this process and a local directory.
 /// Nothing in the file runs. Importing the same bytes again returns the
 /// chat created the first time.
@@ -247,7 +247,7 @@ pub async fn import_session(
 }
 
 /// Whether a file records a working directory that does not exist here, as
-/// Pi asks before it imports such a session. A repeated import keeps its chat.
+/// the user is asked before such a session is imported. A repeated import keeps its chat.
 pub fn missing_import_directory(preview: &SessionImportPreview) -> Option<&str> {
     preview
         .cwd
@@ -257,7 +257,7 @@ pub fn missing_import_directory(preview: &SessionImportPreview) -> Option<&str> 
 
 /// Upload a file and have the daemon verify it. The staged file belongs to
 /// this connection until [`commit_import`] or the connection closes. A
-/// missing file is reported as Pi reports it: `File not found: PATH`.
+/// missing file is reported as `File not found: PATH`.
 pub async fn stage_import(client: &mut Client, source: &Path) -> Result<SessionImportPreview> {
     let mut file = match File::open(source) {
         Ok(file) => file,
@@ -351,7 +351,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_names_follow_pi_and_stay_in_one_directory() {
+    fn default_names_follow_the_app_name_and_stay_in_one_directory() {
         assert_eq!(
             default_export_name("2026-12-09_abc", SessionExportFormat::Html),
             "quip-session-2026-12-09_abc.html"
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_expand_like_pi() {
+    fn paths_expand_home_and_file_urls() {
         let home = std::env::home_dir().unwrap();
         assert_eq!(normalize_path("~"), home);
         assert_eq!(normalize_path("~/chat.html"), home.join("chat.html"));

@@ -6,7 +6,7 @@
 
 use crate::{
     app::dialog::{
-        CANCEL_KEY, CONFIRM_KEY, Columns, ListKey, SelectItem, SelectList, safe_line, truncate,
+        CANCEL_KEY, CONFIRM_KEY, Columns, ListKey, SelectItem, SelectList, joined_lines, truncate,
     },
     palette::role,
     theme::{Appearance, registry::SYSTEM, setting},
@@ -446,8 +446,8 @@ impl Menu {
         let value_width = width.saturating_sub(2 + label_width + 2 + 2);
         for (row, (label, _, value)) in AUTOMATIC_ROWS.iter().enumerate() {
             let value = match row {
-                0 => safe_line(&self.light),
-                1 => safe_line(&self.dark),
+                0 => joined_lines(&self.light),
+                1 => joined_lines(&self.dark),
                 _ => (*value).to_owned(),
             };
             let is_selected = row == selected;
@@ -534,7 +534,7 @@ fn ellipsis(text: &str, width: usize) -> String {
 /// A `SelectSubmenu` list over `items`, preselecting `current` when it is one of them.
 fn submenu(items: Vec<SelectItem>, current: &str) -> SelectList {
     let visible = items.len().min(VISIBLE_ITEMS);
-    let mut list = SelectList::new(items, visible).with_columns(Columns::SUBMENU);
+    let mut list = SelectList::new(items, visible).with_columns(Columns::SLASH);
     list.select_value(current);
     list
 }

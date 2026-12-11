@@ -4,6 +4,7 @@ pub mod extension;
 mod files;
 mod gate;
 mod git;
+pub mod launch_check;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod process;
@@ -13,6 +14,7 @@ mod shell_guard;
 mod spool;
 
 pub(crate) use common::*;
+pub use files::{real_path, write_target};
 pub(crate) use gate::encode_exec_gate;
 pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
 pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};

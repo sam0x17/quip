@@ -107,6 +107,7 @@ fn start_turn(store: &mut Store, scope: UserShellScope) -> Run {
             expected_revision: rev,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "hello"),
+            supersede: None,
         },
     )
 }
@@ -299,6 +300,7 @@ fn deferred_outcomes_survive_pause_recovery_and_a_partial_tool_group() {
             call_id: call.into(),
             name: "read".into(),
             arguments: serde_json::json!({}),
+            item: None,
         })
         .to_vec();
     append(&mut store, scope, &current, calls);

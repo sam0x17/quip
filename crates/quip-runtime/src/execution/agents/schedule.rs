@@ -102,6 +102,10 @@ impl Supervisor {
         if !self.engine_available() {
             return Ok(());
         }
+        // The turns it would start wait until the settings read again.
+        if self.settings_held() {
+            return Ok(());
+        }
         let mut after = None;
         loop {
             let page = self
@@ -128,8 +132,11 @@ impl Supervisor {
                     .registered(id)
                     .await
                     .map_err(runtime_error)?;
-                // A finished child only answers mail. When its worktree is
-                // gone it answers from its root's directory with mail tools.
+                // A finished child only answers mail. When its directory is
+                // gone it answers with mail tools from where its root runs:
+                // the root's override when it has one that exists, else the
+                // root's stored directory, and never from an override of its
+                // own.
                 let mut mail_only = false;
                 let mut prepared = match self.prepare_execution(session.clone()) {
                     Ok(prepared) => prepared,
@@ -144,7 +151,13 @@ impl Supervisor {
                             .await
                             .map_err(runtime_error)?;
                         let mut fallback = session.clone();
-                        fallback.cwd = root.cwd;
+                        fallback.cwd = match root.effective_cwd() {
+                            cwd if std::path::Path::new(cwd).is_dir() => cwd.to_owned(),
+                            _ => root.cwd,
+                        };
+                        if let Some(binding) = fallback.binding.as_mut() {
+                            binding.cwd_override = None;
+                        }
                         match self.prepare_execution(fallback) {
                             Ok(prepared) => {
                                 mail_only = true;
@@ -764,11 +777,12 @@ fn reply_text(blobs: &BlobStore, node: NodeId, message: &Message) -> FinalReply 
     let mut first = true;
     for block in &message.content {
         let (part, length) = match block {
-            ContentBlock::Text { text } => (text.clone(), text.len() as u64),
+            ContentBlock::Text { text, .. } => (text.clone(), text.len() as u64),
             ContentBlock::TextBlob {
                 source,
                 preview,
                 kind: TextBlobKind::Text,
+                ..
             } => {
                 let wanted = usize::try_from(source.byte_length)
                     .unwrap_or(usize::MAX)
@@ -1097,7 +1111,7 @@ fn message_text(message: &Message) -> String {
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             ContentBlock::TextBlob {
                 preview,
                 kind: TextBlobKind::Text,

@@ -2,15 +2,14 @@
 
 use crate::{
     RuntimePaths, SettingsError,
+    binding::InstallationName,
     service::{ServiceError, ServiceResult},
-    settings::filesystem::Directory,
-    state::InstallationName,
+    settings::filesystem::{Directory, Lock},
 };
 use quip_types::CommandId;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -23,12 +22,8 @@ const SOURCE_CHECK_TIME: &str = "source-update-checked.json";
 const CHECK_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
 /// Serializes source discovery and builds without holding the activation lock.
-pub struct SourceUpdateCheck(File);
-
-impl Drop for SourceUpdateCheck {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
-    }
+pub struct SourceUpdateCheck {
+    _lock: Lock,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,7 +83,7 @@ pub struct UpdateClaim<'a> {
     queue: &'a UpdateQueue,
     candidate: QueuedUpdate,
     before: Vec<u8>,
-    _lock: File,
+    _lock: Lock,
 }
 
 impl UpdateQueue {
@@ -131,7 +126,9 @@ impl UpdateQueue {
         automatic: bool,
         now: u64,
     ) -> Result<Option<SourceUpdateCheck>> {
-        let check = SourceUpdateCheck(self.try_lock(SOURCE_CHECK_LOCK)?);
+        let check = SourceUpdateCheck {
+            _lock: self.try_lock(SOURCE_CHECK_LOCK)?,
+        };
         if self.has_pending()? {
             return Ok(Some(check));
         }
@@ -257,11 +254,11 @@ impl UpdateQueue {
         }))
     }
 
-    fn lock(&self) -> Result<File> {
+    fn lock(&self) -> Result<Lock> {
         self.try_lock(LOCK)
     }
 
-    fn try_lock(&self, name: &str) -> Result<File> {
+    fn try_lock(&self, name: &str) -> Result<Lock> {
         self.config.try_lock(name).map_err(|error| match error {
             SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 UpdateQueueError::Busy
@@ -361,4 +358,40 @@ fn validate_digest(sha256: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
+
+    /// A process that another thread starts while an update is claimed holds
+    /// a copy of the queue lock's open file description until the process
+    /// execs. A duplicate descriptor stands in for that child's copy:
+    /// dropping the claim lets the next claim in anyway.
+    #[test]
+    fn a_dropped_claim_frees_the_queue_while_a_starting_process_shares_its_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        for path in [&paths.state, &paths.config] {
+            DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let queue = UpdateQueue::open(&paths).unwrap().unwrap();
+        let staged = |digest: &str| -> ServiceResult<PathBuf> {
+            Ok(queue
+                .config
+                .path()
+                .join("service/bin")
+                .join(digest)
+                .join("quip"))
+        };
+        queue.stage(None, &"a".repeat(64), staged).unwrap();
+        let claim = queue.claim(staged).unwrap().unwrap();
+        assert!(matches!(queue.claim(staged), Err(UpdateQueueError::Busy)));
+        let shared = claim._lock.file().try_clone().unwrap();
+        drop(claim);
+        assert!(queue.claim(staged).unwrap().is_some());
+        drop(shared);
+    }
 }

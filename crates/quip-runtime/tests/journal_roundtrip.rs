@@ -542,16 +542,19 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
     daemon.stop().await;
 }
 
-/// Protocol 4 added the chat model catalog and protocol 5 agent comms. A
-/// protocol 3 or 4 client is refused with a mismatch, even for a request
-/// every version knows, and a current client reads the catalog, which is
-/// empty without an inference backend.
+/// Protocol 4 added the chat model catalog, protocol 5 agent comms,
+/// protocol 6 the turn phase of a turn held for its settings, protocol 7
+/// environment bindings, protocol 8 per-chat MCP views, project trust and
+/// resource reloads, and protocol 9 the Claude and Codex effort choice and
+/// provider rechecks. A protocol 3 to 8 client is refused with a mismatch,
+/// even for a request every version knows, and a current client reads the
+/// catalog, which is empty without an inference backend.
 #[tokio::test]
-async fn protocol_5_serves_the_catalog_and_refuses_protocol_3_and_4_clients() {
-    assert_eq!(PROTOCOL_VERSION, 5);
+async fn protocol_9_serves_the_catalog_and_refuses_protocol_3_to_8_clients() {
+    assert_eq!(PROTOCOL_VERSION, 9);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
-    for version in [3, 4] {
+    for version in [3, 4, 5, 6, 7, 8] {
         for action in [ClientAction::Status, ClientAction::ListChatModels] {
             let request_id = CommandId::new();
             let response = bounded(client.exchange(ClientRequest {
@@ -568,7 +571,7 @@ async fn protocol_5_serves_the_catalog_and_refuses_protocol_3_and_4_clients() {
             assert_eq!(
                 error.message,
                 format!(
-                    "protocol {version} is unsupported; daemon uses 5; upgrade client/daemon together"
+                    "protocol {version} is unsupported; daemon uses 9; upgrade client/daemon together"
                 )
             );
         }
@@ -642,6 +645,9 @@ async fn requests_with_unknown_actions_are_answered_with_their_request_id() {
         assert_eq!(response.version, PROTOCOL_VERSION);
         let error = response.result.unwrap_err();
         assert_eq!(error.code, code, "{}", error.message);
+        // Clients tell this refusal from a check the daemon made after
+        // reading a request.
+        assert!(quip_runtime::refused_unread(&error), "{}", error.message);
         if code == ErrorCode::InvalidRequest {
             assert!(
                 error.message.contains("frobnicate_session"),
@@ -730,6 +736,200 @@ async fn client_rejects_incompatible_or_uncorrelated_replies() {
         assert!(matches!(error, RuntimeError::State(_)));
         bounded(responder).await.unwrap();
     }
+}
+
+/// A client from before the MCP controls fails at its first request, before
+/// it can bind a chat, instead of later on a reply it cannot read.
+#[tokio::test]
+async fn the_previous_protocol_is_refused_before_binding() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let stream = bounded(UnixStream::connect(fixture.paths.socket()))
+        .await
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    let previous = PROTOCOL_VERSION - 1;
+    for action in [
+        ClientAction::BindSession {
+            session_id: chat.id,
+        },
+        ClientAction::GetSessionResources {
+            session_id: chat.id,
+        },
+    ] {
+        let request_id = CommandId::new();
+        let mut bytes = serde_json::to_vec(&ClientRequest {
+            version: previous,
+            request_id,
+            action,
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        stream.get_mut().write_all(&bytes).await.unwrap();
+        let mut line = Vec::new();
+        bounded(stream.read_until(b'\n', &mut line)).await.unwrap();
+        let response: ServerResponse = serde_json::from_slice(&line).unwrap();
+        assert_eq!(response.request_id, request_id);
+        assert_eq!(response.version, PROTOCOL_VERSION);
+        let error = response.result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::VersionMismatch);
+        assert!(
+            error.message.contains(&format!(
+                "protocol {previous} is unsupported; daemon uses {PROTOCOL_VERSION}"
+            )),
+            "{}",
+            error.message
+        );
+    }
+    drop(stream);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_journal_only_daemon_lists_no_mcp_servers_and_says_why() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let before = last_event(&mut client).await;
+    let mcp =
+        |session_id, action| ClientAction::Mcp(Box::new(McpSessionRequest { session_id, action }));
+    let expected = McpSessionView {
+        session_id: chat.id,
+        settings_path: fixture
+            .paths
+            .config
+            .join("settings.toml")
+            .display()
+            .to_string(),
+        notices: Vec::new(),
+        restriction: Some(
+            "This daemon has no inference endpoint, so it runs no MCP servers.".into(),
+        ),
+        servers: Vec::new(),
+    };
+    for action in [
+        McpSessionAction::View {
+            connect: true,
+            keepalive: true,
+        },
+        McpSessionAction::Reconnect {
+            server: McpServerRef::Lightpanda,
+            expected_attempt: None,
+        },
+        McpSessionAction::Sync {
+            server: McpServerRef::Configured("notes".into()),
+        },
+    ] {
+        let ServerResult::McpSession(view) = ask(&mut client, mcp(chat.id, action)).await else {
+            panic!("expected an MCP view");
+        };
+        assert_eq!(*view, expected);
+    }
+    let error = bounded(client.request(mcp(
+        SessionId::new(),
+        McpSessionAction::View {
+            connect: false,
+            keepalive: false,
+        },
+    )))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::NotFound,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(last_event(&mut client).await, before);
+
+    // A deleted chat is refused as when binding it.
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: chat.id,
+        expected_revision: chat.metadata_revision,
+    });
+    assert!(session(&execute(&mut client, &archive).await).archived);
+    let error = bounded(client.request(mcp(
+        chat.id,
+        McpSessionAction::View {
+            connect: true,
+            keepalive: true,
+        },
+    )))
+    .await
+    .unwrap_err();
+    let RuntimeError::Remote(error) = error else {
+        panic!("expected a protocol error, got {error:?}");
+    };
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(
+        error.message,
+        format!(
+            "This chat was deleted. Restore it with quip session unarchive {}.",
+            chat.id
+        )
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// Until the daemon evaluates project trust, it refuses both trust requests,
+/// for a known chat or not, writes nothing and keeps serving the connection.
+#[tokio::test]
+async fn project_trust_requests_are_refused_until_the_daemon_evaluates_trust() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let before = last_event(&mut client).await;
+    let choice = |session_id, choice| {
+        ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
+            session_id,
+            choice,
+            root: chat.cwd.clone(),
+            expected_manifest_digest: format!("sha256:{}", "0".repeat(64)),
+        }))
+    };
+    for action in [
+        ClientAction::GetProjectTrust {
+            session_id: chat.id,
+        },
+        choice(chat.id, ProjectTrustChoice::Trust),
+        choice(chat.id, ProjectTrustChoice::Untrust),
+        ClientAction::GetProjectTrust {
+            session_id: SessionId::new(),
+        },
+    ] {
+        let error = bounded(client.request(action)).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RuntimeError::Remote(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message, .. }) if message == "project trust is not available in this daemon yet"
+            ),
+            "{error:?}"
+        );
+    }
+    let ServerResult::BoundSession { session, .. } = ask(
+        &mut client,
+        ClientAction::BindSession {
+            session_id: chat.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the bound chat");
+    };
+    assert_eq!(session.id, chat.id);
+    assert_eq!(last_event(&mut client).await, before);
+    assert!(!fixture.paths.state.join("trust").exists());
+    drop(client);
+    daemon.stop().await;
 }
 
 #[tokio::test]

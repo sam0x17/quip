@@ -23,6 +23,7 @@ fn preview(text_offset: u64, thinking_offset: u64, arguments_offset: u64) -> Tur
         truncated: text_offset + thinking_offset + arguments_offset != 0,
         text_offset,
         thinking_offset,
+        settings_keys: None,
     }
 }
 

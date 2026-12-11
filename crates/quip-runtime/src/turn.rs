@@ -1,7 +1,8 @@
 //! Turn preparation that clients without a terminal share: choosing the chat
-//! a turn runs in and giving it the process's model flags, freezing a prompt
-//! template's expansion against the branch revision it was read at,
-//! uploading large text and images, and reading stored text blobs back.
+//! a turn runs in, checking its stored directory and giving it the
+//! process's model flags, freezing a prompt template's expansion against the
+//! branch revision it was read at, uploading large text and images, and
+//! reading stored text blobs back.
 //!
 //! Print mode builds its turns here; the session RPC will too.
 
@@ -52,6 +53,17 @@ pub async fn request(client: &mut Client, action: ClientAction) -> Result<Server
 /// The flags write to the chat only after it is found. A chat that cannot be
 /// found is left as it was, and so is one a check refuses between the two
 /// steps.
+///
+/// That check is the one for a persistent chat's stored working directory, made
+/// here so that every client that selects a chat makes it before the flags
+/// change the chat's model or name. A chat whose stored directory is gone,
+/// with no directory override that exists, is refused with
+/// [`RuntimeError::MissingStoredDirectory`] for each client to word. One
+/// whose stored directory exists again has the override an earlier
+/// "Continue in" left cleared, with those of the agent chats that share it,
+/// because a chat runs in its stored directory whenever that exists. There is
+/// no stored directory for an in-memory chat, so an ephemeral chat is
+/// not checked.
 pub async fn select_session(
     client: &mut Client,
     paths: &RuntimePaths,
@@ -59,12 +71,24 @@ pub async fn select_session(
     setup: &PreparedSetup,
     first: bool,
 ) -> Result<(Session, bool)> {
-    let (session, ephemeral) = find_session(client, paths, selection).await?;
-    // A check that refuses the chat itself, as Pi refuses a chat whose
-    // stored working directory is gone, goes here: before the flags change
-    // the chat's model or name, and in the one place every client that
-    // selects a chat shares. It returns a typed error for each client to
-    // word as Pi does.
+    let (mut session, ephemeral) = find_session(client, paths, selection).await?;
+    if !ephemeral {
+        match directory(&session) {
+            Directory::Stored {
+                stale_override: false,
+            }
+            | Directory::Override(_) => {}
+            Directory::Stored {
+                stale_override: true,
+            } => session = clear_override(client, session).await?,
+            Directory::Missing => {
+                return Err(RuntimeError::MissingStoredDirectory {
+                    session_id: session.id,
+                    cwd: session.cwd,
+                });
+            }
+        }
+    }
     tokio::time::timeout(
         REQUEST_TIMEOUT,
         chat_setup::apply(client, session.id, setup, first),
@@ -151,6 +175,102 @@ pub async fn bind_session(client: &mut Client, session_id: SessionId) -> Result<
     }
 }
 
+/// Where a persistent chat runs. A chat runs in its stored directory, which is
+/// refused once it no longer exists. A chat that the
+/// terminal client continued in another directory runs in that override
+/// while the stored directory is missing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Directory<'a> {
+    /// The stored directory exists. `stale_override` says an override is
+    /// left from a time when it did not.
+    Stored { stale_override: bool },
+    /// The stored directory is missing and this override exists.
+    Override(&'a str),
+    /// Neither the stored directory nor an override exists.
+    Missing,
+}
+
+/// Where `session` runs, by an `existsSync` test of its stored directory.
+pub fn directory(session: &Session) -> Directory<'_> {
+    let cwd_override = session
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.as_deref());
+    if Path::new(&session.cwd).exists() {
+        return Directory::Stored {
+            stale_override: cwd_override.is_some(),
+        };
+    }
+    match cwd_override.filter(|cwd_override| Path::new(cwd_override).exists()) {
+        Some(cwd_override) => Directory::Override(cwd_override),
+        None => Directory::Missing,
+    }
+}
+
+/// Clears the directory override of `session` and of the agent chats that
+/// share it, and returns the chat as the daemon left it. When another client
+/// changed the chat first, the chat is read again and the override cleared
+/// once more if it is still set.
+async fn clear_override(client: &mut Client, session: Session) -> Result<Session> {
+    let mut expected_revision = session.metadata_revision;
+    let mut retried = false;
+    loop {
+        let command = CommandRequest::new(Command::SetSessionCwdOverride {
+            session_id: session.id,
+            expected_revision,
+            cwd: None,
+            descendants: true,
+        });
+        let action = ClientAction::SessionEnvironment(Box::new(command));
+        match tokio::time::timeout(REQUEST_TIMEOUT, client.request(action)).await {
+            Ok(Ok(ServerResult::Command(receipt))) => {
+                return match receipt.result {
+                    CommandResult::EnvironmentBound { session, .. } => Ok(session),
+                    _ => Err(state("daemon returned the wrong directory override result")),
+                };
+            }
+            Ok(Ok(_)) => {
+                return Err(state(
+                    "daemon returned the wrong directory override receipt",
+                ));
+            }
+            Ok(Err(RuntimeError::Remote(error)))
+                if error.code == ErrorCode::Conflict && !retried =>
+            {
+                retried = true;
+                let ServerResult::Session(current) = request(
+                    client,
+                    ClientAction::GetSession {
+                        session_id: session.id,
+                    },
+                )
+                .await?
+                else {
+                    return Err(state("daemon returned the wrong session response"));
+                };
+                match directory(&current) {
+                    Directory::Stored {
+                        stale_override: false,
+                    } => return Ok(current),
+                    Directory::Stored {
+                        stale_override: true,
+                    } => expected_revision = current.metadata_revision,
+                    // The stored directory went away meanwhile.
+                    Directory::Override(_) | Directory::Missing => {
+                        return Err(RuntimeError::Remote(error));
+                    }
+                }
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(state(
+                    "daemon request timed out while clearing the directory override",
+                ));
+            }
+        }
+    }
+}
+
 /// The name of the prompt template a slash command could expand: the word
 /// after a leading `/`, up to whitespace other than U+0085 or a U+FEFF.
 /// `None` when that word is empty or holds a `/` or a control character.
@@ -173,12 +293,18 @@ pub fn template_candidate(input: &str) -> Option<&str> {
 ///
 /// `template` is [`template_candidate`] or a client's narrower check, such as
 /// one that leaves the client's built-in commands alone.
+///
+/// A `/skill:` command whose skill the daemon found but could not read gives
+/// `report` the daemon's message. The command is then expanded as a template
+/// only, and sent as typed when no template has its name, also by a daemon
+/// from before the `templates_only` field, which answers the same error.
 pub async fn prepare_turn(
     client: &mut Client,
     session: &Session,
     run_id: RunId,
     prompt: UserPrompt,
     template: fn(&str) -> Option<&str>,
+    report: impl FnOnce(&str),
 ) -> Result<CommandRequest> {
     prompt.validate_limits()?;
     let ServerResult::Branch(branch) = request(
@@ -198,15 +324,28 @@ pub async fn prepare_turn(
         .template_input()
         .filter(|input| template(input).is_some())
     {
-        let ServerResult::ExpandedPrompt(expansion) = request(
-            client,
-            ClientAction::ExpandPromptTemplate {
-                session_id: session.id,
-                input: input.to_owned(),
+        let ask = |templates_only| ClientAction::ExpandPromptTemplate {
+            session_id: session.id,
+            input: input.to_owned(),
+            templates_only,
+        };
+        let response = request(client, ask(false)).await;
+        let response = match (skill_block::split_skill_command(input), response) {
+            (Some((name, _)), Err(error)) => match skill_load_error(name, &error) {
+                Some(message) => {
+                    report(message);
+                    match request(client, ask(true)).await {
+                        Err(error) if skill_load_error(name, &error).is_some() => {
+                            ServerResult::ExpandedPrompt(None)
+                        }
+                        response => response?,
+                    }
+                }
+                None => return Err(error),
             },
-        )
-        .await?
-        else {
+            (_, response) => response?,
+        };
+        let ServerResult::ExpandedPrompt(expansion) = response else {
             return Err(state("daemon returned the wrong prompt expansion response"));
         };
         if let Some(expanded) = &expansion {
@@ -233,6 +372,7 @@ pub async fn prepare_turn(
         expected_revision: branch.context_revision,
         user_node_id: NodeId::new(),
         message,
+        supersede: None,
     }))
 }
 
@@ -297,6 +437,20 @@ fn state(message: &str) -> RuntimeError {
     RuntimeError::State(message.into())
 }
 
+/// The daemon's message for a `/skill:` command whose skill `name` it found
+/// but could not read.
+fn skill_load_error<'a>(name: &str, error: &'a RuntimeError) -> Option<&'a str> {
+    match error {
+        RuntimeError::Remote(error)
+            if error.code == ErrorCode::InvalidRequest
+                && skill_block::is_skill_load_error(name, &error.message) =>
+        {
+            Some(&error.message)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::template_candidate;
@@ -312,7 +466,7 @@ mod tests {
             Some("review-λ")
         );
         assert_eq!(template_candidate("/Review-λ"), Some("Review-λ"));
-        // U+0085 is whitespace to Rust but not to Pi's template split, so it
+        // U+0085 is whitespace to Rust but not to the template split, so it
         // stays in the name, and a control character refuses the name.
         assert_eq!(template_candidate("/review\u{0085}main"), None);
     }

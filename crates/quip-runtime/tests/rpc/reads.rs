@@ -34,6 +34,7 @@ pub(crate) async fn chat_with_history(
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Say hello"),
+        supersede: None,
     });
     let ServerResult::Command(outcome) = ask(client, ClientAction::StartTurn(Box::new(turn))).await
     else {
@@ -448,11 +449,13 @@ async fn the_last_assistant_text_passes_over_a_reply_that_only_calls_tools() {
         content: vec![
             ContentBlock::Thinking {
                 text: "run it".into(),
+                seal: None,
             },
             ContentBlock::ToolCall {
                 call_id: "call-1".into(),
                 name: "bash".into(),
                 arguments: json!({"command": "x"}),
+                item: None,
             },
         ],
         tool_call_id: None,

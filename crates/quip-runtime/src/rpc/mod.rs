@@ -344,6 +344,13 @@ pub(crate) fn daemon_error(error: RuntimeError) -> RpcError {
             RpcErrorCode::DaemonUnavailable,
             format!("the quip daemon is unavailable: {error}"),
         ),
+        // The message names the offline rebind command.
+        RuntimeError::BindingMismatch(_) => {
+            RpcError::new(RpcErrorCode::DaemonUnavailable, error.to_string())
+        }
+        RuntimeError::MissingStoredDirectory { .. } => {
+            RpcError::new(RpcErrorCode::Conflict, error.to_string())
+        }
         RuntimeError::FrameTooLarge | RuntimeError::State(_) => {
             RpcError::new(RpcErrorCode::Internal, error.to_string())
         }

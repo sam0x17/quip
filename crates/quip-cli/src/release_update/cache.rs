@@ -108,9 +108,23 @@ impl Cache {
     }
 }
 
+/// An exclusive `flock` on one of the lock files, released when dropped.
+pub(super) struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Unlock before closing. While another thread starts a process
+        // (posix_spawn, or fork until exec), the child holds a reference to
+        // every open file description, close-on-exec ones included. Closing
+        // alone then leaves the lock held until the child's exec, tens of
+        // milliseconds on a loaded machine, and another Quip finds it busy.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Proof that this process holds `install.lock`, until it is dropped.
 pub(super) struct InstallLock {
-    _file: File,
+    _lock: Lock,
 }
 
 /// The release check's directory. It exists only once the state directory
@@ -160,8 +174,9 @@ impl Store {
     /// Read, change and replace the cache under its lock, so concurrent
     /// launches merge their changes. Returns the cache as written.
     pub(super) fn update(&self, change: impl FnOnce(&mut Cache)) -> io::Result<Cache> {
-        let lock = self.lock_file("check.lock")?;
-        lock.lock()?;
+        let file = self.lock_file("check.lock")?;
+        file.lock()?;
+        let _lock = Lock(file);
         let before = self.load();
         let mut cache = before.clone();
         change(&mut cache);
@@ -186,7 +201,7 @@ impl Store {
 
     /// Held for the whole background request; `None` while another process
     /// holds it.
-    pub(super) fn try_refresh_lock(&self) -> io::Result<Option<File>> {
+    pub(super) fn try_refresh_lock(&self) -> io::Result<Option<Lock>> {
         self.try_lock("refresh.lock")
     }
 
@@ -194,7 +209,7 @@ impl Store {
     pub(super) fn try_install_lock(&self) -> io::Result<Option<InstallLock>> {
         Ok(self
             .try_lock("install.lock")?
-            .map(|file| InstallLock { _file: file }))
+            .map(|lock| InstallLock { _lock: lock }))
     }
 
     /// A new, empty build directory. Holding the install lock means no build
@@ -216,10 +231,10 @@ impl Store {
         tempfile::Builder::new().prefix(BUILD).tempdir_in(directory)
     }
 
-    fn try_lock(&self, name: &str) -> io::Result<Option<File>> {
+    fn try_lock(&self, name: &str) -> io::Result<Option<Lock>> {
         let file = self.lock_file(name)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(Lock(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
         }
@@ -441,5 +456,23 @@ mod tests {
         drop((refresh, install));
         assert!(store.try_refresh_lock().unwrap().is_some());
         assert!(store.try_install_lock().unwrap().is_some());
+    }
+
+    /// A process that another thread starts while a lock is held shares its
+    /// open file description until the process execs. A duplicate descriptor
+    /// stands in for that child's copy: dropping the lock releases it anyway.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_starting_process_shares_its_file() {
+        let (_temp, store) = bound();
+        let refresh = store.try_refresh_lock().unwrap().unwrap();
+        let install = store.try_install_lock().unwrap().unwrap();
+        let shared = (
+            refresh.0.try_clone().unwrap(),
+            install._lock.0.try_clone().unwrap(),
+        );
+        drop((refresh, install));
+        assert!(store.try_refresh_lock().unwrap().is_some());
+        assert!(store.try_install_lock().unwrap().is_some());
+        drop(shared);
     }
 }

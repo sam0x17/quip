@@ -1,0 +1,9 @@
+{
+  "loggedIn": true,
+  "authMethod": "third_party",
+  "apiProvider": "anthropicAws",
+  "analyticsDisabled": true,
+  "projectsDirectory": "/home/u/.claude/projects",
+  "configDirectory": "/home/u/.claude",
+  "loginExpiresAt": null
+}

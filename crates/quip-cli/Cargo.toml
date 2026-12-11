@@ -14,10 +14,13 @@ readme = "../../README.md"
 include = [
     "src/**",
     "tests/**",
-    # Tests that read the repository's shared fixtures/ need the workspace;
-    # they run in CI, not from the package.
+    # Tests that read the repository's shared fixtures/, or share
+    # quip-models' fake providers, need the workspace; they run in CI, not
+    # from the package.
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
+    "!tests/print.rs",
+    "!tests/print/**",
     "!tests/resume_gates.rs",
     "!tests/session_transfer.rs",
     "!tests/skill_transfer.rs",
@@ -36,7 +39,10 @@ workspace = true
 quip-types.workspace = true
 quip-runtime = { workspace = true, features = ["client", "server"] }
 quip-tools = { workspace = true, features = ["native"] }
-quip-models.workspace = true
+quip-models = { workspace = true, features = ["mirror"] }
+# Installs ring as the process-default TLS provider. The mirror's BitTorrent
+# client also compiles aws-lc-rs, and with two providers rustls cannot pick one.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 quip-tui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -53,6 +59,8 @@ tempfile.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 
 [dev-dependencies]
+# The mirror's loopback fixtures, for the model download tests.
+quip-models = { workspace = true, features = ["mirror", "test-fixtures"] }
 quip-external-session.workspace = true
 quip-store.workspace = true
 rusqlite.workspace = true

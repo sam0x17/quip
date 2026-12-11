@@ -24,6 +24,7 @@ async fn turn(client: &mut Client, listener: &TcpListener, session: &Session, an
         expected_revision: branch.context_revision,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Tell me more."),
+        supersede: None,
     });
     let ServerResult::Command(_) = ask(client, ClientAction::StartTurn(Box::new(turn))).await
     else {

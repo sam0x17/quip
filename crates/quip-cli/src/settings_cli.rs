@@ -6,7 +6,8 @@ use quip_runtime::{
     lifecycle_status,
     settings::apply::{APPLY_CLASSES, activation, changes},
 };
-use quip_types::LifecycleStatus;
+use quip_tui::settings::PermissionsProblem;
+use quip_types::{AgentPermissions, LifecycleStatus};
 use std::{
     io::{IsTerminal, Write},
     path::PathBuf,
@@ -33,6 +34,15 @@ pub enum SettingsAction {
     Set(SetSetting),
     /// Report whether the running daemon has applied the saved settings.
     Apply,
+    /// Print the agent permissions, or set them: full, no-shell or read-only.
+    Permissions(SetPermissions),
+}
+
+#[derive(Args)]
+pub struct SetPermissions {
+    /// The preset to set. Without one, print the permissions in force.
+    #[arg(value_parser = ["full", "no-shell", "read-only"])]
+    preset: Option<String>,
 }
 
 #[derive(Args)]
@@ -174,6 +184,12 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             receipt(&paths, &current.settings, &updated).await?;
         }
         SettingsAction::Apply => apply(&paths, &store).await?,
+        SettingsAction::Permissions(options) => {
+            println!(
+                "{}",
+                permissions(&paths, &store, options.preset.as_deref())?
+            );
+        }
         SettingsAction::Edit(options) => {
             if !options.stdin
                 && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal())
@@ -209,7 +225,8 @@ async fn receipt(
 /// `changes` gives each changed key's class in this build, and `activation`
 /// when the slowest change applies, or `none`. A running daemon from before
 /// live settings reads `next_turn` settings only when it starts, so the
-/// receipt asks the daemon before it says `next_turn`.
+/// receipt asks the daemon before it says `next_turn`. `notes`, present only
+/// when it has any, says what a change needs before it can take effect.
 async fn receipt_json(
     paths: &RuntimePaths,
     before: &Settings,
@@ -224,11 +241,33 @@ async fn receipt_json(
     {
         activation = ApplyClass::DaemonStart.label();
     }
-    Ok(serde_json::json!({
+    let mut receipt = serde_json::json!({
         "desired_stamp": snapshot.stamp,
         "activation": activation,
         "changes": changes,
-    }))
+    });
+    let notes = receipt_notes(before, &snapshot.settings);
+    if !notes.is_empty() {
+        receipt["notes"] = notes.into();
+    }
+    Ok(receipt)
+}
+
+/// The daemon starts a browser only from `lightpanda_executable`, so the
+/// Lightpanda switch has no tools to turn on without one. `/settings`
+/// refuses to turn it on then; a receipt says so when a save turns it on,
+/// or removes the executable while it is on.
+const LIGHTPANDA_WITHOUT_EXECUTABLE: &str = "Lightpanda is on, but no lightpanda_executable is set, so the daemon offers no browser tools. Run quip setup, which installs Lightpanda while the switch is on, or set lightpanda_executable; either takes effect when the daemon next starts.";
+
+fn receipt_notes(before: &Settings, after: &Settings) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if after.lightpanda
+        && after.lightpanda_executable.is_none()
+        && (!before.lightpanda || before.lightpanda_executable.is_some())
+    {
+        notes.push(LIGHTPANDA_WITHOUT_EXECUTABLE);
+    }
+    notes
 }
 
 /// The running daemon's lifecycle status, or `None` when no daemon answers
@@ -309,13 +348,74 @@ async fn apply(paths: &RuntimePaths, store: &SettingsStore) -> Result<()> {
             "saved changes to {} take effect at the next daemon start; run `quip daemon restart` or restart the foreground daemon",
             paths.join(", ")
         ),
-        AppliedState::Overrides => "the daemon runs with command-line overrides; restart it without them to apply the saved settings".into(),
+        AppliedState::Overrides {
+            changes_applied: true,
+        } => "the daemon runs with command-line overrides of [execution], and every change saved since it started is in effect; restart it without the overrides to use the saved execution settings".into(),
+        AppliedState::Overrides {
+            changes_applied: false,
+        } => "the daemon runs with command-line overrides; restart it without them to apply the saved settings".into(),
         AppliedState::Invalid { error } => format!(
             "the daemon cannot read the saved settings and keeps its last valid ones: {error}"
         ),
         AppliedState::Pending | AppliedState::Unrecorded => "the daemon has not applied the saved settings; restart it to apply them".into(),
     };
     Err(CliExit::new(ExitCode::Blocked, message).into())
+}
+
+/// `quip settings permissions`: the line that reports the agent permissions
+/// in force, or that sets the preset `preset`. It writes only
+/// `[agents.permissions]`, as `/permissions` does, so it works while other
+/// settings keep a whole save from working.
+fn permissions(
+    paths: &RuntimePaths,
+    store: &SettingsStore,
+    preset: Option<&str>,
+) -> Result<String> {
+    let name = |permissions: AgentPermissions| match permissions.preset_name() {
+        Some(name) => name.to_owned(),
+        None => format!("custom ({})", permissions.summary()),
+    };
+    let Some(preset) = preset else {
+        let problem = match crate::settings_tui::saved_agent_permissions(paths) {
+            Ok(permissions) => return Ok(format!("Agent permissions: {}", name(permissions))),
+            Err(problem) => problem,
+        };
+        // Say that a preset still works only when the writer takes the file.
+        let message = match store.agent_permissions_refusal() {
+            Some(refusal) => format!("the agent permissions cannot be shown: {refusal}"),
+            None => format!(
+                "the agent permissions cannot be shown while settings.toml cannot be read whole{}; quip doctor shows where, and quip settings permissions <preset> still sets them",
+                problem
+                    .map(|problem| format!(" ({})", problem.reason()))
+                    .unwrap_or_default()
+            ),
+        };
+        return Err(CliExit::new(ExitCode::Blocked, message).into());
+    };
+    let permissions = AgentPermissions::preset(preset).ok_or_else(|| {
+        format!("unknown permission preset {preset:?}; use full, no-shell or read-only")
+    })?;
+    let written = store
+        .set_agent_permissions(permissions)
+        .map_err(|error| CliExit::new(ExitCode::Blocked, error.to_string()))?;
+    // The daemon holding, or a file it reads in part, decides whether the
+    // permissions apply as written; a client cannot see more than that.
+    let problem = written
+        .held
+        .map(PermissionsProblem::Held)
+        .or(written.unread.map(PermissionsProblem::Unread));
+    let mut notes = vec![match (&problem, written.changed) {
+        (_, false) => "They were already set.".to_owned(),
+        (None, true) => "They apply at the next tool call.".to_owned(),
+        (Some(problem), true) => problem.note(),
+    }];
+    if written.changed {
+        notes.push(permissions.change_notes(written.previous));
+    } else if let Some(problem) = &problem {
+        notes.push(problem.note());
+    }
+    notes.retain(|note| !note.is_empty());
+    Ok(format!("Agent permissions: {preset}. {}", notes.join(" ")))
 }
 
 fn write_json(value: serde_json::Value) -> Result<()> {
@@ -370,7 +470,28 @@ async fn edit_document(document: &str, editor: Option<String>) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    /// Writes an executable script through a child `sh`, so this process
+    /// never holds it open for writing. A descriptor opened here would be
+    /// copied into any process another test thread is starting at that
+    /// moment, and Linux refuses to execute a file that is open for writing
+    /// anywhere ("Text file busy").
+    fn write_executable(path: &std::path::Path, script: &str) {
+        use std::io::Write;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
 
     #[tokio::test]
     async fn a_prompt_receipt_waits_for_a_restart_with_a_daemon_from_before_live_settings() {
@@ -383,7 +504,9 @@ mod tests {
         settings.system_prompt = "Use the project style.".into();
         let prompt = store.update(&before.stamp, settings.clone()).unwrap();
         settings.agents.max_depth = 5u16.try_into().unwrap();
-        let agents = store.update(&prompt.stamp, settings).unwrap();
+        let agents = store.update(&prompt.stamp, settings.clone()).unwrap();
+        settings.agents.permissions.shell = false;
+        let permissions = store.update(&agents.stamp, settings).unwrap();
         // With no daemon, the next one reads the prompt when it starts.
         let receipt = receipt_json(&paths, &before.settings, &prompt)
             .await
@@ -418,11 +541,20 @@ mod tests {
             receipt["changes"],
             serde_json::json!([{"path": "system_prompt", "class": "next_turn"}])
         );
-        // Such a daemon already reads next_use settings on each use.
+        // Such a daemon already reads next_use settings on each use, and
+        // the agent permissions at each check.
         let receipt = receipt_json(&paths, &prompt.settings, &agents)
             .await
             .unwrap();
         assert_eq!(receipt["activation"], "next_use");
+        let receipt = receipt_json(&paths, &agents.settings, &permissions)
+            .await
+            .unwrap();
+        assert_eq!(receipt["activation"], "immediate");
+        assert_eq!(
+            receipt["changes"],
+            serde_json::json!([{"path": "agents.permissions.shell", "class": "immediate"}])
+        );
         stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), daemon)
             .await
@@ -431,15 +563,157 @@ mod tests {
             .unwrap();
     }
 
+    /// `quip settings permissions` prints the permissions in force and sets
+    /// a preset through the writer of `[agents.permissions]`, also while a
+    /// key this build does not know keeps a whole save from working.
+    #[test]
+    fn permissions_print_and_set_presets_while_other_settings_cannot_be_saved() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let line = |preset| permissions(&paths, &store, preset).unwrap();
+        let blocked = |preset| {
+            let error = permissions(&paths, &store, preset).unwrap_err();
+            let exit = error.downcast_ref::<CliExit>().unwrap();
+            assert_eq!(exit.code(), ExitCode::Blocked);
+            exit.to_string()
+        };
+        assert_eq!(line(None), "Agent permissions: full");
+        assert_eq!(
+            line(Some("full")),
+            "Agent permissions: full. They were already set."
+        );
+        let file = paths.config.join("settings.toml");
+        assert!(!file.exists(), "the defaults need no file");
+        assert_eq!(
+            line(Some("no-shell")),
+            "Agent permissions: no-shell. They apply at the next tool call. Commands already \
+             running are not stopped. Goals that change files need shell commands to verify them."
+        );
+        assert_eq!(line(None), "Agent permissions: no-shell");
+
+        let saved = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("future_switch = true\n{saved}")).unwrap();
+        assert!(matches!(
+            store.load(),
+            Err(SettingsError::UnknownSetting(_))
+        ));
+        assert_eq!(
+            blocked(None),
+            "the agent permissions cannot be shown while settings.toml cannot be read whole \
+             (future_switch is unknown); quip doctor shows where, and quip settings permissions \
+             <preset> still sets them"
+        );
+        // The daemon allows no more than the last file it read whole, which
+        // the writer cannot see, so every change names what to fix.
+        let waiting = "Until settings.toml is fixed (future_switch is unknown; quip doctor shows \
+                       where), Quip allows no more than the last valid file did.";
+        assert_eq!(
+            line(Some("read-only")),
+            format!(
+                "Agent permissions: read-only. {waiting} Commands already running are not stopped."
+            )
+        );
+        assert_eq!(
+            line(Some("full")),
+            format!("Agent permissions: full. {waiting}")
+        );
+        assert_eq!(
+            line(Some("full")),
+            format!("Agent permissions: full. They were already set. {waiting}")
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("future_switch = true\n"), "{text}");
+
+        std::fs::write(&file, saved.replace("browser = true", "browser = false")).unwrap();
+        assert_eq!(
+            line(None),
+            "Agent permissions: custom (no shell commands, no browser tools)"
+        );
+        // A file the writer refuses is named, without offering a preset.
+        for (text, message) in [
+            (
+                "schema_version = 1\n[agents\n",
+                "settings.toml has a syntax error; fix it first (quip doctor shows where).",
+            ),
+            (
+                "schema_version = 9\n",
+                "settings.toml was written by another Quip version; use that version to change it.",
+            ),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(blocked(Some("full")), message);
+            assert_eq!(
+                blocked(None),
+                format!("the agent permissions cannot be shown: {message}")
+            );
+        }
+    }
+
+    /// A daemon that last read the file whole under read-only lets a file it
+    /// reads only in part allow no more. Setting no-shell after full
+    /// narrows what the file held, but not what the daemon allows, so it
+    /// still says what keeps it waiting.
+    #[test]
+    fn permissions_name_the_problem_whatever_the_file_held_before() {
+        use quip_runtime::settings::AgentsRead;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        // The daemon's store, which reads the file before each check.
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let in_force = || match store.load_agents() {
+            AgentsRead::Ready { tables, .. } => tables.agents.permissions,
+            read => panic!("unexpected read {read:?}"),
+        };
+        let line = |preset| permissions(&paths, &store, Some(preset)).unwrap();
+        line("read-only");
+        assert_eq!(in_force(), AgentPermissions::RESEARCH);
+        let file = paths.config.join("settings.toml");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("future_switch = true\n{saved}")).unwrap();
+        let waiting = "Until settings.toml is fixed (future_switch is unknown; quip doctor shows \
+                       where), Quip allows no more than the last valid file did.";
+        assert_eq!(line("full"), format!("Agent permissions: full. {waiting}"));
+        assert_eq!(in_force(), AgentPermissions::RESEARCH);
+        assert_eq!(
+            line("no-shell"),
+            format!(
+                "Agent permissions: no-shell. {waiting} Commands already running are not \
+                 stopped. Goals that change files need shell commands to verify them."
+            )
+        );
+        assert_eq!(in_force(), AgentPermissions::RESEARCH);
+
+        // Another `[agents]` key the daemon cannot read holds agent work;
+        // the change is saved, and the line says what to fix.
+        let held = saved.replace("max_depth = 2", "max_depth = 0");
+        assert_ne!(held, saved);
+        std::fs::write(&file, held).unwrap();
+        assert!(matches!(store.load_agents(), AgentsRead::Held(_)));
+        assert_eq!(
+            line("full"),
+            "Agent permissions: full. Agent work waits until settings.toml is fixed \
+             (agents.max_depth is invalid; quip doctor shows where)."
+        );
+        let error = permissions(&paths, &store, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the agent permissions cannot be shown while settings.toml cannot be read whole \
+             (agents.max_depth is invalid); quip doctor shows where, and quip settings \
+             permissions <preset> still sets them"
+        );
+    }
+
     #[tokio::test]
     async fn editor_arguments_keep_spaced_paths_and_failed_exit_rejects_edits() {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory.path().join("fake editor");
-        std::fs::write(
+        write_executable(
             &executable,
             "#!/bin/sh\n[ \"$1\" = --sentinel ] || exit 3\n[ \"$#\" = 2 ] || exit 4\nprintf '# edited\\n' > \"$2\"\n",
-        ).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let command = format!(
             "{} --sentinel",
             shell_words::quote(executable.to_str().unwrap())
@@ -450,11 +724,10 @@ mod tests {
                 .unwrap(),
             "# edited\n"
         );
-        std::fs::write(
+        write_executable(
             &executable,
             "#!/bin/sh\nprintf '# partial\\n' > \"$2\"\nexit 7\n",
-        )
-        .unwrap();
+        );
         assert!(edit_document("# original\n", Some(command)).await.is_err());
     }
 }

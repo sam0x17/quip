@@ -119,6 +119,7 @@ pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
         created_at,
         updated_at: created_at,
         archived: false,
+        binding: None,
     }
 }
 
@@ -192,6 +193,7 @@ impl FakeDaemon {
                     return Err(ProtocolError {
                         code,
                         message: "refused by the fake daemon".into(),
+                        detail: None,
                     });
                 }
                 let Command::CreateSession { id, .. } = request.command else {
@@ -252,6 +254,7 @@ impl FakeDaemon {
                     return Err(ProtocolError {
                         code: ErrorCode::NotFound,
                         message: "no such blob here".into(),
+                        detail: None,
                     });
                 };
                 let start = (offset as usize).min(blob.len());
@@ -269,6 +272,7 @@ impl FakeDaemon {
                 Err(ProtocolError {
                     code: ErrorCode::VersionMismatch,
                     message: "another protocol".into(),
+                    detail: None,
                 })
             }
             ClientAction::WaitEvents {
@@ -374,17 +378,22 @@ impl FakeDaemon {
                         thinking: "off".into(),
                         context_tokens: 65_536,
                         automatic_compaction: true,
+                        context_policy: None,
                     },
                     context_limit: 65_536,
                     context_choices: Vec::new(),
                     context_reason: String::new(),
                     context_hint: String::new(),
                     default_thinking: None,
+                    providers: Vec::new(),
+                    switch_thinking: Default::default(),
+                    thinking_default: None,
                 }))
             }
             _ => Err(ProtocolError {
                 code: ErrorCode::NotFound,
                 message: "nothing here".into(),
+                detail: None,
             }),
         }
     }
@@ -410,6 +419,7 @@ impl FakeDaemon {
                             Some(ShellFault::Refuse(code, message)) => Err(ProtocolError {
                                 code,
                                 message: message.into(),
+                                detail: None,
                             }),
                             Some(ShellFault::Missing) => Ok(ServerResult::UserShell(None)),
                             // A client that hangs up while waiting for an

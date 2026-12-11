@@ -1,4 +1,4 @@
-//! OKLab and OKHSL conversions follow Pi's port of Björn Ottosson's
+//! OKLab and OKHSL conversions follow the upstream port of Björn Ottosson's
 //! color picker reference implementation.
 //!
 //! Copyright (c) 2021 Björn Ottosson
@@ -190,12 +190,12 @@ pub(super) fn from_hsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
     hsl_at(|| hue.to_radians().sin_cos(), saturation, lightness)
 }
 
-/// Pi's `okhslColor` for theme files: the hue wraps into 0-360 degrees and is
-/// converted exactly as Pi converts it, so the rounded channels match.
+/// The upstream `okhslColor` for theme files: the hue wraps into 0-360 degrees and is
+/// converted exactly as upstream converts it, so the rounded channels match.
 pub(crate) fn okhsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
     let hue = ((hue % 360.0) + 360.0) % 360.0;
     hsl_at(
-        || (2.0 * std::f64::consts::PI * hue / 360.0).sin_cos(),
+        || (std::f64::consts::TAU * hue / 360.0).sin_cos(),
         saturation,
         lightness,
     )
@@ -250,13 +250,16 @@ pub(super) fn from_lch(l: f64, chroma: f64, hue: f64) -> Rgb {
     lch_at(l, chroma, hue.to_radians().sin_cos())
 }
 
-/// Pi's `oklchColor` for theme files, with Pi's hue wrap and degree conversion.
+/// Half a turn in radians: `TAU / 2` is exact, so this equals the f64 half-turn constant.
+const HALF_TURN: f64 = std::f64::consts::TAU / 2.0;
+
+/// The upstream `oklchColor` for theme files, with its hue wrap and degree conversion.
 pub(crate) fn oklch(l: f64, chroma: f64, hue: f64) -> Rgb {
     let hue = ((hue % 360.0) + 360.0) % 360.0;
-    lch_at(l, chroma, (hue * std::f64::consts::PI / 180.0).sin_cos())
+    lch_at(l, chroma, (hue * HALF_TURN / 180.0).sin_cos())
 }
 
-/// OKLab lightness of an sRGB color, as Pi's `colorToOklch` reports it.
+/// OKLab lightness of an sRGB color, as the upstream `colorToOklch` reports it.
 pub(crate) fn lightness(rgb: Rgb) -> f64 {
     to_lab(rgb)[0]
 }

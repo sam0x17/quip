@@ -1,9 +1,12 @@
 # Development
 
 The workspace is an implementation in progress. These checks cover the Rust
-workspace and synthetic fixtures; passing them does not establish Pi feature
-parity, managed installation, or inference qualification. The
-[implementation plan](implementation-plan.md) defines those gates.
+workspace and synthetic fixtures; passing them does not establish feature
+parity with the reference agent, managed installation, or inference
+qualification. The [implementation plan](implementation-plan.md) defines those
+gates. The reference agent is Earendil's TypeScript coding agent, version
+1.8.0, whose terminal interface and v3 session format Quip follows. Code
+comments and file names, such as `UPSTREAM-LICENSE`, call it upstream.
 
 Use Rust 1.100.0 for development, as pinned in `rust-toolchain.toml`. The minimum
 supported Rust version (MSRV) is 1.89.0, and every crate uses edition 2024. Install
@@ -23,7 +26,21 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features --lock
 cargo +1.89.0 check --workspace --all-targets --all-features --locked
 cargo +1.89.0 test --workspace --all-targets --all-features --locked
 cargo +1.89.0 test --workspace --doc --all-features --locked
+python3 scripts/check-reference-name.py
 ```
+
+The last command keeps the reference agent's name out of the tree. It splits
+every tracked text file, and every tracked path, into words, camelCase parts
+included, and fails on the name in any case, alone or with an `s` for its
+plural or possessive. The only exceptions are exact
+literals, listed per file in the script with their reasons and the number of
+times each occurs, that Quip must read or write unchanged: the directories,
+variables and launch agent label of older installations, and the persisted or
+wire names that existing journals, export files and daemon clients still use.
+In Rust code such a literal may stand only in a constant defined on one line
+or in a serde rename. A literal that occurs more or fewer times than listed
+fails too, so a new use needs the allowlist changed and an exception goes when its
+need does.
 
 Keep `Cargo.lock` checked in. Dependency updates must pass on both compilers;
 raising the MSRV requires an explicit change to the workspace metadata, CI,
@@ -56,6 +73,23 @@ match the backend's rendered chat template. Without it, context sizing uses a
 conservative estimate. Tokenization can load model weights and shares inference
 admission with generation and compaction.
 
+The estimate charges messages `bytes + ceil(bytes / 8)` tokens, the most a
+byte-level tokenizer can produce. The system prompt and tool schemas are
+English prose and JSON, which Qwen's tokenizer encodes at 3.5 to 5 bytes a
+token, so they are charged two tokens per five bytes and one per ASCII digit.
+Measured with the Qwen4 tokenizer, Quip's prompt and native tools take about
+3,200 tokens, and the 13 Lightpanda browser tools about 4,000 more. The
+estimate charges about 4,700 and 6,300, half again as much; the byte bound
+charged 30,800 for both together, more than the 24,576-token compaction
+trigger of the shipped 32,768-token context. With a tokenizer, Quip counts the
+system prompt and tools exactly when a compaction needs them, when the
+estimate leaves no room or when it is above 32,768 tokens, and keeps the count
+for that prompt, tool set, model, reasoning setting and output limit, as the
+next sections describe. A turn whose system prompt and tools leave no room for
+a summary below the compaction trigger stops before calling the model. The
+message names the context that would hold them, the browser's share when its
+tools are loaded, and the tokenizer setting when the costs are estimates.
+
 Tokenizer routes accept only text. When images are in context, Quip counts the
 request with its image parts removed and adds an estimate for each image. Each
 image is charged the Qwen4 vision tokens for the width and height in its stored
@@ -64,9 +98,19 @@ is added to the text estimate. An external endpoint, saved or given with
 `--endpoint`, may not downscale like the oMLX server. It is charged the largest
 of the oMLX, unscaled processor, and llama.cpp counts: 11,752 tokens for a
 4000 x 3000 photo instead of oMLX's 3,074. An unreadable header costs the
-profile's largest image (16,386 tokens for an unmanaged endpoint). Unlike Pi,
-which resizes images to at most 2000 x 2000 pixels before sending them, Quip
+profile's largest image (16,386 tokens for an unmanaged endpoint). Quip
 sends stored images unchanged and leaves resizing to the server.
+`[images] auto_resize` is saved, but nothing reads it yet.
+
+With `[images] block_images = true`, a model request carries the text `Image reading is disabled.` in place of each image in
+user input and tool results. Consecutive copies in one message become one.
+The images are not read, so the image count and size limits do not
+apply to them, and the chat keeps them: turning the setting off sends them
+again. The daemon reads the setting before each model request, so a change
+also applies to the next request of a running turn. A turn's token estimates,
+its automatic compaction and `/compact` then charge each image's placeholder
+text instead of its vision tokens, so a manual compaction keeps as much of the
+recent tail as the next request can hold.
 
 Compaction charges each image to the message that carries it. Summarizing older
 turns therefore frees their images, and only images in retained messages count
@@ -78,6 +122,97 @@ the message still does not fit, the run blocks with an explanation instead of
 answering a summary of it. A request over a request size limit, such as 16
 images or 32 MiB of images, summarizes everything before its newest message or
 tool group, then retries once.
+
+The executor's compaction policy can carry the `[context]` settings: automatic
+compaction on or off, a reserve and a recent tail. A configured reserve stays
+between the output limit and a quarter of the window, so compaction never
+starts below three quarters of it, and a configured recent tail between one
+token and a sixteenth of the window. Both are applied again when a chat ceiling
+or the window a tokenizer reports lowers the window. When a configured reserve,
+larger than the automatic one, leaves no room below the trigger for the system
+prompt, the tool schemas and a summary, that request uses the automatic
+reserve, so it runs, compacts or fails as it would without the setting. A chat
+ceiling too small for the system prompt and tool schemas is judged the same
+way, and the larger ceiling it names is the smallest that holds them under the
+configured reserve. With automatic compaction off, a request over the trigger
+is sent as it is. A request that would need compaction to fit blocks
+instead: a token count or generation that reports the context over capacity, a
+request over a size limit that compaction would clear, or an estimate that
+leaves no room for the output. The run stops with "Context exceeds the model's
+capacity and auto-compaction is off. Run /compact, or turn on Automatic
+compaction under Context policy in /settings." Compaction keeps the newest
+message or tool group, so a request whose newest message exceeds a size limit
+on its own blocks with that limit instead, as it does after automatic
+compaction. `/compact` still works.
+
+These settings reach a Claude or Codex model's policy as well. There the
+trigger is the lowest of the provider CLI's own threshold, the window less the
+output reserve and the window less a configured reserve, so a setting can only
+make compaction earlier, never later. With automatic compaction off, such a
+chat sends a request over the trigger as it is and blocks one that would need
+compaction to fit, as above.
+
+The daemon reads `[context]` again whenever a turn starts, goal and child
+turns included, so a saved change applies from the next turn without a
+restart, and a running turn keeps the policy it started with. `/compact`
+reads it when it starts, so it keeps the saved recent tail and gives way to
+the automatic reserve as a turn does. The ceilings `/model` offers, the
+budget a Claude Code or Codex import is fitted to, and the footer's ` (auto)`
+follow the saved settings as well. The chat model state and
+`GetDisplayProfile` report the policy as `context_policy`: whether compaction
+is automatic, the trigger, and for the reserve and the recent tail the tokens
+in effect, the configured value, and `clamp` (`backend` or `system_prompt`)
+when the two differ. A chat's state gives these at the chat's ceiling and
+`GetDisplayProfile` at the daemon's. Both judge the reserve against the base
+and custom prompts and the tool schemas only, or against a count of them as
+the next paragraph describes, so project instructions or skills can still
+make one request fall back to the automatic reserve. The field is optional:
+clients from before it ignore it, and the protocol version does not change.
+
+The backend's tokenizer counts the system prompt and tool schemas, when the
+backend has one, before a turn's first request when their estimate is above
+32,768 tokens or leaves the chat's ceiling no room, and before a turn or
+`/compact` compacts with an estimate. A compaction fits its policy to the
+counted prompt and tools and the controller notes the checkpoint carries, so
+a configured reserve they crowd out gives way to the automatic one in a
+turn's compaction as in `/compact`. The count request holds the prompt and
+tools with a user message of one space, since some chat templates refuse a
+request without a user query, and runs under the turn's own admission; the
+message's few tokens are charged with the prompt. The daemon keeps the count in
+memory for its 32 most recently used prompts, keyed by the model, the request
+protocol, the reasoning setting, the output limit and a SHA-256 of the prompt as
+the model reads it and of the tool-schema JSON, so later requests and
+`/compact` with the same prompt and tools reuse it. A prompt below 32,768
+estimated tokens that fits keeps the estimate from its bytes, so its requests
+are unchanged. A count that fails keeps the estimate too, and the same prompt
+is not sent to the tokenizer again for a minute, so a backend that refuses it
+is not asked on every request. The count replaces the estimate wherever
+compaction uses the fixed costs: the ceiling check, the room left for history
+and the checkpoint. Every check uses one rule: the system prompt and tools must
+leave room below the trigger for an empty checkpoint message and one initial
+summary response, 4,252 tokens when the output limit allows a 4,096-token
+summary, so a compaction can always bring the context back below the trigger.
+A turn that fails it stops before calling the model with the message above.
+Before a turn or `/compact` compacts, the same check stops it with "The system
+prompt and tools take about N tokens (estimated), leaving no room for a summary
+below this chat's compaction trigger of M tokens. Shorten the custom prompt in
+/settings, raise the context ceiling in /model, or use a backend that counts
+tokens." A counted prompt says `(counted)` and leaves out the last suggestion.
+On the 32,768-token llama.cpp default, whose 1,024-token output limit makes
+the summary room 1,180 tokens, a chat whose system prompt and tools take more
+than 23,396 of the 24,576 tokens below the trigger, for example through
+project instructions or MCP tools, stops before its first request.
+With automatic compaction off, a request that would need compaction stops with
+this message instead of the auto-compaction one when compaction could not
+make room. The ceilings `/model` offers and the turn's ceiling check use the
+same rule, so every offered ceiling can compact. They, `context_policy` and
+the budget an import is fitted to use the newest count for the default model
+of a prompt built from the daemon's base and custom prompts, so a ceiling the
+estimate ruled out becomes a choice once a turn has counted. A chat whose
+project `SYSTEM.md` replaces the base text does not supply that count.
+`context_policy.fixed_tokens` gives the system prompt and tool tokens in use,
+and `fixed_counted` says whether the tokenizer counted them; both are
+optional. Counts last until the daemon stops.
 
 The CLI defaults to model `local-qwen4`, a 1,048,576-token context, and a
 32,768-token output ceiling. These are the existing Mac profile's settings.
@@ -174,78 +309,196 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload` |
-| `next_use` | `lightpanda`, `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call or the next mail decision |
-| `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
+| `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
-| `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
+| `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
-`{path, class}` for every changed key. The classes are this build's. A running
-daemon from before live settings reads `next_turn` settings only when it
-starts, so with such a daemon `activation` is `next_daemon_start` instead of
-`next_turn`. `settings show --json` prints the saved
+`{path, class}` for every changed key. Turning off the shell alone, for
+example, reads `"activation": "immediate"` with the change
+`{"path": "agents.permissions.shell", "class": "immediate"}`. A receipt also
+has `notes` when a change needs more before it takes effect: the daemon starts
+a browser only from `lightpanda_executable`, so turning `lightpanda` on, or
+removing the executable while it is on, gives no browser tools until one is
+set, which `quip setup` does while the switch is on. `/settings` refuses to
+turn it on without one. The classes are
+this build's. A running daemon from before live settings reads `next_turn`
+settings only when it starts, so with such a daemon `activation` is
+`next_daemon_start` instead of `next_turn`. `settings show --json` prints the saved
 settings, `applied_record` (the daemon's startup record), `apply_classes` (the
 table above) and `live`. `live` is `null` when no daemon answers within two
 seconds. Otherwise it holds `settings`, the daemon's two applied revisions, and
 `applied`, whose `state` is one of `started`, `applied_live`,
-`restart_required` (with `paths`), `overrides`, `invalid`, `pending` or
-`unrecorded`. `structural` is the revision the daemon started from. `hot` is
+`restart_required` (with `paths`), `overrides` (with `changes_applied`),
+`invalid`, `pending` or `unrecorded`. `structural` is the revision the daemon started from. `hot` is
 the newest valid saved revision whose other settings are in effect.
 `restart_pending` lists saved paths that differ from `structural` and need a
-restart. If the saved file becomes invalid or is removed, the daemon keeps its
-last valid settings and reports the error, which names keys but never values.
+restart: only `next_daemon_start` paths, so a permission or other live change
+saved since the daemon started never makes it look out of date. If the saved
+file becomes invalid or is removed, the daemon keeps its last valid
+`system_prompt` and `[skills]` and reports the error, which names keys but
+never values.
+`[agents]`, the `lightpanda` switch, `[mcp]` and `[extensions]` are read on
+their own. A removed file means their defaults: full access, the switch on,
+and no MCP servers or extensions. An invalid one follows
+[Problems in settings.toml](#problems-in-settingstoml).
 
 `settings apply` asks the running daemon to read the saved file and reports the
 same `applied` state. It exits 0 when the saved settings are in effect, 3 when
 a restart or a fix is needed (run `quip daemon restart`, or restart a
-foreground daemon), and 8 when no daemon answers. A saved file this build
+foreground daemon), and 8 when no daemon answers. A daemon run with
+command-line overrides of `[execution]` reports `overrides` and exits 3, since
+the saved execution settings apply only when it starts without them. It reads
+the rest of the file as any daemon does, and `changes_applied` says whether
+every change saved since it started, such as a permission change, is in
+effect. A saved file this build
 cannot read always needs a fix: the command exits 3 with the error, with or
 without a daemon, and `desired_stamp` is `null`. A daemon started without a
 settings file and without command-line overrides applies a file saved later
 as it does any other save. The command never restarts the daemon itself.
 
-In chat, `/settings` edits the system prompt and global skill discovery.
-Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
-mode also accepts clicks. Choose **Save and apply changes** to save the draft.
-A draft that changes only the prompt, skills, agents, Lightpanda, appearance or
-update checks is saved without restarting the daemon; new turns use a saved
-prompt and skills. A daemon from before live settings still restarts to apply a
-prompt or skill change. When a daemon is listening but cannot be inspected,
-for example because it does not answer within two seconds, a prompt or skill
-change is saved and the panel reports that its application is pending.
-**Appearance** (also available as `/appearance`) chooses the theme and sets the
-defaults for showing thinking blocks and expanding tool output. Ctrl-T and
-Ctrl-O toggle those views in the current client. Its read-only **Keybindings**
-row reads `defaults`: key handling does not read a keybinding file yet, and the
-row will name the file in use and how many issues it has once it does.
+In chat, `/settings` edits the system prompt and global skill discovery,
+including the Codex, Claude, User and Project skill sources described under
+Skills. Use the arrow keys to move and Space or Enter to toggle a checkbox.
+Fullscreen mode also accepts clicks. Choose **Save and apply changes** to save
+the draft.
+A draft that changes only the prompt, skills, context policy, default thinking
+level, goal recovery, agents, Lightpanda, appearance or update checks is saved
+without restarting the daemon; new turns use a saved prompt, skills, context
+policy and default level. A daemon from before live settings still restarts to
+apply a prompt or skill change. When a daemon is listening but cannot be
+inspected, for example because it does not answer within two seconds, a prompt
+or skill change is saved and the panel reports that its application is pending.
+A save of agent permissions says that they apply at the next tool call,
+including in running chats, or after a narrowing, that commands already running
+are not stopped. It keeps changes saved elsewhere since the panel opened, such
+as by a service activation that held the settings file meanwhile, unless they
+touch a setting the save changes; all of `[agents]` counts as one setting.
 
-**Theme** opens Pi's theme submenu: `system`, then **automatic**, then every
-other theme the terminal found, with the current one checked. Moving the
-highlight previews that theme across the terminal, and Esc or Ctrl-C goes back
-to the theme shown before. **automatic** opens Pi's automatic menu, which picks
-one theme for a light terminal and one for a dark one; each list previews the
-highlighted theme alone, **Apply** keeps the pair, and **Change mode** returns
-to a single theme, the one the pair shows now. These menus take Pi's keys: the
-arrows, which wrap around, Page Up, Page Down, Enter, Esc and Ctrl-C, Space in
-the automatic menu, and clicks and the mouse wheel in fullscreen; `j` and `k`
-do not move them. A chosen theme stays on screen while the panel is open and
-goes into the draft, and choosing `system` removes the setting. **Save and
-apply changes** applies it at once in this terminal; other terminals use it
-when they start. Discarding the draft returns to the theme shown before. While
-this terminal shows another theme than the file names, because
-`--use-theme` selects one for the run or the file was edited since the
-terminal started or last ran `/reload`, the row reads, for example,
-`Theme: dark (this run: light)`.
+A draft that also changes a `next_daemon_start` setting, such as the model,
+saves in two steps. Every `immediate`, `next_use` and `client` setting it
+changes comes first, in its own save: the agent permissions and the rest of
+`[agents]`, the Lightpanda switch, goal recovery, appearance and update checks,
+and the prompt, skills, context policy and default thinking level when the
+daemon reads them at each turn. They apply at once. The
+restart or service activation for the rest runs after them, so only what the
+daemon reads at startup waits for it. When a busy managed service, a running
+setup or a model download keeps the rest from applying, the panel stays open
+with the rest of the draft and says what applied, for example `Agent
+permissions applied. The model change was not applied because the daemon is
+busy. Retry Save and apply after the current work finishes.` **Discard changes
+and close** then discards only the rest.
+**Appearance** (also available as `/appearance`) sets the defaults for showing
+thinking blocks and expanding tool output, how compact the transcript is, and
+the theme.
+Thinking is hidden by default, as in Claude Code. Ctrl-T and Ctrl-O toggle
+those views in the current client. **Show thinking** saves at once, outside
+the draft, as "Terminal preferences" below describes, and Ctrl-T saves its
+choice the same way: only `appearance.hide_thinking` changes, the latest
+choice is saved last, and a failed Ctrl-T save is silent. Both save on one
+queue, so a Ctrl-T and a **Show thinking** change land in the order they were
+made, and **Save and apply changes** never writes the draft's copy. Without a
+settings file, Ctrl-T creates none, since a new file would hold every
+default; its choice holds for the current client. Ctrl-O is not saved.
+
+The **Transcript** row chooses a preset: `compact`, the default, turns every
+collapse switch on and hides thinking, and `full` turns every switch off and
+shows thinking. Enter moves between them; the row reads `custom` when the
+values match neither, and Enter there chooses `compact`. The switches change
+in the draft, and whether thinking shows saves at once, as **Show thinking**
+does. Five checkboxes set the switches one by one, each saved in
+`[appearance.collapse]`:
+
+```toml
+[appearance]
+hide_thinking = true
+
+[appearance.collapse]
+reads = true    # read, grep, find, ls, web_search, web_fetch, load_skill, agent_list, agent_result, agent_mail_read
+shell = true    # bash and shell, including commands that exit with a non-zero status
+changes = true  # edit and write
+other = true    # MCP, extension and any other tool
+mail = true     # agent mail, one row per message instead of a card
+```
+
+A switch that is on draws its kind's successful calls as one-line rows (see
+[Terminal controls](#terminal-controls)); one that is off draws each in its
+box. Settings apply in the terminal as soon as the panel saves them. The table
+is written only when a switch differs from its default.
+
+**Theme** opens the theme submenu, as in the reference agent: `system`, then
+**automatic**, then every other theme the terminal found, with the current one
+checked. Moving the highlight previews that theme across the terminal, and Esc
+or Ctrl-C goes back to the theme shown before. **automatic** opens the
+automatic menu, which picks one theme for a light terminal and one for a dark
+one; each list previews the highlighted theme alone, **Apply** keeps the pair,
+and **Change mode** returns to a single theme, the one the pair shows now.
+These menus take the reference agent's keys: the arrows, which wrap around,
+Page Up, Page Down, Enter, Esc and Ctrl-C, Space in the automatic menu, and
+clicks and the mouse wheel in fullscreen; `j` and `k` do not move them. A
+chosen theme stays on screen while the panel is open and goes into the draft,
+and choosing `system` removes the setting. **Save and apply changes** applies
+it at once in this terminal, also when the save applies only part of the draft
+and the theme is in that part; other terminals use it when they start.
+Discarding the draft returns to the theme shown before. While this terminal
+shows another theme than the file names, because `--use-theme` selects one for
+the run or the file was edited since the terminal started or last ran
+`/reload`, the row reads, for example, `Theme: dark (this run: light)`.
 Opening the panel keeps the theme shown rather than previewing the file's, so
-it never undoes `--use-theme` or applies a hand edit by itself. Saving a theme chosen in the submenu, even the saved one, applies it
-and ends `--use-theme`, as in Pi.
+it never undoes `--use-theme` or applies a hand edit by itself. Saving a theme
+chosen in the submenu, even the saved one, applies it and ends `--use-theme`,
+as in the reference agent. The read-only **Keybindings** row reads `defaults`:
+key handling does not read a keybinding file yet, and the row will name the
+file in use and how many issues it has once it does.
 
-With
-managed oMLX, it also selects the model, sets the RAM-limited instance count,
-and sets the idle unload interval in seconds. Use `0` to keep models loaded
-while the daemon runs. When you select a model whose weights are missing,
+The panel also lists the settings that new turns and goal recovery read.
+**Context policy** shows `automatic compaction` or `compaction off` and opens a
+page with the **Automatic compaction** and **Block images** checkboxes, which
+save at once as "Terminal preferences" below describes, and the **Reserve
+tokens** and **Recent tail tokens** budgets. A budget reads `auto (N)` when
+the daemon sizes it, the saved number otherwise, and `(clamped to N for this
+backend)` or `(clamped to N to fit the system prompt)` when the daemon uses
+less. Type a
+whole number from 1 to 16,777,216 or leave the field empty to restore
+automatic sizing. The page's first lines give the daemon's effective limit,
+where compaction starts and the counted or estimated tokens of the system
+prompt and tools, read from the running daemon when the panel opens; they
+describe the saved values, so a budget changed in the draft shows only its
+number until it is saved. **Default thinking** shows the chosen level, or
+`backend default (LEVEL)` with the backend's default level that the chat's
+model state reports, as `/thinking` marks it ` · default`; a draft that drops a
+saved default reads `backend default` until it is saved. It opens the list
+titled `Default thinking level for new chats`: Quip's levels with their
+descriptions, a level Quip's models do not offer when one is saved, such as an
+imported `medium`, and **Use backend default**, which removes
+`[thinking].default`. The draft's choice is marked `(current)`. Ctrl+S in
+`/thinking` sets the chat's level and opens this list with that level
+selected. **Thinking per
+model** reads `none` or `N configured` and opens the pages that set
+`[thinking.models]`, which save at once, as "Terminal preferences" below
+describes. **Resume goals after restart** is
+`[goals].resume_after_restart`. A save of context or thinking settings reports
+`Settings saved. New turns use them.` and reads the daemon's display profile
+again, so the footer's ` (auto)` follows at once; a save of only the goals
+setting reports `Settings saved. Goal recovery uses it at the next daemon
+start.`
+
+**Inference backend**, **MCP servers: N of M enabled** and **Extensions: N of
+M enabled** open read-only pages. The backend page gives the mode, the model,
+an external endpoint, the configured context and output tokens, the ceiling
+the daemon uses and why, and the system prompt's and tools' tokens; change the
+backend with `quip setup`. The MCP and extension pages list each entry as
+enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
+`quip settings edit`. **Terminal interface**, after **Appearance**, opens the
+`[ui]` rows that "Terminal preferences" below describes.
+
+With managed oMLX, `/settings` also selects the model, sets the RAM-limited
+instance count, and sets the idle unload interval in seconds. Use `0` to keep
+models loaded while the daemon runs. When you select a model whose weights are missing,
 choose **Save and apply changes** to download and verify it. The panel shows
 bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
 again resumes a partial download when the source still matches.
@@ -257,9 +510,14 @@ daemons apply saved `next_daemon_start` changes on restart. External inference u
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
 
-When the draft has no changes, the row above **Close** reads **Apply saved
-settings / reload resources**. It applies the saved settings and then reloads
-as `/reload` does, with the panel's message above the reload's own line.
+Until the setup transaction finishes, it keeps the settings documents from
+before and after the change in a private record, `service/setup.json` in the
+config directory. Rerun `quip setup` after an interruption to finish or undo
+the change. The record may be four times the settings document limit plus
+512 KiB, so it holds two documents of any allowed size. Builds before this one
+limit it to 512 KiB. They refuse a larger record with `service ownership check
+failed: service file exceeds its size limit` and change nothing, so recover an
+interrupted setup before rolling back to such a build.
 
 `quip doctor` checks local setup and prints the saved settings revision,
 the revision loaded by the daemon, whether later saves are in effect or which
@@ -269,6 +527,31 @@ the cached verification receipt for managed model files and the startup
 configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
+When the running daemon paused goals at startup because
+`goals.resume_after_restart` is false, a `goals` notice says how many. The
+count describes that startup, so the notice stays while the daemon runs, even
+after the goals have been resumed, and its hint covers only goals still paused.
+The `providers.claude.*` and `providers.codex.*` checks are described under
+[Provider commands](#provider-commands); they fail the doctor only when that
+provider's `enabled` is `"on"`.
+
+The doctor's `environment_snapshots` check reads every environment snapshot of a
+bound state directory in one pass, from the directory and the journal
+themselves, as `quip env list --offline` does but without pages, whether or not
+the daemon runs; the journal is opened read-only. It also loads the snapshot of
+each root chat, as a turn would, for six seconds at most, and says how many it
+left unread if time runs out. It gives a notice for each chat that cannot load
+its snapshot, because the file is gone, is not a private regular file of this
+user, or, for a root chat, is not a snapshot this build can read, with the `quip
+session refresh-env CHAT_ID` command that binds it again (ten at most, then a
+count), and a line with the number of snapshot files and how many of them no
+chat names and were last modified over an hour ago, the ones `quip env purge`
+deletes. The `mcp_credentials` check uses the snapshots of root chats that
+loaded, root chats being the ones that connect to MCP servers, and gives a
+notice for each enabled MCP server whose bearer token variable they do not set,
+with the number of chats, the IDs of the first five and `/env refresh` as the
+fix. Both name snapshots and chats by ID, and servers and variables by the names
+in the settings; neither shows a snapshot's variable names or values.
 
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The
@@ -291,63 +574,105 @@ their `quip daemon` counterparts. Stop and restart refuse while work is active.
 Use `--force` to record a pause and wait for owned work to wind down. Restart
 preserves those paused runs for explicit resume. `quip daemon rollback` restores
 the previous registration after stop, or removes it after a first install.
-The settings file keeps schema 1 while new tables are added to it, and a build
-refuses a file with a table it does not know. Before rolling back to a build
-without native extensions, remove every `[extensions.NAME]` table, even a
-disabled one, or that build's daemon will not start. Builds from this one on
-name the unknown table in the error. A settings document may be up to 8 MiB.
-Builds before the preference tables refuse a document over 256 KiB, and their
-daemon will not start, so shrink the file below that before rolling back to
-one.
+The settings file keeps schema 1 while new tables and keys are added to it,
+and a build refuses a file with a table or key it does not know. Before rolling
+back to a build without native extensions, remove every `[extensions.NAME]`
+table, even a disabled one, or that build's daemon will not start. Builds from
+this one on name the unknown table in the error. Likewise, before rolling back
+to a build without compact transcript rows, remove `[appearance.collapse]`;
+that build also shows thinking by default again. Before rolling back to a build
+without project trust, remove a `default_project_trust` line, which Quip writes
+only for `always` or `never`. Before rolling back to a build without the user
+and project skill roots, remove `user = false` and `project = false` from
+`[skills]`; Quip writes them only while a source is off. A settings document
+may be up to 8 MiB. Builds before the preference tables refuse a document over
+256 KiB, and their daemon will not start, so shrink the file below that before
+rolling back to one.
 
 Settings also accept the preference tables `[context]` (`auto_compaction`,
 `reserve_tokens`, `keep_recent_tokens`), `[thinking]` (`default` and a
 `[thinking.models]` map of model IDs to levels), `[goals]`
 (`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
-`autocomplete_max_visible`, with Pi's values) and `[images]` (`auto_resize`,
-`block_images`). They are validated and saved, but no behavior reads them yet;
-the features that use them will, and their apply class is `unused` until then. Defaults are never written. The same rollback
-limit applies: a build from before these tables refuses a file that contains
-one, even an empty one, and names it, so remove them before rolling back.
+`autocomplete_max_visible`, with the values listed under "Terminal
+preferences") and `[images]` (`auto_resize`,
+`block_images`). The daemon applies `[context]` at the next turn, as the
+compaction section above describes, and `[thinking]` at the next turn, as the
+chat model section below describes. It reads `[goals]` when it starts, as
+"Persistent goals" below describes, and `[images] block_images` before each
+model request, as the image section above describes. Chat terminals read
+`[ui]` when they start, and the **Terminal interface** page of `/settings`
+changes it at once, as "Terminal preferences" below describes.
+`images.auto_resize` is validated and saved, but no behavior reads it yet, and
+its apply class is `unused` until one does. Defaults are never written. The
+same rollback limit applies: a build from before these tables refuses a file
+that contains one, even an empty one, and names it, so remove them before
+rolling back. A build that has the tables but does not read `[ui]` accepts the
+table and ignores it, and reports its apply class as `unused`.
+`[thinking].default` takes any of seven levels, `off`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
+whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
+fields or invalid field types" and leaves the file unchanged, and its daemon
+will not start; set the default to `off`, `low`, `high` or `xhigh`, or remove
+it, before rolling back.
+A build from before goal recovery read `[goals]` accepts
+`resume_after_restart = false` without an error but ignores it, so its daemon
+resumes every running and waiting goal when it starts. Before rolling back to
+one, pause each goal that should stay stopped with `quip goal SESSION_ID pause`
+or `/goal pause` in its chat; `quip stop --force` pauses only the goals whose
+turns are running, not those waiting for a retry.
+A build from before image blocking read `[images]` likewise accepts
+`block_images = true` without an error but sends every image in a chat's
+context to the model. After rolling back to one, continue only chats whose
+images may reach the model, and attach no images that must not.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
 
-`theme` under `[appearance]` holds Pi's theme setting: a theme name such as
+`theme` under `[appearance]` holds the theme setting: a theme name such as
 `"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
-terminal and the second for a dark one. Leaving it out means Pi's generated
+terminal and the second for a dark one. Leaving it out means the generated
 `system` theme. Only its length is checked, at most 4096 bytes without NUL, so
 a misspelled or missing theme never makes the settings unreadable. The terminal
 applies the theme when it starts, before the first frame. For a pair it takes
 the light or dark name from the background color the terminal reports, else
 from `COLORFGBG`, else dark, and chooses again when the terminal's reply
-arrives. A name it cannot load falls back to `system` with Pi's notice:
+arrives. A name it cannot load falls back to `system` with the reference
+agent's notice:
 
 ```text
 Error: Failed to load theme "solarized": Theme not found: solarized
 Fell back to the system theme.
 ```
 
-The top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more Pi
-theme files or directories. Unlike Pi's `themes` setting, each entry is a plain
-path: Pi's glob entries (with `*` or `?`) and its `!pattern`, `+path` and
-`-path` overrides are not supported yet. Such an entry still loads and is kept
-as written, so a list copied from Pi never makes the settings unreadable. A
+The top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more
+theme files or directories in the reference agent's theme format. Unlike the
+reference agent's `themes` setting, each entry is a plain path: glob entries
+(with `*` or `?`) and `!pattern`, `+path` and `-path` overrides are not
+supported yet. Such an entry still loads and is kept as written, so a list
+copied from the reference agent never makes the settings unreadable. A
 relative entry starts at the config directory, not at the chat's working
 directory as `prompt_paths` does, and a leading `~` names the home directory.
 It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
 NUL. The terminal reads both keys when it starts and at `/reload`; when the
 settings cannot be read at `/reload`, it keeps the theme setting and the
-`theme_paths` it read last, as Pi keeps its last settings. A theme
-chosen in the settings panel and saved also applies at once in the terminal
-that saved it; a hand edit, or a change to `theme_paths`, takes effect at the
-next `/reload` or in the next terminal, even when the panel saves other
-settings in the meantime. Neither is
-written at its default, but a `theme_paths = []` written by hand stays in the
-file, and saving it reports no change. A build from before these keys refuses a
-file that contains either key, even `theme_paths = []`, so remove them before
+`theme_paths` it read last. A theme chosen in the settings panel and saved
+also applies at once in the terminal that saved it; a hand edit, or a change
+to `theme_paths`, takes effect at the next `/reload` or in the next terminal,
+even when the panel saves other settings in the meantime. Theme names and
+paths are drawn without their control characters. Neither key is written at
+its default, but a `theme_paths = []` written by hand stays in the file, and
+saving it reports no change. A build from before these keys refuses a file
+that contains either key, even `theme_paths = []`, so remove them before
 rolling back to one. [Theme files](#theme-files) describes where the terminal
 looks for themes and how it reports problems with them.
+
+A chat that uses a global `SYSTEM.md` keeps its text in a separate system
+prompt section on each branch. A build without `SYSTEM.md` support sends that
+section after the built-in instructions instead of in their place, so the chat
+gets both. To avoid that, remove `SYSTEM.md` and, before rolling back, run a
+turn on every branch that used it, in forked chats too. Removing the section
+from one branch leaves it on the others, so a branch that has not run since
+the file was removed still sends both prompts on the older build.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.
@@ -394,6 +719,341 @@ interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
 
+### Move a state or config directory
+
+The first daemon on a state directory records the canonical state and config
+directories in its `binding.json`. A daemon started on other directories
+refuses and prints the command that changes the binding:
+
+```sh
+quip --state-dir NEW_STATE --config-dir CONFIG daemon rebind --offline
+```
+
+`quip doctor`, print mode, a terminal chat that finds no daemon, and the
+service commands print the same command. A command that needs the daemon and
+finds none there still exits 8. Rebind runs only while no daemon owns
+the state directory. When one does, the refusal names the command that stops
+it: `quip stop` with the directories the service runs on, the `launchctl` or
+`systemctl` command for a service whose state directory moved (Quip's service
+commands cannot reach it), or Ctrl-C for a daemon started with
+`quip daemon run`. On a terminal it asks for confirmation; elsewhere pass
+`--yes`. It prints a JSON report of the previous and new directories, or
+`{"rebound": false}` when the binding already names them. The binding file
+stays at version 1 and records the previous pair in `rebound_from`, which
+older builds ignore.
+
+Rebind refuses when the change would strand something, and says what to do.
+It names every refusal at once, except that a step which removes or sets aside
+a service comes only once nothing else stands in the way, so no service is
+removed for a rebind that cannot happen. A refused or declined rebind creates
+nothing; a new config directory is created only once the change is confirmed.
+
+- The new config directory has no `settings.toml`, but the previous one has.
+  Move or copy the config directory, or pass `--allow-empty-config`. Rebind
+  never copies config content.
+- The user service registered for the previous binding is still installed.
+  Quip's service commands cannot reach it once the binding changes, so the
+  refusal prints the `launchctl` or `systemctl` commands that remove it.
+  `--remove-stale-service` removes it instead: it checks that the file is a
+  registration Quip wrote for that binding, with the binding's service ID as
+  its label and its program in the previous or new config's `service/bin`,
+  then unloads it (`launchctl bootout`, or `systemctl --user disable --now`
+  followed by `daemon-reload`) and deletes it. A file it cannot verify is
+  refused with the printed commands. Run `quip daemon install` after
+  rebinding.
+- The new config's `service` directory was installed for another binding.
+  Rename it aside, then run `quip daemon install` after rebinding. When the
+  previous binding installed it, `--remove-stale-service` renames it to
+  `service.rebound-<milliseconds>`, which keeps its executables for a manual
+  rollback. When that binding is still in use, as for the original of a copy,
+  its service runs from the directory, so rebind to a config directory of
+  your own instead; the refusal prints the commands.
+- Chats work under the previous state directory, such as agents in its
+  worktrees. Finish or cancel running ones from the old location. Finished and
+  deleted ones would keep pointing there. `--rewrite-worktrees` moves them,
+  and their agents' worktree assignments, to the same places in the new state
+  directory after a journal backup; then run the
+  `git -C CHECKOUT worktree repair DIR` commands that the report lists, so
+  each repository finds its moved worktree. Each runs in the directory of the
+  chat the worktree was created from, which works whether Git linked the
+  worktree by absolute paths or, with `worktree.useRelativePaths`, by
+  relative ones. Without the flag, move the state directory back to keep
+  using them. A copy whose chats work in the original's directories cannot become a
+  separate installation, with or without the flag, because Git registers each
+  worktree at one place.
+- The previous state directory still exists and is bound to itself, so the new
+  one is a copy. `--independent-copy` makes the copy a separate installation.
+  It shares the repositories' agent worktree registrations and branch names
+  with the original, which keeps its service. When both keep one config
+  directory, only one of them can install the user service there.
+
+On a terminal, the confirmation lists what these flags will remove or move.
+They act only after it, and before the binding is written: the service first,
+then the chats. A failure leaves the previous binding in place and names the
+repairs already made and the commands they leave; rerun the command to
+finish, then run those. The report's `next_steps` lists the `git worktree
+repair` commands for the agent worktrees under a moved state directory and,
+once the previous binding's service is gone, `quip daemon install` and
+`quip start` with the new directories. A rerun after an interrupted rebind
+lists them again: the journal names the moved worktrees, and the previous
+binding's service directory, left in its config or set aside in the new one,
+shows that its service was removed. A service removed by hand counts too.
+
+A rebind interrupted before its final rename leaves the previous binding in
+place, and the next rebind removes its temporary file.
+
+A rebind that moves chats gives each one a `SessionDirectoryChanged` event
+in the journal. Clients from before environment bindings cannot read that
+event, so a page of journal events that holds one, such as `quip events`
+returns, fails for them. Environment bindings therefore use local protocol 7,
+and such a client gets a version mismatch instead. Protocol 7 also carries the
+session environment request, the snapshot purge and listing requests and the
+typed details of a refusal. A client reads a detail kind it does not know as
+unknown and still shows the message.
+Update every `quip` that talks to the daemon, and run `quip restart`, before
+rebinding with `--rewrite-worktrees`.
+
+### Agent permissions
+
+Agents have full access by default: file reads and writes, shell commands,
+sub-agents and, once Lightpanda is set up (below), the browser. Narrow it
+with `/permissions` in chat, `quip settings permissions`, under **Agent
+permissions and coordination** in `/settings`, or in `[agents.permissions]`
+in `~/.quip/settings.toml`. A change needs no restart
+and applies to running chats, goals and sub-agents, including sub-agents
+started while the settings were narrower (below). Quip checks the
+permissions when each tool call starts and again before each model
+request, so the model's next request lists only the tools they allow. That
+includes a request that was already waiting for an inference slot, a
+compaction or a token count when you saved. When a change made while the
+request waited for its slot allows the browser, MCP servers or extensions, or
+you enable or edit an MCP server, an extension or Lightpanda during that wait,
+the request gives up its place in the queue while Quip loads their tools, then
+queues again. A change that leaves nothing new to load, such as full access
+with no MCP server or extension enabled, or switching off Lightpanda or the
+last enabled MCP server or extension, keeps its place; the request drops the
+tools the change took away. Disabling one MCP server or extension while
+another stays enabled counts as an edit. Their tools reach the next request
+when the change comes during a compaction or a token count. A tool that has
+already started is not stopped. A `/settings` save that also changes the
+model or another setting read only at startup writes the permissions first, so
+they apply at once while the rest waits for a restart or a busy service.
+
+#### Changing the permissions
+
+`/permissions` opens a selector laid out as the `/thinking` selector is, with
+three presets: `full` (the default), `no-shell` (files, the browser and
+sub-agents, without shell commands) and `read-only` (reading files, the
+browser and sub-agents). Each row says what it leaves out, MCP and extension
+tools included, since they need full access. Saved permissions that match no
+preset get a first `custom` row, which Enter leaves as it is. Type to filter
+the rows, Enter to choose one and Esc to close. `/permissions full`, `no-shell`
+or `read-only` sets a preset without the selector, also while the terminal
+waits for the daemon to answer another command. The status line then says
+`Agent permissions: full`, as it does for a new thinking level. After a narrowing it
+adds `Commands already running are not stopped.`, and after `no-shell` also
+`Goals that change files need shell commands to verify them.` `quip settings
+permissions` prints the saved preset, or `custom (...)` for another value,
+and `quip settings permissions no-shell` sets one and prints the same notes.
+While the file cannot be read whole, the first prints what is wrong in it and
+says whether a preset can still be set.
+
+Both write `[agents.permissions]` and the revision on their own and leave the
+rest of `settings.toml` as it is, comments and keys this Quip does not know
+included, so they work while a whole save in `/settings` or `quip settings
+set` refuses the file. They refuse a file with a syntax error (`settings.toml
+has a syntax error; fix it first (quip doctor shows where).`) or one another
+Quip version wrote. A hand edit saved during the write is kept and the write
+tried again on it, up to three times. Without a file, `full` writes nothing
+and another preset writes the defaults with it. The file is then read as the
+daemon reads it. While it cannot be read whole, every change says `Until
+settings.toml is fixed (<keys>; quip doctor shows where), Quip allows no more
+than the last valid file did.` (below), since the terminal cannot see that
+file: even a change that narrows what the file held can still wait. While
+another `[agents]` setting keeps the daemon from reading them at all, it says
+`Agent work waits until settings.toml is fixed (<keys>; quip doctor shows
+where).` instead.
+
+Opening a root chat while the permissions are narrower than full access shows
+one warning line, such as `Warning: Agent permissions are restricted (no
+shell commands). Use /permissions to change them.` A file that keeps them
+from applying as it says shows the note above in its place. The line goes
+once the permissions are full again, set in this terminal or elsewhere.
+Under full access nothing changes on screen. Your own `!` and `!!` commands
+run whatever the agent permissions allow: you are the one running
+them. `/permissions` is a built-in command, so it runs in place of a prompt
+template or extension command with that name; rename one to keep it.
+
+#### Sub-agents
+
+A sub-agent's stored permissions are its cap: the most its parent let it
+have. What it can use is that cap within the current settings, worked out at
+each check. A model that starts a sub-agent without `permissions` gives it its
+own cap, which a research workspace narrows to read-only; this is what keeps
+sub-agents in step with the settings. Asking for permissions is a deliberate
+restriction, except where it only repeats what the settings already take
+away: a model under read-only settings that passes its own permissions gives
+the sub-agent its full cap, so the sub-agent widens with the settings. Only a
+research workspace keeps a sub-agent read-only under read-only settings. A
+request may name only what it restricts, such as `{"shell": false}`, and each
+field it leaves out keeps the parent's, within the workspace. A request wider
+than the current settings is accepted and stored as asked; the settings limit
+the sub-agent until you widen them. One wider than the parent's cap or the
+workspace is refused, and nothing starts. A settings change never widens a
+cap, so when a request takes away more than the settings already do, the
+spawn result says that this stays in force when the settings widen. The spawn
+result and `agent_list` add `effective_permissions` while the settings hold a
+sub-agent below its cap. A spawn result that a restart recovers is the
+receipt alone; under full settings the two read the same. `/agents list`
+shows what each sub-agent can use now, read from the settings when it lists,
+and marks one the settings hold back `(limited by settings)`. A sub-agent with
+full access shows nothing more, and while the settings file cannot be read
+whole the list shows each cap. A sub-agent in the shared directory whose cap
+allows file writes counts as writing there even while the settings deny
+writes, so a widening during its turn cannot start a second writer. `quip
+agent spawn --permissions` takes the same partial JSON. Sub-agents an older
+Quip started keep the narrower permissions it stored; start them again to
+follow the settings.
+
+#### Refused calls
+
+Quip checks the permissions before each call starts. A call they refuse at
+that check settles without starting, so it never needs reconciliation, even
+after a crash. A narrowing in the moment between that check and the start
+refuses the call as it starts instead, as do the checks that MCP servers,
+extensions, the browser, sub-agent spawns and Git worktree changes make as
+they run; a crash in that moment can leave such a call to reconcile. The model
+reads what was refused and why: the agent permissions in settings, with where
+you turn the tool back on; the limits a parent gave a sub-agent; or a research
+workspace. When more than one applies, it names the one a settings change
+cannot lift: the workspace, then the parent's limits. It names everything that
+one excludes, so `bash` under read-only settings names shell commands and file
+writes. While part of `settings.toml` cannot be read, a refusal by the
+settings also says that a change allowing more waits until the file is fixed.
+MCP and extension tools need full permissions. Redirecting a sub-agent with
+`agent_send` can restart one that finished, so it needs sub-agents to be
+allowed, as `agent_follow_up` does; other messages are unaffected. The call's
+result records the refused capability and its source under
+`permission_denied`, also for a refusal made as the call runs.
+
+#### Quip's settings and state
+
+A model whose permissions are narrower than full access cannot use `write` or
+`edit` on files in Quip's settings directory (`~/.quip`) or state directory
+(`~/.local/share/quip`), or in the directories `--config-dir` and `--state-dir`
+chose, or on the Lightpanda program `lightpanda_executable` names, which the
+daemon starts with its own rights for the browser tools. Quip compares the
+directories and the program by their identity on disk, not by path, so this
+holds however the path names them: through a symlink, a `~` path or `..`, in
+another case on a case-insensitive volume, or by another name macOS gives
+them, such as `/System/Volumes/Data/...`. It also holds for a file the call
+would create, before the directory exists. A change to `settings.toml`
+applies at the next check, so a restricted model could otherwise widen its
+own permissions. The model reads `Quip's settings, state and browser cannot be
+changed by the agent while its permissions are restricted. Ask the user.` The
+call settles without starting and names no permission. A sub-agent still
+writes the Git worktree it works in, which Quip keeps in the state directory.
+The check matters only without shell commands; a model that may run commands
+can change any file you can. It is not a sandbox either: a model that may
+write files can still replace a program that Quip or you run later, such as an
+MCP server's or an extension's, a Git hook or a shell startup file. Under full
+access nothing is checked. You change the settings in `/settings` or an editor
+as usual.
+
+#### What the model is told
+
+While the permissions are narrower than full access, the system prompt tells
+the model what they allow, what restricts the rest (a research workspace, its
+parent's limits or the settings) and that you can change the settings at any
+time. A chat that may start sub-agents also learns that they get its
+permissions, and that a research workspace, which may be the default, leaves
+them no file writes or shell commands. Under full access it says nothing, so a chat's requests stay as they
+were. After a change, the model's next request says what changed in one line,
+such as `[Quip] Agent permissions changed. Now allowed: file writes, shell
+commands.` Mid-turn the line ends the last tool result, so no user message
+enters the turn and the model's replayed reasoning stays in its requests; at
+the start of a turn it follows your message as a hidden note. A final answer
+the model wrote while you changed them still ends its turn, so a child's result,
+`quip -p` and `/copy` keep that answer, and the next turn carries the note. A
+turn paused, or interrupted by a restart, before its next request was sent
+still sends the line when it resumes, once.
+
+Each turn reloads the skills its chat loaded whose files changed. A turn whose
+permissions allow no file reads offers no `load_skill` and reads no skill file:
+it keeps the loaded skills as they are, except one that skill discovery no
+longer finds, such as one deleted or listed in `disabled_skills`, which it
+drops as any turn does. The next turn that may read files reloads them.
+
+#### Problems in settings.toml
+
+Quip reads the agent permissions, the `lightpanda` switch, `[mcp]` and
+`[extensions]` each from their own part of `settings.toml`. A key or table this
+build does not know, such as one a newer Quip saved or a misspelled
+`[agents.permission]`, never widens the permissions: the rest of the file
+applies only as far as the last file Quip read whole allowed, or before one,
+the settings the daemon started with. A narrowing in it applies at once; a
+widening waits until the file is fixed. Running chats keep their tools, and the
+terminal shows `Working. settings.toml (<keys>): wider permissions wait until
+it is fixed.` An `[mcp]` or `[extensions]` table that cannot be read leaves the
+servers and extensions last read in force, so no tool is added or removed
+until it is fixed; their status names the key. A file saved by a newer Quip,
+with a higher `schema_version`, keeps the permissions in force until the daemon
+restarts. `quip doctor` reports each of these. No file means the defaults, full
+access, whether it was missing at startup or removed later. A file that an
+editor renames away and writes again within a second changes nothing.
+
+A file Quip cannot read, because of a syntax error or an invalid `[agents]` or
+`[agents.permissions]` table, neither narrows nor widens the permissions.
+Running turns wait before their next model request or tool call, without an
+inference slot, and the terminal shows `Waiting for settings.toml (<keys>).
+quip doctor shows the problem.` That turn phase needs local protocol 6, so
+run `quip restart` after updating. A pause still ends the wait, including a
+pause at the turn's boundary from its parent's `agent_interrupt` or a paused
+ancestor. No goal attempt or sub-agent turn starts. A goal stays running and
+is not charged for the wait, and `/goal status` gives the reason. Within a
+second of the fix, the work goes on with the same tools, plus any server,
+extension or Lightpanda the fix enabled. Browsers, MCP servers and extensions
+that are already open stay open. These messages name keys or a
+line number, never a value.
+
+#### Goals that need a permission
+
+A goal whose work needs something the settings turned off waits for it
+instead of using up its attempts. While the settings keep something from a
+goal attempt, its system prompt asks the model to end its message with a
+`quip-goal` block that names what the work needs by key, such as
+`{"revision":1,"needs":["shell"]}`; the keys are `file_read`, `file_write`,
+`shell`, `browser`, `spawn` and `full_access`. The goal then blocks on that
+permission without counting the attempt. It also blocks when the model
+changed files it cannot verify without shell commands, when a call the
+settings refused was all the attempt did, and when the attempt would
+otherwise be its third in a row without progress while file or shell access
+is off, so a model that never names what it needs blocks on the file and
+shell access the settings keep from it. Browser tools and sub-agents turned
+off by choice do not count for that third attempt. `/goal status` then shows
+`Needs shell commands. Turn them on with /permissions or in /settings, under
+Agent permissions and coordination, and the goal resumes by itself.` or `No
+progress while shell commands and file writes are off. ...`, and the footer
+shows `goal blocked: needs shell commands`. The message names the switches that are off:
+shell commands also need file writes, so with the shell switch on and file
+writes off it says `Needs file writes for shell commands.` Only what a
+settings change can give back counts: a key that names something the chat
+already has, or that only a parent's limits or a research workspace keep from
+a sub-agent, is ignored, and their refusals, like a refusal of browser tools
+on a daemon without Lightpanda, count as attempts without progress as before.
+
+Turn the permission on and the goal resumes by itself, within about half a
+second, with no `/goal resume`. Quip watches the settings file while a goal
+waits for a permission, so a change from `/settings`, the CLI or an editor all
+count, and a change made while the daemon was stopped resumes the goal when it
+starts. Removing `settings.toml` brings back full access a second after it is
+gone, and the goal resumes then. A change made while the attempt was still
+running starts the next one at once. A paused goal stays paused after the
+change; `/goal resume` runs it, together with any of its work that the change
+allows, and reopening a cancelled goal does the same. `/goal resume` also
+retries a goal that waits for a permission as it is, once.
+Goals that stopped on `NoProgress` before this Quip still need `/goal resume`.
+
 ### Lightpanda browser tools
 
 Set `lightpanda_executable` at the top level of `~/.quip/settings.toml` to the
@@ -408,6 +1068,15 @@ ongoing work. At idle expiration, or when the daemon stops, Quip closes the
 browser and removes its temporary profile. Set `lightpanda_idle_timeout_seconds`
 to change the default of 60 seconds. A request already dispatched when you
 disable Lightpanda can finish within its original deadline.
+
+A chat's MCP view (below) lists Lightpanda after the configured servers. A
+view that connects checks the daemon's tool catalog in the background and
+starts no browser for the chat. Reconnecting Lightpanda closes the chat's
+browser and checks the catalog again. A failed check stays until a reconnect,
+applying the saved flag or a successful check clears it. When the settings
+name an executable but the daemon started without one, the row asks you to
+restart the daemon. A daemon that started with an executable keeps the row
+until it restarts, also after the settings stop naming one.
 
 ### Configured MCP servers
 
@@ -435,13 +1104,126 @@ auth = { kind = "file", path = "/absolute/path/to/private-bearer-token" }
 HTTP bearer credentials can come from a private file or a variable in the
 chat's captured environment. Use HTTPS or a loopback address when sending
 bearer credentials. Each enabled server gets its own connection per root chat.
+A turn opens it when it collects tool definitions, unless a client connected it
+for the chat already. The terminal connects a chat's enabled servers in the
+background when it opens the chat, and keeps them open while the chat stays
+open in it. Requests to different servers in the
+same chat do not wait for each other, so a slow tool call holds up only its own
+server. A connection stays open while a turn runs in its chat or a client keeps
+the chat open. Without either, it closes after 60 idle seconds, or as soon as
+its server has exited. It also closes when its settings change or it is disabled, or when
+the daemon stops.
+When a chat's snapshot does not set the variable, the server is not connected
+for that chat and its tools are not offered; nothing falls back to the daemon's
+own environment. The server's last error then names the variable, as in
+`MCP server catalog: CATALOG_TOKEN is not set in this chat's environment
+snapshot. Run /env refresh from a terminal that sets it.`, and `quip doctor`
+counts the chats whose snapshot lacks it.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
 approve a server and `quip mcp status notes` to inspect its connections and last
-error. `quip mcp disable notes` applies at the next dispatch check. A request
-already admitted can finish within its deadline.
+error. A failed connection stays the last error while a turn runs in the chat
+or a client keeps the chat open, also when it failed before connecting, for
+example for a missing credential or at the connection limit, and for 60
+seconds after that. A later successful connection, a change to the server's
+settings, a reconnect or applying the saved enabled flag clears it. A
+connection whose server has exited stops counting as connected. Enabling a
+server needs no new turn: running chats offer its tools from their next model
+request. `quip mcp disable notes` applies at the next dispatch check and closes
+the server's connections within seconds, also during a turn. A request already
+admitted can finish within its deadline. Both commands change only the server's
+`enabled` key, keep the file's comments and write nothing when the key already
+has the value. When another client saved the file between the read and the
+write, they read it again and write once more; a second conflict fails. The
+terminal's settings host saves the same flag in the same way for the `/mcp`
+manager's Enable and Disable. For
+Lightpanda it saves the top-level `lightpanda` flag. On is the default, which
+the file omits, so enabling Lightpanda removes the `lightpanda = false` line
+and moves the line's comments to the end of the file, as a `/settings` save
+does. Enabling Lightpanda is refused while the file names no
+`lightpanda_executable`, as in `/settings`, also when the daemon still lists
+Lightpanda because it started with one: the executable applies only at the next
+daemon start.
 
-The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
+The global settings file controls which MCP servers a root chat can use. Generic
+servers can run commands or modify files, so MCP tools, like extension tools,
+need full [agent permissions](#agent-permissions), and a sub-agent has no
+connection to them. A permission change reaches running chats at their next
+tool call and model request: after a narrowing the next MCP call is refused and
+the next request drops the servers' tools, and full access offers them again
+from the next request, through the same connection while it is open. A
+narrowing does not close a connection: like any other, it closes once it has
+gone unused for 60 seconds.
+Lightpanda has its own browser permission. Project manifest review is planned
+separately.
+
+The local protocol has a per-chat MCP request, which the `/mcp` manager sends.
+Each answer is the chat's view after the request:
+every configured server with its state (disabled, starting, connecting,
+connected, disconnected, failed with its error, or unavailable with the
+reason), its command line, or its URL without userinfo and with each query
+value shown as `…`, a connect attempt number that only the chat's own connects
+advance, and the tools it offers under the names its server gave. A view can
+connect the chat's enabled servers. Such a connect runs in the background for
+up to 30 seconds and holds no lock a turn waits on: a turn waits at most 3
+seconds for it, once, and otherwise leaves the server out of its model requests
+until it finishes. A view never retries a server whose connection failed.
+Reconnect closes the chat's session and connects again; a retried Reconnect
+that names an earlier attempt does nothing. When a newer connect starts before
+an older one ends, only the newer one decides the server's state, and the older
+one closes what it opened. Applying the saved enabled flag connects an enabled
+server, or closes a disabled one at once, after which its advertised tools are
+refused. A view can also mark the chat's sessions used, which keeps them open
+and their failures recorded; when a server announced that its tools changed, it
+lists them again under the same attempt number. Child chats, and root chats
+without full agent permissions, see every server as unavailable with the
+reason; widened permissions apply at the next view. A stopping daemon answers
+only views that connect nothing. A daemon refuses every request from a client
+of another protocol version except lifecycle requests, so run `quip restart`
+after updating. A daemon started without an inference endpoint answers with an
+empty view that says it runs no MCP servers. Both refuse an unknown chat, and a
+deleted chat as binding it does. A connection must bind an ephemeral chat
+before sending it this request, as for other commands, and an ephemeral chat's
+failures show without their text.
+
+The same protocol has a request that reloads one chat's resources, for
+`/reload`. The daemon restarts the chat's MCP connections, unless a turn runs
+in the chat, and then reads the chat's inventory again, as the startup listing
+shows it, on one of its resource workers, so a slow skill tree holds up
+neither the daemon's other requests nor the chat's other connections. The
+answer carries the inventory and what happened to the connections: restarted,
+after which the chat's next connecting view or turn starts a new server
+process; not restarted, with `MCP servers were not restarted because a turn is
+running. Run /reload again after it finishes.`; or unavailable, for a child
+chat and for every chat of a daemon started without an inference endpoint,
+which still answers with the inventory. A restart also stops a connect that a
+view started and that still runs, and closes the server it started, so no
+connection still connecting outlives the reload. Lightpanda is not restarted;
+Reconnect in `/mcp` checks it again. A reload never changes a running turn.
+Unknown and deleted chats are refused as for the MCP request, an ephemeral
+chat must be bound first, and a stopping daemon refuses the request. The
+terminal's `/reload` sends it, and restarts the chat's extensions with the
+extension listing's own request.
+
+The same protocol has requests to read the project trust of a chat's folder and
+to save a trust choice, for the MCP servers and extensions a project folder
+defines. They answer with the folder's decision and each resource's state
+against it, and a choice names the folder and the resources the user
+reviewed, so that it never lands on a folder the user did not see. Until the
+daemon can start project resources, it refuses both with `project trust is not
+available in this daemon yet`, keeps the connection open and writes nothing.
+A client learns from that refusal, not from the protocol version, whether its
+daemon serves project trust.
+`quip mcp status` and `quip extension status` print rows from the global
+settings file as before.
+
+The settings file accepts a fallback for a folder that no decision covers:
+`default_project_trust = "ask"`, the default, which the file leaves out,
+`"always"` or `"never"`. Saved decisions will be kept in
+`<state>/trust/projects.json`, a private file outside the journal, so chat
+exports and imports never carry them; the legacy harness's `trust.json` and
+`defaultProjectTrust` are not imported. The daemon reads neither yet, so
+project MCP servers and extensions still never start.
 
 ### Native extensions
 
@@ -471,12 +1253,14 @@ Each root chat gets its own process for each enabled extension. Quip starts it
 the first time the chat needs it: when a turn collects tool definitions, or
 when the terminal lists or runs the chat's commands. The process runs in the
 chat's working directory with the chat's captured environment and `PWD`, in its
-own process group. It stops after 60 idle seconds without an active turn, when
-its definition changes or is disabled, or when the daemon stops. A process that
-exits is replaced on the next request. Each process handles one request at a
-time. While a command runs, the chat's model requests still offer that
-extension's tools from its last handshake, and other extensions are not
-delayed; a call to the busy extension waits for the command to finish.
+own process group. It stops after 60 idle seconds without an active turn,
+within seconds when its definition changes or is disabled, also during a turn,
+or when the daemon stops. A process that exits is replaced on the next request.
+Each process handles one request at a time. While a command runs, the chat's
+model requests still offer that extension's tools from its last handshake, and
+other extensions are not delayed; a call to the busy extension waits for the
+command to finish. An extension enabled while a chat's turn runs is offered
+from that turn's next model request.
 
 Extension tools appear to the model as `ext__<extension>__<tool>`. Like MCP
 tools, they require full agent permissions and are not available to child
@@ -485,17 +1269,27 @@ the process, or gets a malformed reply after dispatch is recorded as
 `outcome_unknown`, and the turn blocks for reconciliation instead of retrying.
 Disabling an extension refuses later calls, including calls to tools already
 advertised to a running turn. Extension commands also need full agent
-permissions, as `!` shell commands need shell access. With narrower permissions
-the terminal reports `extensions require full agent permissions in settings`.
+permissions. With narrower permissions the terminal reports `extensions
+require full agent permissions in settings`. The terminal lists the commands
+again, without `/reload`, after `/permissions` or a `/settings` save changes
+the permissions, and within a second when another terminal, `quip settings
+permissions` or an editor changes them, also while the chat is idle; the
+status line keeps naming the change, and ctrl+o lists any issues. A command
+typed before its listing arrives keeps its draft, and the status line says
+`Agent permissions changed; listing extension commands again. Try /hello
+again in a moment.`
 
 In the terminal, extension commands appear in the `/` menu after built-in
-commands and prompt templates, tagged `[u]` like Pi's user-scope extension
-commands. A command whose name matches a built-in is skipped with Pi's warning.
-The first extension diagnostic appears in the status line, and ctrl+o lists
+commands and prompt templates, tagged `[u]` as user-scope extension
+commands. A command whose name matches a built-in, Quip's own such as
+`/permissions` included, is skipped with the warning `Extension command
+'/NAME' conflicts with built-in interactive command. Skipping in
+autocomplete.`
+The first extension diagnostic appears in the status line, and the startup listing shows
 them all under `[Extension issues]`. When names collide, an extension command
-runs instead of a prompt template, as in Pi. When two extensions declare the
+runs instead of a prompt template. When two extensions declare the
 same command, Quip keeps the one whose extension name sorts first and reports
-the other; Pi offers both as `/name:1` and `/name:2`. Output appears in the
+the other. Output appears in the
 transcript as a notice and failures as error lines. A panel appears as a card
 titled with the extension name. Commands and panels are shown only to you; they
 do not enter the model's context.
@@ -527,7 +1321,23 @@ On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
 daemon. It installs Lightpanda when enabled. `quip setup --model qwen4-standard`
 chooses that model for activation. A rerun uses the saved model and verifies
 existing files. If the default model directory is absent, setup looks for the
-same pinned model in qwen-pi and can reuse it from its original location.
+same pinned model in the legacy harness and can reuse it from its original
+location.
+
+After the local engine steps, setup lists the external models it found, as
+a chat started in the current directory would find them under `auto`: for
+example "Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings
+env) via llm-gateway.example.com" or "Codex: can't be used (codex.chatgpt)",
+with the full reason for a configuration Quip can't use. When Quip finds no
+credential it can use, setup asks `claude auth status --json` or `codex
+login status`, as `quip provider check` does, so a claude.ai or ChatGPT
+login is named rather than reported as no credential. In a terminal it asks "Show Claude models in Quip? [Y/n]" and the
+same for Codex. Yes turns `off` into `auto` and keeps `auto` or `on`; no
+turns `auto` or `on` into `off`; any other answer changes nothing. Setup
+never asks for a credential and prints labels only. Without a terminal it
+asks nothing, keeps `[providers]` as saved, and for each provider that is off
+prints the `quip settings set providers.<name>.enabled auto` command that
+shows it. Both providers ship `off` until their live gates pass.
 
 To reduce unified memory use, run `quip settings edit` and set
 `qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
@@ -575,27 +1385,383 @@ saves an override for the selected model under `[model_storage.locations]`.
 
 The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
-saved directory. Downloading stages the files for future activation.
+saved directory. Downloading stages the files for future activation. When
+Hugging Face is unreachable or refuses the download, it can continue from the
+Pirate Face BitTorrent swarm after a privacy notice; see
+[Model downloads and the Pirate Face fallback](#model-downloads-and-the-pirate-face-fallback).
 
-### Import qwen-pi settings
+### Download retries and transport failures
 
-`quip setup --import-qwen-pi --review-import` inventories legacy settings, chats,
+Every verified download retries failures that are likely to clear: model
+files, the Lightpanda binary and Linux backend files alike.
+
+| Failure | Retry |
+| --- | --- |
+| DNS lookup failed | Once, after 2 s, to confirm it. |
+| Connection failed, timed out or cut during the transfer | Up to three attempts in all, 1 s and then 4 s apart. |
+| HTTP 500, 502, 503 or 504 | Up to three attempts in all, 1 s and then 4 s apart. |
+| HTTP 403 from a host the pinned URL redirected to (a CDN) | Once, at once, from the pinned URL, because the CDN's signed URL may have expired. |
+| Anything else: a TLS handshake failure, 401, 404, 410, 429, 451, a length or SHA-256 mismatch, an unsafe destination, a busy cache | None. |
+
+When the server gave a strong validator (an ETag that is not weak), a retry
+resumes from the bytes already verified with a ranged request, and progress
+counts each byte once. Without one, the retry starts the file again from its
+first byte, so those bytes are transferred and counted again. A cancelled
+download stops at once, also during the wait. Tests use `RetryPolicy::none()`
+or zero delays.
+
+A transport failure names its cause, with the host and the attempt count
+after the file name, for example
+`artifact model.safetensors: artifact download transport failed: DNS lookup failed (huggingface.co, 2 attempts)`.
+The causes are "DNS lookup failed", "connection failed", "TLS handshake
+failed", "timed out", "connection was cut during the transfer" and "request
+failed". The TLS cause is found inside the I/O error that rustls wraps.
+
+`DownloadError::fallback_reason` marks the failures after which a mirror may
+be tried: an unreachable host (DNS, connection, TLS, timeout or a cut
+transfer), HTTP 401, 403 and 451, and any 5xx status, each after its retries.
+Its text completes a sentence that starts with the server's name:
+
+- "could not be reached (DNS lookup for huggingface.co failed twice)";
+- "could not be reached (connection to huggingface.co failed)", and the same
+  for a "TLS handshake with";
+- "did not answer in time (huggingface.co)";
+- "cut the connection during a transfer (huggingface.co)";
+- "refused anonymous access (HTTP 401: sign-in required, or the repository is
+  no longer public)";
+- "refused access to this model (HTTP 403 from cdn-lfs.hf.co, also after a
+  fresh request)", or "(HTTP 403)" from the pinned host;
+- "blocks this model for legal reasons (HTTP 451)";
+- "failed with HTTP 503 three times".
+
+Where the text says how often a failure happened, it counts only the requests
+that failed the same way as the last one. After a timeout and then two DNS
+failures, it says the DNS lookup "failed twice", while the error itself says
+"3 attempts".
+
+The `mirror` feature of `quip-models`, which `quip-cli` enables, holds the
+Pirate Face client, planner, torrent checks, the swarm transfer and the fetch
+below that joins them to the HTTP downloader.
+
+#### Model downloads and the Pirate Face fallback
+
+`quip model download`, the model step of `quip setup` and `/settings` model
+staging on the Mac all download through `mirror::fetch_model`. Each reads
+`pirate_face_fallback` from the stored settings when the download starts
+(default `true`; `quip settings set pirate_face_fallback false` turns it off).
+Hugging Face stays the only source unless it fails in one of the ways
+`fallback_reason` lists above. Lightpanda, the oMLX environment and Linux
+backend files keep the plain downloader and never fall back. The daemon
+(`quip daemon run`) is the same binary, so `mirror` is built into it too,
+but no daemon code calls `mirror::fetch_model` today. When daemon jobs
+download models (model-install MIA2), they must pass `Fallback::Off` until
+the protocol can carry the notice to a client and its answer back. Until
+then CI fails if daemon code names the fallback
+([Feature boundaries](#feature-boundaries)).
+
+When the fallback applies, the CLI prints on their own lines, above the
+progress bar:
+
+```
+Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 35B A3B Standard (8-bit) on Pirate Face…
+Found 28 of 28 files on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0).
+Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 35B A3B Standard (8-bit) (62.1 GB) from the Pirate Face BitTorrent swarm.
+Trackers, DHT nodes and peers in the swarm can see your IP address and which model you are downloading.
+Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each torrent as soon as all of its files are verified.
+To turn this fallback off: quip settings set pirate_face_fallback false
+```
+
+The last four lines are the privacy notice, shown once per download before
+any swarm contact. On a terminal the bar then counts down
+`Starting in 5 s. Press Ctrl-C to cancel.` one second at a time; Ctrl-C
+during the countdown exits 130 before a BitTorrent session exists. Without a
+terminal on stderr the notice is printed and the download continues at
+once. `/settings` shows the same messages as muted rows above its bar and
+runs the countdown in its detail line, where Escape or Ctrl-C cancels the
+save; its title reads `Downloading from Pirate Face` during the swarm phase.
+When the terminal is too short for every message, the panel keeps its title,
+bar, detail line and cancel hint and fits the newest message first: the
+earlier ones go, then the blank rows around the panel, and only then is the
+privacy notice cut, from its end, with "…".
+
+The bar's text, and the line printed every 10 seconds without a terminal,
+show what the swarm is doing, with the connected peers and seeders:
+
+- `Pirate Face: checking existing data  files 20/28`;
+- `Pirate Face: looking for peers (01:45 left) · 0 peers, 0 seeders · listed seeders 0  files 20/28`;
+- `Pirate Face: 5 peers, 2 seeders · 41.00 GB/62.06 GB  12.30 MB/s  ETA 28:16  files 20/28`.
+
+Without a terminal, a line is also printed at once after each message and
+whenever the swarm moves to another of these phases. Download sizes are in
+decimal units, as in the notice.
+
+A model download that fails exits with one of these codes:
+
+| Code | When | First line of the message |
+| --- | --- | --- |
+| 7 | Pirate Face does not have every file still needed | `Hugging Face <how>, and Pirate Face does not have every file of <model>. Missing: …` |
+| 3 | A licence-gated listing or torrent is the first route to a file | `Pirate Face lists <repository> only for signed-in users who accepted its licence (HTTP 403).`, or `… but publishes no torrent for it to anonymous clients.`, then the sign-in steps |
+| 8 | No source could serve the files: Hugging Face failed with the fallback off, Pirate Face is unavailable, no peer sent data within 2 minutes, or the swarm stalled for 10 minutes | The Hugging Face error and `Pirate Face fallback is off (pirate_face_fallback = false).`; `… and Pirate Face is unavailable too (…). Try again later.`; `No data from Pirate Face peers for <model> after 2 minutes (…)`; `The Pirate Face swarm sent no verified data for <model> in 10 minutes (…)` |
+| 1 | A file failed its pinned size or SHA-256 (from Hugging Face or the swarm), a Hugging Face failure that allows no mirror (404, 410, 429), a local error, or a swarm session that could not start | The error; a Hugging Face integrity failure adds `This is an integrity failure; Quip does not fall back to a mirror for it.` |
+| 130 | Ctrl-C, also during the countdown | `download cancelled` |
+
+Files already verified, and partial files, are kept in every case. Today
+Pirate Face lists the standard model on the Mac and the abliterated GGUF on
+Linux; the default abliterated Mac model and the standard GGUF on Linux are
+not listed, so for them the fallback ends with exit 7 unless another listing
+holds every file. Both listed torrents reported no seeders when last read,
+so exit 8 after two minutes is likely until someone seeds them.
+
+The tests of these paths in `quip-cli` (`asset_download/tests.rs` and the
+`/settings` staging tests) run the real fetch against loopback fixtures: a
+scripted Hugging Face server, a scripted Pirate Face site and an in-process
+seeder. They come from the `test-fixtures` feature of `quip-models`, which
+only `quip-cli`'s dev-dependency enables; CI checks that the `quip` command's
+own dependency tree never has it, so the command can reach only
+`pirateface.co` and the public swarm.
+
+#### Fetch with the Pirate Face fallback
+
+`mirror::fetch_model` downloads a manifest from Hugging Face and continues
+from the Pirate Face swarm when the fallback is on and Hugging Face failed in
+a way that allows it. It opens the destination's cache once and holds the
+lock through both phases. When the HTTP phase ends, its report decides, in
+this order:
+
+1. A file that failed its pinned size or SHA-256 ends the run with that
+   error, followed by "This is an integrity failure; Quip does not fall back
+   to a mirror for it." It wins even when another worker failed DNS first.
+2. Any other failure without a `fallback_reason` (404, 410, 429, an invalid
+   response, local I/O, a busy or unsafe destination) ends the run unchanged.
+3. A cancelled run ends as cancelled, and a run that verified every file
+   never contacts Pirate Face.
+4. With `Fallback::Off`, the Hugging Face failure ends the run, followed by
+   "Pirate Face fallback is off (pirate_face_fallback = false)."
+5. Otherwise the final file of every pin the HTTP phase did not verify is
+   checked on disk, with as many checks at once as the HTTP phase runs
+   workers; pins it verified are not hashed again. Only the pins that still
+   fail go to the planner, so a 28-file model with 27 files on disk sends
+   one hash to the index.
+
+The planner's errors (not mirrored, licence required, Pirate Face
+unavailable, duplicate content) all come before any swarm traffic. The
+caller's gate, `Fallback::On(gate)`, is then called once per run with a
+`SwarmNotice`, whose text is the privacy notice. No BitTorrent session exists
+until it returns `NoticeDecision::Proceed`; `Cancel`, or the caller's
+cancellation while it waits, ends the run as cancelled. `FetchUpdate` carries
+progress over the whole manifest and `FetchNotice`s: the lookup starting,
+what was found (with the number of files already verified, by Hugging Face
+or on disk), and each torrent rejected and replaced.
+
+A torrent rejected during the transfer is replaced within the run when the
+planner finds other torrents for the files it had not published. The planner
+reuses the run's lookups, so no listing, index query or torrent is requested
+twice, and it excludes the rejected torrent and every torrent the run used.
+The replacements join the same session with fresh slots, and if no byte was
+verified since the rejection, the first-data timer starts again when their
+check ends. A run replaces at most two torrents and holds at most eight; past
+that, or when nothing else holds the files, the rejection's integrity error
+ends the run. When the new lookup finds a licence gate as the first route to
+one of the files, for example a gated listing that was skipped while the
+rejected torrent held its files, the run reports the rejection and ends with
+the licence error and its sign-in steps. Replacements share what the running
+torrents leave of the 64-peer budget, at least 8 each, so a run can briefly
+reach 82 peer sockets: a plan of three torrents at 21 loses one, and five
+replacements at 8 join the two left (`swarm::MAX_PEER_SOCKETS`).
+
+The Pirate Face client sends `quip/<version>` as its user agent and no
+cookie or credential; a Hugging Face token on the manifest's artifacts never
+reaches it.
+
+#### Pirate Face swarm transfer
+
+`mirror::swarm::transfer`, which only the fetch calls, fetches the pins of a
+plan from the BitTorrent swarm with `librqbit` 9.1.0 (no default features,
+`rust-tls`). It runs one session for the whole plan, rooted in the
+destination's staging directory and holding its cache lock:
+
+- The DHT keeps its routing table in memory. There is no session persistence
+  and no fast resume, so nothing is written outside the destination.
+- Local service discovery and UPnP are off. The TCP listener takes an
+  ephemeral port on every interface and closes when the session stops.
+- Only the trackers the plan kept are announced to, and trackers and peers see
+  librqbit's own client name, `rqbit 9.1.0`.
+- Each torrent may connect to `max(8, 64 / torrents)` peers, so a plan of up
+  to eight torrents stays within 64 peer sockets. Torrents that replace a
+  rejected one can take a run to 82 (see above).
+- Peers at loopback, unspecified, RFC 1918, shared (CGNAT), link-local,
+  multicast or reserved IPv4 addresses, their IPv4-mapped forms, and IPv6
+  loopback, unique local, link-local and multicast addresses are refused. The
+  list is written to `mirror-blocklist.txt` in staging for each session,
+  loaded from its `file://` URL and removed when the transfer ends. librqbit
+  stores each range up to one past its end with a saturating add, so
+  `255.255.255.255`, which TCP cannot reach, is the one address outside it.
+- librqbit 9.1.0 needs the IPv6 address family even for IPv4 peers: its UDP
+  tracker socket binds `[::]` whatever the session options say. On a kernel
+  without IPv6 (booted with `ipv6.disable=1`), the session cannot start, and
+  the transfer fails with "the BitTorrent session could not start", naming
+  the unsupported address family. IPv6 turned off through the `disable_ipv6`
+  sysctls, as in many containers, is fine.
+
+Each torrent fetches only its assigned files, and only into the same
+`<path key>.part` slot the HTTP path uses, through `PinnedStorage`. Torrent
+paths never reach the disk, and pad and unselected files have no storage. A
+read of an unselected file fails, which librqbit's initial check treats as a
+missing file. A write to an unselected file, past a pin's size or to a
+verified file, and any other length than the pin's, make the torrent
+untrustworthy: the transfer drops it and adds it to the reject list. Bytes
+already in a slot stay whatever wrote them, an HTTP prefix included, and the
+initial check keeps the pieces whose hashes match. The slot keeps the HTTP
+path's sidecar and length until the swarm first writes into it. That first
+write rewrites the sidecar to the swarm's identity, and pieces extend the
+file as they arrive; nothing pads it to the pin's size. A swarm run that
+writes nothing, because no peer sent data or the run was cancelled first,
+therefore leaves an HTTP prefix resumable over HTTP. A part the swarm wrote
+to resumes only in a later swarm run, and a reachable Hugging Face starts it
+again.
+
+A file is published once librqbit has every piece of it. The slot is sealed
+against writes, re-hashed from disk and checked against the pin's size and
+SHA-256, then renamed into place as on the HTTP path. A file that matches its
+torrent but not its pin is deleted with its sidecar, and the torrent's
+infohash goes into `mirror-rejected.json` in staging, which keeps the newest
+256 entries and is passed to the planner as `rejected` on later runs. Files
+of that torrent published earlier in the run stay installed, and the error
+counts them. If the reject list cannot be written, the error says so, with
+the cause, instead of promising that the torrent will not be used again.
+Each torrent is deleted from the session as soon as its files are published,
+so it stops serving them, and the session stops after the last one. Until
+then peers can still read a published file, so a verified file keeps
+uploading while the rest of its torrent downloads; the privacy notice says
+so. Nothing is seeded after the download. Every librqbit task of the
+session runs under a cancellation token whose drop guard the transfer
+holds, so a transfer future dropped instead of cancelled (by `select!`, a
+timeout or an aborted task) stops listening and uploading at once.
+
+Two timers count only payload in pieces that passed their hash, starting when
+the existing partial files have been checked. With no such byte after
+120 seconds, the run ends with `SwarmError::NoPeers`, whose message says
+whether peers were found, connected or sent anything, and how many seeders
+the listing claimed. After 600 seconds without a new one it ends with
+`SwarmError::Stalled`. Both keep the partial files. librqbit counts a piece
+as verified before it adds the piece to its file's progress, and its stats
+read the counter first, so the transfer reads the counter again after each
+sample and before it deletes a torrent; the verified payload then covers
+every piece of a published file. Progress
+uses `DownloadProgress` with its `swarm` field set: the phase (checking,
+looking for peers with the time left, downloading), live and seen peers, and
+every byte received, bad pieces included.
+
+`librqbit`'s HTTP client uses rustls with aws-lc-rs, so the CLI links both
+ring and aws-lc-rs. `quip` installs ring as the process-default rustls
+provider at start; without a default, a `ClientConfig::builder()` call in any
+dependency would panic. Quip's own clients still name ring explicitly.
+
+The swarm and fetch tests run in-process seeders on `127.0.0.1` with the
+DHT, trackers and blocklist off unless a test turns one on, and scripted
+Hugging Face and Pirate Face servers, and never leave the machine. They take
+about two minutes and run one at a time. One of them
+re-runs the test binary with empty `HOME`, `XDG_*` and `TMPDIR` directories
+and checks that a transfer with the DHT on writes nothing into them.
+
+#### Manual `.torrent` layout check
+
+The planner only uses a torrent whose selected files each start on a piece
+boundary and share no piece with another file. Checking the two listed
+catalog torrents needs their metainfo, which is not fetched by any test. Run
+this only with the owner's approval each time. It downloads two `.torrent`
+files under 4 MB each, contacts no peer or tracker, and never downloads
+weights:
+
+```sh
+mkdir -p .local/pf-torrents
+for infohash in 848c7bcebda7c8cc9a9b201532bf4ab14aa5637f 73a2088e39f24e082203038d24e1b63d8ad24886; do
+  curl --fail --proto '=https' --max-redirs 0 --max-filesize 4000000 \
+    --user-agent "quip/$(cargo pkgid -p quip-models | sed 's/.*[#@]//')" \
+    --output ".local/pf-torrents/$infohash.torrent" \
+    "https://pirateface.co/api/torrents/$infohash.torrent"
+done
+QUIP_MIRROR_TORRENTS=.local/pf-torrents cargo test -p quip-models --features mirror \
+  --lib mirror::tests::torrent::manual_torrent_layout_check -- --ignored --nocapture
+rm -r .local/pf-torrents
+```
+
+The test parses each file with the planner's limits, checks every file's
+alignment, and prints the infohash, piece length, file and pad counts, and
+how many catalog pins each torrent holds by path and size. The infohashes
+come from the mlx-community and bartowski listings of 2026-12-10.
+
+`live_pirate_face_catalog_listings`, also ignored, sends the four listing
+GETs for the catalog repositories and reports their coverage by SHA-256:
+
+```sh
+cargo test -p quip-models --features mirror --lib \
+  mirror::tests::api::live_pirate_face_catalog_listings -- --ignored --nocapture
+```
+
+### Import legacy settings
+
+The legacy harness is the Qwen coding agent that Quip replaces. It runs the
+reference agent against an oMLX server managed by a launch agent.
+`quip setup --import-legacy --review-import` inventories its settings, chats,
 and model directories. The review includes source digests and names of mapped
 and unmapped preferences. It omits preference values and chat contents.
 
-`quip setup --import-qwen-pi` prints the review and applies compatible
+`quip setup --import-legacy` prints the review and applies compatible
 preferences with the normal setup transaction. Use `--source-runtime` and
-`--source-config` to select another qwen-pi installation. A `--model` argument
+`--source-config` to select another legacy installation. A `--model` argument
 overrides the source's model choice. Model destinations already saved in Quip
 retain precedence. Setup can reuse legacy weights after verifying their digests.
-If a source setting falls outside Quip's supported range, setup reports the
-validation error before activation. The source installation stays available for
-chat import.
+If a legacy `settings.toml` value falls outside Quip's supported range, setup
+reports the validation error before activation. The source installation stays
+available for chat import.
 
-### Hand over the qwen-pi service
+Setup also reads the reference agent's `settings.json` in the legacy runtime's
+agent directory and maps these keys:
 
-On Apple Silicon, close Pi and other clients using the legacy oMLX server,
-then run `quip setup --import-qwen-pi --cutover`. Setup verifies the launch
+| Agent `settings.json` | Quip setting |
+|---|---|
+| `externalEditor` | `external_editor` |
+| `defaultThinkingLevel` | `[thinking] default` |
+| `modelThinkingLevels["PROVIDER/ID"]` | `[thinking.models]` entry `ID`, when `ID` is a model in Quip's catalog |
+| `compaction.enabled` | `[context] auto_compaction` |
+| `compaction.reserveTokens`, `compaction.keepRecentTokens` | `[context] reserve_tokens`, `keep_recent_tokens`, except the legacy harness's bundled 65,536 and 16,384, which keep Quip's budgets |
+| `hideThinkingBlock` | `[appearance] hide_thinking` |
+| `quietStartup`, `doubleEscapeAction`, `treeFilterMode`, `editorPaddingX`, `autocompleteMaxVisible`, `tuiMode` | `[ui] quiet_startup`, `double_escape_action`, `tree_filter_mode`, `editor_padding_x`, `autocomplete_max_visible`, `tui_mode` |
+| `images.autoResize`, `images.blockImages` | `[images] auto_resize`, `block_images` |
+
+A mapped value replaces Quip's. A `modelThinkingLevels` entry replaces only
+the level of its own model, and the provider before the slash does not
+matter; if two providers give one model different levels, the first applies.
+A key is read only inside its object, so a top-level key
+such as `"compaction.enabled"` is an unknown key. The legacy harness's bundled
+compaction budgets equal Quip's automatic reserve and recent tail at 1,048,576 tokens, so
+for them a stock installation keeps the automatic budgets and a budget already
+saved in Quip stays; the review lists them as unmapped with the reason
+`(previous setup's default)`. The file's other keys are listed as unmapped. A
+value Quip cannot take is listed as unmapped with the reason, such as
+`agent.editorPaddingX (out of range)` for a padding of 5; a name Quip does not
+know, such as an unknown tree filter, is out of range too. Quip keeps its own
+setting for such a value, and nothing is clamped. The review names a
+`modelThinkingLevels` key only when its model is in Quip's catalog or is
+the legacy harness's `local-qwen4` alias, and shows a provider that is not a
+plain name as `<provider>`. Any other key, which can name a private provider,
+endpoint or model, is listed as `agent.modelThinkingLevels.<model>`. The legacy
+harness names its model `omlx/local-qwen4`, which Quip calls by its catalog
+ID, so a level saved for it is listed as `(not a Quip model)`. Set it again with
+`quip settings set 'thinking.models."qwen4-abliterated"' LEVEL`, or
+`qwen4-standard` for the standard model. A value of the wrong JSON type stops
+the review with an error that names its key, such as
+`settings.json: agent.editorPaddingX has the wrong JSON type` for a string
+padding; a file that is not a JSON object stops it as malformed. A JSON
+`null` counts as an unset key. Setup saves the imported values through the
+settings store, which changes only those keys of an existing settings file and
+keeps its comments.
+
+### Hand over the legacy service
+
+On Apple Silicon, close the legacy harness and other clients using the legacy
+oMLX server, then run `quip setup --import-legacy --cutover`. Setup verifies the launch
 agent, checks that inference is idle, and disables the old agent before Quip
 takes over port 8000. The old launch agent file, runtime, and weights stay in
 place. Omit `--cutover` to install an independent Quip service while importing
@@ -604,22 +1770,24 @@ settings or chats. Add `--review-import` to preview the import before setup.
 Rerun `quip setup` after an interrupted activation. To restore the old service
 after a successful handover, let Quip finish its active work and run
 `quip migration rollback`. The command stops Quip, inhibits its service, and
-restores the recorded qwen-pi launch state. Quip keeps its journal and settings,
+restores the recorded legacy launch state. Quip keeps its journal and settings,
 including imported chats. Rerun `quip migration rollback` if restoration is
 interrupted. Run `quip setup` to start Quip again on a separate port.
 
-### Import qwen-pi chats
+### Import legacy chats
 
 Run `quip migration inventory` to see which chats, settings files, and model
 directories Quip found. The command reports source paths, digests, session
-sizes, and compatibility findings. It reads the existing installation and can
-run without a daemon or destination state directory. Use `--source-runtime`
+sizes, and compatibility findings, and names the legacy installation's
+directories by the labels in [Directory labels](#directory-labels). It reads
+the existing installation and can run without a daemon or destination state
+directory. Use `--source-runtime`
 and `--source-config` for a nondefault installation.
 
-Add `--import-chat 'project/chat.jsonl=DIGEST'` to `quip setup --import-qwen-pi`
+Add `--import-chat 'project/chat.jsonl=DIGEST'` to `quip setup --import-legacy`
 to import a reviewed chat. Repeat the flag to select multiple chats. Use the
-path relative to `pi/sessions` in the source runtime and the SHA-256 from the
-inventory. Add `--review-import` to check the selection before setup. For a
+path and the SHA-256 the inventory prints; the path is relative to the session
+directory in the source runtime. Add `--review-import` to check the selection before setup. For a
 different digest of an already imported source, append the latest import
 revision as `:REVISION` after the digest.
 
@@ -652,8 +1820,12 @@ revision as `--expected-revision`. New revisions add branches. Quip preserves
 the current branch and its native edits. Use `quip migration branches
 SOURCE_IDENTITY REVISION` while the daemon is stopped to find imported branch
 IDs, then `quip session select-branch SESSION_ID BRANCH_ID` after starting it.
-`quip migration export-pi SOURCE_IDENTITY REVISION` writes the original JSONL
-bytes to standard output while the daemon is stopped.
+`quip migration export-original SOURCE_IDENTITY REVISION` writes the original JSONL
+bytes to standard output while the daemon is stopped. The inventory and import
+receipts show a source identity as `legacy:DIGEST`, or `file:DIGEST` for a
+session file that `quip session import` sent; journals keep the identity
+with the prefix the legacy harness used, and both commands accept either
+form.
 
 The first import advances the destination journal to schema 2 and saves a
 verified private schema 1 backup for an existing journal. Service rollback
@@ -667,7 +1839,8 @@ from its blob store, so the original file can be gone. A successful
 reconversion writes a new import revision under the same session ID and
 advances the journal to schema 9. Both revisions can export the original
 bytes. If the chat has no environment yet, run `bind-session` as shown above
-with the current session metadata revision before restarting the daemon.
+with the current session metadata revision before restarting the daemon, or
+run `quip session refresh-env SESSION_ID --cwd DIR` once it runs.
 
 ### Chat history
 
@@ -678,8 +1851,9 @@ original branches remain available in the tree.
 
 `/fork` opens a new chat with the history before a selected user message and
 puts that message in the draft. `/clone` copies the complete active path into a
-new chat. The copies reuse the original working directory and captured tool
-environment. They have their own IDs and record the source under `copied_from`.
+new chat. The copies reuse the directory the original runs in and its captured
+tool environment. They have their own IDs and record the source under
+`copied_from`.
 
 ```sh
 quip session tree CHAT_ID
@@ -702,51 +1876,55 @@ quip session import chat.jsonl --cwd /absolute/project/path
 quip --export path/to/session.jsonl [page.html]   # no daemon needed
 ```
 
-Inside a chat, `/export [path]` and `/import <path>` do the same. As in Pi, a
+Inside a chat, `/export [path]` and `/import <path>` do the same. A
 destination ending in `.jsonl` writes JSONL and any other name writes HTML.
 Without a path, `/export` writes `quip-session-CHAT_ID.html` in the terminal's
 working directory. Quote a path that contains spaces. `/export`, `/import` and
-`quip --export` expand `~`, `~/...` and a `file://` URL as Pi does. A JSONL
+`quip --export` expand `~`, `~/...` and a `file://` URL. A JSONL
 export creates missing directories; an HTML export does not. The CLI's
 `--format` overrides the extension. Ephemeral chats are not saved, so they
 cannot be exported, and `/import` is unavailable in them. Exported files are
 written atomically with mode 0600.
 
-`/import` follows Pi 1.8.0's prompts. It first asks "Replace current session
-with PATH?"; No, Escape or Ctrl+C prints `Import cancelled`. Failures are
-Pi's red `Error:` lines in the transcript, and the command leaves the editor:
+`/import` first asks "Replace current session with PATH?"; No, Escape or
+Ctrl+C prints `Import cancelled`. Failures are red `Error:` lines in the
+transcript, and the command leaves the editor:
 a missing file reports `Error: Failed to import session: File not found: PATH`
 with the resolved path. If the file records a directory that does not exist on this machine,
-Quip asks "Session cwd does not exist: DIR" and offers Pi's "Fork into CWD (new
-session ID, original kept)" or Cancel. Pi also offers "Continue", which keeps
-the original session ID. Quip has no equivalent, because every import creates
-a new chat. The daemon holds the verified file while the prompt is open, for
+Quip asks "Session cwd does not exist: DIR" and offers "Fork into CWD (new
+session ID, original kept)" or Cancel. There is no choice that keeps the
+original session ID, because every import creates a new chat. The daemon holds the verified file while the prompt is open, for
 up to an hour, and discards it on Cancel. `quip session import` does not
 prompt.
 
-The HTML page is one file with no scripts or remote resources. Like Pi's
-export, it has a sidebar tree of every entry, drawn with Pi's connectors and
-indentation, with the active path marked, labels, and Pi's Default, No-tools,
-User, Labeled and All filters. Selecting an entry jumps to it. The transcript
+The HTML page is one file with no scripts or remote resources. It has a
+sidebar tree of every entry, drawn with tree connectors and indentation, with
+the active path marked, labels, and Default, No-tools, User, Labeled and All
+filters. Selecting an entry jumps to it. The transcript
 shows the active branch first, then every other branch as runs that each name
 the entry they continue from, so nothing in the chat is left out. Text is
 rendered as Markdown with headings, lists, tables, code blocks, links and
 images shown as their alt text. Raw HTML in Markdown is escaped, and links
-keep only the schemes Pi allows: http, https, mailto, tel, ftp and relative
-links. The first system prompt on a branch appears with its available tools
-and their parameters; later system entries show the sections and tools they
-change. Tool calls are collapsible and show their results. A result pairs with
-the latest earlier call that has the same ID and no result yet. A checkbox
+keep only these schemes: http, https, mailto, tel, ftp and relative links. The first system prompt on a branch appears with its available tools
+and their parameters, with a global `SYSTEM.md` in place of the built-in
+instructions it replaced; later system entries show the sections and tools
+they change. Tool calls are collapsible and show their results. A result pairs with
+the latest earlier call that has the same ID and no result yet. A failed model
+attempt ends with an `Error:` line and the provider's diagnostic, after a box
+naming each tool call it had started; other
+interrupted output ends with `Interrupted (not executed)` and its reason. A checkbox
 hides thinking, and images up to 8 MiB are embedded as data URIs. The header
 gives the chat's dates, directory, models, message and token counts, and how
-many entries are on the active branch. Quip escapes all recorded text, and the
-page's content security policy allows only inline styles and data images.
+many entries are on the active branch. A `/skill:` command's message shows as
+a collapsed skill card and its arguments, as described under Skills and
+captured environments. Quip escapes all recorded text, and the page's content
+security policy allows only inline styles and data images.
 Text attachments larger than 4 MiB show only their preview. `quip --export`
-reads a Quip JSONL export or a Pi v3 session file and writes
+reads a Quip JSONL export or a v3 session file and writes
 `quip-session-FILE.html` by default. The page names the session ID recorded in
 the file, and the update time when the file records one. The command prints
 `Exported to: PATH` with the path as given, or `Error: MESSAGE` and exits with
-status 1, like Pi.
+status 1.
 
 The JSONL export is version 1 of Quip's native envelope. One record per line:
 
@@ -756,8 +1934,9 @@ The JSONL export is version 1 of Quip's native envelope. One record per line:
 - `branch`: every branch with its head.
 - `node`: every entry in its original order, with its branch, parent, time and
   payload. Labels, context edits and compaction checkpoints are entries too.
-- `pi_revision`, `pi_entry`, `pi_branch`: reviewed Pi import provenance for an
-  imported chat, including its read-only state and the original Pi JSONL bytes.
+- Three import provenance records, for the import revision, its entries and
+  its branches: reviewed provenance for a chat imported from a v3 session,
+  including its read-only state and the original JSONL bytes.
 - `blob` followed by `blob_chunk` records: each referenced attachment, in
   base64 chunks, checked against its SHA-256.
 - `end`: the SHA-256 of every preceding byte.
@@ -771,7 +1950,7 @@ was typed into the chat or printed by a tool is in the file.
 Importing never runs anything. Each import creates a new chat with new chat,
 branch and entry IDs. Quip derives each new ID from the new chat ID and the
 original ID, so parents, labels, context edits, compaction boundaries, branch
-summaries and Pi mappings stay consistent. The chat uses the `--cwd`
+summaries and v3 session mappings stay consistent. The chat uses the `--cwd`
 directory, or else the recorded directory if it exists on this machine, or
 else the current directory. It binds a new environment snapshot captured from
 the importing client. The chat opens as idle history. It runs only after you
@@ -794,29 +1973,29 @@ The checksum detects accidental damage, such as a truncated download or a
 corrupted copy. It is not a signature: anyone who edits a file can recompute
 it. Quip validates the content as untrusted input, but it cannot tell whether
 the recorded history is what really happened. Quip drops the system prompt
-records of an imported Quip or Pi file and the system state saved with its
-compactions, keeping only a marker in the tree, so an imported chat runs under
-this machine's system prompt and tools. `quip migration` keeps them, because
-it reads your own Pi sessions. The rest of its history, including tool results, becomes
+records of an imported Quip export or v3 session file and the system state
+saved with its compactions, keeping only a marker in the tree, so an imported
+chat runs under this machine's system prompt and tools. `quip migration` keeps
+them, because it reads your own legacy sessions. The rest of its history, including tool results, becomes
 model context once you continue the chat. Import only files you would trust
 as your own history.
 
-`/import` and `quip session import` also accept a Pi v3 session file up to
-64 MiB. Quip converts it with the reviewed Pi importer, keeps the original
-bytes, and records the source as `pi-file:SHA256`. As with Quip exports, the
-same bytes return the same chat and a changed file creates another. Use
-[`quip migration`](#import-qwen-pi-chats) to follow one Pi session across
-revisions as branches of one chat. Such a chat exports with every revision
-and imports again as one chat. Other Pi session versions are rejected.
-Quip does not convert native chats to Pi's format, and Pi cannot read Quip's
-envelope.
+`/import` and `quip session import` also accept a v3 session file from the
+reference agent, up to 64 MiB. Quip converts it with the reviewed v3 importer,
+keeps the original bytes, and records the source by the file's SHA-256. As
+with Quip exports, the same bytes return the same chat and a changed file
+creates another. Use [`quip migration`](#import-legacy-chats) to follow one
+session across revisions as branches of one chat. Such a chat exports with
+every revision and imports again as one chat. Other session format versions
+are rejected. Quip does not convert native chats to the v3 format, and the
+reference agent cannot read Quip's envelope.
 
 A native export can be up to 512 MiB, 1,000,000 entries, 1,000,000 branches
 and 100,000 attachments. Each line can be up to 1 MiB plus 64 KiB of envelope.
 Readers and writers handle one record at a time. They keep attachment digests
 and the IDs of entries and branches in memory, about 40 bytes per entry, so
 references can be checked. The HTML renderer keeps about 21 bytes per entry
-for the tree. A Pi file is read whole, which is why its limit is smaller. Files move
+for the tree. A v3 session file is read whole, which is why its limit is smaller. Files move
 between client and daemon in 1 MiB chunks. The daemon stages them in a private
 `transfers` directory under its state directory. It deletes each staged file
 when the transfer ends and removes leftovers when it starts. The first native
@@ -828,7 +2007,8 @@ not repeat the backup. Exporting does not change the schema.
 Two unfinished drafts preceded this design. One staged transfers through the
 daemon, and the other defined a streaming archive codec. Quip uses a single
 envelope with a trailing digest, staged on the daemon and checked by the store
-in one transaction. A Pi chat stays in Pi's own format inside that envelope.
+in one transaction. A chat imported from a v3 session keeps that format
+inside the envelope.
 
 Current limits:
 
@@ -838,17 +2018,35 @@ Current limits:
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
   local protocol 2, those from before the chat model catalog and Claude Code
-  and Codex transfers use protocol 3, and those from before status mail and
-  background jobs use protocol 4; this build uses protocol 5. A protocol 3 or
-  4 daemon answers every request from this client, new actions included, with
-  a version mismatch, which the client reports with a hint to run `quip
-  restart`. Only daemons from before protocol 3 close the connection on a
-  request they cannot read; the client reports that with the same hint. A
-  terminal still open from an older build gets a mismatch from an updated
-  daemon; open it again. Run `quip restart` after updating.
-- A Pi file is committed before its environment is bound. If binding fails,
-  the chat stays unbound; run `quip migration bind-session` while the daemon is
-  stopped.
+  and Codex transfers use protocol 3, those from before status mail and
+  background jobs use protocol 4, those from before turns held for
+  unreadable settings use protocol 5, those from before environment bindings
+  use protocol 6, those from before the per-chat MCP and reload requests
+  use protocol 7, and those from before the Claude and Codex effort choice
+  and `/login`'s Recheck use protocol 8; this build uses protocol 9. Older
+  daemons still accept lifecycle requests such as `quip restart`. A protocol
+  3 to 8 daemon answers every other request from this client, new actions
+  included, with a version mismatch, which the client reports with a hint to
+  run `quip restart`. So a daemon from before the providers answers a
+  Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
+  with that mismatch and hint, as it answers this client's other requests. Only
+  daemons from before protocol 3 close the connection on a request they cannot
+  read; the client reports that with the same hint. A terminal still open from
+  an older build gets a mismatch from an updated daemon; open it again. Run
+  `quip restart` after updating.
+- The daemon lets a connection other than the one that opened an ephemeral
+  chat bind it only while the chat runs a turn. While the terminal sees a turn
+  running there, it reads an ephemeral chat's resources, and sends its
+  `/reload`, on a connection of its own bound to the chat. Otherwise it uses
+  the connection that holds the chat, waiting up to 30 seconds, during which
+  it sends that chat nothing else. A wait that runs out closes that
+  connection, which ends the chat unless a turn runs there. Extension
+  commands, including the extension restart of `/reload`, and the `/mcp`
+  manager use connections of their own, so in an ephemeral chat they fail,
+  reporting that the session was not found, unless a turn runs there.
+- A v3 session file is committed before its environment is bound. If binding fails,
+  the chat stays unbound; run `quip session refresh-env SESSION_ID --cwd DIR`
+  while the daemon runs, or `quip migration bind-session` while it is stopped.
 - The HTML page has no syntax highlighting and no search, which need
   scripts. Its tree filters hide entries but keep the full tree's indentation,
   and its sidebar opens with a toggle on narrow screens.
@@ -915,11 +2113,69 @@ use it). The CLI calls them through `quip_runtime::interchange_client`.
 
 Tests use synthetic stores. `fixtures/fake-cli/{claude,codex}` are POSIX sh
 stand-ins that answer only `claude --version`, `codex --version` and
-`codex debug models --bundled`, the only commands Quip may spawn. They log
-their arguments and home to `$FAKE_CLI_LOG` and fail unless the home is a
-fresh, empty directory. Like the real one, the fake `codex` prints a catalog
-larger than 64 KiB, which is why the bundled query may print up to 16 MiB while
-a version query may print 64 KiB.
+`codex debug models --bundled`, the only commands of these CLIs Quip may
+spawn, plus `claude auth status --json` (explicit checks, and the settling of an Anthropic
+profile on disk) and the explicit-only `codex login status`. The fake
+`codex login status` prints Codex 0.175's line for `FAKE_CODEX_LOGIN`
+(`chatgpt`, `apikey`, `token`, `pat`, `bedrock` or `error`; anything else is
+signed out); Quip keeps only its leading phrase. They log their arguments and home to
+`$FAKE_CLI_LOG`. The static queries fail unless the home is a fresh, empty
+directory, with their own status (95) when it holds a credential or
+configuration file. `auth status --json` prints a fixture captured from Claude
+Code 2.1.340 (`fixtures/claude-2.1.340`, with its capture method) and fails
+unless nonessential traffic is off and no child-session variable is set. Like
+the real one, the fake `codex` prints a catalog larger than 64 KiB, which is
+why the bundled query may print up to 16 MiB while a version query may print
+64 KiB. `fixtures/fake-cli/ant` answers only `ant auth print-credentials
+--access-token`, with a sentinel token from `FAKE_ANT_TOKEN_FILE` or
+`FAKE_ANT_TOKEN`, or fails with `FAKE_ANT_FAIL` on standard error, and logs
+its folder and arguments to `$FAKE_CLI_LOG`. The credential-command tests
+(`crates/quip-external-config/tests/credential_commands.rs`,
+`crates/quip-models/tests/credential_commands.rs`) run small `/bin/sh`
+helpers and these fakes in temporary homes; none runs a real helper, `ant`
+or Codex auth command, or reads or refreshes a real token.
+
+The external-provider tests never leave loopback. With
+`QUIP_TEST_DENY_EGRESS=1` (set for every CI job), or once a test starts a fake
+provider, `quip_models::external::egress` refuses non-loopback URLs before a
+request is sent, answers only `localhost` names without DNS, and refuses
+redirects that leave loopback; other redirects follow the client's own policy,
+so the external provider layer, which follows none, follows none in tests
+either. It covers only HTTP clients built through
+`egress::guard` and requests passed to `egress::check_request`: the external
+provider layer and its test harness. The workspace's other HTTP clients (the
+OpenAI-compatible provider, the model downloader, the oMLX and llama.cpp
+engines, Linux provisioning and MCP) don't consult it. `FakeAnthropic` and
+`FakeResponses` in `crates/quip-models/tests/support` serve scripted Messages
+and Responses streams on 127.0.0.1 and capture each request; the Responses
+fake's base URL ends in `/v1`, as a Codex provider's does. Credential tests use random sentinels
+(`crates/quip-external-config/tests/support/sentinel.rs`) and check every
+rendered output, error and captured request for the whole sentinel and its
+first and last eight characters.
+
+The Anthropic provider's request goldens are in
+`crates/quip-models/tests/fixtures/external/anthropic/`: a synthetic
+conversation, one entry per row of the thinking table, the cache settings,
+`max_tokens` and betas, and images per tier. A golden compares key order too,
+because the request body is what the prompt cache sees. After an intended
+change to a request, rewrite them and review the diff:
+
+```sh
+QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test anthropic_provider --locked
+git diff crates/quip-models/tests/fixtures/external/anthropic
+```
+
+The Responses provider's goldens in
+`crates/quip-models/tests/fixtures/external/responses/` pin the synthetic
+conversation (instructions, replayed reasoning, a tool call and its result
+with an image, a later system message), one body per combination of effort,
+summary, verbosity, cache key and tools, and images in user messages and tool
+results:
+
+```sh
+QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test responses_provider --locked
+git diff crates/quip-models/tests/fixtures/external/responses
+```
 
 #### Importing a session
 
@@ -936,8 +2192,8 @@ or `archived_sessions/`), `--latest` (the newest session recorded in the
 current folder, subagents left out) or a FILE. A FILE without `--from` is
 sniffed: a `.zst` name, a first line of type `session_meta` or a rollout file
 name is Codex; a first line with a `sessionId`, or a `<uuid>.jsonl` name whose
-first line is not a Quip or Pi header, is Claude Code; anything else goes to
-the Quip and Pi importers exactly as before, which refuse the options below
+first line is not a Quip or v3 session header, is Claude Code; anything else
+goes to the Quip and v3 session importers exactly as before, which refuse the options below
 that only apply to Claude Code and Codex (exit 2).
 
 The client reads a snapshot of the file up to its last newline (a compressed
@@ -979,9 +2235,12 @@ The daemon decodes the bundle, decompresses a `.jsonl.zst` rollout with the
 pure-Rust `ruzstd` decoder (every frame, at most 256 MiB, cut at its last
 complete line), reads and converts it, and fits it to a new chat at the
 daemon's context ceiling: its compaction trigger, its fixed prompt and tool
-costs and 8,000 tokens for the first turn. The fixed prompt holds the custom
-prompt that saved settings give the next turn, read again at the inspection
-and at the commit, so a prompt saved in between converts the import again. A
+costs and 8,000 tokens for the first turn. The custom prompt in the fixed
+costs and the `[context]` reserve behind the trigger are those that saved
+settings give the next turn, read again at the inspection and at the commit,
+so a change saved in between converts the import again. Each image costs the
+most vision tokens one image can take, or while `[images] block_images` is
+on, the placeholder text that replaces it. A
 daemon without inference fits to a 64 Ki-token chat. `--fill` (0.2 to 0.95, default 0.5) and `--budget-tokens`
 set the budget; `--fit none` keeps every imported node in context and leaves
 the first turn to native compaction, with a checkpoint that lists only the
@@ -1005,15 +2264,19 @@ restarted daemon needs a new upload. Without a TTY an import needs `--yes`
 The first foreign import migrates the journal to version 12 (after a backup,
 as other migrations do), through any earlier versions it has not reached;
 journals that never import one keep their current schema, at most 11, unless
-their first agent or background job took them to schema 16, which includes
+their first agent or background job took them to schema 16, or their first
+environment refresh or directory override to schema 17, both of which include
 this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
 statement. The transaction holds the journal, so an import is capped at
-150,000 nodes, which commit in under 2 seconds in an optimized build; the
-store's benchmark test checks that, and a coarser limit for unoptimized
-builds. Each entry records its source key, parent key, line number and
-SHA-256. The same bytes from the same file return the chat that holds them
+150,000 nodes, which commit in under 2 seconds in an optimized build. The
+store's benchmark test checks that wall time when run by hand in an optimized
+build on an idle machine. In unoptimized builds, as CI runs it, the test
+checks a coarser limit against the CPU time of the thread that runs the
+import, which a loaded machine does not inflate as it does wall time. Each
+entry records its source key, parent key, line number and SHA-256. The same
+bytes from the same file return the chat that holds them
 (`applied: false`), and the preview shows the folder that chat runs in, with a
 notice when another folder was asked for, since an existing chat keeps its
 folder; a grown or changed session creates a new chat whose notices name the earlier one
@@ -1037,7 +2300,7 @@ read-only import refuses turns as the original does.
  "source":{"agent":"claude_code","session_id":"…","file":"….jsonl","status":"new",
            "turns":12,"entries":40,"materialized_from_turn":1,"sidecars":2},
  "cwd":{"path":"/…","source":"recorded_match","recorded":"/…","folder_trusted":false},
- "fit":{"budget_tokens":60620,"estimated_tokens":18311,"counter":"quip_conservative",
+ "fit":{"budget_tokens":63120,"estimated_tokens":18311,"counter":"quip_conservative",
         "outcome":{"kind":"verbatim"}},
  "read_only":false,"findings":{"info":3,"lossy":0,"structural":0},"redactions":1,
  "notices":["…"],"resume":["quip","--session","…"]}
@@ -1301,7 +2564,8 @@ on the prepared nodes and fields, so what it would refuse, such as a thinking
 block too large for one record, is refused by the inspection before anything
 is confirmed. Harness text,
 empty and redacted thinking are dropped and counted; images are admitted by
-signature and size as for Pi imports, and a rejected one leaves a placeholder.
+signature and size as for v3 session imports, and a rejected one leaves a
+placeholder.
 Codex tool namespaces go into the entry's provenance, never the tool name, and
 a call recorded without a name is named `unnamed_tool`. The prepared nodes are
 checked with the native projector, and any issue makes the import read-only.
@@ -1317,7 +2581,7 @@ parts, so repeated compaction neither drops nor rewrites them. Only text that
 is exactly what Quip generates counts as a notice: a start notice must parse
 and regenerate to the same text, and an end notice at the bottom counts only
 under a kept start notice. A summary line that starts like a notice gets a
-backslash in front, a Pi custom message of the boundary kind becomes
+backslash in front, a v3 session's custom message of the boundary kind becomes
 `foreign:quip.import_boundary`, and a copied chat keeps only genuine notices
 (single-text messages in the exact template) under that kind.
 
@@ -1351,8 +2615,9 @@ numbers and counts match the source's requests. A destination's budget is
 below 8,192 usable tokens. A local chat's default
 capacity is its compaction trigger under its context ceiling, its fixed prompt
 and tool costs, and 8,000 tokens for the first turn: a 184,320-token ceiling
-gives a 138,240-token trigger and, with 9,000 tokens of overhead, a budget of
-60,620. The planner (`interchange::plan`) keeps the newest turn at the best
+gives a 138,240-token trigger and, with 4,000 tokens of overhead, a budget of
+63,120. The shipped 32,768-token context has a 24,576-token trigger and about
+12,500 usable tokens. The planner (`interchange::plan`) keeps the newest turn at the best
 tier that fits beside a summary reservation of `clamp(budget / 5, 2,000,
 24,000)`, squeezing the summary when only the bare request fits and clipping
 the request (over budget) when it does not fit beside 2,000 tokens. The room
@@ -1432,12 +2697,12 @@ user shell command.
 | 0 | Done. |
 | 1 | An error, with a message on stderr (for an export, another file with the same name). |
 | 2 | Usage error; in print mode, the run paused. |
-| 3 | Blocked or unusable: the daemon refused, a limit was hit, or the target cannot be used. |
+| 3 | Blocked or unusable: the daemon refused, a limit was hit, the target cannot be used, or Pirate Face lists a model only for signed-in users. |
 | 4, 5 | Print mode only: interrupted, cancelled. |
 | 6 | A choice is needed and there is no terminal or `--yes`. |
-| 7 | Not found: an external store, a session id, a chat or a file. |
-| 8 | Unreachable: no daemon is running. |
-| 9 | Reserved: a provider rejected the credentials. |
+| 7 | Not found: an external store, a session id, a chat or a file, or model files Pirate Face does not mirror. |
+| 8 | Unreachable: no daemon is running, no source could serve a model download, or a provider endpoint is unreachable (`quip provider check`). |
+| 9 | A provider rejected the credentials (`quip provider check`). |
 | 130 | This client received Ctrl-C. |
 
 The [user guide](interchange.md#exit-codes) maps them to the three transfer
@@ -1516,6 +2781,358 @@ Per D-9 nothing resumes a session in your own Claude Code or Codex setup. The
 [user guide](interchange.md#seeing-the-result-yourself) describes the check
 you can run yourself after a real export.
 
+### Claude models in chats
+
+With `[providers.claude] enabled` set to `"on"` or `"auto"`, each chat also
+lists the Claude models the user's Claude Code configuration would use. The
+setting ships `"off"` until the live gate passes.
+
+```toml
+[providers.claude]
+enabled = "on"                   # auto | on | off (default off)
+honor_claude_code_env = true     # Claude Code's model knobs, such as CLAUDE_CODE_EFFORT_LEVEL
+thinking_display = "summarized"  # summarized | omitted
+cache_ttl = "5m"                 # 5m | 1h; CLAUDE_CODE_PROMPT_CACHE_TTL wins when honoured
+# default_context = 200000       # at least 49384; unset: 400K for 1M models, else CLAUDE_CODE_AUTO_COMPACT_WINDOW
+models = []                      # extra wire ids to list
+max_concurrent_requests = 4
+```
+
+- **Per chat.** A chat resolves from its own captured environment and
+  working directory, as a `claude` started there would. The direct Messages
+  API path takes an API key, a bearer token, a gateway, `apiKeyHelper` or an
+  Anthropic profile's `ant` token; a claude.ai login is reported as
+  unavailable until the Claude-session transport lands.
+  Resolutions are cached by snapshot, directory and settings generation for
+  at most 15 seconds, so an edited Claude Code settings file applies within
+  that, and a saved Quip setting at the chat's next model request.
+- **Credential commands.** `apiKeyHelper` from the managed or user settings
+  (managed wins) fills each header slot that `ANTHROPIC_AUTH_TOKEN` and
+  `ANTHROPIC_API_KEY` leave empty, as Claude Code does. With both slots
+  empty, an Anthropic profile (`ANTHROPIC_PROFILE`, a complete set of
+  federation variables, or the active or default profile under
+  `ANTHROPIC_CONFIG_DIR`, else `~/.config/anthropic`) takes a bearer token
+  from `ant auth print-credentials --access-token` and sends it to the
+  profile's own `base_url` unless `ANTHROPIC_BASE_URL` is set; without `ant`
+  in an absolute `PATH` entry the chat is `claude.ant_missing`. Claude Code
+  puts its claude.ai login ahead of a profile on disk (but not of
+  `ANTHROPIC_PROFILE` or federation), so for one of those Quip runs `claude
+  auth status --json` first: the daemon keeps the answer for ten minutes per
+  binary, config dir and environment (30 seconds after a failure), and
+  `quip provider show`, `check` and the model flags ask it each time. A
+  claude.ai login gives `claude.subscription`, a key Claude Code keeps gives
+  `claude.keychain_key`, any other answer or no `claude` on `PATH` uses the
+  profile, and no answer gives `claude.profile_unconfirmed`. Listing,
+  resolving and `quip provider show` run neither credential command; a
+  chat's request, and the reachability check of `quip provider check` and
+  the doctor, do. A helper
+  runs as `/bin/sh -c <helper>` from `$HOME`, never from the chat's folder
+  (`claude.command_no_home` without an absolute `HOME`), and one whose first
+  word is a relative path such as `./get-key` is refused
+  (`claude.helper_relative`). Each run gets the chat's environment with the
+  settings `env` values Quip reads (credential, endpoint and model
+  variables and `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`), `PATH` without empty,
+  `.` or relative entries, no standard input and its own process group,
+  which the timeout kills whole: 60 seconds for a helper, 30 for `ant`. A
+  helper still running after 10 seconds writes "quip: waiting for
+  apiKeyHelper in user settings to print a credential" to the daemon log, or
+  to standard error in `quip provider check` and the doctor. A command runs
+  before a request's deadline starts, so a slow one is never reported as the
+  host not answering, and one past its own timeout fails as that command.
+  The trimmed standard output, at most 64 KiB, is the credential and stays
+  in memory. It is reused for 5 minutes (a helper's
+  `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` overrides that) or until a JWT's `exp`;
+  concurrent requests share one run; and a 401, or a 403 for a helper, runs
+  the command again and sends the request once more. Each new value meets
+  the subscription-token guard before it is sent. A helper that fails three
+  runs in a row, or `ant` once, fails the request with `Authentication`,
+  the guidance (`claude.helper_failed`, `claude.ant_failed`) and one line of
+  its standard error, scrubbed and cut to 512 bytes; the next message runs
+  it again.
+- **Rows.** Claude models are `claude/<wire id>` with `display_id` set to
+  the wire id, the badge `Claude`, efforts instead of thinking levels, and
+  their own context choices: a 1M model offers 200K, 400K (the default) and
+  1M. `ChatModelChange::Effort` and `Context` set the chat's effort and
+  per-model ceiling (`context_by_model`); a model switch clears an effort the
+  new model lacks. A chat without an effort of its own that the model
+  offers uses the effort `[thinking.models]` saves under the model's full
+  ID, such as `claude/claude-opus-5-5`, when the model offers it, else the
+  model's default; `[thinking].default` does not reach these models.
+  `--thinking` and `:<level>` reach efforts by clamping: the level itself
+  when the model offers it, else the first effort above it, else the
+  nearest below.
+- **Routes.** A Claude request takes a permit from the provider's own
+  semaphore (`max_concurrent_requests`), not local admission. It compacts at
+  Claude Code's threshold, the ceiling less 33,000 tokens, while keeping
+  Quip's output reserve (`CompactionPolicy::for_external`). The `[context]`
+  settings apply as well: a configured reserve can only lower that trigger,
+  and with automatic compaction off the chat does not compact on its own and
+  blocks a request that would need compaction to fit, as a local chat does. No
+  Claude ceiling is below 49,384 tokens, Quip's smallest ceiling plus that
+  33,000: a smaller `default_context` is refused, and a smaller
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` is raised to it. A
+  ceiling whose trigger cannot hold the system prompt and tool schemas blocks
+  the chat and names the smallest larger choice that can, as a local ceiling
+  does. Its estimate is the previous reply's usage plus a Claude counter over
+  newer messages while the prefix is unchanged; otherwise Quip counts with
+  `count_tokens` where the endpoint answers it, else with the counter. A
+  failed count falls back to the estimate, except that a count that finds the
+  request over the window compacts before any request is sent. Messages record
+  the internal id. A chat whose saved Claude model its configuration no longer
+  serves blocks with `provider_unavailable: <code>` and the guidance; it is
+  never sent to a local model.
+- **Redaction.** Every tool result and `!` command output is journaled with
+  the chat's credential values replaced by `<redacted:NAME>`: secrets in its
+  snapshot and every credential in the env blocks of Claude Code's settings
+  files, whether Claude is on or off and whether Quip sends, refuses or never
+  uses the credential. URL passwords, credential query values and custom
+  headers that carry a credential count; a routing header such as
+  `x-portkey-provider` does not, since tool output can hold a file the model
+  edits next. A credential added to the settings during a run is redacted
+  from then on. The daemon keeps the last four values each credential
+  command printed, so a value is redacted (`<redacted:apiKeyHelper>`,
+  `<redacted:ant>`) after the command has printed a newer one. Full raw
+  output saved as a blob is kept as captured; reading it back goes through
+  the same redaction.
+- **Children.** A child that `agent_spawn` starts without naming a model
+  runs on its parent's selected model, with the parent's thinking, effort
+  and ceiling for it, written as the child's own model settings when it is
+  registered. Naming the daemon's model runs the child on that model. The
+  agent record's `model` stays the daemon's model string, which the
+  scheduler checks at claim; the child-models design replaces both.
+- **Goals.** `quip goal create`, `queue`, `replace` and `status` print
+  "Goal runs on Claude claude-opus-5-5 (metered API usage)" on standard error
+  when the chat's model is a metered or gateway-billed external model.
+
+- **In the terminal.** `/model` lists the rows with the `[Claude]` badge
+  (or `[Codex]`, followed by "untested" for an untested Codex model) and
+  names the endpoint host on the name line ("Model Name: Claude Opus
+  5.5 via llm-gateway.example.com"). The Effort and Context rows follow the
+  highlighted model: a Claude row lists its efforts (`low` to `max`) and its
+  own ceilings, and a 1M model reads `200K ─ ●400K (Recommended) ─ 1M`, so
+  1M is one Right away. Home selects the default. Choosing the default
+  saves `Context(None)`, any other choice `Context(Some(tokens))`, and an
+  effort `Effort(Some(id))`. Shift+Tab and `/effort LEVEL` walk and name the
+  model's efforts. When an enabled provider is unusable it lists no rows and
+  the panel ends with one dim line, "Claude unavailable: <guidance> Run
+  `quip provider check claude`." With more than one provider listed, the
+  footer shows the provider before the model: `(Claude) claude-opus-5-5 •
+  medium`. While a daemon retry waits, the working row reads
+  "Retrying (1/3) in 5s... (escape to cancel)", and a retry that fails adds
+  "Error: Retry failed after 3 attempts: <error>" to the transcript.
+  The daemon does not retry yet, so neither appears until retries are on.
+
+The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
+these paths against `FakeAnthropic` with sentinel credentials.
+
+### Codex models in chats
+
+With `[providers.codex] enabled` set to `"on"` or `"auto"`, each chat also
+lists the models the user's Codex configuration would serve through a
+provider Quip can call directly: an API key, a bearer token, a gateway, or a
+local provider without credentials. The setting ships `"off"`.
+
+```toml
+[providers.codex]
+enabled = "on"                 # auto | on | off (default off)
+# profile = "work"             # Codex's --profile: $CODEX_HOME/work.config.toml joins the layers
+reasoning_summary = "auto"     # auto | concise | detailed | none; Codex's model_reasoning_summary wins
+untested_models = false        # also list Responses Lite and code-mode models
+models = []                    # extra slugs to list
+max_concurrent_requests = 4
+# credential_env = "MY_KEY"    # the bearer for a provider that would need the Codex login
+```
+
+- **Per chat.** A chat resolves from its own captured environment and
+  working directory, as a `codex` started there would: `CODEX_HOME` (or
+  `~/.codex`), the system, user, profile and managed layers, the provider
+  (a `requirements.toml` pin, `model_provider`, else `openai`) and its table
+  (a table of that id in `requirements.toml` replaces the layers' whole):
+  `base_url` (or `openai_base_url` for `openai`), `http_headers`,
+  `env_http_headers`, `query_params`, `wire_api`, `requires_openai_auth`,
+  and the credential: `env_key`, `experimental_bearer_token` (even empty),
+  the `[auth]` command, none when `requires_openai_auth = false`, Quip's
+  `credential_env`, then `CODEX_API_KEY`. A FedRAMP key (`sk-proj-fedramp-`
+  or `sk-svcacct-fedramp-`) adds `X-OpenAI-Fedramp: true` and, for a
+  provider named `OpenAI` without its own base URL, goes to
+  `https://gov.api.openai.com/v1`, as in Codex. Values are read into memory
+  only, and each value's source names the layer that set it.
+- **Auth commands.** A provider's `[model_providers.<id>.auth]` table is
+  merged key by key over the layers, as Codex merges it, and read as Codex
+  0.175 reads it: `command` (required, not blank), `args`, `timeout_ms`
+  (default 5,000), `refresh_interval_ms` (default 300,000; 0 never expires
+  the token by age) and `cwd` (relative to the file that sets it, with `~`
+  expanded; default `CODEX_HOME`). Other keys are ignored, as Codex ignores
+  them without `--strict-config`. An absolute `command` runs as it is, one
+  with a `/` from `cwd`, and a bare name from `PATH`. The command runs only
+  when a request needs a token, with the chat's environment, `PATH`
+  without empty, `.` or relative entries, no standard input and its own
+  process group, which `timeout_ms` kills whole. Its trimmed standard
+  output is the bearer, reused until `refresh_interval_ms` passes or the
+  endpoint answers 401, which runs it again and sends the request once
+  more; concurrent requests share one run. Each new token meets the ChatGPT
+  token guard before it is sent. A failed run fails the request with
+  `Authentication` and `codex.auth_command_failed`, with one line of its
+  standard error, scrubbed and cut to 512 bytes. The command and its
+  arguments are held as secrets and scrubbed from error text, and tool
+  output is redacted of the last four tokens the command printed
+  (`<redacted:auth.command>`).
+- **Refusals.** What makes Codex 0.175 refuse to start makes Quip use
+  nothing from the configuration: a layer, trusted project layer or
+  `requirements.toml` it can't read or parse, or a key of the wrong type
+  (`codex.config_error`), and an invalid table under any provider id, such
+  as a reserved id, an empty name or an `openai` table that changes more
+  than `model_catalog_url` (`codex.provider_invalid`).
+- **Guards.** `chatgpt.com`, `chatgpt-staging.com` and their subdomains,
+  `chat.openai.com` and the host of the resolved `chatgpt_base_url`,
+  compared after IDNA mapping and
+  without a trailing dot, are refused before any byte is sent
+  (`codex.chatgpt_backend`), as is any credential, header or query value
+  that holds a ChatGPT access token (`codex.chatgpt_token`). There is no path
+  rule: a bearer gateway on its own host that serves `/backend-api/codex` is
+  direct. The Codex login itself (`auth.json`) is never read or used: a
+  provider that needs it is `codex.needs_codex_login`. A legacy top-level
+  `profile =` is `codex.legacy_profile`, as Codex refuses it.
+- **Rows.** The catalog is `model_catalog_json`, else `models_cache.json`,
+  else `codex debug models --bundled`, else none. The daemon keeps the
+  answers of `codex --version` and `codex debug models --bundled` per binary
+  path, size and modification time; a timeout or failed start is retried
+  after 30 seconds, concurrent first calls share one run, and the run
+  leaves the runtime worker free. A provider named `OpenAI`,
+  as Codex decides it, lists the catalog's API models by priority; any other
+  lists its `model`, the extra `models` and Codex's default. Listed models
+  are `codex/<slug>` with `display_id` set to the slug, the badge `Codex`,
+  the catalog's reasoning levels as efforts with Codex's default, images
+  when the catalog's input modalities include them, and context choices up
+  to Codex's effective window (the window at its effective percent, 95% by
+  default). Models that use Responses Lite or a code-mode tool format are
+  hidden (`codex.model_not_drivable`) unless `untested_models = true`, which
+  lists them marked "untested". `model` from the layers is the default; when
+  it is not listed, Codex's default is. When either is not drivable, the next
+  drivable model is, with a `codex.default_replaced` notice.
+- **Routes.** A Codex request goes to the provider's Responses endpoint with
+  `ResponsesProvider`, the chat's effort (else the one `[thinking.models]`
+  saves for the model, else the catalog default), Quip's
+  `reasoning_summary` when the model supports summaries and the effort is
+  not `none`, the catalog's verbosity, and the chat id as
+  `prompt_cache_key`. It takes a permit from the provider's own semaphore.
+  It compacts at Codex's auto-compact threshold while keeping Quip's output
+  reserve (gpt-5.5's 258,400-token window compacts at 226,100), and also
+  before 12,000 input items, with reason `request_limit`, below the API's
+  16,384-item cap. The `[context]` settings apply as well: a configured
+  reserve can only lower the token trigger, and with automatic compaction
+  off the chat compacts at neither trigger and blocks a request that would
+  need compaction to fit, as a local chat does. The estimate is the previous
+  reply's usage plus an OpenAI estimate over newer messages.
+- **Redaction.** Tool results and `!` output are redacted of the Codex
+  credential values, as for Claude.
+
+The runtime tests in `crates/quip-runtime/tests/turn_execution/codex.rs` run
+these paths against `FakeResponses` with a temporary `CODEX_HOME` and
+sentinel credentials.
+
+### Provider commands
+
+`quip provider` reports what a chat started in the current directory would
+use, resolved in the invoking process from Claude Code's files and the
+environment, as the daemon does. It prints labels only: variable names,
+settings layers, the endpoint host and the base URL without its userinfo or
+query, never a credential value.
+
+```sh
+quip provider list [--json]
+quip provider show claude|codex [--cwd DIR | --session ID] [--json]
+quip provider check [claude|codex] [--cwd DIR]
+```
+
+- `list` prints one row per provider: `enabled`, a status (`ready`,
+  `disabled` or `unavailable`) and a detail, which is the credential and
+  host when ready and otherwise the reason with its code. It runs no Codex
+  command while Codex is off.
+- `show claude` names the Claude Code version, the status and reason, the
+  config directory, the endpoint and the variable and layer that set it,
+  each credential slot ("Bearer token  (ANTHROPIC_AUTH_TOKEN, user settings
+  env)"), custom header names, an ignored project `.claude/` directory, the
+  default model and its source, billing, and one line per model with its API
+  window, default ceiling, output limit, efforts (the default starred) and
+  images. `--session ID` shows what that chat resolved, from the daemon.
+  It exits 3 when a chat started there would not list Claude, which
+  includes `[providers.claude] enabled = "off"`, and 7 for a missing
+  directory or unknown chat.
+- `check` runs the explicit checks and prints `[ok|notice|failed] name
+  detail` lines: `providers.claude.cli`, `.version` (oldest supported 2.1.0,
+  tested 2.1.340), `.credential` (or `.guard` for a refused token),
+  `.login` (`claude auth status --json`, compared with Quip's slots; a
+  subscription login refines `no_usable_credential`), `.reachable`,
+  `.project`, `.managed`, `.tls` and `.config`. Reachability is one free
+  `GET /v1/models?limit=1` with a 5 second timeout: 200 is reachable, 404 is
+  reachable without a Models API, and 401 or 403 is a rejected credential.
+  An answer from a host other than Anthropic's that carries
+  `anthropic-ratelimit-unified-*` headers adds a `.guard` notice that the
+  gateway appears to serve a subscription login upstream; nothing is
+  refused.
+  It exits 3 when Claude is unusable or off in settings, 8 when the endpoint
+  does not answer and 9 when it rejects the credential; a 5xx is a notice.
+  With Claude off, `quip provider check` alone prints that it is disabled
+  and runs nothing; `quip provider check claude` checks it anyway and still
+  exits 3 when everything answers.
+- `quip doctor` runs the same checks except `.login`, which it shows only
+  when Claude Code disagrees. They are notices unless `enabled = "on"`; with
+  Claude off the doctor prints one notice that it is disabled in settings.
+  A local model whose id starts with `claude/` gets a `providers.claude.ids`
+  notice, since an enabled Claude hides it.
+- `show codex` names the Codex version, the status and reason, `CODEX_HOME`,
+  the profile, the provider and the key that chose it, the base URL and its
+  source, the credential ("Bearer token  (experimental_bearer_token of
+  model_providers.gateway in ~/.codex/config.toml)"), header and query
+  names, the default model, billing, the catalog source, one line per model
+  (untested ones marked), and a `not yet` line for each model hidden as not
+  drivable. It exits 3 when a chat started there would not list Codex,
+  including `[providers.codex] enabled = "off"`.
+- `check codex` prints `providers.codex.cli`, `.version` (tested 0.175.0),
+  `.credential` (or `.guard` for a refused destination or token), `.login`,
+  `.reachable` and the `.project`, `.managed`, `.tls`, `.guard` and `.config`
+  notices. `.login` runs `codex login status` with the user's `CODEX_HOME`,
+  the one Codex command Quip runs there, and only for `check` and the
+  doctor; Quip keeps its leading phrase ("Logged in using ChatGPT") and
+  nothing after it. When the provider needs the Codex login, the phrase
+  narrows the reason (`codex.chatgpt`, `codex.api_key_login`,
+  `codex.token_login`, `codex.cloud_provider` or `codex.not_logged_in`).
+  Reachability is one `GET <base_url>/models` with a 5 second timeout, read
+  as for Claude. The exits are those of `check claude`.
+- `quip provider check` without a name checks each provider that is not off
+  and prints a notice for each that is. The first failing provider decides
+  the exit; with both off it exits 3.
+- The doctor shows `.login` only when it narrows the reason or fails, and a
+  local model whose id starts with `codex/` gets a `providers.codex.ids`
+  notice while Codex is enabled.
+
+The model flags and `--list-models` include Claude when it is enabled.
+`--model` takes `claude/claude-opus-5-5`, the label `claude-opus-5-5` alone,
+or `Claude/claude-opus-5-5`, and Claude Code's aliases resolve after
+`claude/` or with `--provider claude` (`--provider claude --model opus:high`).
+An unknown id prints the error any unknown model gets. With Codex enabled,
+`--model` also takes `codex/gpt-5.5` or the slug `gpt-5.5`. The rows come from
+the same in-process resolution, which reads Claude Code's and Codex's files,
+credentials included, into memory only and sends nothing.
+
+In print mode a turn that an unusable provider blocks exits 3 with
+`quip: provider unavailable (claude.no_usable_credential): <guidance>` on
+standard error. `--json` writes a typed record before `run_end`:
+
+```json
+{"version":1,"type":"error","run_id":"…","error":"provider_unavailable","code":"claude.no_usable_credential","guidance":"…"}
+```
+
+`rpc` returns the blocked run unchanged; its reason reads
+`provider_unavailable: <code>. <guidance>`, which
+`quip_types::ProviderUnavailable::parse` splits.
+
+The CLI tests in `crates/quip-cli/tests/print/providers.rs` and
+`crates/quip-cli/tests/print/codex.rs` run these commands with temporary
+homes, sentinel credentials, the fake `claude` and `codex`, `FakeAnthropic`
+and `FakeResponses`.
+
 ### Persistent goals
 
 Use `quip session list` to find the chat ID, then set an objective and any
@@ -1532,10 +3149,29 @@ The daemon keeps working when the client detaches and resumes eligible goals
 after restart. Use `quip goal SESSION_ID --help` for editing, queueing, and
 cancelling. A running attempt must settle before replacing its goal.
 
+To keep goals stopped after a restart instead, set `resume_after_restart =
+false` in `[goals]`, for example with `quip settings set
+goals.resume_after_restart false`. When a daemon starts with that setting, it
+settles the attempts the previous daemon left and then pauses every goal that
+is running or waiting, timed retries included, before it claims any of them. A
+goal the user paused, a blocked goal and a finished goal keep their state. Each
+pause is its own journaled goal operation whose reason is `RuntimeStopped`, the
+reason `quip stop --force` records, so a crash during startup leaves the
+remaining goals for the next start, which skips those already paused. The
+daemon logs `N goals paused at startup because goals.resume_after_restart is
+false`, and `quip doctor` reports the same count while that daemon runs. Resume
+each goal with `quip goal SESSION_ID resume` or `/goal resume` in its chat. The
+daemon reads the setting only when it starts, so a save takes effect at the
+next start; it is not reported as a pending restart, since restarting is what
+it controls. A daemon started without a settings file resumes goals.
+
 Inside chat, enter `/goal <objective>` to start a goal or `/goal help` to list
 the controls. Add acceptance criteria on separate lines beginning with `- `.
-The footer shows the current goal status. `quip resume` can find a chat by its
-goal objective.
+The footer shows the current goal status, such as `goal blocked: needs shell
+commands` for a goal that waits for an agent permission; it resumes by itself
+once you turn that permission on (see
+[Goals that need a permission](#goals-that-need-a-permission)).
+`quip resume` can find a chat by its goal objective.
 
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling
@@ -1570,7 +3206,8 @@ An answering turn reads the mail after a note on why the agent is stopped. It
 can use `read`, `grep`, `find`, `ls`, `load_skill`, `agent_list`,
 `agent_result`, `agent_mail_read`, and
 `agent_send` with an update, a question or an answer, and makes at most 16
-model requests. Other tools return a refusal as their result. A call from
+model requests. Other tools return a refusal as their result, decided before
+the call starts and ahead of any refusal by the agent permissions. A call from
 before the pause that never started shows that it did not run, and a call whose
 outcome is unknown shows a placeholder and stays unknown. Afterwards the agent
 returns to where it was: a paused agent stays paused, and a finished agent
@@ -1623,7 +3260,7 @@ attempt in a row.
 A running recipient reads mail in its next model request. Mail accepted during
 a tool group is in the request after that group, and mail accepted while the
 session waits for an inference slot is in the request it is waiting to send.
-Queued steering is applied first, so it comes before the mail, as in Pi. Mail
+Queued steering is applied first, so it comes before the mail. Mail
 that arrives while the session writes its final response, or during a tool
 group that registers an `agent_wait`, continues the same run: the next request
 carries it after that response or group, and the wait stays registered. An
@@ -1730,10 +3367,17 @@ Mail reaches the model as numbered messages. Each says who sent it and when,
 and as whom when the user wrote it. A question shows the exact `agent_send`
 call that answers it, or says it was already answered. The batch ends with the
 questions its recipient owes and the answers it waits for. Mail staged before
-this change keeps its earlier form. An `answer` that names neither `reply_to`
-nor `recipient` answers the only open question its sender owes; with only
-`recipient`, the only one it owes that recipient. When that is not exactly one,
-the call is refused with the open question IDs. A second answer to the same
+this change keeps its earlier form. Messages are named by the last eight
+characters of their IDs, as in the terminal, here and in Quip's refusals and
+notices; the exact calls and the batch's JSON record give whole IDs. IDs are
+UUIDv7s, whose first eight characters are the time they were made and are
+shared by every message and chat made within about a minute, so naming a
+question by its start could name the asking child's chat or another question
+as well. Mail staged before the last eight were used (format 2 of the
+batch's record) keeps naming messages by the first eight. An `answer` that
+names neither `reply_to` nor `recipient` answers the only open question its
+sender owes; with only `recipient`, the only one it owes that recipient. When
+that is not exactly one, the call is refused with the open question IDs. A second answer to the same
 question is refused with the first, for example `Not sent: 7f3a1b2c was already
 answered by the user acting as you at 12:04: '...'. Send an update with
 reply_to to add to it.` When the user sends mail as one side of an edge, that
@@ -1805,7 +3449,7 @@ worktree child whose checkout may exist but whose registration did not commit
 settings), and a `git_integrate` or `git_worktree` call whose Git command may
 have run.
 
-In the terminal, the pending area shows agent mail below Pi's queued
+In the terminal, the pending area shows agent mail below the queued
 messages and their Alt+Up hint, which do not change. The terminal reads the
 chat's mailbox every 250 ms. A question shows as `Agent question (Builder ·
 5d1e9a7c): ...` with the message's short ID, followed by `↳ /agents reply
@@ -1830,7 +3474,7 @@ records where it was staged, so these labels need no guessing. A message an
 answer run sent says so in its recipient's transcript, and each message there
 shows its kind, origin, sender and short ID: the last 8 characters, which
 differ between IDs made within the same minute. Esc still only aborts the
-turn, as in Pi.
+turn.
 
 `/agents` lists the chat's direct agents with their state and pause cause,
 whether each is answering mail in a one-turn run, its unread mail in both
@@ -1888,7 +3532,9 @@ background. Quip does not stop a model's response or a started call to deliver
 mail; only `bash` moves aside.
 
 A job keeps its directory as busy as the turn that started it did, because a
-shared child that writes works alone in its checkout. While a shared child's
+shared child that writes works alone in its checkout. A job that a restarted
+daemon re-attaches holds the directory its chat runs in, the chat's override
+when it has one, as before the restart. While a shared child's
 job runs, no other chat starts a turn or a `!` command in an overlapping
 directory, and the root says `a shared child is still working in this
 directory`; while any other job runs there, a shared child that writes does
@@ -1954,20 +3600,28 @@ a reply to a question its recipient still waits on, starts a turn; an older
 update is read at the recipient's next turn. Use a schema 16 binary when
 rolling back a daemon that has done so.
 Status mail, delivery decisions, run origins, mailbox summaries, each
-message's state and background jobs use local protocol 5, so run
+message's state and background jobs need local protocol 5 or later, so run
 `quip restart` after updating.
 
 ### Terminal controls
 
 The terminal client displays the transcript, current model progress, run state,
 and input editor. Live previews are temporary snapshots; saved messages replace
-them when committed. Oversized saved text shows a bounded preview and its blob
-reference. Full text remains stored for model replay and print output.
+them when committed. Each generation starts from an empty preview, so only a
+generating preview holds text the transcript lacks. In every other phase,
+whether a tool runs, the executor waits for the model, counts tokens or
+compacts after a call, or the run has completed, paused or blocked, the saved
+message holds the preview's text, thinking and calls, and the preview draws
+none of them; it draws only its latest call, and only when the transcript
+window lacks that call. Calls are matched by their durable ID, which the
+preview carries once the generation ends. Oversized saved text shows a
+bounded preview and its blob reference. Full text remains stored for model
+replay and print output.
 
-An image in a tool result shows Pi's fallback line, such as
-`[Image: [image/png] 800x600]`, wherever Pi shows the tool's output. As in Pi,
-a result's image lines come right after the last of its text, in the order the
-images appear. Lines Pi does not show, such as resource references, keep their
+An image in a tool result shows a fallback line, such as
+`[Image: [image/png] 800x600]`, wherever the tool's output is shown. A
+result's image lines come right after the last of its text, in the order the
+images appear. Other content lines, such as resource references, keep their
 place. The client reads the dimensions from the first 64 KiB of the stored
 image, up to eight images per request, and remembers them by content hash while
 it runs. Until the read returns, the line is `[Image: [image/png]]`, and it
@@ -1976,25 +3630,24 @@ a JPEG whose frame header lies beyond the first 64 KiB, or bytes of another
 format than the image's media type. A read that loses its connection is made
 again once the client next reaches the daemon; an image whose read loses it
 three times in a row, with no image read in between, also keeps the line
-without a size. Images in user messages keep Quip's
-`[Image: <type>, <bytes> bytes, blob <hash>]` line, where Pi shows only the
-message text. The terminal does not draw images inline yet.
+without a size. Images in user messages keep the
+`[Image: <type>, <bytes> bytes, blob <hash>]` line. The terminal does not draw images inline yet.
 
-Colors follow the theme that `[appearance] theme` names, or Pi's generated
-`system` theme without one. A theme file, or Pi's built-in `dark` or `light`,
+Colors follow the theme that `[appearance] theme` names, or a generated
+`system` theme without one. A theme file, or the built-in `dark` or `light`,
 colors the first frame. For the `system` theme, the client asks the terminal at
 startup, and again at `/reload`, for its foreground, background and 16 palette
-colors. It draws with Pi's ANSI fallbacks until they first arrive, then
+colors. It draws with ANSI fallback colors until they first arrive, then
 repaints everything, including saved Markdown, with colors solved from them. A
 color the terminal does not report again at `/reload` keeps its earlier value.
-Transcript notices and labels use the theme tokens of their Pi counterparts:
-status and history notices, truncation notes and imported-entry notes use `dim`,
-interrupted output `error`, unexecuted tool fragments `warning`, and the labels
-of custom messages, skills, panels and agent activity a bold
-`customMessageLabel`. As in Pi, the text of those cards uses
-`customMessageText`, but their labels and the headings, quotes and code in their
-Markdown do not. The Q logo keeps its own colors under every theme, and picks
-them from the background the terminal reports.
+Transcript notices and labels use these theme tokens: status and history
+notices, truncation notes and imported-entry notes use `dim`, interrupted
+output `error`, unexecuted tool fragments `warning`, and the labels of custom
+messages, skills, panels and agent activity a bold `customMessageLabel`. The
+text of those cards uses `customMessageText`, but their labels and the
+headings, quotes and code in their Markdown do not. The Q logo keeps its own
+colors under every theme, and picks them from the background the terminal
+reports.
 
 | Control | Behavior |
 | --- | --- |
@@ -2008,14 +3661,17 @@ them from the background the terminal reports.
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into expanded boxes, a group under its row, while reads and fetched pages stay at their collapsed header as long as the `reads` switch is on, and clears what clicks opened. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
+| Click | Fullscreen only: show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
+| Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
 | Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
 | Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
+| Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
 
@@ -2024,8 +3680,8 @@ Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 file to close, as in `external_editor = "code --wait"`. Saving and exiting
 returns the text to the draft for review before submission.
 
-Transcript search follows Pi 1.8. Its panel opens at the top right of the
-fullscreen chat and shows the selected match number and the match count. Enter
+Transcript search opens a panel at the top right of the
+fullscreen chat that shows the selected match number and the match count. Enter
 or Ctrl-G selects the next match and Shift-Enter or Ctrl-Shift-G the previous
 one. Both wrap around, and you can also click the arrows at the bottom of the
 panel. Matching is literal and ignores case. Whitespace in the query matches
@@ -2033,7 +3689,7 @@ any run of spaces or a line wrap, so a phrase can span rows. A match that is
 off screen scrolls to one third of the way down. Selecting a match also stops
 the view from following new output, even when the match is already on screen.
 The draft stays unchanged. Esc or Ctrl-Shift-F closes the search and keeps the
-current scroll position. As in Pi, the search field ignores Ctrl-C, so close
+current scroll position. The search field ignores Ctrl-C, so close
 the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. Search also closes when the client suspends or opens
 the external editor.
 
@@ -2045,13 +3701,279 @@ scroll down to the end to return to the newest output. Prompt jumps stop at
 each user prompt and at each reply without tool calls, including one that is
 still streaming.
 
-Fullscreen mode captures the mouse, so Quip selects text itself, as Pi 1.8
-does. Drag over the transcript to select it cell by cell; wide characters are
+By default the transcript draws each successful tool call on one row, as
+Claude Code does, instead of in a box. Consecutive reads, searches,
+listings, web calls, shell commands and other calls share an activity row,
+across assistant messages, that counts them by verb in the order they were
+first made, with the counts in bold: `Read 3 files, searched 2 patterns, ran 2
+commands`. Repeated reads of one path count once. A row of one call names what
+it acts on: `Read src/lib.rs:10-40`, `Searched /fn main/ in src (12
+matches)`, `Ran cargo test (240 lines, 3.1s)`; times under a second are left
+out. An edit or write has a row of its own, `Edited src/calc.py (+6 -4)` or
+`Created tests/test_edge.py (32 lines)`, and consecutive edits of one file
+share one, `(+9 -5, 2 edits)`. A shell command that exits with a non-zero
+status folds too, marked `· exit 1`, or `· 2 failed` on a shared row, in the
+error color, with one `⎿` line per failed command giving its last line of
+output. A command that printed nothing, or more than 16 KiB, whose history
+keeps only the head of the output, gets its exit there instead. The `⎿` line
+outlasts the mark when the terminal is too narrow for it. A command that
+moved to the background while it ran (see [Coordinated agents and agent
+mail](#coordinated-agents-and-agent-mail)) is still running when its call
+settles, so it has a row of its own that joins no other and is not counted
+among the commands that ran: `Moved cargo build to the background (job
+3c4d5e6f)`, naming the job by the eight characters `/jobs` shows, with no
+time or line count. Its exit arrives later as mail. Rows have no blank rows between them and one blank row around them.
+Hidden thinking before visible text still shows `Thinking...`; thinking in a
+message that has only folded calls draws nothing. A run of rows ends at text,
+visible thinking, a box, a change row, an agent or mail row, or a notice.
+
+The counts come from the calls' display facts (see [Tool display
+facts](#tool-display-facts)); without them, from an older daemon or an
+invocation recorded before them, a row names its target and leaves the counts
+out. A row never wraps. When it is too wide, the target is cut with `…` first,
+then the time and the line count are dropped, then the verb phrase is cut, and
+the diff counts and failure marks go last. These stay in boxes whatever
+the switches say: failed calls other than a shell command's exit, including
+refusals and cancellations, and a command whose exit is not known, which
+includes one Quip stopped at its timeout or output limit: its box keeps the
+note that says so. A failed
+call's box is drawn by its tool's own renderer and shows that tool's cap
+while collapsed: a command's last five lines, grep's first
+fifteen, find's and ls's first twenty, read's first ten, an edit's or a
+write's whole error, and the first ten of a tool without a renderer. A call
+whose outcome is unknown is an error box followed by a dim line. In an
+ephemeral chat whose call is still unknown, that line names the command that
+settles it, `quip run
+reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
+ephemeral chats' effects. A saved chat's call has no such command yet, and a
+call recorded as settled whose result still reports an unknown effect has
+nothing left to settle, so for those the line says to check the effect before
+you continue. With every switch off, as in the `full` preset, the call is
+its box alone, with no line.
+
+While a run is live, a call that has not settled is a live row at the end of
+the transcript: Quip's spinner, the call's verb in the present tense with its
+target, and, for the call the run is executing, from the first second, how
+long it has run by the terminal's clock since the terminal first saw it start:
+`⠋ Reading src/lib.rs`, `⠋ Searching /TODO/ in src`, `⠋ Writing NOTES.md…`, `⠋
+Editing src/calc.py…`, `⠋ Running cargo test · 12s`, `⠋ Starting Reviewer…`,
+`⠋ Waiting for Tester`. Quip runs a message's
+calls in order, so the calls after it wait, and they, like a call the model is
+still streaming, show no time. A write's or edit's text is not shown, hence
+the `…`. The row is cut as other rows are. With the kind's switch off, or while
+Ctrl-O is on, the call is its pending box instead, with
+a write's preview. The rows before the first such call are drawn once; the
+calls after it are drawn on every frame, before the notices that follow them,
+so the spinner and the time move without drawing the transcript again. A call
+the model is still streaming is drawn the same way under the streaming reply.
+A pending call ends a run of rows, so a message's hidden thinking shows
+`Thinking...` while its call runs; when the call settles, it joins the row
+above it and the thinking is absorbed. A click on a live row shows the call's
+pending box, and a click on that box returns the row. In regular mode, a live
+row that rows after it have pushed into scrollback keeps the spinner frame and
+time it was last drawn with, since a change there would take a full reprint on
+every frame; the live rows still on the screen keep moving.
+
+Ctrl-O shows everything a row folds, as Claude Code's show-all view does, but
+in place. A row of one call becomes the call's box at its expanded level. A
+row of several calls stays as a header, and each call's box follows it, with
+the `Thinking...` rows the row absorbed between them. A read or a fetched page
+stays at its collapsed level,
+its `read <path>` header without the file or the page's first ten lines, while
+the `reads` switch is on, so Ctrl-O never prints a whole file; with `reads`
+off it shows the file. An edit's box shows its diff. A second
+Ctrl-O folds every row again, and each Ctrl-O clears what clicks opened.
+With every switch off, as in the `full` preset, there are no rows but agent
+rows, and Ctrl-O expands or collapses every box.
+
+A click shows one more level of one item, as a click on a folded row does in
+Claude Code, and then toggles boxes between their two levels. A row of
+several calls opens into each call's box at its collapsed level: a command's
+last five lines, a search's first fifteen, a read's header without the file,
+and for a tool without a renderer of its own, such as `web_fetch` or an MCP
+tool, the fallback of its first ten lines. A click on one of those boxes
+toggles it between its collapsed and expanded levels, so a second click on a
+read shows the file. A click on the row closes the group. A row of one call
+becomes its box at the collapsed level, a second click shows the expanded
+level, and a third returns the row.
+An edit's diff is the same at both levels, so its row and its diff box simply
+toggle. Under Ctrl-O a click on an open group's row closes it, and a click on
+a single call's expanded box returns its row.
+
+Alt-O does what a click does from the keyboard, and in regular mode, which has
+no mouse, it is the only way to open one item. It focuses the newest item on
+screen, which while the view follows output is the newest item in the chat: an
+activity, change, agent or mail row, a tool box, a thinking block, a mail
+card, or a skill, compaction or branch-summary card. The focused item takes
+the selection background over all its rows, a box's padding included, and the
+editor's cursor hides while it has focus. A terminal that reports no colors
+shows it in reverse video. Up and Down move to the previous or next item, and
+in fullscreen the view scrolls to keep the focused one shown, its last row
+above the jump button. Alt-O itself scrolls only when no row of the item is
+shown, so a view that follows output, showing only the tail of a tall item,
+stays put and keeps following. Enter or Space shows one more level of it, as a
+click does, and focus follows a row into the box it becomes and back to the
+row. Esc or a second Alt-O leaves and interrupts nothing, so a running turn
+goes on until the next Esc. Any other key, or a paste, leaves and is then
+handled as usual: typed or pasted text reaches the editor, so the next Enter
+sends it, and Ctrl-O toggles every row. Opening a dialog, a selector or
+search, or switching chats also ends focus. Leaving keeps the view where focus
+scrolled it.
+
+In regular mode, the rows above the ones the next frame can redraw are in
+scrollback, where any change takes a full reprint. So there Alt-O starts on,
+and Up and Down move among, only the items whose rows are all below that line;
+with none, Alt-O says `No items to inspect on screen.` An item that output
+pushes above that line keeps focus. Toggling it reprints the chat once, after
+fetching the diffs it shows, as Ctrl-O does. Leaving it or moving off it
+reprints nothing: its rows still on the screen lose the highlight, and those
+in scrollback keep it, as a live row there keeps its spinner frame, until a
+full reprint for another reason, such as Ctrl-O, draws them again.
+
+Agent tools have rows of their own, as Claude Code's background agents do.
+No switch governs these rows, and the `full` preset draws them too. Each is drawn from the call, its result and the names
+of the chat's parent and children alone, never from an agent's current state,
+so it never changes once drawn and reads the same after a restart. A spawn is
+a launch block, `⏺ Reviewer(<the objective's first line>)` over `⎿  Started
+in the background · /agents to manage`, with the child's model between the two
+when it is not the model that made the call. Spawns of one message share a
+launch tree, `⏺ 2 agents started (/agents to manage)`, with each child's name
+and objective on a branch, and after the objective the child's model when it
+is not the spawner's; the objective is cut to eight columns before that model
+is dropped. While a later spawn of the message is still
+starting, the spawns before it that have started wait below the drawn rows
+with the running calls, each as its launch block, so the tree is drawn once,
+complete. Spawns of separate messages are separate blocks even with nothing
+visible between them: the first is drawn before the next message exists, and
+a tree would redraw it. Every other agent tool is
+one row: `⏺ Sent Tester an update: <first line>`, `⏺ Asked Reviewer: …`, `⏺
+Answered Tester: …`, `⏺ Redirected Tester: …`, `⏺ Reported the result to
+main: …`, `⏺ Wait for Tester`, `⏺ Wait for an answer (question 7f3a91c2)`, `⏺
+Paused Tester`, and `⏺ Reopened Tester: <objective>` or `⏺ Resumed Tester`.
+`agent_list`, `agent_result` and `agent_mail_read` fold into activity rows
+with the `reads` switch, as `Checked agents`, `Read Tester's result` and `Read
+mail 7f3a91c2`; a row of several calls names the agent of its one result,
+`checked agents, read Tester's result`, and counts several, `read 2 agent
+results`. A mail read names its one message by the eight characters its mail
+row shows and counts more, each message once, `read 2 messages`; its box
+names the messages and shows the text it read. A plan from
+`propose_plan` is one row that names its outcome: `⏺ Plan approved 14:03: 3
+steps · 2 sub-agents on other models (plan 7f3a91c2)`, `⏺ Plan not approved:
+keep planning`, `⏺ Plan declined`, or `⏺ Plan not shown: <reason>`; a result
+it does not recognise is quoted, `⏺ Plan: <its first line>`, rather than read
+as an answer. A refused
+or failed agent call stays an error box. A row too wide for the terminal
+cuts the objective or message with `…`, then drops the model, then `/agents to
+manage`. Ctrl-O or a click opens an agent row into a box, which says in
+words, never in JSON, what the call asked for and what its result recorded:
+a spawn's objective, workspace, model and permissions; a message's body and
+`Sent to Tester · mail 1ae917e2`; a result's summary, changed paths, checks
+and unresolved items; a plan's steps and the sub-agents it grants. A result
+keeps at most 8 KiB of what it recorded in the window: a list keeps its first
+32 children, each objective cut to 200 bytes, and a result its checks,
+unresolved items and changed paths before the start of its summary, and the
+box counts what was left out, such as `… 8 more agents`. A result that does
+not read as one, such as a result over 16 KiB that the executor saved as a
+blob, shows its stored text with the ten-line fallback cap instead.
+
+Rows name agents as the chats do: the root chat is `main`, and a child goes by
+its spawn's `name`. Before it paints a history window, the terminal asks the
+daemon for the names a spawn in the window does not give, the parent's with
+`GetSession` and a child's with `ListAgents` and `GetSession`, and remembers
+them for the chat. An agent it cannot name, because the daemon was busy or the
+agent is neither the parent nor a child, shows `agent ` and the last eight
+characters of its ID.
+
+With the `mail` switch on, delivered agent mail is one row per message: `⏺
+Tester: <first line>` for an update, `⏺ Tester reported its result: …` and `⏺
+Reviewer answered: …`. A question shows its body under its row, up to ten
+lines and the expand hint. A parent's redirect, `⏺ main redirected you:`, and your
+own message to a child, `⏺ You, from main:`, show their whole body, from its
+first line that is not blank. With
+`mail` off, as in the `full` preset, each message is a custom card titled
+`Agent activity`, over its origin (`Agent`, `User`, or `Legacy` for mail
+older than coordinated agents), kind, sender and short ID, and the Markdown
+body. Ctrl-O or a click opens a mail row into that card.
+
+The rows are drawn from pieces. A grouping pass, which reads no Markdown and
+wraps nothing, turns the window's entries into pieces: an entry's text, a
+call's box, an activity row, a change row, an agent row, a message's row or
+card, or the notices after an entry. It
+runs whenever the window, a switch, a fact, a diff or a click changes. Each
+piece keeps the rows it was drawn with and everything they depend on besides
+the width and theme, so only pieces that changed are drawn again: appending a
+node draws the pieces it adds, a fact draws only the row that shows it, and a
+new or changed agent name draws only the rows and boxes that name that agent.
+Pieces are taken from the newest back until they hold more rows than the
+transcript keeps, so older pieces whose rows would be dropped are neither
+drawn nor kept, and the edits whose patches the terminal fetches are read from
+the pieces last drawn while nothing has changed.
+
+An edit's box, which is where an edit is with the `changes` switch off or
+while Ctrl-O is on, shows its diff whether tool output is expanded or not: removed lines as `-12 text`, added lines as `+12 text`, four
+lines of context as ` 13 text`, and `...` where lines are skipped. When one
+line is replaced by one line, the words that changed are shown in inverse
+video, chosen as jsdiff's `diffWords` chooses them. The diff comes from the
+patch the edit recorded, which the terminal fetches with `GetToolPatch` once
+the call's display facts say it has one. An edit on a change row needs only its
+counts, so its patch is not fetched until its box is shown. Until the patch
+arrives, the box shows `Loading diff…`. A daemon too old to send patches shows
+`Diff unavailable from this daemon; quip restart to update`. A patch the daemon
+could not read, or one still failing after five tries against a busy or
+unreachable daemon, shows `Diff unavailable: the daemon could not send it`
+until the terminal reconnects. A patch the edit displayed only in part ends
+with `... (diff truncated; the full patch is saved as blob <sha12>)`. The patch
+arrives with the edit's display facts, which give the file's length after the
+edit, so line numbers are padded to the longer file's line breaks plus one and
+a final `...` is shown only when lines follow the last change. An
+edit recorded before those facts, or one sent by an older daemon, pads to the
+last line a hunk covers and shows a final `...` after four lines of context.
+Two differences from the reference agent remain open. `similar`, which
+produces Quip's patch, and jsdiff, which the reference agent uses, can choose
+different hunks around repeated lines. Once a pending edit's arguments are
+final, the reference agent draws its diff before the tool runs, computed from
+the file in its own process. Quip's terminal does not
+read the project's files, and the daemon has no request for such a preview yet,
+so a pending edit's box, such as that of an edit waiting behind a running
+command, shows only its title until the call settles, as it does while the
+arguments stream. This difference is not one of the deviations the design
+permits: closing it needs a daemon request that the design does not define yet.
+The local `pending` PTY scenario compares that state with the reference agent
+and reports it as a known gap. A pending write's box shows a preview of its
+content: the first
+ten lines, without empty lines at the end, then `... (N more lines, M total,
+ctrl+o to expand)`. Quip draws a write's lines in the tool output color,
+without syntax highlighting. Every shortened box ends with a hint: the count muted, then `ctrl+o` dim and
+` to expand)` muted.
+
+Patches are fetched by a task of their own, on separate connections, so the
+250 ms refresh never waits for them. At most two are fetched at a time: edits
+on screen first, then the rest of the history window, newest first. Converted
+diffs are cached by tool ID, up to 8 MiB. The cache drops the diffs of edits
+that left the window first, then the window's oldest, and never one on screen.
+A diff dropped from the cache is fetched again only when its edit is on
+screen, and once the window's diffs do not all fit, the rest of the window is
+no longer fetched ahead.
+
+In regular mode, a box that appears above the screen changes rows in
+scrollback, which takes a full render, and so would each diff arriving after
+it. So there Ctrl-O, an appearance saved in `/settings` such as the `full`
+preset, and Alt-O's Enter or Space first fetch the diffs of the edits whose
+boxes they show, newest first and before any other, and change the transcript
+once they are in, or after two seconds at most. A second Ctrl-O while the
+first waits cancels it. Diffs that miss the two seconds show `Loading diff…`
+and appear together once all of them still being fetched are in, so they take
+at most one more full render. Diffs the terminal stopped fetching, those of edits that left the
+history window or that are off screen once the window's diffs no longer fit
+the cache, are not waited for. Fullscreen has no scrollback to reprint and
+changes at once.
+
+Fullscreen mode captures the mouse, so Quip selects text itself. Drag over the transcript to select it cell by cell; wide characters are
 selected whole. A double click selects a word and a triple click a line, and a
 fourth click starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and
 `.`, iTerm2's word characters, so a path or a hyphenated name is one word.
 Words follow Unicode's default word bounds, so in Japanese or Chinese text a
-double click selects one ideograph where Pi's dictionary picks a whole word.
+double click selects one ideograph rather than a dictionary word.
 Dragging onto the first or last transcript row scrolls one row every 50 ms.
 The selection stays on its text while the view scrolls or output arrives, and
 the wheel still scrolls. When the button comes up, Quip copies the selected
@@ -2060,7 +3982,7 @@ lines stay separate, without trailing spaces. ` Copied! ` then shows for a secon
 top right of the screen; a failed copy shows the clipboard's error, or `Copy
 failed`, for five seconds. A plain click, a press below the transcript,
 switching chats or branches, and suspending the client clear the selection. A
-resize keeps it on the same rows and columns, as Pi does, even when the
+resize keeps it on the same rows and columns, even when the
 transcript wraps again under it. Fullscreen also asks the terminal to report
 focus changes: losing focus ends a drag in progress and drops what it
 selected, while a finished selection stays. Regular mode leaves the mouse to
@@ -2076,7 +3998,7 @@ paste, and any other key cancel. Ctrl-C twice still detaches. In the resume
 picker, Ctrl-D (or Ctrl-Backspace with an empty search) asks the same question
 for the selected row in the header, with the keys on the row below so a long
 name cannot hide them. The picker refuses the attached chat, delegated agent
-rows, and rows that are still working. As in Pi, a refusal shows in red in
+rows, and rows that are still working. A refusal shows in red in
 the header for three seconds and a result for two. A picker delete removes the
 row and keeps the search text, scope, and nearest selection. After `/delete`, Quip
 returns to the picker and shows `Deleted chat NAME.` An unnamed chat goes by
@@ -2111,49 +4033,56 @@ backup of the previous schema. A build from before chat deletion refuses that
 journal by its schema version. Use a schema 11 binary when rolling back a daemon
 that has deleted a chat, or restore the backup.
 
-Pi's hosted-service commands explain their local replacements instead of
+The hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
 shared chats and points to `/export` for an HTML page or a JSONL file another
 Quip can import. `/bug` asks for `quip doctor` output in a GitHub
-issue. `/login` and `/logout` describe endpoint credentials in
-`[execution.auth]`, since Quip has no provider login. `/changelog` shows the
+issue. `/login` opens a "Select provider to configure:" selector over the
+chat's providers, with a search line, arrow keys and a status suffix on each
+row:
+`✓ env: ANTHROPIC_API_KEY` for a key from the shell, `✓ configured` for one
+from settings, a helper or a Codex provider, `• not configured`, `• off in
+settings`, or a short reason Quip can't use it, such as `• ChatGPT login
+can't be used by Quip`. When the two providers authenticate differently,
+each row carries a tag: `[API key]`, `[account]` for a helper, `ant`
+profile or Codex auth command, or `[subscription]` for a Claude
+subscription, a ChatGPT login or a Codex provider that needs Codex's own
+login. Enter opens the provider's panel, for a provider configured outside
+Quip: the status, then, once its first check finishes,
+`quip provider show`'s fields and `quip provider check`'s lines, and the
+full reason for an unusable provider. Opening a panel for the first time in
+a chat checks the provider; Enter rechecks. A provider that is off in
+settings is not checked until Enter, which its panel offers as "check
+anyway", since the check runs its credential command and sends a request.
+The daemon drops the chat's cached resolution, resolves the provider again
+from the chat's environment snapshot and directory, and runs
+`claude --version` and `claude auth status --json`, or `codex --version`,
+`codex debug models --bundled` and `codex login status`, plus the free
+reachability request, with any credential command run through the daemon's
+credential cache, so the check probes with the value the chat sends. The
+daemon keeps the login answer for the chat until its next Recheck: when
+Quip found no credential it can use, the chat's rows, `/model` and a
+blocked turn then give the narrower reason, such as `codex.chatgpt` for a
+ChatGPT login, and the selector shows it. Escape goes back to the selector
+the panel was opened from. `/login claude` or `/login codex` opens that
+panel directly, and Escape then closes it; any other argument starts the
+search. Quip never signs in, and the panel shows labels, never a
+credential. An older daemon refuses the check and the panel says to run
+`quip restart`. `/logout` says that there are no stored credentials to
+remove, since Quip stores none, and points to
+`claude auth logout` and `codex logout`. `/changelog` shows the
 installed version and source revision with a link to the commit history.
-`/pi-settings` opens the same appearance settings as `/appearance`.
+`/appearance` opens the Appearance page of `/settings`.
 
-`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. In
-fullscreen mode a Fullscreen table follows Pi's tables. It is a Quip
-addition, since Pi has no fullscreen mode, and regular mode leaves it out
+`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. The
+Other table includes Alt-O, since it works in both modes. In fullscreen mode a
+Fullscreen table follows the other tables. Regular mode leaves it out
 because its keys work only in fullscreen.
-
-`/reload` reads the keybinding file, the saved settings and the theme files
-again and asks the terminal for its colors again. In a chat, the daemon reads
-the chat's context files and prompt templates again at the same time, and then
-restarts its extensions. While the two halves run, the status line reads Pi's
-`Reloading keybindings, extensions, skills, prompts, themes, and context
-files...`, which Pi shows in a box in the editor's place. As with Pi's box,
-keys and pasted text do nothing meanwhile, so the draft stays as it was and
-nothing is sent, except that Ctrl+C twice still exits. Nothing changes until
-both have finished. If the daemon's half fails, the transcript shows Pi's
-`Error: Reload failed: <message>` and the terminal keeps its keymap, theme and
-settings. Otherwise, as in Pi, earlier status, warning and error lines leave
-the transcript, the keymap and theme files are replaced, and the saved theme
-applies, with `--use-theme` kept and Pi's fallback notice for a theme that
-cannot load. The saved **Show thinking** choice applies only when it changed,
-so a Ctrl-T choice stays, as it does in Pi, whose Ctrl-T saves it; the Ctrl-O
-choice stays too. One line then reads `Reloaded keybindings, extensions,
-skills, prompts, themes, and context files`. With no chat open, only the
-terminal's files reload and the line reads `Reloaded keybindings and themes`;
-Pi always has a session, so this case is Quip's. A reload ends without a
-message and changes nothing when its chat is left before it finishes, or, for
-one started with no chat open, when a chat opens. While a response streams,
-`/reload` answers `Warning: Wait for the current response to finish before
-reloading.`, and while compaction or a branch summary runs, `Warning: Wait for
-compaction to finish before reloading.`, and nothing reloads.
-
-Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
+Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
-`/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
+`/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
+turn after its blockers are resolved.
 During an active turn, Enter submits a steering message after the current
 response and tool group. Alt+Enter queues a follow-up for when the turn would
 otherwise finish. Alt+Up moves pending input back to the editor, with steering
@@ -2163,13 +4092,12 @@ An ephemeral chat keeps it in memory for the lifetime of the chat.
 Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
 
-`/debug` writes Pi's diagnostic log to `logs/quip-debug.log` in the state
-directory, replacing the previous one, and adds a notice with its path. Pi
-names the same log `pi-debug.log`. As in Pi, the log records the terminal
-size, then every row of the chat at the current width with its visible width
+`/debug` writes a diagnostic log to `logs/quip-debug.log` in the state
+directory, replacing the previous one, and adds a notice with its path. The
+log records the terminal size, then every row of the chat at the current width with its visible width
 and its styled text as a JSON string, then the messages of the loaded history
 page, one JSON object per line. Each row is recorded as drawn, cut at the
-terminal width, so no `w=` exceeds the width, as no Pi row can. Quip adds the
+terminal width, so no `w=` exceeds the width. It also records the
 client version, protocol,
 layout, `TERM`, `TERM_PROGRAM`, whether colors are 24-bit, and the attached
 chat, branch and run. Nothing is fetched for the log, so stored images and
@@ -2182,73 +4110,131 @@ chat, every row and the messages read `<omitted: ephemeral chat>`, and only
 the row widths remain. The rows are left out the same way while the resume
 picker names an ephemeral chat, in a row, a row's rename or delete prompt, or
 the note that it was deleted; a persistent chat's messages are still written.
-As in Pi, `/debug` works while a turn runs, is not in the slash menu or the
+`/debug` works while a turn runs, is not in the slash menu or the
 input history, and only the exact text counts: `/debug` with arguments is
 ordinary input, so a prompt template named `debug` still runs. Alt+Enter
-during a turn queues `/debug` as a follow-up message instead, as Pi does. A
+during a turn queues `/debug` as a follow-up message instead. A
 write that fails shows `Debug log failed:` and the error in the
-status line. Pi always has a session open; Quip writes the log only while a
+status line. Quip writes the log only while a
 chat is attached, and without one `/debug` asks you to open a chat.
 
-Shift-Ctrl-D writes the same log, like Pi's global debug key, even over the
+Shift-Ctrl-D writes the same log from anywhere in the chat, even over the
 tree, settings, dialogs and transcript search, which stay open. It is not a
-key binding, and `/hotkeys` does not list it, as in Pi. Only terminals that
+key binding, and `/hotkeys` does not list it. Only terminals that
 report Shift with Ctrl can send it, such as kitty, Ghostty, WezTerm, or iTerm2
-with CSI u reporting. Elsewhere the press arrives as Ctrl-D, as in Pi. Without
-an attached chat, as in the picker `quip resume` opens, the key does nothing,
-as in Pi's `--resume` selector.
+with CSI u reporting. Elsewhere the press arrives as Ctrl-D. Without
+an attached chat, as in the picker `quip resume` opens, the key does nothing.
 
 `/model` opens one panel for the chat's model, reasoning effort and context
 ceiling. Type to search the model list. When the chat has a saved model scope,
 Tab switches between scoped and all models. Down past the last model, or Tab
 without a scope, reaches the **Effort** row and then the **Context** slider.
-The effort row lists the levels of the highlighted model. Left and Right
-change the focused row, and Home on the slider selects max. Enter saves the
-rows you changed together as one change. An effort row you did not change
-saves no level, so after a model switch the daemon picks the level as it does
-for Ctrl+P. Esc closes the panel without saving. If another client saves
+The effort row lists the levels of the highlighted model and marks the level
+the chat would get on it. Left and Right change the focused row, and Home on
+the slider selects the highlighted model's default: max for a local model,
+400K for a 1M Claude model. Enter saves the rows you changed together as one
+change. An effort row you did not change saves no level, so after a model
+switch the daemon picks the level as it does for Ctrl+P, which is the level
+the row showed. For a Claude or Codex model the row does not yet show an
+effort `[thinking.models]` saves for it, and shows the model's default
+instead. An effort row you changed saves its level or effort with a model
+switch, even one the chat already has or the row showed, unless the new model
+offers only one. Esc closes the panel without saving. If another client saves
 first, the panel stays open with the refreshed values. Rows you did not
-change, including the model, follow the other client's save, and Enter
-applies only your changes. `/model ID` switches directly when the ID matches
-one model. `/effort` opens the same panel on the effort row, and
-`/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
-selector. Ctrl+P and Shift+Tab still cycle models and levels.
+change, including the model, follow the other client's save, and Enter applies
+only your changes. `/model ID` switches directly when the ID matches one
+model. `/effort` opens the same panel on the effort row, and `/effort LEVEL`
+sets the level directly. `/thinking` opens the thinking selector, with its
+"Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
+the default level, the chat model state's `thinking_default`, with
+` · default`. Enter sets the chat's level. Ctrl+S sets the chat's level too,
+as Enter does, then closes the selector and opens `/settings` on the **Default
+thinking** list with the same level selected, so the panel's save is the only
+writer of `[thinking].default`: Enter there puts the level in the draft, and
+**Save and apply changes** saves it. Ctrl+S itself never writes the settings
+file. When `/settings` cannot open, the status says why, the selector stays
+open until the chat's receipt, and the status then reads
+`Thinking level: LEVEL · REASON`. On a Claude or Codex model the selector
+lists the model's efforts, Enter and Ctrl+S send `ChatModelChange::Effort`,
+and Ctrl+S opens the model's own page of **Thinking per model** with the
+effort selected instead, since `[thinking].default` does not reach the model;
+when it cannot open, the status reads `Effort: EFFORT · REASON`. Ctrl+P and
+Shift+Tab still cycle models and levels.
 
-The launch flags choose a model and level before the chat's first turn, as
-Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
-that matches one of the daemon's models, with an optional `:LEVEL` suffix.
+A chat without a level of its own uses the level saved for its model in
+`[thinking.models]`, when that is one of the seven levels, else
+`[thinking].default`, else the backend's default, `high`. Each is clamped to
+the levels the model offers: the level itself, else the first offered level
+above it, else the nearest below. On Quip's models `minimal` gives `low`,
+`medium` gives `high` and `max` gives `xhigh`. A chat's own level is clamped
+the same way, and a model without levels gets none. A `[thinking.models]`
+value that is not one of the seven levels, such as an external provider's
+effort name, is kept but ignored here. A model switch in a chat that does not
+also set a level, such as Ctrl+P, `/model ID` or a `/model` save with the
+effort row unchanged, drops the chat's own level when a saved level or default
+applies to the new model. The chat then follows the saved levels, so a later
+save reaches it. Otherwise the chat keeps its own level, saved clamped to the
+new model, so the next switch starts from the clamped level; a model without
+levels leaves `off`. A switch that sets a level keeps it. The launch flags
+differ: `--model` without a level on a chat with its own level, after
+`resume`, `continue` or `--session`, keeps that level clamped to a local
+model. A Claude or Codex model takes no effort from it, so the chat uses its
+own effort when the model offers it, else the one `[thinking.models]` saves,
+else the model's default, as after `/model`. The daemon reads `[thinking]`
+again when each turn starts, so a saved change applies from the next turn
+without a restart, and a running turn keeps its levels. A chat's model state
+reports `default_thinking`, the level the chat gets on its current model
+without its own, and `thinking_default`, the saved default as saved, or the
+backend's default, which the thinking selector marks. Its `switch_thinking`
+gives the level a switch to each other model with levels would leave the chat,
+which `/model` shows. `GetDisplayProfile` reports the level a new chat gets on
+the daemon's default model. Choose them under **Default thinking** and
+**Thinking per model** in `/settings`, or save them in the settings file or
+with `quip settings set thinking.default medium` and
+`quip settings set thinking.models.ID LEVEL`, quoting an ID that contains a
+dot.
+
+The launch flags choose a model and level before the chat's first turn.
+`--model PATTERN` takes an exact model ID or label, `provider/ID`,
+`provider/label` or a pattern that matches one of the daemon's models, with an
+optional `:LEVEL` suffix; Claude rows are described under
+[Provider commands](#provider-commands).
 `--provider NAME` narrows the search and needs `--model`. `--thinking LEVEL`
-takes Pi's levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
+takes the levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
 `max`, and overrides the suffix. Without `--model` it applies to the chat's
 current model. A level is clamped to the levels the model offers. The last of
 each flag wins, including after `resume` or `continue`. The flags apply to the
 chat that `quip`, `resume`, `continue`, `--session` or `--print` opens, or to
 the first chat chosen in the picker, as one saved change. An unknown model,
-or `--provider` without `--model`, prints Pi's error and exits 1 before the
-terminal changes or piped input is read. An invalid level prints Pi's warning
-and is ignored. Other subcommands refuse the flags. `quip daemon run --model`
+or `--provider` without `--model`, prints an error and exits 1 before the
+terminal changes or piped input is read. An invalid level prints a warning
+that lists the valid levels and is ignored. Other subcommands refuse the flags. `quip daemon run --model`
 is a different option, which names the endpoint's model.
 
-`--list-models [SEARCH]` prints Pi's table of the daemon's models, sorted by
+`--list-models [SEARCH]` prints a table of the daemon's models, sorted by
 provider and ID: the context ceiling, the request output limit, and whether
 each model offers thinking levels and images. The next argument is the search
-unless it starts with `-` or `@`, and Pi's fuzzy filter matches it against the
+unless it starts with `-` or `@`, and a fuzzy filter matches it against the
 provider and ID. The model flags' diagnostics print first. The command exits 0,
 even after a model error, before piped input is read. With `--print` or
-`--json` the table goes to stderr, as Pi's does in print mode, where stdout
+`--json` the table goes to stderr, since in print mode stdout
 belongs to the answer. When no daemon is running, it lists the models the saved settings
-give a daemon, after any capacity receipt, without resolving a credential. If
+give a daemon, after any capacity receipt. With Claude enabled, the Claude rows
+a chat in the current directory would list are added. If
 the daemon refuses the request, a warning says so and the settings' models are
 listed instead.
 
 Each chat uses the daemon's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
-smallest size whose compaction trigger holds the base and custom prompts, the
-native and coordinated-agent tool schemas, and the output reserve. Project
+smallest size whose compaction trigger, under the saved `[context]` reserve,
+holds the base and custom prompts, the native and coordinated-agent tool
+schemas, and room for a summary. Project
 instructions, skills, browser and MCP tools add to that cost per chat. When a
 chosen ceiling cannot hold them, the turn stops before calling the model, and
 `/compact` fails before summarizing. Both name the smallest ceiling that fits.
+When the daemon's own context cannot hold them, the turn stops the same way
+and names the context to configure.
 Choose it in `/model`, then use `/run-resume`. The last position, max, follows
 the daemon ceiling when it changes. A smaller ceiling starts automatic
 compaction sooner in that chat and also bounds `/compact`. If the daemon's
@@ -2263,11 +4249,231 @@ Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
 instructions guide the summary. Press Esc during compaction to cancel.
 
-Use `--tui-mode=regular` to keep the chat on the main terminal screen.
-The resume picker opens on that screen
+A model request that fails shows as a failed reply: whatever the model
+sent before the failure, then a red `Error:` line with the provider's
+diagnostic. A tool call the failed reply had started appears as a red tool box
+whose result is that diagnostic, without a separate `Error:` line; the call
+never runs, and no tool result pairs with its box. The box names the tool only;
+Quip keeps the partial arguments the call had received in saved history. Interrupted output that is not a
+model failure, such as a reply cut off by Esc, keeps its "Interrupted assistant
+output (not executed)" header. While the daemon waits to retry a failed
+request, the row above the editor reads
+`Retrying (1/2) in 2s... (escape to cancel)`, with the spinner in
+the theme's warning color, and counts down from the delay the daemon scheduled.
+A client that attaches during the wait shows the seconds that remain. Esc
+cancels the wait as it interrupts any turn. When the retries end without an
+answer, an `Error: Retry failed after 2 attempts: …` line follows, or
+`… Retry cancelled` after Esc, below the attempt the run saved last. That
+line is not saved, so only a client that watched the retry shows it. The
+resume picker marks a chat that waits to retry `retrying`. The daemon does not
+retry failed requests yet, so today only the `Error:` lines appear, and a
+failed request blocks the turn as before.
+
+Use `--tui-mode=regular`, or `[ui] tui_mode = "regular"` in settings, to keep
+the chat on the main terminal screen. The flag wins over the setting.
+A change to rows that have scrolled into scrollback, such as Ctrl+O
+or Ctrl+T on a long chat, and a terminal resize clear the screen and
+scrollback and print the whole chat again. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
-In-chat MCP server controls are in development.
+
+Use `/mcp` to manage the chat's MCP servers, also during a turn. The manager
+takes the editor's place, below the working row. Like any command, it is
+refused, with the draft kept, while a prompt or command you just sent awaits
+its receipt. It lists failed servers first, then disconnected, starting or
+connecting, connected and disabled ones, each with its state and scope. Enter
+opens a server's menu. Tools lists a connected server's tools, Reconnect
+starts a new connection, and Enable or Disable saves the server's `enabled`
+key in the global settings file and applies it to the chat; a server that a
+project's settings define or override has neither. Switches are saved one
+after another in the order you chose them, also after the manager closes.
+Exposure shows every exposure choice, but Quip declares MCP tools directly, so
+the others cannot be saved. Escape or Ctrl+C goes back, and closes the manager
+from the list. The mouse wheel scrolls the transcript. While the manager is
+open it connects the chat's enabled servers and refreshes the list every 2
+seconds, or every 250 milliseconds while a server connects, over its own
+connection to the daemon. A failed save shows on the server's menu until its
+next action, and the manager shows a server's message again when it reopens in
+the same chat.
+
+Opening a chat connects its enabled MCP servers in the background. Once none
+is connecting, or after 30 seconds, a warning lists settings errors and
+servers that failed:
+
+```text
+Warning: MCP servers need attention:
+  config: <error>
+  notes: failed: <first line of the error>
+Run /mcp to fix.
+```
+
+Child chats and chats without full agent permissions connect nothing and get
+no warning. While the chat stays open, the terminal asks the daemon every 20
+seconds to keep its MCP sessions open, also with the manager closed. Opening
+the same chat again, as a tree change does, connects nothing new.
+
+`/mcp reconnect [server]` closes a server's connection and connects again. It
+takes a server that connects, is connected, disconnected or failed. Without a
+name it picks the only such server, or the only one that failed or
+disconnected, and otherwise asks which in a selector, which takes the
+editor's place until Enter, Escape or Ctrl+C. A question that arrives while a
+dialog, the tree, or the model or settings panel is open waits until it
+closes, and a reconnect picked without asking leaves a delete confirmation
+open. It then waits for the attempt and reports
+`Reconnected to MCP server "<name>" (<state>).`, or the error's first line.
+Quip's servers use bearer credentials from the settings rather than OAuth, so
+`/mcp login` and `/mcp logout` say how to configure one. An unknown server
+name is an error. Subcommands started right after opening a chat wait for its
+servers to settle. Other arguments show the usage. Tab
+completes the subcommands and, after `reconnect `, the chat's servers with
+their state.
+
+`/reload` reloads the chat's resources. While a response streams it only warns
+`Wait for the current response to finish before reloading.`, and while
+compaction, manual or automatic, or a `/tree` branch summary runs, `Wait for
+compaction to finish before reloading.` The first warning stands below the
+streaming reply and stays there once the reply is saved, also when it is saved
+as a failed attempt. Every status, warning and error line that arrives while a
+reply streams does the same, and stands before the reply's tool calls that
+start streaming after it. These warnings
+come at once, also while a command's receipt is pending, and clear the editor;
+any other `/reload` waits for a pending receipt with the draft kept. Otherwise
+it closes the `/mcp` manager and shows `Reloading keybindings, extensions,
+skills, prompts, themes, and context files...` in the editor's place, which
+takes every key but a double Ctrl+C, while the daemon reloads the chat's
+resources and the terminal reads its settings, keybinding and theme files
+again off the UI thread, with the run's theme flags.
+The daemon restarts the chat's MCP connections, unless a turn runs in the
+chat, and its extension processes, and lists the chat's context files,
+templates, skills and extensions again. Other chats keep their MCP connections
+and extension processes, and Lightpanda keeps running, as the reload request
+above describes. Nothing changes until both halves answer. Then the chat is
+rebuilt: earlier status, warning and error lines leave the transcript, a Show
+thinking choice changed in the settings file since this terminal last applied
+or saved one takes effect, while a Ctrl+T choice whose save was refused (for
+example without a settings file) and the Ctrl+O state stay, the keymap and
+the theme files are replaced and the saved theme applies, with `--use-theme`
+kept and the fallback notice for a theme that cannot load, the terminal asks
+for its colors again and keeps the earlier value of any it does not report,
+and the startup listing, with its `[Theme conflicts]`, and the slash menu
+follow the new resources. A warning
+says when the MCP servers were not restarted because a turn runs, and
+`Reloaded keybindings, extensions, skills, prompts, themes, and context files`
+follows. The terminal then reads the chat's models again and connects its MCP
+servers again, which repeats the warning about servers that need attention. If
+the daemon refuses or does not answer within 30 seconds, the box goes and
+`Error: Reload failed: <message>` says why. The extensions have restarted
+anyway, since the listing request restarts them alongside, but the transcript,
+the listing and the slash menu stay as they were, and an inventory read still
+in flight, such as the one after attaching, arrives as usual; after a
+successful reload such a read never replaces the reload's inventory. Without
+an open chat only the terminal's own files are read. Leaving the chat ends its reload
+without a message. A persistent chat's reload goes on a connection of its own,
+so it does not wait for a command's receipt, and a slow skill tree does not
+hold up the terminal's other requests. Before the warning about MCP servers,
+the reload names the daemon's live settings problems: `settings.toml error:
+<error>` when the settings file cannot be read, and `Settings need a daemon
+restart to apply: <paths>. Choose "Apply saved settings / reload resources" in
+/settings.` when saved settings wait for a restart. The daemon reads its
+settings before it lists the resources, so the listing shows what the chat's
+next turn reads, and a daemon that runs without inference reports neither.
+
+After a `/settings` save the terminal reads the chat's resources again
+without a status, so the listing and the slash menu follow changed
+`prompt_paths` and extensions without `/reload`.
+
+### Terminal preferences
+
+Chat terminals read the `[ui]` table of `~/.quip/settings.toml` when they
+start. The **Terminal interface** page of `/settings` changes it at once in
+the terminal that uses it. `quip settings set`, as in `quip settings set
+ui.quiet_startup true`, or an edit of the file changes them for terminals
+started afterward; an open chat keeps the values it started with. If the
+settings cannot be read, the terminal uses the defaults and says why once a
+chat opens.
+
+| Key | Values | Effect |
+|---|---|---|
+| `tui_mode` | `fullscreen` (default), `regular` | The screen chat uses. `--tui-mode` overrides it for one launch |
+| `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. Esc during a turn still interrupts it, and Esc with a draft opens nothing |
+| `tree_filter_mode` | `default` (default), `no-tools`, `user-only`, `labeled-only`, `all` | The filter `/tree` opens with. The filter keys still change it, and `/fork` lists every user message |
+| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out its `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections, even with Ctrl+O, and shows only its diagnostic sections, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`. With `false` the listing shows every section, and Ctrl+O expands it. Problems show without Ctrl+O either way |
+| `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
+| `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
+
+Some rows of `/settings` save at once instead of with the draft. Each is the
+only writer of its key in the panel:
+
+| Row | Page | Key |
+|---|---|---|
+| **Automatic compaction** | Context policy | `context.auto_compaction` |
+| **Block images** | Context policy | `images.block_images` |
+| **Show thinking** | Appearance | `appearance.hide_thinking`, inverted; Ctrl-T saves it on the same queue |
+| **Editor padding** | Terminal interface | `ui.editor_padding_x` |
+| **Autocomplete rows** | Terminal interface | `ui.autocomplete_max_visible` |
+| **Quiet startup** | Terminal interface | `ui.quiet_startup`, shown as `off`, `header only` or `on` |
+| **Double Escape** | Terminal interface | `ui.double_escape_action`, shown as `open /tree`, `open /fork` or `nothing` |
+| **Tree filter** | Terminal interface | `ui.tree_filter_mode` |
+| **TUI mode** | Terminal interface | `ui.tui_mode` |
+| a model's level | Thinking per model | `thinking.models.ID` |
+
+Enter or Space takes the row's next value, a click changes it in fullscreen,
+and the selected row's description says what it changes. Show thinking and
+TUI mode show what the terminal shows; the other rows show the saved values,
+read again each time the panel opens, with any save still on its way. These
+rows never count as unsaved changes: **Save and apply changes** leaves their
+keys alone, and **Discard changes and close** does not undo them.
+
+Each change applies at once and is saved at once, one save at a time, and a
+newer change to a key replaces its save that has not started. Automatic
+compaction changes the footer's `(auto)` and the next turn's compaction, Block
+images the next model request, Editor padding and Autocomplete rows the editor
+and its menu, and Show thinking the transcript. The double-Escape action and
+the tree filter apply when they are next used, and Quiet startup when a
+terminal next starts. TUI mode switches the layout and says `TUI mode:
+regular` or `TUI mode: fullscreen`; while transcript search, the model panel,
+`/tree` or a dialog is open, the row keeps its value and the status says
+`Close active overlays before changing TUI mode`. Leaving fullscreen returns
+to the regular screen as it was, and the chat continues below it. Quitting
+from fullscreen after a switch prints the chat over that regular screen, so
+the scrollback holds it once. Successful saves print nothing else. A save goes
+through only while the file still holds the value the panel showed: if
+another client changed that key, the row and its effect revert and the status
+says `Settings changed elsewhere. Reopen /settings.` Any other failure reverts
+them with `Could not save settings: <reason>`. Saves still running when the
+panel closes finish, and report a failure the same way. Quitting waits up to
+five seconds for the saves not finished yet. The panel's draft moves past
+each save this terminal makes, so a later **Save and apply changes** neither
+conflicts with it nor writes over it; a change another client saves in the
+same table still makes that save stop with a conflict. **Save and apply
+changes** pressed while one of these saves is still running or queued shows
+`Preparing settings...` and starts once the last of them has finished, and
+Esc meanwhile cancels it with `Settings save cancelled.`
+
+**Thinking per model** opens the page `Thinking level per model`, which lists
+the chat's models as `/model` labels them, `<label> [<provider>]: <level>`,
+such as `claude-opus-5-5 [Claude]`, with `default` for a model without a
+level, the chat's model first, then the daemon's default model, then by
+provider; a Claude or Codex model without efforts is not listed. Typing
+filters the list by label and provider, best match first, and selects the
+first match; Backspace edits the filter, which
+the page shows, and a model's page returns to the filtered list. Up and Down
+wrap around, and Page Up and Page Down move by ten rows and stop at the ends.
+A model opens its levels, or `off` alone for a model
+without reasoning, or a Claude or Codex model's efforts, with `(current)` on
+the saved level and the selection on it, and **Use the default (LEVEL)** when
+a level is saved, which names the default it reverts to (**Use the model's
+default (EFFORT)** for an effort). Choosing a level saves `[thinking.models]`
+under the model's full ID and returns to the list; Esc on a model's page
+returns to the list, and Esc on the list returns to the main page. A level
+chosen for the chat's model also becomes the chat's level, and clearing it
+gives the chat the default clamped to the model's levels, without a status;
+for a Claude or Codex model the effort goes as `ChatModelChange::Effort`, and
+clearing it gives the chat the model's default effort. When that save is refused, the chat returns
+to the level it had, unless its level changed again in the meantime. Clearing
+the last level removes the emptied `[thinking.models]` and `[thinking]` tables
+unless a comment is attached to them. Without models from the daemon, the list
+says `No models available.` and to start the daemon or run `quip setup`.
 
 ### Theme files
 
@@ -2370,19 +4576,49 @@ printf 'A failing test log\n' | "$QUIP_DEV_BIN" 'Find the cause'
 ```
 
 Redirected stdin or stdout selects print mode automatically. Piped input must be
-UTF-8 and precedes the explicit prompt without an inserted separator, matching
-Pi. Combined input is limited to 4 MiB; larger inline messages are uploaded as
+UTF-8 and precedes the explicit prompt without an inserted separator.
+Combined input is limited to 4 MiB; larger inline messages are uploaded as
 text blobs before the turn is submitted. Input above the limit is rejected. Plain
 output retrieves the full final text from stored blobs when needed.
 
 Print mode prepares its turn with `quip_runtime::turn`, which the session RPC
-will share: it creates, binds or continues the chat and applies the model flags,
-giving `--name` only to the first chat a process opens, expands a prompt
-template and freezes the result with the branch revision it read, uploads large
-text and images, and reads stored text back.
+will share: it creates, binds or continues the chat, checks a persistent chat's
+stored directory as described below, and applies the model flags, giving
+`--name` only to the first chat a process opens, expands a prompt template and
+freezes the result with the branch revision it read, uploads large text and
+images, and reads stored text back.
 `turn::template_candidate` names the template a leading slash command could
 expand. Print mode, like the terminal, sends a prompt that names one of the
 terminal's built-in commands, such as `/model`, as written.
+
+Print mode attached to a chat whose stored directory no longer exists stops
+before it applies model flags or starts a turn, prints an error in red on
+stderr and exits 1. It checks the directory before it resolves `--model` and
+`--provider`, so a chat resumed with `--session` reports its missing
+directory in place of an unknown model or a `--provider` without `--model`,
+when a daemon runs to look the chat up. The session file line names the
+journal, as `/session` does:
+
+```text
+Stored session working directory does not exist: /old/project
+Session file: /state/directory/journal.sqlite3
+Current working directory: /current/directory
+```
+
+A chat with a directory override, as after "Continue in", runs in that
+directory while it exists instead, and print mode writes `Using working
+directory DIR (stored directory is missing)` on stderr. Once the stored
+directory exists again,
+print mode clears the override, for the chat and for the agent chats that
+share it, and the turn runs in the stored directory without a note. Ephemeral chats
+are not checked. `--continue` still matches the stored
+directory, so an override does not move a chat to another project. A chat,
+in print mode or in the terminal, started from a directory that was removed
+prints `Error: The current working directory no longer exists. Change to
+an existing directory and try again.` in red and exits 1 before any flag is
+read. `.local/verification/env-print-missing-cwd.py` compares both cases with
+the reference agent 1.8.0, the first also with a bad `--model` and a lone `--provider`, with
+temporary directories and a journal-only daemon.
 
 `--json` emits versioned JSONL records for session start, durable journal events,
 preview snapshots, and run end. Preview cursors and journal cursors are separate;
@@ -2393,12 +4629,20 @@ tool-argument tail has dropped bytes from its front, `text_offset`,
 the start of its stream. Once a call starts, the stream's tools are that call
 alone, a prefix of its parsed arguments at offset 0 that continues no streamed
 tail.
+A run in a `run_changed` event or the `run_end` record carries `model_retry`
+once a model request has failed transiently, even with retries off: the retry
+`attempt`, the policy's `max_attempts`, the latest failure's `cause` when it was
+transient, the sanitized `error`, and a `status` whose `state` is `scheduled`
+(with `delay_ms`, `scheduled_at` and `eligible_at` in Unix milliseconds),
+`requesting` (with `started_at`), `failed` (with `final_transient`),
+`cancelled` or `interrupted`. An accepted response
+clears it. A failed attempt in an `interrupted_assistant` node carries
+`failure` with the diagnostic, its cause and the retry it scheduled.
 Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
-A session-level RPC modeled on Pi's `--mode rpc` is in development. Its records,
+A session-level JSONL RPC is in development. Its records,
 error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
-separately from the daemon's local protocol. Unlike Pi, which repeats any `id`
-and runs the command, it refuses an `id` that is not a string of at most 256
+separately from the daemon's local protocol. It refuses an `id` that is not a string of at most 256
 bytes with an `invalid_request` failure that names the command but has no `id`.
 `quip_runtime::rpc::serve_rpc`, in the client build, serves it over any pair
 of byte streams; the command line does not start it yet. It checks the daemon
@@ -2624,7 +4868,7 @@ executor's limits, so a client caches the total by branch and context revision;
 a context past those limits answers a conflict with the executor's reason.
 `ReadSessionNodes` pages all of a chat's nodes, on every branch, in the order
 they were appended, which puts each after its parent; a cursor that is not one
-of the chat's nodes is not found, as Pi's `get_entries` reports. While a `!`
+of the chat's nodes is not found. While a `!`
 command runs, the daemon decodes its output as UTF-8 read by read, replacing
 invalid bytes with U+FFFD as a lossy decode of the whole output would and
 holding back a character until its last byte arrives, and keeps the newest
@@ -2727,6 +4971,83 @@ earlier observation. After a daemon restart, inspect unfinished runs and resume
 them explicitly. Automatic goal
 continuation remains a later milestone.
 
+### Tool display facts
+
+The native tools record a few counts for the terminal in a result's structured
+content, under `display`, outside model context. `bash` counts every output
+line, including lines cut from what the model sees. `read` counts the lines the
+model received, `grep` and `find` their matches, `ls` its entries, and `write`
+the lines written, with `created` when the file did not exist. `edit` counts
+the added and removed lines and the hunks of its whole diff, even when the
+diff's text is cut, and the edited file's lines afterwards (`file_lines`, as
+`str::lines` counts them) and whether it ends with a line break
+(`final_newline`). When a result's structured content moves to a blob, the
+journal keeps `display` (at most 512 bytes), `exit_code`, `wall_time_seconds`,
+`outcome_unknown`, `timed_out`, `output_limit`, and a detached command's
+`status` and `job`, beside the blob reference. `quip_types::tool_target`
+names what a call works on, such as a path or a command, in at most 120
+characters with control and format characters removed.
+
+`GetToolSummaries { session_id, call_ids }` returns these facts for up to 256
+of a chat's call IDs, with each call's name, state, error flag, exit code and
+wall time, but never its arguments or output. A command Quip stopped at its
+timeout or output limit has no exit code there, since Quip's signal ended
+it, not the command itself. A `bash` call whose command moved into a
+background job names it in `job`: the call's result is provisional, and the
+command's exit arrives later as mail. An older terminal ignores `job`. A call recorded before display
+facts gets the facts that can be derived from its other fields: its line count
+comes only from a field that counted the same lines, so a command whose output
+was cut, or a tool other than `read`, `bash`, `grep`, `find` and `ls`, has
+none. A fork or clone copies a chat's calls but not their invocations, so a
+call it copied is summarized from the chat that made it, up to 16 copies back.
+An ID with no invocation is left out. A reply stops at 64 KiB and lists the IDs
+it did not reach in `more`. More than 256 IDs are refused as an invalid
+request, and one connection may ask four times at once, and then four times a
+second, before the daemon answers busy. A terminal that asks on each 250 ms
+refresh is never refused, however late in the refresh it asks. An ephemeral
+chat answers only on its bound connection. Each lookup uses the
+`tools_session_call` index; `tools_session_id` lists a chat's tools by ID. A
+journal gains both indexes when it opens, without a schema change.
+
+The request needs no protocol change: a daemon too old for it answers
+`InvalidRequest`, and the terminal stops asking on that connection, without an
+error, until it reconnects. The terminal asks for the calls of each history
+page before it draws the page. On a refresh it asks again, at most once a
+second, for calls that were cut, refused as busy or not yet settled, and for
+calls without a result while the chat has a run. The executor records a call
+only when it starts it, so a call asked about while it waited behind another
+may have no invocation yet; once its result is in the history, the terminal
+asks about it again with that history. The terminal draws the facts on compact
+rows and uses an edit's facts to fetch its patch. A summary also names the run
+that made the call, so in an ephemeral chat the line under an unknown outcome
+can name the command that settles it. The tests are in
+`crates/quip-store/tests/tool_summaries.rs`,
+`crates/quip-runtime/tests/turn_execution/tool_summaries.rs` (run with
+`--features server`) and `crates/quip-tui/src/network/summaries_tests.rs`.
+
+`GetToolPatch { tool_id, max_bytes }` returns the patch a settled `edit` call
+displayed, and nothing else of the call: `patch` is `None` for another tool, a
+failed edit or one still running, and an unknown ID is not found. The edit
+displays the first 50 KiB and 2000 lines of its patch and saves the whole patch
+as an artifact; the reply sets `truncated` and names that artifact in `blob`.
+When the call's structured content was moved to a blob, the daemon reads the
+patch from it, off the connection task, and holds only the patch while it
+parses. A blob it cannot read, for example one whose file is no longer
+private, is answered `Internal` (or `Busy`), never `InvalidRequest`, which a
+client takes to mean the daemon is too old for the request. `max_bytes` is 1 to 1 MiB; a longer patch is cut after its last whole
+line, and `truncated` is set. With a patch, `display` carries the edit's
+display facts, so the terminal can number the patch's lines across the whole
+file; it is absent for an edit recorded before them and from an older
+daemon. The scope is that of `GetTool`: an ephemeral
+chat's patches are read only on its bound connection. The tests are in
+`crates/quip-store/tests/tool_patch.rs` and
+`crates/quip-runtime/tests/turn_execution/tool_patch.rs`. The terminal's side
+is tested in `crates/quip-tui/src/transcript/diff_tests.rs` (against 160
+fixtures generated from the reference agent's modules by `diff_fixtures/generate.mjs`, none
+left out, with jsdiff's patch standing in for `similar`'s),
+`crates/quip-tui/src/app/patches_tests.rs` and
+`crates/quip-tui/src/network/patches_tests.rs`.
+
 ### Skills and captured environments
 
 New sessions save their launching client's environment in private storage.
@@ -2740,18 +5061,79 @@ started the client, so a `quip` run there reaches the daemon that knows the
 chat even when that daemon was started with `--state-dir` and
 `--config-dir`. None of them is a secret. Skill
 discovery reads `HOME`, with optional absolute `CODEX_HOME` and
-`CLAUDE_CONFIG_DIR` overrides, to find global Codex skills, global Claude skills,
-and enabled user-installed Claude plugin skills. Without a captured `HOME`,
-there are no implicit global skill directories.
+`CLAUDE_CONFIG_DIR` overrides and the variable that also locates the legacy
+agent directory's instruction files. Without a captured `HOME`, discovery
+finds no skills.
+
+Discovery searches these roots in order, and the first skill with a given
+name wins:
+
+1. `additional_dirs` from settings.
+2. User roots: the `skills` directories of Quip's config directory
+   (`~/.quip/skills`) and of the compatible agent directory, then
+   `~/.agents/skills`.
+3. Global Codex skills, global Claude skills, and enabled user-installed
+   Claude plugin skills.
+4. Project roots of the chat's working directory: its `.quip/skills` and the
+   legacy project directory's `skills`, then `.agents/skills` in it and in
+   each parent directory up to the one that holds `.git`, whether a directory
+   or a worktree's file, or up to the filesystem root outside a repository.
+5. The built-in skills Quip writes under its state directory, unless
+   `builtin = false` in `[skills]`. Any other skill of the same name replaces
+   one without a warning.
+
+Project skills come after the user's, so a repository cannot replace a user's
+skill of the same name; the startup listing names each such collision under
+`[Skill warnings]`. A trusted folder's project skills could come first once
+Quip's project trust decisions reach discovery. Project roots
+hold text the model reads, so project trust does not gate them, and
+`project = false` in `[skills]` turns them off. A project root that is also a
+user root, such as `.agents/skills` or `.quip/skills` in a chat that runs in
+the home directory, counts as the user's, and `user = false` turns off the
+user roots.
+
+The user and project roots follow their own rules. A directory with a
+`SKILL.md` is one skill, and nothing below it is searched. Markdown files
+directly in the `skills` directories of Quip's config directory, the legacy
+agent directory, `.quip` and the legacy project directory, or anywhere below
+an `.agents/skills` directory, are skills when their frontmatter has a
+description, named by their `name` or else by the directory they were found
+in; other Markdown files are passed over without a warning. In every root, the
+directory that names a skill is the one discovery found, so a skill reached
+through a symbolic link takes the link's name rather than its target's. Hidden
+entries and `node_modules` are skipped. A missing root, a directory that
+cannot be read and a symbolic link that cannot be followed, whether broken,
+looping or barred, are passed over without a warning, while a skill file that
+cannot be read is reported. `.gitignore`, `.ignore` and `.fdignore` files in
+the root and below it hide what they match, without regard to case, with each
+file's patterns prefixed by its directory's path. Nothing in a hidden
+directory can be re-included, and a nested ignore file's `/` hides its own
+directory. An ignore file that cannot be read adds no rules and no warning. An
+ignore file over 64 KiB, or one past 4,096 patterns in a root, leaves its
+directory out with a warning. The additional, Codex, Claude and plugin roots
+find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
+Project roots may use at most a quarter of each discovery limit, 128 skills,
+4,096 directory entries, 256 directories and 2 MiB of paths, so a large
+repository cannot crowd out the global roots; past that, `project skill limit
+reached; later project skills were not loaded` appears under `[Skill
+warnings]`, naming the first project skill left out. A file that is not a
+skill, a disabled skill or a duplicate name never counts toward a skill limit.
+Discovery runs when each turn starts, so a new project skill reaches the model
+at the chat's next turn, and the slash menu when the chat opens or after
+`/reload`.
 
 The model initially receives a bounded metadata index of skill names,
 descriptions, and paths. That index uses some context; full bodies are read only
 when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
-an already loaded body. Configure discovery in the `[skills]` table using
-`enabled`, `codex`, `claude`, `claude_plugins`, `builtin`, `additional_dirs`,
-and `disabled_skills`. Changes apply when the next turn starts, without a
-daemon restart.
+an already loaded body. The index gives a user or project skill's source as
+`user` or `project` only, not its root's path. Configure discovery in the
+`[skills]` table using `enabled`, `codex`, `claude`, `claude_plugins`,
+`user`, `project`, `builtin`, `additional_dirs`, and `disabled_skills`; `user`
+and `project` are on unless set to `false`. Changes apply when the next turn
+starts, without a daemon restart. The terminal's startup listing shows the
+same skills under `[Skills]`, and a skill whose name an earlier source took
+under `[Skill warnings]`.
 
 Quip ships one skill, `conversation-transfer`, which drives `quip session
 external list`, `quip session import --from` and `quip session export --to`
@@ -2763,8 +5145,8 @@ skills on, it writes the file to
 owner-only (0700), the file 0644, through a temporary file and a rename, and
 only when the bytes on disk differ. Discovery searches that root after every
 other one, so a skill of your own named `conversation-transfer` replaces it
-without a warning, and the frontmatter keeps to the Agent Skills fields Pi
-accepts (`name`, `description`, `license`, `compatibility`, string
+without a warning, and the frontmatter keeps to the Agent Skills fields
+(`name`, `description`, `license`, `compatibility`, string
 `metadata`). `builtin = false` stops both the writing and the offering, and
 `disabled_skills = ["conversation-transfer"]` hides it alone. Like the other
 roots, it is searched only for chats whose captured environment has `HOME`.
@@ -2772,20 +5154,406 @@ The key is written only while it is `false`. A build from before the built-in
 skills refuses a file that has it, so turn it back on, or remove it, before
 rolling back to one.
 
+Enter `/skill:name args` to send a skill's instructions yourself. The name
+runs to the first space, and the terminal drops trailing whitespace before
+expansion, so a newline after the name does not become part of it. The daemon
+looks the name up among the skills the chat's next turn would find, reads that
+skill's file again, and replaces the command with a skill block:
+
+```text
+<skill name="name" location="/path/where/discovery/found/SKILL.md">
+References are relative to /path/where/discovery/found.
+
+The file's text without its frontmatter
+</skill>
+
+args
+```
+
+The block names the file where discovery found it, before symlinks are
+resolved, and the arguments follow only when there are any. Bytes in the
+file's body that are not UTF-8 become U+FFFD; the model's
+`load_skill` still refuses such a body. A skill marked
+`disable-model-invocation: true` can be sent this way too. When no skill has
+the name, including while skills are off or the skill is listed in
+`disabled_skills`, the command reaches the prompt templates, so a template
+named `skill:name` still expands; otherwise the text is sent as typed. If the
+skill's file cannot be read, for example because it changed since discovery
+or is larger than the 2 MiB skill limit, the terminal shows
+`Skill "name" could not be loaded: <reason>`, and print mode and
+`session prompt` write that message to stderr. Then a template
+named `skill:name` expands in the command's place, and otherwise the command
+is sent as typed. For that second step the client asks the daemon to expand
+the command as a template only, with the optional `templates_only` field of
+the prompt expansion request; a daemon from before the field answers with the
+same error, and the command is sent as typed. Queued commands keep the
+expanded block if the file changes later, and editor history keeps the
+command as typed.
+
+The slash menu lists each skill the chat's inventory names as `skill:name`,
+after the built-in commands, the prompt templates, the extension commands and
+`mcp`. Each description starts with a source tag: `[p]` for a project skill
+and `[u]` for a user skill, including Codex, Claude, plugin, `additional_dirs`
+and built-in skills. A `[t]` tag, for a skill path given on the command line,
+waits for Quip to accept such paths. A name with whitespace, `/` or a control
+character is left out, because the command ends at the first space. The menu
+takes the list from the inventory read when a chat opens, after a settings
+save and after `/reload`.
+
+In the transcript a message that holds a skill block shows as a skill card,
+not the raw block: `[skill] name (ctrl+o to expand)` in the custom message
+colors, which Ctrl+O expands to the name in bold and the skill's text as
+Markdown. The arguments follow as an ordinary user message. A message over 256
+KiB is saved as a text blob with a 16 KiB preview, so its card shows the
+preview, arguments included, and the saved text's size on a line after it. A
+click toggles the card. An unnamed chat still goes by the message's text,
+block included, as its picker row shows it. The HTML export shows the same
+message as a collapsed `[skill]` card followed by the arguments, then any
+pasted text saved as a blob, and its tree names the entry `skill: name · user:
+args`. A message saved whole as a text blob shows as a card, and is named so
+in the tree, only when the page reads it back, up to its 4 MiB text limit; a
+larger one is an ordinary message in both. A JSONL export keeps the block's
+text as written.
+
+Each chat records the revision of its environment snapshot, starting at 1, and
+`quip session show` prints it once it changes. A chat runs in its directory
+override when it has one, as after "Continue in", and otherwise in its
+stored directory, which the override leaves as it was. The `bash` tool, `!`
+commands, extensions, project instructions, prompt templates and skill
+discovery all use that directory; MCP servers keep the directory their
+settings name. A finished agent chat whose directory is gone answers its mail
+with mail tools only, from the directory its root runs in: the root's override
+when it has one that exists, else the root's stored directory, and never an
+override of the agent chat's own.
+A refresh replaces the chat's snapshot, optionally moving its
+stored directory, and an override sets or clears the directory the chat runs
+in. Both can carry the chat's agent chats along. Clients send either one as a
+session environment request; the daemon refuses them as plain journal
+commands. Before the change commits, the daemon loads a refresh's snapshot
+without returning or logging any of it, refuses a `SHELL` that is set but is
+not an existing absolute file (an unset `SHELL` is fine), and refuses a
+directory that does not exist or is not named by its canonical path. Repeating
+a request that committed returns its first receipt without the checks, even
+after the snapshot was deleted.
+
+A refresh during a turn applies from the chat's next turn or `!` command. The
+running turn, its tools and its MCP servers keep the snapshot they started
+with, and the receipt says that a turn was running (`live_run`). The next turn
+starts MCP servers again with the new values. The chat's extension processes
+keep the turn's snapshot and directory too: an extension command or command
+listing sent while the turn runs, from any client, reaches the process the
+turn is using, without reading the chat's binding, so it runs even when the
+new directory is missing. The first extension request after the turn starts
+the process again with the new binding, and a turn whose extension process was
+started with another binding (by a command that held it while the turn listed
+its tools) starts it again before calling it. That restart first checks the
+extension's settings and the agent permissions again, so an extension disabled,
+redefined or restricted while the call waited starts no process. A daemon
+restart keeps the
+snapshot, the directory and the revision. Once the journal holds bindings,
+`quip migration bind-session` binds an imported chat the way a refresh into
+the new directory does, agent chats included. Before that, it changes only the
+chat and records no revision.
+
+A turn, `!` command or goal attempt whose directory is missing, or whose
+snapshot is missing, not a private file of this user, or not a snapshot this
+build can read, is refused before anything is committed. The daemon never runs
+it in its own environment instead. The message names the recovery, and the
+refusal carries a typed detail for clients: `MissingWorkingDirectory` with the
+stored directory and override, or `EnvironmentUnavailable` with the snapshot
+ID and the problem (not bound, missing, unreadable, invalid, or a `SHELL` that
+is not an existing absolute file). Neither names a variable or value. A new
+chat or an import whose captured snapshot disappeared before its command is
+refused too, with a message to capture the environment again; only the file's
+metadata is read. An ephemeral chat keeps its environment in the daemon's
+memory, so when its `SHELL` is unusable the message asks for a new ephemeral
+chat from a terminal with a valid `SHELL` instead of a refresh. A goal whose
+attempt is refused like this blocks on dependency 2 (its directory) or 3 (its
+snapshot), with the recovery as the next action, and a refresh or override
+that fixes the chat lets the goal run again without `/goal resume`, as does a
+repeat of that request. The daemon also checks such goals when it starts and
+every 30 seconds while one stays blocked, with the same checks a turn makes,
+so a directory that comes back (a volume mounted again) or a change committed
+while no daemon with a model ran lets the goal run too. Once a refresh or
+override has committed, its reply is the receipt: a goal the daemon cannot
+re-evaluate is reported on the daemon's standard error by its chat ID and the
+error kind only. The messages name the terminal client's `/env refresh` and
+`quip session refresh-env`.
+
+```sh
+quip session refresh-env CHAT_ID --dry-run       # names that would change
+quip session refresh-env CHAT_ID                 # bind this terminal's environment
+quip session refresh-env CHAT_ID --cwd /new/dir  # and move the chat for good
+```
+
+`quip session refresh-env` captures the environment of the terminal that runs
+it and binds the chat to it from the chat's next turn, `!` command or goal
+step. It prints the receipt as JSON; `live_run` says that a running turn keeps
+the previous snapshot until it ends. `--cwd` also moves the chat's stored
+directory and clears its directory override. Agent chats that still share the
+chat's previous snapshot are rebound with it, and with `--cwd` those working in
+the chat's previous directory move with it; `--no-descendants` leaves them as
+they are. `--revision N` names the metadata revision to expect, which is
+otherwise read from the daemon. The command also gives an imported chat
+without an environment its first one, with `--cwd` for its directory.
+`--dry-run` captures and sends nothing. It prints the revision, the number of
+variables in the snapshot and in this terminal, and the names a refresh would
+add, remove or change, never a value; names that are not UTF-8 are shown
+lossily and control characters escaped. When the chat's snapshot cannot be
+read, the snapshot count is `null`, `problem` says why (`not_bound`, `missing`,
+`unreadable` or `invalid`), and every name of this terminal is listed as added.
+
+A refusal from the daemon (a failed snapshot or directory check, a revision
+conflict, which names the current revision, or an archived chat) deletes the
+snapshot the command captured and exits 3; an unknown chat exits 7, and a
+`--cwd` that does not exist exits 7 before anything is captured. After a lost
+reply, a timeout, a busy daemon or an internal error, the command sends the
+same request again, up to three times in all, so a refresh that committed
+returns its receipt. If none answers, it keeps the snapshot, since the chat may
+now be bound to it, and exits 1, or 8 when no daemon runs; check
+`quip session show CHAT_ID` before refreshing again. `quip env purge` deletes
+the snapshot later if no chat names it. A daemon that cannot read the request
+(a protocol mismatch, or a build without the request) refuses it before it
+looks for a committed command. That refusal deletes the snapshot only
+on the first attempt. After an unanswered attempt, as when the daemon restarted
+into another build, the command keeps the snapshot and exits 1 with the
+daemon's message, which says when `quip restart` helps. The command refuses to
+run where `QUIP_TOOL_PROCESS` is set; nothing sets that variable yet, and it
+will mark the processes a chat's tools start.
+
+In the terminal client, `/env` shows the environment of the chat shown: the
+environment revision and how the chat got its snapshot (captured when the chat
+was created, bound on import, refreshed at a local time, or, for an agent
+chat, inherited from the chat named by its whole ID, which `/resume` takes),
+the number of variables in the snapshot, the stored directory, the directory
+override when one is set, and how many variables this terminal adds, removes
+or sets to another value than the snapshot. It shows counts only, never a
+variable's name or value; the client reads the snapshot itself, and the
+comparison never reaches the daemon. A snapshot that
+is missing or cannot be read is named as such, with `Use /env refresh to
+capture this terminal's environment.`, and a chat without one says `Use /env
+refresh to bind this terminal's environment.`
+
+`/env refresh` binds the chat to the terminal's environment, as `quip session
+refresh-env CHAT_ID` does, with the agent chats that share its snapshot. The
+status is `Environment refreshed (revision N). It applies after the current
+turn.` while a response is being generated, which keeps its snapshot, and
+`It applies from the next turn.` otherwise, a paused turn included, with `Also
+updated K agent(s).` when agent chats followed. `/env refresh` keeps the chat's
+directory; `quip session refresh-env --cwd` moves it. A chat that another
+client changed meanwhile is read again and the refresh tried once more; a
+second change ends with `Chat changed; run /env refresh again.` A terminal
+whose `SHELL` is not an existing absolute file is refused with `This
+terminal's SHELL is not an existing absolute file; the environment was not
+refreshed.` Like `quip session refresh-env`, the client deletes the snapshot
+it captured only after a refusal that shows the change did not commit. A lost
+reply sends the same request again until an answer comes, and an internal
+error, or a retry that a daemon on another build cannot read, keeps the
+snapshot and says to check `/env` before refreshing again. In an ephemeral
+chat, whose environment stays in the daemon's memory, `/env` says so and
+`/env refresh` is refused with `Environment refresh is unavailable for
+ephemeral chats.` `/env` is a hidden built-in, like `/pause`: autocomplete
+does not offer it, and a prompt template or extension command named `env` is
+not available. Typing `/env ` offers `refresh`. `.local/verification/env-refresh.py` creates a chat from one
+environment, opens it from a terminal where a variable differs and checks
+`/env`, `/env refresh` and a `!` command before and after, with temporary
+directories and a loopback stub endpoint that no request reaches.
+
+The terminal client asks before it shows a chat whose stored directory no
+longer exists: for `quip resume ID` and `--session ID`, a chat
+chosen in the launch picker or in `/resume`, and a chat opened with `/agents
+open ID` or `/agents parent`. The question is "Session cwd does not
+exist: DIR", with "Continue in CWD (asks again next time)", "Fork into CWD
+(new session ID, original kept)" and Cancel. At launch CWD is the terminal's
+directory and the question is all the screen shows. In a chat it is the
+directory the chat shown runs in, or the terminal's when that is gone too, and
+the question takes the editor's place. Up or `k` and Down or `j` move, Enter
+selects, and Escape or Ctrl+C cancels; in a chat Ctrl+O still toggles tool
+output and Ctrl+C twice still detaches. Only a missing path asks: a
+stored path that is a regular file opens, and its first turn is refused.
+Ephemeral and deleted chats are never asked about, and neither is the chat a
+`/tree` move, fork or clone or a branch summary's jump opens: the question
+comes only when a client switches to or imports a chat.
+
+- Continue sets the chat's directory override to CWD, also for its agent chats
+  that work in its directory, and opens it. The stored directory stays, so the
+  next client that opens the chat asks again. In a chat the status is
+  `Resumed session in CWD`.
+- Fork captures this terminal's environment and copies the chat's active path
+  into a new chat in CWD bound to it, so it also works for an imported chat
+  that was never bound. A chat with nothing to copy becomes a new empty chat
+  with its name. In a chat the status is `Forked into new session ID in CWD`.
+  Quip copies the active path, as `/clone` does, and the other branches stay
+  in the original chat.
+- Cancel exits 0 at launch and leaves nothing on the screen. In a chat it
+  shows `Resume cancelled`, and the chat shown stays.
+
+A fork the daemon refuses, because a response is being generated or the path
+holds unresolved read-only imported history, deletes the snapshot captured for
+it. At launch the client then prints the refusal as a red `Error:` line and
+exits 1; in a chat the refusal is the status. A lost reply or a busy daemon
+sends the same command again, so a fork that committed returns its receipt.
+When the daemon fails internally, or a retry meets a daemon that cannot read
+it (another protocol version, as after a restart into an update), the fork may
+have committed: the snapshot is kept, as `quip session refresh-env` keeps its
+own, and the error adds that the fork may already exist. A chat that another
+client changed meanwhile is read again and the choice tried once more. When
+the terminal's own directory is gone too, there is nothing to offer: at launch
+the client prints the error for a removed working directory and exits 1, and
+in a chat that error is the status. Opening a chat whose stored directory
+exists again clears its override, and the override of the agent chats that
+share it, without a question or a status.
+
+If a prompt, `/run-resume`, a `!` command or an extension command is refused
+because the chat's directory disappeared meanwhile, the same question opens
+with the terminal's directory, and the command goes back to the editor. After
+Continue it is sent again in the same chat, after Fork in the fork, except
+`/run-resume`, since a fork has no run to resume. It keeps the meaning it had:
+a prompt that names a prompt template is sent as that prompt, and an extension
+command goes to the same extension, without waiting for the chat's lists of
+templates and commands to load again. Cancel leaves it in the editor with
+`Session cwd does not exist: DIR` as the status. A command refused
+because the chat's snapshot cannot be used shows the daemon's message, which
+names the recovery, and also stays in the editor. Opening a chat that has no
+environment, such as an imported chat never bound, shows `This chat has no
+captured environment. Use /env refresh to bind this terminal's environment.`,
+and opening one whose snapshot file is gone shows `This chat's environment
+snapshot is missing. Use /env refresh to capture this terminal's
+environment.`
+
+The footer path and its Git branch, `/session`'s Directory, path completion
+and the directory `/new` starts in follow the directory the chat runs in,
+including an override another client sets. The picker, its grouping by
+directory, and `--continue` keep the stored directory. At launch, the question
+is drawn in place below the shell prompt in both modes, as the launch picker
+is, and fullscreen starts once a chat is shown.
+`.local/verification/env-missing-cwd-startup.py` and
+`env-missing-cwd-resume.py` compare the question, its choices and their
+statuses with the reference agent 1.8.0 at 80 and 50 columns, in both modes, with temporary
+directories and a journal-only daemon.
+
+```sh
+quip env list                     # the first 100 snapshots, through the daemon
+quip env list --after ID          # the page after ID, the previous page's next
+quip env list --offline           # without the daemon
+quip env purge --dry-run          # what would be deleted
+quip env purge                    # through the running daemon
+quip env purge --older-than 2d    # keep anything modified in the last two days
+quip env purge --offline          # while no daemon runs
+```
+
+`quip env list` prints the snapshots in ID order as a JSON page. Each item is
+a snapshot file with its size in bytes, its last modification time in
+milliseconds since the Unix epoch, and how many chats name it: live chats,
+agent chats included (`sessions`), the root chats among them (`root_sessions`)
+and deleted chats (`archived_sessions`). A snapshot no chat names is one a
+purge deletes once it is old enough. `missing` lists the snapshots on the page
+that chats name but whose file is gone, with the chats to refresh: a refresh
+rebinds the agent chats that share the refreshed chat's snapshot, so those are
+left out. `unreadable`, present only when there are some, lists the same for
+snapshots whose entry is not a private regular file of this user, such as a
+file others can read after a restore, another user's file or a link. Such
+chats cannot run a turn, a goal continuation, a `!` command or an extension
+command until `quip session refresh-env CHAT_ID`, or `/env refresh` in the
+chat, binds them again. `--limit` takes 1 to 500 (100 by default); when more
+follow, `next` is the last ID on the page and `--after` takes it. Only private
+snapshot files of this user are listed, from their metadata: no file is
+opened, and no other name in the directory is shown. The running daemon lists
+by default. `--offline` reads the journal read-only and the directory itself,
+so it works while no daemon runs. It writes no journal data and touches no
+snapshot, though SQLite may create the journal's `-wal` and `-shm` files
+beside it when they are absent. It is refused for a state directory without a
+binding or bound to other directories, and when the journal is missing or
+empty. Without a running daemon, `quip env list` exits 8 and names
+`--offline`.
+
+Snapshots are deleted only on request. `quip env purge` deletes the snapshot
+files in `<state>/environments` that no chat names, deleted and agent chats
+included, once they were last modified longer ago than `--older-than` (an
+hour by default, five minutes at least), and the temporary files that
+interrupted captures left after the same time. A refresh leaves the chat's
+previous snapshot behind, and a refresh, fork or import whose outcome stayed
+unknown keeps the one captured for it. Only chats name snapshots: runs, tools,
+goals and agents reach theirs through their chat, so a snapshot no chat names
+is referenced by nothing the journal keeps. A newer file is kept because the
+client that wrote it may be about to send the command that names it, and an
+older file that no chat names cannot be named again, since forks and agents
+copy their source's snapshot. Files dated in the future are kept too, and so
+is anything that is not a private regular file of this user named as a
+snapshot or temporary file, such as a symbolic link; such entries are counted
+and never named. Each file is checked again just before it is deleted.
+
+The running daemon purges by default; a turn already running keeps the
+environment it loaded and never reads its snapshot file again. `--offline`
+purges while no daemon runs: it holds the state directory's lock, so no daemon
+can start meanwhile, reads the journal without writing to it or taking a schema
+step, and is refused while a daemon or another Quip process holds the lock,
+when the state directory has no binding or is bound to other directories, and
+when its journal is missing or empty, as after moving `journal.sqlite3` aside
+before restoring a backup: such a purge cannot tell which snapshots chats name,
+so it exits 1 and deletes nothing until the journal is back.
+`--dry-run` deletes nothing. The command prints a JSON report with the IDs of
+the snapshots deleted (or, with `--dry-run`, those that would be), the number
+of temporary files removed, and how many files were kept because a chat names
+them (`kept_referenced`), because they are recent (`kept_recent`), or because
+they are not private snapshot files (`skipped`). It never opens a snapshot. A
+file that cannot be checked again or deleted, such as one made immutable, is
+kept and counted in `failed` while the others still go; the command then
+prints the report and exits 1, naming the directory to check. An
+`--older-than` under five minutes exits 2, and without a running daemon the
+command exits 8 and names `--offline`.
+
+The first refresh or override advances the journal to schema 17, the
+environment-binding step, taking any earlier step it lacks on the way, and
+saves a verified backup of the previous schema; a refused change takes no step
+and writes no backup. A build from before environment bindings refuses the
+journal by its schema version, so roll back past them only by restoring that
+backup. From this build on, every build that reads the binding schema runs
+each chat in its override directory.
+
 ### Project instructions and prompt templates
 
 Quip reads instructions when a turn starts or resumes. It puts the custom
-system prompt after its built-in instructions, then adds files from the Pi
-agent directory, the Quip config directory, and each ancestor of the chat's
-working directory, ending with the working directory itself. The Pi agent
-directory defaults to `~/.pi/agent`. The chat's captured `HOME` and
-`PI_CODING_AGENT_DIR` determine that path.
+system prompt after its built-in instructions, then adds files from the
+compatible agent directory, the Quip config directory, and each ancestor of
+the chat's working directory, ending with the working directory itself. The
+compatible agent directory is the global configuration directory of the
+reference agent named at the top of this guide, so files you keep there for
+that agent also apply in Quip, whether or not you ever used the legacy
+harness. Quip finds it as that agent does: its documented default under the
+chat's captured `HOME`, unless the chat's captured environment sets the
+agent's directory variable. The agent's configuration documentation gives
+the default path and the variable's name.
 
 Each directory contributes its first readable instruction file. Quip checks
 `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, and `CLAUDE.MD`
 in that order.
 In a linked worktree nested inside the main checkout, the worktree copy
 supersedes the main checkout's file of the same name.
+
+System prompt files work as user overrides. A global `SYSTEM.md`
+replaces Quip's built-in instructions, and a global `APPEND_SYSTEM.md`
+follows the custom system prompt. Quip reads each from `~/.quip`, or from
+the compatible agent directory when `~/.quip` has none. Only the first file that
+exists is used, so an empty `~/.quip/SYSTEM.md` keeps the built-in
+instructions even when the compatible agent directory has a `SYSTEM.md`. A
+delegated agent's assignment follows `SYSTEM.md` as it follows the built-in
+instructions. In the directory where you launch the chat,
+`.quip/APPEND_SYSTEM.md`, or the `APPEND_SYSTEM.md` in the reference agent's
+project folder when there is no Quip file, is read like an instruction file and comes before the other
+instruction files. A project `SYSTEM.md` is not used, because it would
+replace Quip's own instructions; the startup header reports it as a
+diagnostic. Each file may be up to 64 KiB. Quip skips a larger, unreadable,
+or non-UTF-8 file with a diagnostic and uses the next candidate.
+
+Instructions therefore take precedence in this order: Quip's built-in
+instructions or the global `SYSTEM.md`, the custom system prompt, the
+global `APPEND_SYSTEM.md`, the project `APPEND_SYSTEM.md`, the instruction
+files, and then the user's task. Quip applies both `APPEND_SYSTEM.md` files.
+It ignores a whitespace-only `SYSTEM.md` or `APPEND_SYSTEM.md`, although
+`[Context]` still lists them. Edits to these files take effect when the chat
+next executes. Ctrl+O lists the selected system prompt files first under
+`[Context]`.
 
 Save a template as `.quip/prompts/review.md` in the directory where you
 launch the chat. This example defines a `/review` command.
@@ -2806,20 +5574,84 @@ containing a literal `$1` keeps that spelling. Only the selected template
 enters the conversation.
 
 Quip looks for `*.md` directly under the working directory's `.quip/prompts`
-and `.pi/prompts`, then under `prompts` in the Quip config and Pi agent
-directories. The first matching name wins. Built-in commands keep their
-names. For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`
+and the `prompts` folder of the reference agent's project folder, then under
+`prompts` in the Quip config and compatible agent directories. The first matching
+name wins. Built-in commands keep their names, including Quip's own, such as
+`/permissions`, `/goal` and `/agents`: a template with one of those names
+needs another name.
+For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`
 at the top level of `~/.quip/settings.toml`. These additional files and
 directories are searched last. Relative paths start at the chat's working
 directory.
 
 Use `/reload` to refresh slash completion after adding or removing templates.
-Ctrl+O shows the instruction and template paths in the startup header,
-including diagnostics for unreadable, malformed, or duplicate resources.
+Below the startup header, the terminal lists the chat's resources. `[Context]`
+names the instruction files in the order they are read, relative to the
+working directory when they are inside it. `[Skills]` names the skills the
+chat's next turn offers the model, `[Prompts]` the template commands, and
+`[Extensions]` the enabled extensions its turns may start, by their names in
+settings, each in sorted order. Extensions start only in root chats and only
+while the agent permissions are full, so a child chat, a chat under restricted
+permissions and a daemon without inference list none. Ctrl+O expands
+`[Context]` to one path per line, with `~` for the home directory, and groups
+the other sections under `project`, for the working directory's
+`.quip/prompts`, the legacy project directory's `prompts` and the project
+skill roots, and `user`, for everything else, with a Claude plugin's skills
+under `plugin:<name>` and each extension at its executable's path. A
+`prompt_paths` template is a `user` template even inside the project's prompt
+directories.
+
+Problems show without Ctrl+O. `[Skill warnings]` lists skills that could not
+be read, and `[Prompt conflicts]` templates that could not be read or whose
+name an earlier template took, with the copy that loaded marked `✓` and each
+skipped copy `✗`. Unreadable context files appear under `[Resource
+diagnostics]`, and so does an invalid `settings.toml`: the listing then
+leaves out the `prompt_paths` templates and the extensions, while a daemon
+with inference still lists the skills its turns use. Each list keeps at most
+64 prompt and context warnings together and 128 skill warnings, and ends with
+how many more it left out. If the listing would pass 6 MiB, which takes
+thousands of long or escaped paths, long messages are cut first, then
+warnings from the longest list, then the last skills' descriptions, then the
+last skills, and the warnings and skills left out are counted the same way.
 Missing default directories are skipped. A submitted or queued template
 keeps its expanded text if the file changes. Edits to project instructions
 take effect on the next execution. Discovery reads text files and never runs
 project code.
+
+### Directory labels
+
+Quip reads files from directories that other tools named. The places listed
+below the table name each directory by one of these labels instead of its
+path, even for your own files there:
+
+| Label | Directory |
+|---|---|
+| `compatible agent directory` | The reference agent's global configuration directory, found as [Project instructions and prompt templates](#project-instructions-and-prompt-templates) describes |
+| `legacy project directory` | The reference agent's project folder in the chat's working directory, beside `.quip` |
+| `earlier install` | The agent folder in the legacy harness's runtime directory, with its chats in `sessions` and its agent `settings.json` |
+| `earlier install runtime` | The legacy harness's runtime directory, with its `models` |
+| `earlier install configuration` | The legacy harness's configuration directory, with its `settings.toml` |
+
+A file in one of them shows as the label, a slash and its path inside the
+directory, such as `legacy project directory/prompts/review.md`,
+`compatible agent directory/settings.json` or
+`earlier install/settings.json`. This holds for the resource listing below
+the startup header, with or without Ctrl+O and after `/reload`, for the
+diagnostics in it, for the trust scan's MCP entries and notes, for
+`quip migration inventory`, and for the review and model messages of
+`quip setup --import-legacy`. The inventory's JSON keeps no other path for
+these files. Chat paths in it stay relative to the earlier install's
+`sessions`, since `import-session` and `--import-chat` take them as printed.
+
+Other text still gives real paths in these directories: the skill block a
+skill command sends the model, whose `location` and `References are relative
+to` line an expanded skill card shows; the MCP commands and arguments that the
+trust scan's entries and notes quote as the configuration gives them, as in
+`command <command> is not an executable file`; the model location that
+`quip model download` prints in its progress and result messages, which a
+saved location can put in the earlier install runtime; and the chat folder
+names in the earlier install's `sessions`, which it built from each chat's
+working directory.
 
 ## Feature boundaries
 
@@ -2849,15 +5681,29 @@ must stay usable without either implementation. The example extension builds by
 itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
 the runtime, Tokio, the MCP client, and native search/process libraries.
 
+`quip-cli` enables the `mirror` feature of `quip-models`, and the daemon
+(`quip daemon run`) is the same binary, so no feature boundary keeps the
+Pirate Face fallback out of it. CI instead fails if `quip-cli`'s
+`daemon_cli.rs` or the sources of `quip-runtime`, `quip-agent` or
+`quip-store` name `mirror::`, `fetch_model` or `Fallback::On`, since a
+daemon job cannot show the privacy notice.
+
 The TUI's normal, build, and development dependency trees must exclude
 `quip-agent`, `quip-store`, `quip-models`, and `quip-tools`. Its
 `quip-runtime` dependency must enable exactly the `client` feature. CI builds
 the TUI separately and checks all three dependency kinds so test helpers cannot
 silently pull execution back into the terminal client.
 
-`quip-external-config` has a `credentials` feature reserved for external
-providers. The runtime client and TUI trees include the crate without that
-feature, and CI checks both. Its tests run with the feature on and off, so the
+`quip-external-config` has a `credentials` feature for the external
+providers: the `Secret` type and Claude credential selection. The runtime
+client and TUI trees include the crate without that feature, and CI checks
+both. Only `quip-models`' external HTTP layer may call `Secret::expose`; the
+workspace `clippy.toml` lists it under `disallowed-methods`, so a call anywhere
+else fails strict Clippy. The runtime gets a chat's credential values for
+redaction from `AnthropicProvider::redaction_credentials`, which reads them
+there into a `quip_secrets::Credentials` set that gives no value back, so no
+other crate can print one.
+The configuration crate's tests run with the feature on and off, so the
 credential canary passes either way:
 
 ```sh
@@ -2867,23 +5713,39 @@ cargo test -p quip-external-config --no-default-features --locked
 `quip-agent` depends on `quip-external-session` for the transcript readers.
 That crate stays a pure leaf: no regex, Tokio, clock or Quip server crate, so
 the runtime client can keep using it. Secret redaction lives in
-`quip-secrets`, whose only dependencies are `regex` and `aho-corasick`: the
-runtime client redacts listings with it, and `quip-agent` re-exports it as
-`quip_agent::secrets` for imports and exports.
+`quip-secrets`, whose only dependencies are `regex`, `aho-corasick` and
+`zeroize`: the runtime client redacts listings with it, and `quip-agent`
+re-exports it as `quip_agent::secrets` for imports and exports.
 
 ## CI and packaging
 
 [Checks](../.github/workflows/checks.yml) runs on macOS 15 ARM64 and Ubuntu 24.04
 x86_64 with Rust 1.100.0 and 1.89.0. It verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
-example extension with only the SDK, and builds the TUI in isolation with its
-normal/build/development dependency boundary enforced. On Linux it also mounts
+example extension with only the SDK, builds the TUI in isolation with its
+normal/build/development dependency boundary enforced, and runs the reference
+name check. On Linux it also mounts
 a 64 KiB tmpfs and checks that writing a Claude Code or Codex session file
 there reports the full file system and leaves nothing behind
 (`QUIP_TEST_TINY_FS`).
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
-package inspectors use the hosted runner's Python 3 standard library.
+package inspectors and the reference name check use the hosted runner's
+Python 3 standard library.
+
+The Pirate Face swarm client (`librqbit` with `rust-tls`) brings `aws-lc-rs`,
+whose `aws-lc-sys` 0.47.0 compiles AWS-LC from C. It picks its `cc` builder
+on macOS and on Linux x86_64 and aarch64 (gnu), so a build needs a C compiler
+but not CMake. `rust:1.100.0-slim` and `rust:1.89.0-slim`, which have `gcc`
+and no `cmake`, built it on Linux arm64 and on emulated x86_64 when it
+arrived. It added 131 packages to `Cargo.lock` (363 to 494). A release `quip`
+on macOS arm64 grew from 34,134,320 to 36,051,296 bytes while nothing calls
+the transfer, and to 39,724,096 bytes (5.3 MiB more than before) in a probe
+build that calls it. A cold
+`cargo test --workspace --all-targets --all-features --locked --no-run` in
+`rust:1.100.0-slim` on Linux arm64, limited to four CPUs, took 179 s instead
+of 132 s, and the `quip-models` tests run about 75 s longer, mostly the swarm
+tests one after another.
 
 Every crate under `crates/` is published to crates.io; the example under
 `examples/` sets `publish = false`. [Releasing](releasing.md) describes the
@@ -2904,11 +5766,13 @@ cargo package --workspace --list --locked --allow-dirty
 ```
 
 Packages leave out the integration tests that need the workspace: those that
-read the shared `fixtures/` directory or build the example extension. Each such
-test file has a `!tests/...` entry in its crate's `include` list, and Cargo drops
-its target from the packaged manifest with an "ignoring test" warning. Add one
-when a new integration test reads outside its crate. A unit test that reads a shared fixture returns early when
-the fixture is missing outside a Git checkout, as
+read the shared `fixtures/` directory, build the example extension or share
+another crate's test support, as the Claude and Codex tests share `quip-models`'
+fake providers and `quip-external-config`'s privacy sentinels. Each such test
+file has a `!tests/...` entry in its crate's `include` list, and Cargo drops its
+target from the packaged manifest with an "ignoring test" warning. Add one when
+a new integration test reads outside its crate. A unit test that reads a shared
+fixture returns early when the fixture is missing outside a Git checkout, as
 `packaged_pins_match_the_repository_evidence` in `quip-models` does.
 
 To build, test and install from the archives, run the package rehearsal with
@@ -2933,148 +5797,321 @@ verifies that `quip path` reports the supplied state and config directories.
 The script removes the temporary directory on exit. It builds and tests every
 crate from scratch in that directory; set `TMPDIR` to put it on another disk.
 
+## Terminal screen tests
+
+Whole-screen goldens check what the TUI draws. A test drives an `App` with the
+worker's updates and keys, draws it to ratatui's `TestBackend` with a stopped
+clock and compares the screen with two files in
+`crates/quip-tui/src/app/goldens/`: `<name>.<width>x<height>.txt` holds the
+row text, and `.styles` holds the cursor and every run of cells with a
+non-default foreground, background or modifier. The header's version is
+written as `v<version>`. A test installs a palette on its thread before it
+draws, so no golden depends on a terminal probe or on which tests ran first.
+The dark palette is solved from the colors the PTY harness's terminal reports:
+a dark background, xterm's 16 colors and truecolor. Its goldens show the
+backgrounds of tool, message and selected rows. The fallback palette is what a
+terminal that reports no colors gets, and its goldens are named
+`<name>.fallback.<width>x<height>`. A failure lists every golden that differs
+with its first changed line, and every golden that no test checks. Review the
+new screens, then accept them; blessing also removes goldens no test checks:
+
+```sh
+QUIP_BLESS_GOLDENS=1 cargo test -p quip-tui --lib golden
+git diff crates/quip-tui/src/app/goldens
+```
+
+The `baseline-*` goldens draw the transcript fixture `goldens/baseline.json`, a
+root chat with a child agent, through the screens of the local baseline
+scenario below. They use the dark palette at 120x40 and 80x24 and at a tall
+size for the long screens, and the fallback palette at 120x40. The test also
+checks that the pending, success, custom message and user message backgrounds
+appear on given screens, so the goldens cannot lose them unnoticed. They record
+the transcript as it was before the transcript-ui work, except for two
+fixes: a running tool call shows once, and an edit shows its diff. The
+walk applies the `full` preset, sends the calls' display facts with each
+history page and answers the patch the terminal asks for, so the edit shows
+its diff. The `compact-baseline-*` goldens take the same walk with the default
+appearance; there the edit's patch is asked for only once Ctrl-O shows its box.
+
+The `compact-calc-*` goldens draw `goldens/compact.json`, the chat of the local
+`compact` scenario: the calc fix turn of design 3.12 and a second turn of calls
+whose messages hold only hidden thinking. They check the turn at 120x40, 80x24,
+40x20 and 20x12, where rows are cut in the documented order, the whole turn on
+a tall screen, which is 30 rows from the prompt to the answer, and the second
+turn before and after Ctrl-T. The
+`compact-ctrl-o-*` goldens draw the turn after Ctrl-O, before and after the
+edit's patch arrives, at 120x40, 80x24 and a tall 120x260 (TX-02),
+and the `compact-click-*` goldens draw the clicks of TX-03: the group opened
+into its boxes, a read opened, a command's last lines and an edit's diff. The
+`compact-live-*` goldens draw the second turn's count of the sample rows while
+it runs, 12 seconds after the terminal first saw it, as a live row under the
+message's `Thinking...`, and after it settles, joined to the read's row
+(TX-04). Unit
+tests in `crates/quip-tui/src/transcript/group_tests.rs` cover each switch,
+failed commands, rows without facts, the boxes that stay, narrow widths, and
+the piece cache: rows drawn piece by piece as nodes, facts, switches and
+clicks arrive equal rows drawn at once, at 20, 80, 120 and 200 columns.
+
+The `focus-*` goldens draw Alt-O's item focus on the calc fix turn at 120x40
+and 80x24 (TX-11): the newest item focused, an edit's row, its diff box after
+Enter, and the failed command's box after Space. The tests in
+`crates/quip-tui/src/app/golden/focus.rs` also move focus through every item
+of a scrolled view, keeping each on screen, leave a view that follows output
+where it is when it shows only the tail of the focused box, open a group into
+its boxes and move into them, leave with Esc during a turn and check that only
+the next Esc pauses it, leave on a typed character, Ctrl-O and Ctrl-Shift-F,
+leave on a paste so that the next Enter sends it, and on a pasted file path,
+find nothing to inspect, end focus when another chat attaches, and draw the
+focus in reverse video with the fallback palette. Unit tests in
+`crates/quip-tui/src/app/focus_tests.rs` cover which keys focus takes.
+
+Regular mode has its own model test. The inline renderer plans each update
+(unchanged, rows repainted in place, a reprint from a row, or a full
+render) and then writes it. Tests in `crates/quip-tui/src/terminal/model.rs`
+and the baseline walk, which draws after every update and key as the run loop
+does, feed the written bytes to a small terminal with scrollback and check that
+it shows exactly the document, scrollback included, after each update (TX-16).
+Further tests check that Ctrl-O and the `full` preset each take one full
+render with the diff already shown, that late diffs take at most one more,
+that a live row in scrollback holds still (TX-12), and that Alt-O's focus
+stays inside the window, toggles boxes there without a full render, toggles
+an item pushed above the window with one that already shows its diff, and
+leaves that item, or moves off it, without one, its rows in scrollback keeping
+the highlight until Ctrl-O reprints them (TX-11).
+The cursor can climb only over the document rows still on the screen: at most
+one row less than the terminal's height, and fewer after the document shrinks,
+because the rows above it have scrolled into scrollback. A change above that
+window, such as Ctrl+O on a long chat or a diff arriving late for an edit drawn
+earlier, and a new terminal width or height take a full render: one
+synchronized update (`ESC[?2026h` ... `ESC[?2026l`) that clears
+the screen, homes the cursor, clears the scrollback and prints the whole
+document. On a short terminal, so does a call that settles into an activity row
+already in scrollback, as when `Ran 1 command, read 1 file` becomes `Ran 2
+commands, read 1 file`. Clearing the document before
+a suspend only rewinds over the rows on screen. A randomized test applies
+appends, edits, insertions, removals, truncations and resizes to a document
+printed below a shell prompt. The logo animates in regular mode only while all
+of it is on screen, since a frame that changed a row in scrollback would take a
+full render. The draw that moves it off the screen also returns it to its front
+face, so no turned frame freezes into scrollback, and quitting rewrites no row
+there, since a full render on exit would clear the terminal's scrollback.
+
+The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
+model and are kept out of Git in `.local/verification/transcript-ui/`. The
+scripts use only the Python 3 standard library. On macOS they run Quip under
+`sandbox-exec` with loopback-only networking. Each scenario uses a temporary
+home, state and config directory, and the runner refuses the installed binary:
+
+```sh
+cargo build -p quip-cli --locked
+python3 .local/verification/transcript-ui/run.py target/debug/quip
+python3 .local/verification/transcript-ui/run.py target/debug/quip baseline --bless
+```
+
+The fake model routes each request to a script by a `SCENARIO:` marker in the
+chat's first user message, an `AGENT:` marker in a child's system prompt, or a
+literal string the scenario registers, so parallel children never share one
+queue. A scenario holds a model reply
+open or blocks a tool on a FIFO to freeze a state, without sleeping. Captures
+are normalized: temporary paths, UUIDs, timestamps, durations, the version and
+spinner frames are masked. Each run leaves raw captures, request and daemon
+logs in `out/<scenario>/`. `fixture.py` turns the baseline and compact
+scenarios' recorded histories into `goldens/baseline.json` and
+`goldens/compact.json`, with the local user name replaced. The `baseline`,
+`clicks`, `edit_diffs` and `regular` scenarios, and the reference oracle script, run with
+the `full` preset written by `quip settings init --stdin`. The `compact`
+scenario runs without settings: the calc turn as rows, absorbed thinking,
+Ctrl-T creating no settings file, and Ctrl-T's saved choice holding in a new
+terminal. `showhide` (TX-02 to TX-04) also runs without settings: a check held
+on a FIFO as a live row, Ctrl-O keeping reads at their header, and clicks
+opening one level at a time. `regular_compact` (TX-12) runs the default
+appearance in regular mode on a 12-row terminal and counts the scrollback
+clears after Ctrl-O, a second Ctrl-O and Ctrl-T: one each, with the edit's diff
+in the first reprint and no `Loading diff…`. `focus` (TX-11) sends Alt-O as
+`ESC o`. In fullscreen it focuses a check held on a FIFO, opens its pending box
+and returns the row, leaves with Esc while the turn goes on, moves to an edit
+and opens its diff, and leaves on a typed character that reaches the editor.
+In regular mode on a 12-row terminal it keeps focus on an edit that the
+answer pushes into scrollback, and counts one scrollback clear for the toggle,
+with the diff in, and none for leaving. The reference oracle script in the
+same directory compares Quip with the reference agent 1.8 through the local UI
+oracle under `.local/verification/`; it needs the reference agent installed
+under `~/.local/lib/node_modules` and the harness's virtual environment with
+`pyte`. The `edit_diffs` scenario (TX-06 with today's layout) runs the
+reference agent 1.8 from there and Quip, both in regular mode, through the same eight scripted edits and fails
+unless every edit's box has the same text and style runs in both. Three of
+them need the edit's file facts: a change four lines before the end of its
+file, a nine-line file and a file without a final line break. The
+harness's terminal erases with the current background, as xterm does, so
+rows Quip pads with an erase compare equal to rows the reference agent pads
+with spaces. The `pending` scenario (TX-06 with the preset) runs the reference
+agent and Quip through a write, an
+edit and a bash call whose replies the fake model holds after the last delta,
+before the finish chunk, so each call is pending with its arguments streamed.
+It fails unless each pending box matches the reference agent's, except its
+`Elapsed` row under a running command, the existing timer gap. A blank cell compares only its
+background and the attributes visible on it.
+
 ## Fixtures and live qualification
 
 Use synthetic sessions and fake providers for automated tests. Keep temporary
 runtime state outside the working tree or under ignored `.local/`; never point a
 test at a live installation's state directory. The
-[Pi baseline](baseline-parity.md) records the fixture source and expected
+[session baseline](baseline-parity.md) records the fixture source and expected
 projection behavior. Its committed fixtures can be consumed without installing
-Pi; recapturing them requires the pinned Pi and Node versions recorded there.
+the reference agent; recapturing them requires the pinned reference agent and
+Node versions recorded there.
 
-The terminal's theme reader follows Pi 1.8.0's theme code, recorded in
-`crates/quip-tui/tests/fixtures/pi-theme.json`. The `pi-theme.mjs` script next to
-it produced that file by running the installed Pi on synthetic input. The file
-holds:
+Terminal parity is checked against the installed reference agent, version
+1.8.0, in a real pseudo-terminal. A local script drives the reference agent
+and a Quip binary built from the checkout with the same keys at the same size,
+with fake model endpoints, fake MCP servers where a check needs them, and
+temporary HOME, state and config directories. It compares each screen's text
+and visible styles after named allowances, such as the logo or a settings
+path. The scripts and captures are not part of the repository: they are kept
+on the maintainer's machine under the ignored `.local/verification/`, so a
+checkout cannot rerun them, and [progress](progress.md) records what they
+showed.
 
-- Pi's 56 theme tokens;
+The terminal's theme reader follows the reference agent 1.8.0's theme code,
+recorded in `crates/quip-tui/tests/fixtures/reference-theme.json`. The
+`reference-theme.mjs` script next to it produced that file by running the
+installed reference agent on synthetic input. The file holds:
+
+- the 56 theme tokens;
 - 90 colors in hex, 256-color and truecolor form;
-- the text of Pi's built-in `dark` and `light` themes, with their colors per token
+- the text of the built-in `dark` and `light` themes, with their colors per token
   and their HTML export colors;
-- the result or exact error for 101 theme documents loaded through Pi's own file
-  loader, with the HTML export colors of each one that loads;
+- the result or exact error for 101 theme documents loaded through the
+  reference agent's own file loader, with the HTML export colors of each one that loads;
 - 21 theme settings and 28 `COLORFGBG` values;
 - 32 reported terminal backgrounds and foregrounds, with and without
   `COLORFGBG`, classified as light or dark;
-- the SHA-256 of every Pi module that ran.
+- the SHA-256 of every reference agent module that ran.
 
 Unit tests compare the Rust reader with it and check these counts, so a
 truncated recapture fails. The committed file was captured with Node v26.14.0,
 which its `node` field records; recapture with that version to reproduce it byte
 for byte. The script needs `module.registerHooks`, which arrived in Node 22.15
 and 23.5, and stops with an error on older releases. Recapture it with the pinned
-Pi:
+reference agent, setting `AGENT_PACKAGE` to its installed coding-agent package
+directory under `~/.local/lib/node_modules/@earendil-works/`:
 
 ```bash
-HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-theme.mjs \
-  ~/.local/lib/node_modules/@earendil-works/pi-coding-agent \
-  > crates/quip-tui/tests/fixtures/pi-theme.json
+HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/reference-theme.mjs \
+  "$AGENT_PACKAGE" \
+  > crates/quip-tui/tests/fixtures/reference-theme.json
 ```
 
-The script fails unless Pi is 1.8.0. Copy `dark.json` and `light.json` from the
+The script fails unless the package is version 1.8.0. Copy `dark.json` and `light.json` from the
 same release into `crates/quip-tui/src/theme/builtin/` and record their hashes in
 the README there.
 
-The theme reader differs from Pi's in three ways:
+The theme reader differs from the reference agent's in three ways:
 
-- JSON syntax errors keep Pi's `Failed to parse theme <path>: ` prefix, and the
+- JSON syntax errors keep the `Failed to parse theme <path>: ` prefix, and the
   rest of the message is serde_json's.
 - serde_json refuses three things that `JSON.parse` reads: a lone UTF-16
   surrogate escape such as `\ud800`, a number outside the f64 range such as
   `1e400`, and nesting deeper than 128 levels. Quip reports a parse error for
-  them, so it rejects some files that Pi loads. Pi accepts a lone surrogate in
-  any string. It accepts the other two where its schema leaves the value
+  them, so it rejects some files that the reference agent loads. The reference
+  agent accepts a lone surrogate in any string. It accepts the other two where its schema leaves the value
   unchecked, under a `vars` key that contains a line break, and reports a schema
-  error elsewhere. The oracle's `quip-parse-*` documents record Pi's result for
-  each case.
+  error elsewhere. The oracle's `quip-parse-*` documents record the reference
+  agent's result for each case.
 - Quip skips theme files over 256 KiB and rejects names over 1024 bytes, which
-  Pi does not.
+  the reference agent does not.
 
-Theme discovery follows Pi 1.8.0's resource loader (`resource-loader.js` and
-`package-manager.js`), with its precedence, source labels and diagnostic text.
-It differs in these ways:
+Theme discovery follows the reference agent 1.8.0's resource loader
+(`resource-loader.js` and `package-manager.js`), with its precedence, source
+labels and diagnostic text. It differs in these ways:
 
 - Quip also reads `themes` under its own config directory, between
-  `theme_paths` and Pi's agent directory, and looks up a theme by name there as
-  well as in Pi's directory.
-- `theme_paths` entries are plain paths, without Pi's patterns and overrides.
-- Pi searches a directory named in its `themes` setting recursively, skipping
-  `node_modules`. It also honours `.gitignore`, `.ignore` and `.fdignore` files
-  there and in its own `themes` directory. Quip reads only a directory's top
-  level and ignores those files.
-- Pi reads a directory in the order the file system returns. Quip sorts by file
-  name, so which file wins a collision does not depend on the file system.
+  `theme_paths` and the compatible agent directory, and looks up a theme by
+  name there as well as in that directory.
+- `theme_paths` entries are plain paths, without the reference agent's
+  patterns and overrides.
+- The reference agent searches a directory named in its `themes` setting
+  recursively, skipping `node_modules`. It also honours `.gitignore`, `.ignore`
+  and `.fdignore` files there and in its own `themes` directory. Quip reads
+  only a directory's top level and ignores those files.
+- The reference agent reads a directory in the order the file system returns.
+  Quip sorts by file name, so which file wins a collision does not depend on
+  the file system.
 - One directory loads at most 256 theme files and one startup reads at most
   4 MiB of theme files. Past either limit the rest are skipped, with a note
-  under `[Theme conflicts]` that Pi has no counterpart for. A file over 256 KiB
-  is skipped with the note `theme file exceeds 256 KiB`.
-- `--use-theme ""` gets Pi's `--use-theme requires a theme name` error. Pi
-  starts instead, tries to load a theme named `""` and falls back to `system`
-  with its notice.
+  under `[Theme conflicts]` that the reference agent has no counterpart for. A
+  file over 256 KiB is skipped with the note `theme file exceeds 256 KiB`.
+- `--use-theme ""` gets the `--use-theme requires a theme name` error. The
+  reference agent starts instead, tries to load a theme named `""` and falls
+  back to `system` with its notice.
 - The theme flags also take clap's `--theme=PATH` and `--use-theme=NAME`
-  forms, which Pi reads as unknown flags.
+  forms, which the reference agent reads as unknown flags.
 - A Quip subcommand name after `--theme` or `--use-theme`, such as `resume`,
   `stop` or `doctor`, is read as the subcommand, as it is after the model
   flags. `--theme stop` stops with clap's `a value is required` error and exit
-  status 2, where Pi loads a theme path named `stop`, and `--use-theme doctor`
-  gets Pi's `--use-theme requires a theme name` error.
+  status 2, where the reference agent loads a theme path named `stop`, and
+  `--use-theme doctor` gets the `--use-theme requires a theme name` error.
 - `--use-theme -` takes the `-` as the theme name and prints the
-  `--use-theme requires a theme name` error once. Pi prints it and then
-  `Unknown option: -`.
+  `--use-theme requires a theme name` error once. The reference agent prints
+  it and then `Unknown option: -`.
 
-The terminal's key bindings follow Pi 1.8.0's keybinding code, recorded in
-`crates/quip-tui/tests/fixtures/pi-keys.json` by the `pi-keys.mjs` script next
-to it. Pi picks its default keys when its keybindings module loads, so the
+The terminal's key bindings follow the reference agent 1.8.0's keybinding code,
+recorded in `crates/quip-tui/tests/fixtures/reference-keys.json` by the
+`reference-keys.mjs` script next to it. The reference agent picks its default
+keys when its keybindings module loads, so the
 script loads that module once each for Linux, macOS and WSL. The file holds:
 
-- Pi's 90 actions on each platform, in Pi's order, with their default keys,
+- its 90 actions on each platform, in its order, with their default keys,
   descriptions and hint text;
-- Pi's 59 legacy action names;
-- Pi's verdict on 121 values under its keybinding schema;
-- 40 key lists in Pi's hint text, as shown on Linux and on macOS;
-- 28 keybinding documents loaded through Pi's file loader on each platform, with
+- its 59 legacy action names;
+- its verdict on 121 values under its keybinding schema;
+- 40 key lists in its hint text, as shown on Linux and on macOS;
+- 28 keybinding documents loaded through its file loader on each platform, with
   the keys each action ends up with;
 - 36 terminal inputs, each as legacy bytes and as a CSI-u sequence, with the
-  keys Pi matches for each, with and without a Windows Terminal session;
-- Pi's `/hotkeys` text for its default keys and for a fixture keybinding file,
+  keys it matches for each, with and without a Windows Terminal session;
+- its `/hotkeys` text for its default keys and for a fixture keybinding file,
   on Linux and on macOS;
-- the SHA-256 of every Pi module that ran.
+- the SHA-256 of every reference agent module that ran.
 
 Unit tests check the same counts. Recapture it as the theme file is captured:
 
 ```bash
-HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-keys.mjs \
-  ~/.local/lib/node_modules/@earendil-works/pi-coding-agent \
-  > crates/quip-tui/tests/fixtures/pi-keys.json
+HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/reference-keys.mjs \
+  "$AGENT_PACKAGE" \
+  > crates/quip-tui/tests/fixtures/reference-keys.json
 ```
 
 crossterm reads some legacy bytes and the CSI-u report of another key as the
-same key event, so Quip matches every key that Pi matches for either. Tab is
+same key event, so Quip matches every key that the reference agent matches for
+either. Tab is
 also Ctrl+I, Enter Ctrl+M and Esc Ctrl+[. Ctrl+J is also Enter. Ctrl+4, Ctrl+5
 and Ctrl+7 are also Ctrl+\, Ctrl+] and Ctrl+_ or Ctrl+-. Ctrl+H is also
 Backspace, or Ctrl+Backspace in Windows Terminal. With Alt, Alt+Tab is also
 Ctrl+Alt+I, Alt+Enter Ctrl+Alt+M, Ctrl+Alt+4, Ctrl+Alt+5 and Ctrl+Alt+7 are
 also Ctrl+Alt+\, Ctrl+Alt+] and Ctrl+Alt+_ or Ctrl+Alt+-, and Ctrl+Alt+H is
-also Alt+Backspace. Ctrl+Alt+J is not Alt+Enter, because Pi reads only ESC CR
-as Alt+Enter. A legacy terminal sends ESC ESC for Ctrl+Alt+[, which Pi matches
-as `ctrl+alt+[`, but crossterm reads those bytes as a plain Esc, so there the
+also Alt+Backspace. Ctrl+Alt+J is not Alt+Enter, because only ESC CR reads
+as Alt+Enter. A legacy terminal sends ESC ESC for Ctrl+Alt+[, which the
+reference agent matches as `ctrl+alt+[`, but crossterm reads those bytes as a plain Esc, so there the
 press acts as Esc and a `ctrl+alt+[` binding never runs. Alt+B and Alt+F, with
 or without Shift, are also Alt+Left and Alt+Right, and Alt+P and Alt+N are also
 Alt+Up and Alt+Down. In addition, a key such as `!` that a terminal types with
-Shift also matches when the terminal reports the Shift, which Pi's CSI-u
-reading does not.
+Shift also matches when the terminal reports the Shift, which the reference
+agent's CSI-u reading does not.
 
 At startup and at `/reload` the terminal reads `keybindings.toml` or
-`keybindings.json` from the config directory, or else Pi's `keybindings.json`
-from its agent directory (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). It notes
-each entry Pi would ignore, and each key that two actions on the same screen
-both claim when the file set one of them. A file that cannot be read or parsed
-leaves Pi's defaults in place at startup and the keymap in use at `/reload`, and
-a parse error gives the parser's line and column. The notes leave out the file's
-path, which is kept beside them to head the list, as Pi lists a theme file's
-diagnostics under its path. Key handling does not read this keymap yet, so the
-file has no effect, and the Keybindings row of `/settings` → Appearance reads
-`defaults`.
+`keybindings.json` from the config directory, or else `keybindings.json` from
+the compatible agent directory (see [Project instructions and prompt
+templates](#project-instructions-and-prompt-templates)). It notes each entry
+that the reference agent would ignore, and each key that two actions on the
+same screen both claim when the file set one of them. A file that cannot be
+read or parsed leaves the default keys in place at startup and the keymap in
+use at `/reload`, and a parse error gives the parser's line and column. The
+notes leave out the file's path, which is kept beside them to head the list, as
+a theme file's diagnostics are listed under its path. Key handling does not
+read this keymap yet, so the file has no effect, and the Keybindings row of
+`/settings` → Appearance reads `defaults`.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.

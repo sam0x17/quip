@@ -249,11 +249,27 @@ fn uri_list(bytes: &[u8], gnome: bool) -> Result<Clipboard, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+    use std::{io::Write, path::Path};
 
+    /// Writes a fake clipboard helper through a child `sh`, so this process
+    /// never holds the script open for writing. A file descriptor opened here
+    /// would be copied into any process another test thread is starting at
+    /// that moment, and Linux refuses to execute a file that is open for
+    /// writing anywhere ("Text file busy").
     fn helper(path: &Path, body: &str) {
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
     }
 
     #[test]

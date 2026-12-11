@@ -142,6 +142,8 @@ async fn whole_stored_text_is_not_read_past_what_a_record_can_hold() {
         },
         preview: "the start".into(),
         kind: TextBlobKind::Text,
+        item: None,
+        seal: None,
     };
     let mut parent = None;
     for (role, block) in [(Role::User, stored('a')), (Role::Assistant, stored('b'))] {

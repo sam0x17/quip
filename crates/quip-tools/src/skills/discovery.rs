@@ -1,6 +1,6 @@
 use super::{
-    DiscoveryLimits, SkillCatalog, SkillDescriptor, SkillDiagnostic, SkillError, SkillPaths,
-    SkillSettings, SkillSource, files, plugins,
+    DiscoveryLimits, SkillCatalog, SkillCollision, SkillDescriptor, SkillDiagnostic, SkillError,
+    SkillPaths, SkillSettings, SkillSource, files, ignores::IgnoreRules, plugins,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,10 +10,17 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-/// Extra paths take precedence, then Codex, Claude, installed Claude plugins,
-/// and last the skills shipped with Quip. Duplicate names and aliases keep
-/// their first entry. Results are deterministic for a stable directory tree
-/// and settings snapshot.
+/// The diagnostic for project roots that used up their share of the limits.
+const PROJECT_LIMIT: &str = "project skill limit reached; later project skills were not loaded";
+/// Directories, from the working directory up, whose `.agents/skills` can be
+/// project roots.
+const MAX_PROJECT_ANCESTORS: usize = 128;
+
+/// Extra paths take precedence, then the user roots, then Codex, Claude,
+/// installed Claude plugins, then the chat's project roots, so a project
+/// cannot shadow a user's skill, and last the skills shipped with Quip.
+/// Duplicate names and aliases keep their first entry. Results are
+/// deterministic for a stable directory tree and settings snapshot.
 pub fn discover(
     paths: &SkillPaths,
     settings: &SkillSettings,
@@ -33,7 +40,14 @@ pub fn discover_with_cancellation(
 ) -> Result<SkillCatalog, SkillError> {
     super::check_cancelled(cancellation)?;
     limits.validate()?;
-    if !paths.home.is_absolute() || !paths.codex.is_absolute() || !paths.claude.is_absolute() {
+    if !paths.home.is_absolute()
+        || !paths.codex.is_absolute()
+        || !paths.claude.is_absolute()
+        || [&paths.cwd, &paths.quip_config, &paths.compat_agent]
+            .into_iter()
+            .flatten()
+            .any(|path| !path.is_absolute())
+    {
         return Err(SkillError::Configuration(
             "skill home and config paths must be absolute",
         ));
@@ -66,9 +80,10 @@ pub fn discover_with_cancellation(
         path_bytes: 0,
         index_bytes: 2, // JSON array brackets, even for an empty catalog.
         exhausted: false,
+        project: None,
         cancellation,
     };
-    let mut roots: Vec<(PathBuf, SkillSource, Option<PathBuf>)> = Vec::new();
+    let mut roots = Vec::new();
     for path in &settings.additional_dirs {
         super::check_cancelled(cancellation)?;
         let path = if path == Path::new("~") {
@@ -83,53 +98,224 @@ pub fn discover_with_cancellation(
                 "extra skill paths must be absolute or start with ~/",
             ));
         }
-        roots.push((path, SkillSource::Additional, None));
+        roots.push(Root::quip(path, SkillSource::Additional));
+    }
+    let user = user_roots(paths);
+    if settings.user {
+        roots.extend(user.iter().cloned());
     }
     if settings.codex {
-        roots.push((paths.codex.join("skills"), SkillSource::Codex, None));
+        roots.push(Root::quip(paths.codex.join("skills"), SkillSource::Codex));
     }
     if settings.claude {
-        roots.push((paths.claude.join("skills"), SkillSource::Claude, None));
+        roots.push(Root::quip(paths.claude.join("skills"), SkillSource::Claude));
     }
     if settings.claude && settings.claude_plugins {
         match plugins::plugin_roots_with_cancellation(paths, limits, cancellation) {
             Ok(plugins) => {
                 for plugin in plugins {
-                    roots.push((
-                        plugin.path.clone(),
-                        SkillSource::ClaudePlugin {
-                            plugin: plugin.plugin,
-                        },
-                        Some(plugin.path),
-                    ));
+                    roots.push(Root {
+                        plugin_root: Some(plugin.path.clone()),
+                        ..Root::quip(
+                            plugin.path,
+                            SkillSource::ClaudePlugin {
+                                plugin: plugin.plugin,
+                            },
+                        )
+                    });
                 }
             }
             Err(SkillError::Cancelled) => return Err(SkillError::Cancelled),
             Err(error) => walker.warn(&paths.claude.join("plugins"), error.to_string()),
         }
     }
-    if settings.builtin
-        && let Some(root) = &paths.builtin
-    {
-        if !root.is_absolute() {
-            return Err(SkillError::Configuration(
-                "the built-in skill root must be absolute",
-            ));
+    let builtin = match &paths.builtin {
+        Some(root) if settings.builtin => {
+            if !root.is_absolute() {
+                return Err(SkillError::Configuration(
+                    "the built-in skill root must be absolute",
+                ));
+            }
+            Some(Root::quip(root.clone(), SkillSource::Builtin))
         }
-        roots.push((root.clone(), SkillSource::Builtin, None));
-    }
-    if roots.len() > limits.max_roots {
+        _ => None,
+    };
+    if roots.len() + usize::from(builtin.is_some()) > limits.max_roots {
         return Err(SkillError::Configuration("too many total skill roots"));
     }
-    for (path, source, plugin_root) in roots {
+    for root in &roots {
         super::check_cancelled(cancellation)?;
         if walker.exhausted {
             break;
         }
-        walker.visit(&path, &source, plugin_root.as_deref(), 0);
+        walker.visit_root(root);
+    }
+    // Project roots are bounded by their own share of the walker limits and
+    // by the ancestors searched, not by `max_roots`.
+    if settings.project
+        && let Some(cwd) = &paths.cwd
+    {
+        let projects = project_roots(cwd, &user, cancellation)?;
+        walker.project = Some(ProjectUse::default());
+        for root in &projects {
+            super::check_cancelled(cancellation)?;
+            if walker.stopped() {
+                break;
+            }
+            walker.visit_root(root);
+        }
+        walker.project = None;
+    }
+    // The skills shipped with Quip come after every other root, so a skill of
+    // any other source with the same name replaces one.
+    if let Some(root) = &builtin {
+        super::check_cancelled(cancellation)?;
+        if !walker.exhausted {
+            walker.visit_root(root);
+        }
     }
     super::check_cancelled(cancellation)?;
     Ok(walker.catalog)
+}
+
+/// How a root's tree is collected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Collection {
+    /// Quip's walker: each `SKILL.md`, skipping hidden directories other than
+    /// `.system`, and dependency and build trees.
+    Quip,
+    /// The reference agent's `collectSkillEntries` for a root of its own:
+    /// also Markdown files directly in the root.
+    Direct,
+    /// The reference agent's `collectSkillEntries` for an `.agents/skills`
+    /// root: also Markdown files below the root.
+    Agents,
+}
+
+#[derive(Clone, Debug)]
+struct Root {
+    path: PathBuf,
+    source: SkillSource,
+    plugin_root: Option<PathBuf>,
+    collection: Collection,
+}
+
+impl Root {
+    fn quip(path: PathBuf, source: SkillSource) -> Self {
+        Self {
+            path,
+            source,
+            plugin_root: None,
+            collection: Collection::Quip,
+        }
+    }
+
+    fn listed(path: PathBuf, collection: Collection, project: bool) -> Self {
+        let root = path.clone();
+        Self {
+            path,
+            source: if project {
+                SkillSource::Project { root }
+            } else {
+                SkillSource::User { root }
+            },
+            plugin_root: None,
+            collection,
+        }
+    }
+}
+
+/// The user roots after Quip's own: the `skills` directories of Quip's
+/// config directory and the compatible agent directory as [`Collection::Direct`]
+/// roots, then `~/.agents/skills` as an [`Collection::Agents`] root.
+fn user_roots(paths: &SkillPaths) -> Vec<Root> {
+    let skills =
+        |directory: &PathBuf| Root::listed(directory.join("skills"), Collection::Direct, false);
+    paths
+        .quip_config
+        .iter()
+        .map(skills)
+        .chain(paths.compat_agent.iter().map(skills))
+        .chain([Root::listed(
+            paths.home.join(".agents/skills"),
+            Collection::Agents,
+            false,
+        )])
+        .collect()
+}
+
+/// The chat's project roots: `.quip/skills` and the legacy project
+/// directory's `skills` in `cwd` as [`Collection::Direct`] roots, then
+/// `.agents/skills` in `cwd` and each ancestor up to the directory that holds
+/// `.git`, or the filesystem root outside a repository, as
+/// [`Collection::Agents`] roots. As `~/.agents/skills` is left out of the
+/// ancestors, a root that is also a user root is left out, whether or not
+/// user roots are searched, so `skills.project = false` never turns off a
+/// user's skills.
+fn project_roots(
+    cwd: &Path,
+    user: &[Root],
+    cancellation: &AtomicBool,
+) -> Result<Vec<Root>, SkillError> {
+    let ancestors: Vec<_> = cwd.ancestors().take(MAX_PROJECT_ANCESTORS).collect();
+    let mut git_root = None;
+    for directory in &ancestors {
+        super::check_cancelled(cancellation)?;
+        // Like `existsSync`, this follows a symbolic link and reads any error as absent.
+        if directory.join(".git").try_exists().unwrap_or(false) {
+            git_root = Some(*directory);
+            break;
+        }
+    }
+    let mut roots = vec![
+        Root::listed(cwd.join(".quip/skills"), Collection::Direct, true),
+        // The legacy project directory's skill root, a path another tool
+        // writes.
+        Root::listed(
+            cwd.join(quip_types::compat::PROJECT_DIR).join("skills"),
+            Collection::Direct,
+            true,
+        ),
+    ];
+    for directory in ancestors {
+        roots.push(Root::listed(
+            directory.join(".agents/skills"),
+            Collection::Agents,
+            true,
+        ));
+        if Some(directory) == git_root {
+            break;
+        }
+    }
+    let user: Vec<_> = user
+        .iter()
+        .filter_map(|root| fs::canonicalize(&root.path).ok())
+        .collect();
+    let mut kept = Vec::new();
+    for root in roots {
+        super::check_cancelled(cancellation)?;
+        if fs::canonicalize(&root.path).map_or(true, |path| !user.contains(&path)) {
+            kept.push(root);
+        }
+    }
+    Ok(kept)
+}
+
+/// What project roots have used of their share of the walker limits: a
+/// quarter of each, so the global roots keep three quarters whatever the
+/// order.
+#[derive(Default)]
+struct ProjectUse {
+    skills: usize,
+    entries: usize,
+    directories: usize,
+    path_bytes: usize,
+    exhausted: bool,
+}
+
+/// A project root's share of a walker limit.
+fn quarter(limit: usize) -> usize {
+    (limit / 4).max(1)
 }
 
 struct Walker<'a> {
@@ -138,21 +324,29 @@ struct Walker<'a> {
     limits: &'a DiscoveryLimits,
     directories: BTreeMap<(u64, u64), usize>,
     files: BTreeSet<(u64, u64)>,
+    /// Each loaded name, with the path its `SKILL.md` was found at.
     names: BTreeMap<String, PathBuf>,
     entries: usize,
     path_bytes: usize,
     index_bytes: usize,
     exhausted: bool,
+    /// Set while project roots are walked.
+    project: Option<ProjectUse>,
     cancellation: &'a AtomicBool,
 }
 
 impl Walker<'_> {
     fn warn(&mut self, path: &Path, message: impl Into<String>) {
+        self.record(SkillDiagnostic {
+            path: path.to_owned(),
+            message: message.into(),
+            collision: None,
+        });
+    }
+
+    fn record(&mut self, diagnostic: SkillDiagnostic) {
         if self.catalog.diagnostics.len() < self.limits.max_diagnostics {
-            self.catalog.diagnostics.push(SkillDiagnostic {
-                path: path.to_owned(),
-                message: message.into(),
-            });
+            self.catalog.diagnostics.push(diagnostic);
         } else {
             self.catalog.omitted_diagnostics = self.catalog.omitted_diagnostics.saturating_add(1);
         }
@@ -163,14 +357,206 @@ impl Walker<'_> {
         self.warn(path, message);
     }
 
+    /// Stops the project roots, and only them.
+    fn exhaust_project(&mut self, path: &Path) {
+        if let Some(project) = &mut self.project {
+            project.exhausted = true;
+        }
+        self.warn(path, PROJECT_LIMIT);
+    }
+
+    /// Whether traversal of the current root must stop.
+    fn stopped(&self) -> bool {
+        self.exhausted
+            || self
+                .project
+                .as_ref()
+                .is_some_and(|project| project.exhausted)
+            || super::check_cancelled(self.cancellation).is_err()
+    }
+
+    /// Charges `amount` against a limit of which `used` is spent and, while
+    /// project roots are walked, against their quarter of it, which
+    /// `project` selects. Running out of the quarter stops only the project
+    /// roots.
+    fn charge(
+        &mut self,
+        path: &Path,
+        amount: usize,
+        (used, limit, message): (usize, usize, &'static str),
+        project: fn(&mut ProjectUse) -> &mut usize,
+    ) -> bool {
+        if amount > limit.saturating_sub(used) {
+            self.exhaust(path, message);
+            return false;
+        }
+        if let Some(share) = &mut self.project {
+            let spent = project(share);
+            if amount > quarter(limit).saturating_sub(*spent) {
+                self.exhaust_project(path);
+                return false;
+            }
+            *spent += amount;
+        }
+        true
+    }
+
     fn charge_path(&mut self, path: &Path) -> bool {
         let size = path.as_os_str().as_bytes().len();
-        if size > self.limits.max_path_bytes.saturating_sub(self.path_bytes) {
-            self.exhaust(path, "skill traversal path-byte limit reached");
+        let limit = (
+            self.path_bytes,
+            self.limits.max_path_bytes,
+            "skill traversal path-byte limit reached",
+        );
+        if !self.charge(path, size, limit, |share| &mut share.path_bytes) {
             return false;
         }
         self.path_bytes += size;
         true
+    }
+
+    /// Charges a directory not seen before.
+    fn charge_directory(&mut self, path: &Path) -> bool {
+        let limit = (
+            self.directories.len(),
+            self.limits.max_directories,
+            "skill directory limit reached",
+        );
+        self.charge(path, 1, limit, |share| &mut share.directories)
+    }
+
+    /// Charges one entry of `directory`'s listing.
+    fn charge_entry(&mut self, directory: &Path) -> bool {
+        let limit = (
+            self.entries,
+            self.limits.max_entries,
+            "skill directory-entry limit reached",
+        );
+        if !self.charge(directory, 1, limit, |share| &mut share.entries) {
+            return false;
+        }
+        self.entries += 1;
+        true
+    }
+
+    fn visit_root(&mut self, root: &Root) {
+        match root.collection {
+            Collection::Quip => {
+                self.visit(&root.path, &root.source, root.plugin_root.as_deref(), 0);
+            }
+            Collection::Direct | Collection::Agents => {
+                let mut rules = IgnoreRules::new(&root.path);
+                self.collect(&root.path, root, &mut rules, 0);
+            }
+        }
+    }
+
+    /// The reference agent's `collectSkillEntries` for `directory`, `depth`
+    /// levels below `root`. A `SKILL.md` that the ignore rules leave in makes
+    /// the directory one skill. Otherwise Markdown files directly in a
+    /// [`Collection::Direct`] root, or below an [`Collection::Agents`] root,
+    /// are skills when they have a description, and every other directory is
+    /// walked, except hidden ones and `node_modules`. A directory that cannot
+    /// be read and a symbolic link that cannot be followed, whether broken,
+    /// looping or barred, are passed over without a diagnostic.
+    fn collect(&mut self, directory: &Path, root: &Root, rules: &mut IgnoreRules, depth: usize) {
+        if self.stopped() {
+            return;
+        }
+        // Like `existsSync`, false for any error, also below a file such as
+        // `.agents`.
+        let Ok(meta) = fs::metadata(directory) else {
+            return;
+        };
+        if !meta.is_dir() || self.stopped() {
+            return;
+        }
+        let identity = (meta.dev(), meta.ino());
+        let seen_depth = self.directories.get(&identity);
+        if seen_depth.is_some_and(|seen| *seen <= depth) {
+            return;
+        }
+        if seen_depth.is_none() && !self.charge_directory(directory) {
+            return;
+        }
+        if !self.charge_path(directory) {
+            return;
+        }
+        self.directories.insert(identity, depth);
+        if let Err((path, message)) =
+            rules.enter(directory, &mut |path, message| self.warn(path, message))
+        {
+            self.warn(&path, message);
+            return;
+        }
+        if rules.hides(directory) {
+            return;
+        }
+        // Like `readdirSync`, this lists the whole directory or fails, and a
+        // directory that fails is passed over.
+        let Ok(children) = fs::read_dir(directory) else {
+            return;
+        };
+        let mut entries = Vec::new();
+        for entry in children {
+            if self.stopped() || !self.charge_entry(directory) {
+                // As in `visit`, a partial listing is discarded.
+                return;
+            }
+            let Ok(entry) = entry else {
+                return;
+            };
+            let path = entry.path();
+            if !self.charge_path(&path) {
+                return;
+            }
+            // The listing's own type for the entry, as a `Dirent` gives it.
+            if let Ok(kind) = entry.file_type() {
+                entries.push((path, kind));
+            }
+        }
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        if let Some((skill, _)) = entries.iter().find(|(path, kind)| {
+            path.file_name().is_some_and(|name| name == "SKILL.md")
+                && entry_kind(path, *kind) == Some(EntryKind::File)
+        }) && !rules.ignores(skill, false)
+        {
+            self.add(skill, &root.source, None);
+            return;
+        }
+        let markdown_here = match root.collection {
+            Collection::Direct => depth == 0,
+            Collection::Agents => depth > 0,
+            Collection::Quip => false,
+        };
+        let mut too_deep = false;
+        for (path, kind) in entries {
+            if self.stopped() {
+                return;
+            }
+            let name = path.file_name().unwrap_or_default().as_bytes();
+            if name.starts_with(b".") || name == b"node_modules" {
+                continue;
+            }
+            match entry_kind(&path, kind) {
+                Some(EntryKind::File) => {
+                    if markdown_here && name.ends_with(b".md") && !rules.ignores(&path, false) {
+                        self.add(&path, &root.source, None);
+                    }
+                }
+                Some(EntryKind::Directory) if !rules.ignores(&path, true) => {
+                    if depth >= self.limits.max_depth {
+                        too_deep = true;
+                        continue;
+                    }
+                    self.collect(&path, root, rules, depth + 1);
+                }
+                _ => {}
+            }
+        }
+        if too_deep {
+            self.warn(directory, "skill discovery depth limit reached");
+        }
     }
 
     fn visit(
@@ -180,7 +566,7 @@ impl Walker<'_> {
         plugin_root: Option<&Path>,
         depth: usize,
     ) {
-        if self.exhausted || super::check_cancelled(self.cancellation).is_err() {
+        if self.stopped() {
             return;
         }
         let meta = match fs::metadata(path) {
@@ -208,8 +594,7 @@ impl Walker<'_> {
         if seen_depth.is_some_and(|seen| *seen <= depth) {
             return;
         }
-        if seen_depth.is_none() && self.directories.len() >= self.limits.max_directories {
-            self.exhaust(path, "skill directory limit reached");
+        if seen_depth.is_none() && !self.charge_directory(path) {
             return;
         }
         if !self.charge_path(path) {
@@ -247,13 +632,11 @@ impl Walker<'_> {
             if super::check_cancelled(self.cancellation).is_err() {
                 return;
             }
-            if self.entries >= self.limits.max_entries {
+            if !self.charge_entry(path) {
                 // Discard this directory's partial unsorted listing. Processing
                 // it would make truncation depend on filesystem enumeration order.
-                self.exhaust(path, "skill directory-entry limit reached");
                 return;
             }
-            self.entries += 1;
             match entry {
                 Ok(entry) => {
                     let path = entry.path();
@@ -267,7 +650,7 @@ impl Walker<'_> {
         }
         paths.sort();
         for path in paths {
-            if self.exhausted || super::check_cancelled(self.cancellation).is_err() {
+            if self.stopped() {
                 break;
             }
             let name = path.file_name().unwrap_or_default().as_bytes();
@@ -280,17 +663,19 @@ impl Walker<'_> {
         }
     }
 
+    /// Reads the skill at `origin`. A Markdown file other than `SKILL.md`
+    /// that cannot be read as a skill, such as one without frontmatter or a
+    /// description, is passed over without a diagnostic; one it cannot open
+    /// is still reported.
     fn add(&mut self, origin: &Path, source: &SkillSource, plugin_root: Option<&Path>) {
         if super::check_cancelled(self.cancellation).is_err() {
             return;
         }
-        if self.catalog.skills.len() >= self.limits.max_skills {
-            self.exhaust(origin, "skill count limit reached");
-            return;
-        }
+        let declared = origin.file_name().is_some_and(|name| name == "SKILL.md");
         match self.read(origin, source, plugin_root) {
             Ok(()) => {}
             Err(SkillError::Cancelled) => {}
+            Err(SkillError::Invalid(_) | SkillError::Limit(_)) if !declared => {}
             Err(error) => self.warn(origin, error.to_string()),
         }
     }
@@ -318,8 +703,14 @@ impl Walker<'_> {
         if !self.files.insert(identity) {
             return Ok(());
         }
+        // A skill without a `name` is named by the directory it was found
+        // in, not the one a symbolic link leads to.
+        let fallback = origin
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
         let (metadata, fingerprint, header_digest) =
-            files::inspect(&path, self.limits.max_frontmatter_bytes)?;
+            files::inspect(&path, fallback, self.limits.max_frontmatter_bytes)?;
         super::check_cancelled(self.cancellation)?;
         if fs::canonicalize(origin)? != path
             || files::Fingerprint::new(&fs::metadata(&path)?) != fingerprint
@@ -329,14 +720,33 @@ impl Walker<'_> {
         if self.settings.disabled_skills.contains(&metadata.name) {
             return Ok(());
         }
-        if self.names.contains_key(&metadata.name) {
+        if let Some(winner) = self.names.get(&metadata.name) {
             // Shadowing a built-in skill is the intended way to replace it.
             if *source != SkillSource::Builtin {
-                self.warn(
-                    origin,
-                    "duplicate skill name; the earlier source takes precedence",
-                );
+                let collision = SkillCollision {
+                    winner: winner.clone(),
+                    name: metadata.name,
+                };
+                self.record(SkillDiagnostic {
+                    path: origin.to_owned(),
+                    message: "duplicate skill name; the earlier source takes precedence".into(),
+                    collision: Some(collision),
+                });
             }
+            return Ok(());
+        }
+        // The skill limits count skills that load, so a file that is not a
+        // skill, a disabled skill or a duplicate never reports them.
+        if self.catalog.skills.len() >= self.limits.max_skills {
+            self.exhaust(origin, "skill count limit reached");
+            return Ok(());
+        }
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| project.skills >= quarter(self.limits.max_skills))
+        {
+            self.exhaust_project(origin);
             return Ok(());
         }
         let descriptor = SkillDescriptor {
@@ -362,10 +772,38 @@ impl Walker<'_> {
         };
         self.index_bytes += bytes + separator;
         self.names
-            .insert(descriptor.name.clone(), descriptor.path.clone());
+            .insert(descriptor.name.clone(), descriptor.origin.clone());
         self.catalog.skills.push(descriptor);
+        if let Some(project) = &mut self.project {
+            project.skills += 1;
+        }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Directory,
+    Other,
+}
+
+/// What a listed entry is to `collectSkillEntries`: the listing's type, or
+/// a symbolic link's target's, and `None` for a link that cannot be
+/// followed, which is passed over.
+fn entry_kind(path: &Path, kind: fs::FileType) -> Option<EntryKind> {
+    let kind = if kind.is_symlink() {
+        fs::metadata(path).ok()?.file_type()
+    } else {
+        kind
+    };
+    Some(if kind.is_file() {
+        EntryKind::File
+    } else if kind.is_dir() {
+        EntryKind::Directory
+    } else {
+        EntryKind::Other
+    })
 }
 
 fn json_size(value: &impl serde::Serialize, limit: usize) -> Option<usize> {

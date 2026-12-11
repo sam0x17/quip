@@ -1,11 +1,14 @@
 //! Apply a prepared settings snapshot together with the owned service.
 
-use super::qwen_pi::{LegacySnapshot, PORT};
+use super::legacy::{LegacySnapshot, PORT};
 use super::*;
 use crate::settings::{
     ExecutionSettings, Settings, SettingsActivation, SettingsError, SettingsStamp, SettingsStore,
     SetupSettings,
 };
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +24,7 @@ pub(super) struct PendingSetup {
 }
 
 pub(super) fn require_no_setup(layout: &Layout) -> ServiceResult<()> {
-    if ownership::read_setup(layout)?.is_some() {
+    if ownership::setup_pending(layout)? {
         return Err(ServiceError::Degraded(
             "rerun quip setup to recover a pending activation".into(),
         ));
@@ -70,7 +73,7 @@ impl ServiceManager {
     }
 
     /// Activate managed oMLX on the legacy port after parking the verified
-    /// qwen-pi launch agent and recording its original state.
+    /// launch agent of the earlier install and recording its original state.
     pub async fn activate_setup_cutover(
         &self,
         expected: Option<&SettingsStamp>,
@@ -79,7 +82,7 @@ impl ServiceManager {
     ) -> ServiceResult<ServiceStatus> {
         let ExecutionSettings::ManagedOmlx(managed) = &mut desired.execution else {
             return Err(ServiceError::Invalid(
-                "qwen-pi cutover requires a managed oMLX setup".into(),
+                "taking over your previous setup requires a managed oMLX setup".into(),
             ));
         };
         managed.port = Some(PORT);
@@ -104,7 +107,7 @@ impl ServiceManager {
         if already_active {
             let ExecutionSettings::ManagedOmlx(managed) = &mut desired.execution else {
                 return Err(ServiceError::Invalid(
-                    "the current qwen-pi cutover requires managed oMLX".into(),
+                    "the current takeover of your previous setup requires managed oMLX".into(),
                 ));
             };
             managed.port = Some(PORT);

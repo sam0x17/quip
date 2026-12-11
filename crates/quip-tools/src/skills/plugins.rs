@@ -20,7 +20,7 @@ struct Manifest {
 }
 
 /// Use only the installed registry, never the cache or marketplace directory.
-/// Matching qwen-pi, an absent enable flag means enabled by installation; an
+/// As in the earlier install, an absent enable flag means enabled by installation; an
 /// explicit false always disables it. Only user-scope installations are global.
 pub(super) fn plugin_roots(
     paths: &SkillPaths,

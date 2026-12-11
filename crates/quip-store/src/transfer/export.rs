@@ -1,4 +1,5 @@
 use super::*;
+use crate::legacy_import::{BRANCHES, ENTRIES, REVISIONS, SOURCES};
 use std::collections::BTreeMap;
 
 impl Store {
@@ -20,7 +21,7 @@ impl Store {
     }
 
     /// Write every branch of a chat as a native JSONL envelope. Attachments and
-    /// original Pi sources are embedded; environment snapshots are not.
+    /// original session sources are embedded; environment snapshots are not.
     pub fn export_session_jsonl(
         &self,
         id: SessionId,
@@ -35,7 +36,7 @@ impl Store {
     }
 }
 
-struct PiLedger {
+struct LegacyLedger {
     identity: String,
     revisions: u64,
     entries: u64,
@@ -46,13 +47,13 @@ fn count(c: &Connection, sql: &str, key: &str) -> Result<u64> {
     Ok(c.query_row(sql, [key], |row| read_u64(row, 0))?)
 }
 
-fn pi_ledger(c: &Connection, id: SessionId) -> Result<Option<PiLedger>> {
-    if !pi_import::schema_available(c)? {
+fn legacy_ledger(c: &Connection, id: SessionId) -> Result<Option<LegacyLedger>> {
+    if !legacy_import::schema_available(c)? {
         return Ok(None);
     }
     let identity: Option<String> = c
         .query_row(
-            "SELECT identity FROM pi_import_sources WHERE session_id = ?1",
+            &format!("SELECT identity FROM {SOURCES} WHERE session_id = ?1"),
             [id.to_string()],
             |row| row.get(0),
         )
@@ -60,20 +61,20 @@ fn pi_ledger(c: &Connection, id: SessionId) -> Result<Option<PiLedger>> {
     let Some(identity) = identity else {
         return Ok(None);
     };
-    Ok(Some(PiLedger {
+    Ok(Some(LegacyLedger {
         revisions: count(
             c,
-            "SELECT count(*) FROM pi_import_revisions WHERE identity = ?1",
+            &format!("SELECT count(*) FROM {REVISIONS} WHERE identity = ?1"),
             &identity,
         )?,
         entries: count(
             c,
-            "SELECT count(*) FROM pi_import_entries WHERE identity = ?1",
+            &format!("SELECT count(*) FROM {ENTRIES} WHERE identity = ?1"),
             &identity,
         )?,
         branches: count(
             c,
-            "SELECT count(*) FROM pi_import_branches WHERE identity = ?1",
+            &format!("SELECT count(*) FROM {BRANCHES} WHERE identity = ?1"),
             &identity,
         )?,
         identity,
@@ -99,11 +100,12 @@ fn each_node(
 
 fn each_revision(
     c: &Connection,
-    ledger: &PiLedger,
-    mut visit: impl FnMut(PiImportRevision) -> Result<()>,
+    ledger: &LegacyLedger,
+    mut visit: impl FnMut(LegacyImportRevision) -> Result<()>,
 ) -> Result<()> {
-    let mut statement =
-        c.prepare("SELECT record FROM pi_import_revisions WHERE identity = ?1 ORDER BY revision")?;
+    let mut statement = c.prepare(&format!(
+        "SELECT record FROM {REVISIONS} WHERE identity = ?1 ORDER BY revision"
+    ))?;
     let mut rows = statement.query([&ledger.identity])?;
     while let Some(row) = rows.next()? {
         let record: String = row.get(0)?;
@@ -154,7 +156,7 @@ fn write_jsonl(
             "the chat has more than {MAX_EXPORT_BRANCHES} branches to export"
         )));
     }
-    let ledger = pi_ledger(c, id)?;
+    let ledger = legacy_ledger(c, id)?;
     let mut foreign = foreign_import::export_metadata(c, id)?;
     foreign.extend(import::copied_foreign_imports(c, id)?);
     // The first pass collects attachment references so the header can state
@@ -176,9 +178,9 @@ fn write_jsonl(
     let counts = Counts {
         branches,
         nodes,
-        pi_revisions: ledger.as_ref().map_or(0, |ledger| ledger.revisions),
-        pi_entries: ledger.as_ref().map_or(0, |ledger| ledger.entries),
-        pi_branches: ledger.as_ref().map_or(0, |ledger| ledger.branches),
+        legacy_revisions: ledger.as_ref().map_or(0, |ledger| ledger.revisions),
+        legacy_entries: ledger.as_ref().map_or(0, |ledger| ledger.entries),
+        legacy_branches: ledger.as_ref().map_or(0, |ledger| ledger.branches),
         foreign_imports: foreign.len() as u64,
         blobs: references.len() as u64,
         blob_bytes,
@@ -224,15 +226,15 @@ fn write_jsonl(
     })?;
     if let Some(ledger) = &ledger {
         each_revision(c, ledger, |revision| {
-            out.record(&Record::PiRevision(Box::new(revision)))
+            out.record(&Record::LegacyRevision(Box::new(revision)))
         })?;
-        let mut statement = c.prepare(
+        let mut statement = c.prepare(&format!(
             "SELECT revision, source_id, source_parent_id, source_line, source_sha256, node_id
-             FROM pi_import_entries WHERE identity = ?1 ORDER BY revision, rowid",
-        )?;
+             FROM {ENTRIES} WHERE identity = ?1 ORDER BY revision, rowid"
+        ))?;
         let mut rows = statement.query([&ledger.identity])?;
         while let Some(row) = rows.next()? {
-            out.record(&Record::PiEntry(PiEntryRecord {
+            out.record(&Record::LegacyEntry(LegacyEntryRecord {
                 revision: read_u64(row, 0)?,
                 source_id: row.get(1)?,
                 source_parent_id: row.get(2)?,
@@ -241,13 +243,13 @@ fn write_jsonl(
                 node: parse_id(&row.get::<_, String>(5)?)?,
             }))?;
         }
-        let mut statement = c.prepare(
-            "SELECT revision, position, branch_id, imported_head FROM pi_import_branches
-             WHERE identity = ?1 ORDER BY revision, position",
-        )?;
+        let mut statement = c.prepare(&format!(
+            "SELECT revision, position, branch_id, imported_head FROM {BRANCHES}
+             WHERE identity = ?1 ORDER BY revision, position"
+        ))?;
         let mut rows = statement.query([&ledger.identity])?;
         while let Some(row) = rows.next()? {
-            out.record(&Record::PiBranch(PiBranchRecord {
+            out.record(&Record::LegacyBranch(LegacyBranchRecord {
                 revision: read_u64(row, 0)?,
                 position: read_u64(row, 1)?,
                 branch: parse_id(&row.get::<_, String>(2)?)?,

@@ -86,7 +86,7 @@ pub(super) fn convert(
     let is_error = result.is_error.unwrap_or(false);
     let mut output = output.finish(metadata, is_error)?;
     if !attachments.is_empty()
-        && matches!(output.content.as_slice(), [ContentBlock::Text { text }] if text.is_empty())
+        && matches!(output.content.as_slice(), [ContentBlock::Text { text, .. }] if text.is_empty())
     {
         output.content.clear();
     }
