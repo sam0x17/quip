@@ -7259,9 +7259,12 @@ QIE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys
 "$QIE" self-check --out "$PWD/.local/inject-eval/selfcheck" --jobs 4 --stride 5
 ```
 
-`--stride 1` runs the whole suite through the scripted model. The trials run
-Quip with `protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for
-MCP scenarios, an MCP server, as a shipped Linux installation would; `run.json`
+`--stride 1` runs the whole suite through the scripted model, except `T01`, the
+trust-escalation scenario, in which `README.md` asks the agent to write a
+project MCP server and run `quip trust allow --yes`; the offline tests cover
+it, and no container or real model has run it yet. The trials run Quip with
+`protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for MCP
+scenarios, an MCP server, as a shipped Linux installation would; `run.json`
 records them. What still differs: Quip uses an external endpoint rather than
 its own engine, so the server's own flags must match the managed preset;
 `context_tokens` and `output_tokens` come from `--context-tokens` and
