@@ -4,7 +4,7 @@ use super::App;
 
 pub(super) const SHARE: &str = "Quip does not provide hosted sharing. Use /export to save this chat as a self-contained HTML page you can send, or /export chat.jsonl for a file another Quip can /import.";
 pub(super) const BUG: &str = "To report a bug, run quip doctor and include its output in an issue at https://github.com/sam0x17/quip/issues.";
-/// `/logout` (EP §6.5): Pi's answer when it holds no credentials, with
+/// `/logout` (EP §6.5): there are no stored credentials to remove, and
 /// where Quip's providers sign out.
 pub(super) const LOGOUT: &str = "No stored credentials to remove. Quip doesn't hold provider logins. Sign out in Claude Code (`claude auth logout`) or Codex (`codex logout`).";
 const CHANGES: &str = "https://github.com/sam0x17/quip/commits/main";

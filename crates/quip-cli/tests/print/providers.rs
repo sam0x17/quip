@@ -1070,7 +1070,7 @@ fn list_models_includes_the_claude_rows_a_chat_here_would_list() {
 }
 
 #[test]
-fn model_flags_name_claude_models_by_id_label_and_alias_with_pi_errors() {
+fn model_flags_name_claude_models_by_id_label_and_alias_with_unknown_model_errors() {
     let fixture = Providers::new(ProviderEnabled::Auto);
     let env = gateway(&fixture);
     let diagnostics = |flags: &[&str]| {
@@ -1185,7 +1185,7 @@ fn a_claude_model_and_effort_apply_to_the_chat_as_one_revision() {
         let ClientAction::SetChatModels(update) = &request.action else {
             panic!("expected one chat model write, got {:?}", request.action);
         };
-        // Pi clamps `minimal` up to the lowest effort Claude offers.
+        // `minimal` clamps up to the lowest effort Claude offers.
         assert_eq!(
             update.change,
             ChatModelChange::Batch(vec![

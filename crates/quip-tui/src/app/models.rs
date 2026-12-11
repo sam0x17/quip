@@ -1307,7 +1307,7 @@ impl Modal {
                 rows.push(Line::styled(format!("  {line}"), muted));
             }
         }
-        // Pi's status line under the list: an enabled provider that is
+        // A status line under the list: an enabled provider that is
         // unusable lists no models, so say why (EP §6.2).
         for status in &state.providers {
             if status.state != ProviderState::Unavailable {
@@ -1536,7 +1536,7 @@ fn effort_ids(model: &ChatModel) -> Vec<String> {
     }
 }
 
-/// The Pi level an effort id stands for; Codex's `none` is `off`.
+/// The thinking level an effort id stands for; Codex's `none` is `off`.
 fn effort_level(effort: &str) -> Option<PiThinkingLevel> {
     match effort {
         "none" => Some(PiThinkingLevel::Off),
@@ -1544,8 +1544,8 @@ fn effort_level(effort: &str) -> Option<PiThinkingLevel> {
     }
 }
 
-/// `effort` on `model`: itself when offered, else clamped as Pi clamps a
-/// level (the local panel keeps its own clamp for its four levels).
+/// `effort` on `model`: itself when offered, else clamped as a thinking
+/// level is clamped (the local panel keeps its own clamp for its four levels).
 fn clamp_effort(effort: &str, model: &ChatModel) -> Option<String> {
     match &model.external {
         Some(external) => {
@@ -1665,7 +1665,7 @@ fn model_item(model: &ChatModel, marked: bool) -> Item {
             format!("{name}  [{}]{untested}", model.provider)
         },
         marked,
-        // `provider/label` and the name are what Pi's search covers (EP §6.1).
+        // The search covers `provider/label` and the name (EP §6.1).
         search: format!("{}/{} {}", model.provider, label, model.name).to_lowercase(),
     }
 }

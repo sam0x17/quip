@@ -2392,8 +2392,9 @@ max_concurrent_requests = 4
   their own context choices: a 1M model offers 200K, 400K (the default) and
   1M. `ChatModelChange::Effort` and `Context` set the chat's effort and
   per-model ceiling (`context_by_model`); a model switch clears an effort the
-  new model lacks. `--thinking` and `:<level>` reach efforts through Pi's
-  clamp.
+  new model lacks. `--thinking` and `:<level>` reach efforts by clamping:
+  the level itself when the model offers it, else the first effort above
+  it, else the nearest below.
 - **Routes.** A Claude request takes a permit from the provider's own
   semaphore (`max_concurrent_requests`), not local admission. It compacts at
   Claude Code's threshold, the ceiling less 33,000 tokens, while keeping
@@ -2448,9 +2449,9 @@ max_concurrent_requests = 4
   the panel ends with one dim line, "Claude unavailable: <guidance> Run
   `quip provider check claude`." With more than one provider listed, the
   footer shows the provider before the model: `(Claude) claude-opus-5-5 •
-  medium`. While a daemon retry waits, the working row reads Pi's
+  medium`. While a daemon retry waits, the working row reads
   "Retrying (1/3) in 5s... (escape to cancel)", and a retry that fails adds
-  Pi's "Error: Retry failed after 3 attempts: <error>" to the transcript.
+  "Error: Retry failed after 3 attempts: <error>" to the transcript.
   The daemon does not retry yet, so neither appears until retries are on.
 
 The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
@@ -2638,9 +2639,9 @@ The model flags and `--list-models` include Claude when it is enabled.
 `--model` takes `claude/claude-opus-5-5`, the label `claude-opus-5-5` alone,
 or `Claude/claude-opus-5-5`, and Claude Code's aliases resolve after
 `claude/` or with `--provider claude` (`--provider claude --model opus:high`).
-An unknown id prints Pi's error. With Codex enabled, `--model` also takes
-`codex/gpt-5.5` or the slug `gpt-5.5`. The rows come from the same
-in-process resolution, which reads Claude Code's and Codex's files,
+An unknown id prints the error any unknown model gets. With Codex enabled,
+`--model` also takes `codex/gpt-5.5` or the slug `gpt-5.5`. The rows come from
+the same in-process resolution, which reads Claude Code's and Codex's files,
 credentials included, into memory only and sends nothing.
 
 In print mode a turn that an unusable provider blocks exits 3 with
@@ -3537,17 +3538,18 @@ Pi's hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
 shared chats and points to `/export` for an HTML page or a JSONL file another
 Quip can import. `/bug` asks for `quip doctor` output in a GitHub
-issue. `/login` opens Pi 1.8's "Select provider to configure:" selector
-over the chat's providers, with Pi's search, keys and status suffixes:
+issue. `/login` opens a "Select provider to configure:" selector over the
+chat's providers, with a search line, arrow keys and a status suffix on each
+row:
 `✓ env: ANTHROPIC_API_KEY` for a key from the shell, `✓ configured` for one
 from settings, a helper or a Codex provider, `• not configured`, `• off in
 settings`, or a short reason Quip can't use it, such as `• ChatGPT login
 can't be used by Quip`. When the two providers authenticate differently,
-each row carries Pi's tag: `[API key]`, `[account]` for a helper, `ant`
+each row carries a tag: `[API key]`, `[account]` for a helper, `ant`
 profile or Codex auth command, or `[subscription]` for a Claude
 subscription, a ChatGPT login or a Codex provider that needs Codex's own
-login. Enter opens the provider's panel, Pi's dialog for a provider
-configured outside it: the status, then, once its first check finishes,
+login. Enter opens the provider's panel, for a provider configured outside
+Quip: the status, then, once its first check finishes,
 `quip provider show`'s fields and `quip provider check`'s lines, and the
 full reason for an unusable provider. Opening a panel for the first time in
 a chat checks the provider; Enter rechecks. A provider that is off in
@@ -3564,11 +3566,11 @@ Quip found no credential it can use, the chat's rows, `/model` and a
 blocked turn then give the narrower reason, such as `codex.chatgpt` for a
 ChatGPT login, and the selector shows it. Escape goes back to the selector
 the panel was opened from. `/login claude` or `/login codex` opens that
-panel directly, and Escape then closes it, as Pi's does; any other argument
-starts the search. Quip never signs in, and the panel shows labels, never a
+panel directly, and Escape then closes it; any other argument starts the
+search. Quip never signs in, and the panel shows labels, never a
 credential. An older daemon refuses the check and the panel says to run
-`quip restart`. `/logout` says, as Pi does with nothing
-stored, that there are no stored credentials to remove, and points to
+`quip restart`. `/logout` says that there are no stored credentials to
+remove, since Quip stores none, and points to
 `claude auth logout` and `codex logout`. `/changelog` shows the
 installed version and source revision with a link to the commit history.
 `/pi-settings` opens the same appearance settings as `/appearance`.
@@ -3644,8 +3646,8 @@ one model. `/effort` opens the same panel on the effort row, and
 `/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
 selector. Ctrl+P and Shift+Tab still cycle models and levels.
 
-The launch flags choose a model and level before the chat's first turn, as
-Pi's do. `--model PATTERN` takes an exact model ID or label, `provider/ID`,
+The launch flags choose a model and level before the chat's first turn.
+`--model PATTERN` takes an exact model ID or label, `provider/ID`,
 `provider/label` or a pattern that matches one of the daemon's models, with an
 optional `:LEVEL` suffix; Claude rows are described under
 [Provider commands](#provider-commands).

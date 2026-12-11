@@ -1519,7 +1519,7 @@ fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool, fram
     }
 }
 
-/// Pi's retry indicator while a model retry waits out its backoff (EP
+/// The retry indicator while a model retry waits out its backoff (EP
 /// §9.3): `Retrying (1/3) in 5s... (escape to cancel)`, counted down from
 /// the daemon's `eligible_at`.
 pub(super) fn retry_message(run: &Run, now: u64) -> Option<String> {

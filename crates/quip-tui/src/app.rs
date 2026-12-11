@@ -2285,7 +2285,7 @@ impl App {
     }
 }
 
-/// Pi's final retry error (EP §9.3), once, when a retry this client saw in
+/// The final retry error (EP §9.3), once, when a retry this client saw in
 /// progress fails: `Error: Retry failed after 3 attempts: Claude is
 /// overloaded`.
 fn retry_failure(before: Option<&Run>, after: Option<&Run>) -> Option<String> {
@@ -3057,7 +3057,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scheduled_retry_counts_down_and_a_failed_one_leaves_pi_error() {
+    fn a_scheduled_retry_counts_down_and_a_failed_one_leaves_an_error() {
         let mut app = attached();
         let mut run = running(&app);
         run.state = RunState::Waiting;

@@ -177,8 +177,9 @@ fn thinking_change(
         .map(ChatModelChange::Thinking)
 }
 
-/// The Pi level an effort stands for: its own spelling, and Codex's `none`
-/// for `off`. Efforts with no Pi spelling are never chosen by a flag.
+/// The thinking level an effort stands for: its own spelling, and Codex's
+/// `none` for `off`. Efforts with no level's spelling are never chosen by a
+/// flag.
 fn effort_level(effort: &str) -> Option<PiThinkingLevel> {
     match effort {
         "none" => Some(PiThinkingLevel::Off),
@@ -413,7 +414,7 @@ mod tests {
             thinking_change(PiThinkingLevel::parse(level).unwrap(), Some(model), &chat)
         };
         let effort = |id: &str| Some(ChatModelChange::Effort(Some(id.into())));
-        // Pi's own clamp: the level, else the first above, else the nearest below.
+        // The level clamps: itself, else the first above, else the nearest below.
         assert_eq!(change("off", &claude, None), effort("low"));
         assert_eq!(change("medium", &claude, None), effort("medium"));
         assert_eq!(change("max", &codex, None), effort("xhigh"));

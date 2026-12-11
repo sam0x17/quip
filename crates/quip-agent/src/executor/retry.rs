@@ -124,7 +124,7 @@ pub(super) fn decide(policy: RetryPolicy, request: &RequestRetry, error: &ModelE
         _ => error.retry_after_ms,
     };
     // A server that asks for a longer wait than the policy allows is not
-    // retried early: the failure is final at once, as in Pi.
+    // retried early: the failure is final at once.
     if error
         .retry_after_ms
         .is_some_and(|delay| delay > policy.max_delay_ms)

@@ -504,7 +504,7 @@ impl ProviderStatus {
 /// CLI's token, and a Codex provider's `[auth]` command.
 const COMMAND_SOURCES: [&str; 3] = ["apiKeyHelper", "ant", "auth.command"];
 
-/// How a provider authenticates, as Pi 1.8's `/login` tags it (EP §6.5).
+/// How a provider authenticates, as `/login` tags it (EP §6.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProviderAuth {
     /// An API key or a bearer token, from the environment or settings.
@@ -518,7 +518,7 @@ pub enum ProviderAuth {
 }
 
 impl ProviderAuth {
-    /// Pi's tag text: `API key`, `account` or `subscription`.
+    /// The tag text: `API key`, `account` or `subscription`.
     pub const fn label(self) -> &'static str {
         match self {
             Self::ApiKey => "API key",

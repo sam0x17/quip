@@ -1,11 +1,10 @@
-//! Pi 1.8.0's `/login` (EP §6.5). "Select provider to configure:" lists
-//! Claude and Codex as Pi's provider selector lists providers, with Pi's
-//! tags and status suffixes, and Enter opens the provider's panel: Pi's
-//! dialog for a provider configured outside Pi, with what Quip resolved for
-//! the chat and Recheck, which asks the daemon to resolve the provider again
-//! and run the explicit cross-checks. Quip never signs in or stores a
-//! credential, so the panel shows labels only.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! `/login` (EP §6.5). "Select provider to configure:" lists Claude and
+//! Codex with their auth tags and status suffixes, and Enter opens the
+//! provider's panel for a provider configured outside Quip, with what Quip
+//! resolved for the chat and Recheck, which asks the daemon to resolve the
+//! provider again and run the explicit cross-checks. Quip never signs in or
+//! stores a credential, so the panel shows labels only.
+//! The upstream MIT notice is in this crate's `src` directory.
 
 use super::{App, Screen, input::dialog_key};
 use crate::{
@@ -27,7 +26,7 @@ use std::collections::HashMap;
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-/// Pi's `OAuthSelectorComponent` shows eight rows at a time.
+/// The selector shows eight rows at a time.
 const MAX_VISIBLE: usize = 8;
 const TITLE: &str = "Select provider to configure:";
 
@@ -47,7 +46,7 @@ pub(super) struct Login {
 }
 
 pub(super) struct Dialog {
-    /// The `/login` argument. Pi reopens the selector with it when a
+    /// The `/login` argument. The selector reopens with it when a
     /// provider's dialog opened from the selector closes.
     initial: String,
     view: View,
@@ -60,8 +59,8 @@ enum View {
     },
     Panel {
         provider: ExternalProviderId,
-        /// Opened from the selector, so Escape goes back to it (Pi's
-        /// `onBack`); a panel `/login <provider>` opened closes instead.
+        /// Opened from the selector, so Escape goes back to it; a panel
+        /// `/login <provider>` opened closes instead.
         back: bool,
     },
 }
@@ -87,20 +86,20 @@ impl Dialog {
     }
 }
 
-/// The providers in Pi's order: by name.
+/// The providers in the selector's order: by name.
 fn providers(state: &ChatModelState) -> Vec<&ProviderStatus> {
     let mut providers: Vec<_> = state.providers.iter().collect();
     providers.sort_by_key(|status| status.provider_id.label());
     providers
 }
 
-/// The auth type Pi tags a row with. A provider with nothing to describe
+/// The auth type a row is tagged with. A provider with nothing to describe
 /// takes the kind Quip can use, an API key or token.
 fn auth(status: &ProviderStatus) -> ProviderAuth {
     status.auth().unwrap_or(ProviderAuth::ApiKey)
 }
 
-/// Pi's `authType`, which its search matches.
+/// The auth type's search key, which the search matches.
 fn auth_key(auth: ProviderAuth) -> &'static str {
     match auth {
         ProviderAuth::ApiKey => "api_key",
@@ -108,15 +107,14 @@ fn auth_key(auth: ProviderAuth) -> &'static str {
     }
 }
 
-/// Pi tags rows with their auth type only when the list holds more than
-/// one.
+/// Rows show their auth type only when the list holds more than one.
 fn show_tags(providers: &[&ProviderStatus]) -> bool {
     providers
         .iter()
         .any(|status| auth(status) != auth(providers[0]))
 }
 
-/// The rows a query leaves, as Pi's fuzzy filter orders them.
+/// The rows a query leaves, in the fuzzy filter's order.
 fn filtered<'a>(providers: &[&'a ProviderStatus], query: &str) -> Vec<&'a ProviderStatus> {
     if query.is_empty() {
         return providers.to_vec();
@@ -131,10 +129,9 @@ fn filtered<'a>(providers: &[&'a ProviderStatus], query: &str) -> Vec<&'a Provid
     })
 }
 
-/// Pi's status suffix: ` ✓ env: VAR` for credentials from shell variables,
+/// The status suffix: ` ✓ env: VAR` for credentials from shell variables,
 /// ` ✓ configured` for any other usable configuration, ` • not configured`,
-/// ` • off in settings`, and a short problem in Pi's error form for one Quip
-/// can't use.
+/// ` • off in settings`, and a short problem for one Quip can't use.
 fn suffix(status: &ProviderStatus) -> Vec<Span<'static>> {
     let muted = role("muted");
     match status.state {
@@ -183,7 +180,7 @@ fn suffix(status: &ProviderStatus) -> Vec<Span<'static>> {
     }
 }
 
-/// Pi's test for a source that names variables: `^[A-Z][A-Z0-9_]*$`.
+/// Whether a source names variables: `^[A-Z][A-Z0-9_]*$`.
 fn environment_variable(name: &str) -> bool {
     let mut characters = name.chars();
     characters
@@ -192,8 +189,8 @@ fn environment_variable(name: &str) -> bool {
         && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// What is wrong, in the short form of Pi's row errors ("stored key did
-/// not resolve"), for each reason code of an unusable provider (EP §4.5,
+/// What is wrong, in the short form of a row error ("stored key did not
+/// resolve"), for each reason code of an unusable provider (EP §4.5,
 /// §6.5); the panel gives the full guidance. `None` for a code this
 /// version doesn't know.
 fn problem(code: &str) -> Option<&'static str> {
@@ -241,8 +238,8 @@ fn first_sentence(guidance: &str) -> &str {
     guidance[..end].trim_end_matches('.')
 }
 
-/// Pi's `TruncatedText` with one column of padding: one row, cut with
-/// "..." when it doesn't fit.
+/// One row with one column of padding, cut with "..." when it doesn't
+/// fit.
 fn truncated(spans: Vec<Span<'static>>, width: u16) -> Line<'static> {
     let available = usize::from(width).saturating_sub(2).max(1);
     let total: usize = spans.iter().map(|span| span.content.width()).sum();
@@ -266,7 +263,7 @@ fn truncated(spans: Vec<Span<'static>>, width: u16) -> Line<'static> {
     Line::from(out)
 }
 
-/// Pi's `keyHint`: the keys dim, the description muted.
+/// A key hint: the keys dim, the description muted.
 fn key_hint(keys: &'static str, description: &'static str) -> [Span<'static>; 2] {
     [
         Span::styled(keys, role("dim")),
@@ -317,7 +314,7 @@ fn off_notice(provider: ExternalProviderId) -> &'static str {
     }
 }
 
-/// Where the provider's configuration lives, in Pi's ambient wording.
+/// Where the provider's configuration lives.
 fn outside(provider: ExternalProviderId) -> &'static str {
     match provider {
         ExternalProviderId::Claude => {
@@ -360,7 +357,7 @@ impl Login {
     }
 }
 
-/// Pi's selector: a rule, the title, the search input, up to eight rows
+/// The selector: a rule, the title, the search input, up to eight rows
 /// with the scroll position, and a rule.
 fn selector_rows(
     state: &ChatModelState,
@@ -432,7 +429,7 @@ fn selector_rows(
     (rows, cursor)
 }
 
-/// Pi's dialog for a provider configured outside Pi, with the provider's
+/// The panel for a provider configured outside Quip, with the provider's
 /// status, the last Recheck's provenance and lines, and its guidance.
 fn panel_rows(
     state: &ChatModelState,
@@ -517,7 +514,7 @@ fn panel_rows(
 }
 
 impl App {
-    /// `/login [provider]`: Pi's selector, or a provider's panel when the
+    /// `/login [provider]`: the selector, or a provider's panel when the
     /// argument names exactly one, by key or name.
     pub(super) fn open_login(&mut self, argument: &str, actions: &mpsc::Sender<Action>) {
         let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
@@ -566,7 +563,7 @@ impl App {
             .collect();
         let mut dialog = Dialog::selector(argument);
         if let [provider] = named[..] {
-            // Pi's `handleLoginCommand` starts the login without `onBack`.
+            // A panel opened by name has no selector to go back to.
             dialog.view = View::Panel {
                 provider,
                 back: false,
@@ -687,7 +684,7 @@ impl App {
             Next::Stay => {}
             Next::Close => self.login.dialog = None,
             Next::Back => {
-                // Pi's dialog goes back to the selector it came from, which
+                // The panel goes back to the selector it came from, which
                 // starts again from the `/login` argument.
                 if let Some(dialog) = &mut self.login.dialog {
                     let initial = dialog.initial.clone();
@@ -707,7 +704,7 @@ impl App {
         }
     }
 
-    /// Pi moves the selection to the best match whenever the query changes.
+    /// The selection moves to the best match whenever the query changes.
     fn search_changed(search: &Editor, selected: &mut usize, all: &[&ProviderStatus]) {
         let count = filtered(all, search.text()).len();
         *selected = if search.text().is_empty() {

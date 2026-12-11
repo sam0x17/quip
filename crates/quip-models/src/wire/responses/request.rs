@@ -9,7 +9,7 @@
 //!   only before a message or call of the same turn, as the API returned
 //!   it; any other thinking is left out.
 //! - A message keeps the `phase` its item had (`commentary` for a preamble,
-//!   `final_answer`), as Codex and Pi send it back: without it the model
+//!   `final_answer`), as Codex sends it back: without it the model
 //!   can take an earlier preamble for a final answer. A message's or call's
 //!   own item id goes back, with `status: "completed"`, only when the
 //!   reasoning item that led to it in the same turn is replayed: the API
