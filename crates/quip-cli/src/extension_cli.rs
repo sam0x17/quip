@@ -12,7 +12,7 @@ pub(crate) enum ExtensionAction {
     List,
     /// Show how many chats run a process, the latest manifest, and the latest error.
     Status {
-        /// Show one configured extension.
+        /// Show the extensions of one name: the global one and each project's.
         name: Option<String>,
     },
     /// Enable a configured extension.
@@ -65,12 +65,17 @@ async fn status(paths: &RuntimePaths, name: Option<&str>) -> Result<Value> {
         return Err("daemon returned the wrong extension status response".into());
     };
     match name {
+        // A project extension can share its name with the global one and
+        // with other projects' extensions, so every row of the name is shown.
         Some(name) => {
-            let extension = extensions
+            let extensions: Vec<_> = extensions
                 .into_iter()
-                .find(|extension| extension.name == name)
-                .ok_or("unknown extension")?;
-            Ok(serde_json::to_value(extension)?)
+                .filter(|extension| extension.name == name)
+                .collect();
+            if extensions.is_empty() {
+                return Err("unknown extension".into());
+            }
+            Ok(serde_json::to_value(extensions)?)
         }
         None => Ok(serde_json::to_value(extensions)?),
     }

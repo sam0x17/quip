@@ -1213,7 +1213,8 @@ Definitions start disabled. `quip extension list` prints them, `quip extension
 enable hello` turns one on, and `quip extension disable hello` turns it off.
 These commands edit the settings file in place and keep its comments.
 `quip extension status hello` asks the daemon how many chats have a running
-process, what the last handshake reported, and the last error. Names use 1 to
+process, what the last handshake reported, and the last error, in a list of
+every row named `hello`: the global extension's and each project folder's. Names use 1 to
 32 lowercase letters, digits, or hyphens. `timeout_seconds` (1 to 600, default
 60) limits each tool call or command.
 
