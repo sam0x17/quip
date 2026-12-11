@@ -281,6 +281,16 @@ pub struct Executor {
     /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
     /// custom prompt; `None` removes the section and restores the base text.
     pub system_override: Option<String>,
+    /// Whether the chat is a delegated agent, whose `untrusted_data`
+    /// section ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+    /// so the sentence comes and goes with the section as `[security]`
+    /// changes before each model request.
+    pub delegated: bool,
+    /// The project instruction files, which follow `custom_system_prompt` in
+    /// its section. Their secured form, with each body's
+    /// `</project_instructions>` escaped, is sent while `[security]` marks
+    /// data, chosen before each model request.
+    pub project_instructions: crate::untrusted::SecuredText,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
@@ -549,8 +559,8 @@ impl Executor {
                     }
                 };
                 self.system_override_patch(&loaded.projection, &mut patch);
-                self.custom_prompt_patch(&loaded.projection, &mut patch);
-                untrusted_section_patch(&loaded.projection, &mut patch, &security);
+                self.custom_prompt_patch(&loaded.projection, &mut patch, &security);
+                untrusted_section_patch(&loaded.projection, &mut patch, &security, self.delegated);
                 if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
                     return self
                         .block(
@@ -1629,27 +1639,39 @@ impl Executor {
         }
     }
 
-    fn custom_prompt_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+    fn custom_prompt_patch(
+        &self,
+        projection: &NativeProjection,
+        patch: &mut SystemPatch,
+        security: &SecurityPreferences,
+    ) {
         let previous = projection
             .system
             .sections
             .iter()
             .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
-            .map(|(_, value)| value);
-        let desired = (!self.custom_system_prompt.is_empty()).then_some(&self.custom_system_prompt);
-        if previous != desired {
-            patch
-                .sections
-                .push((CUSTOM_PROMPT_SECTION.into(), desired.cloned()));
+            .map(|(_, value)| value.as_str());
+        let instructions = self.project_instructions.form(security.marks());
+        let desired = [self.custom_system_prompt.as_str(), instructions]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let desired = (!desired.is_empty()).then_some(desired);
+        if previous != desired.as_deref() {
+            patch.sections.push((CUSTOM_PROMPT_SECTION.into(), desired));
         }
     }
 }
 
-/// Reconciles the `untrusted_data` section with `[security]`.
+/// Reconciles the `untrusted_data` section with `[security]`. A delegated
+/// agent's ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+/// so the sentence comes and goes with the section.
 fn untrusted_section_patch(
     projection: &NativeProjection,
     patch: &mut SystemPatch,
     security: &SecurityPreferences,
+    delegated: bool,
 ) {
     let name = crate::untrusted::SECTION_NAME;
     let previous = projection
@@ -1658,9 +1680,14 @@ fn untrusted_section_patch(
         .iter()
         .find(|(section, _)| section == name)
         .map(|(_, value)| value.as_str());
-    let desired = security
-        .section()
-        .then(|| crate::untrusted::section_text(security.marks()));
+    let desired = security.section().then(|| {
+        let mut text = crate::untrusted::section_text(security.marks());
+        if delegated {
+            text.push_str("\n\n");
+            text.push_str(crate::untrusted::CHILD_SENTENCE);
+        }
+        text
+    });
     if previous != desired.as_deref() {
         patch.sections.push((name.into(), desired));
     }

@@ -1323,24 +1323,13 @@ impl Supervisor {
             }
             None => (&self.journal, &self.blobs, &self.previews, provider),
         };
-        let security = self.security_sampler()();
-        let child_instruction = child.as_ref().map(|child| {
-            let mut instruction = agents::child_instruction(child);
-            if security.section()
-                && let Some(task) = instruction.find("\n\nDelegated task (JSON string):")
-            {
-                instruction
-                    .insert_str(task, &format!(" {}", quip_agent::untrusted::CHILD_SENTENCE));
-            }
-            instruction
-        });
+        let child_instruction = child.as_ref().map(agents::child_instruction);
         let provider = provider.into();
         let mut base_system_prompt = self.config.base_system_prompt.clone();
         if let Some(instruction) = &child_instruction {
             base_system_prompt.push_str(instruction);
         }
         let resource_roots = crate::resources::ResourceRoots::new(&tool_context.environment);
-        let escape_instructions = security.marks();
         let resource_cwd = tool_context.cwd.clone();
         let resource_config = self.resource_config_dir.clone();
         let mut executor = Executor {
@@ -1361,6 +1350,10 @@ impl Supervisor {
             base_system_prompt,
             custom_system_prompt: turn.custom_system_prompt,
             system_override: None,
+            // `[security]` adds the sentence for a delegated agent, with its
+            // `untrusted_data` section, before each request.
+            delegated: child.is_some(),
+            project_instructions: Default::default(),
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
@@ -1429,19 +1422,19 @@ impl Supervisor {
                         // instructions in a single replaceable system section. This
                         // preserves precedence even if the global prompt was initially empty
                         // or the active branch was restored from a compaction checkpoint.
-                        let instructions = if escape_instructions {
-                            resources.escaped_instruction_prompt()
-                        } else {
-                            resources.instruction_prompt()
-                        };
-                        for part in [resources.append_prompt().unwrap_or_default(), &instructions] {
-                            if !part.is_empty() {
-                                if !executor.custom_system_prompt.is_empty() {
-                                    executor.custom_system_prompt.push_str("\n\n");
-                                }
-                                executor.custom_system_prompt.push_str(part);
+                        // The executor adds the instructions in the form `[security]`
+                        // picks before each request.
+                        let append = resources.append_prompt().unwrap_or_default();
+                        if !append.is_empty() {
+                            if !executor.custom_system_prompt.is_empty() {
+                                executor.custom_system_prompt.push_str("\n\n");
                             }
+                            executor.custom_system_prompt.push_str(append);
                         }
+                        executor.project_instructions = quip_agent::untrusted::SecuredText::new(
+                            resources.instruction_prompt(),
+                            resources.escaped_instruction_prompt(),
+                        );
                         executor.skill_catalog = catalog.map(Arc::new);
                     }
                     Ok(None) => {}
