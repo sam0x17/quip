@@ -91,11 +91,29 @@ impl IgnoreRules {
         Ok(())
     }
 
-    /// Whether the rules hide `path`, which lies below the root.
+    /// Whether the rules hide `path`, which lies below the root, leaving
+    /// aside its parent directories, which `hides` tests.
     pub fn ignores(&self, path: &Path, is_dir: bool) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.root) else {
-            return false;
-        };
+        path.strip_prefix(&self.root)
+            .is_ok_and(|relative| self.matched(relative, is_dir))
+    }
+
+    /// Whether the rules hide `directory` or a directory between it and the
+    /// root, and so everything in it. Pi's `ignore` tests each of a path's
+    /// parent directories before the path, with the rules it holds then, so
+    /// a rule from a directory's own ignore files, such as `/`, which
+    /// becomes the directory's path, hides all of its contents.
+    pub fn hides(&self, directory: &Path) -> bool {
+        directory.strip_prefix(&self.root).is_ok_and(|relative| {
+            relative
+                .ancestors()
+                .filter(|path| !path.as_os_str().is_empty())
+                .any(|path| self.matched(path, true))
+        })
+    }
+
+    /// The last rule that matches `relative` decides, as in Pi.
+    fn matched(&self, relative: &Path, is_dir: bool) -> bool {
         for layer in self.layers.iter().rev() {
             match layer.matched(relative, is_dir) {
                 Match::None => {}

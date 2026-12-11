@@ -1219,19 +1219,20 @@ or barred, are passed over without a warning, while a skill file that cannot
 be read is reported. `.gitignore`, `.ignore` and `.fdignore` files in the
 root and below it hide what they match, without regard to case, with each
 file's patterns prefixed by its directory's path as Pi prefixes them. As in
-Pi, an ignore file that cannot be read adds no rules and no warning. An
-ignore file over 64 KiB, or one past 4,096 patterns in a root, leaves its
-directory out with a warning. The additional, Codex, Claude and plugin roots
-find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
-Project roots may use at most a quarter of each discovery limit, 128 skills,
-4,096 directory entries, 256 directories and 2 MiB of paths, so a large
-repository cannot crowd out the global roots; past that, `project skill limit
-reached; later project skills were not loaded` appears under
-`[Skill warnings]`, naming the first project skill left out. A file that is
-not a skill, a disabled skill or a duplicate name never counts toward a skill
-limit. Discovery runs when each turn starts, so a new project skill reaches
-the model at the chat's next turn, and the slash menu when the chat opens or
-after `/reload`.
+Pi, nothing in a hidden directory can be re-included, and a nested ignore
+file's `/` hides its own directory. As in Pi, an ignore file that cannot be
+read adds no rules and no warning. An ignore file over 64 KiB, or one past
+4,096 patterns in a root, leaves its directory out with a warning. The
+additional, Codex, Claude and plugin roots find only `SKILL.md` files and
+also skip `target`, `venv` and `__pycache__`. Project roots may use at most a
+quarter of each discovery limit, 128 skills, 4,096 directory entries, 256
+directories and 2 MiB of paths, so a large repository cannot crowd out the
+global roots; past that, `project skill limit reached; later project skills
+were not loaded` appears under `[Skill warnings]`, naming the first project
+skill left out. A file that is not a skill, a disabled skill or a duplicate
+name never counts toward a skill limit. Discovery runs when each turn starts,
+so a new project skill reaches the model at the chat's next turn, and the
+slash menu when the chat opens or after `/reload`.
 
 The model initially receives a bounded metadata index of skill names,
 descriptions, and paths. That index uses some context; full bodies are read only

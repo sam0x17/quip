@@ -465,6 +465,29 @@ fn ignore_files_hide_skills_as_pi_reads_them() {
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
 }
 
+// Pi 1.8.0's `collectSkillEntries` and `loadSkills` find only `deeper-kept`
+// for this tree under Node.
+#[test]
+fn rules_that_hide_their_own_directory_hide_everything_in_it() {
+    let roots = Roots::new();
+    let root = roots.cwd.join(".agents/skills");
+    // Pi's `ignore` tests a path's parent directories first, so a nested
+    // `/`, which becomes the directory's own path, hides all of it, a
+    // `SKILL.md` that a later rule re-includes too.
+    roots.skill(root.join("slash-sub/x/SKILL.md"), "slash-sub-x");
+    write(&root.join("slash-sub/.gitignore"), "/\n");
+    roots.skill(root.join("slash-self/SKILL.md"), "slash-self");
+    write(&root.join("slash-self/.gitignore"), "/\n!SKILL.md\n");
+    roots.skill(root.join("deeper/slash/y/SKILL.md"), "deeper-slash-y");
+    write(&root.join("deeper/slash/.gitignore"), "/\n");
+    roots.skill(root.join("deeper/kept/SKILL.md"), "deeper-kept");
+    // At the top, the pattern names a directory anywhere, as in Git.
+    roots.skill(root.join("zlater/slash-sub/q/SKILL.md"), "zlater-q");
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert_eq!(names(&catalog), ["deeper-kept"]);
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+}
+
 // Pi 1.8.0's `collectSkillEntries` and `loadSkills` find `team-a` with no
 // diagnostic for this tree under Node.
 #[test]

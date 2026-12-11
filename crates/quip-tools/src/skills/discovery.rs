@@ -461,6 +461,9 @@ impl Walker<'_> {
             self.warn(&path, message);
             return;
         }
+        if rules.hides(directory) {
+            return;
+        }
         // Pi's `readdirSync` either lists the whole directory or fails, and
         // Pi then passes the directory over.
         let Ok(children) = fs::read_dir(directory) else {
