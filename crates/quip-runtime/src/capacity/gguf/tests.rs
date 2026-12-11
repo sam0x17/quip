@@ -176,11 +176,23 @@ fn golden_headers_reproduce_the_qualified_accounting() {
             let weights = tier.file(TierFileRole::Weights).unwrap();
             assert_eq!(weights.gpu_resident_bytes, Some(layout.gpu_resident_bytes));
             assert_eq!(weights.mtp_bytes, layout.mtp_bytes);
+            // The layer layout a split plans from, recomputed from the
+            // header.
+            let pinned = weights.layer_layout.unwrap();
+            assert_eq!(pinned.block_bytes, layout.block_bytes);
+            assert_eq!(
+                u64::from(pinned.allocated_blocks),
+                layout.block_count.unwrap() - layout.nextn_predict_layers
+            );
+            assert_eq!(pinned.attention_blocks, layout.attention_blocks);
+            assert_eq!(pinned.output_bytes, layout.output_bytes);
+            assert_eq!(pinned.allocated_bytes(), layout.gpu_resident_without_mtp());
             let projector_file = tier.file(TierFileRole::Projector).unwrap();
             assert_eq!(
                 projector_file.gpu_resident_bytes,
                 Some(projector.gpu_resident_bytes)
             );
+            assert_eq!(projector_file.layer_layout, None);
         }
     }
 }

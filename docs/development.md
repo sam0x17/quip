@@ -2313,9 +2313,12 @@ say the GPU is unqualified.`
 On Linux, setup also reads the header of each verified GGUF weights file, after
 hashing it and again when a rerun reuses it. It refuses weights whose
 GPU-resident bytes, under the placement rules of the pinned llama.cpp build,
-differ from the pinned value, because the file or those rules changed. The
-header read is bounded: at most 64 MiB, 65,536 tensors and 4,096 metadata
-entries ([capacity planning](linux-feasibility.md#capacity-planning)).
+differ from the pinned value, because the file or those rules changed. Weights
+whose tier pins a layer layout are also refused when a block's GPU-resident
+bytes, the blocks that hold KV cache or the output layer's bytes differ from
+it. The header read is bounded: at most 64 MiB, 65,536 tensors or blocks and
+4,096 metadata entries
+([capacity planning](linux-feasibility.md#capacity-planning)).
 
 After the local engine steps and before the hardware measurement, setup
 lists the external models it found, as

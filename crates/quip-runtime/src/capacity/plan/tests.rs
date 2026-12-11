@@ -84,6 +84,7 @@ const Q4_FILES: [TierFile; 2] = [
         size: 37_308_182_816,
         gpu_resident_bytes: Some(22_676_516_352),
         mtp_bytes: 486_792_192,
+        layer_layout: None,
         sha256: None,
     },
     TierFile {
@@ -92,6 +93,7 @@ const Q4_FILES: [TierFile; 2] = [
         size: 899_283_168,
         gpu_resident_bytes: Some(899_263_424),
         mtp_bytes: 0,
+        layer_layout: None,
         sha256: Some("00"),
     },
 ];

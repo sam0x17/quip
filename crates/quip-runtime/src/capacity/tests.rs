@@ -721,6 +721,7 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
                 size: 22_905_000_000,
                 gpu_resident: 21_684_000_000,
                 mtp: 0,
+                layer_layout: None,
             },
             ..setup.files
         },
