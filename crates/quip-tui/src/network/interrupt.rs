@@ -13,7 +13,7 @@ pub(super) const TOO_LARGE: &str =
 /// The update for the daemon's refusal of the take after a pause because
 /// the queue is too large. Alt+Up's take keeps the daemon's own text.
 pub(super) fn refused(pending: &Pending, error: &ProtocolError) -> Option<Update> {
-    (matches!(pending.after, After::TakeQueuedInputs { after_pause: true })
+    (matches!(pending.after, After::TakeAfterPause { .. })
         && error.code == ErrorCode::InvalidRequest
         && refusal(error) == QUEUED_INPUTS_TOO_LARGE)
         .then(|| Update::Error {

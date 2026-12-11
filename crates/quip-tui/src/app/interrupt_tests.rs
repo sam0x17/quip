@@ -4,6 +4,7 @@
 
 use super::super::tests::{attached, key, running};
 use super::*;
+use crate::network::Update;
 use crossterm::event::{KeyCode, KeyModifiers};
 use quip_types::{
     GoalCard, GoalStatusKind, NodeId, QueuedInputKind, QueuedInputPreview, Run, RunState,
@@ -58,13 +59,15 @@ fn pause_accepted(app: &mut App, run: &Run, actions: &mpsc::Sender<Action>) {
     paused.pause_requested = true;
     for update in [Update::Run(Some(paused)), Update::Accepted] {
         app.update(update);
-        app.take_after_pause(actions);
+        app.follow_pause(actions);
     }
 }
 
+/// The worker's answer to the take after the pause.
 fn restored(app: &mut App, items: Vec<QueuedInput>, actions: &mpsc::Sender<Action>) {
-    app.update(Update::RestoredInputs(items));
-    app.take_after_pause(actions);
+    let branch_id = app.branch.as_ref().unwrap().id;
+    app.update(Update::RestoredAfterPause { branch_id, items });
+    app.follow_pause(actions);
 }
 
 #[test]
@@ -76,7 +79,7 @@ fn escape_pauses_first_then_puts_the_queue_above_the_draft_and_enter_starts_over
     assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
     assert_eq!(app.status, PAUSING);
     // Nothing is taken before the daemon accepts the pause.
-    app.take_after_pause(&tx);
+    app.follow_pause(&tx);
     assert!(rx.try_recv().is_err());
 
     pause_accepted(&mut app, &run, &tx);
@@ -223,9 +226,9 @@ fn a_refusal_leaves_the_queue_queued() {
         message: "the run already ended".into(),
         draft: None,
     });
-    app.take_after_pause(&tx);
+    app.follow_pause(&tx);
     app.update(Update::Accepted);
-    app.take_after_pause(&tx);
+    app.follow_pause(&tx);
     assert!(rx.try_recv().is_err(), "the queue was taken");
 
     let (mut app, run) = working();
@@ -252,11 +255,11 @@ fn a_refusal_leaves_the_queue_queued() {
             ..
         })
     ));
-    restored(
-        &mut app,
-        vec![queued(QueuedInputKind::Steering, "steer one")],
-        &tx,
-    );
+    app.update(Update::RestoredInputs(vec![queued(
+        QueuedInputKind::Steering,
+        "steer one",
+    )]));
+    app.follow_pause(&tx);
     assert_eq!(app.status, "Restored 1 queued message to editor");
     assert_eq!(app.editor.text(), "steer one\n\ndraft");
 }

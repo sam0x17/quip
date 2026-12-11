@@ -10,6 +10,14 @@ async fn take(
     after_pause: bool,
     result: impl FnOnce(CommandId) -> Result<ServerResult, ProtocolError> + Send + 'static,
 ) -> Update {
+    taken_from(after_pause, result).await.1
+}
+
+/// The branch [`take`] takes from, and the update.
+async fn taken_from(
+    after_pause: bool,
+    result: impl FnOnce(CommandId) -> Result<ServerResult, ProtocolError> + Send + 'static,
+) -> (BranchId, Update) {
     let (_directory, paths, listener) = fixture();
     let (session, branch) = session();
     let server = tokio::spawn(async move {
@@ -40,7 +48,7 @@ async fn take(
         .unwrap();
     assert!(worker.pending.is_none(), "the take is still pending");
     server.await.unwrap();
-    rx.recv().await.unwrap()
+    (branch.id, rx.recv().await.unwrap())
 }
 
 #[tokio::test]
@@ -88,9 +96,11 @@ async fn a_queue_too_large_for_the_editor_stays_queued_with_its_own_status_after
                 result: CommandResult::TakenInputs(taken),
             })))
         };
+        let (branch, update) = taken_from(true, receipt).await;
         assert!(matches!(
-            take(true, receipt).await,
-            Update::RestoredInputs(items) if items == vec![input]
+            update,
+            Update::RestoredAfterPause { branch_id, items }
+                if branch_id == branch && items == vec![input]
         ));
     })
     .await

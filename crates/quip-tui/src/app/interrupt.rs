@@ -6,31 +6,25 @@
 //! of the queue, and the queue is taken only once the daemon accepted the
 //! pause. A goal's turn, a sub-agent's and one on another branch keep their
 //! queue for when they go on, and Alt+Up still takes it.
+//!
+//! `app.rs` holds only the `pause_restore` field, the run loop's call to
+//! [`App::follow_pause`] after each update, `/pause` calling
+//! [`App::interrupt`] and the arm for `Update::RestoredAfterPause`; `pause`,
+//! `update` and Alt+Up's restore are as they were.
 
 use super::App;
-use crate::{
-    editor::MAX_INPUT_BYTES,
-    network::{Action, Update},
-};
+use crate::{editor::MAX_INPUT_BYTES, network::Action};
+use quip_runtime::prompt::Attachment;
 use quip_types::{BranchId, QueuedInput, RunId, SessionId};
 use tokio::sync::mpsc;
 
-/// How far the restore of an interrupted turn's queue has come.
+/// The pause Escape sent for a turn the user can start over, followed until
+/// the daemon answers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Restore {
-    /// The pause of this run was sent for the chat and branch shown.
-    Pausing {
-        session: SessionId,
-        branch: BranchId,
-        run: RunId,
-    },
-    /// The daemon accepted the pause, so the queue can be taken.
-    Paused {
-        session: SessionId,
-        branch: BranchId,
-    },
-    /// The branch's queue was asked for.
-    Taking { branch: BranchId },
+pub(super) struct Restore {
+    session: SessionId,
+    branch: BranchId,
+    run: RunId,
 }
 
 impl App {
@@ -39,7 +33,7 @@ impl App {
     pub(super) fn interrupt(&mut self, actions: &mpsc::Sender<Action>) {
         let restore = match (&self.session, &self.branch, &self.run) {
             (Some(session), Some(branch), Some(run)) if self.starts_over(session, branch, run) => {
-                Some(Restore::Pausing {
+                Some(Restore {
                     session: session.id,
                     branch: branch.id,
                     run: run.id,
@@ -47,51 +41,43 @@ impl App {
             }
             _ => None,
         };
-        if self.pause(actions) {
+        // `pause` marks the command pending exactly when it sends the pause.
+        let waiting = self.pending;
+        self.pause(actions);
+        if !waiting && self.pending {
             self.pause_restore = restore;
         }
     }
 
-    /// Follows the pause through the worker's updates, before `update`
-    /// applies them. The daemon's answer to the pause comes as the run it
-    /// paused, then `Accepted`; a refusal, or any other error, leaves the
-    /// queue where it is, as does a switch to another chat.
-    pub(super) fn observe_pause_restore(&mut self, update: &Update) {
-        self.pause_restore = match (self.pause_restore, update) {
-            (
-                Some(Restore::Pausing {
-                    session,
-                    branch,
-                    run,
-                }),
-                Update::Accepted,
-            ) if self.run.as_ref().is_some_and(|paused| paused.id == run) => {
-                Some(Restore::Paused { session, branch })
-            }
-            (Some(Restore::Pausing { .. }), Update::Accepted) | (_, Update::Error { .. }) => None,
-            (
-                Some(Restore::Pausing { session, .. } | Restore::Paused { session, .. }),
-                Update::Attached { session: shown, .. },
-            ) if shown.id != session => None,
-            (state, _) => state,
-        };
-    }
-
-    /// Asks for the queue of the turn whose pause the daemon just accepted.
-    /// The run loop calls this after every update. The queue must fit the
+    /// Follows Escape's pause after each update the worker sends, once
+    /// `update` applied it, and asks for the turn's queue once the daemon
+    /// accepted the pause. The answer clears the pending command: the
+    /// accepted pause comes as the run it paused, now asking to pause,
+    /// before `Accepted`, and a refusal as an error, which takes nothing. A
+    /// switch to another chat takes nothing either. The queue must fit the
     /// editor beside the draft, as for Alt+Up; a draft of only whitespace
     /// gives way to it.
-    pub(super) fn take_after_pause(&mut self, actions: &mpsc::Sender<Action>) {
-        let Some(Restore::Paused { session, branch }) = self.pause_restore else {
+    pub(super) fn follow_pause(&mut self, actions: &mpsc::Sender<Action>) {
+        let Some(restore) = self.pause_restore else {
             return;
         };
-        self.pause_restore = None;
         let shown = self
             .session
             .as_ref()
-            .is_some_and(|shown| shown.id == session)
-            && self.branch.as_ref().is_some_and(|shown| shown.id == branch);
-        if self.pending || !shown {
+            .is_some_and(|shown| shown.id == restore.session);
+        if shown && self.pending {
+            return;
+        }
+        self.pause_restore = None;
+        let paused = self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.id == restore.run && run.pause_requested);
+        let branch = self
+            .branch
+            .as_ref()
+            .is_some_and(|shown| shown.id == restore.branch);
+        if !(shown && branch && paused) || self.restoring_inputs {
             return;
         }
         let draft = self.editor.text();
@@ -101,28 +87,34 @@ impl App {
             draft.len() + 2
         };
         let action = Action::TakeQueuedInputs {
-            session_id: session,
-            branch_id: branch,
+            session_id: restore.session,
+            branch_id: restore.branch,
             max_bytes: MAX_INPUT_BYTES.saturating_sub(occupied),
             after_pause: true,
         };
         if self.send(actions, action) {
             self.pending = true;
             self.restoring_inputs = true;
-            self.pause_restore = Some(Restore::Taking { branch });
         }
     }
 
-    /// Puts the queue taken after a pause in the editor, above the draft,
-    /// and reports whether `RestoredInputs` answered that take rather than
-    /// Alt+Up's. An empty queue leaves the editor and the status alone.
-    pub(super) fn restore_after_pause(&mut self, items: &[QueuedInput]) -> bool {
-        let Some(Restore::Taking { branch }) = self.pause_restore else {
-            return false;
-        };
-        self.pause_restore = None;
+    /// Puts the queue taken after a pause in the editor, above the draft.
+    /// An empty queue leaves the editor and the status alone.
+    pub(super) fn restore_after_pause(&mut self, branch: BranchId, items: Vec<QueuedInput>) {
+        if let Some(session) = &self.session {
+            self.attachments.restore(
+                session.id,
+                items
+                    .iter()
+                    .flat_map(|input| input.attachments.iter().cloned())
+                    .map(Attachment::stored)
+                    .collect(),
+            );
+        }
+        self.pending = false;
+        self.restoring_inputs = false;
         if items.is_empty() {
-            return true;
+            return;
         }
         let queued = items
             .iter()
@@ -147,7 +139,6 @@ impl App {
         {
             previews.clear();
         }
-        true
     }
 }
 

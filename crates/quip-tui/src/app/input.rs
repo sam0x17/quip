@@ -250,9 +250,7 @@ impl App {
                 self.cancel_extension_command(actions);
             }
             KeyCode::Esc if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
-            KeyCode::Esc => {
-                self.pause(actions);
-            }
+            KeyCode::Esc => self.pause(actions),
             KeyCode::BackTab if !control && !alt => {
                 self.request_chat_model(actions, super::models::Request::CycleThinking);
             }

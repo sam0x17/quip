@@ -232,7 +232,7 @@ pub(crate) async fn run(
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
                     app.update(update);
-                    app.take_after_pause(&actions);
+                    app.follow_pause(&actions);
                     app.apply_requested_chat_model(&actions);
                     app.poll_prefetch();
                     app.sync_patches(&actions);
@@ -999,7 +999,6 @@ impl App {
     }
 
     fn update(&mut self, update: Update) {
-        self.observe_pause_restore(&update);
         match update {
             Update::Attached {
                 ephemeral,
@@ -1409,9 +1408,6 @@ impl App {
                 }
                 self.pending = false;
                 self.restoring_inputs = false;
-                if self.restore_after_pause(&items) {
-                    return;
-                }
                 if items.is_empty() {
                     self.status = "No queued messages to restore".into();
                 } else {
@@ -1432,6 +1428,9 @@ impl App {
                         self.status = "Restored queued messages to input history.".into();
                     }
                 }
+            }
+            Update::RestoredAfterPause { branch_id, items } => {
+                self.restore_after_pause(branch_id, items);
             }
             Update::GoalNotice(message) | Update::AgentNotice(message) => {
                 self.pending = false;
@@ -1822,11 +1821,10 @@ impl App {
         }
     }
 
-    /// Whether the pause of the working run was sent.
-    fn pause(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+    fn pause(&mut self, actions: &mpsc::Sender<Action>) {
         if self.pending {
             self.status = "Waiting for the command receipt.".into();
-            return false;
+            return;
         }
         if let Some(run) = &self.run
             && matches!(run.state, RunState::Running | RunState::Waiting)
@@ -1834,9 +1832,7 @@ impl App {
         {
             self.pending = true;
             self.status = "Requesting pause; waiting for tool cleanup.".into();
-            return true;
         }
-        false
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {

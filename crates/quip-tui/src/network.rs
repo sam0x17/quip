@@ -335,6 +335,11 @@ pub(crate) enum Update {
         items: Vec<QueuedInputPreview>,
     },
     RestoredInputs(Vec<QueuedInput>),
+    /// The branch's queue, taken after Escape paused its turn.
+    RestoredAfterPause {
+        branch_id: BranchId,
+        items: Vec<QueuedInput>,
+    },
     Error {
         message: String,
         draft: Option<String>,
@@ -412,8 +417,10 @@ enum After {
         draft: String,
         uncertain: bool,
     },
-    TakeQueuedInputs {
-        after_pause: bool,
+    TakeQueuedInputs,
+    /// The take after Escape paused the turn on this branch.
+    TakeAfterPause {
+        branch_id: BranchId,
     },
     Goal {
         draft: String,
@@ -1429,7 +1436,11 @@ impl Worker {
                             max_bytes,
                         },
                     ))),
-                    after: After::TakeQueuedInputs { after_pause },
+                    after: if after_pause {
+                        After::TakeAfterPause { branch_id }
+                    } else {
+                        After::TakeQueuedInputs
+                    },
                 });
                 self.finish_pending().await?;
             }
@@ -1830,8 +1841,13 @@ impl Worker {
                 self.emit(Update::Accepted).await;
                 self.refresh().await?;
             }
-            (After::TakeQueuedInputs { .. }, CommandResult::TakenInputs(items)) => {
+            (After::TakeQueuedInputs, CommandResult::TakenInputs(items)) => {
                 self.emit(Update::RestoredInputs(items)).await;
+                self.refresh().await?;
+            }
+            (After::TakeAfterPause { branch_id }, CommandResult::TakenInputs(items)) => {
+                self.emit(Update::RestoredAfterPause { branch_id, items })
+                    .await;
                 self.refresh().await?;
             }
             (After::Directory(step), result) => self.directory_done(*step, result).await?,
