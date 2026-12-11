@@ -52,7 +52,10 @@ pub enum Command {
     },
     /// Replace a chat's saved tool flags, which cap the tools it and its
     /// descendants may use. `expected_revision` is the revision of the
-    /// chat's tool flag record, not its metadata revision.
+    /// chat's tool flag record, not its metadata revision. Default flags
+    /// also clear a record the daemon cannot decode, whatever
+    /// `expected_revision` is, since a client cannot read that record's
+    /// revision.
     SetChatTools {
         session_id: SessionId,
         expected_revision: Revision,

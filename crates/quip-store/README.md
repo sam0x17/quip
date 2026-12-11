@@ -182,7 +182,11 @@ the revision of its tool flag record, which starts at 0 and is separate from
 the metadata revision. It refuses deleted chats, invalid flags and a stale
 revision. Unchanged flags are returned without a write or an event. Changed
 flags advance the revision and record `ChatToolsChanged`, also when they are
-cleared, so the revision never goes back. `CreateSession` can carry flags,
+cleared, so the revision never goes back. A saved record this build cannot
+decode, as a later build or a hand edit can leave, makes every read of the
+chat and of the chats below it fail; default flags clear it whatever revision
+is expected, with a revision past the one the record names, while other flags
+are refused as the read is. `CreateSession` can carry flags,
 saved at revision 0 in the same transaction; without them its request keeps
 its earlier shape and hash. A fork or clone copies the source's own flags at
 revision 0 but not its ancestors', since the copy is a root chat.

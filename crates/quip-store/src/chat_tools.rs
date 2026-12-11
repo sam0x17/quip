@@ -57,6 +57,11 @@ impl Store {
 /// Replace a chat's flags under its record's revision. An unchanged record
 /// is returned without a write or an event. The first non-default flags take
 /// the schema step, after every check has passed.
+///
+/// Default flags also replace a record this build cannot decode, whatever
+/// revision is expected: such a record blocks every turn of the chat and of
+/// each chat below it, and a client of this build cannot read its revision,
+/// so clearing it is the way to recover.
 pub(super) fn set(
     c: &Connection,
     steps: Option<schema::Steps<'_>>,
@@ -69,13 +74,21 @@ pub(super) fn set(
         return Err(StoreError::Invalid("chat is archived".into()));
     }
     flags.validate().map_err(StoreError::Invalid)?;
-    let current = load(c, id)?;
-    if current.revision != expected {
-        return Err(StoreError::Conflict("chat tool settings changed".into()));
-    }
-    if current.flags == *flags {
-        return Ok(CommandResult::ChatTools(current));
-    }
+    let stored = stored(c, id)?;
+    let revision = match stored.as_deref().map(decode).transpose() {
+        Ok(current) => {
+            let current = current.unwrap_or_default();
+            if current.revision != expected {
+                return Err(StoreError::Conflict("chat tool settings changed".into()));
+            }
+            if current.flags == *flags {
+                return Ok(CommandResult::ChatTools(current));
+            }
+            current.revision
+        }
+        Err(_) if flags.is_default() => undecoded_revision(stored.as_deref().unwrap_or_default()),
+        Err(error) => return Err(error),
+    };
     // Clearing saved flags needs no step: saving them took it.
     if !flags.is_default() {
         commands::request_steps(steps)?.chat_tools()?;
@@ -83,7 +96,7 @@ pub(super) fn set(
     // Default flags keep the row, so the revision never goes back and a
     // writer holding an older revision cannot succeed by coincidence.
     let record = ToolFlagRecord {
-        revision: increment(current.revision)?,
+        revision: increment(revision)?,
         flags: flags.clone(),
     };
     write(c, id, &record)?;
@@ -216,21 +229,45 @@ fn ancestry(c: &Connection, id: SessionId) -> Result<Vec<Level>> {
 }
 
 fn load(c: &Connection, id: SessionId) -> Result<ToolFlagRecord> {
-    if schema::version(c)? < schema::CHAT_TOOLS_SCHEMA_VERSION {
-        return Ok(ToolFlagRecord::default());
-    }
-    let stored = c
-        .query_row(
-            "SELECT record FROM chat_tool_flags WHERE session_id = ?1",
-            [id.to_string()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    Ok(stored
+    Ok(stored(c, id)?
         .as_deref()
         .map(decode)
         .transpose()?
         .unwrap_or_default())
+}
+
+/// The chat's saved record as stored, or `None` below the tool flag step or
+/// without a row.
+fn stored(c: &Connection, id: SessionId) -> Result<Option<String>> {
+    if schema::version(c)? < schema::CHAT_TOOLS_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    Ok(c.query_row(
+        "SELECT record FROM chat_tool_flags WHERE session_id = ?1",
+        [id.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?)
+}
+
+/// The revision a record that does not decode as a [`ToolFlagRecord`]
+/// still names, as one written by a later build with a field this one does
+/// not know would, so that clearing it moves the revision past it. A record
+/// that names none, or one too large to read or to count on from, counts
+/// from 0.
+fn undecoded_revision(record: &str) -> Revision {
+    #[derive(serde::Deserialize)]
+    struct Revisioned {
+        revision: Revision,
+    }
+    if record.len() > MAX_RECORD_BYTES {
+        return 0;
+    }
+    serde_json::from_str::<Revisioned>(record)
+        .map(|record| record.revision)
+        .ok()
+        .filter(|revision| *revision < i64::MAX as Revision)
+        .unwrap_or(0)
 }
 
 fn decode(record: &str) -> Result<ToolFlagRecord> {
@@ -268,6 +305,36 @@ mod tests {
             )
             .unwrap();
         id
+    }
+
+    fn set(
+        store: &mut Store,
+        id: SessionId,
+        expected: Revision,
+        flags: ToolFlags,
+    ) -> Result<ToolFlagRecord> {
+        let receipt = store.execute(
+            &CommandRequest::new(Command::SetChatTools {
+                session_id: id,
+                expected_revision: expected,
+                flags,
+            }),
+            2,
+        )?;
+        match receipt.result {
+            CommandResult::ChatTools(record) => Ok(record),
+            other => panic!("expected a tool flag record, got {other:?}"),
+        }
+    }
+
+    fn overwrite(store: &Store, id: SessionId, record: &str) {
+        store
+            .connection
+            .execute(
+                "UPDATE chat_tool_flags SET record = ?2 WHERE session_id = ?1",
+                params![id.to_string(), record],
+            )
+            .unwrap();
     }
 
     fn reparent(store: &Store, id: SessionId, parent: &str) {
@@ -316,6 +383,120 @@ mod tests {
         assert!(matches!(
             store.tool_flag_chain(orphan),
             Err(StoreError::NotFound { kind: "session", id }) if id == missing.to_string()
+        ));
+    }
+
+    /// A record this build cannot decode, as a later build or a hand edit
+    /// can leave, blocks reading the chat and each chat below it. Default
+    /// flags clear it whatever revision is expected, moving the revision
+    /// past the one it names; other flags, and a chat whose own record
+    /// decodes, still go through the revision check.
+    #[test]
+    fn default_flags_clear_a_record_this_build_cannot_decode() {
+        let mut store = Store::in_memory().unwrap();
+        let root = create(&mut store, None);
+        let child = create(&mut store, Some(root));
+        let read = ToolFlags {
+            tools: Some(vec!["read".into()]),
+            ..ToolFlags::default()
+        };
+        assert_eq!(set(&mut store, root, 0, read.clone()).unwrap().revision, 1);
+        overwrite(
+            &store,
+            root,
+            r#"{"revision":7,"flags":{"tools":["read"],"allow_net":true}}"#,
+        );
+        for chat in [root, child] {
+            assert!(matches!(
+                store.chat_tools(chat),
+                Err(StoreError::Serialization(_))
+            ));
+            assert!(matches!(
+                store.tool_flag_chain(chat),
+                Err(StoreError::Serialization(_))
+            ));
+        }
+        assert!(matches!(
+            set(&mut store, root, 7, read.clone()),
+            Err(StoreError::Serialization(_))
+        ));
+        // The child's own record decodes, so its revision is checked.
+        assert!(matches!(
+            set(&mut store, child, Revision::MAX, ToolFlags::default()),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let cleared = ToolFlagRecord {
+            revision: 8,
+            flags: ToolFlags::default(),
+        };
+        assert_eq!(
+            set(&mut store, root, Revision::MAX, ToolFlags::default()).unwrap(),
+            cleared
+        );
+        assert_eq!(store.chat_tool_flags(root).unwrap(), cleared);
+        assert_eq!(store.tool_flag_chain(child).unwrap(), vec![None, None]);
+        assert_eq!(
+            store
+                .read_session_events(root, 0, 100)
+                .unwrap()
+                .last()
+                .map(|event| &event.event),
+            Some(&Event::ChatToolsChanged { record: cleared })
+        );
+        // Cleared, the record decodes, so its revision is checked again.
+        assert!(matches!(
+            set(&mut store, root, 7, read.clone()),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // A record that names no revision a build could count on from,
+        // or is too large to read, is cleared at revision 1.
+        for record in [
+            r#""a later record""#.to_owned(),
+            r#"{"flags":{}}"#.to_owned(),
+            format!(r#"{{"revision":{},"flags":{{"later":1}}}}"#, i64::MAX),
+            format!(
+                r#"{{"revision":1,"flags":{{"later":"{}"}}}}"#,
+                "x".repeat(MAX_RECORD_BYTES)
+            ),
+        ] {
+            assert_eq!(set(&mut store, root, 8, read.clone()).unwrap().revision, 9);
+            overwrite(&store, root, &record);
+            assert!(store.chat_tool_flags(root).is_err());
+            assert_eq!(
+                set(&mut store, root, 0, ToolFlags::default()).unwrap(),
+                ToolFlagRecord {
+                    revision: 1,
+                    flags: ToolFlags::default(),
+                }
+            );
+            overwrite(
+                &store,
+                root,
+                &json(&ToolFlagRecord {
+                    revision: 8,
+                    flags: ToolFlags::default(),
+                })
+                .unwrap(),
+            );
+        }
+
+        // A deleted chat is refused before its record is read.
+        assert_eq!(set(&mut store, root, 8, read).unwrap().revision, 9);
+        store
+            .execute(
+                &CommandRequest::new(Command::ArchiveSession {
+                    session_id: root,
+                    expected_revision: store.get_session(root).unwrap().metadata_revision,
+                }),
+                3,
+            )
+            .unwrap();
+        overwrite(&store, root, r#"{"revision":9}"#);
+        assert!(matches!(
+            set(&mut store, root, Revision::MAX, ToolFlags::default()),
+            Err(StoreError::Invalid(message)) if message == "chat is archived"
         ));
     }
 }
