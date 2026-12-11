@@ -226,7 +226,8 @@ pub(crate) enum ListKey {
 
 /// pi-tui's `SelectList` with its default keys: Up and Down wrap around, Page Up and Page Down
 /// move by the visible count and stop at the ends, Enter confirms, and Escape or Ctrl+C
-/// cancels. The mouse wheel moves one row without wrapping.
+/// cancels. Any other modifier, Shift included, makes a key no list key, as pi-tui's `up`
+/// does not match `shift+up`. The mouse wheel moves one row without wrapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectList {
     items: Vec<SelectItem>,
