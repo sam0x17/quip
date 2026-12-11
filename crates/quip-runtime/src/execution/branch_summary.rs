@@ -590,8 +590,13 @@ async fn summarize_source(
             let refused = policy
                 .ceiling_shortfall(charges.maximum, costs.fixed)
                 .is_some();
-            measure_system_costs(&mut costs, &loaded.projection.system, charges.count, refused)
-                .await;
+            measure_system_costs(
+                &mut costs,
+                &loaded.projection.system,
+                charges.count,
+                refused,
+            )
+            .await;
             // The shortfall compares the system prompt, tool schemas and
             // notes; images belong to messages that compaction frees.
             if let Some(reason) = policy.ceiling_shortfall(charges.maximum, costs.fixed) {

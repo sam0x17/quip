@@ -1,6 +1,8 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu, patches::Change, search, tree};
+use super::{
+    Action, App, QueuedInputKind, Screen, completion::Menu, patches::Change, search, tree,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::DoubleEscapeAction;
 use ratatui::{style::Style, text::Line};
