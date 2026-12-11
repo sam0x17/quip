@@ -14,6 +14,7 @@ mod preview;
 mod quip_paths;
 mod refusal;
 mod retry;
+mod selection;
 mod skills;
 mod tools;
 
@@ -129,6 +130,13 @@ pub trait Journal: Send + Sync {
     fn controller_notes(&self, _id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
+    /// The saved tool flags of the session and of each of its ancestors, the
+    /// session first and its root last, `None` where a level saved none, as
+    /// [`ToolFilter::resolve`] takes them. An empty chain is a root session
+    /// without flags.
+    fn tool_flag_chain(&self, _id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Lets the engine track work from the moment an executor enters its inference
@@ -243,6 +251,10 @@ pub struct Executor {
     /// immediately before each tool dispatch. While it is held, the turn
     /// waits without an inference slot until it is ready again.
     pub permission_ceiling: Option<Arc<dyn Fn() -> Ceiling + Send + Sync>>,
+    /// The global `[tools]` settings, sampled with the chat's saved tool
+    /// flags before each model request and each tool dispatch. `None` uses
+    /// the defaults.
+    pub tool_settings: Option<Arc<dyn Fn() -> ToolSettings + Send + Sync>>,
     /// Quip's settings and state directories and the programs it starts
     /// for tools, which `write` and `edit` refuse to change while the
     /// effective permissions are narrower than full access, except the
@@ -382,7 +394,9 @@ impl Executor {
             return self.block(lease, error.to_string()).await;
         }
         let mut image_sizes = ImageSizes::default();
-        let mut initialized_permissions = None;
+        // The permissions and tool selection the context's tools were last
+        // patched for.
+        let mut initialized_scope = None;
         let mut skills_refreshed = false;
         let mut steering_checked = false;
         let mut notice = Notice::default();
@@ -423,6 +437,11 @@ impl Executor {
                 },
             };
             progress.settings_unread(self.settings_unread().as_deref());
+            let filter = match self.current_tool_filter(run.session_id).await {
+                Ok(filter) => filter,
+                Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
+                Err(error) => return Err(error),
+            };
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -452,7 +471,7 @@ impl Executor {
                         .await;
                 }
             }
-            if initialized_permissions != Some(permissions) {
+            if initialized_scope.as_ref() != Some(&(permissions, filter.clone())) {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
                 } else {
@@ -477,12 +496,12 @@ impl Executor {
                         .push(("active_goal".into(), goal_prompt.map(str::to_owned)));
                 }
                 if let Err(error) =
-                    self.skill_index_patch(&loaded.projection, &mut patch, permissions)
+                    self.skill_index_patch(&loaded.projection, &mut patch, permissions, &filter)
                 {
                     return self.block(lease, error.to_string()).await;
                 }
-                self.tool_scope_patch(&loaded.projection, &mut patch, permissions);
-                initialized_permissions = Some(permissions);
+                self.tool_scope_patch(&loaded.projection, &mut patch, permissions, &filter);
+                initialized_scope = Some((permissions, filter.clone()));
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                         .await?;
@@ -554,7 +573,7 @@ impl Executor {
             }
             let external_seen = self.external_revisions();
             let external_patch = self
-                .external_tools_patch(&loaded.projection, &cancellation, permissions)
+                .external_tools_patch(&loaded.projection, &cancellation, permissions, &filter)
                 .await;
             if cancellation.is_cancelled() {
                 return self
@@ -660,12 +679,20 @@ impl Executor {
                 drop(permit);
                 continue;
             };
-            // Tools of a browser, MCP server or extension allowed, enabled or
-            // changed while the request waited are discovered at the loop
-            // top, never under a permit, so the request then queues again.
-            // Removing those of one switched off needs no discovery: every
-            // pass below does it under the permit.
-            if self.external_tools_changed(permissions, latest, &external_seen) {
+            // Tools of a browser, MCP server or extension allowed, selected,
+            // enabled or changed while the request waited are discovered at
+            // the loop top, never under a permit, so the request then queues
+            // again. Removing those of one switched off needs no discovery:
+            // every pass below does it under the permit.
+            if self
+                .external_tools_changed(
+                    run.session_id,
+                    (permissions, &filter),
+                    latest,
+                    &external_seen,
+                )
+                .await
+            {
                 drop(permit);
                 continue;
             }
@@ -785,11 +812,11 @@ impl Executor {
                 // Every pass: after admission, after a compaction and after a
                 // capacity retry, so a change made while the request waited
                 // reaches it.
-                let prepared_permissions = match self
-                    .recheck_permissions(lease, &mut loaded, &mut initialized_permissions)
+                let (prepared_permissions, prepared_filter) = match self
+                    .recheck_permissions(lease, &mut loaded, &mut initialized_scope)
                     .await?
                 {
-                    coordinated::Recheck::Ready(permissions) => permissions,
+                    coordinated::Recheck::Ready(permissions, filter) => (permissions, filter),
                     coordinated::Recheck::Blocked(reason) => {
                         drop(permit);
                         return self.block(lease, reason).await;
@@ -1059,7 +1086,10 @@ impl Executor {
                         )
                         .await;
                 }
-                if !self.still_prepared(&loaded.projection, prepared_permissions) {
+                if !self
+                    .still_prepared(&loaded, prepared_permissions, &prepared_filter)
+                    .await
+                {
                     // They changed while the request was prepared or counted.
                     continue;
                 }

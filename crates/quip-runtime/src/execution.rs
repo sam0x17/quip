@@ -1222,6 +1222,9 @@ impl Supervisor {
                     ceiling
                 })
             }),
+            // The `[tools]` settings are not read yet: every chat's
+            // selection starts from the default tools.
+            tool_settings: None,
             quip_paths: Some(self.protected_paths.clone()),
             coordinated,
             browser: self

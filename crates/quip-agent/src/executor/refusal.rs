@@ -4,13 +4,15 @@
 //! A refusal is an error result whose structured content says what was
 //! refused and why, for the journal and the goal checks, never the model:
 //! `{"permission_denied": {"capability": "shell", "source": "settings"},
+//! "not_started": true}`, or for a tool the chat's tool selection leaves
+//! out, `{"tool_selection_denied": {"tool": "bash", "source": "chat"},
 //! "not_started": true}`. Its text tells the model the same in words, and
 //! who can change it.
 
 use super::browser::{is_browser_tool, is_extension_tool, is_mcp_tool};
 use super::coordinated::ModelTool;
 use super::{Ceiling, Executor, QUIP_PATHS_REFUSAL, ToolResult, settings_unreadable};
-use quip_types::{AgentCapability, AgentPermissions};
+use quip_types::{AgentCapability, AgentPermissions, ToolFilter, ToolSettings};
 use serde_json::{Value, json};
 
 /// What a refusal names as its cause. When several restrictions exclude a
@@ -80,6 +82,46 @@ fn not_started(text: String, denied: Value) -> ToolResult {
         json!({"permission_denied": denied, "not_started": true})
     };
     result
+}
+
+/// The refusal of a call to `tool`, which `filter` leaves out, or `None`
+/// when it selects the tool. It names the chat's tool selection, its own or
+/// an ancestor's saved flags, when they leave the tool out whatever the
+/// settings say, since the settings never widen them. Otherwise it names
+/// the settings key that does: `tools.exclude` when the tool would be
+/// selected without it, else `tools.default`.
+pub(super) fn tool_selection_refusal(tool: &str, filter: &ToolFilter) -> Option<ToolResult> {
+    if filter.enables(tool) {
+        return None;
+    }
+    let (text, source) =
+        if !ToolFilter::resolve(&ToolSettings::default(), filter.chain()).enables(tool) {
+            (
+                format!("{tool} is not in this chat's tool selection (--tools)."),
+                "chat",
+            )
+        } else {
+            let unexcluded = ToolSettings {
+                exclude: Vec::new(),
+                ..filter.settings().clone()
+            };
+            let key = if ToolFilter::resolve(&unexcluded, filter.chain()).enables(tool) {
+                "tools.exclude"
+            } else {
+                "tools.default"
+            };
+            (
+                format!("{tool} is turned off by {key} in Quip settings."),
+                "settings",
+            )
+        };
+    let mut result = ToolResult::text(text);
+    result.is_error = true;
+    result.structured_content = json!({
+        "tool_selection_denied": {"tool": tool, "source": source},
+        "not_started": true,
+    });
+    Some(result)
 }
 
 /// Where the user changes the agent permissions.
@@ -222,16 +264,22 @@ impl Executor {
 
     /// Decides a call before it starts, and again as its worker begins.
     /// The most deliberate restriction that excludes what the call needs
-    /// names the refusal (see [`Cause`]). The settings are consulted last,
-    /// so while they cannot be read, only a call that nothing else refuses
-    /// and that needs a permission is held. Under permissions narrower than
-    /// full access, a `write` or `edit` of Quip's settings, state or
-    /// programs is refused last, without naming a permission (see
-    /// [`super::QuipPaths`]).
-    pub(super) fn dispatch_check(&self, name: &str, arguments: &Value) -> Dispatch {
+    /// names the refusal (see [`Cause`]); the chat's tool selection,
+    /// `filter`, ranks between its assignment and the settings. The
+    /// settings' permissions are consulted last, so while they cannot be
+    /// read, only a call that nothing else refuses and that needs a
+    /// permission is held. Under permissions narrower than full access, a
+    /// `write` or `edit` of Quip's settings, state or programs is refused
+    /// last, without naming a permission (see [`super::QuipPaths`]).
+    pub(super) fn dispatch_check(
+        &self,
+        name: &str,
+        arguments: &Value,
+        filter: &ToolFilter,
+    ) -> Dispatch {
         let ceiling = self.permission_ceiling.as_ref().map(|current| current());
         if self.permissions.is_none() && !self.research_workspace && ceiling.is_none() {
-            return Dispatch::Run;
+            return tool_selection_refusal(name, filter).map_or(Dispatch::Run, Dispatch::Refuse);
         }
         let Some(needs) = self.needs(name, Some(arguments)) else {
             return Dispatch::Refuse(not_started(
@@ -256,6 +304,11 @@ impl Executor {
             (Cause::Settings, settings),
         ];
         for (cause, limit) in limits {
+            if cause == Cause::Settings
+                && let Some(refused) = tool_selection_refusal(name, filter)
+            {
+                return Dispatch::Refuse(refused);
+            }
             let Some(limit) = limit else { continue };
             let excluded: Vec<_> = needs
                 .iter()
@@ -401,6 +454,83 @@ mod tests {
             "Reading files, shell commands and starting sub-agents are turned off in Quip's agent \
              permissions. The user can turn them on at any time with /permissions or in /settings, \
              under Agent permissions and coordination; bash then appears in your tool list."
+        );
+    }
+
+    /// A tool selection refusal names the chat's flags whenever they leave
+    /// the tool out, else the settings key without which it would be
+    /// selected, also for `load_skill`, which follows `read` and `bash`.
+    #[test]
+    fn selection_refusals_name_the_flags_or_the_settings_key() {
+        use quip_types::{ContentBlock, ToolFlags};
+        let strings = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect();
+        let exclude = |entries: &[&str]| ToolFlags {
+            exclude: strings(entries),
+            ..ToolFlags::default()
+        };
+        let settings = |default: Option<&[&str]>, exclude: &[&str]| ToolSettings {
+            default: default.map(strings),
+            exclude: strings(exclude),
+        };
+        let refusal = |settings: &ToolSettings, chain: &[Option<ToolFlags>], tool: &str| {
+            tool_selection_refusal(tool, &ToolFilter::resolve(settings, chain)).map(|result| {
+                assert!(result.is_error);
+                let [ContentBlock::Text { text }] = result.content.as_slice() else {
+                    panic!("one text block");
+                };
+                assert_eq!(
+                    result.structured_content["tool_selection_denied"]["tool"],
+                    tool
+                );
+                assert_eq!(result.structured_content["not_started"], true);
+                (
+                    text.clone(),
+                    result.structured_content["tool_selection_denied"]["source"].clone(),
+                )
+            })
+        };
+        let none = ToolSettings::default();
+        assert_eq!(refusal(&none, &[], "bash"), None);
+        assert_eq!(refusal(&none, &[Some(exclude(&["read"]))], "bash"), None);
+        let chat = |tool: &str| {
+            Some((
+                format!("{tool} is not in this chat's tool selection (--tools)."),
+                json!("chat"),
+            ))
+        };
+        let by = |tool: &str, key: &str| {
+            Some((
+                format!("{tool} is turned off by {key} in Quip settings."),
+                json!("settings"),
+            ))
+        };
+        assert_eq!(
+            refusal(&none, &[Some(exclude(&["bash"]))], "bash"),
+            chat("bash")
+        );
+        // An ancestor's flags are the chat's selection too.
+        let child = [None, Some(exclude(&["b*"]))];
+        assert_eq!(refusal(&none, &child, "bash"), chat("bash"));
+        let no_bash = settings(None, &["bash"]);
+        assert_eq!(refusal(&no_bash, &[], "bash"), by("bash", "tools.exclude"));
+        assert_eq!(
+            refusal(&no_bash, &[Some(exclude(&["bash"]))], "bash"),
+            chat("bash")
+        );
+        let only_read = settings(Some(&["read"]), &[]);
+        assert_eq!(
+            refusal(&only_read, &[], "bash"),
+            by("bash", "tools.default")
+        );
+        let no_files = settings(None, &["read", "bash"]);
+        assert_eq!(
+            refusal(&no_files, &[], "load_skill"),
+            by("load_skill", "tools.exclude")
+        );
+        let only_grep = settings(Some(&["grep"]), &[]);
+        assert_eq!(
+            refusal(&only_grep, &[], "load_skill"),
+            by("load_skill", "tools.default")
         );
     }
 

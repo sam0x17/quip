@@ -644,7 +644,8 @@ they run; a crash in that moment can leave such a call to reconcile. The model
 reads what was refused and why: the agent permissions in settings, with where
 you turn the tool back on; the limits a parent gave a sub-agent; or a research
 workspace. When more than one applies, it names the one a settings change
-cannot lift: the workspace, then the parent's limits. It names everything that
+cannot lift: the workspace, then the parent's limits, then the chat's tool
+selection (see Saved tool selections). It names everything that
 one excludes, so `bash` under read-only settings names shell commands and file
 writes. While part of `settings.toml` cannot be read, a refusal by the
 settings also says that a change allowing more waits until the file is fixed.
@@ -777,14 +778,48 @@ Goals that stopped on `NoProgress` before this Quip still need `/goal resume`.
 The journal keeps each chat's tool selection: Pi's `--tools`,
 `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp` intent,
 with its own revision. A chat can be created with one, and a fork or clone
-keeps the source chat's own selection but not its ancestors'. A chat's
-selection is read together with those of its ancestors, which will cap what
-the chat may use. No command-line flag sets a selection yet, and tool calls do
-not consult them yet. So that reading a chat's ancestry stays one bounded
-query, a chat may sit at most 17 levels deep, root included, as deep as the
-deepest agent tree: `quip session new --parent` refuses a deeper chat, exits
-1 and prints `quip: InvalidRequest: invalid operation: chats nest at most 17
-levels deep, counting the root chat`.
+keeps the source chat's own selection but not its ancestors'. No command-line
+flag sets a selection yet; a client can send `SetChatTools`. So that reading a
+chat's ancestry stays one bounded query, a chat may sit at most 17 levels
+deep, root included, as deep as the deepest agent tree: `quip session new
+--parent` refuses a deeper chat, exits 1 and prints `quip: InvalidRequest:
+invalid operation: chats nest at most 17 levels deep, counting the root
+chat`.
+
+A chat may use only the tools its own selection and each of its ancestors'
+select, within its agent permissions; a selection never widens the
+permissions. Quip reads the selection again at each loop step of a turn,
+before each model request and before each tool call, so a change applies at
+the next one without a restart. The tools a selection turns off leave the
+chat's tool list in one patch at that point, and a relaxed selection puts
+them back the same way; history already written keeps the tools it had.
+Without a selection every tool is selected, as before. As in Pi, `read`,
+`bash`, `edit`, `write`, `grep`, `find` and `ls` are the built-in tools;
+`--no-builtin-tools` turns them off, and it keeps Quip's agent, Git, MCP,
+Lightpanda and extension tools, which Pi would count as extension tools.
+`load_skill` and the list of skills in the system prompt stay while `read` or
+`bash` does, unless the selection names `load_skill` or excludes it; skills
+the chat already loaded stay loaded. A sub-agent always keeps `agent_send`,
+`agent_wait`, `agent_list`, `agent_result` and `agent_mail_read`, so it can
+reach its parent, and a chat that may start sub-agents keeps them too. When a
+selection leaves no tool of the browser, of the MCP servers or of the
+extensions selectable, as `--no-mcp` does for the MCP servers, Quip does not
+start them for that chat.
+
+A call to a tool the selection turned off after the model was offered it, or
+that the model names anyway, settles without starting, and the model reads
+`bash is not in this chat's tool selection (--tools).` The call's result
+records `{"tool_selection_denied": {"tool": "bash", "source": "chat"},
+"not_started": true}`. When the refusal has more than one cause, a research
+workspace or a parent's limits are named first, then the selection, then the
+agent permissions in settings. The global `[tools]` settings that will narrow
+every chat are not read yet; once they are, a tool they turn off is refused as
+`bash is turned off by tools.exclude in Quip settings.` (or `tools.default`)
+with source `settings`, unless the chat's own selection already leaves it
+out. If a chat's ancestry cannot be read, because the journal lists a missing
+parent or more than 17 levels, the turn is blocked with that reason; any
+other journal error while reading the selection before a call stops the turn
+and leaves the call prepared, to be decided again when the turn resumes.
 
 The first saved selection advances the journal to schema 18, the tool
 selection step, taking any earlier step it lacks on the way, and saves a

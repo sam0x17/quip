@@ -54,6 +54,9 @@ mod retry_execution;
 #[path = "executor_budget/mod.rs"]
 mod budget_execution;
 
+#[path = "executor_tools/mod.rs"]
+mod tool_selection_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -66,9 +69,17 @@ struct MemoryJournal {
     cancel_after_start: Mutex<Option<Cancellation>>,
     /// Runs once on the store just before the next retry schedule commits.
     before_retry_schedule: Mutex<Option<StoreHook>>,
+    /// Each runs once on the store, in order, just after the first later
+    /// command its test matches commits.
+    after_command: Mutex<std::collections::VecDeque<CommandHook>>,
+    /// Reading a tool flag chain fails while some tool invocation is
+    /// prepared and not yet started.
+    fail_chain_while_prepared: AtomicBool,
 }
 
 type StoreHook = Box<dyn FnOnce(&mut Store, RunLease) + Send>;
+/// Runs once on the store after a command its test matches commits.
+type CommandHook = (fn(&Command) -> bool, Box<dyn FnOnce(&mut Store) + Send>);
 
 impl Journal for MemoryJournal {
     fn advance_input(
@@ -179,6 +190,15 @@ impl Journal for MemoryJournal {
                 )?;
             }
             let applied = store.execute_with_disposition(&request, 1_000)?;
+            let mut hooks = self.after_command.lock().unwrap();
+            if hooks
+                .front()
+                .is_some_and(|(matches, _)| matches(&request.command))
+                && let Some((_, hook)) = hooks.pop_front()
+            {
+                hook(&mut store);
+            }
+            drop(hooks);
             if matches!(request.command, Command::StartTool { .. })
                 && let Some(cancellation) = self.cancel_after_start.lock().unwrap().take()
             {
@@ -246,6 +266,24 @@ impl Journal for MemoryJournal {
 
     fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(async move { self.store.lock().unwrap().checkpoint_notes(id) })
+    }
+
+    fn tool_flag_chain(&self, id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
+        Box::pin(async move {
+            let store = self.store.lock().unwrap();
+            if self.fail_chain_while_prepared.load(Ordering::SeqCst)
+                && let Some(run) = store.active_run(id)?
+                && store
+                    .list_run_tools(run.id, None, 100)?
+                    .iter()
+                    .any(|tool| tool.state == ToolState::Prepared)
+            {
+                return Err(quip_store::StoreError::Busy(
+                    "the journal is busy for this test".into(),
+                ));
+            }
+            store.tool_flag_chain(id)
+        })
     }
 }
 
@@ -454,6 +492,8 @@ impl Fixture {
             expected_custom_prompt_before_tool: Mutex::new(None),
             cancel_after_start: Mutex::new(None),
             before_retry_schedule: Mutex::new(None),
+            after_command: Mutex::new(Default::default()),
+            fail_chain_while_prepared: AtomicBool::new(false),
         });
         let executor = Executor {
             journal: journal.clone(),
@@ -492,6 +532,7 @@ impl Fixture {
             permissions: None,
             research_workspace: false,
             permission_ceiling: None,
+            tool_settings: None,
             quip_paths: None,
             coordinated: None,
             retry_policy: None,

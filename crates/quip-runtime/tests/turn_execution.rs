@@ -64,6 +64,8 @@ mod settings;
 mod settings_reads;
 #[path = "turn_execution/tool_patch.rs"]
 mod tool_patch;
+#[path = "turn_execution/tool_selection.rs"]
+mod tool_selection;
 #[path = "turn_execution/tool_summaries.rs"]
 mod tool_summaries;
 

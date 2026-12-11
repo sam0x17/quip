@@ -94,9 +94,21 @@ impl Executor {
                 .await?;
             return Ok(None);
         }
+        // The chat's saved tool flags are read here, before the start, and
+        // only here: a failed read leaves the call prepared, to be decided
+        // again, and the worker's check below reuses them, so nothing after
+        // the start can fail on a journal read. The settings are sampled
+        // again at each check.
+        let chain = match self.tool_flag_chain(branch.session_id).await {
+            Ok(chain) => chain,
+            Err(ExecutorError::Invariant(reason)) => {
+                return self.block(lease, reason).await.map(Some);
+            }
+            Err(error) => return Err(error),
+        };
         loop {
             let Some(decided) = self
-                .check_before_start(&name, &arguments, &cancellation)
+                .check_before_start(&name, &arguments, &self.tool_filter(&chain), &cancellation)
                 .await?
             else {
                 return self
@@ -164,7 +176,7 @@ impl Executor {
                 {
                     Some(answer_run_refusal(answer_refusal(tools)))
                 } else {
-                    match owner.dispatch_check(&name, &arguments) {
+                    match owner.dispatch_check(&name, &arguments, &owner.tool_filter(&chain)) {
                         Dispatch::Run => None,
                         Dispatch::Refuse(result) => Some(result),
                         Dispatch::Hold { capability, keys } => Some(permission_refusal(

@@ -116,10 +116,17 @@ impl Executor {
                     continue;
                 }
             };
+            let filter = match self.current_tool_filter(loaded.branch.session_id).await {
+                Ok(filter) => filter,
+                Err(ExecutorError::Invariant(reason)) => {
+                    return self.block(lease, reason).await.map(Err);
+                }
+                Err(error) => return Err(error),
+            };
             // Discovery can start processes, so it runs here, without the
             // slot, as at the loop top.
             let patch = self
-                .external_tools_patch(&loaded.projection, cancellation, permissions)
+                .external_tools_patch(&loaded.projection, cancellation, permissions, &filter)
                 .await;
             if cancellation.is_cancelled() {
                 return self
