@@ -878,18 +878,22 @@ makes, which starts with the source chat's own selection, a chat chosen with
 `/resume` or in the picker, a chat `/import` makes or finds imported before,
 and the fork or empty chat that the question about a missing directory makes
 for one of those. So `quip -nt` keeps every chat it opens without tools, and
-`quip --model ID` gives each the model, as the launch chat has. Each such chat
-gets the same warnings, each shown once for that chat: reopening a restricted
-chat names its selection once, while every chat whose saved selection the
-flags replace names the replacement, even when another chat's read the same.
-A sub-agent chat chosen in the picker, and any chat the agents panel or a
-`/tree` move opens, keeps its own selection and model. A chat whose tool
-selection the flags could not set, the launch chat included, is not shown,
-because it could run with tools they exclude: the status line says why, and
-the client binds the chat again, as after a failed bind, until its selection
-is set. When the model, level or name does not apply to a chat opened after
-the launch chat, the chat stays open with its selection set, and an `Error:`
-line in the error color says why, once for that chat.
+`quip --model ID` gives each the model, as the launch chat has. When the chat
+the command line asks for cannot be opened, such as a deleted chat that
+`--session` names, the chat the user opens next is not the launch chat either:
+it gets the flags without `--name`, which names only the chat chosen at
+startup. In the startup picker, a choice made after one that could not be
+opened is still that chat. Each such chat gets the same warnings, each shown
+once for that chat: reopening a restricted chat names its selection once, while
+every chat whose saved selection the flags replace names the replacement, even
+when another chat's read the same. A sub-agent chat chosen in the picker, and
+any chat the agents panel or a `/tree` move opens, keeps its own selection and
+model. A chat whose tool selection the flags could not set, the launch chat
+included, is not shown, because it could run with tools they exclude: the
+status line says why, and the client binds the chat again, as after a failed
+bind, until its selection is set. When the model or level does not apply to a
+chat opened after the launch chat, the chat stays open with its selection set,
+and an `Error:` line in the error color says why, once for that chat.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip

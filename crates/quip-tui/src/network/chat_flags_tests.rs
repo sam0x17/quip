@@ -685,3 +685,119 @@ async fn warnings_from_resolving_the_flags_follow_the_launch_chat_only() {
     .await
     .unwrap();
 }
+
+/// A client started with `quip -nt -n 'launch name'` and a pattern warning,
+/// whose launch is `mode`. It runs until the launch's first refusal, then
+/// opens what `next` gives the fixture's directory and `other`, a root chat
+/// it serves, and stops. Returns the updates after the refusal, the
+/// requests the client made and the daemon.
+async fn after_a_refused_launch(
+    mode: LaunchMode,
+    next: impl FnOnce(&std::path::Path, SessionId) -> Vec<Action>,
+) -> (Vec<Update>, Vec<ClientAction>, SharedDaemon, SessionId) {
+    let (directory, paths, listener) = fixture();
+    let other = root("/", "other");
+    let other_id = other.0.id;
+    let daemon = SharedDaemon::default();
+    daemon.lock().unwrap().chats.push(other);
+    let mut seen = serve_directory(listener, daemon.clone());
+    let (actions, receiver) = mpsc::channel(8);
+    let (updates, mut rx) = mpsc::channel(256);
+    let client = tokio::spawn(work(
+        paths,
+        Launch {
+            mode,
+            setup: flags(Some(no_tools()), Some("launch name")),
+            warnings: vec![PATTERN_WARNING.into()],
+        },
+        receiver,
+        updates,
+    ));
+    loop {
+        match rx.recv().await.expect("the client stopped") {
+            Update::Error { .. } => break,
+            Update::Attached { .. } => panic!("no chat is shown before the refusal"),
+            _ => {}
+        }
+    }
+    for action in next(directory.path(), other_id) {
+        actions.send(action).await.unwrap();
+    }
+    drop(actions);
+    client.await.unwrap();
+    let updates = drain(&mut rx);
+    let seen = drain_seen(&mut seen);
+    (updates, seen, daemon, other_id)
+}
+
+const PATTERN_WARNING: &str = "No models match pattern \"nomatch*\"";
+
+/// When the chat `--session` names cannot be opened, the launch is over:
+/// the chat the user opens next with `/resume` or `/new` gets every flag
+/// but the name, which applies only to the chat chosen at startup, and
+/// shows the warnings from resolving them.
+#[tokio::test]
+async fn a_chat_opened_after_the_launch_chat_could_not_be_opened_gets_no_name() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let gone = LaunchMode::Resume {
+            session: Some(SessionId::new()),
+        };
+        let (updates, _, daemon, other) =
+            after_a_refused_launch(gone.clone(), |_, other| vec![Action::Attach(other)]).await;
+        assert_eq!(warnings_after(&updates, other), [PATTERN_WARNING]);
+        {
+            let daemon = daemon.lock().unwrap();
+            assert!(daemon.renames.is_empty());
+            assert!(daemon.tools.contains(&(other, no_tools())));
+            assert_eq!(
+                daemon.model_changes,
+                [(other, ChatModelChange::Model(MODEL.into()))]
+            );
+        }
+
+        let (updates, seen, daemon, _) = after_a_refused_launch(gone, |directory, _| {
+            vec![Action::New {
+                cwd: directory.to_owned(),
+                prompt: None,
+            }]
+        })
+        .await;
+        let new = made(&seen);
+        assert_eq!(warnings_after(&updates, new), [PATTERN_WARNING]);
+        let daemon = daemon.lock().unwrap();
+        assert!(daemon.renames.is_empty());
+        assert!(daemon.tools.contains(&(new, no_tools())));
+        assert_eq!(
+            daemon.model_changes,
+            [(new, ChatModelChange::Model(MODEL.into()))]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// A chat chosen in the startup picker is the launch chat, also after an
+/// earlier choice could not be opened, so it gets the name.
+#[tokio::test]
+async fn a_startup_picker_choice_after_one_that_could_not_be_opened_is_the_launch_chat() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let picker = LaunchMode::Resume { session: None };
+        let (updates, _, daemon, other) = after_a_refused_launch(picker, |_, other| {
+            vec![Action::Attach(SessionId::new()), Action::Attach(other)]
+        })
+        .await;
+        let shown: Vec<_> = updates
+            .iter()
+            .filter_map(|update| match update {
+                Update::Attached { session, .. } => Some(session.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [other]);
+        let daemon = daemon.lock().unwrap();
+        assert_eq!(daemon.renames, [(other, "launch name".to_owned())]);
+        assert!(daemon.tools.contains(&(other, no_tools())));
+    })
+    .await
+    .unwrap();
+}

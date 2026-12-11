@@ -497,6 +497,7 @@ pub(crate) async fn work(
         setup,
         warnings,
     } = launch;
+    let picker = matches!(mode, LaunchMode::Resume { session: None });
     let mut worker = Worker {
         paths,
         chat_flags: chat_flags::ChatFlags::launch(setup, warnings),
@@ -554,6 +555,7 @@ pub(crate) async fn work(
         LaunchMode::Resume { session: None } => worker.picker().await,
         LaunchMode::Continue { cwd } => worker.continue_at(cwd).await,
     };
+    worker.chat_flags.launch_step_done(picker);
     if let Err(error) = initial {
         worker.error(error, None).await;
     }
@@ -992,6 +994,7 @@ impl Worker {
         }
         match action {
             Action::New { cwd, prompt } => {
+                self.chat_flags.user_opens();
                 let ephemeral = self.ephemeral_launch || self.private_scope.is_some();
                 // A chat made before the launch flags applied, the launch chat,
                 // is created with their tool selection, so it never runs

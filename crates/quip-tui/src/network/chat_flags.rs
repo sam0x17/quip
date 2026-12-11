@@ -2,12 +2,14 @@
 //! `--thinking`, `--name` and the tool flags, resolved once before the
 //! terminal starts.
 //!
-//! The launch chat, the first chat the client shows, gets all of them. Each
+//! The launch chat, the first chat the client shows, gets all of them, when
+//! the launch opens it or the user chooses it in the startup picker. Each
 //! root chat that `/new`, `/fork`, `/clone`, `/resume`, a picker choice or
-//! `/import` opens later gets them again, all but the name, so every chat the
-//! user opens runs with the tools, model and level the command line asked
-//! for. A sub-agent chat opened from the picker, and any chat the agents
-//! panel or a `/tree` move opens, keeps its own. The flags apply on the
+//! `/import` opens later, or instead of a launch chat that could not be
+//! opened, gets them again, all but the name, so every chat the user opens
+//! runs with the tools, model and level the command line asked for. A
+//! sub-agent chat opened from the picker, and any chat the agents panel or a
+//! `/tree` move opens, keeps its own. The flags apply on the
 //! connection that bound the chat and before it is shown, so its first chat
 //! model state already has the flags' model and level. They apply even when
 //! the command line gave none, because a chat opened without tool flags
@@ -57,8 +59,13 @@ pub(super) struct ChatFlags {
     /// them again when it is retried and finds nothing more to report, so the
     /// warnings wait here until the chat is shown.
     pub(super) held: Option<(SessionId, Vec<String>)>,
-    /// Warnings from resolving the flags, shown after the launch chat.
+    /// Warnings from resolving the flags, shown after the first chat the
+    /// client shows.
     pub(super) launch_warnings: Vec<String>,
+    /// Whether a chat the user opens before the launch chat is shown is the
+    /// launch chat: while the launch's own step runs, and after it when that
+    /// step showed the startup picker, whose choice is the launch chat.
+    choice_is_launch: bool,
     /// Every line shown, so that each is shown once.
     reported: HashSet<Reported>,
 }
@@ -78,7 +85,8 @@ enum Reported {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     /// The launch chat: the first chat the client shows, whichever it is,
-    /// sub-agent chats included. It alone gets the name.
+    /// sub-agent chats included, as long as the launch opens it or the user
+    /// chooses it in the startup picker. It alone gets the name.
     Launch,
     /// A chat the user chose to open after the launch chat. Only a root
     /// chat gets the flags.
@@ -111,7 +119,27 @@ impl ChatFlags {
             setup,
             target: Some(Target::Launch),
             launch_warnings: warnings,
+            choice_is_launch: true,
             ..Self::default()
+        }
+    }
+
+    /// The launch's own step returned. It opened or created the chat the
+    /// command line asked for, or will after a retry or a question about its
+    /// directory, or it could not, or it showed the startup picker. Only in
+    /// the startup picker is a chat the user opens the launch chat.
+    pub(super) fn launch_step_done(&mut self, picker: bool) {
+        self.choice_is_launch = picker;
+    }
+
+    /// The user opens a chat: `/new`, `/resume`, a picker choice, `/import`,
+    /// `/fork` or `/clone`. Unless that is the startup picker's choice, a
+    /// launch chat not shown by now could not be opened, and the launch is
+    /// over: the name, which applies only to the chat chosen at startup,
+    /// applies to no chat, and the chat the user opens gets the other flags.
+    pub(super) fn user_opens(&mut self) {
+        if self.target == Some(Target::Launch) && !self.choice_is_launch {
+            self.target = None;
         }
     }
 
@@ -122,19 +150,26 @@ impl ChatFlags {
     }
 
     /// The user chose to open the chat `id`: `/resume`, a picker choice, or
-    /// the chat `/fork`, `/clone` or `/import` made. Until the launch chat
-    /// is shown, the chosen chat is the launch chat.
+    /// the chat `/fork`, `/clone` or `/import` made. A choice in the startup
+    /// picker is the launch chat.
     pub(super) fn chosen(&mut self, id: SessionId) {
-        if self.target != Some(Target::Launch) {
-            self.target = Some(Target::Chosen(id));
-        }
+        self.user_opens();
+        self.open(id);
     }
 
     /// The client created the chat `id` with [`ChatFlags::creation_tools`],
     /// for the launch or for `/new`, and opens it.
     pub(super) fn created(&mut self, id: SessionId) {
         self.created = Some(id);
-        self.chosen(id);
+        self.open(id);
+    }
+
+    /// The flags apply to the chat `id` next, unless the launch chat, which
+    /// it then is, is still to be shown.
+    fn open(&mut self, id: SessionId) {
+        if self.target != Some(Target::Launch) {
+            self.target = Some(Target::Chosen(id));
+        }
     }
 
     /// The chat `from`, whose directory is gone, was replaced by the chat
@@ -184,11 +219,10 @@ impl ChatFlags {
     /// resolution's warnings once in the process, and the chat's own once
     /// for that chat.
     pub(super) fn shown(&mut self, session_id: SessionId) -> Vec<String> {
-        let resolution = if self.target.take() == Some(Target::Launch) {
-            std::mem::take(&mut self.launch_warnings)
-        } else {
-            Vec::new()
-        };
+        // The first chat shown has them, also when it is not the launch
+        // chat, which could not be opened.
+        let resolution = std::mem::take(&mut self.launch_warnings);
+        self.target = None;
         self.created = None;
         let held = self
             .held
