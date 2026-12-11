@@ -4566,7 +4566,13 @@ struct DirectoryDaemon {
     agents: Vec<AgentRecord>,
     /// Each mail the user sent, by the chat it was sent from.
     mail: Vec<(SessionId, AgentSendArgs)>,
+    /// Refusals for the next requests of some kinds: the first request a
+    /// pattern matches gets its refusal, once, in order.
+    failures: Vec<Failure>,
 }
+
+/// A pattern of requests, and the refusal the first one it matches gets.
+type Failure = (fn(&ClientAction) -> bool, ProtocolError);
 
 type SharedDaemon = std::sync::Arc<std::sync::Mutex<DirectoryDaemon>>;
 
@@ -4597,6 +4603,9 @@ impl DirectoryDaemon {
         let chat = |chats: &[(Session, Branch)], id: SessionId| {
             chats.iter().find(|(session, _)| session.id == id).cloned()
         };
+        if let Some(at) = self.failures.iter().position(|(fails, _)| fails(action)) {
+            return Err(self.failures.remove(at).1);
+        }
         match action {
             ClientAction::BindSession { session_id } => {
                 let (session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;

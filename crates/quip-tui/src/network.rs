@@ -1922,8 +1922,14 @@ impl Worker {
         let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
         let warnings = self.chat_flags.shown(id);
-        // The launch has its chat now.
+        // The launch has its chat now, and the command line's prompt is this
+        // chat's or no chat's: one meant for another was not shown.
         self.launch_prompt = None;
+        let mut prompt = self
+            .deferred_prompt
+            .take()
+            .filter(|(owner, _)| *owner == id)
+            .map(|(_, prompt)| prompt);
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
@@ -1948,14 +1954,8 @@ impl Worker {
         if let Some((application, error)) = flags_error {
             // As in Pi, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.
-            match self
-                .deferred_prompt
-                .take_if(|(session_id, _)| *session_id == id)
-            {
-                Some((_, prompt)) => {
-                    self.stage_launch_prompt(id, &prompt).await;
-                    self.error(error, Some(prompt.text)).await;
-                }
+            match prompt.take() {
+                Some(prompt) => self.return_launch_prompt(id, prompt, error).await,
                 None if application.launch => self.error(error, None).await,
                 // A later chat stays open with the flags that did apply,
                 // and the error line says which did not, once for the chat.
@@ -1972,8 +1972,17 @@ impl Worker {
         self.resources(id, false).await;
         self.list_extension_commands(id, false);
         self.input_queue = None;
-        self.refresh_input_queue(session.id, session.active_branch)
-            .await?;
+        if let Err(error) = self
+            .refresh_input_queue(session.id, session.active_branch)
+            .await
+        {
+            // The chat is shown, so its prompt returns to the editor now.
+            let Some(prompt) = prompt else {
+                return Err(error);
+            };
+            self.return_launch_prompt(id, prompt, error).await;
+            return Ok(());
+        }
         self.refresh_agent_card(&session).await;
         self.goal_refresh = Some(Instant::now());
         if self
@@ -1989,12 +1998,7 @@ impl Worker {
             })
             .await;
         }
-        if self
-            .deferred_prompt
-            .as_ref()
-            .is_some_and(|(session_id, _)| *session_id == id)
-            && let Some((_, prompt)) = self.deferred_prompt.take()
-        {
+        if let Some(prompt) = prompt {
             self.stage_launch_prompt(id, &prompt).await;
             self.send_launch_prompt(session, prompt, unfinished).await?;
         }

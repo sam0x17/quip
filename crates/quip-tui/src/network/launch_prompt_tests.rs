@@ -107,6 +107,15 @@ fn unfinished(
     }
 }
 
+/// A refusal for a read that fails once and then succeeds.
+fn transient() -> ProtocolError {
+    ProtocolError::new(ErrorCode::Internal, "transient")
+}
+
+fn transient_message() -> String {
+    TuiError::from(transient()).to_string()
+}
+
 fn started(update: &Update) -> bool {
     matches!(update, Update::Run(Some(_)))
 }
@@ -381,6 +390,104 @@ async fn an_unfinished_turn_on_another_branch_keeps_the_prompt_in_the_editor() {
             );
             assert!(daemon.lock().unwrap().turns.is_empty());
         }
+    })
+    .await
+    .unwrap();
+}
+
+/// A chat chosen in the startup picker that is shown and then fails a read
+/// returns the prompt to the editor with the error. No chat gets it later,
+/// the chosen one included.
+#[tokio::test]
+async fn a_picker_choice_that_fails_once_shown_returns_the_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let chosen = new_chat(SessionId::new(), BranchId::new(), "/", "chosen");
+        let other = new_chat(SessionId::new(), BranchId::new(), "/", "other");
+        let (chosen_id, other_id) = (chosen.0.id, other.0.id);
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![chosen, other];
+            daemon.accept_turns = true;
+            daemon.failures = vec![(
+                |action| matches!(action, ClientAction::GetQueuedInputs { .. }),
+                transient(),
+            )];
+        }
+        let _seen = serve_directory(listener, daemon.clone());
+        let mode = LaunchMode::Resume {
+            session: None,
+            initial_prompt: Some(hello()),
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        // The fixture serves no ephemeral chats, so loading the picker fails.
+        client
+            .until(|update| matches!(update, Update::Error { .. }))
+            .await;
+        client.send(Action::Attach(chosen_id)).await;
+        client
+            .until(|update| matches!(update, Update::Error { .. }))
+            .await;
+        let opened = |id: SessionId| {
+            move |update: &Update| match update {
+                Update::Attached { session, .. } => session.id == id,
+                Update::Error { .. } => true,
+                _ => false,
+            }
+        };
+        for id in [other_id, chosen_id, other_id] {
+            client.send(Action::Attach(id)).await;
+            client.until(opened(id)).await;
+        }
+        let updates = client.stop().await;
+        let errors = errors(&updates);
+        let transient = transient_message();
+        assert_eq!(errors[1..], [(transient.as_str(), Some("hello"))]);
+        assert_eq!(errors[0].1, None);
+        assert!(shown(&updates).is_some_and(|session| session.id == chosen_id));
+        assert!(daemon.lock().unwrap().turns.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+/// The chat `--session` names that is shown and then fails a read returns
+/// the prompt to the editor once, with the error.
+#[tokio::test]
+async fn a_launch_chat_that_fails_once_shown_returns_the_prompt_once() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = new_chat(SessionId::new(), BranchId::new(), "/", "named");
+        let id = chat.id;
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![(chat, branch)];
+            daemon.accept_turns = true;
+            daemon.failures = vec![(
+                |action| matches!(action, ClientAction::GetQueuedInputs { .. }),
+                transient(),
+            )];
+        }
+        let _seen = serve_directory(listener, daemon.clone());
+        let mode = LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: Some(hello()),
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        client
+            .until(|update| matches!(update, Update::Error { .. }))
+            .await;
+        // Opening it again sends no turn.
+        client.send(Action::Attach(id)).await;
+        client
+            .until(|update| matches!(update, Update::Attached { .. } | Update::Error { .. }))
+            .await;
+        let updates = client.stop().await;
+        let transient = transient_message();
+        assert_eq!(errors(&updates), [(transient.as_str(), Some("hello"))]);
+        assert!(daemon.lock().unwrap().turns.is_empty());
     })
     .await
     .unwrap();

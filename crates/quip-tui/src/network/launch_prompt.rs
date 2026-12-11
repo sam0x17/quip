@@ -4,7 +4,7 @@
 use super::{OTHER_BRANCH_RUN, Update, Worker, prompt_pending};
 use crate::TuiError;
 use quip_runtime::prompt::UserPrompt;
-use quip_types::{Run, RunState, Session};
+use quip_types::{Run, RunState, Session, SessionId};
 
 /// The status when the command line's prompt finds its chat paused or
 /// blocked mid-turn, as when the same prompt is typed there.
@@ -64,5 +64,19 @@ impl Worker {
             Err(error) => self.error(error, Some(prompt.text)).await,
         }
         Ok(())
+    }
+
+    /// Returns the command line's prompt for the chat `id` to the editor,
+    /// with its CLI prefix and attachments, and `error` as the reason it was
+    /// not sent. Once its chat is shown, the prompt never waits for a later
+    /// time that chat is shown.
+    pub(super) async fn return_launch_prompt(
+        &mut self,
+        id: SessionId,
+        prompt: UserPrompt,
+        error: TuiError,
+    ) {
+        self.stage_launch_prompt(id, &prompt).await;
+        self.error(error, Some(prompt.text)).await;
     }
 }
