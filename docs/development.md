@@ -3002,6 +3002,21 @@ Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 file to close, as in `external_editor = "code --wait"`. Saving and exiting
 returns the text to the draft for review before submission.
 
+Typing `/` at the start of the draft's first line opens the command menu, and
+the text after the slash filters it. A command stays when the query's letters
+appear in its name in order, ignoring case. The best matches come first: the
+exact name, then names where the letters start a word or follow one another,
+earlier rather than later. Equal matches keep the menu's order: built-in
+commands, then prompt templates, then extension commands. A query of letters
+then digits, or of digits then letters, that a name does not contain in that
+order is tried in it again with the two parts swapped, and such a match ranks
+a little lower: with templates named `o4-notes` and `4o-notes`, `/o4` offers
+both, `o4-notes` first. Whitespace, `-`, `_`, `.`, `/` and `:` start a word.
+The search fields of `/model`, `/scoped-models`, `/thinking` and
+`/permissions` rank their rows the same way, with each word of the search,
+and each part between slashes, matched on its own, so `local/qwen` finds what
+`qwen local` finds. `--list-models SEARCH` uses the same matcher.
+
 Transcript search follows Pi 1.8. Its panel opens at the top right of the
 fullscreen chat and shows the selected match number and the match count. Enter
 or Ctrl-G selects the next match and Shift-Enter or Ctrl-Shift-G the previous
