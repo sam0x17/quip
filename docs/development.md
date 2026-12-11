@@ -789,13 +789,38 @@ Goals that stopped on `NoProgress` before this Quip still need `/goal resume`.
 The journal keeps each chat's tool selection: the intent of `--tools`,
 `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`, with
 its own revision. A chat can be created with one, and a fork or clone
-keeps the source chat's own selection but not its ancestors'. No command-line
-flag sets a selection yet; a client can send `SetChatTools`. So that reading a
-chat's ancestry stays one bounded query, a chat may sit at most 17 levels
-deep, root included, as deep as the deepest agent tree: `quip session new
---parent` refuses a deeper chat, exits 1 and prints `quip: InvalidRequest:
-invalid operation: chats nest at most 17 levels deep, counting the root
-chat`.
+keeps the source chat's own selection but not its ancestors'. No chat flag
+sets a selection yet; `quip session tools` shows, replaces and clears one:
+
+```sh
+quip session tools CHAT_ID                          # The selection as JSON
+quip session tools CHAT_ID --tools read,grep        # Replace the whole selection
+quip session tools CHAT_ID --exclude-tools bash --no-mcp
+quip session tools CHAT_ID --reset                  # Clear it
+```
+
+Without options it prints the chat's own flags with the revision a change
+expects, and the flags each ancestor saved, parent first, which cap the chat
+too. `--tools` (or `-t`), `--exclude-tools`, `--no-tools`,
+`--no-builtin-tools` and `--no-mcp` replace the whole selection, so an option
+left out is cleared, and the last of a repeated list wins. The command reads
+the revision, then sends the change; when another client changed the
+selection in between, it reads it again and sends the change once more, and a
+second such change exits 3 with `quip: conflict: chat tool settings changed`.
+A `--tools` list that mixes names with `+name` or `-name` entries, or puts a
+`*` in one, exits 2 before the daemon is asked, as `quip: --tools: tool names
+cannot be mixed with +name or -name entries`. An unknown chat exits 7, and so
+does a deleted one, with `quip: This chat was deleted. Restore it with quip
+session unarchive CHAT_ID.` Another client reaches an ephemeral chat only
+while a turn, `!` command or branch summary of it runs, and so does this
+command. Clients read the selection with `GetChatTools`, which a daemon
+without a model answers too, and change it with `SetChatTools`.
+
+So that reading a chat's ancestry stays one bounded query, a chat may sit at
+most 17 levels deep, root included, as deep as the deepest agent tree: `quip
+session new --parent` refuses a deeper chat, exits 1 and prints `quip:
+InvalidRequest: invalid operation: chats nest at most 17 levels deep,
+counting the root chat`.
 
 A chat may use only the tools its own selection and each of its ancestors'
 select, within its agent permissions; a selection never widens the

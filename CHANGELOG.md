@@ -39,6 +39,13 @@ journal format or the library APIs.
   before rolling back; unsetting its last key removes an empty table unless a
   comment sits on its header.
   [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
+- `quip session tools CHAT_ID` prints a chat's saved tool selection as JSON,
+  with the selections of the ancestors that cap it. `--tools`,
+  `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`
+  replace the whole selection, and `--reset` clears it. The chat and its
+  sub-agents follow a change at their next tool call or model request,
+  without a restart.
+  [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 - A refused tool call tells the model what was refused, why, and how the user
   can allow it. A call refused before it starts settles without starting.
 - A goal whose work needs a permission that the settings turned off blocks on

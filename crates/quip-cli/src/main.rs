@@ -27,6 +27,7 @@ mod model_cli;
 mod print;
 mod release_update;
 mod session_env_cli;
+mod session_tools_cli;
 mod settings_cli;
 mod settings_tui;
 mod setup_cli;
@@ -461,6 +462,9 @@ enum SessionAction {
     /// optionally move it to another directory.
     #[command(after_long_help = session_env_cli::AFTER_HELP)]
     RefreshEnv(session_env_cli::RefreshEnvArgs),
+    /// Show a chat's saved tool selection, or replace or clear it.
+    #[command(after_long_help = session_tools_cli::AFTER_HELP)]
+    Tools(session_tools_cli::ToolsArgs),
 }
 
 /// Errors can carry text from files and peers. Escape control characters other
@@ -687,6 +691,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Session {
             command: SessionAction::RefreshEnv(args),
         } => session_env_cli::run(&paths, args).await?,
+        Action::Session {
+            command: SessionAction::Tools(args),
+        } => session_tools_cli::run(&paths, args).await?,
         action => {
             let mut client = exit::connect(&paths).await?;
             let request = match action {
@@ -1277,6 +1284,9 @@ async fn session_action(
         }
         SessionAction::RefreshEnv(_) => {
             unreachable!("environment refreshes are handled before request dispatch")
+        }
+        SessionAction::Tools(_) => {
+            unreachable!("tool selections are handled before request dispatch")
         }
     })
 }

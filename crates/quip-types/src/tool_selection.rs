@@ -330,13 +330,25 @@ fn validate_entries(field: &str, entries: &[String]) -> Result<(), String> {
 
 impl ToolFlags {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_as("tools", "exclude")
+    }
+
+    /// [`Self::validate`] with each problem named by the command-line flag
+    /// that gives the list, such as `--tools: tool names cannot be mixed
+    /// with +name or -name entries` or `--exclude-tools holds more than 256
+    /// entries`.
+    pub fn validate_flags(&self) -> Result<(), String> {
+        self.validate_as("--tools", "--exclude-tools")
+    }
+
+    fn validate_as(&self, tools_name: &str, exclude_name: &str) -> Result<(), String> {
         if let Some(tools) = &self.tools {
-            validate_entries("tools", tools)?;
+            validate_entries(tools_name, tools)?;
             if let Some(error) = tool_list_error(tools) {
-                return Err(format!("tools: {error}"));
+                return Err(format!("{tools_name}: {error}"));
             }
         }
-        validate_entries("exclude", &self.exclude)
+        validate_entries(exclude_name, &self.exclude)
     }
 
     /// Default flags leave every tool to the settings and the ancestors.
@@ -1572,6 +1584,54 @@ mod tests {
         assert!(ToolFlags::default().is_default());
         assert!(!cli(&["--tools", ""]).is_default());
         assert!(!cli(&["--no-mcp"]).is_default());
+    }
+
+    /// The command line names each problem by the flag that gave the list.
+    #[test]
+    fn flag_problems_name_the_flag() {
+        let problem = |flags: ToolFlags| {
+            assert!(flags.validate().is_err());
+            flags.validate_flags().unwrap_err()
+        };
+        assert_eq!(
+            problem(ToolFlags {
+                tools: Some(strings(&["read", "-bash"])),
+                ..ToolFlags::default()
+            }),
+            "--tools: tool names cannot be mixed with +name or -name entries"
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                tools: Some(strings(&["-ba*"])),
+                ..ToolFlags::default()
+            }),
+            "--tools: +name and -name entries take exact tool names, not patterns: -ba*"
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                tools: Some(vec!["a\u{7}".into()]),
+                ..ToolFlags::default()
+            }),
+            "--tools entries must be nonempty single lines of at most 256 bytes"
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                exclude: vec!["x".into(); 257],
+                ..ToolFlags::default()
+            }),
+            "--exclude-tools holds more than 256 entries"
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                exclude: vec!["x".repeat(257)],
+                ..ToolFlags::default()
+            }),
+            "--exclude-tools entries must be nonempty single lines of at most 256 bytes"
+        );
+        assert_eq!(
+            cli(&["-t", "+grep", "-xt", "mcp__*", "-nt", "--no-mcp"]).validate_flags(),
+            Ok(())
+        );
     }
 
     #[test]
