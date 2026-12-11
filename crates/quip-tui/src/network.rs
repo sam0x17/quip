@@ -20,7 +20,7 @@ pub(crate) use environment::{EnvironmentReport, SnapshotState};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
-use quip_runtime::chat_setup::{self, PreparedSetup};
+use quip_runtime::chat_setup::{self, ChatOrigin, PreparedSetup};
 use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
@@ -1943,11 +1943,11 @@ impl Worker {
         };
         let applied = tokio::time::timeout(
             LAUNCH_SETUP_TIMEOUT,
-            chat_setup::apply(client, session_id, setup, true),
+            chat_setup::apply(client, session_id, setup, true, ChatOrigin::Existing),
         )
         .await
         .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))
-        .and_then(|result| result.map_err(TuiError::from));
+        .and_then(|result| result.map(drop).map_err(TuiError::from));
         if applied
             .as_ref()
             .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))

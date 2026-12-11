@@ -83,6 +83,7 @@ impl ChatFlags {
                 thinking,
             },
             name: None,
+            tools: None,
         };
         (setup, diagnostics)
     }

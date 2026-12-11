@@ -3321,6 +3321,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                 assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
                 reply(&mut stream, &bind, ServerResult::BoundSession { session: session.clone(), ephemeral: false }).await;
                 if first {
+                    answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
                     let read = read_request(&mut stream).await;
                     assert!(matches!(read.action, ClientAction::GetChatModels { session_id } if session_id == id));
                     reply(&mut stream, &read, ServerResult::ChatModels(launch_chat_models(id, 3))).await;
@@ -3361,6 +3362,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                 thinking: Some(PiThinkingLevel::Minimal),
             },
             name: None,
+            tools: None,
         });
         worker.attach(id).await.unwrap();
         assert!(worker.launch_setup.is_none());
@@ -3392,6 +3394,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
             let mut stream = BufReader::new(socket);
             let bind = read_request(&mut stream).await;
             reply(&mut stream, &bind, ServerResult::BoundSession { session, ephemeral: false }).await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
             let read = read_request(&mut stream).await;
             reply(&mut stream, &read, ServerResult::ChatModels(launch_chat_models(id, 3))).await;
             let write = read_request(&mut stream).await;
@@ -3417,6 +3420,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
                 thinking: None,
             },
             name: None,
+            tools: None,
         });
         // The fixture stops answering after the chat is shown.
         let _ = worker.attach(id).await;
@@ -3442,7 +3446,32 @@ fn launch_model_setup() -> PreparedSetup {
             thinking: None,
         },
         name: None,
+        tools: None,
     }
+}
+
+/// Answers the read of a chat's tool selection, which applying the launch
+/// flags makes first, with `flags` saved.
+async fn answer_saved_tools(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    flags: ToolFlags,
+) {
+    let request = read_request(stream).await;
+    assert!(
+        matches!(request.action, ClientAction::GetChatTools { session_id } if session_id == id),
+        "expected the tool selection read, got {:?}",
+        request.action
+    );
+    let state = ChatToolsState {
+        session_id: id,
+        record: ToolFlagRecord {
+            revision: u64::from(!flags.is_default()),
+            flags,
+        },
+        ancestors: Vec::new(),
+    };
+    reply(stream, &request, ServerResult::ChatTools(state)).await;
 }
 
 /// Answers the requests that show a bound chat after its launch flags.
@@ -3495,6 +3524,7 @@ async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused
                 },
             )
             .await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
             let read = read_request(&mut stream).await;
             assert!(matches!(read.action, ClientAction::GetChatModels { .. }));
             reply(
@@ -3585,6 +3615,7 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
                 },
             )
             .await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
             let read = read_request(&mut stream).await;
             reply(
                 &mut stream,
@@ -3622,6 +3653,7 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
                 },
             )
             .await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
             let read = read_request(&mut stream).await;
             reply(
                 &mut stream,

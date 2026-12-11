@@ -1,14 +1,14 @@
 //! Turn preparation that clients without a terminal share: choosing the chat
 //! a turn runs in, checking its stored directory as Pi does and giving it the
-//! process's model flags, freezing a prompt template's expansion against the
-//! branch revision it was read at, uploading large text and images, and
-//! reading stored text blobs back.
+//! process's model and tool flags, freezing a prompt template's expansion
+//! against the branch revision it was read at, uploading large text and
+//! images, and reading stored text blobs back.
 //!
 //! Print mode builds its turns here; the session RPC will too.
 
-use crate::chat_setup::{self, PreparedSetup};
+use crate::chat_setup::{self, ChatOrigin, Diagnostic, PreparedSetup};
 use crate::prompt::UserPrompt;
-use crate::{Client, EnvironmentStore, Result, RuntimeError, RuntimePaths};
+use crate::{Client, EnvironmentStore, Result, RuntimeError, RuntimePaths, SessionCreation};
 use quip_types::*;
 use std::{
     path::{Path, PathBuf},
@@ -41,9 +41,22 @@ pub async fn request(client: &mut Client, action: ClientAction) -> Result<Server
         })?
 }
 
+/// The chat [`select_session`] chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedSession {
+    pub session: Session,
+    pub ephemeral: bool,
+    /// What applying the flags reported, such as a saved tool selection the
+    /// chat keeps, for the client to show before the turn.
+    pub warnings: Vec<Diagnostic>,
+}
+
 /// Creates the selected chat or finds it, binding the connection to a chat
 /// named by ID, then gives it the model and thinking level the flags chose,
-/// as one revision. Returns the chat and whether it is ephemeral.
+/// as one revision, and their tool selection. A new chat gets the tool
+/// selection in the command that creates it; an existing one keeps its saved
+/// selection without tool flags, and a warning says so when it restricts the
+/// chat.
 ///
 /// `first` marks the chat the process opened first, which alone gets the
 /// flags' name, as in [`chat_setup::apply`]. Print mode opens one chat, its
@@ -70,8 +83,12 @@ pub async fn select_session(
     selection: SessionSelection,
     setup: &PreparedSetup,
     first: bool,
-) -> Result<(Session, bool)> {
-    let (mut session, ephemeral) = find_session(client, paths, selection).await?;
+) -> Result<SelectedSession> {
+    let origin = match selection {
+        SessionSelection::New { .. } => ChatOrigin::Created,
+        SessionSelection::Existing(_) | SessionSelection::Continue { .. } => ChatOrigin::Existing,
+    };
+    let (mut session, ephemeral) = find_session(client, paths, selection, setup).await?;
     if !ephemeral {
         match directory(&session) {
             Directory::Stored {
@@ -89,25 +106,35 @@ pub async fn select_session(
             }
         }
     }
-    tokio::time::timeout(
+    let warnings = tokio::time::timeout(
         REQUEST_TIMEOUT,
-        chat_setup::apply(client, session.id, setup, first),
+        chat_setup::apply(client, session.id, setup, first, origin),
     )
     .await
     .map_err(|_| {
-        RuntimeError::State("daemon request timed out while applying the model flags".into())
+        RuntimeError::State("daemon request timed out while applying the chat flags".into())
     })??;
-    Ok((session, ephemeral))
+    Ok(SelectedSession {
+        session,
+        ephemeral,
+        warnings,
+    })
 }
 
 async fn find_session(
     client: &mut Client,
     paths: &RuntimePaths,
     selection: SessionSelection,
+    setup: &PreparedSetup,
 ) -> Result<(Session, bool)> {
     match selection {
         SessionSelection::New { cwd, ephemeral } => {
-            let action = EnvironmentStore::create_session(&paths.state, &cwd, ephemeral)?;
+            let creation = SessionCreation {
+                tools: setup.tools.clone(),
+                ..SessionCreation::default()
+            };
+            let action =
+                EnvironmentStore::create_session_with(&paths.state, &cwd, ephemeral, creation)?;
             let response = request(client, action).await?;
             let ServerResult::Command(receipt) = response else {
                 return Err(state("daemon returned the wrong session receipt"));

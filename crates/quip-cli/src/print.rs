@@ -24,7 +24,8 @@ pub struct PrintOptions {
     pub selection: SessionSelection,
     pub prompt: UserPrompt,
     pub json: bool,
-    /// The model flags, applied to the selected chat before the turn.
+    /// The model and tool flags, applied to the selected chat before the
+    /// turn.
     pub setup: PreparedSetup,
 }
 
@@ -103,10 +104,17 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     // Selecting it refuses a chat whose stored directory is missing, and
     // clears an override the stored directory no longer needs, before the
     // flags change the chat.
-    let (session, ephemeral) = tokio::select! {
+    let turn::SelectedSession {
+        session,
+        ephemeral,
+        warnings,
+    } = tokio::select! {
         result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result.map_err(|error| selection_error(&paths, error))?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
+    // A saved tool selection the flags replaced or the chat keeps is told on
+    // stderr, which leaves stdout to the answer or the records.
+    crate::diagnostics::print(&warnings);
     // Pi cannot record such a choice, so this case has no Pi text.
     if !ephemeral && let turn::Directory::Override(cwd_override) = turn::directory(&session) {
         eprintln!(

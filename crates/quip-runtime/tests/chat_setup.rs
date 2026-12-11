@@ -1,11 +1,14 @@
 #![cfg(feature = "client")]
 //! The requests `chat_setup` makes, against a scripted daemon: which reads
-//! it needs, and that it rereads and retries a write once after another
-//! client's change, but not twice.
+//! it needs, that it rereads and retries a write once after another
+//! client's change, but not twice, and when replacing or keeping a chat's
+//! saved tool selection warns.
 
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
-    chat_setup::{self, ChatSetup, ModelChoice, ModelRequest, PreparedSetup},
+    chat_setup::{
+        self, ChatOrigin, ChatSetup, Diagnostic, ModelChoice, ModelRequest, PreparedSetup,
+    },
 };
 use quip_types::*;
 use std::time::Duration;
@@ -101,6 +104,7 @@ fn off() -> PreparedSetup {
             thinking: Some(PiThinkingLevel::Off),
         },
         name: None,
+        tools: None,
     }
 }
 
@@ -113,6 +117,7 @@ async fn a_thinking_flag_alone_needs_no_catalog() {
                 ..ModelRequest::default()
             },
             name: None,
+            tools: None,
         };
         let (prepared, diagnostics) = chat_setup::prepare(client, &setup).await.unwrap();
         assert!(diagnostics.is_empty());
@@ -132,7 +137,13 @@ async fn a_conflicting_write_is_reread_and_retried_once() {
             Ok(ServerResult::ChatModels(state(id, 5))),
             Ok(ServerResult::ChatModels(state(id, 6))),
         ],
-        async |client| chat_setup::apply(client, id, &off(), false).await.unwrap(),
+        // A chat this process created already has the setup's tool flags.
+        async |client| {
+            let warnings = chat_setup::apply(client, id, &off(), false, ChatOrigin::Created)
+                .await
+                .unwrap();
+            assert!(warnings.is_empty());
+        },
     )
     .await;
     let writes: Vec<Revision> = seen
@@ -166,7 +177,7 @@ async fn a_second_conflict_is_reported() {
             conflict(),
         ],
         async |client| {
-            let error = chat_setup::apply(client, id, &off(), false)
+            let error = chat_setup::apply(client, id, &off(), false, ChatOrigin::Created)
                 .await
                 .unwrap_err();
             assert!(
@@ -177,4 +188,368 @@ async fn a_second_conflict_is_reported() {
     )
     .await;
     assert_eq!(seen.len(), 4);
+}
+
+fn tool_flags(tools: Option<&[&str]>, exclude: &[&str]) -> ToolFlags {
+    let strings = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect();
+    ToolFlags {
+        tools: tools.map(strings),
+        exclude: strings(exclude),
+        ..ToolFlags::default()
+    }
+}
+
+fn saved_tools(session_id: SessionId, revision: Revision, flags: ToolFlags) -> Reply {
+    Ok(ServerResult::ChatTools(ChatToolsState {
+        session_id,
+        record: ToolFlagRecord { revision, flags },
+        ancestors: Vec::new(),
+    }))
+}
+
+fn tools_receipt(revision: Revision, flags: ToolFlags) -> Reply {
+    Ok(ServerResult::Command(Box::new(CommandOutcome {
+        command_id: CommandId::new(),
+        first_event: 1,
+        last_event: 1,
+        result: CommandResult::ChatTools(ToolFlagRecord { revision, flags }),
+    })))
+}
+
+fn tools_setup(tools: Option<ToolFlags>) -> PreparedSetup {
+    PreparedSetup {
+        tools,
+        ..PreparedSetup::default()
+    }
+}
+
+/// The tool selection writes `seen` holds, as (expected revision, flags).
+fn tool_writes(seen: &[ClientAction], id: SessionId) -> Vec<(Revision, ToolFlags)> {
+    seen.iter()
+        .filter_map(|action| match action {
+            ClientAction::Execute(request) => match &request.command {
+                Command::SetChatTools {
+                    session_id,
+                    expected_revision,
+                    flags,
+                } if *session_id == id => Some((*expected_revision, flags.clone())),
+                other => panic!("unexpected command {other:?}"),
+            },
+            ClientAction::GetChatTools { session_id } => {
+                assert_eq!(*session_id, id);
+                None
+            }
+            other => panic!("unexpected request {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn tool_flags_replace_a_different_saved_selection_and_say_so() {
+    let id = SessionId::new();
+    let saved = ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    };
+    let flags = tool_flags(None, &["bash"]);
+    let mut warnings = Vec::new();
+    let seen = scripted(
+        vec![saved_tools(id, 2, saved), tools_receipt(3, flags.clone())],
+        async |client| {
+            warnings = chat_setup::apply(
+                client,
+                id,
+                &tools_setup(Some(flags.clone())),
+                false,
+                ChatOrigin::Existing,
+            )
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(tool_writes(&seen, id), [(2, flags)]);
+    assert_eq!(
+        warnings,
+        [Diagnostic::warning(
+            "Saved tool selection for this chat replaced: --no-tools \u{2192} --exclude-tools bash"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn tool_flags_set_a_chat_without_a_selection_silently_and_leave_an_equal_one() {
+    let id = SessionId::new();
+    let flags = tool_flags(Some(&["read", "grep"]), &[]);
+    let mut warnings = None;
+    let seen = scripted(
+        vec![
+            saved_tools(id, 0, ToolFlags::default()),
+            tools_receipt(1, flags.clone()),
+        ],
+        async |client| {
+            warnings = Some(
+                chat_setup::apply(
+                    client,
+                    id,
+                    &tools_setup(Some(flags.clone())),
+                    false,
+                    ChatOrigin::Existing,
+                )
+                .await
+                .unwrap(),
+            );
+        },
+    )
+    .await;
+    assert_eq!(tool_writes(&seen, id), [(0, flags.clone())]);
+    assert_eq!(warnings, Some(Vec::new()));
+
+    // The same selection again: one read, no write and no warning.
+    let seen = scripted(vec![saved_tools(id, 1, flags.clone())], async |client| {
+        let warnings = chat_setup::apply(
+            client,
+            id,
+            &tools_setup(Some(flags.clone())),
+            true,
+            ChatOrigin::Existing,
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty());
+    })
+    .await;
+    assert!(tool_writes(&seen, id).is_empty());
+}
+
+#[tokio::test]
+async fn without_tool_flags_a_saved_selection_is_kept_and_named() {
+    let id = SessionId::new();
+    let saved = tool_flags(Some(&["read"]), &["mcp__*"]);
+    let mut warnings = Vec::new();
+    let seen = scripted(vec![saved_tools(id, 4, saved)], async |client| {
+        warnings = chat_setup::apply(client, id, &tools_setup(None), true, ChatOrigin::Existing)
+            .await
+            .unwrap();
+    })
+    .await;
+    assert!(tool_writes(&seen, id).is_empty());
+    assert_eq!(
+        warnings,
+        [Diagnostic::warning(format!(
+            "This chat keeps its saved tool selection: --tools read --exclude-tools 'mcp__*'. \
+             Run quip session tools {id} --reset to clear it."
+        ))]
+    );
+
+    // A chat without a selection is read and left without a word.
+    let seen = scripted(
+        vec![saved_tools(id, 0, ToolFlags::default())],
+        async |client| {
+            let warnings =
+                chat_setup::apply(client, id, &tools_setup(None), true, ChatOrigin::Existing)
+                    .await
+                    .unwrap();
+            assert!(warnings.is_empty());
+        },
+    )
+    .await;
+    assert_eq!(seen.len(), 1);
+}
+
+/// Flags that clear a saved selection replace it like any other, so the
+/// selection the chat loses is named.
+#[tokio::test]
+async fn flags_that_select_every_tool_still_replace_a_saved_selection() {
+    let id = SessionId::new();
+    let saved = ToolFlags {
+        no_mcp: true,
+        ..ToolFlags::default()
+    };
+    let mut warnings = Vec::new();
+    let seen = scripted(
+        vec![
+            saved_tools(id, 5, saved),
+            tools_receipt(6, ToolFlags::default()),
+        ],
+        async |client| {
+            warnings = chat_setup::apply(
+                client,
+                id,
+                &tools_setup(Some(ToolFlags::default())),
+                false,
+                ChatOrigin::Existing,
+            )
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(tool_writes(&seen, id), [(5, ToolFlags::default())]);
+    assert_eq!(
+        warnings,
+        [Diagnostic::warning(
+            "Saved tool selection for this chat replaced: --no-mcp \u{2192} no tool flags"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_conflicting_tool_write_is_reread_and_retried_once_then_reported() {
+    let id = SessionId::new();
+    let flags = tool_flags(Some(&["read"]), &[]);
+    let other = ToolFlags {
+        no_tools: Some(NoTools::Builtin),
+        ..ToolFlags::default()
+    };
+    let changed = || {
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            "chat tool settings changed",
+        ))
+    };
+    let mut warnings = Vec::new();
+    let seen = scripted(
+        vec![
+            saved_tools(id, 0, ToolFlags::default()),
+            changed(),
+            saved_tools(id, 1, other.clone()),
+            tools_receipt(2, flags.clone()),
+        ],
+        async |client| {
+            warnings = chat_setup::apply(
+                client,
+                id,
+                &tools_setup(Some(flags.clone())),
+                false,
+                ChatOrigin::Existing,
+            )
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(
+        tool_writes(&seen, id),
+        [(0, flags.clone()), (1, flags.clone())]
+    );
+    // The warning names the selection the write replaced, which the reread
+    // found.
+    assert_eq!(
+        warnings,
+        [Diagnostic::warning(
+            "Saved tool selection for this chat replaced: --no-builtin-tools \u{2192} --tools read"
+        )]
+    );
+
+    let seen = scripted(
+        vec![
+            saved_tools(id, 0, ToolFlags::default()),
+            changed(),
+            saved_tools(id, 1, other),
+            changed(),
+        ],
+        async |client| {
+            let error = chat_setup::apply(
+                client,
+                id,
+                &tools_setup(Some(flags.clone())),
+                false,
+                ChatOrigin::Existing,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&error, RuntimeError::Remote(error) if error.code == ErrorCode::Conflict),
+                "{error}"
+            );
+        },
+    )
+    .await;
+    assert_eq!(seen.len(), 4);
+}
+
+/// The selection comes before the model, so a refused model change never
+/// leaves the chat with wider tools than the flags ask for; and a chat the
+/// process created with the flags is neither read nor written for them.
+#[tokio::test]
+async fn the_tool_selection_applies_before_the_model_and_not_to_a_created_chat() {
+    let id = SessionId::new();
+    let flags = tool_flags(None, &["bash"]);
+    let setup = PreparedSetup {
+        tools: Some(flags.clone()),
+        ..off()
+    };
+    let seen = scripted(
+        vec![
+            saved_tools(id, 0, ToolFlags::default()),
+            tools_receipt(1, flags.clone()),
+            Ok(ServerResult::ChatModels(state(id, 4))),
+            Ok(ServerResult::ChatModels(state(id, 5))),
+        ],
+        async |client| {
+            chat_setup::apply(client, id, &setup, false, ChatOrigin::Existing)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            &seen[..],
+            [
+                ClientAction::GetChatTools { .. },
+                ClientAction::Execute(_),
+                ClientAction::GetChatModels { .. },
+                ClientAction::SetChatModels(_),
+            ]
+        ),
+        "{seen:?}"
+    );
+
+    let seen = scripted(
+        vec![
+            Ok(ServerResult::ChatModels(state(id, 4))),
+            Ok(ServerResult::ChatModels(state(id, 5))),
+        ],
+        async |client| {
+            chat_setup::apply(client, id, &setup, false, ChatOrigin::Created)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            &seen[..],
+            [
+                ClientAction::GetChatModels { .. },
+                ClientAction::SetChatModels(_)
+            ]
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn resolving_a_setup_refuses_invalid_tool_flags_without_the_daemon() {
+    let setup = ChatSetup {
+        tools: Some(tool_flags(Some(&["read", "+grep"]), &[])),
+        ..ChatSetup::default()
+    };
+    let (prepared, diagnostics) = chat_setup::resolve(&setup, &[]);
+    assert_eq!(
+        diagnostics,
+        [Diagnostic::error(
+            "tools: tool names cannot be mixed with +name or -name entries"
+        )]
+    );
+    assert_eq!(prepared.tools, setup.tools);
+    let valid = ChatSetup {
+        tools: Some(tool_flags(Some(&["-bash"]), &["mcp__*"])),
+        ..ChatSetup::default()
+    };
+    let (prepared, diagnostics) = chat_setup::resolve(&valid, &[]);
+    assert!(diagnostics.is_empty());
+    assert_eq!(prepared.tools, valid.tools);
 }

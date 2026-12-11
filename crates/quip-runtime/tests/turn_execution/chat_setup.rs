@@ -1,7 +1,7 @@
 use super::*;
 use quip_runtime::{
     SessionCreation,
-    chat_setup::{self, ChatSetup, ModelChoice, ModelRequest},
+    chat_setup::{self, ChatOrigin, ChatSetup, Diagnostic, ModelChoice, ModelRequest},
     settings::{CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings},
 };
 
@@ -45,6 +45,7 @@ fn setup(model: Option<&str>, thinking: Option<PiThinkingLevel>, name: Option<&s
             thinking,
         },
         name: name.map(Into::into),
+        tools: None,
     }
 }
 
@@ -71,9 +72,15 @@ async fn a_prepared_setup_reaches_each_chat_once_and_names_only_the_first() {
     let first = fixture.session(&mut client).await;
     let second = fixture.session(&mut client).await;
     let before = models(&mut client, first.id).await;
-    bounded(chat_setup::apply(&mut client, first.id, &prepared, true))
-        .await
-        .unwrap();
+    bounded(chat_setup::apply(
+        &mut client,
+        first.id,
+        &prepared,
+        true,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
     let applied = models(&mut client, first.id).await;
     // The model and the clamped level are one revision.
     assert_eq!(
@@ -90,15 +97,27 @@ async fn a_prepared_setup_reaches_each_chat_once_and_names_only_the_first() {
     let renamed = session(&mut client, first.id).await;
     assert_eq!(renamed.name, "Named by flag");
     // Applying again changes nothing.
-    bounded(chat_setup::apply(&mut client, first.id, &prepared, true))
-        .await
-        .unwrap();
+    bounded(chat_setup::apply(
+        &mut client,
+        first.id,
+        &prepared,
+        true,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
     assert_eq!(models(&mut client, first.id).await, applied);
     assert_eq!(session(&mut client, first.id).await, renamed);
 
-    bounded(chat_setup::apply(&mut client, second.id, &prepared, false))
-        .await
-        .unwrap();
+    bounded(chat_setup::apply(
+        &mut client,
+        second.id,
+        &prepared,
+        false,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
     assert_eq!(
         models(&mut client, second.id).await.display.model,
         "alternate"
@@ -159,6 +178,7 @@ async fn a_new_chat_takes_its_reserved_id_and_name_in_the_creating_command() {
         SessionCreation {
             id: Some(reserved),
             name: "Reserved chat".into(),
+            tools: None,
         },
     )
     .unwrap();
@@ -192,9 +212,15 @@ async fn a_new_chat_takes_its_reserved_id_and_name_in_the_creating_command() {
     ))
     .await
     .unwrap();
-    bounded(chat_setup::apply(&mut client, chat.id, &prepared, true))
-        .await
-        .unwrap();
+    bounded(chat_setup::apply(
+        &mut client,
+        chat.id,
+        &prepared,
+        true,
+        ChatOrigin::Created,
+    ))
+    .await
+    .unwrap();
     let state = models(&mut client, chat.id).await;
     assert_eq!(
         (
@@ -207,6 +233,112 @@ async fn a_new_chat_takes_its_reserved_id_and_name_in_the_creating_command() {
         session(&mut client, chat.id).await.metadata_revision,
         chat.metadata_revision
     );
+    drop(client);
+    daemon.stop().await;
+}
+
+async fn saved_tools(client: &mut Client, session_id: SessionId) -> ToolFlagRecord {
+    let ServerResult::ChatTools(state) =
+        ask(client, ClientAction::GetChatTools { session_id }).await
+    else {
+        panic!("expected a tool selection");
+    };
+    state.record
+}
+
+/// A daemon keeps the selection a new chat was created with, replaces an
+/// existing chat's with a warning naming both, and keeps it, with a warning,
+/// for a process without tool flags.
+#[tokio::test]
+async fn tool_flags_reach_a_new_chat_at_creation_and_replace_or_keep_a_saved_one() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start_config(Some(config(endpoint))).await;
+    let only_read = ToolFlags {
+        tools: Some(vec!["read".into()]),
+        ..ToolFlags::default()
+    };
+    let action = quip_runtime::EnvironmentStore::create_session_with(
+        &fixture.paths.state,
+        &fixture.cwd,
+        false,
+        SessionCreation {
+            tools: Some(only_read.clone()),
+            ..SessionCreation::default()
+        },
+    )
+    .unwrap();
+    let CommandResult::Session(chat) = command(ask(&mut client, action).await).result else {
+        panic!("expected a session");
+    };
+    assert_eq!(
+        saved_tools(&mut client, chat.id).await,
+        ToolFlagRecord {
+            revision: 0,
+            flags: only_read.clone(),
+        }
+    );
+
+    let no_tools = ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    };
+    let replace = quip_runtime::chat_setup::PreparedSetup {
+        tools: Some(no_tools.clone()),
+        ..Default::default()
+    };
+    let warnings = bounded(chat_setup::apply(
+        &mut client,
+        chat.id,
+        &replace,
+        true,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        warnings,
+        [Diagnostic::warning(
+            "Saved tool selection for this chat replaced: --tools read \u{2192} --no-tools"
+        )]
+    );
+    assert_eq!(
+        saved_tools(&mut client, chat.id).await,
+        ToolFlagRecord {
+            revision: 1,
+            flags: no_tools.clone(),
+        }
+    );
+    // The same flags again change nothing and say nothing.
+    let again = bounded(chat_setup::apply(
+        &mut client,
+        chat.id,
+        &replace,
+        false,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
+    assert!(again.is_empty());
+    assert_eq!(saved_tools(&mut client, chat.id).await.revision, 1);
+
+    let kept = bounded(chat_setup::apply(
+        &mut client,
+        chat.id,
+        &Default::default(),
+        false,
+        ChatOrigin::Existing,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        kept,
+        [Diagnostic::warning(format!(
+            "This chat keeps its saved tool selection: --no-tools. Run quip session tools {} --reset to clear it.",
+            chat.id
+        ))]
+    );
+    assert_eq!(saved_tools(&mut client, chat.id).await.flags, no_tools);
     drop(client);
     daemon.stop().await;
 }

@@ -822,6 +822,12 @@ summary of it runs, and so does this command. Clients read the selection with
 `GetChatTools`, which a daemon without a model answers too, and change it with
 `SetChatTools`.
 
+Print mode on an existing chat reads its selection first, and when one is
+saved it writes `Warning: This chat keeps its saved tool selection: --no-tools.
+Run quip session tools CHAT_ID --reset to clear it.` to stderr, with the
+selection in flag form, before the turn starts; stdout keeps only the answer
+or the JSONL records.
+
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip
 session new --parent` refuses a deeper chat, exits 1 and prints `quip:
@@ -3424,10 +3430,12 @@ output retrieves the full final text from stored blobs when needed.
 
 Print mode prepares its turn with `quip_runtime::turn`, which the session RPC
 will share: it creates, binds or continues the chat, checks a persistent chat's
-stored directory as described below, and applies the model flags, giving
-`--name` only to the first chat a process opens, expands a prompt template and
-freezes the result with the branch revision it read, uploads large text and
-images, and reads stored text back.
+stored directory as described below, and applies the model and tool flags,
+giving `--name` only to the first chat a process opens, expands a prompt
+template and freezes the result with the branch revision it read, uploads
+large text and images, and reads stored text back. A chat it binds or
+continues that keeps a saved tool selection gets a warning on stderr before
+the turn (see [Saved tool selections](#saved-tool-selections)).
 `turn::template_candidate` names the template a leading slash command could
 expand. Print mode, like the terminal, sends a prompt that names one of the
 terminal's built-in commands, such as `/model`, as written.

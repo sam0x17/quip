@@ -1,17 +1,23 @@
 //! Applies a process's model flags and chat name to the chats it opens, as
 //! Pi applies `--provider`, `--model`, `--thinking` and `--name` to a new
-//! session.
+//! session, and its tool flags, which a chat keeps.
 //!
 //! The flags resolve once against the daemon's catalog, before any chat
 //! exists, so a bad `--model` fails without leaving an empty chat behind.
 //! Each chat then gets one chat-model change for what differs from its saved
 //! preferences: a model and a level travel together in one batch, so they
 //! apply as one revision.
+//!
+//! Tool flags are saved with the chat, so a chat keeps its selection when a
+//! later process opens it. A new chat gets them in the command that creates
+//! it. An existing chat's saved selection is replaced by any tool flag the
+//! process gives, and kept when it gives none; either way a saved selection
+//! is never replaced or kept without a warning that names it.
 
 use crate::{Client, Result, RuntimeError, model_select};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, ClientAction, Command,
-    CommandRequest, ErrorCode, PiThinkingLevel, ProtocolError, ServerResult, SessionId,
+    CommandRequest, ErrorCode, PiThinkingLevel, ProtocolError, ServerResult, SessionId, ToolFlags,
 };
 
 /// `--provider`, `--model` and `--thinking` as given.
@@ -29,6 +35,10 @@ pub struct ChatSetup {
     pub models: ModelRequest,
     /// Applied once, to the first chat, as Pi applies `--name`.
     pub name: Option<String>,
+    /// The whole tool selection the tool flags ask for, or `None` when the
+    /// process gave no tool flag, which leaves each chat's saved selection
+    /// as it is.
+    pub tools: Option<ToolFlags>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,11 +185,24 @@ fn thinking_change(
 pub struct PreparedSetup {
     pub models: ModelChoice,
     pub name: Option<String>,
+    /// As in [`ChatSetup::tools`], validated.
+    pub tools: Option<ToolFlags>,
+}
+
+/// How the chat a setup is applied to was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatOrigin {
+    /// This process created the chat, with the setup's tool flags in the
+    /// command that created it, so its selection needs no check or write.
+    Created,
+    /// The chat existed before: a resumed or continued chat, or one the
+    /// process created without the setup's tool flags.
+    Existing,
 }
 
 /// Resolves the setup, reading the daemon's catalog only when `--model`
 /// names a model. The caller reports the diagnostics and stops on an error
-/// before opening a chat.
+/// before opening a chat. Tool flags are checked here, without the daemon.
 pub async fn prepare(
     client: &mut Client,
     setup: &ChatSetup,
@@ -201,32 +224,109 @@ pub async fn prepare(
 /// `--list-models` prints, or none when [`ChatSetup::needs_catalog`] is
 /// false.
 pub fn resolve(setup: &ChatSetup, catalog: &[ChatModel]) -> (PreparedSetup, Vec<Diagnostic>) {
-    let (models, diagnostics) = setup.models.resolve(catalog);
+    let (models, mut diagnostics) = setup.models.resolve(catalog);
+    if let Some(Err(problem)) = setup.tools.as_ref().map(ToolFlags::validate) {
+        diagnostics.push(Diagnostic::error(problem));
+    }
     (
         PreparedSetup {
             models,
             name: setup.name.clone(),
+            tools: setup.tools.clone(),
         },
         diagnostics,
     )
 }
 
-/// Applies a prepared setup to one chat. `first` marks the chat the process
-/// opened first, which alone gets the name. Each write is retried once when
-/// another client changed the chat in between.
+/// Applies a prepared setup to one chat and returns the warnings to show.
+/// `first` marks the chat the process opened first, which alone gets the
+/// name. Each write is retried once when another client changed the chat in
+/// between.
+///
+/// The tool selection comes first, so the chat is never left with wider
+/// tools than the process asked for when a later step fails. An existing
+/// chat's selection is replaced by the setup's, with a warning when the
+/// chat had a different one saved, and without tool flags it is kept, with a
+/// warning when it restricts the chat.
 pub async fn apply(
     client: &mut Client,
     session_id: SessionId,
     setup: &PreparedSetup,
     first: bool,
-) -> Result<()> {
+    origin: ChatOrigin,
+) -> Result<Vec<Diagnostic>> {
+    let mut warnings = Vec::new();
+    if origin == ChatOrigin::Existing {
+        warnings.extend(apply_tools(client, session_id, setup.tools.as_ref()).await?);
+    }
     if setup.models != ModelChoice::default() {
         apply_models(client, session_id, &setup.models).await?;
     }
     if first && let Some(name) = &setup.name {
         rename(client, session_id, name).await?;
     }
-    Ok(())
+    Ok(warnings)
+}
+
+/// Gives an existing chat the selection `tools` asks for, or keeps its own
+/// without tool flags, and returns the warning that change or that saved
+/// selection calls for.
+async fn apply_tools(
+    client: &mut Client,
+    session_id: SessionId,
+    tools: Option<&ToolFlags>,
+) -> Result<Option<Diagnostic>> {
+    let mut retried = false;
+    loop {
+        let record = match client
+            .request(ClientAction::GetChatTools { session_id })
+            .await?
+        {
+            ServerResult::ChatTools(state) if state.session_id == session_id => state.record,
+            _ => return Err(unexpected("tool selection")),
+        };
+        let saved = &record.flags;
+        let Some(flags) = tools else {
+            return Ok((!saved.is_default()).then(|| kept_tools_warning(session_id, saved)));
+        };
+        if saved == flags {
+            return Ok(None);
+        }
+        let command = CommandRequest::new(Command::SetChatTools {
+            session_id,
+            expected_revision: record.revision,
+            flags: flags.clone(),
+        });
+        match client
+            .request(ClientAction::Execute(Box::new(command)))
+            .await
+        {
+            Err(error) if !retried && conflict(&error) => retried = true,
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Ok((!saved.is_default()).then(|| replaced_tools_warning(saved, flags)));
+            }
+        }
+    }
+}
+
+/// The warning for an existing chat whose different saved selection the
+/// tool flags replaced.
+pub fn replaced_tools_warning(saved: &ToolFlags, flags: &ToolFlags) -> Diagnostic {
+    Diagnostic::warning(format!(
+        "Saved tool selection for this chat replaced: {} \u{2192} {}",
+        saved.describe(),
+        flags.describe()
+    ))
+}
+
+/// The warning for an existing chat opened without tool flags that keeps a
+/// selection restricting it.
+pub fn kept_tools_warning(session_id: SessionId, saved: &ToolFlags) -> Diagnostic {
+    Diagnostic::warning(format!(
+        "This chat keeps its saved tool selection: {}. Run quip session tools {session_id} --reset to clear it.",
+        saved.describe()
+    ))
 }
 
 async fn apply_models(

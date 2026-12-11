@@ -147,6 +147,7 @@ fn model_flags_apply_to_the_selected_chat_as_one_revision_before_its_turn() {
         serve_catalog(&fixture.listener);
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         expect_change(
             &fixture,
             &mut stream,
@@ -184,6 +185,7 @@ fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
         // The first request is the chat binding, not a catalog read.
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         expect_change(
             &fixture,
             &mut stream,

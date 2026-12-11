@@ -114,6 +114,34 @@ impl Fixture {
         );
     }
 
+    /// Answers the read of the chat's tool selection, which print mode makes
+    /// for an existing chat, with no saved selection.
+    fn tools(&self, stream: &mut BufReader<UnixStream>) {
+        self.saved_tools(stream, ToolFlags::default());
+    }
+
+    /// Answers the read of the chat's tool selection with `flags` saved.
+    fn saved_tools(&self, stream: &mut BufReader<UnixStream>, flags: ToolFlags) {
+        let request = read(stream);
+        assert!(
+            matches!(request.action, ClientAction::GetChatTools { session_id } if session_id == self.session.id),
+            "{:?}",
+            request.action
+        );
+        reply(
+            stream,
+            &request,
+            ServerResult::ChatTools(ChatToolsState {
+                session_id: self.session.id,
+                record: ToolFlagRecord {
+                    revision: u64::from(!flags.is_default()),
+                    flags,
+                },
+                ancestors: Vec::new(),
+            }),
+        );
+    }
+
     fn prepare(
         &self,
         mut stream: BufReader<UnixStream>,
@@ -123,6 +151,7 @@ impl Fixture {
         if get_session {
             self.bind(&mut stream);
         }
+        self.tools(&mut stream);
         self.branch(&mut stream);
         self.turn(stream, expected)
     }
@@ -824,6 +853,7 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
     let server = std::thread::spawn(move || {
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         fixture.branch(&mut stream);
         let request = read(&mut stream);
         let ClientAction::StoreTextBlob { base64 } = &request.action else {
@@ -1183,6 +1213,9 @@ mod ephemeral;
 #[path = "print/model_flags.rs"]
 mod model_flags;
 
+#[path = "print/tool_flags.rs"]
+mod tool_flags;
+
 #[path = "support/pty.rs"]
 mod pty;
 
@@ -1214,6 +1247,10 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
             let server = std::thread::spawn(move || {
                 let mut stream = accept(&fixture.listener);
                 fixture.bind(&mut stream);
+                // `quip session prompt` applies no chat flags.
+                if print {
+                    fixture.tools(&mut stream);
+                }
                 fixture.branch(&mut stream);
                 if query {
                     let request = read(&mut stream);
@@ -1291,6 +1328,7 @@ fn positional_files_and_piped_data_survive_template_expansion() {
     let server = std::thread::spawn(move || {
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         fixture.branch(&mut stream);
         let request = read(&mut stream);
         assert!(matches!(
@@ -1563,6 +1601,7 @@ fn print_mode_clears_a_stale_override_and_runs_in_the_stored_directory() {
                     }
                 }
             }
+            fixture.tools(&mut stream);
             fixture.branch(&mut stream);
             let (mut stream, run, request) =
                 fixture.turn(stream, Message::text(Role::User, "test input"));

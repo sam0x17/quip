@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::InlineEnvironment;
 use quip_types::{
     BranchId, ClientAction, Command, CommandRequest, EnvironmentId, EnvironmentProblem, SessionId,
+    ToolFlags,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -158,6 +159,10 @@ pub struct SessionCreation {
     pub id: Option<SessionId>,
     /// Applied in the same command that creates the chat. Empty for none.
     pub name: String,
+    /// The tool selection the chat is created with, saved in the same
+    /// command, so the chat never exists with wider tools. `None`, or
+    /// default flags, for none.
+    pub tools: Option<ToolFlags>,
 }
 
 impl EnvironmentStore {
@@ -180,9 +185,9 @@ impl EnvironmentStore {
         Self::create_session_with(state, cwd, ephemeral, SessionCreation::default())
     }
 
-    /// [`EnvironmentStore::create_session`] with a reserved ID or a name. The
-    /// request is idempotent by its command ID, which the caller resends on a
-    /// retry.
+    /// [`EnvironmentStore::create_session`] with a reserved ID, a name or a
+    /// tool selection. The request is idempotent by its command ID, which the
+    /// caller resends on a retry.
     pub fn create_session_with(
         state: &Path,
         cwd: &Path,
@@ -206,7 +211,9 @@ impl EnvironmentStore {
             cwd,
             name: creation.name,
             environment,
-            tools: None,
+            // Default flags save nothing, so the request keeps the shape and
+            // hash of one without them.
+            tools: creation.tools.filter(|tools| !tools.is_default()),
         }));
         if ephemeral {
             Ok(ClientAction::OpenEphemeral {

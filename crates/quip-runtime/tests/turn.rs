@@ -2,13 +2,14 @@
 //! The requests the shared turn preparation makes, against a scripted
 //! daemon: which slash commands it expands as templates, what it freezes in
 //! the turn, how it finds the chat to continue, how it checks the chat's
-//! stored directory, and how it reads a text blob.
+//! stored directory, how it gives a chat the tool flags, and how it reads a
+//! text blob.
 
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
-    chat_setup::{ModelChoice, PreparedSetup},
+    chat_setup::{Diagnostic, ModelChoice, PreparedSetup},
     prompt::UserPrompt,
-    turn::{self, SessionSelection},
+    turn::{self, SelectedSession, SessionSelection},
 };
 use quip_types::*;
 use std::{path::Path, time::Duration};
@@ -100,6 +101,31 @@ fn begun(command: &CommandRequest) -> (Revision, &Message) {
         panic!("expected a BeginTurn, got {command:?}");
     };
     (*expected_revision, message)
+}
+
+/// The reply to the read of a chat's tool selection, for a chat that saved
+/// none.
+fn no_tools(chat: &Session) -> Reply {
+    tools(chat, ToolFlags::default())
+}
+
+fn tools(chat: &Session, flags: ToolFlags) -> Reply {
+    Ok(ServerResult::ChatTools(ChatToolsState {
+        session_id: chat.id,
+        record: ToolFlagRecord {
+            revision: u64::from(!flags.is_default()),
+            flags,
+        },
+        ancestors: Vec::new(),
+    }))
+}
+
+fn selected(session: Session, ephemeral: bool) -> SelectedSession {
+    SelectedSession {
+        session,
+        ephemeral,
+        warnings: Vec::new(),
+    }
 }
 
 fn only_text(message: &Message) -> &str {
@@ -224,6 +250,7 @@ async fn continue_pages_to_the_newest_root_chat_in_the_directory() {
     let replies = vec![
         Ok(ServerResult::Sessions(vec![deleted, child, other.clone()])),
         Ok(ServerResult::Sessions(vec![wanted.clone()])),
+        no_tools(&wanted),
     ];
     let mut found = None;
     let seen = scripted(replies, async |client| {
@@ -243,13 +270,14 @@ async fn continue_pages_to_the_newest_root_chat_in_the_directory() {
         );
     })
     .await;
-    assert_eq!(found, Some((wanted, false)));
+    assert_eq!(found, Some(selected(wanted.clone(), false)));
     assert!(matches!(
         &seen[..],
         [
             ClientAction::ListSessionPage { before: None, limit: 128 },
             ClientAction::ListSessionPage { before: Some(cursor), limit: 128 },
-        ] if cursor.id == other.id && cursor.updated_at == other.updated_at
+            ClientAction::GetChatTools { session_id },
+        ] if cursor.id == other.id && cursor.updated_at == other.updated_at && *session_id == wanted.id
     ));
 }
 
@@ -308,15 +336,16 @@ async fn only_the_first_chat_a_process_opens_takes_the_flags_name() {
             )
             .await
             .unwrap();
-            assert_eq!(selected, (chat.clone(), false));
+            assert_eq!(selected, self::selected(chat.clone(), false));
         }
     };
 
     // A chat the process switches to later keeps its own name.
-    let seen = scripted(vec![bound()], select(false)).await;
+    let seen = scripted(vec![bound(), no_tools(&chat)], select(false)).await;
     assert!(matches!(
         &seen[..],
-        [ClientAction::BindSession { session_id }] if *session_id == chat.id
+        [ClientAction::BindSession { session_id }, ClientAction::GetChatTools { .. }]
+            if *session_id == chat.id
     ));
 
     let mut renamed = chat.clone();
@@ -324,6 +353,7 @@ async fn only_the_first_chat_a_process_opens_takes_the_flags_name() {
     renamed.metadata_revision = 2;
     let replies = vec![
         bound(),
+        no_tools(&chat),
         Ok(ServerResult::Session(chat.clone())),
         Ok(ServerResult::Command(Box::new(CommandOutcome {
             command_id: CommandId::new(),
@@ -335,11 +365,12 @@ async fn only_the_first_chat_a_process_opens_takes_the_flags_name() {
     let seen = scripted(replies, select(true)).await;
     let [
         ClientAction::BindSession { .. },
+        ClientAction::GetChatTools { .. },
         ClientAction::GetSession { session_id },
         ClientAction::Execute(rename),
     ] = &seen[..]
     else {
-        panic!("expected a bind, a read and a rename, got {seen:?}");
+        panic!("expected a bind, two reads and a rename, got {seen:?}");
     };
     assert_eq!(*session_id, chat.id);
     assert!(matches!(
@@ -358,6 +389,10 @@ async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
             thinking: Some(PiThinkingLevel::High),
         },
         name: Some("Foo".into()),
+        tools: Some(ToolFlags {
+            no_tools: Some(NoTools::All),
+            ..ToolFlags::default()
+        }),
     };
     let refused = Err(ProtocolError {
         code: ErrorCode::NotFound,
@@ -460,10 +495,13 @@ async fn a_chat_whose_stored_directory_is_missing_is_refused_before_the_flags() 
     );
     for (chat, ephemeral) in [(continued, false), (missing, true)] {
         let seen = scripted(
-            vec![Ok(ServerResult::BoundSession {
-                session: chat.clone(),
-                ephemeral,
-            })],
+            vec![
+                Ok(ServerResult::BoundSession {
+                    session: chat.clone(),
+                    ephemeral,
+                }),
+                no_tools(&chat),
+            ],
             async |client| {
                 let selected = turn::select_session(
                     client,
@@ -474,11 +512,11 @@ async fn a_chat_whose_stored_directory_is_missing_is_refused_before_the_flags() 
                 )
                 .await
                 .unwrap();
-                assert_eq!(selected, (chat.clone(), ephemeral));
+                assert_eq!(selected, self::selected(chat.clone(), ephemeral));
             },
         )
         .await;
-        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen.len(), 2, "{seen:?}");
     }
 }
 
@@ -521,6 +559,7 @@ async fn an_override_the_stored_directory_no_longer_needs_is_cleared_first() {
             descendants: Vec::new(),
             live_run: false,
         }),
+        no_tools(&cleared),
         Ok(ServerResult::Session(cleared.clone())),
         receipt(CommandResult::Session(renamed)),
     ];
@@ -538,17 +577,18 @@ async fn an_override_the_stored_directory_no_longer_needs_is_cleared_first() {
         )
         .await
         .unwrap();
-        assert_eq!(selected, (cleared.clone(), false));
+        assert_eq!(selected, self::selected(cleared.clone(), false));
     })
     .await;
     let [
         ClientAction::BindSession { .. },
         ClientAction::SessionEnvironment(clear),
+        ClientAction::GetChatTools { .. },
         ClientAction::GetSession { .. },
         ClientAction::Execute(rename),
     ] = &seen[..]
     else {
-        panic!("expected a bind, a clear, a read and a rename, got {seen:?}");
+        panic!("expected a bind, a clear, two reads and a rename, got {seen:?}");
     };
     assert_eq!(
         clear.command,
@@ -563,6 +603,95 @@ async fn an_override_the_stored_directory_no_longer_needs_is_cleared_first() {
         &rename.command,
         Command::RenameSession { expected_revision: 2, name, .. } if name == "Foo"
     ));
+}
+
+/// A new chat is created with the flags' tool selection, in the one command
+/// that creates it, so it never runs without it and needs no read or write
+/// for it.
+#[tokio::test]
+async fn a_new_chat_is_created_with_the_tool_flags() {
+    let here = tempfile::tempdir().unwrap();
+    let flags = ToolFlags {
+        tools: Some(vec!["read".into()]),
+        ..ToolFlags::default()
+    };
+    let setup = PreparedSetup {
+        tools: Some(flags.clone()),
+        ..PreparedSetup::default()
+    };
+    let created = session(here.path(), 1);
+    let replies = vec![Ok(ServerResult::Command(Box::new(CommandOutcome {
+        command_id: CommandId::new(),
+        first_event: 1,
+        last_event: 1,
+        result: CommandResult::Session(created.clone()),
+    })))];
+    let seen = scripted(replies, async |client| {
+        let paths = RuntimePaths::new(here.path(), here.path().join("config")).unwrap();
+        let chosen = turn::select_session(
+            client,
+            &paths,
+            SessionSelection::New {
+                cwd: here.path().to_owned(),
+                ephemeral: true,
+            },
+            &setup,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen, selected(created.clone(), true));
+    })
+    .await;
+    let [ClientAction::OpenEphemeral { request, .. }] = &seen[..] else {
+        panic!("expected only the creation, got {seen:?}");
+    };
+    assert!(
+        matches!(&request.command, Command::CreateSession { tools: Some(tools), .. } if *tools == flags),
+        "{:?}",
+        request.command
+    );
+}
+
+/// An existing chat opened without tool flags keeps its saved selection,
+/// and the selection comes back as a warning for the client to show.
+#[tokio::test]
+async fn an_existing_chat_keeps_its_saved_selection_with_a_warning() {
+    let chat = session(Path::new("/"), 1);
+    let saved = ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    };
+    let replies = vec![
+        Ok(ServerResult::BoundSession {
+            session: chat.clone(),
+            ephemeral: false,
+        }),
+        tools(&chat, saved),
+    ];
+    let mut chosen = None;
+    scripted(replies, async |client| {
+        let paths = RuntimePaths::new(Path::new("/tmp"), Path::new("/tmp/config")).unwrap();
+        chosen = Some(
+            turn::select_session(
+                client,
+                &paths,
+                SessionSelection::Existing(chat.id),
+                &PreparedSetup::default(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+    })
+    .await;
+    assert_eq!(
+        chosen.unwrap().warnings,
+        [Diagnostic::warning(format!(
+            "This chat keeps its saved tool selection: --no-tools. Run quip session tools {} --reset to clear it.",
+            chat.id
+        ))]
+    );
 }
 
 fn blob(text: &str) -> BlobRef {
