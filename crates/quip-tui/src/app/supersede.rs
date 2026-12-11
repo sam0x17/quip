@@ -1,7 +1,7 @@
 //! What Enter does with a prompt in a chat that has an unfinished turn: it
 //! steers the turn while it works, and once the user paused the turn or a
-//! restart interrupted it, it starts a new turn in its place, as a turn
-//! starts after an abort.
+//! restart or an internal error interrupted it, it starts a new turn in its
+//! place, as a turn starts after an abort.
 
 use super::App;
 use crate::network::Action;
@@ -18,9 +18,11 @@ pub(super) const PAUSING: &str = "The turn is still pausing. Your draft is prese
 impl App {
     /// The action that sends `text` to the chat shown as a prompt: input
     /// queued for the turn working there, a new turn in place of the one
-    /// the user paused or a restart interrupted, or a new turn. A goal's
-    /// turn, a sub-agent's and a blocked one are continued instead, so the
-    /// error is the status that says why the prompt stays in the editor.
+    /// the user paused or a restart or an internal error interrupted, or a
+    /// new turn, which in a sub-agent's chat the worker sends as guidance
+    /// mail. A goal's turn and a blocked one, such as a turn whose model
+    /// request failed, are continued instead, so the error is the status
+    /// that says why the prompt stays in the editor.
     pub(super) fn prompt_action(
         &self,
         session: Session,

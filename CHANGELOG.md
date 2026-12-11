@@ -129,12 +129,14 @@ journal format or the library APIs.
   committed, never run with the daemon's own environment. The message names
   the fix, and a typed detail lets clients act on it. A goal refused this way
   waits, and runs again once a refresh or directory override fixes its chat.
-- Enter in a chat whose turn you paused, or a restart interrupted, starts a
-  new turn in its place instead of asking for `/run-resume`. The old turn
-  ends cancelled with the reason `interrupted by the user; superseded by a new
-  turn` and keeps what it wrote; tool calls it never ran get a `Not run`
-  result, and queued input goes to the new turn. Goal, sub-agent and blocked
-  turns, and turns with a tool call still settling, keep `/run-resume`.
+- Enter in a chat whose turn you paused, or a restart or an internal error
+  interrupted, starts a new turn in its place instead of asking for
+  `/run-resume`. The old turn ends cancelled with the reason `interrupted by
+  the user; superseded by a new turn` and keeps what it wrote; tool calls it
+  never ran get a `Not run` result, and queued input goes to the new turn.
+  Goal turns, blocked ones such as a turn whose model request failed, and
+  turns with a tool call still settling or of unknown outcome keep
+  `/run-resume`; in a sub-agent's chat, Enter still sends guidance mail.
   [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 - A sub-agent whose directory or environment snapshot cannot be used pauses
   instead of failing, and its parent gets one message with the fix. It

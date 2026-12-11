@@ -3419,11 +3419,12 @@ An ephemeral chat keeps it in memory for the lifetime of the chat.
 Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
 
-Enter in a chat whose turn the user paused, or a restart interrupted, starts a
-new turn in place of that one, as a turn starts after an abort. The old turn
-ends Cancelled with the reason
+Enter in a chat whose turn the user paused, or a restart or an internal error
+interrupted, starts a new turn in place of that one, as a turn starts after an
+abort. The old turn ends Cancelled with the reason
 `interrupted by the user; superseded by a new turn`, in the same transaction
-that adds the new prompt, and what it committed stays in the transcript. A
+that adds the new prompt, and what it committed stays in the transcript. Its
+interrupted response stays there too, but is not sent to the model again. A
 tool call it never ran gets the error result
 `Not run: the turn was stopped before this call ran.`, and a call that
 finished without its result gets the one recorded for it, so the next model
@@ -3436,14 +3437,18 @@ status. Enter while the pause is still being requested keeps the draft, with
 `The turn is still pausing. Your draft is preserved.` as the status.
 
 `/run-resume` continues the stopped turn instead, and it is the only way on
-for the turns Enter does not replace: a goal's, a sub-agent's, a blocked one,
-one on another branch, one with a tool call that has not settled, and one
-answering agent mail. Enter there keeps the draft with
+for the turns Enter does not replace: a goal's, a blocked one, such as a turn
+whose model request failed, one on another branch, one answering agent mail,
+and one with a tool call that has not settled. A command stopped while it ran
+is such a call, and its outcome stays unknown until `/reconcile`. Enter in
+those turns keeps the draft with
 `Use /run-resume to continue the unfinished turn. Your draft is preserved.`,
 as it does when the daemon refuses the new turn because the chat changed
-since the client read it. `BeginTurn.supersede` names the lease of the turn to
-replace; any other client can send it, and a retry with the same command ID
-returns the first receipt.
+since the client read it, for example because another client resumed the
+turn. In a sub-agent's chat, Enter sends the prompt to the agent as guidance
+mail, whatever its turn's state. `BeginTurn.supersede` names the lease of the
+turn to replace; any other client can send it, and a retry with the same
+command ID returns the first receipt.
 
 `/debug` writes Pi's diagnostic log to `logs/quip-debug.log` in the state
 directory, replacing the previous one, and adds a notice with its path. Pi
