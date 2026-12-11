@@ -2447,7 +2447,9 @@ audit = "records"             # records | debug-log
   per config dir and puts it on `ProviderTransport.plan_usage` (the
   five-hour window, then the most used weekly one), which `/login` and the
   `/model` detail line show; the footer keeps its fixed fields. An
-  `allowed_warning` streams one notice per window and reset time. A
+  `allowed_warning` streams one notice per window and reset time, from the
+  first step whose events reach a user: a summary or compaction step
+  (`report_notices` off) keeps the usage and leaves the warning. A
   `rejected` event fails the step `QuotaExhausted` with `resets_at`.
 - **Notice.** The first route per config dir, kind and notice version
   carries the one-time notice (`claude.session_notice`), as does a route

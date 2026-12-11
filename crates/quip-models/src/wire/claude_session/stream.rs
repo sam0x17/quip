@@ -195,6 +195,9 @@ pub struct ClaudeSessionStream {
     audit: Option<StepAudit>,
     /// Hears the step's rate-limit events and a signed-out failure.
     observer: Option<Arc<dyn StepObserver>>,
+    /// Whether the step's events reach a user, so a rate-limit warning may
+    /// be shown.
+    notify: bool,
 }
 
 impl fmt::Debug for ClaudeSessionStream {
@@ -261,6 +264,7 @@ impl ClaudeSessionStream {
             model: String::new(),
             audit: None,
             observer: None,
+            notify: true,
         }
     }
 
@@ -278,9 +282,15 @@ impl ClaudeSessionStream {
         self
     }
 
-    /// Who hears the step's rate-limit events and a signed-out failure.
-    pub(crate) fn with_observer(mut self, observer: Option<Arc<dyn StepObserver>>) -> Self {
+    /// Who hears the step's rate-limit events and a signed-out failure;
+    /// `notify` when the step's events reach a user.
+    pub(crate) fn with_observer(
+        mut self,
+        observer: Option<Arc<dyn StepObserver>>,
+        notify: bool,
+    ) -> Self {
         self.observer = observer;
+        self.notify = notify;
         self
     }
 
@@ -457,7 +467,7 @@ impl ClaudeSessionStream {
                 if let Some(notice) = self
                     .observer
                     .as_ref()
-                    .and_then(|observer| observer.rate_limit(&info))
+                    .and_then(|observer| observer.rate_limit(&info, self.notify))
                 {
                     self.events.push_back(ModelEvent::Notice(notice));
                 }

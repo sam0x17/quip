@@ -145,7 +145,11 @@ pub struct ClaudeSessionSettings {
 pub trait StepObserver: Send + Sync {
     /// A `rate_limit_event`, labels only. Returns the notice the step shows
     /// for it, if any: the observer decides how often one is shown.
-    fn rate_limit(&self, info: &RateLimitInfo) -> Option<String>;
+    /// `notify` is false for a step whose events reach no one, a summary or
+    /// a compaction ([`ClaudeSessionSettings::report_notices`] off): the
+    /// observer keeps the usage and leaves the warning for a step that
+    /// shows it.
+    fn rate_limit(&self, info: &RateLimitInfo, notify: bool) -> Option<String>;
     /// The step failed as `Authentication`: Claude Code isn't signed in for
     /// the profile's config dir, or its login was refused.
     fn signed_out(&self);
@@ -502,7 +506,7 @@ impl ClaudeSessionProvider {
         )
         .with_audit(&settings.model, Some(audit))
         .with_notices(notices)
-        .with_observer(settings.observer.clone()))
+        .with_observer(settings.observer.clone(), settings.report_notices))
     }
 
     /// What the step should send (CT §12.1).

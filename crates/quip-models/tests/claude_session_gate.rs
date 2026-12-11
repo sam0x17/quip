@@ -17,7 +17,7 @@ use quip_external_config::{
 };
 use quip_models::{
     AssistantPart, CompletionRequest, ErrorKind, ImageSource, ModelError, ModelEvent,
-    RequestMessage, ToolCall, TransientCause, UserContent,
+    ModelProvider, RequestMessage, ToolCall, TransientCause, UserContent,
     external::http::EndpointKey,
     wire::{
         anthropic::model::ModelTraits,
@@ -978,25 +978,28 @@ async fn claude_codes_failures_map_to_their_rows() {
 
 /// A route's observer hears each `rate_limit_event` and a signed-out step
 /// (CT §3.1, §11.3): the notice it returns for a warning streams as the
-/// step's notice, a rejection still fails as `QuotaExhausted` with its
-/// reset, and a refused login tells it to ask `claude auth status` again.
+/// step's notice, a step whose events reach no one tells it so, a
+/// rejection still fails as `QuotaExhausted` with its reset, and a refused
+/// login tells it to ask `claude auth status` again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_observer_hears_rate_limits_and_a_signed_out_step() {
-    /// A heard event's status, window and reset.
-    type Heard = (Option<String>, Option<String>, Option<u64>);
+    /// A heard event's status, window and reset, and whether the step
+    /// shows a notice.
+    type Heard = (Option<String>, Option<String>, Option<u64>, bool);
     #[derive(Default)]
     struct Recorder {
         limits: std::sync::Mutex<Vec<Heard>>,
         signed_out: std::sync::atomic::AtomicUsize,
     }
     impl StepObserver for Recorder {
-        fn rate_limit(&self, info: &RateLimitInfo) -> Option<String> {
+        fn rate_limit(&self, info: &RateLimitInfo, notify: bool) -> Option<String> {
             self.limits.lock().unwrap().push((
                 info.status.clone(),
                 info.window.clone(),
                 info.resets_at_ms,
+                notify,
             ));
-            (info.status.as_deref() == Some("allowed_warning"))
+            (notify && info.status.as_deref() == Some("allowed_warning"))
                 .then(|| "Claude usage is high.".to_owned())
         }
         fn signed_out(&self) {
@@ -1008,19 +1011,42 @@ async fn the_observer_hears_rate_limits_and_a_signed_out_step() {
     let recorder = Arc::new(Recorder::default());
     let observed = |scenario: &str| {
         let observer: Arc<dyn StepObserver> = recorder.clone();
-        rig.provider_with(scenario, |settings| settings.observer = Some(observer))
+        rig.provider_with(scenario, |settings| {
+            settings.observer = Some(observer);
+            settings.report_notices = true;
+        })
     };
+    let notice = |step: &Step| {
+        step.events.iter().any(
+            |event| matches!(event, ModelEvent::Notice(text) if text == "Claude usage is high."),
+        )
+    };
+
+    // A summary's step, as `ModelProvider::without_notices` makes it, hears
+    // the warning without showing it.
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let quiet = ModelProvider::from(observed("rate_limit_warning")).without_notices();
+    let ModelProvider::ClaudeSession(quiet) = quiet else {
+        panic!("expected a claude-session provider");
+    };
+    let step = run(&quiet).await;
+    assert!(step.result.is_ok());
+    assert!(!notice(&step), "{:?}", step.events);
+    let heard = std::mem::take(&mut *recorder.limits.lock().unwrap());
+    assert_eq!(
+        heard,
+        [(
+            Some("allowed_warning".to_owned()),
+            Some("five_hour".to_owned()),
+            Some(1_797_012_000_000),
+            false
+        )]
+    );
 
     rig.fake.push(anthropic::text(MODEL, "Nine."));
     let step = run(&observed("rate_limit_warning")).await;
     assert!(step.result.is_ok());
-    assert!(
-        step.events.iter().any(
-            |event| matches!(event, ModelEvent::Notice(text) if text == "Claude usage is high.")
-        ),
-        "{:?}",
-        step.events
-    );
+    assert!(notice(&step), "{:?}", step.events);
 
     rig.fake
         .push(anthropic::error(429, "rate_limit_error", "slow down"));
@@ -1036,12 +1062,14 @@ async fn the_observer_hears_rate_limits_and_a_signed_out_step() {
             (
                 Some("allowed_warning".to_owned()),
                 Some("five_hour".to_owned()),
-                Some(1_797_012_000_000)
+                Some(1_797_012_000_000),
+                true
             ),
             (
                 Some("rejected".to_owned()),
                 Some("five_hour".to_owned()),
-                Some(1_797_012_000_000)
+                Some(1_797_012_000_000),
+                true
             ),
         ]
     );

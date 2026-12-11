@@ -284,8 +284,9 @@ struct DirUsage {
 
 impl UsageMemory {
     /// Keeps `info`'s utilization; `true` when it is a warning not yet
-    /// shown for its window and reset.
-    fn record(&self, config_dir: &Path, info: &RateLimitInfo) -> bool {
+    /// shown for its window and reset and `notify` says the step shows it,
+    /// which marks it shown.
+    fn record(&self, config_dir: &Path, info: &RateLimitInfo, notify: bool) -> bool {
         let mut dirs = lock(&self.dirs);
         if dirs.len() >= MAX_DIRS && !dirs.contains_key(config_dir) {
             dirs.clear();
@@ -295,7 +296,7 @@ impl UsageMemory {
         if let Some(percent) = info.utilization {
             usage.windows.insert(window.clone(), percent);
         }
-        info.warning() && usage.warned.insert((window, info.resets_at_ms))
+        notify && info.warning() && usage.warned.insert((window, info.resets_at_ms))
     }
 
     /// The short window's and the most-used weekly window's utilization.
@@ -326,8 +327,8 @@ struct Observer {
 }
 
 impl StepObserver for Observer {
-    fn rate_limit(&self, info: &RateLimitInfo) -> Option<String> {
-        if !self.usage.record(&self.config_dir, info) {
+    fn rate_limit(&self, info: &RateLimitInfo, notify: bool) -> Option<String> {
+        if !self.usage.record(&self.config_dir, info, notify) {
             return None;
         }
         let now = std::time::SystemTime::now()
@@ -1067,7 +1068,7 @@ mod tests {
     /// Rate-limit events (CT §11.3): each window's utilization reaches the
     /// status as the plan's usage, the five-hour window first and the
     /// most-used weekly one second, and a warning is shown once per window
-    /// and reset.
+    /// and reset, by the first step whose events reach a user.
     #[test]
     fn rate_limit_events_reach_the_status_and_warn_once_per_window() {
         let rig = Rig::new();
@@ -1082,26 +1083,32 @@ mod tests {
         };
         assert_eq!(resolution.status().transport.unwrap().plan_usage, None);
         assert_eq!(
-            observer.rate_limit(&info("allowed", "five_hour", 62, 1)),
+            observer.rate_limit(&info("allowed", "five_hour", 62, 1), true),
+            None
+        );
+        // A summary or compaction step, whose events reach no one, keeps the
+        // usage but leaves the warning for a step that shows it.
+        assert_eq!(
+            observer.rate_limit(&info("allowed_warning", "seven_day", 80, 2), false),
             None
         );
         let warning = observer
-            .rate_limit(&info("allowed_warning", "seven_day", 81, 2))
+            .rate_limit(&info("allowed_warning", "seven_day", 81, 2), true)
             .unwrap();
         assert!(
             warning.starts_with("Claude usage is at 81% of your weekly limit"),
             "{warning}"
         );
         assert_eq!(
-            observer.rate_limit(&info("allowed_warning", "seven_day", 85, 2)),
+            observer.rate_limit(&info("allowed_warning", "seven_day", 85, 2), true),
             None
         );
         assert!(
             observer
-                .rate_limit(&info("allowed_warning", "seven_day", 90, 3))
+                .rate_limit(&info("allowed_warning", "seven_day", 90, 3), true)
                 .is_some()
         );
-        observer.rate_limit(&info("allowed", "seven_day_opus", 40, 4));
+        observer.rate_limit(&info("allowed", "seven_day_opus", 40, 4), false);
         let transport = resolution.status().transport.unwrap();
         assert_eq!(transport.kind, "subscription");
         assert_eq!(transport.login, "Claude subscription");
@@ -1114,7 +1121,7 @@ mod tests {
         );
         // Another config dir's usage is its own.
         let other = rig.providers.sessions.observer(&rig.path("other-config"));
-        other.rate_limit(&info("allowed", "five_hour", 10, 1));
+        other.rate_limit(&info("allowed", "five_hour", 10, 1), true);
         assert_eq!(
             resolution
                 .status()
