@@ -364,9 +364,11 @@ mod tests {
 
     #[test]
     fn a_run_recorded_seconds_after_its_first_child_still_holds_it() {
-        // The hosted macOS turn that failed: its first `load_context` ended
-        // 169 ms into the run and the run 9.87 s in, while the trace clock
-        // of the time gained about 165 µs a second on `Instant`.
+        // The hosted macOS turn that failed: its first `load_context` took
+        // 169,152 µs and the run 9,870,693 µs, while the trace clock of the
+        // time gained about 500 µs a second on `Instant`, the slope of its
+        // `generate` spans' displacement against their lengths. At that rate
+        // the child began 3,251 µs into the run.
         let start = Instant::now();
         let span = |kind, seq, parent, from: u64, to: u64| perf::Span {
             kind,
@@ -382,7 +384,7 @@ mod tests {
             first_event: None,
         };
         let run = span(perf::Kind::Run, 1, None, 0, 9_870_693);
-        let load = span(perf::Kind::LoadContext, 2, Some(1), 20, 169_172);
+        let load = span(perf::Kind::LoadContext, 2, Some(1), 3_251, 172_403);
         let placed = |span: &perf::Span, anchor: Anchor| match span_record(span, anchor) {
             Record::Span(record) => (record.t_us, record.t_us + record.dur_us),
             other => panic!("not a span: {other:?}"),
@@ -391,14 +393,14 @@ mod tests {
             let elapsed = micros(instant - start);
             Anchor {
                 instant,
-                t_us: 1_000_000 + elapsed + elapsed * 165 / 1_000_000,
+                t_us: 1_000_000 + elapsed + elapsed * 500 / 1_000_000,
             }
         };
         // Placed from a reading of that clock as each span ended, the run
-        // began 1.6 ms after its child.
+        // began 1,598 µs after its child, as in the runner's trace.
         let (run_from, _) = placed(&run, drifting(run.end));
         let (load_from, _) = placed(&load, drifting(load.end));
-        assert_eq!(run_from - load_from, 1_581);
+        assert_eq!(run_from - load_from, 1_598);
         // From one anchor, on any clock, the run holds its child.
         for anchor in [drifting(start), Anchor::now()] {
             let (run_from, run_to) = placed(&run, anchor);
@@ -410,7 +412,7 @@ mod tests {
         }
         let (run_from, _) = placed(&run, drifting(start));
         let (load_from, _) = placed(&load, drifting(start));
-        assert_eq!(load_from - run_from, 20);
+        assert_eq!(load_from - run_from, 3_251);
     }
 
     #[test]

@@ -109,9 +109,9 @@ pub fn mark(name: &'static str) {
 ///
 /// macOS's `CLOCK_MONOTONIC` is another clock: the calendar clock less the
 /// boot time, which counts time asleep and runs at the rate time
-/// synchronization slews the calendar clock to. On a freshly booted hosted
-/// runner it gained about 165 µs a second on `Instant`, so a span measured
-/// with `Instant` and placed on it seconds later moved by milliseconds.
+/// synchronization slews the calendar clock to. On a hosted macOS runner it
+/// gained about 500 µs a second on `Instant`, so a span measured with
+/// `Instant` and placed on it seconds later moved by milliseconds.
 pub fn now_us() -> u64 {
     instant_clock_us()
 }

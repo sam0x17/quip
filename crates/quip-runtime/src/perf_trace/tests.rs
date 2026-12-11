@@ -41,8 +41,8 @@ fn the_trace_clock_is_the_clock_instants_read() {
     // a second measures the same on both clocks, give or take the gaps
     // between the readings and their rounding to whole microseconds. macOS's
     // CLOCK_MONOTONIC gains on them by the rate time synchronization slews
-    // the calendar clock: 9 µs a second on a workstation, 165 on a hosted
-    // runner.
+    // the calendar clock: 9 µs a second on a workstation, about 500 on a
+    // hosted runner.
     let read = || {
         (0..16)
             .map(|_| {
