@@ -48,9 +48,10 @@ pub fn project_file(inside: &str) -> String {
 }
 
 /// `text` with each path inside one of `roots`, or equal to one, shown as
-/// [`labeled`] shows it. A root counts only where it is the whole path or is
-/// followed by a slash, so a sibling whose name merely starts with the root's
-/// name keeps its own path. Use it for messages that already hold paths.
+/// [`labeled`] shows it. A root counts only where it starts a path and is the
+/// whole path or is followed by a slash: a sibling whose name merely starts
+/// with the root's name, or a longer path that merely holds the root, keeps
+/// its own path. Use it for messages that already hold paths.
 pub fn label_text(text: &str, roots: &[(&Path, &str)]) -> String {
     let mut text = text.to_owned();
     for (root, label) in roots {
@@ -58,26 +59,35 @@ pub fn label_text(text: &str, roots: &[(&Path, &str)]) -> String {
             continue;
         };
         let root = root.trim_end_matches('/');
-        if root.is_empty() {
+        let Some(first) = root.chars().next() else {
             continue;
-        }
+        };
         let mut out = String::with_capacity(text.len());
-        let mut rest = text.as_str();
-        while let Some(start) = rest.find(root) {
-            let after = &rest[start + root.len()..];
-            // The root ends at a separator, a quote, whitespace or a colon,
-            // as it does in `path: message` and in quoted paths.
-            let whole =
+        let mut copied = 0;
+        let mut from = 0;
+        while let Some(found) = text[from..].find(root) {
+            let start = from + found;
+            let end = start + root.len();
+            // The root starts the text or follows whitespace, a quote, an
+            // opening parenthesis, a comma or a colon, and ends at a
+            // separator, a quote, whitespace, a closing parenthesis, a comma
+            // or a colon, as it does in `path: message` and in quoted paths.
+            let starts = text[..start].chars().next_back().is_none_or(|before| {
+                before.is_whitespace() || matches!(before, '"' | '\'' | '(' | ',' | ':')
+            });
+            let after = &text[end..];
+            let ends =
                 after.is_empty() || after.starts_with(['/', '"', '\'', ':', ' ', '\n', ')', ',']);
-            out.push_str(&rest[..start]);
-            if whole {
+            if starts && ends {
+                out.push_str(&text[copied..start]);
                 out.push_str(label);
+                copied = end;
+                from = end;
             } else {
-                out.push_str(root);
+                from = start + first.len_utf8();
             }
-            rest = after;
         }
-        out.push_str(rest);
+        out.push_str(&text[copied..]);
         text = out;
     }
     text
@@ -129,5 +139,24 @@ mod tests {
             format!("read \"legacy project directory/SYSTEM.md\" and {sibling}")
         );
         assert_eq!(label_text("no paths here", &roots), "no paths here");
+    }
+
+    #[test]
+    fn text_keeps_a_longer_path_that_holds_a_root() {
+        let project = Path::new("/work/app").join(PROJECT_DIR);
+        let roots = [(project.as_path(), PROJECT_DIR_LABEL)];
+        let shown = project.join("x.md").display().to_string();
+        let backup = format!("/backup{shown}");
+        assert_eq!(
+            label_text(&format!("{backup}: unreadable"), &roots),
+            format!("{backup}: unreadable")
+        );
+        assert_eq!(
+            label_text(&format!("{backup} (copy of {shown}),{shown}"), &roots),
+            format!(
+                "{backup} (copy of legacy project directory/x.md),\
+                 legacy project directory/x.md"
+            )
+        );
     }
 }
