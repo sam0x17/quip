@@ -39,6 +39,34 @@ fn a_chosen_level_goes_with_a_model_switch_even_when_the_chat_has_it() {
     );
 }
 
+/// A switch to a Claude or Codex model carries an effort the user chose
+/// on the effort row even when it matches the row's preview, which does not
+/// show an effort `[thinking.models]` saves for the model.
+#[test]
+fn a_chosen_effort_goes_with_a_switch_to_an_external_model() {
+    let mut app = attached();
+    let state = claude_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    for _ in 0..3 {
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    }
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
+    let text = panel_text(&app, 110);
+    assert!(text.contains("Effort   low · ●medium · high"), "{text}");
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("claude/claude-opus-5-5".into()),
+            ChatModelChange::Effort(Some("medium".into())),
+        ])
+    );
+}
+
 /// The effort row of a highlighted model other than the chat's shows the
 /// level the daemon reports a switch gives, such as a saved default that
 /// replaces the chat's own level, and Enter leaves the daemon to apply it.

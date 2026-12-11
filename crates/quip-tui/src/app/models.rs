@@ -708,12 +708,19 @@ impl Panel {
             changes.push(ChatModelChange::Model(model.id.clone()));
         }
         // A switch to a local model without a level takes the level saved
-        // for the new model, as upstream does, so a level the user chose on a
-        // model that offers a choice goes with the switch even when it
-        // matches the chat's own. An external model's effort survives a
-        // switch. Otherwise an effort or level the daemon would choose
-        // anyway needs no change.
-        let chosen = switching && model.external.is_none() && model.thinking_levels.len() > 1;
+        // for the new model, as upstream does, and a switch to a Claude or
+        // Codex model can take an effort `[thinking.models]` saves for it,
+        // which the preview does not show. So a level or effort the user
+        // chose on a model that offers a choice goes with the switch even
+        // when it matches the preview. Otherwise an effort or level the
+        // daemon would choose anyway needs no change.
+        let offered = model
+            .external
+            .as_ref()
+            .map_or(model.thinking_levels.len(), |external| {
+                external.efforts.len()
+            });
+        let chosen = switching && offered > 1;
         if self.effort_changed
             && let Some(effort) = clamp_effort(&self.effort, model)
             && (chosen || Some(&effort) != resolved_effort(state, model).as_ref())
@@ -1709,7 +1716,9 @@ fn clamp_effort(effort: &str, model: &ChatModel) -> Option<String> {
 
 /// The effort the daemon selects for `model`: the chat's shown one for its
 /// own model, else the saved preference when offered, else the model's
-/// default (EP §6.3).
+/// default (EP §6.3). The chat model state does not carry the efforts
+/// `[thinking.models]` saves, so for another Claude or Codex model this
+/// predicts the model's default where the daemon applies a saved effort.
 fn resolved_effort(state: &ChatModelState, model: &ChatModel) -> Option<String> {
     let Some(external) = &model.external else {
         return resolved_level(state, model).map(|level| level.as_str().to_owned());
