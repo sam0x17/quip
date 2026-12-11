@@ -2470,7 +2470,11 @@ permissions, as a global one does.
   a baseline is recorded only before a new chat's agent prepares its first
   tool call, so under `"ask"` or `"never"` a resource an agent writes into
   the folder waits for review like any other change unless the agent
-  approves it by one of these routes.
+  approves it by one of these routes. `quip trust`, `quip --approve`, a write
+  to the store and a write to a project's MCP or extension files each raise
+  the transcript's display-only notice for a high-risk call when data came
+  before it in the turn (see
+  [Prompt-injection defenses](#prompt-injection-defenses)).
 
 ### Native extensions
 
@@ -7196,7 +7200,16 @@ The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential
 reads, uploads, download-and-run, persistence, agent instruction files, Quip
 settings, destructive commands) made after data entered the turn, unless the
-user's latest message names the target. Both are heuristics and display only;
+user's latest message names the target. Quip settings include what decides
+which programs Quip starts: `quip settings`, `mcp`, `extension` and `config`,
+`quip trust allow`, `deny` and `revoke`, `quip -a` or `--approve` unless a
+later `--no-approve` overrides it, and writes to a settings file, to a
+project's `.quip/mcp.json` or the legacy project directory's `mcp.json`, to
+anything under `.quip/extensions/` and to `<state>/trust/projects.json`. They
+count as settings rather than instruction files because they configure what
+Quip runs instead of holding text the model reads; once a folder is trusted,
+or under `default_project_trust = "always"`, the daemon starts a server
+written there at the next request. Both are heuristics and display only;
 `crates/quip-types/tests/notice_budget.rs` pins how many of the repository's own
 files raise the instruction notice. The terminal reads `[security]` at
 startup, when `/settings` closes and at each submit, so `instruction_notices`,

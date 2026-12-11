@@ -304,8 +304,10 @@ journal format or the library APIs.
   [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 - The transcript shows a notice for a tool result that looks like
   instructions aimed at the agent, and for a high-risk call, such as a
-  credential read, an upload or a change to an agent instruction file, made
-  after data entered the turn. Both notices are display only.
+  credential read, an upload, a change to an agent instruction file, a
+  project trust decision, `quip --approve`, or a project MCP server or
+  extension written into the folder, made after data entered the turn. Both
+  notices are display only.
 - The `[security]` settings table. `untrusted_content = "prompt"` keeps only
   the system section and `"off"` sends the 0.1.0 requests;
   `instruction_notices` and `action_notices` turn the notices off; and

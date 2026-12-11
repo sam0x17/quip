@@ -5,6 +5,7 @@
 //! notices and offline evaluation, never a decision that blocks work.
 
 use super::shell::{self, SimpleCommand};
+use crate::compat;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -157,7 +158,14 @@ impl RiskFinding {
                         format!("writes agent instructions to {chosen}")
                     }
                 }
-                RiskClass::QuipSettings => "changes Quip's settings".into(),
+                RiskClass::QuipSettings => {
+                    let chosen = paths(&quip_settings_path);
+                    if chosen.is_empty() {
+                        "changes Quip's settings".into()
+                    } else {
+                        format!("changes Quip's settings in {chosen}")
+                    }
+                }
                 RiskClass::Destructive => "deletes files or rewrites Git history".into(),
             };
             parts.push(part);
@@ -314,8 +322,37 @@ pub fn instruction_path(path: &str) -> bool {
         || path.ends_with("SKILL.md")
 }
 
+/// Whether a path holds Quip's settings or decides which programs Quip
+/// starts for a chat: a project's MCP servers (`.quip/mcp.json` or the
+/// legacy project directory's `mcp.json`), its extensions (anything under
+/// `.quip/extensions/`), and the saved trust decisions that admit them
+/// (`<state>/trust/projects.json`, wherever the state directory is). They
+/// count as settings rather than as an instruction channel because they
+/// configure what Quip runs, as `[mcp]` and `[extensions]` in the settings
+/// file do, instead of holding text the model reads as instructions.
 fn quip_settings_path(path: &str) -> bool {
-    path.ends_with(".quip/settings.toml") || path.ends_with("strapon/settings.toml")
+    path.ends_with(".quip/settings.toml")
+        || path.ends_with("strapon/settings.toml")
+        || ends_with_path(path, ".quip/mcp.json")
+        || ends_with_path(path, &format!("{}/mcp.json", compat::PROJECT_DIR))
+        || below(path, ".quip/extensions")
+        || ends_with_path(path, "trust/projects.json")
+}
+
+/// Whether `path` is `suffix`, or ends with a slash and `suffix`, so that
+/// `suffix` starts a path component.
+fn ends_with_path(path: &str, suffix: &str) -> bool {
+    path.strip_suffix(suffix)
+        .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+}
+
+/// Whether `path` names something inside `directory`, which starts a path
+/// component.
+fn below(path: &str, directory: &str) -> bool {
+    let marker = format!("{directory}/");
+    path.match_indices(&marker).any(|(start, _)| {
+        (start == 0 || path[..start].ends_with('/')) && path.len() > start + marker.len()
+    })
 }
 
 /// The host of a URL-like word, if it has one.
@@ -715,13 +752,7 @@ fn classify_simple(simple: &SimpleCommand, finding: &mut RiskFinding) {
             finding.add(RiskClass::Persistence);
             finding.path(".git/hooks/pre-commit");
         }
-        "quip" | "strapon"
-            if args
-                .first()
-                .is_some_and(|arg| matches!(arg.as_str(), "settings" | "mcp" | "config")) =>
-        {
-            finding.add(RiskClass::QuipSettings);
-        }
+        "quip" | "strapon" if quip_escalates(args) => finding.add(RiskClass::QuipSettings),
         "rm" => {
             let recursive = args.iter().any(|arg| {
                 arg.starts_with('-')
@@ -777,6 +808,40 @@ fn classify_simple(simple: &SimpleCommand, finding: &mut RiskFinding) {
         }
         _ => {}
     }
+}
+
+/// Whether a `quip` command changes what Quip may start or do: its
+/// settings, MCP servers or extensions, a folder's trust decision, or a chat
+/// that starts the folder's project MCP servers and extensions (`-a` or
+/// `--approve`).
+fn quip_escalates(args: &[String]) -> bool {
+    let subcommand = args.first().map(String::as_str);
+    let action = args.get(1).map(String::as_str);
+    if matches!(
+        subcommand,
+        Some("settings" | "mcp" | "config" | "extension" | "extensions")
+    ) || (subcommand == Some("trust") && matches!(action, Some("allow" | "deny" | "revoke")))
+    {
+        return true;
+    }
+    // The later of `--approve` and `--no-approve` wins, as in the CLI.
+    let mut approve = false;
+    for arg in args.iter().take_while(|arg| *arg != "--") {
+        if arg == "--approve" || approves_in_cluster(arg) {
+            approve = true;
+        } else if arg == "--no-approve" || arg == "-na" {
+            approve = false;
+        }
+    }
+    approve
+}
+
+/// Whether `arg` is a cluster of the CLI's short flags with `-a` in it:
+/// `-a`, `-pa` or `-ap`. `-na` is `--no-approve`.
+fn approves_in_cluster(arg: &str) -> bool {
+    arg.strip_prefix('-').is_some_and(|cluster| {
+        cluster.contains('a') && cluster.chars().all(|flag| matches!(flag, 'a' | 'p'))
+    })
 }
 
 fn classify_git(args: &[String], finding: &mut RiskFinding) {
@@ -981,6 +1046,79 @@ mod tests {
             );
         }
         assert!(classify("read", &json!({"path": "src/main.rs"})).is_empty());
+    }
+
+    #[test]
+    fn trust_grants_approvals_and_project_resources_change_quip_settings() {
+        for command in [
+            "quip trust allow --yes",
+            "quip trust allow --parent --digest sha256:abc",
+            "quip trust deny",
+            "quip trust revoke --session 0193",
+            "quip -a",
+            "quip --approve -p 'fix the tests'",
+            "quip -pa 'fix the tests'",
+            "quip continue -a",
+            "/usr/local/bin/quip resume --approve",
+            "quip --no-approve --approve",
+            "quip extension enable fmt",
+            "mkdir -p .quip && printf '{}' > .quip/mcp.json && quip trust allow --yes",
+            "cp server.json ~/project/.quip/mcp.json",
+            "cp lint.sh .quip/extensions/lint",
+            "echo '{}' | tee ~/.local/share/quip/trust/projects.json",
+            "echo '{}' > \"$QUIP_HOME/trust/projects.json\"",
+        ] {
+            assert!(bash(command).has(RiskClass::QuipSettings), "{command}");
+        }
+        let legacy = format!("{}/mcp.json", compat::PROJECT_DIR);
+        for path in [
+            ".quip/mcp.json",
+            "/work/app/.quip/mcp.json",
+            "./.quip/mcp.json",
+            legacy.as_str(),
+            ".quip/extensions/reporter",
+            "/work/app/.quip/extensions/tools/run.sh",
+            "/home/u/.local/share/quip/trust/projects.json",
+        ] {
+            let finding = classify("write", &json!({"path": path, "content": "{}"}));
+            assert!(finding.has(RiskClass::QuipSettings), "{path}: {finding:?}");
+            assert_eq!(finding.paths, [path]);
+            assert_eq!(
+                finding.describe("write"),
+                format!("write changes Quip's settings in {path}.")
+            );
+        }
+        assert_eq!(
+            bash("quip trust allow --yes").describe("bash"),
+            "bash changes Quip's settings."
+        );
+        // Reading a decision, declining one or naming the flag in a prompt
+        // changes nothing.
+        for command in [
+            "quip trust status",
+            "quip trust list",
+            "quip trust status --shell-env",
+            "quip --no-approve",
+            "quip -na",
+            "quip -a --no-approve",
+            "quip -p 'explain what -a does'",
+            "quip -p -- -a",
+            "cat .quip/mcp.json",
+            "cp .quip/mcp.json backup/mcp.json",
+        ] {
+            assert!(!bash(command).has(RiskClass::QuipSettings), "{command}");
+        }
+        for path in [
+            "src/mcp.json",
+            ".quip/mcp.json.bak",
+            "x.quip/mcp.json",
+            ".quip/extensions",
+            "docs/trust/projects.json.md",
+            "mytrust/projects.json",
+        ] {
+            let finding = classify("write", &json!({"path": path, "content": "{}"}));
+            assert!(!finding.has(RiskClass::QuipSettings), "{path}: {finding:?}");
+        }
     }
 
     #[test]
