@@ -1,14 +1,43 @@
+use fake_providers::{FakeAnthropic, FakeResponses, Scripted, anthropic, responses};
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
-    compaction::{CompactionPolicy, SystemTokenCache},
-    context::project_native,
+    compaction::{
+        CompactionPolicy, ContextCosts, ContextOverrides, EstimateMethod, FixedContextCosts,
+        SystemTokenCache, TokenEstimate,
+    },
+    context::{
+        ContextEstimator, ExternalEstimator, LocalEstimator, NativeProjection, SystemState,
+        project_native,
+    },
     executor::{
         Executor, InferenceFuture, InferenceGate, InferenceRoute, InferenceRouter, Journal,
         JournalFuture, MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES,
         PREVIEW_THINKING_BYTES, TurnObserver, TurnOutcome,
     },
 };
-use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
+use quip_external_config::{
+    Secret,
+    claude::{
+        credentials::{
+            AuthPlan, BaseUrl, Billing, ClaudeEndpoint, Credential, Origin, TransportEnv,
+        },
+        env::EnvSource,
+        models::{ModelSource, ResolvedClaudeModel},
+    },
+    command::CredentialValue,
+};
+use quip_models::{
+    EndpointConfig, ModelProvider, OpenAiProvider, ProviderProfile, StreamLimits,
+    external::http::{Bearer, ResponsesEndpoint},
+    wire::{
+        anthropic::{
+            AnthropicProvider, AnthropicSettings,
+            memory::{CountTokensSupport, EndpointMemory},
+            model::ModelTraits,
+        },
+        responses::{ResponsesProvider, ResponsesSettings, request::COMPACT_AT_ITEMS},
+    },
+};
 use quip_store::{BlobStore, CommandExecution, InputBoundary, Store};
 use quip_tools::{
     Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
@@ -32,6 +61,10 @@ use tokio::{
 
 #[path = "executor_skills/mod.rs"]
 mod skill_execution;
+
+#[path = "../../quip-models/tests/support/fake_providers.rs"]
+#[allow(dead_code)]
+mod fake_providers;
 
 #[path = "executor_permissions/mod.rs"]
 mod permission_execution;
@@ -320,9 +353,25 @@ struct InferenceProbe {
     saw_tool: AtomicBool,
     deny: bool,
     deny_dispatch: AtomicBool,
+    /// Wait in the dispatch check until the check is dropped, like a GPU
+    /// wait.
+    hold_dispatch: bool,
+    dispatch_waiting: Notify,
+    dispatch_dropped: AtomicBool,
+    /// The prompt sizes of the capacity errors the executor reported.
+    capacity_errors: std::sync::Mutex<Vec<u64>>,
 }
 
 struct ProbeLease(Arc<AtomicUsize>);
+
+/// Sets its flag when the future holding it is dropped.
+struct DropFlag<'a>(&'a AtomicBool);
+
+impl Drop for DropFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 impl Drop for ProbeLease {
     fn drop(&mut self) {
@@ -348,8 +397,18 @@ impl InferenceGate for InferenceProbe {
             if self.deny_dispatch.load(Ordering::SeqCst) {
                 return Err("host occupied during the wait".into());
             }
+            if self.hold_dispatch {
+                let _dropped = DropFlag(&self.dispatch_dropped);
+                self.dispatch_waiting.notify_one();
+                std::future::pending::<()>().await;
+            }
             Ok(())
         })
+    }
+
+    fn capacity_error(&self, prompt_tokens: u64, error: &quip_models::ModelError) {
+        assert_eq!(error.kind, quip_models::ErrorKind::ContextOverflow);
+        self.capacity_errors.lock().unwrap().push(prompt_tokens);
     }
 }
 
@@ -467,7 +526,8 @@ impl Fixture {
                 ProviderProfile::qwen_omlx("fixture-qwen"),
                 StreamLimits::default(),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             tools,
             blobs: blobs.clone(),
             admission: Arc::new(Semaphore::new(1)),
@@ -503,6 +563,7 @@ impl Fixture {
             image_policy: None,
             retry_policy: None,
             retry_clock: None,
+            secrets: None,
             system_tokens: SystemTokenCache::default(),
         };
         Self {
@@ -1058,7 +1119,7 @@ async fn malformed_and_incomplete_tool_streams_never_dispatch_native_effects() {
                 &node.payload,
                 NodePayload::InterruptedAssistant { run_id, content, .. }
                     if *run_id == fixture.run.id && content.iter().any(|block|
-                        matches!(block, ContentBlock::Text { text }
+                        matches!(block, ContentBlock::Text { text, .. }
                             if text.contains("Partial work remains uncommitted")))
             )),
             "partial assistant evidence must survive provider failure"
@@ -1245,6 +1306,7 @@ fn call_message(id: &str, name: &str, arguments: Value) -> Message {
             call_id: id.into(),
             name: name.into(),
             arguments,
+            item: None,
         }],
         tool_call_id: None,
         model: None,
@@ -1565,7 +1627,7 @@ async fn cancelling_or_dropping_executor_stops_native_work_and_retains_uncertain
         let evidence: quip_tools::ToolResult = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(evidence.structured_content["cancelled"], true);
         assert_eq!(evidence.structured_content["outcome_unknown"], true);
-        assert!(evidence.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("captured before cancellation"))));
+        assert!(evidence.content.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains("captured before cancellation"))));
         std::fs::write(fixture.root.path().join("release"), "go").unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
@@ -1633,7 +1695,9 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             },
         ])
         .await;
-        let fixture = Fixture::new(server.endpoint.clone());
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let inference = Arc::new(InferenceProbe::default());
+        fixture.executor.inference_gate = Some(inference.clone());
         let original_revision = fixture
             .journal
             .store
@@ -1669,6 +1733,13 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             })
             .collect::<Vec<_>>();
         assert_eq!(checkpoints, vec![original_revision]);
+        // The engine hears of the turn's capacity error with the prompt's
+        // size, so errors below its ceiling in later turns can lower it. The
+        // retry after compaction is the same turn: its error is not a second
+        // one, and its smaller prompt never sizes the cap.
+        let reported = inference.capacity_errors.lock().unwrap().clone();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported.iter().all(|tokens| *tokens > 0), "{reported:?}");
         assert!(history.iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User)), "raw user history must survive compaction");
         assert!(fixture.tools().is_empty());
         let requests = server.finish().await;
@@ -1693,25 +1764,152 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
     }
 }
 
+/// A token count the backend refuses for capacity, then refuses again
+/// after the compaction it caused, is one turn's error: the gate hears of
+/// the first only.
+#[tokio::test]
+async fn a_turn_whose_token_counts_fail_twice_reports_one_capacity_error() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("The user requested a file write, a read, and a report. No tools have run yet."),
+        capacity_error(),
+    ])
+    .await;
+    let endpoint = server
+        .endpoint
+        .clone()
+        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
+        .unwrap();
+    let mut fixture = Fixture::new(endpoint);
+    let inference = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(inference.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Blocked { .. }),
+        "{outcome:?}"
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    let reported = inference.capacity_errors.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+}
+
 struct CeilingRouter {
-    provider: OpenAiProvider,
+    provider: ModelProvider,
     ceiling: Option<u64>,
+    limit: Option<u64>,
+    estimator: Option<Arc<dyn ContextEstimator>>,
 }
 
 impl InferenceRouter for CeilingRouter {
     fn route(&self, _: SessionId, _: Option<RunId>, _: bool) -> InferenceFuture<'_> {
         Box::pin(async move {
             Ok(Some(InferenceRoute {
+                estimator: self.estimator.clone(),
                 provider: self.provider.clone(),
                 permit: Arc::new(Semaphore::new(1)),
                 gate: None,
                 reasoning: None,
                 context_tokens: self.ceiling,
+                context_limit: self.limit,
                 model: None,
+                policy: None,
+                larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
-            }))
+            })
+            .into())
         })
+    }
+}
+
+#[tokio::test]
+async fn a_kept_failed_attempt_names_the_model_its_route_requested() {
+    for cancelled in [false, true] {
+        let reply = if cancelled {
+            Reply {
+                bytes: delta(json!({"content":"Routed partial"}), Value::Null),
+                hold_open: true,
+                status: 200,
+            }
+        } else {
+            // The stream ends without a finish reason or [DONE].
+            Reply {
+                bytes: delta(json!({"content":"Routed partial"}), Value::Null),
+                hold_open: false,
+                status: 200,
+            }
+        };
+        let server = FakeServer::start(vec![reply]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        assert_eq!(fixture.executor.provider.model(), "fixture-qwen");
+        fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            provider: OpenAiProvider::new(
+                server.endpoint.clone(),
+                ProviderProfile::qwen_omlx("routed-qwen"),
+                StreamLimits::default(),
+            )
+            .unwrap()
+            .into(),
+            ceiling: None,
+            limit: None,
+            estimator: None,
+        }));
+        let cancellation = Cancellation::new();
+        let cancel = async {
+            if cancelled {
+                server.sent.notified().await;
+                cancellation.cancel();
+            }
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                fixture
+                    .executor
+                    .execute(fixture.run.lease(), cancellation.clone()),
+                cancel
+            )
+        })
+        .await
+        .unwrap();
+        let outcome = outcome.unwrap();
+        if cancelled {
+            assert!(matches!(outcome, TurnOutcome::Paused { .. }), "{outcome:?}");
+        } else {
+            assert!(
+                matches!(outcome, TurnOutcome::Blocked { .. }),
+                "{outcome:?}"
+            );
+        }
+        let kept = fixture
+            .history()
+            .into_iter()
+            .filter_map(|node| match node.payload {
+                NodePayload::InterruptedAssistant { model, content, .. } => Some((model, content)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [(model, content)] = kept.as_slice() else {
+            panic!("one kept attempt expected: {kept:?}");
+        };
+        assert_eq!(
+            model.as_deref(),
+            Some("routed-qwen"),
+            "cancelled: {cancelled}"
+        );
+        if !cancelled {
+            assert_eq!(content, &[ContentBlock::text("Routed partial")]);
+        }
+        let requests = server.finish().await;
+        assert_eq!(requests[0]["model"], "routed-qwen");
     }
 }
 
@@ -1741,6 +1939,8 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
             provider: fixture.executor.provider.clone(),
             ceiling,
+            limit: None,
+            estimator: None,
         }));
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1777,17 +1977,246 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
     }
 }
 
+/// Charges each message `factor` times the local estimate, as a model with a
+/// denser tokenizer would, and the fixed prompt as the local estimate does.
+struct Denser {
+    factor: u64,
+    requests: AtomicUsize,
+}
+
+impl ContextEstimator for Denser {
+    fn request_tokens(&self, projection: &NativeProjection, costs: &ContextCosts) -> TokenEstimate {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        TokenEstimate {
+            tokens: self
+                .messages_tokens(&projection.messages)
+                .saturating_add(costs.total()),
+            method: EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
+        }
+    }
+
+    fn message_tokens(&self, message: &Message) -> u64 {
+        LocalEstimator::REPLAY.message_tokens(message) * self.factor
+    }
+
+    fn fixed_costs(&self, system: &SystemState) -> FixedContextCosts {
+        LocalEstimator::REPLAY.fixed_costs(system)
+    }
+}
+
 #[tokio::test]
-async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
+async fn the_route_estimator_decides_when_a_chat_compacts() {
+    // About 54K tokens by the local estimate, far below the 1M profile's
+    // trigger. A route whose model counts thirty times as many compacts
+    // first; the local estimate alone does not.
+    let history = "ceiling-padding|".repeat(3_000);
+    for factor in [None, Some(30)] {
+        let mut replies = vec![answer("Estimator fixture complete.")];
+        if factor.is_some() {
+            replies.insert(
+                0,
+                answer("The user asked for a report after a long padded exchange."),
+            );
+        }
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            history.clone(),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            "Continue the report.",
+        )));
+        let denser = factor.map(|factor| {
+            Arc::new(Denser {
+                factor,
+                requests: AtomicUsize::new(0),
+            })
+        });
+        fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            provider: fixture.executor.provider.clone(),
+            ceiling: None,
+            limit: None,
+            estimator: denser
+                .clone()
+                .map(|denser| denser as Arc<dyn ContextEstimator>),
+        }));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        let checkpoints = fixture
+            .history()
+            .iter()
+            .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+            .count();
+        let requests = server.finish().await;
+        let generation = requests.last().unwrap();
+        // The output limit comes from the policy, not the estimate.
+        assert_eq!(generation["max_tokens"], 32_768);
+        if let Some(denser) = denser {
+            assert_eq!(checkpoints, 1, "the denser estimate must compact once");
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].get("tools").is_none(), "summary request");
+            assert!(
+                !generation["messages"]
+                    .to_string()
+                    .contains(&"ceiling-padding|".repeat(10))
+            );
+            assert!(denser.requests.load(Ordering::SeqCst) >= 2);
+        } else {
+            assert_eq!(checkpoints, 0, "the local estimate needs no compaction");
+            assert_eq!(requests.len(), 1);
+        }
+    }
+}
+
+/// Run one turn whose chat ceiling is `ceiling` in a generation limited to
+/// `limit`, with `rules` repetitions of a project rule in the custom prompt,
+/// and return why it was blocked.
+async fn blocked_by_ceiling(rules: usize, ceiling: u64, limit: Option<u64>) -> String {
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(rules);
+    fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        provider: fixture.executor.provider.clone(),
+        ceiling: Some(ceiling),
+        limit,
+        estimator: None,
+    }));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let TurnOutcome::Blocked { reason } = outcome else {
+        panic!("expected a blocked turn, got {outcome:?}");
+    };
+    // The endpoint has no tokenizer, so the costs are estimates.
+    assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
+    assert_eq!(fixture.saved_run().state, RunState::Blocked);
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .all(|node| !matches!(node.payload, NodePayload::Compaction { .. })),
+        "a hopeless compaction must not run"
+    );
+    assert!(server.finish().await.is_empty(), "no model request is sent");
+    reason
+}
+
+#[tokio::test]
+async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
     // About 11K estimated tokens of instructions and tools: more than a 16K
     // ceiling leaves for them and a summary before compaction, and
     // compaction cannot remove them.
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_000);
-    fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+    let reason = blocked_by_ceiling(1_000, 16_384, None).await;
+    assert!(
+        reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("choose 32768 tokens or more in /model"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn the_larger_choice_a_blocked_chat_is_offered_stays_within_the_generation_limit() {
+    // About 27K estimated tokens of instructions and tools: more than a 32K
+    // ceiling holds beside a summary, but within a 64K ceiling.
+    let unbounded = blocked_by_ceiling(2_700, 16_384, None).await;
+    assert!(
+        unbounded.contains("choose 65536 tokens or more in /model"),
+        "{unbounded}"
+    );
+    // A 48K generation still holds them at its limit.
+    let bounded = blocked_by_ceiling(2_700, 16_384, Some(49_152)).await;
+    assert!(
+        bounded.contains("choose 49152 tokens or more in /model"),
+        "{bounded}"
+    );
+}
+
+#[tokio::test]
+async fn a_generation_limit_too_small_for_the_fixed_prompt_says_to_raise_it_at_any_ceiling() {
+    // About 27K estimated tokens of instructions and tools do not fit
+    // beside a summary below the 24,576-token trigger of a 32,768-token
+    // generation, Linux's unmeasured default. No chat ceiling helps,
+    // including the limit itself, and the turn is blocked before compaction
+    // with what can.
+    let advice = "raise the context to 65536 tokens or more with a capacity measurement or a \
+                  context_tokens setting, or shorten the system prompt or project instructions \
+                  such as AGENTS.md";
+    for ceiling in [16_384, 32_768] {
+        let reason = blocked_by_ceiling(2_700, ceiling, Some(32_768)).await;
+        assert!(
+            reason.starts_with(&format!(
+                "the {ceiling}-token context cannot hold the system prompt and tool schemas"
+            )) && reason.contains(advice),
+            "{reason}"
+        );
+    }
+}
+
+/// A route with its own policy and context choices, as an external model's.
+struct PolicyRouter {
+    provider: ModelProvider,
+    estimator: Option<Arc<dyn ContextEstimator>>,
+    policy: CompactionPolicy,
+    larger: Vec<CompactionPolicy>,
+}
+
+impl InferenceRouter for PolicyRouter {
+    fn route(&self, _: SessionId, _: Option<RunId>, _: bool) -> InferenceFuture<'_> {
+        Box::pin(async move {
+            Ok(Some(InferenceRoute {
+                estimator: self.estimator.clone(),
+                provider: self.provider.clone(),
+                permit: Arc::new(Semaphore::new(1)),
+                gate: None,
+                reasoning: None,
+                context_tokens: None,
+                context_limit: None,
+                model: None,
+                policy: Some(self.policy),
+                larger_policies: self.larger.clone(),
+                revoked: Cancellation::new(),
+                assignment: Box::new(()),
+            })
+            .into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_external_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
+    let server = FakeServer::start(Vec::new()).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    // About 18K estimated tokens of instructions: more than the 16,384 a
+    // 49,384-token Claude ceiling leaves below its trigger.
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_900);
+    let claude = |window| {
+        CompactionPolicy::for_external(window, 32_768, window - 33_000, ContextOverrides::default())
+            .unwrap()
+    };
+    fixture.executor.inference_router = Some(Arc::new(PolicyRouter {
         provider: fixture.executor.provider.clone(),
-        ceiling: Some(16_384),
+        estimator: None,
+        policy: claude(49_384),
+        larger: vec![claude(200_000), claude(400_000)],
     }));
     let outcome = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1802,16 +2231,13 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
         panic!("expected a blocked turn, got {outcome:?}");
     };
     assert!(
-        reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
+        reason.starts_with("the chat's 49384-token context ceiling cannot hold"),
         "{reason}"
     );
     assert!(
-        reason.contains("choose 32768 tokens or more in /model"),
+        reason.ends_with("choose 200000 tokens or more in /model"),
         "{reason}"
     );
-    // The endpoint has no tokenizer, so the costs are estimates.
-    assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
-    assert_eq!(fixture.saved_run().state, RunState::Blocked);
     assert!(
         fixture
             .history()
@@ -1820,6 +2246,294 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
         "a hopeless compaction must not run"
     );
     assert!(server.finish().await.is_empty(), "no model request is sent");
+}
+
+const CLAUDE: &str = "claude-opus-5-5";
+
+/// A Claude route on the loopback fake whose endpoint memory already knows
+/// whether it counts, with the runtime's estimator and policy.
+fn claude_router(fake: &FakeAnthropic, counts: CountTokensSupport) -> PolicyRouter {
+    let endpoint = ClaudeEndpoint {
+        base_url: BaseUrl::parse(&fake.base_url()).unwrap(),
+        base_url_origin: None,
+        auth: AuthPlan {
+            bearer: None,
+            api_key: Some(Credential {
+                value: CredentialValue::Fixed(Secret::new("quip-sentinel-executor-key-0001")),
+                origin: Origin {
+                    variable: "ANTHROPIC_API_KEY",
+                    source: EnvSource::Shell,
+                },
+            }),
+        },
+        headers: Vec::new(),
+        betas: Vec::new(),
+        transport: TransportEnv::default(),
+        billing: Billing::Metered,
+    };
+    let model = ResolvedClaudeModel {
+        id: CLAUDE.into(),
+        alias_of: None,
+        one_m: false,
+        source: ModelSource::Requested,
+    };
+    let provider = AnthropicProvider::new(
+        endpoint,
+        AnthropicSettings::new(CLAUDE, ModelTraits::from_table(&model)),
+    )
+    .unwrap()
+    .with_memory(Arc::new(EndpointMemory::with_count_tokens(counts)));
+    PolicyRouter {
+        provider: provider.into(),
+        estimator: Some(Arc::new(ExternalEstimator::new(
+            CLAUDE,
+            TokenCounter::ClaudeEstimate,
+            Arc::default(),
+        ))),
+        policy: CompactionPolicy::for_external(
+            200_000,
+            64_000,
+            167_000,
+            ContextOverrides::default(),
+        )
+        .unwrap(),
+        larger: Vec::new(),
+    }
+}
+
+fn counted(tokens: u64) -> Scripted {
+    Scripted::json(200, json!({"input_tokens": tokens}))
+}
+
+fn paths(fake: &FakeAnthropic) -> Vec<String> {
+    fake.requests()
+        .iter()
+        .map(|request| request.path().to_owned())
+        .collect()
+}
+
+const COUNT: &str = "/v1/messages/count_tokens";
+const MESSAGES: &str = "/v1/messages";
+
+#[tokio::test]
+async fn an_unanchored_claude_request_is_counted_and_an_anchored_one_is_not() {
+    let local = FakeServer::start(Vec::new()).await;
+    let claude = FakeAnthropic::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    let notes = fixture.root.path().join("notes.txt");
+    std::fs::write(&notes, "fixture notes").unwrap();
+    // The first request has no usage to anchor on, so it is counted; the
+    // second extends the first and anchors on its reply's usage.
+    claude.push(counted(1_234));
+    claude.push(anthropic::tool_use(
+        CLAUDE,
+        "toolu_read",
+        "read",
+        json!({"path": notes.to_str().unwrap()}),
+    ));
+    claude.push(anthropic::text(CLAUDE, "Done."));
+    fixture.executor.inference_router = Some(Arc::new(claude_router(
+        &claude,
+        CountTokensSupport::Supported,
+    )));
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(paths(&claude), [COUNT, MESSAGES, MESSAGES]);
+    let count = &claude.requests()[0].json();
+    assert!(count.get("max_tokens").is_none() && count.get("stream").is_none());
+    assert!(local.finish().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_claude_count_falls_back_to_the_estimate() {
+    for (failure, remembered) in [
+        (anthropic::error(500, "api_error", "Internal error"), false),
+        (anthropic::error(404, "not_found_error", "Not found"), true),
+    ] {
+        let local = FakeServer::start(Vec::new()).await;
+        let claude = FakeAnthropic::start().await;
+        let mut fixture = Fixture::new(local.endpoint.clone());
+        claude.push(failure);
+        claude.push(anthropic::text(CLAUDE, "Estimated."));
+        let router = claude_router(&claude, CountTokensSupport::Supported);
+        let ModelProvider::Anthropic(provider) = &router.provider else {
+            unreachable!()
+        };
+        let memory = Arc::clone(provider.memory());
+        fixture.executor.inference_router = Some(Arc::new(router));
+        let outcome = fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        assert_eq!(paths(&claude), [COUNT, MESSAGES]);
+        // Only a 404, 405 or 501 says the endpoint never counts.
+        assert_eq!(
+            memory.count_tokens() == CountTokensSupport::Unsupported,
+            remembered
+        );
+        assert!(local.finish().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_claude_count_over_the_window_compacts_before_any_request_is_sent() {
+    let local = FakeServer::start(Vec::new()).await;
+    let claude = FakeAnthropic::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    // Earlier exchanges that a compaction can summarize, beyond what it
+    // keeps verbatim.
+    for turn in 0..4 {
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            format!("Earlier request {turn}: {}", "context ".repeat(4_000)),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            format!("Earlier answer {turn}: {}", "result ".repeat(4_000)),
+        )));
+    }
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Now report.",
+    )));
+    claude.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "prompt is too long: 250000 tokens > 200000 maximum",
+    ));
+    // The compaction summarizes the earlier exchanges in two parts.
+    claude.push(anthropic::text(CLAUDE, "Summary of the earlier requests."));
+    claude.push(anthropic::text(CLAUDE, "Summary of the earlier answers."));
+    claude.push(counted(4_000));
+    claude.push(anthropic::text(CLAUDE, "Reported."));
+    fixture.executor.inference_router = Some(Arc::new(claude_router(
+        &claude,
+        CountTokensSupport::Supported,
+    )));
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Completed),
+        "{outcome:?} after {:?}",
+        paths(&claude)
+    );
+    assert_eq!(paths(&claude), [COUNT, MESSAGES, MESSAGES, COUNT, MESSAGES]);
+    // The requests after the count are the summary, not a turn bound to
+    // fail.
+    let history = fixture.history();
+    assert!(
+        history
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Compaction { .. })),
+        "the count's capacity error compacts first"
+    );
+    assert!(local.finish().await.is_empty());
+}
+
+const CODEX: &str = "gpt-5.5";
+
+/// A Codex route on the loopback fake, with the runtime's estimator and
+/// gpt-5.5's policy at its effective window (EP §5.7).
+fn codex_router(fake: &FakeResponses) -> PolicyRouter {
+    let endpoint = ResponsesEndpoint {
+        provider_id: "gateway".into(),
+        base_url: BaseUrl::parse(&fake.base_url()).unwrap(),
+        bearer: Some(Bearer {
+            value: CredentialValue::Fixed(Secret::new("quip-sentinel-executor-bearer-0002")),
+            variable: "GATEWAY_KEY".into(),
+            source: "GATEWAY_KEY from the environment".into(),
+        }),
+        headers: Vec::new(),
+        query: Vec::new(),
+        transport: TransportEnv::default(),
+        chatgpt_host: None,
+    };
+    let provider = ResponsesProvider::new(endpoint, ResponsesSettings::new(CODEX)).unwrap();
+    PolicyRouter {
+        provider: provider.into(),
+        estimator: Some(Arc::new(ExternalEstimator::new(
+            format!("codex/{CODEX}"),
+            TokenCounter::OpenAiEstimate,
+            Arc::default(),
+        ))),
+        policy: CompactionPolicy::for_external(
+            258_400,
+            128_000,
+            244_800,
+            ContextOverrides::default(),
+        )
+        .unwrap(),
+        larger: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_codex_chat_compacts_at_the_item_trigger_well_below_its_token_trigger() {
+    let local = FakeServer::start(Vec::new()).await;
+    let codex = FakeResponses::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    // Short exchanges: thousands of input items, far below the token
+    // trigger.
+    for turn in 0..COMPACT_AT_ITEMS / 2 {
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            format!("q{turn}"),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            format!("a{turn}"),
+        )));
+    }
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Now report.",
+    )));
+    for _ in 0..8 {
+        codex.push(responses::text(CODEX, "Summary of the earlier exchanges."));
+    }
+    fixture.executor.inference_router = Some(Arc::new(codex_router(&codex)));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests = codex.requests();
+    let items = |request: &fake_providers::CapturedRequest| {
+        request.json()["input"].as_array().map_or(0, Vec::len)
+    };
+    // No request reached the trigger: the summaries carry the earlier
+    // exchanges as text, and the turn's request follows the checkpoint.
+    assert!(requests.len() >= 2, "{}", requests.len());
+    assert!(
+        requests
+            .iter()
+            .all(|request| items(request) < COMPACT_AT_ITEMS),
+        "{:?}",
+        requests.iter().map(items).collect::<Vec<_>>()
+    );
+    assert!(items(requests.last().unwrap()) <= 4);
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Compaction { .. })),
+        "the item trigger compacts"
+    );
+    assert!(local.finish().await.is_empty());
 }
 
 #[tokio::test]
@@ -2002,6 +2716,50 @@ async fn host_becoming_busy_in_the_model_queue_blocks_before_dispatch() {
 }
 
 #[tokio::test]
+async fn cancelling_a_dispatch_that_waits_for_the_gpu_pauses_without_settling_the_run() {
+    let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
+    let gate = Arc::new(InferenceProbe {
+        hold_dispatch: true,
+        ..InferenceProbe::default()
+    });
+    fixture.executor.inference_gate = Some(gate.clone());
+    let cancellation = Cancellation::new();
+    let cancel = async {
+        gate.dispatch_waiting.notified().await;
+        // A waiting dispatch keeps the run running, so no attempt of a goal
+        // is settled while it waits.
+        assert_eq!(fixture.saved_run().state, RunState::Running);
+        assert_eq!(gate.active.load(Ordering::SeqCst), 1);
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            cancel
+        )
+    })
+    .await
+    .expect("cancellation must end the wait promptly");
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "turn cancelled before model dispatch".into()
+        }
+    );
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Paused);
+    assert_eq!(
+        run.reason.as_deref(),
+        Some("turn cancelled before model dispatch")
+    );
+    assert!(gate.dispatch_dropped.load(Ordering::SeqCst));
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
+}
+
+#[tokio::test]
 async fn closed_engine_admission_blocks_the_run_with_a_durable_reason() {
     let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
     let inference = Arc::new(InferenceProbe {
@@ -2058,7 +2816,7 @@ async fn summary_revision_conflict_never_commits_a_stale_checkpoint() {
     assert_eq!(&history[..original.len()], original.as_slice());
     assert_eq!(history.len(), original.len() + 1);
     assert!(
-        matches!(&history.last().unwrap().payload, NodePayload::Message(message) if message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Concurrent correction"))))
+        matches!(&history.last().unwrap().payload, NodePayload::Message(message) if message.content.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains("Concurrent correction"))))
     );
     assert!(
         history
@@ -2150,7 +2908,7 @@ async fn pause_committed_before_completion_is_returned_as_paused() {
         panic!("executor must report the authoritative paused completion")
     };
     assert_eq!(Some(reason), run.reason);
-    assert!(fixture.history().iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Assistant && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "The final answer remains saved.")))));
+    assert!(fixture.history().iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Assistant && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text == "The final answer remains saved.")))));
     assert!(fixture.tools().is_empty());
     assert_eq!(server.finish().await.len(), 1);
 }
@@ -2495,6 +3253,7 @@ async fn large_assistant_text_and_thinking_keep_distinct_exact_blob_bodies() {
             source,
             preview,
             kind,
+            ..
         } = block
         else {
             panic!("large output must preserve its explicit text kind");
@@ -2517,7 +3276,14 @@ async fn large_assistant_text_and_thinking_keep_distinct_exact_blob_bodies() {
         &RequestOptions::default(),
     )
     .unwrap();
-    assert!(request.messages.iter().any(|message| matches!(message, quip_models::RequestMessage::Assistant { text: replayed, thinking: Some(reasoning), .. } if replayed == &text && reasoning == &thinking)));
+    assert!(
+        request
+            .messages
+            .iter()
+            .filter_map(quip_models::RequestMessage::chat_assistant)
+            .any(|replayed| replayed.text == text
+                && replayed.thinking.as_deref() == Some(thinking.as_str()))
+    );
     let request = quip_agent::bridge::prepare_request(
         &projection,
         &fixture.executor.blobs,
@@ -2527,6 +3293,12 @@ async fn large_assistant_text_and_thinking_keep_distinct_exact_blob_bodies() {
         },
     )
     .unwrap();
-    assert!(request.messages.iter().any(|message| matches!(message, quip_models::RequestMessage::Assistant { text: replayed, thinking: None, .. } if replayed == &text)));
+    assert!(
+        request
+            .messages
+            .iter()
+            .filter_map(quip_models::RequestMessage::chat_assistant)
+            .any(|replayed| replayed.text == text && replayed.thinking.is_none())
+    );
     assert_eq!(server.finish().await.len(), 1);
 }

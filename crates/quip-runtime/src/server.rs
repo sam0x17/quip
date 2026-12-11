@@ -2,7 +2,8 @@ use crate::{
     ExecutionConfig,
     context_page::read_context,
     engine::{
-        EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
+        EngineControl, EngineController, EnginePlan, EngineRequest, ManagedLlamaPlan,
+        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, omlx::ManagedOmlxPlan,
     },
     environment_purge,
     ephemeral::{EphemeralChat, EphemeralChats},
@@ -18,6 +19,7 @@ use base64::Engine;
 use quip_store::{BlobStore, Store};
 use quip_types::*;
 use std::{
+    collections::VecDeque,
     future::Future,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
@@ -32,17 +34,87 @@ use tokio::{
     task::JoinSet,
 };
 
-type EngineChange = Pin<
-    Box<
-        dyn Future<
-                Output = (
-                    EngineController,
-                    EngineControl,
-                    std::result::Result<EngineStatus, ProtocolError>,
-                ),
-            > + Send,
-    >,
->;
+type EngineChange = Pin<Box<dyn Future<Output = (EngineController, ChangeEnd)> + Send>>;
+
+/// How an engine transition ended.
+enum ChangeEnd {
+    /// An engine command, answered once it has run.
+    Command(
+        EngineControl,
+        std::result::Result<EngineStatus, ProtocolError>,
+    ),
+    /// A capacity probe.
+    Probe(ProbeEnd),
+    /// Production started again after a probe left it stopped for a daemon
+    /// stop that did not happen.
+    Relaunch(std::result::Result<EngineStatus, ProtocolError>),
+}
+
+/// Run `command` as the engine's transition, answering `control` when it
+/// ends.
+fn engine_command(
+    mut controller: EngineController,
+    paths: &RuntimePaths,
+    control: EngineControl,
+    command: EngineCommand,
+) -> EngineChange {
+    let paths = paths.clone();
+    Box::pin(async move {
+        let result = controller.command(&paths, command).await;
+        (controller, ChangeEnd::Command(control, result))
+    })
+}
+
+/// Start production again, once, as the engine's transition.
+fn relaunch(mut controller: EngineController, paths: &RuntimePaths) -> EngineChange {
+    let paths = paths.clone();
+    Box::pin(async move {
+        let result = controller.relaunch_after_probe(&paths).await;
+        (controller, ChangeEnd::Relaunch(result))
+    })
+}
+
+/// Wait at most [`PROBE_CANCEL_BOUND`] for the running transition to end.
+async fn bounded_change(
+    change: &mut Option<EngineChange>,
+) -> Option<(EngineController, ChangeEnd)> {
+    let ended = tokio::time::timeout(PROBE_CANCEL_BOUND, change.as_mut()?)
+        .await
+        .ok()?;
+    *change = None;
+    Some(ended)
+}
+
+/// Settle a transition that ended: keep a probe's run, and return the
+/// command to answer, if one ended.
+fn settle_change(
+    controller: &mut EngineController,
+    end: ChangeEnd,
+    probe: &mut Option<ProbeHandle>,
+) -> Option<EngineControlReply> {
+    match end {
+        ChangeEnd::Command(control, result) => Some((control, result)),
+        ChangeEnd::Probe(end) => {
+            *probe = None;
+            controller.ended_probe(&end);
+            None
+        }
+        ChangeEnd::Relaunch(result) => {
+            if let Err(error) = result {
+                eprintln!(
+                    "quip: could not start the engine again after a capacity probe: {error}. \
+                     Run `quip engine start` to retry."
+                );
+            }
+            None
+        }
+    }
+}
+
+type EngineControlReply = (
+    EngineControl,
+    std::result::Result<EngineStatus, ProtocolError>,
+);
 
 /// Tool summary requests one connection may make in a second, on average
 /// and at once. More are answered `Busy`, and the client asks again on a
@@ -102,6 +174,70 @@ pub struct ServeOptions {
     /// the custom prompt and skill settings from the saved file when they
     /// start, and inspections report both applied revisions.
     pub settings: Option<SettingsBaseline>,
+    /// Closes a client connection that sends nothing for this long, instead
+    /// of after 60 seconds. Tests of clients that keep their connections
+    /// open, such as the session RPC's keepalive, shorten it.
+    #[doc(hidden)]
+    pub client_idle_limit: Option<Duration>,
+    /// Probes run this script instead of measuring.
+    #[cfg(test)]
+    pub(crate) probe_script: Option<Arc<crate::engine::ProbeScript>>,
+    /// The automatic probe's idle window instead of ten minutes.
+    #[cfg(test)]
+    pub(crate) auto_probe_idle: Option<Duration>,
+}
+
+/// When the daemon may start an automatic probe under `auto_probe =
+/// "idle"`: once nothing has run for a whole window. Any turn, summary,
+/// model request or engine transition starts the window again, and so
+/// does each check of the receipt, so the host is read at most once per
+/// window.
+struct AutoProbeTimer {
+    window: Duration,
+    idle_since: tokio::time::Instant,
+    tick: tokio::time::Interval,
+    /// The last refusal said, so it is said once.
+    refused: Option<String>,
+}
+
+impl AutoProbeTimer {
+    fn new(window: Duration) -> Self {
+        // Activity between ticks is seen at the next one, a few seconds
+        // late at most in a ten-minute window.
+        let period = (window / 20).clamp(Duration::from_millis(10), Duration::from_secs(5));
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            window,
+            idle_since: tokio::time::Instant::now(),
+            tick,
+            refused: None,
+        }
+    }
+
+    fn busy(&mut self) {
+        self.idle_since = tokio::time::Instant::now();
+    }
+
+    /// The window has passed with nothing running. It starts again, so a
+    /// probe that is not due is asked about once per window.
+    fn elapsed(&mut self) -> bool {
+        if self.idle_since.elapsed() < self.window {
+            return false;
+        }
+        self.busy();
+        true
+    }
+
+    fn refused(&mut self, error: &ProtocolError) {
+        if self.refused.as_deref() != Some(error.message.as_str()) {
+            eprintln!(
+                "quip: the automatic capacity probe did not start: {}",
+                error.message
+            );
+            self.refused = Some(error.message.clone());
+        }
+    }
 }
 
 pub type ReadyCallback = Box<dyn FnOnce(&DaemonIdentity) -> Result<()> + Send>;
@@ -168,6 +304,7 @@ async fn serve_inner(
     let guard = Arc::new(StateGuard::acquire(&paths)?);
     let paths = guard.paths.clone();
     let socket_path = guard.paths.socket();
+    let client_idle_limit = options.client_idle_limit;
     if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
         if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(RuntimeError::State(
@@ -249,12 +386,33 @@ async fn serve_inner(
             .map_err(RuntimeError::State)?;
         let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
             .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
-        let (engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let (mut engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        #[cfg(test)]
+        if let Some(script) = options.probe_script.take() {
+            engine.script_probes(script);
+        }
+        let engine_routes = engine.routes();
+        // A managed engine resolved its receipt when it launched, and does
+        // again at each later launch; only an external endpoint applies one here.
         if let Some(config) = &mut execution {
             config.apply_capacity_receipt(&paths.state);
         }
+        // `auto_probe = "idle"` is read from the settings the daemon
+        // started with, as every other setting.
+        let mut auto_probe = (engine.auto_probe_mode() == AutoProbe::Idle && engine_routes.is_some()).then(|| {
+            #[cfg(test)]
+            let window = options.auto_probe_idle.unwrap_or(crate::capacity::auto_probe::AUTO_PROBE_IDLE);
+            #[cfg(not(test))]
+            let window = crate::capacity::auto_probe::AUTO_PROBE_IDLE;
+            AutoProbeTimer::new(window)
+        });
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
+        let mut probe: Option<ProbeHandle> = None;
+        // `quip engine stop` requests that arrived during a probe, which run
+        // once it has ended.
+        let mut held_stops: VecDeque<(EngineControl, EngineCommand)> = VecDeque::new();
         let display_profile = execution.as_ref().map(|config| Arc::new(config.daemon_display(live_settings.clone())));
         let foreign_imports = crate::interchange::ForeignServices::new(
             execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
@@ -297,6 +455,23 @@ async fn serve_inner(
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
+            if let Some(routes) = &engine_routes {
+                routes.set_owners(supervisor.as_ref().map_or(0, Supervisor::engine_owners));
+            }
+            if engine_change.is_none() && let Some((control, command)) = held_stops.pop_front() {
+                if admission.is_open() {
+                    engine_change = Some(engine_command(engine.take().expect("engine controller"), &paths, control, command));
+                } else {
+                    let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                }
+                continue;
+            }
+            if engine_change.is_none()
+                && admission.is_open()
+                && engine.as_ref().is_some_and(EngineController::needs_relaunch)
+            {
+                engine_change = Some(relaunch(engine.take().expect("engine controller"), &paths));
+            }
             let goal_deadline = if admission.is_open() {
                 supervisor.as_ref().and_then(Supervisor::goal_deadline)
             } else {
@@ -308,9 +483,43 @@ async fn serve_inner(
                 None
             };
             let monitor_engine = engine.as_ref().is_some_and(EngineController::has_process);
+            if let Some(timer) = &mut auto_probe
+                && (engine_change.is_some()
+                    || probe.is_some()
+                    || engine_routes.as_ref().is_some_and(|routes| !routes.is_idle()))
+            {
+                timer.busy();
+            }
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
+                    // A lifecycle stop first ends a probe. Production stays
+                    // stopped when the daemon will stop: a forced stop, or one
+                    // with no work to refuse it. A refused stop relaunches it.
+                    if let Some(handle) = probe.as_ref().filter(|_| !matches!(control.command, LifecycleCommand::Inspect)) {
+                        let stopping = match &control.command {
+                            LifecycleCommand::Prepare { ticket } => {
+                                ticket.force || !supervisor.as_ref().is_some_and(Supervisor::has_owners)
+                            }
+                            _ => false,
+                        };
+                        handle.stop(if stopping { ProbeStop::Daemon } else { ProbeStop::Cancel });
+                        let Some((mut controller, end)) = bounded_change(&mut engine_change).await else {
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the capacity probe has not stopped yet; retry")));
+                            continue;
+                        };
+                        let reply = settle_change(&mut controller, end, &mut probe);
+                        engine = Some(controller);
+                        if let Some((control, result)) = reply {
+                            let _ = control.reply.send(result.map(ServerResult::Engine));
+                        }
+                        if let Some(supervisor) = &mut supervisor {
+                            supervisor.notify_agent_scheduler();
+                            if let Err(error) = supervisor.wake_engine_goals().await {
+                                break Err(error);
+                            }
+                        }
+                    }
                     if engine_change.is_some() && !matches!(control.command, LifecycleCommand::Inspect) {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
                         continue;
@@ -324,12 +533,103 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = engine_controls.recv() => {
+                    if let Some(handle) = &probe {
+                        // A probe answers from its progress; `quip engine
+                        // stop` ends it first and then inhibits the engine.
+                        // Its status reads the chats it affects off this
+                        // loop, which polls the probe and its watchdog.
+                        if control.request == EngineRequest::Capacity(CapacityCommand::Status) {
+                            let status = handle.capacity_status();
+                            match &supervisor {
+                                Some(supervisor) => supervisor.answer_capacity_status(status, control.reply),
+                                None => {
+                                    let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
+                                }
+                            }
+                            continue;
+                        }
+                        let reply = match &control.request {
+                            EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status())),
+                            EngineRequest::Capacity(CapacityCommand::Status) => {
+                                Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
+                            }
+                            // One probe runs at a time. The refusal names it,
+                            // so a client asking for something else, such as
+                            // a dry run, does not take it for its own.
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::Apply(_)) => {
+                                Err(handle.busy())
+                            }
+                            EngineRequest::Capacity(CapacityCommand::Cancel) => {
+                                handle.stop(ProbeStop::Cancel);
+                                Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
+                            }
+                            EngineRequest::Engine(EngineCommand::Stop { .. }) => {
+                                handle.stop(ProbeStop::Inhibit);
+                                Err(handle.busy())
+                            }
+                            EngineRequest::Engine(_) => Err(handle.busy()),
+                        };
+                        let EngineRequest::Engine(command @ EngineCommand::Stop { .. }) = control.request else {
+                            let _ = control.reply.send(reply);
+                            continue;
+                        };
+                        // The stop runs once the probe has ended, however
+                        // long its engine takes to stop; the probe leaves
+                        // production stopped and inhibited meanwhile.
+                        held_stops.push_back((control, command));
+                        continue;
+                    }
                     if engine_change.is_some() {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
                         continue;
                     }
-                    if control.command == EngineCommand::Status {
-                        let result = engine.as_mut().expect("engine controller").command(&paths, control.command).await;
+                    let command = match control.request.clone() {
+                        EngineRequest::Engine(command) => command,
+                        EngineRequest::Capacity(request @ (CapacityCommand::Status | CapacityCommand::Cancel)) => {
+                            let status = engine.as_ref().expect("engine controller").capacity_status(&paths);
+                            // A client plans a probe from the chats it would
+                            // affect; only a daemon-owned engine is probed.
+                            if request == CapacityCommand::Status
+                                && status.current.is_some()
+                                && let Some(supervisor) = &supervisor
+                            {
+                                supervisor.answer_capacity_status(status, control.reply);
+                            } else {
+                                let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
+                            }
+                            continue;
+                        }
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::Apply(_))) => {
+                            if !admission.is_open() {
+                                let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                                continue;
+                            }
+                            let controller = engine.take().expect("engine controller");
+                            let begun = match command {
+                                CapacityCommand::Apply(request) => controller.begin_apply(&paths, request).await,
+                                CapacityCommand::Start(request) => controller.begin_probe(&paths, request).await,
+                                CapacityCommand::Status | CapacityCommand::Cancel => unreachable!("matched above"),
+                            };
+                            match begun {
+                                Ok((handle, transition)) => {
+                                    let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(handle.capacity_status()))));
+                                    probe = Some(handle);
+                                    engine_change = Some(Box::pin(async move {
+                                        let (controller, end) = transition.await;
+                                        (controller, ChangeEnd::Probe(end))
+                                    }));
+                                }
+                                Err(refused) => {
+                                    let (controller, error) = *refused;
+                                    engine = Some(controller);
+                                    let _ = control.reply.send(Err(error));
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if command == EngineCommand::Status {
+                        let result = engine.as_mut().expect("engine controller").command(&paths, command).await;
                         let _ = control.reply.send(result.map(ServerResult::Engine));
                         continue;
                     }
@@ -337,26 +637,27 @@ async fn serve_inner(
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                         continue;
                     }
-                    let mut controller = engine.take().expect("engine controller");
-                    let paths = paths.clone();
-                    engine_change = Some(Box::pin(async move {
-                        let result = controller.command(&paths, control.command).await;
-                        (controller, control, result)
-                    }));
+                    let controller = engine.take().expect("engine controller");
+                    engine_change = Some(engine_command(controller, &paths, control, command));
                 },
-                (controller, control, result) = async {
+                (mut controller, end) = async {
                     engine_change.as_mut().expect("engine transition").await
                 }, if engine_change.is_some() => {
                     engine_change = None;
+                    let reply = settle_change(&mut controller, end, &mut probe);
                     engine = Some(controller);
                     if let Some(supervisor) = &mut supervisor {
                         supervisor.notify_agent_scheduler();
                         if let Err(error) = supervisor.wake_engine_goals().await {
-                            let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
+                            if let Some((control, _)) = reply {
+                                let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
+                            }
                             continue;
                         }
                     }
-                    let _ = control.reply.send(result.map(ServerResult::Engine));
+                    if let Some((control, result)) = reply {
+                        let _ = control.reply.send(result.map(ServerResult::Engine));
+                    }
                 },
                 result = async {
                     engine.as_mut().and_then(EngineController::process)
@@ -364,6 +665,31 @@ async fn serve_inner(
                 }, if monitor_engine => {
                     if let Err(error) = result { break Err(error); }
                     engine.as_mut().expect("engine controller").exited();
+                },
+                _ = async { auto_probe.as_mut().expect("automatic probe timer").tick.tick().await },
+                    if auto_probe.is_some() && engine_change.is_none() && admission.is_open() => {
+                    let timer = auto_probe.as_mut().expect("automatic probe timer");
+                    if !timer.elapsed() { continue; }
+                    let Some(controller) = engine.take() else { continue };
+                    if controller.auto_probe_due(&paths).is_err() {
+                        engine = Some(controller);
+                        continue;
+                    }
+                    match controller.begin_auto_probe(&paths).await {
+                        Ok((handle, transition)) => {
+                            eprintln!("quip: this host's capacity is not measured; the daemon was idle, so it started a capacity probe (auto_probe = \"idle\")");
+                            probe = Some(handle);
+                            engine_change = Some(Box::pin(async move {
+                                let (controller, end) = transition.await;
+                                (controller, ChangeEnd::Probe(end))
+                            }));
+                        }
+                        Err(refused) => {
+                            let (controller, error) = *refused;
+                            engine = Some(controller);
+                            timer.refused(&error);
+                        }
+                    }
                 },
                 () = admission.changed() => {},
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
@@ -435,6 +761,7 @@ async fn serve_inner(
                         admission: admission.clone(),
                         lifecycle: lifecycle_sender.clone(),
                         engine: engine_sender.clone(),
+                        idle_limit: client_idle_limit,
                         transfer: TransferServices {
                             database: paths.database(),
                             state: paths.state.clone(),
@@ -454,8 +781,17 @@ async fn serve_inner(
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-        if let Some(change) = engine_change {
-            let (controller, _, _) = change.await;
+        if let Some(handle) = &probe {
+            handle.stop(ProbeStop::Daemon);
+        }
+        if probe.is_some() {
+            // A probe that does not end in time is recovered at the next
+            // start from its record.
+            if let Some((controller, _)) = bounded_change(&mut engine_change).await {
+                engine = Some(controller);
+            }
+        } else if let Some(change) = engine_change {
+            let (controller, _) = change.await;
             engine = Some(controller);
         }
         if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
@@ -498,6 +834,8 @@ struct ConnectionServices {
     admission: Admission,
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
+    /// Replaces the 60-second idle limit, for tests.
+    idle_limit: Option<Duration>,
     transfer: TransferServices,
     /// The canonical state directory, whose snapshot files commands name.
     state: PathBuf,
@@ -527,6 +865,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         admission,
         lifecycle,
         engine,
+        idle_limit,
         transfer: transfer_services,
         state,
     } = services;
@@ -538,7 +877,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     let mut tool_summaries = RequestPace::default();
     let mut stream = BufReader::new(stream);
     loop {
-        let frame = tokio::time::timeout(transfer.idle_timeout(), framing::read_frame(&mut stream))
+        let idle = idle_limit.map_or(transfer.idle_timeout(), |limit| {
+            limit.min(transfer.idle_timeout())
+        });
+        let frame = tokio::time::timeout(idle, framing::read_frame(&mut stream))
             .await
             .map_err(|_| RuntimeError::State("idle local client timed out".into()))??;
         let Some(frame) = frame else {
@@ -734,9 +1076,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Ok(ServerResult::DisplayProfile(
                 crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
             ))
-        } else if let ClientAction::Engine(command) = request.action {
+        } else if let ClientAction::Engine(_) | ClientAction::Capacity(_) = &request.action {
+            let request = match request.action {
+                ClientAction::Engine(command) => EngineRequest::Engine(command),
+                ClientAction::Capacity(command) => EngineRequest::Capacity(*command),
+                _ => unreachable!("engine request"),
+            };
             let (reply, response) = oneshot::channel();
-            match engine.try_send(EngineControl { command, reply }) {
+            match engine.try_send(EngineControl { request, reply }) {
                 Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                 Err(_) => Err(protocol(
                     ErrorCode::Busy,
@@ -957,6 +1304,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
                     | ClientAction::ListChatModels
+                    | ClientAction::CheckProvider { .. }
                     | ClientAction::AgentCommand(_)
                     | ClientAction::KillJob { .. }
                     | ClientAction::Mcp(_)
@@ -1144,6 +1492,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             _ => None,
         },
         ClientAction::GetChatModels { session_id }
+        | ClientAction::CheckProvider { session_id, .. }
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
         ClientAction::RunExtensionCommand(request) => Some(request.session_id),
@@ -1298,6 +1647,7 @@ fn dispatch(
         | ClientAction::ListEphemeral
         | ClientAction::Lifecycle(_)
         | ClientAction::Engine(_)
+        | ClientAction::Capacity(_)
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
@@ -1308,6 +1658,7 @@ fn dispatch(
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
         | ClientAction::ListChatModels
+        | ClientAction::CheckProvider { .. }
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
         | ClientAction::KillJob { .. }

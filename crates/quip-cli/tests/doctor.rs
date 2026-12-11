@@ -138,6 +138,161 @@ fn doctor_reports_invalid_settings_without_copying_them_into_the_report() {
     assert!(!paths.state.exists());
 }
 
+/// Answer the doctor's requests on the daemon socket as a daemon whose
+/// model dispatch waits for the GPU.
+fn waiting_daemon(paths: &RuntimePaths, wait: &str) -> thread::JoinHandle<()> {
+    fake_daemon(paths, wait, None)
+}
+
+/// Answer the doctor's requests on the daemon socket as a daemon whose
+/// model dispatch waits for the GPU with `wait`, and which holds chats to
+/// `cap` tokens after capacity errors.
+fn fake_daemon(paths: &RuntimePaths, wait: &str, cap: Option<u64>) -> thread::JoinHandle<()> {
+    use quip_types::{
+        CapacityHealth, CapacityStatus, ClientAction, ClientRequest, CommandId, DaemonIdentity,
+        EngineBackend, EngineStatus, LifecycleStatus, ServerResponse, ServerResult,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    std::fs::create_dir(&paths.state).unwrap();
+    std::fs::set_permissions(&paths.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
+    let identity = DaemonIdentity {
+        instance_id: CommandId::new(),
+        pid: 4242,
+        state_dir: paths.state.clone(),
+        config_dir: paths.config.clone(),
+        executable: "/usr/bin/quip".into(),
+        service_id: None,
+    };
+    let wait = wait.to_owned();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut line = String::new();
+        while {
+            line.clear();
+            reader.read_line(&mut line).unwrap() > 0
+        } {
+            let request: ClientRequest = serde_json::from_str(&line).unwrap();
+            let result = match request.action {
+                ClientAction::Lifecycle(_) => ServerResult::Lifecycle(LifecycleStatus {
+                    identity: identity.clone(),
+                    generation: 1,
+                    admission_open: true,
+                    operation: None,
+                    settings: None,
+                    goals_paused_at_startup: 0,
+                }),
+                ClientAction::GetDisplayProfile => ServerResult::DisplayProfile(None),
+                ClientAction::Engine(_) => ServerResult::Engine(EngineStatus {
+                    backend: EngineBackend::LlamaCpp,
+                    inhibited: false,
+                    process_id: Some(4243),
+                    activity: None,
+                    affected_runs: Vec::new(),
+                    gpu_wait: Some(wait.clone()),
+                    probe: None,
+                }),
+                ClientAction::Capacity(_) => ServerResult::Capacity(Box::new(CapacityStatus {
+                    backend: EngineBackend::External,
+                    current: None,
+                    run: None,
+                    work: None,
+                    health: cap.map(|cap| CapacityHealth {
+                        cap_tokens: Some(cap),
+                        ..CapacityHealth::default()
+                    }),
+                    auto_probe: Default::default(),
+                })),
+                other => panic!("unexpected doctor request {other:?}"),
+            };
+            let response = ServerResponse {
+                version: request.version,
+                request_id: request.request_id,
+                result: Ok(result),
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).unwrap();
+        }
+    })
+}
+
+#[test]
+fn doctor_reports_why_a_model_dispatch_waits_for_the_gpu() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    // The daemon reports the directories the CLI resolves.
+    let directory = root.path().canonicalize().unwrap();
+    let paths = RuntimePaths::new(directory.join("state"), directory.join("config")).unwrap();
+    let wait = "Another compute job is using the GPU. Process 48213 (python3) uses 600 MiB.";
+    let daemon = waiting_daemon(&paths, wait);
+    let output = doctor(&paths);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(diagnostic(&report, "daemon"), "ok", "{report}");
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "gpu_wait")
+        .unwrap();
+    assert_eq!(check["status"], "notice");
+    assert_eq!(
+        check["detail"],
+        format!("A model dispatch waits for the GPU: {wait}")
+    );
+    daemon.join().unwrap();
+}
+
+/// The cap repeated capacity errors set lives in the daemon's memory, so
+/// doctor reports the one the running daemon holds, not one the health
+/// record's errors would call for.
+#[test]
+fn doctor_reports_the_cap_the_running_daemon_holds() {
+    use quip_runtime::capacity::{AppliedCapacity, CapacityTarget, write_applied};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let directory = root.path().canonicalize().unwrap();
+    let paths = RuntimePaths::new(directory.join("state"), directory.join("config")).unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+            context_tokens: 200_000,
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(settings.clone())
+        .unwrap();
+    let daemon = fake_daemon(&paths, "Waiting.", Some(135_000));
+    let target = CapacityTarget::for_settings(&settings).unwrap();
+    let lookup = target.lookup(&paths.state);
+    let capacity = target.resolve_lookup(lookup.clone());
+    write_applied(
+        &paths.state,
+        &AppliedCapacity::new(&target.profile, &lookup, &capacity, 1, 1_796_774_400_000),
+    )
+    .unwrap();
+    let output = doctor(&paths);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = capacity_check(&report);
+    assert_eq!(check["data"]["health"]["cap_tokens"], 135_000, "{check}");
+    assert!(
+        check["data"]["health"]["recorded_cap_tokens"].is_null(),
+        "{check}"
+    );
+    assert_eq!(check["status"], "notice");
+    assert!(
+        check["detail"].as_str().unwrap().contains(
+            "The running daemon holds chats to 135,000 tokens after capacity errors until the \
+             engine launches again."
+        ),
+        "{check}"
+    );
+    daemon.join().unwrap();
+}
+
 struct Daemon(Child);
 
 impl Drop for Daemon {
@@ -239,13 +394,17 @@ fn doctor_compares_live_startup_settings_and_keeps_endpoint_secrets_private() {
     );
 }
 
-fn context_detail(report: &Value) -> (&str, &str) {
-    let check = report["checks"]
+fn capacity_check(report: &Value) -> &Value {
+    report["checks"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|check| check["name"] == "context")
-        .unwrap();
+        .find(|check| check["name"] == "capacity")
+        .unwrap()
+}
+
+fn capacity_detail(report: &Value) -> (&str, &str) {
+    let check = capacity_check(report);
     (
         check["status"].as_str().unwrap(),
         check["detail"].as_str().unwrap(),
@@ -278,12 +437,17 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     };
     let configured = report(&paths);
     assert_eq!(
-        context_detail(&configured),
+        capacity_detail(&configured),
         (
             "ok",
-            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 200,000 tokens (configured backend limit; not measured on this host). Chats can choose a lower ceiling in /model."
+            "Context ceiling 200,000 tokens (configured backend limit; not measured on this host); requested 200,000 tokens (the endpoint's context). 1 instance. Chats can choose a lower ceiling in /model."
         )
     );
+    let data = &capacity_check(&configured)["data"];
+    assert_eq!(data["receipt"]["state"], "missing");
+    assert_eq!(data["pins"]["context_tokens"], 200_000);
+    assert_eq!(data["fallback"]["applies"], false);
+    assert!(data["last_run"].is_null() && data["health"].is_null());
     assert!(!paths.state.exists(), "doctor must not create state");
 
     let target = CapacityTarget::for_settings(&settings).unwrap();
@@ -299,12 +463,16 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     assert!(!receipt_text.contains("quip-doctor-private"));
     let measured = report(&paths);
     assert_eq!(
-        context_detail(&measured),
+        capacity_detail(&measured),
         (
             "ok",
-            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 65,536 tokens (measured on 2026-12-09). Chats can choose a lower ceiling in /model."
+            "Context ceiling 65,536 tokens (measured 2026-12-09); requested 200,000 tokens (the endpoint's context). 1 instance. Chats can choose a lower ceiling in /model."
         )
     );
+    let data = &capacity_check(&measured)["data"];
+    assert_eq!(data["receipt"]["state"], "matched");
+    assert_eq!(data["receipt"]["measured_at"], 1_796_774_400_000_u64);
+    assert_eq!(data["receipt"]["method"], "test");
 
     let other_host = CapacityReceipt::new(
         CapacityProfile {
@@ -317,13 +485,22 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     );
     write_receipt(&paths.state, &other_host).unwrap();
     let stale = report(&paths);
-    let (status, detail) = context_detail(&stale);
+    let (status, detail) = capacity_detail(&stale);
     assert_eq!(status, "notice");
     assert!(
-        detail.contains("effective ceiling of 200,000 tokens"),
+        detail.starts_with("Context ceiling 200,000 tokens"),
         "{detail}"
     );
-    assert!(detail.contains("another host or profile"), "{detail}");
+    assert!(
+        detail.contains(
+            "The saved measurement of 65,536 tokens from 2026-12-09 is for another profile: host \
+             sha256:another-…"
+        ),
+        "{detail}"
+    );
+    let data = &capacity_check(&stale)["data"];
+    assert_eq!(data["receipt"]["state"], "stale");
+    assert_eq!(data["stale_fields"][0]["field"], "host");
 
     // A receipt below the usable minimum is ignored and reported.
     let small = CapacityReceipt::new(
@@ -341,11 +518,15 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     )
     .unwrap();
     let below = report(&paths);
-    let (status, detail) = context_detail(&below);
+    let (status, detail) = capacity_detail(&below);
     assert_eq!(status, "notice");
     assert!(
-        detail.contains("effective ceiling of 200,000 tokens"),
+        detail.starts_with("Context ceiling 200,000 tokens"),
         "{detail}"
+    );
+    assert_eq!(
+        capacity_check(&below)["data"]["receipt"]["state"],
+        "below_minimum"
     );
     assert!(
         detail.contains("below the 16,384-token minimum"),
@@ -383,10 +564,10 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
     };
     let current = report();
     assert_eq!(
-        context_detail(&current),
+        capacity_detail(&current),
         (
             "ok",
-            "Requested 200,000 tokens; the running daemon uses an effective ceiling of 200,000 tokens (configured backend limit; not measured on this host). Chats can choose a lower ceiling in /model."
+            "Context ceiling 200,000 tokens (configured backend limit; not measured on this host); requested 200,000 tokens (the endpoint's context). 1 instance. Chats can choose a lower ceiling in /model."
         )
     );
 
@@ -399,15 +580,110 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
     .unwrap();
     let measured = report();
     assert_eq!(
-        context_detail(&measured),
+        capacity_detail(&measured),
         (
             "notice",
-            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 65,536 tokens (measured on 2026-12-09). The running daemon uses 200,000 tokens; it reads settings and capacity receipts when it starts. Chats can choose a lower ceiling in /model."
+            "Context ceiling 65,536 tokens (measured 2026-12-09); requested 200,000 tokens (the endpoint's context). 1 instance. The running daemon uses 200,000 tokens; it reads settings and capacity receipts when it starts. Chats can choose a lower ceiling in /model."
         )
     );
     assert_eq!(
         endpoint.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
+    );
+}
+
+/// `quip --version` and the doctor name the build's commit the same way:
+/// the release, then the Git commit shortened to 12 characters, a
+/// packager's `QUIP_BUILD_COMMIT`, or `unknown` for a build outside a Git
+/// checkout (`build_identity`'s tests cover that case).
+#[test]
+fn version_and_doctor_name_the_same_build_commit() {
+    let build = quip_runtime::build_identity();
+    let expected = format!("{} ({})", env!("CARGO_PKG_VERSION"), build.short_commit());
+    let output = Command::new(env!("CARGO_BIN_EXE_quip"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("quip {expected}\n")
+    );
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    let output = doctor(&paths);
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["commit"], build.short_commit());
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "version")
+        .unwrap();
+    assert_eq!(check["status"], "ok");
+    assert_eq!(check["detail"], format!("quip {expected}"));
+    let text = command(&paths).arg("doctor").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains(&format!("[ok] version  quip {expected}\n")),
+        "{text:?}"
+    );
+}
+
+/// With a managed backend saved, the doctor's `engine` check warns when
+/// `quip engine stop` left the engine stopped, and says how to start it.
+#[test]
+fn doctor_warns_when_quip_engine_stop_left_the_engine_stopped() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        })
+        .unwrap();
+    let engine = |paths: &RuntimePaths| -> (String, String) {
+        // The backend check fails without model files; the report is still
+        // complete.
+        let report: Value = serde_json::from_slice(&doctor(paths).stdout).unwrap();
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "engine")
+            .unwrap()
+            .clone();
+        (
+            check["status"].as_str().unwrap().into(),
+            check["detail"].as_str().unwrap().into(),
+        )
+    };
+    assert_eq!(engine(&paths).0, "ok");
+    std::fs::create_dir(&paths.state).unwrap();
+    std::fs::set_permissions(&paths.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(paths.state.join("inference-engine"))
+        .unwrap()
+        .write_all(b"inhibited-v1\n")
+        .unwrap();
+    let (status, detail) = engine(&paths);
+    assert_eq!(status, "warn");
+    assert!(detail.contains("(intent inhibited-v1)"), "{detail}");
+    assert!(
+        detail.ends_with("Run `quip engine start` to use it."),
+        "{detail}"
+    );
+    let text = command(&paths).arg("doctor").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains("\n[warn] engine  The inference engine"),
+        "{text:?}"
     );
 }
 

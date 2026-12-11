@@ -181,12 +181,16 @@ mod tests {
             draft: Draft::default(),
             models: Vec::new(),
             max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
             session: Arc::new(Refusing),
             preferences: Saved {
                 ui,
                 ..Saved::default()
             },
             overview: Default::default(),
+            theme_paths: Vec::new(),
         })
     }
 

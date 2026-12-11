@@ -1,0 +1,354 @@
+//! An in-process fake of the pinned oMLX 0.8.5 server's probe surface.
+//!
+//! `/health` reports this process as the server with the memory guard's
+//! `engine_pool.final_ceiling`, `/api/status` the model's state and memory,
+//! and `/v1/tokenize` a count from a scriptable function of the message
+//! text. A chat request is charged `estimate = current + bytes per token x
+//! prompt tokens`, as the guard estimates: above the limit it gets the guard's
+//! `prefill_memory_exceeded` refusal with the fields of the 2026-12-08
+//! attempt, and otherwise a stream of the prompt's markers and then the
+//! numbers from 1 until the output limit. Recall can go wrong above a prompt
+//! size, a stream can be cut off, and a response can end with the model
+//! evicted.
+
+use serde_json::{Value, json};
+use std::{
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+
+pub const KEY: &str = "fake-omlx-probe-key";
+pub const ALIAS: &str = "local-qwen4";
+/// Prompt tokens of an image at oMLX's largest size, with its delimiters.
+pub const IMAGE_TOKENS: u64 = 4_098;
+pub const GIB: u64 = 1 << 30;
+
+/// Prompt tokens for the given characters of message text and tool schemas.
+pub type Tokens = Arc<dyn Fn(usize) -> u64 + Send + Sync>;
+
+pub struct Script {
+    pub tokens: Tokens,
+    /// The server's memory with the model loaded, the guard's `current`.
+    pub resident_bytes: u64,
+    /// The guard's KV and attention estimate per prompt token.
+    pub guard_bytes_per_token: u64,
+    /// The guard's dynamic ceiling and the safety margin below it.
+    pub ceiling_bytes: u64,
+    pub margin_bytes: u64,
+    /// What `/health` reports as `engine_pool.final_ceiling` instead of
+    /// `ceiling_bytes`, as a later oMLX might.
+    pub reported_ceiling: Option<Value>,
+    /// Above this many prompt tokens the first two markers come back
+    /// swapped.
+    pub recall_limit: Option<u64>,
+    /// Cut the next stream off after its first chunk.
+    pub disconnect: bool,
+    /// Unload the model after the next response.
+    pub evict: bool,
+    pub loaded: bool,
+    pub token_counts: usize,
+    pub chats: usize,
+    /// The prompt tokens of each request the guard admitted.
+    pub admitted: Vec<u64>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            tokens: Arc::new(|chars| chars.div_ceil(4) as u64),
+            resident_bytes: 30 * GIB,
+            // 22 GiB per million tokens, the guard's own estimate on the
+            // M5 Max.
+            guard_bytes_per_token: 22 * GIB / 1_000_000,
+            ceiling_bytes: 96 * GIB,
+            margin_bytes: 3 * GIB,
+            reported_ceiling: None,
+            recall_limit: None,
+            disconnect: false,
+            evict: false,
+            loaded: false,
+            token_counts: 0,
+            chats: 0,
+            admitted: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct FakeOmlx {
+    pub address: SocketAddrV4,
+    script: Arc<Mutex<Script>>,
+}
+
+impl FakeOmlx {
+    pub async fn start(script: Script) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            unreachable!("bound an IPv4 listener")
+        };
+        let server = Self {
+            address,
+            script: Arc::new(Mutex::new(script)),
+        };
+        let serving = server.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serving.clone().serve(stream));
+            }
+        });
+        server
+    }
+
+    pub fn with<T>(&self, change: impl FnOnce(&mut Script) -> T) -> T {
+        change(&mut self.script.lock().unwrap())
+    }
+
+    async fn serve(self, stream: TcpStream) {
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let mut request = line.split_whitespace();
+        let method = request.next().unwrap_or_default().to_owned();
+        let path = request.next().unwrap_or_default().to_owned();
+        let (mut length, mut authorized) = (0, false);
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.parse().unwrap();
+                } else if name.eq_ignore_ascii_case("authorization") {
+                    authorized = value == format!("Bearer {KEY}");
+                }
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let mut stream = stream.into_inner();
+        let (status, content_type, response) = match (method.as_str(), path.as_str()) {
+            ("GET", "/health") => {
+                let ceiling = self.with(|script| {
+                    script
+                        .reported_ceiling
+                        .clone()
+                        .unwrap_or_else(|| json!(script.ceiling_bytes))
+                });
+                let health = json!({
+                    "status": "healthy",
+                    "pid": std::process::id(),
+                    "engine_pool": {"final_ceiling": ceiling},
+                });
+                ("200 OK", "application/json", health.to_string())
+            }
+            _ if !authorized => ("401 Unauthorized", "application/json", "{}".into()),
+            ("GET", "/api/status") => {
+                let status = self.with(|script| {
+                    json!({
+                        "status": "ok", "version": "0.8.5", "models_discovered": 1,
+                        "models_loaded": u8::from(script.loaded), "models_loading": 0,
+                        "active_requests": 0, "waiting_requests": 0,
+                        "model_memory_used": if script.loaded { script.resident_bytes } else { 0 },
+                    })
+                });
+                ("200 OK", "application/json", status.to_string())
+            }
+            ("GET", "/v1/models") => (
+                "200 OK",
+                "application/json",
+                json!({"data": [{"id": ALIAS}]}).to_string(),
+            ),
+            ("POST", "/v1/tokenize") => {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let count = self.with(|script| {
+                    script.token_counts += 1;
+                    prompt_tokens(script, &request)
+                });
+                let tokens = vec![0; count as usize];
+                let reply = json!({"count": count, "max_model_len": 1_048_576, "tokens": tokens});
+                ("200 OK", "application/json", reply.to_string())
+            }
+            ("POST", "/v1/chat/completions") => {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                return self.chat(stream, &request).await;
+            }
+            _ => ("404 Not Found", "application/json", "{}".into()),
+        };
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            response.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn chat(&self, mut stream: TcpStream, request: &Value) {
+        enum Reply {
+            Refuse(String),
+            Stream { answer: String, cut: bool },
+        }
+        let reply = self.with(|script| {
+            script.chats += 1;
+            let prompt = prompt_tokens(script, request) + images(request) * IMAGE_TOKENS;
+            let estimated = script.resident_bytes + script.guard_bytes_per_token * prompt;
+            let limit = script.ceiling_bytes - script.margin_bytes;
+            if estimated > limit {
+                return Reply::Refuse(guard_refusal(script, prompt, estimated, limit));
+            }
+            script.loaded = true;
+            script.admitted.push(prompt);
+            let reorder = script.recall_limit.is_some_and(|limit| prompt > limit);
+            let answer = recall_stream(request, prompt, reorder);
+            if std::mem::take(&mut script.evict) {
+                script.loaded = false;
+            }
+            Reply::Stream {
+                answer,
+                cut: std::mem::take(&mut script.disconnect),
+            }
+        });
+        match reply {
+            Reply::Refuse(body) => {
+                let head = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+            }
+            Reply::Stream { answer, cut } => {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                            Connection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes()).await;
+                let answer = if cut {
+                    // The first chunk only, then the connection drops.
+                    answer.split_inclusive("\n\n").next().unwrap().to_owned()
+                } else {
+                    answer
+                };
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        }
+        let _ = stream.shutdown().await;
+    }
+}
+
+/// Text prompt tokens of a chat or tokenize request, by the script's count
+/// of its message text and tool schemas. Images are counted apart.
+fn prompt_tokens(script: &Script, request: &Value) -> u64 {
+    let mut chars = 0;
+    for message in request["messages"].as_array().into_iter().flatten() {
+        match &message["content"] {
+            Value::String(text) => chars += text.len(),
+            Value::Array(parts) => {
+                for part in parts {
+                    if part["type"] == "text" {
+                        chars += part["text"].as_str().unwrap_or("").len();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(tools) = request.get("tools") {
+        chars += tools.to_string().len();
+    }
+    (script.tokens)(chars)
+}
+
+fn images(request: &Value) -> u64 {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .count() as u64
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.2}", bytes as f64 / GIB as f64)
+}
+
+/// oMLX 0.8.5's refusal body, as recorded for the 2026-12-08 attempt.
+fn guard_refusal(script: &Script, prompt: u64, estimated: u64, limit: u64) -> String {
+    let message = format!(
+        "oMLX prefill memory guard rejected this prompt: Prefill would require ~{} GB peak \
+         (current {} GB + KV+SDPA {} GB) but the prefill limit is {} GB (dynamic ceiling {} GB \
+         - safety margin {} GB).",
+        gib(estimated),
+        gib(script.resident_bytes),
+        gib(script.guard_bytes_per_token * prompt),
+        gib(limit),
+        gib(script.ceiling_bytes),
+        gib(script.margin_bytes),
+    );
+    json!({
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": null,
+            "code": "prefill_memory_exceeded",
+            "omlx_code": "prefill_memory_exceeded",
+            "estimated_bytes": estimated,
+            "limit_bytes": limit,
+        },
+        "type": "error",
+    })
+    .to_string()
+}
+
+/// The four codes after `Marker A: ` to `Marker D: ` in the request.
+fn markers(request: &Value) -> Vec<String> {
+    let text = request["messages"].to_string();
+    ['A', 'B', 'C', 'D']
+        .iter()
+        .filter_map(|label| {
+            let prefix = format!("Marker {label}: ");
+            let start = text.find(&prefix)? + prefix.len();
+            text.get(start..start + 9).map(str::to_owned)
+        })
+        .collect()
+}
+
+fn recall_stream(request: &Value, prompt: u64, reorder: bool) -> String {
+    let mut markers = markers(request);
+    if reorder {
+        markers.swap(0, 1);
+    }
+    let limit = request["max_tokens"].as_u64().unwrap();
+    let chunk = |delta: Value, finish: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+        )
+    };
+    let mut stream = chunk(
+        json!({"role": "assistant", "content": format!("{}\n", markers.join(" "))}),
+        Value::Null,
+    );
+    for number in 1..limit {
+        stream.push_str(&chunk(
+            json!({"content": format!("{number}\n")}),
+            Value::Null,
+        ));
+    }
+    stream.push_str(&chunk(json!({}), json!("length")));
+    stream.push_str(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": limit}})
+    ));
+    stream
+}

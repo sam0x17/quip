@@ -16,12 +16,14 @@ mod golden;
 mod input;
 mod keys;
 mod listing;
+mod login;
 mod mcp;
 mod models;
 mod patches;
 mod permissions;
 mod picker;
 mod preferences;
+mod probe;
 mod reload;
 pub(crate) mod render;
 mod retry;
@@ -41,9 +43,13 @@ use crate::{
     external_editor, goal,
     keymap::{Keymap, Platform},
     network::{self, Action, PickerRow, Update},
-    palette::{self, Probe},
+    palette::Probe,
     presentation,
     terminal::TerminalGuard,
+    theme::{
+        controller::{self, ThemeController},
+        registry::Registry,
+    },
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -71,6 +77,7 @@ pub(crate) async fn run(
     launch: Launch,
     requested_mode: Option<TerminalMode>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
+    presentation: crate::Presentation,
 ) -> Result<(), TuiError> {
     let mut client = tokio::time::timeout(
         Duration::from_secs(2),
@@ -128,6 +135,7 @@ pub(crate) async fn run(
     let mut app = App {
         ephemeral,
         profile,
+        probe: probe::Probe::new(Some(&paths.state)),
         paths: Some(paths),
         settings_source,
         screen: if standalone_picker {
@@ -140,23 +148,51 @@ pub(crate) async fn run(
         ..App::default()
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;
-    // Key bindings and display preferences apply before the first frame, including on resume.
+    // Key bindings, display preferences and the theme apply before the first frame, including
+    // on resume. A file theme shows at once; the system theme is solved when the terminal
+    // reports its colors.
     let platform = Platform::detect();
     app.keymap = Keymap::defaults(platform);
-    if let Some(paths) = &app.paths {
-        app.apply_keybindings(presentation::load(paths, platform).keybindings);
+    // The settings read before the terminal changed name the theme and the saved
+    // `theme_paths`; settings that cannot be read load the theme directories and flags only.
+    let saved = startup_settings
+        .as_ref()
+        .and_then(|settings| settings.as_ref().ok());
+    let loaded = app
+        .paths
+        .as_ref()
+        .map(|paths| presentation::load(paths, saved, &presentation, platform, &[]));
+    let setting = saved.and_then(|snapshot| snapshot.draft.appearance.theme.clone());
+    let mut registry = Registry::default();
+    if let Some(loaded) = loaded {
+        app.apply_keybindings(loaded.keybindings);
+        app.client_resources = reload::theme_resources(&loaded.themes);
+        registry = loaded.themes;
+        app.theme_paths = loaded.theme_paths;
     }
     if let Some(snapshot) = startup_settings {
         app.apply_startup_settings(snapshot);
     }
+    app.theme = ThemeController::new(
+        registry,
+        setting,
+        presentation.use_theme.clone(),
+        std::env::var("COLORFGBG").ok(),
+    );
+    // `/reload` reads the theme files again with the same flags.
+    app.presentation = presentation;
     let mut probe = Probe::query();
     app.truecolor = probe.truecolor();
-    app.apply_palette();
+    app.theme.set_truecolor(app.truecolor);
+    app.apply_theme();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
+    theme_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_read: Option<tokio::task::JoinHandle<controller::Reloaded>> = None;
     // Saved agent permissions another terminal changed reach this chat's
     // extension commands within a second, also while it is idle.
     let mut settings_watch = tokio::time::interval(Duration::from_secs(1));
@@ -212,6 +248,24 @@ pub(crate) async fn run(
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
             }
+            // The theme watcher: look at the shown custom theme's file, and read it again off
+            // the UI thread once a change has settled.
+            _ = theme_watch.tick(), if theme_read.is_none() && app.theme.watching() => {
+                let mut stamps = Vec::new();
+                for file in app.theme.watched_files() {
+                    let metadata = tokio::fs::metadata(&file).await.ok();
+                    stamps.push(metadata.as_ref().and_then(controller::Stamp::of));
+                }
+                if let Some(read) = app.theme.watch_tick(&stamps) {
+                    theme_read = Some(tokio::task::spawn_blocking(move || read.run()));
+                }
+            }
+            reloaded = async { theme_read.as_mut().expect("a theme read").await }, if theme_read.is_some() => {
+                theme_read = None;
+                if let Ok(reloaded) = reloaded {
+                    dirty |= app.theme_file_changed(reloaded);
+                }
+            }
             _ = settings_watch.tick(), if app.screen == Screen::Chat && !app.switching => {
                 dirty |= app.watch_permissions();
             }
@@ -239,7 +293,9 @@ pub(crate) async fn run(
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
                     app.trust_after_update(&actions);
+                    app.send_probe_requests(&actions);
                     app.send_mcp_reconnects(&actions);
+                    app.apply_login(&actions);
                     app.poll_prefetch();
                     app.sync_patches(&actions);
                     app.read_image_dimensions(&actions);
@@ -247,7 +303,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
                 let mut exit = false;
                 probe.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -275,6 +331,11 @@ pub(crate) async fn run(
                     dirty = false;
                 }
             },
+        }
+        dirty |= app.sync_theme_preview();
+        // `/reload` asks the terminal for its colors again, keeping those it reported before.
+        if std::mem::take(&mut app.query_colors) {
+            probe.requery(app.theme.reports().clone());
         }
         if app.directory_step(&actions, &mut terminal, layout)? {
             break;
@@ -442,6 +503,8 @@ struct App {
     /// the file changed it since.
     saved_hide_thinking: Option<bool>,
     models: models::Controls,
+    /// `/login`'s selector or provider panel, and the chat's Rechecks.
+    login: login::Login,
     permissions: permissions::Permissions,
     tree: Option<tree::Picker>,
     preference_writes: settings::immediate::PreferenceWrites,
@@ -475,6 +538,13 @@ struct App {
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
+    /// Why the run's model dispatch waits for the GPU.
+    gpu_wait: Option<String>,
+    /// The conservative context ceiling and reason this process last
+    /// announced, so each is said once.
+    conservative_context: Option<(u64, String)>,
+    /// Capacity, the `/probe` modal, its footer segment and the banner.
+    probe: probe::Probe,
     rows: Vec<PickerRow>,
     selected: usize,
     screen: Screen,
@@ -561,10 +631,22 @@ struct App {
     /// The pending copy of the last reply came from Ctrl+X in fullscreen,
     /// which is confirmed with a flash.
     copy_flash: bool,
-    /// The colors the terminal reported, which the system theme is solved from.
-    reports: palette::Reports,
+    /// The theme setting, the loaded themes and the terminal's color reports, which together
+    /// decide the styles drawn.
+    theme: ThemeController,
+    /// Errors raised while the picker hides the transcript, such as the startup theme fallback.
+    /// Opening a chat clears the transcript's notices, so these are shown after that, ahead of
+    /// the chat's history, where upstream shows them after its own picker.
+    held_errors: Vec<String>,
     /// Whether the terminal renders 24-bit color.
     truecolor: bool,
+    /// This run's theme flags, which `/reload` reads the theme files with again.
+    presentation: crate::Presentation,
+    /// The saved `theme_paths` the themes in use were loaded from, which `/reload` loads again
+    /// when the settings cannot be read, as the reference agent keeps its last settings.
+    theme_paths: Vec<PathBuf>,
+    /// Set when the terminal's colors should be asked for again, as `/reload` does.
+    query_colors: bool,
     /// The keybinding actions and their keys. Key handling and the header's
     /// `[Keybinding issues]` read these next; until then the app only holds them.
     #[allow(dead_code)]
@@ -591,6 +673,7 @@ impl Default for App {
             reload: None,
             saved_hide_thinking: None,
             models: models::Controls::default(),
+            login: login::Login::default(),
             permissions: permissions::Permissions::default(),
             tree: None,
             preference_writes: settings::immediate::PreferenceWrites::default(),
@@ -620,6 +703,9 @@ impl Default for App {
             agent: None,
             mailbox: None,
             preview: None,
+            gpu_wait: None,
+            conservative_context: None,
+            probe: probe::Probe::default(),
             rows: Vec::new(),
             selected: 0,
             screen: Screen::Chat,
@@ -677,8 +763,12 @@ impl Default for App {
             selection: selection::Selection::default(),
             flashes: Vec::new(),
             copy_flash: false,
-            reports: palette::Reports::default(),
+            theme: ThemeController::default(),
+            held_errors: Vec::new(),
             truecolor: false,
+            presentation: crate::Presentation::default(),
+            theme_paths: Vec::new(),
+            query_colors: false,
             // `run` replaces this with the detected platform's keymap before the first frame.
             keymap: Keymap::defaults(Platform::default()),
             keybinding_file: None,
@@ -705,15 +795,39 @@ impl App {
         let Some(reports) = probe.take_changed() else {
             return false;
         };
-        self.reports = reports;
-        self.apply_palette();
+        self.theme.on_reports(reports);
+        self.update_theme();
         true
     }
 
-    /// Install the system theme for the terminal's reports, and redraw the transcript with it.
-    fn apply_palette(&mut self) {
-        palette::install(palette::ActiveStyles::system(&self.reports, self.truecolor));
+    /// Install the theme the setting names, or the system theme with the upstream notice when
+    /// it cannot load, and redraw the transcript with it.
+    fn apply_theme(&mut self) {
+        let notice = self.theme.apply();
+        self.theme_applied(notice);
+    }
+
+    /// Show the theme just installed, and the upstream notice when the setting's theme could
+    /// not load.
+    fn theme_applied(&mut self, notice: Option<String>) {
+        if let Some(notice) = notice {
+            let error = format!("Error: {notice}");
+            if self.screen == Screen::Picker {
+                self.held_errors.push(error);
+            } else {
+                self.transcript.add_error(error);
+            }
+        }
         self.update_theme();
+    }
+
+    /// The theme watch read the shown theme's file again. Returns whether the styles changed.
+    fn theme_file_changed(&mut self, reloaded: controller::Reloaded) -> bool {
+        let changed = self.theme.reloaded(reloaded);
+        if changed {
+            self.update_theme();
+        }
+        changed
     }
 
     fn update_theme(&mut self) {
@@ -726,6 +840,60 @@ impl App {
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
         self.transcript.set_collapse(appearance.collapse);
+    }
+
+    /// Send the capacity requests the probe state queued, read the open
+    /// chat's limits again after a probe applied a new ceiling, and ask for
+    /// the daemon's capacity in the background once a chat is open, for
+    /// the banner, and whenever the probe state wants it read again.
+    fn send_probe_requests(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.probe.status.is_none()
+            && !self.probe.asked
+            && self.session.is_some()
+            && self.paths.is_some()
+        {
+            self.probe.asked = true;
+            self.probe.check = true;
+        }
+        for command in std::mem::take(&mut self.probe.requests) {
+            let _ = actions.try_send(Action::Capacity(command));
+        }
+        if std::mem::take(&mut self.probe.check) {
+            let _ = actions.try_send(Action::CapacityCheck);
+        }
+        if std::mem::take(&mut self.probe.refetch)
+            && let Some(session) = &self.session
+        {
+            let _ = actions.try_send(Action::ReadChatModels(session.id));
+        }
+    }
+
+    /// The probe modal's loader turns while a probe runs.
+    fn probe_animating(&self) -> bool {
+        self.probe.modal.is_some() && self.probe.running().is_some()
+    }
+
+    /// Open the probe's plan, as `/probe` does, for the re-probe actions of
+    /// /settings and /model: it shows the disruption, and only Enter starts
+    /// the probe. /model stays open beneath it, so Escape returns to the
+    /// panel as it was.
+    fn open_probe_plan(&mut self, actions: &mpsc::Sender<Action>) {
+        self.probe.plan();
+        self.send_probe_requests(actions);
+    }
+
+    /// The `/probe instances` decision `quip probe --instances-only` makes,
+    /// when the host can make it here.
+    fn probe_instances(&mut self) {
+        let check = match (self.paths.as_ref(), self.settings_source.as_deref()) {
+            (Some(paths), Some(source)) => source.instances_only(paths),
+            _ => None,
+        };
+        match self.probe.instances(check) {
+            Ok(Some(message)) => self.notice(safe_text(&message)),
+            Ok(None) => {}
+            Err(error) => self.status = safe_text(&error),
+        }
     }
 
     fn settings_pending(&self) -> bool {
@@ -764,10 +932,46 @@ impl App {
         if let Some(appearance) = appearance {
             self.change_display(patches::Change::Appearance(appearance));
         }
-        if outcome.close {
-            self.read_resources_after_save(actions);
-            self.notice(safe_text(&outcome.message));
+        // A theme chosen in the panel applies once a save wrote it, a partial
+        // save too, and ends `--use-theme`, as the reference agent's
+        // `onThemeChange` does. A save that chose none leaves the theme
+        // alone; `sync_theme_preview` ends the panel's preview.
+        if let Some(theme) = outcome.theme {
+            if let Some(notice) = self.theme.save(theme) {
+                self.transcript.add_error(format!("Error: {notice}"));
+            }
+            self.update_theme();
         }
+        if outcome.close {
+            let message = safe_text(&outcome.message);
+            // "Apply saved settings / reload resources" reloads as `/reload`
+            // does; any other save reads the chat's resources again quietly.
+            if outcome.reload {
+                self.reload_after_apply(actions, message);
+            } else {
+                self.read_resources_after_save(actions);
+                self.notice(message);
+            }
+        }
+        // A save may restart the daemon or change its memory mode.
+        self.probe.check = true;
+        self.send_probe_requests(actions);
+        true
+    }
+
+    /// Show the settings panel's theme preview: the Theme submenu's highlight, or a theme
+    /// chosen there and not saved yet. Once the panel closes or the preview ends, the theme the
+    /// settings name shows again. Returns whether the styles changed.
+    fn sync_theme_preview(&mut self) -> bool {
+        let wanted = self
+            .settings
+            .as_ref()
+            .and_then(settings::Modal::theme_preview);
+        if wanted.as_deref() == self.theme.previewing() {
+            return false;
+        }
+        self.theme.preview(wanted);
+        self.update_theme();
         true
     }
 
@@ -779,6 +983,7 @@ impl App {
         };
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
             Ok(mut modal) => {
+                modal.set_themes(self.settings_themes());
                 modal.follow_daemon(self.models.state(), source.display_profile(paths));
                 modal.wait_for_writes(self.preference_writes.watch());
                 self.settings = Some(modal);
@@ -786,6 +991,26 @@ impl App {
                 self.status.clear();
             }
             Err(error) => self.status = safe_text(&error),
+        }
+    }
+
+    /// The themes, terminal appearance and theme setting in use that the settings panel's
+    /// Appearance page shows.
+    fn settings_themes(&self) -> settings::Themes {
+        settings::Themes {
+            names: self
+                .theme
+                .registry()
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            terminal: self.theme.terminal_appearance(),
+            run_theme: self
+                .theme
+                .run_override()
+                .or(self.theme.setting())
+                .map(str::to_owned),
         }
     }
 
@@ -883,7 +1108,12 @@ impl App {
             }
         }
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let quit = self.key(key, actions);
+                // Such as the read when /model opens.
+                self.send_probe_requests(actions);
+                (quit, true)
+            }
             Event::Paste(text) => {
                 // A paste is input other than a focus key, so it leaves
                 // Alt+O's item focus, as a typed character does.
@@ -917,6 +1147,8 @@ impl App {
                     if !self.pending {
                         self.cancel_delete();
                     }
+                } else if self.login.dialog.is_some() && self.screen != Screen::Picker {
+                    self.paste_login_search(&text);
                 } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
                 } else if self.permissions.selector.is_some() && self.screen != Screen::Picker {
@@ -952,7 +1184,10 @@ impl App {
                 if consumed {
                     return (false, true);
                 }
-                (false, self.mouse(mouse, actions) || hover)
+                let redraw = self.mouse(mouse, actions) || hover;
+                // A click on the settings probe row opens the plan.
+                self.send_probe_requests(actions);
+                (false, redraw)
             }
             Event::Resize(width, height) => {
                 self.note_size(width, height);
@@ -979,7 +1214,7 @@ impl App {
         mouse: crossterm::event::MouseEvent,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+        use crossterm::event::MouseButton;
         if let Some(modal) = self
             .settings
             .as_mut()
@@ -987,14 +1222,8 @@ impl App {
         {
             let effect = match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let code = if mouse.kind == MouseEventKind::ScrollUp {
-                        KeyCode::Up
-                    } else {
-                        KeyCode::Down
-                    };
-                    modal.key(KeyEvent::new(code, KeyModifiers::NONE))
-                }
+                MouseEventKind::ScrollUp => modal.wheel(false),
+                MouseEventKind::ScrollDown => modal.wheel(true),
                 _ => return false,
             };
             self.settings_effect(effect, actions);
@@ -1105,6 +1334,7 @@ impl App {
                 }
                 self.model = None;
                 self.models = models::Controls::default();
+                self.login = login::Login::default();
                 self.usage = None;
                 self.totals = TokenUsage::default();
                 self.usage_tail = None;
@@ -1120,6 +1350,9 @@ impl App {
                 self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
                 self.replace_tool_summaries(summaries);
+                for error in std::mem::take(&mut self.held_errors) {
+                    self.transcript.add_error_before_history(error);
+                }
                 self.reset_selection();
                 self.nodes = nodes;
                 self.preview = None;
@@ -1197,8 +1430,22 @@ impl App {
                 change,
                 error,
             } => {
+                if let Some(error) = &error
+                    && state.is_none()
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.id == session_id)
+                {
+                    self.login_unavailable(error);
+                }
                 self.chat_models_update(session_id, state, change, error);
             }
+            Update::ProviderCheck {
+                session_id,
+                provider,
+                result,
+            } => self.provider_checked(session_id, provider, result),
             Update::SessionStats { session_id, stats } => {
                 if let Some(session) = self.session.as_ref().filter(|s| s.id == session_id) {
                     self.pending = false;
@@ -1264,8 +1511,29 @@ impl App {
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
                 {
                     self.preview = None;
+                    self.gpu_wait = None;
                 }
                 self.run = run;
+            }
+            Update::GpuWait(message) => self.gpu_wait = message,
+            Update::Capacity {
+                status,
+                generation,
+                requested,
+            } => {
+                match self.probe.update(status, generation, requested) {
+                    Some(probe::Said::Notice(message))
+                        if self.probe.modal.is_none() && self.models.modal.is_none() =>
+                    {
+                        self.notice(safe_text(&message));
+                    }
+                    Some(probe::Said::Notice(message) | probe::Said::Status(message)) => {
+                        self.status = safe_text(&message);
+                    }
+                    None => {}
+                }
+                self.models.probing = self.probe.running().is_some();
+                self.models.memory = self.probe.memory();
             }
             Update::Preview(preview) => {
                 if self.run.as_ref().is_some_and(|run| {
@@ -1691,6 +1959,7 @@ impl App {
             self.search = None;
             self.import_prompt = None;
             self.mcp = Default::default();
+            self.login = login::Login::default();
             self.directory_prompt = None;
             // The saves of settings that save at once still finish, and a
             // refused one still restores the value it replaced.
@@ -2110,6 +2379,16 @@ impl App {
                     return false;
                 }
             }
+            "/probe" => {
+                self.settings = None;
+                self.models.modal = None;
+                if matches!(argument, "instances" | "--instances-only") {
+                    self.probe_instances();
+                } else if let Some(message) = self.probe.command(argument) {
+                    self.status = message;
+                }
+                self.send_probe_requests(actions);
+            }
             "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
             "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
             "/thinking" => {
@@ -2136,7 +2415,7 @@ impl App {
             "/clone" => self.clone_session(actions),
             "/share" => self.explain(service::SHARE),
             "/bug" => self.explain(service::BUG),
-            "/login" => self.explain(service::LOGIN),
+            "/login" => self.open_login(argument, actions),
             "/logout" => self.explain(service::LOGOUT),
             "/changelog" => self.show_changelog(),
             "/help" | "/hotkeys" => {
@@ -2385,6 +2664,8 @@ mod tests {
         assert!(error.to_string().contains("quip daemon run"), "{error}");
     }
 
+    mod probe;
+
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {
         let (front, hold) = logo_timing(Duration::ZERO);
@@ -2494,11 +2775,13 @@ mod tests {
             context_limit: 1_048_576,
             context_choices: vec![16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576],
             context_reason: "configured backend limit".into(),
-            context_hint: "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
+            context_hint: "Raising it requires a larger context_tokens in the backend settings."
                 .into(),
+            context_conservative: false,
             default_thinking: Some(ReasoningLevel::High),
             thinking_default: Some("high".into()),
             switch_thinking: Default::default(),
+            providers: Vec::new(),
         }
     }
 
@@ -2513,6 +2796,94 @@ mod tests {
             change,
             error: None,
         });
+    }
+
+    /// A daemon at an unmeasured host's conservative ceiling is announced
+    /// once, with the compaction it causes and `quip probe`, including one
+    /// that an automatic update relaunched below the previous limit; a
+    /// measured or configured ceiling is not.
+    #[test]
+    fn a_conservative_context_ceiling_is_announced_once_per_ceiling() {
+        let announced = |app: &mut App| -> Vec<String> {
+            app.transcript
+                .rows(2_000)
+                .iter()
+                .map(ToString::to_string)
+                .filter(|row| row.contains("conservative default"))
+                .collect()
+        };
+        let mut app = attached();
+        let mut state = model_state(&app);
+        // The daemon before the update ran the configured limit.
+        chat_model_update(&mut app, &state, None);
+        assert!(announced(&mut app).is_empty());
+
+        // The relaunched daemon runs the fallback; refreshes repeat it.
+        let conservative = |state: &mut ChatModelState| {
+            state.context_limit = 262_144;
+            state.display.context_tokens = 262_144;
+            state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
+            state.context_reason =
+                "conservative automatic limit; not measured on this host; configured 1,048,576"
+                    .into();
+            state.context_conservative = true;
+        };
+        conservative(&mut state);
+        chat_model_update(&mut app, &state, None);
+        chat_model_update(&mut app, &state, None);
+        let shown = announced(&mut app);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].contains(
+                "Context ceiling: 262,144 tokens, a conservative default until `quip probe` \
+                 measures this hardware (conservative automatic limit; not measured on this \
+                 host; configured 1,048,576). A chat longer than 262,144 tokens compacts at its \
+                 next turn, which replaces older messages with a summary. Run `quip probe` in a \
+                 terminal"
+            ),
+            "{}",
+            shown[0]
+        );
+
+        // A measurement ends it, and a later fallback is announced again.
+        state.context_conservative = false;
+        state.context_reason = "measured on 2026-12-09; configured 1,048,576".into();
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app).len(), 1);
+        conservative(&mut state);
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app).len(), 2);
+    }
+
+    #[test]
+    fn the_footer_shows_why_a_working_run_waits_for_the_gpu() {
+        let mut app = attached();
+        let location = |app: &mut App| {
+            let output = app.inline_document(240, 32);
+            output[output.len() - 2].to_string()
+        };
+        let message = "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. \
+                       Process 48213 (python3) uses 2,600 MiB.";
+        app.update(Update::Run(Some(running(&app))));
+        app.update(Update::GpuWait(Some(message.into())));
+        assert!(
+            location(&mut app).ends_with(&format!(" • waiting for GPU: {message}")),
+            "{}",
+            location(&mut app)
+        );
+        // The segment is truncated with the rest of the line.
+        let narrow = app.inline_document(60, 32);
+        let narrow = narrow[narrow.len() - 2].to_string();
+        assert!(narrow.ends_with("..."), "{narrow}");
+
+        app.update(Update::GpuWait(None));
+        assert!(!location(&mut app).contains("waiting for GPU"));
+        app.update(Update::GpuWait(Some(message.into())));
+        let mut paused = running(&app);
+        paused.state = RunState::Paused;
+        app.update(Update::Run(Some(paused)));
+        assert_eq!(app.gpu_wait, None);
+        assert!(!location(&mut app).contains("waiting for GPU"));
     }
 
     #[test]
@@ -2624,8 +2995,9 @@ mod tests {
             "→ ✓ qwen-abliterated",
             "  Effort   off · low · ●high · xhigh",
             "  Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)",
-            "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger",
-            "in the backend settings and a daemon restart.",
+            "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger \
+             context_tokens",
+            "in the backend settings.",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in\n{text}");
         }
@@ -2768,6 +3140,377 @@ mod tests {
         assert_eq!(
             sent_change(&mut messages),
             ChatModelChange::Model("non-reasoning".into())
+        );
+    }
+
+    /// `model_state` with Claude Opus 5.5 listed through a gateway (EP §6.2).
+    pub(super) fn claude_state(app: &App) -> ChatModelState {
+        let mut state = model_state(app);
+        state.models.push(ChatModel {
+            id: "claude/claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            provider: "Claude".into(),
+            context_tokens: 1_000_000,
+            output_tokens: 128_000,
+            images: true,
+            display_id: Some("claude-opus-5-5".into()),
+            context: Some(ModelContext {
+                choices: vec![200_000, 400_000, 1_000_000],
+                default: 400_000,
+                reason: "Claude Opus 5.5 supports 1M. 400K is Quip's default for it.".into(),
+            }),
+            external: Some(ExternalModelInfo {
+                provider_id: ExternalProviderId::Claude,
+                wire_model: "claude-opus-5-5".into(),
+                api_window: 1_000_000,
+                efforts: ["low", "medium", "high", "xhigh", "max"]
+                    .map(|id| EffortOption {
+                        id: id.into(),
+                        label: id.into(),
+                        description: String::new(),
+                    })
+                    .to_vec(),
+                default_effort: Some("medium".into()),
+                image_tier: Some(ImageTier::AnthropicHighRes),
+                billing: Billing::Unknown,
+                endpoint_label: "llm-gateway.example.com".into(),
+                via: None,
+                untested: false,
+            }),
+            ..Default::default()
+        });
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: vec![CredentialSlot {
+                header: "authorization".into(),
+                source: "ANTHROPIC_AUTH_TOKEN".into(),
+                layer: "user settings env".into(),
+            }],
+            endpoint: "llm-gateway.example.com".into(),
+        });
+        state
+    }
+
+    /// The chat on Claude Opus 5.5 at its default effort and ceiling.
+    pub(super) fn on_claude(state: &mut ChatModelState) {
+        state.preferences.model = Some("claude/claude-opus-5-5".into());
+        state.display.model = "claude/claude-opus-5-5".into();
+        state.display.thinking = "medium".into();
+        state.display.context_tokens = 400_000;
+        state.context_limit = 1_000_000;
+        state.context_choices = vec![200_000, 400_000, 1_000_000];
+        state.context_reason = "Claude Opus 5.5 supports 1M. 400K is Quip's default for it.".into();
+        state.context_hint = String::new();
+    }
+
+    #[test]
+    fn a_highlighted_claude_row_shows_its_badge_efforts_and_recommended_context() {
+        let mut app = attached();
+        let mut state = claude_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 110);
+        for expected in [
+            "→   claude-opus-5-5  Claude Opus 5.5  [Claude]",
+            "  Effort   low · ●medium · high · xhigh · max",
+            "  Context  200K ─ ●400K (Recommended) ─ 1M",
+            "Model Name: Claude Opus 5.5 via llm-gateway.example.com",
+            "Claude Opus 5.5 supports 1M. 400K is Quip's default for it.",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        // 1M is one keypress right of the default.
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+        let text = panel_text(&app, 110);
+        assert!(
+            text.contains("→ Context  200K ─ 400K (Recommended) ─ ●1M"),
+            "{text}"
+        );
+        assert!(text.contains("Home selects the default, 400K."), "{text}");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(
+            change,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Model("claude/claude-opus-5-5".into()),
+                ChatModelChange::Context(Some(1_000_000)),
+            ])
+        );
+        on_claude(&mut state);
+        state
+            .preferences
+            .context_by_model
+            .insert("claude/claude-opus-5-5".into(), 1_000_000);
+        state.display.context_tokens = 1_000_000;
+        chat_model_update(&mut app, &state, Some(change));
+        assert_eq!(
+            app.status,
+            "Model: claude-opus-5-5 · effort medium · context 1M"
+        );
+
+        // A local row keeps its own levels and ceilings.
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 110);
+        assert!(text.contains("→   qwen-abliterated"), "{text}");
+        assert!(text.contains("  Effort   off · low"), "{text}");
+        assert!(text.contains("(max)"), "{text}");
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+        // Search covers the provider and the label.
+        app.command("/model claude/opus", &actions);
+        let text = panel_text(&app, 110);
+        assert!(text.contains("→ ✓ claude-opus-5-5"), "{text}");
+        assert!(!text.contains("qwen"), "{text}");
+    }
+
+    #[test]
+    fn on_a_claude_model_effort_and_context_send_external_changes() {
+        let mut app = attached();
+        let mut state = claude_state(&app);
+        on_claude(&mut state);
+        state
+            .preferences
+            .context_by_model
+            .insert("claude/claude-opus-5-5".into(), 1_000_000);
+        state.display.context_tokens = 1_000_000;
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        let footer = app.inline_document(120, 32).last().unwrap().to_string();
+        assert!(
+            footer.contains("(Claude) claude-opus-5-5 • medium"),
+            "{footer}"
+        );
+
+        app.command("/model", &actions);
+        let text = panel_text(&app, 110);
+        assert!(text.contains("→ ✓ claude-opus-5-5"), "{text}");
+        assert!(
+            text.contains("  Context  200K ─ 400K (Recommended) ─ ●1M"),
+            "{text}"
+        );
+        // Home returns to the default, which is sent as `None`.
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
+        let text = panel_text(&app, 110);
+        assert!(text.contains("●400K (Recommended)"), "{text}");
+        assert!(text.contains("●high"), "{text}");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(
+            change,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Effort(Some("high".into())),
+                ChatModelChange::Context(None),
+            ])
+        );
+        state.preferences.effort = Some("high".into());
+        state.preferences.context_by_model.clear();
+        state.display.thinking = "high".into();
+        state.display.context_tokens = 400_000;
+        chat_model_update(&mut app, &state, Some(change));
+        assert_eq!(
+            app.status,
+            "Model: claude-opus-5-5 · effort high · context default (400K)"
+        );
+
+        // Shift+Tab walks the efforts, and /effort names one.
+        app.key(key(KeyCode::BackTab, KeyModifiers::SHIFT), &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(change, ChatModelChange::Effort(Some("xhigh".into())));
+        state.preferences.effort = Some("xhigh".into());
+        state.display.thinking = "xhigh".into();
+        chat_model_update(&mut app, &state, Some(change));
+        app.command("/effort MAX", &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(change, ChatModelChange::Effort(Some("max".into())));
+        state.preferences.effort = Some("max".into());
+        state.display.thinking = "max".into();
+        chat_model_update(&mut app, &state, Some(change));
+        assert_eq!(app.status, "Effort: max");
+        app.command("/effort minimal", &actions);
+        assert_eq!(
+            app.status,
+            "Unknown effort level \"minimal\". Available levels: low, medium, high, xhigh, max."
+        );
+        assert!(messages.try_recv().is_err());
+    }
+
+    /// A Codex row, as a gateway lists it (EP §5.6.2).
+    fn codex_row(slug: &str, name: &str, untested: bool) -> ChatModel {
+        ChatModel {
+            id: format!("codex/{slug}"),
+            name: name.into(),
+            provider: "Codex".into(),
+            context_tokens: 258_400,
+            output_tokens: 128_000,
+            images: true,
+            display_id: Some(slug.into()),
+            context: Some(ModelContext {
+                choices: vec![65_536, 131_072, 258_400],
+                default: 258_400,
+                reason: format!("{name} has a 272K window, 258K of it usable as Codex counts it."),
+            }),
+            external: Some(ExternalModelInfo {
+                provider_id: ExternalProviderId::Codex,
+                wire_model: slug.into(),
+                api_window: 272_000,
+                efforts: ["low", "medium", "high"]
+                    .map(|id| EffortOption {
+                        id: id.into(),
+                        label: id.into(),
+                        description: format!("{id} effort"),
+                    })
+                    .to_vec(),
+                default_effort: Some("medium".into()),
+                image_tier: Some(ImageTier::OpenAi),
+                billing: Billing::Unknown,
+                endpoint_label: "127.0.0.1".into(),
+                via: Some("Codex provider gateway".into()),
+                untested,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn codex_rows_carry_their_badge_efforts_default_context_and_untested_mark() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.models.push(codex_row("gpt-5.5", "GPT-5.5", false));
+        state.models.push(codex_row("gpt-lite", "GPT Lite", true));
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Codex,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: "127.0.0.1".into(),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 110);
+        for expected in [
+            "→   gpt-5.5  GPT-5.5  [Codex]",
+            "    gpt-lite  GPT Lite  [Codex]  untested",
+            "  Effort   low · ●medium · high",
+            "  Context  65K ─ 131K ─ ●258K (default)",
+            "Model Name: GPT-5.5 via 127.0.0.1",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        assert!(!text.contains("Recommended"), "{text}");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert_eq!(
+            sent_change(&mut messages),
+            ChatModelChange::Model("codex/gpt-5.5".into())
+        );
+    }
+
+    #[test]
+    fn an_unusable_provider_shows_one_dim_status_line_and_no_rows() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Unavailable,
+            code: "claude.helper_not_yet".into(),
+            guidance: "Claude Code gets its key from apiKeyHelper (user settings), which this \
+                       version of Quip doesn't run yet."
+                .into(),
+            credentials: Vec::new(),
+            endpoint: String::new(),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        let text = panel_text(&app, 200);
+        assert!(!text.contains("[Claude]"), "{text}");
+        assert!(
+            text.contains(
+                "  Claude unavailable: Claude Code gets its key from apiKeyHelper (user \
+                 settings), which this version of Quip doesn't run yet. Run `quip provider \
+                 check claude`."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_scheduled_retry_counts_down_and_a_failed_one_leaves_an_error() {
+        let mut app = attached();
+        let mut run = running(&app);
+        run.state = RunState::Waiting;
+        let now = quip_runtime::now_ms();
+        run.model_retry = Some(ModelRetry {
+            attempt: 1,
+            max_attempts: 3,
+            cause: Some(TransientCause::Overloaded),
+            error: "Claude is overloaded".into(),
+            status: ModelRetryStatus::Scheduled {
+                delay_ms: 5_000,
+                scheduled_at: now,
+                eligible_at: now + 4_500,
+            },
+        });
+        app.update(Update::Run(Some(run.clone())));
+        let dock = app
+            .inline_document(120, 32)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dock.contains("Retrying (1/3) in "), "{dock}");
+        assert!(!dock.contains("Working"), "{dock}");
+
+        let mut failed = run.clone();
+        failed.state = RunState::Blocked;
+        failed.model_retry = Some(ModelRetry {
+            attempt: 3,
+            status: ModelRetryStatus::Failed {
+                final_transient: true,
+            },
+            ..run.model_retry.clone().unwrap()
+        });
+        app.update(Update::Run(Some(failed.clone())));
+        let text = app
+            .inline_document(160, 40)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Error: Retry failed after 3 attempts: Claude is overloaded"),
+            "{text}"
+        );
+        // A refresh of the same failed run adds nothing.
+        app.update(Update::Run(Some(failed.clone())));
+        let text = app
+            .inline_document(160, 40)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text.matches("Error: Retry failed after 3 attempts").count(),
+            1,
+            "{text}"
         );
     }
 
@@ -3264,6 +4007,7 @@ mod tests {
             call_id: "u1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({"command": "make migrate"}),
+            item: None,
         }];
         let node = ConversationNode {
             id: NodeId::new(),
@@ -3328,6 +4072,7 @@ mod tests {
             call_id: "call".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path": "chart.png"}),
+            item: None,
         }];
         let mut result = Message::text(Role::Tool, "");
         result.content = vec![ContentBlock::Image {
@@ -4138,9 +4883,10 @@ mod tests {
             summaries: Vec::new(),
             names: Default::default(),
         });
-        let mut probe = fixtures::probe(app.reports.clone());
+        let mut probe = fixtures::probe(app.theme.reports().clone());
         app.truecolor = probe.truecolor();
-        app.apply_palette();
+        app.theme.set_truecolor(app.truecolor);
+        app.apply_theme();
         let fallback = cell_style(&mut app, 60, 20, "Prompt about opal");
         assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
 
@@ -4153,13 +4899,187 @@ mod tests {
             probe.filter(event, |event| panic!("a color reply leaked as {event:?}"));
         }
         assert!(app.take_palette(&mut probe));
-        assert_eq!(app.reports, fixtures::dark());
+        assert_eq!(app.theme.reports(), &fixtures::dark());
         let solved = role("userMessageBg").bg.unwrap();
         assert!(matches!(solved, ratatui::style::Color::Rgb(..)));
         assert_eq!(
             cell_style(&mut app, 60, 20, "Prompt about opal").bg,
             Some(solved)
         );
+    }
+
+    /// A registry whose config theme directory holds `fixture`, the upstream light theme with its own
+    /// user message background, dim text and editor border.
+    fn fixture_themes() -> (tempfile::TempDir, crate::theme::ResolvedTheme) {
+        let root = tempfile::tempdir().unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_str(crate::theme::BUILTINS[1].1).unwrap();
+        document["name"] = "fixture".into();
+        document["colors"]["userMessageBg"] = "#102030".into();
+        document["colors"]["dim"] = "#405060".into();
+        document["colors"]["thinkingOff"] = "#708090".into();
+        let text = document.to_string();
+        std::fs::create_dir_all(root.path().join("themes")).unwrap();
+        std::fs::write(root.path().join("themes/fixture.json"), &text).unwrap();
+        let theme = crate::theme::file::parse("fixture", text.as_bytes()).unwrap();
+        (root, theme)
+    }
+
+    fn themed_chat(config: &Path, setting: Option<&str>) -> (App, Terminal<TestBackend>) {
+        use crate::theme::registry::{self, Sources};
+        let mut app = attached();
+        app.fullscreen = true;
+        let nodes = vec![message(&app, Role::User, "Prompt about opal")];
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+            names: Default::default(),
+            summaries: Default::default(),
+        });
+        let themes = registry::build(&Sources {
+            config,
+            agent_dir: None,
+            home: None,
+            cwd: config,
+            settings: &[],
+            cli: &[],
+            no_themes: false,
+        });
+        app.theme = ThemeController::new(themes, setting.map(str::to_owned), None, None);
+        app.truecolor = true;
+        app.theme.set_truecolor(true);
+        app.apply_theme();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        (app, terminal)
+    }
+
+    #[test]
+    fn a_saved_theme_colors_the_first_frame_and_leaves_the_logo_alone() {
+        use crate::theme::tokens;
+        use ratatui::style::Color;
+        let (root, fixture) = fixture_themes();
+        let cells = |terminal: &Terminal<TestBackend>| -> Vec<(String, Option<Color>)> {
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| (cell.symbol().to_owned(), cell.style().fg))
+                .collect()
+        };
+        // The logo's cells under the system theme, before any terminal reply.
+        let (_, terminal) = themed_chat(root.path(), None);
+        let logo_colors = crate::palette::logo().map(|style| style.fg);
+        let system = cells(&terminal);
+        let logo: Vec<usize> = (0..system.len())
+            .filter(|&index| logo_colors.contains(&system[index].1) && system[index].0 != " ")
+            .collect();
+        assert!(logo.len() > 10, "{logo:?}");
+        for (setting, theme) in [
+            ("dark", crate::theme::builtin("dark").unwrap()),
+            ("light", crate::theme::builtin("light").unwrap()),
+            ("fixture", fixture),
+        ] {
+            let (mut app, terminal) = themed_chat(root.path(), Some(setting));
+            assert_eq!(app.theme.active(), setting);
+            let color = |token| theme.color(tokens::find(token).unwrap()).terminal(true);
+            let rows = screen(&terminal);
+            let at = |text: &str| {
+                let (y, row) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.contains(text))
+                    .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", rows.join("\n")));
+                let x = row[..row.find(text).unwrap()].chars().count();
+                terminal.backend().buffer()[(x as u16, y as u16)].style()
+            };
+            assert_eq!(
+                at("Prompt about opal").bg,
+                Some(color("userMessageBg")),
+                "{setting}"
+            );
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            assert_eq!(at(&version).fg, Some(color("dim")), "{setting}");
+            let border = rows
+                .iter()
+                .rposition(|row| row.chars().all(|ch| ch == '─'))
+                .unwrap();
+            assert_eq!(
+                terminal.backend().buffer()[(0, border as u16)].style().fg,
+                Some(color("thinkingOff")),
+                "{setting}"
+            );
+            let themed = cells(&terminal);
+            for &index in &logo {
+                assert_eq!(themed[index], system[index], "{setting}: logo cell {index}");
+            }
+            // The cached transcript rows follow a later theme change too.
+            app.theme = ThemeController::new(Registry::default(), None, None, None);
+            app.apply_theme();
+            assert_eq!(
+                cell_style(&mut app, 100, 30, "Prompt about opal").bg,
+                Some(Color::Reset)
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_theme_that_cannot_load_falls_back_with_the_upstream_error() {
+        let mut app = attached();
+        app.theme = ThemeController::new(
+            Registry::default(),
+            Some("absent\u{1b}]0;title\u{7}".into()),
+            None,
+            None,
+        );
+        app.apply_theme();
+        assert_eq!(app.theme.active(), "system");
+        let shown = drawn_screen(&mut app, 100, 20);
+        assert!(!shown.contains('\u{1b}'));
+        assert!(
+            shown.contains(" Error: Failed to load theme \"absent\": Theme not found: absent"),
+            "{shown}"
+        );
+        assert!(shown.contains(" Fell back to the system theme."), "{shown}");
+        // Without a saved theme there is nothing to report.
+        let mut app = attached();
+        app.apply_theme();
+        assert!(!drawn_screen(&mut app, 100, 20).contains("Error:"));
+    }
+
+    #[test]
+    fn a_theme_error_raised_over_the_picker_shows_in_the_chat_it_opens() {
+        // `quip resume` starts on the picker, which hides the transcript, and opening a chat
+        // clears the transcript's notices. Upstream runs its picker first and shows the error after.
+        let existing = attached();
+        let nodes = vec![message(&existing, Role::User, "Prompt about opal")];
+        let mut app = App {
+            screen: Screen::Picker,
+            ..App::default()
+        };
+        app.theme = ThemeController::new(Registry::default(), Some("absent".into()), None, None);
+        app.apply_theme();
+        assert_eq!(app.theme.active(), "system");
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(existing.session.clone().unwrap()),
+            branch: existing.branch.clone().unwrap(),
+            nodes,
+            run: None,
+            names: Default::default(),
+            summaries: Default::default(),
+        });
+        let shown = drawn_screen(&mut app, 100, 30);
+        let error = shown
+            .find(" Error: Failed to load theme \"absent\": Theme not found: absent")
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(shown.contains(" Fell back to the system theme."), "{shown}");
+        // As in upstream, the error comes before the chat's history.
+        assert!(error < shown.find("Prompt about opal").unwrap(), "{shown}");
+        assert!(app.held_errors.is_empty());
     }
 
     #[test]
@@ -4190,6 +5110,7 @@ mod tests {
                         call_id: "incomplete".into(),
                         name: "write".into(),
                         arguments: serde_json::json!({"path": "not-executed"}),
+                        item: None,
                     },
                 ],
                 model: None,
@@ -5205,6 +6126,7 @@ mod tests {
             call_id: "call_read".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path": "a.txt"}),
+            item: None,
         }];
         let mut result = message(
             &app,
@@ -5280,11 +6202,13 @@ mod tests {
         request.content = vec![
             ContentBlock::Thinking {
                 text: "Plan the build.".into(),
+                seal: None,
             },
             ContentBlock::ToolCall {
                 call_id: "call_build".into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({"command": "make build"}),
+                item: None,
             },
         ];
         app.transcript.append(&node);

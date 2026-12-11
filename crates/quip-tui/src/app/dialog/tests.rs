@@ -228,8 +228,14 @@ fn list_keys_wrap_page_and_report_confirm_and_cancel() {
     assert_eq!(list.selected_item().unwrap().value, "v9");
     assert_eq!(list.key(key(KeyCode::Esc)), ListKey::Cancel);
     assert_eq!(list.key(ctrl('c')), ListKey::Cancel);
-    for ignored in [key(KeyCode::Char('j')), ctrl('p'), key(KeyCode::Tab)] {
-        assert_eq!(list.key(ignored), ListKey::Ignored);
+    // A modified arrow is another key, Shift included.
+    for ignored in [
+        key(KeyCode::Char('j')),
+        ctrl('p'),
+        key(KeyCode::Tab),
+        KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+    ] {
+        assert_eq!(list.key(ignored), ListKey::Ignored, "{ignored:?}");
     }
     assert_eq!(list.selected_index(), 9);
 
@@ -254,6 +260,23 @@ fn list_keys_wrap_page_and_report_confirm_and_cancel() {
     assert_eq!(empty.key(key(KeyCode::Enter)), ListKey::Ignored);
     assert!(!empty.wheel(true));
     assert!(empty.selected_item().is_none());
+}
+
+#[test]
+fn a_list_drawn_within_rows_says_which_items_it_shows() {
+    let many: Vec<_> = (0..12)
+        .map(|index| SelectItem::new(format!("v{index}"), format!("item{index}"), ""))
+        .collect();
+    let mut list = SelectList::new(many, 10);
+    let (lines, shown) = list.render_within(80, 20);
+    assert_eq!(shown, 0..10);
+    assert_eq!(lines.len(), 11, "ten items and the position line");
+    list.set_selected_index(11);
+    assert_eq!(list.render_within(80, 20).1, 2..12);
+    // A narrow dock keeps one item and the position line.
+    let (lines, shown) = list.render_within(80, 1);
+    assert_eq!(shown, 11..12);
+    assert_eq!(plain(&lines)[1], "  (12/12)");
 }
 
 #[test]

@@ -8,10 +8,15 @@ use serde::{Deserialize, Serialize};
 
 /// Longest diagnostic kept in a retry record or a failed-attempt node.
 pub const MAX_RETRY_ERROR_BYTES: usize = 1024;
+/// Longest provider code a failed attempt keeps.
+pub const MAX_PROVIDER_CODE_CHARS: usize = 64;
 /// Most retries one model request may schedule.
 pub const MAX_MODEL_RETRIES: u32 = 10;
 /// Longest backoff one retry may schedule.
 pub const MAX_RETRY_DELAY_MS: u64 = 600_000;
+/// Shortest backoff after an [`TransientCause::Overloaded`] failure, still
+/// capped by the policy's longest delay.
+pub const OVERLOADED_RETRY_FLOOR_MS: u64 = 5_000;
 
 /// Why a failed model request may be retried. Set where the failure is observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,6 +39,10 @@ pub enum TransientCause {
     RateLimited,
     /// The provider finished the stream with an error reason.
     ProviderFinishError,
+    /// The provider is overloaded (Anthropic 529 `overloaded_error`). The
+    /// executor waits at least [`OVERLOADED_RETRY_FLOOR_MS`] before retrying.
+    /// A client older than this cause reads it as [`Self::Unknown`].
+    Overloaded,
     /// A cause written by a newer Quip.
     #[serde(other)]
     Unknown,
@@ -118,7 +127,7 @@ pub enum ModelRetryUpdate {
 }
 
 /// Typed classification of a failed model attempt kept as visible history.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptFailure {
     /// The sanitized diagnostic, at most [`MAX_RETRY_ERROR_BYTES`].
     pub message: String,
@@ -127,6 +136,26 @@ pub struct AttemptFailure {
     /// The retry this failure scheduled, if any (upstream `auto_retry_start.attempt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_attempt: Option<u32>,
+    /// The HTTP status of the error response, when there was one. Omitted
+    /// when unknown, so older readers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The provider's own error type or code, scrubbed, such as Claude's
+    /// `overloaded_error`. The journal keeps only one that
+    /// [`is_provider_code`] accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<String>,
+}
+
+/// Whether `code` is fit to keep and show as a provider code: at most
+/// [`MAX_PROVIDER_CODE_CHARS`] printable ASCII characters, without spaces,
+/// quotes or backslashes.
+pub fn is_provider_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_PROVIDER_CODE_CHARS
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
 }
 
 /// Shorten a diagnostic to [`MAX_RETRY_ERROR_BYTES`] on a character boundary.

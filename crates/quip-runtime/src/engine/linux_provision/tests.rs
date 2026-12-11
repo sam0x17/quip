@@ -159,6 +159,27 @@ fn pinned_generation_contains_the_server_cpu_cuda_and_vision_libraries() {
     assert!(!pins.members().any(|m| m.name.starts_with("libcuda.so.")));
 }
 
+#[test]
+fn component_identities_follow_only_their_own_files() {
+    let pins = Pins::load().unwrap();
+    let binary = binary_identity();
+    let runtime = runtime_identity();
+    assert_eq!(binary, pins.component_identity(pins::Format::Oci));
+    assert_eq!(runtime, pins.component_identity(pins::Format::Deb));
+    assert_ne!(binary, runtime);
+    assert!(binary.len() == 64 && runtime.len() == 64);
+
+    let mut changed = Pins::load().unwrap();
+    let cuda = changed
+        .packages
+        .iter_mut()
+        .find(|pkg| pkg.kind == pins::Format::Deb)
+        .unwrap();
+    cuda.members[0].sha256 = sample(b"another CUDA build");
+    assert_eq!(changed.component_identity(pins::Format::Oci), binary);
+    assert_ne!(changed.component_identity(pins::Format::Deb), runtime);
+}
+
 #[tokio::test]
 #[ignore = "requires the private cache of digest-pinned Linux CUDA runtime archives"]
 async fn real_offline_generation() {

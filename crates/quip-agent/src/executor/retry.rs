@@ -95,6 +95,10 @@ pub(super) struct RequestRetry {
     /// automatic compaction off the overflow blocks instead, so this stays
     /// unset.
     pub compact_first: bool,
+    /// The inference gate heard of a capacity error for this request. It
+    /// hears of the first only, so the smaller request after a capacity
+    /// compaction, or a retry of the same request, never counts as a second.
+    pub reported_capacity: bool,
     /// A retried request is in flight; its accepted response clears the record.
     pub live: bool,
 }
@@ -112,13 +116,32 @@ pub(super) enum Decision {
 }
 
 /// Retry a transient failure while the sampled policy allows another attempt.
+/// An overloaded provider waits at least [`OVERLOADED_RETRY_FLOOR_MS`], which
+/// acts like a `Retry-After`: a floor still capped by `max_delay_ms`.
 pub(super) fn decide(policy: RetryPolicy, request: &RequestRetry, error: &ModelError) -> Decision {
     let max_attempts = policy.ceiling();
+    let floor_ms = match error.transient {
+        Some(TransientCause::Overloaded) => Some(
+            error
+                .retry_after_ms
+                .unwrap_or(0)
+                .max(OVERLOADED_RETRY_FLOOR_MS),
+        ),
+        _ => error.retry_after_ms,
+    };
+    // A server that asks for a longer wait than the policy allows is not
+    // retried early: the failure is final at once.
+    if error
+        .retry_after_ms
+        .is_some_and(|delay| delay > policy.max_delay_ms)
+    {
+        return Decision::Final { max_attempts };
+    }
     match request.attempt.checked_add(1) {
         Some(attempt) if error.is_transient() && attempt <= max_attempts => Decision::Retry {
             attempt,
             max_attempts,
-            delay_ms: policy.delay_ms(attempt, error.retry_after_ms),
+            delay_ms: policy.delay_ms(attempt, floor_ms),
         },
         _ => Decision::Final { max_attempts },
     }
@@ -339,6 +362,78 @@ mod tests {
             ..policy
         };
         assert_eq!(unbounded.delay_ms(u32::MAX, None), MAX_RETRY_DELAY_MS);
+    }
+
+    #[test]
+    fn an_overloaded_provider_waits_at_least_five_seconds() {
+        let first = RequestRetry::default();
+        let overloaded = |retry_after_ms| ModelError {
+            retry_after_ms,
+            ..ModelError::transient(
+                ErrorKind::Backend,
+                "Claude is overloaded",
+                TransientCause::Overloaded,
+            )
+        };
+        let delay = |policy, error: &ModelError| match decide(policy, &first, error) {
+            Decision::Retry { delay_ms, .. } => delay_ms,
+            Decision::Final { .. } => panic!("an overloaded failure is retried"),
+        };
+        assert_eq!(delay(RetryPolicy::BASELINE, &overloaded(None)), 5_000);
+        assert_eq!(
+            delay(RetryPolicy::BASELINE, &overloaded(Some(7_000))),
+            7_000
+        );
+        let later = RequestRetry {
+            attempt: 3,
+            ..RequestRetry::default()
+        };
+        let generous = RetryPolicy {
+            max_retries: 5,
+            max_delay_ms: 60_000,
+            ..RetryPolicy::BASELINE
+        };
+        assert_eq!(
+            decide(generous, &later, &overloaded(None)),
+            Decision::Retry {
+                attempt: 4,
+                max_attempts: 5,
+                delay_ms: 16_000
+            },
+            "the floor never shortens the schedule"
+        );
+        let tight = RetryPolicy {
+            max_delay_ms: 3_000,
+            ..RetryPolicy::BASELINE
+        };
+        assert_eq!(
+            delay(tight, &overloaded(None)),
+            3_000,
+            "capped by the policy"
+        );
+        assert_eq!(
+            delay(RetryPolicy::BASELINE, &transient(None)),
+            2_000,
+            "other causes keep the schedule"
+        );
+    }
+
+    #[test]
+    fn a_retry_after_beyond_the_maximum_delay_fails_at_once() {
+        let first = RequestRetry::default();
+        assert_eq!(
+            decide(RetryPolicy::BASELINE, &first, &transient(Some(30_000))),
+            Decision::Final {
+                max_attempts: RetryPolicy::BASELINE.ceiling()
+            }
+        );
+        assert!(matches!(
+            decide(RetryPolicy::BASELINE, &first, &transient(Some(10_000))),
+            Decision::Retry {
+                delay_ms: 10_000,
+                ..
+            }
+        ));
     }
 
     #[test]

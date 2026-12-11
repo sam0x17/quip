@@ -4,16 +4,20 @@
 use super::*;
 use crate::{
     app::tests::{attached, key, running},
+    keymap::Action as KeyAction,
     network::Update,
     settings::{Applied, Draft, PreferenceFuture, SaveFuture, Session, Snapshot},
+    theme::{BUILTINS, controller::ThemeController, registry::SYSTEM},
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use quip_types::{
     ContentBlock, ConversationNode, Message, NodeId, NodePayload, PromptTemplateInfo,
     ResourceInventory, Role, Run, RunState, TokenUsage, TurnPreview,
 };
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use std::{
+    ffi::OsString,
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -44,12 +48,17 @@ impl Source for Host {
                     hide_thinking: self.0.load(Ordering::SeqCst),
                     expand_tool_output: false,
                     collapse: Default::default(),
+                    theme: None,
                 },
                 ..Draft::default()
             },
             models: Vec::new(),
             max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
             session: Arc::new(Saves),
+            theme_paths: Vec::new(),
             preferences: Default::default(),
             overview: Default::default(),
         })
@@ -204,7 +213,10 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         }),
         created_at: 1,
     };
-    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    let text = |text: &str| ContentBlock::Text {
+        text: text.into(),
+        item: None,
+    };
     let prompt = node(vec![text("Reply slowly.")], Role::User);
     app.update(Update::History {
         branch: branch.clone(),
@@ -253,6 +265,7 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         vec![
             ContentBlock::Thinking {
                 text: "Streaming slowly.".into(),
+                seal: None,
             },
             text("Slow reply done."),
         ],
@@ -551,6 +564,7 @@ async fn a_reload_keeps_a_ctrl_t_choice_unless_the_saved_choice_changed() {
         hide_thinking: false,
         expand_tool_output: false,
         collapse: Default::default(),
+        theme: None,
     });
     let ctrl_t = key(KeyCode::Char('t'), KeyModifiers::CONTROL);
     app.key(ctrl_t, &tx);
@@ -585,6 +599,7 @@ async fn a_reload_applies_a_change_made_elsewhere_after_a_saved_ctrl_t_choice() 
         hide_thinking: false,
         expand_tool_output: false,
         collapse: Default::default(),
+        theme: None,
     });
     app.key(key(KeyCode::Char('t'), KeyModifiers::CONTROL), &tx);
     assert!(!app.thinking);
@@ -714,27 +729,39 @@ fn reload_warnings_follow_their_order() {
     }
 }
 
+/// Polls the settings panel as the UI tick does until its save closed it.
+async fn settings_closed(app: &mut App, actions: &mpsc::Sender<Action>) {
+    for _ in 0..500 {
+        app.poll_settings(actions);
+        if app.settings.is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the settings save did not finish");
+}
+
 #[tokio::test]
 async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
     let (mut app, _root) = hosted();
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(4);
     app.open_settings();
-    // "Apply saved settings / reload resources", the row above the last one.
+    // "Automatic Quip updates", two rows above the last one, changes the
+    // draft; "Save and apply changes" below it saves the draft.
     for _ in 0..64 {
         app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
     }
     app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    for _ in 0..500 {
-        app.poll_settings(&tx);
-        if app.settings.is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(app.settings.is_none());
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    settings_closed(&mut app, &tx).await;
     assert!(matches!(rx.try_recv(), Ok(Action::ReadResources(session_id)) if session_id == id));
+    // A save may restart the daemon or change its memory mode, so the
+    // capacity is read again too.
+    assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
     assert!(rx.try_recv().is_err());
     assert!(app.reload.is_none());
     assert!(
@@ -742,6 +769,94 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
             .iter()
             .any(|row| row.contains("Reloaded keybindings"))
     );
+}
+
+#[tokio::test]
+async fn apply_saved_settings_reloads_as_reload_does() {
+    let (mut app, _root) = hosted();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    app.transcript.add_notice("Earlier notice".into(), false);
+    app.open_settings();
+    // "Apply saved settings / reload resources", the row above the last
+    // one, with no change in the draft.
+    for _ in 0..64 {
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    }
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    settings_closed(&mut app, &tx).await;
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
+    // The capacity is read again after any save.
+    assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+    assert!(rx.try_recv().is_err());
+    assert!(app.reloading());
+    assert!(
+        screen(&mut app)
+            .iter()
+            .any(|row| row.contains("Reloading keybindings"))
+    );
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: reloaded(ResourceInventory::default(), McpReload::Restarted),
+    });
+    finished(&mut app, &tx).await;
+    // The panel's message stays after the reload's rebuild, before its
+    // status.
+    assert_eq!(
+        lines(&mut app),
+        ["Settings saved. New turns use them.", RELOADED]
+    );
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
+    assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    assert!(rx.try_recv().is_err());
+
+    // While a response streams, the panel's message is followed by the
+    // reference agent's refusal.
+    app.run = Some(running(&app));
+    app.reload_after_apply(&tx, "Shared settings applied.".into());
+    assert!(rx.try_recv().is_err());
+    assert!(!app.reloading());
+    assert_eq!(
+        lines(&mut app)[2..],
+        [
+            "Shared settings applied.",
+            "Warning: Wait for the current response to finish before reloading.",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_reload_after_apply_shows_the_panels_message_before_its_error() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    app.transcript.add_notice("Earlier notice".into(), false);
+    app.reload_after_apply(&tx, "Settings saved.".into());
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Err("the daemon did not answer within 30 seconds".into()),
+    });
+    assert!(app.poll_reload(&tx));
+    assert_eq!(
+        lines(&mut app),
+        [
+            "Earlier notice",
+            "Settings saved.",
+            "Error: Reload failed: the daemon did not answer within 30 seconds",
+        ]
+    );
+
+    // A request that cannot be sent starts no reload, and the message
+    // still shows.
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(1);
+    tx.try_send(Action::Latest).unwrap();
+    app.reload_after_apply(&tx, "Shared settings applied.".into());
+    assert!(!app.reloading());
+    assert_eq!(app.status, QUEUE_BUSY);
+    assert_eq!(lines(&mut app), ["Shared settings applied."]);
 }
 
 /// The menu rows for `draft`, typed into the editor.
@@ -811,5 +926,476 @@ async fn the_inventory_and_each_reload_give_the_menu_their_skill_commands() {
             "→ skill:review-pr  [u] Use review-pr",
             "  skill:release    [u] Use release",
         ]
+    );
+}
+
+/// A theme file copying the built-in dark theme, named `name`, with its own
+/// accent.
+fn theme_file(dir: &Path, name: &str, accent: &str) {
+    let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
+    document["name"] = name.into();
+    document["colors"]["accent"] = accent.into();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.json")), document.to_string()).unwrap();
+}
+
+/// A settings host whose saved appearance is `appearance` and whose
+/// `theme_paths` are `paths`.
+struct Saved(Appearance, Vec<PathBuf>);
+
+impl Source for Saved {
+    fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+        Ok(Snapshot {
+            draft: Draft {
+                appearance: self.0.clone(),
+                ..Draft::default()
+            },
+            models: Vec::new(),
+            max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
+            session: Arc::new(Saves),
+            theme_paths: self.1.clone(),
+            preferences: Default::default(),
+            overview: Default::default(),
+        })
+    }
+}
+
+/// A saved appearance that names `theme`.
+fn saved(theme: &str) -> Saved {
+    Saved(
+        Appearance {
+            theme: Some(theme.into()),
+            ..Appearance::default()
+        },
+        Vec::new(),
+    )
+}
+
+/// A settings host whose settings cannot be read, as while `settings.toml`
+/// is part way through an edit.
+struct Unreadable;
+
+impl Source for Unreadable {
+    fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+        Err("settings.toml: expected `=`".into())
+    }
+}
+
+/// The terminal's files under a temporary config directory, read with an
+/// empty environment so nothing outside it is read.
+fn client_load(config: &Path, source: Option<&dyn Source>) -> ClientLoad {
+    client_load_with(config, source, &Presentation::default(), &[])
+}
+
+/// [`client_load`] with this run's theme options and the saved
+/// `theme_paths` in use.
+fn client_load_with(
+    config: &Path,
+    source: Option<&dyn Source>,
+    options: &Presentation,
+    kept_theme_paths: &[PathBuf],
+) -> ClientLoad {
+    let paths = RuntimePaths::new(config.join("state"), config).unwrap();
+    let settings = source.and_then(|source| source.open(&paths).ok());
+    let loaded = presentation::load_in(
+        &paths,
+        settings.as_ref(),
+        options,
+        Platform::default(),
+        kept_theme_paths,
+        |_: &str| None::<OsString>,
+        config,
+    );
+    ClientLoad::new(settings, loaded)
+}
+
+/// The terminal's half, read.
+fn read(load: ClientLoad) -> Client {
+    Client::Read(Some(Box::new(load)))
+}
+
+/// The transcript's lines, without blank ones.
+fn lines(app: &mut App) -> Vec<String> {
+    app.transcript
+        .rows(100)
+        .iter()
+        .map(|row| row.to_string().trim().to_owned())
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+fn exit_keys(app: &App) -> Vec<String> {
+    app.keymap
+        .keys(KeyAction::AppExit)
+        .iter()
+        .map(|key| key.raw().to_owned())
+        .collect()
+}
+
+/// An attached chat whose theme setting names `mint`, a theme in its config
+/// directory, and whose terminal shows it.
+fn themed_chat(config: &Path) -> App {
+    theme_file(&config.join("themes"), "mint", "#00ff88");
+    let mut app = attached();
+    let load = client_load(config, None);
+    app.theme = ThemeController::new(load.themes, Some("mint".into()), None, None);
+    app.theme.set_truecolor(true);
+    app.apply_theme();
+    app
+}
+
+/// Submits `/reload` and gives it the terminal's half `client`.
+fn reload_with(app: &mut App, tx: &mpsc::Sender<Action>, client: ClientLoad) {
+    app.editor.set_text("/reload").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), tx);
+    app.reload.as_mut().expect("a reload").client = read(client);
+}
+
+/// The daemon's successful answer for the attached chat's reload.
+fn answer(app: &mut App) {
+    let id = app.session.as_ref().unwrap().id;
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: reloaded(ResourceInventory::default(), McpReload::Restarted),
+    });
+}
+
+#[test]
+fn a_failed_daemon_half_changes_nothing_in_the_terminal() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = themed_chat(config.path());
+    let accent = role("accent");
+    app.transcript.add_notice("Earlier notice".into(), false);
+    std::fs::write(
+        config.path().join("keybindings.toml"),
+        "\"app.exit\" = \"ctrl+q\"\n",
+    )
+    .unwrap();
+    theme_file(&config.path().join("themes"), "mint", "#123456");
+    let client = client_load(config.path(), Some(&saved("dark")));
+    reload_with(&mut app, &tx, client);
+    let id = app.session.as_ref().unwrap().id;
+    assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
+    assert!(!app.poll_reload(&tx), "the daemon has not answered");
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Err("the daemon did not answer within 30 seconds".into()),
+    });
+    assert!(app.poll_reload(&tx));
+    assert!(!app.reloading());
+    assert_eq!(
+        lines(&mut app),
+        [
+            "Earlier notice",
+            "Error: Reload failed: the daemon did not answer within 30 seconds",
+        ]
+    );
+    assert_eq!(exit_keys(&app), ["ctrl+d"]);
+    assert_eq!(app.theme.setting(), Some("mint"));
+    assert_eq!(role("accent"), accent);
+    assert!(!app.query_colors);
+}
+
+#[test]
+fn a_reload_applies_the_keybindings_and_themes_before_its_status() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = themed_chat(config.path());
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0x00, 0xff, 0x88)));
+    std::fs::write(
+        config.path().join("keybindings.toml"),
+        "\"app.exit\" = \"ctrl+q\"\n",
+    )
+    .unwrap();
+    // The file and the setting change, and a new theme appears.
+    theme_file(&config.path().join("themes"), "mint", "#123456");
+    theme_file(&config.path().join("themes"), "rose", "#ff0088");
+    let client = client_load(config.path(), Some(&saved("rose")));
+    reload_with(&mut app, &tx, client);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(lines(&mut app), [RELOADED]);
+    assert_eq!(exit_keys(&app), ["ctrl+q"]);
+    assert_eq!(app.theme.setting(), Some("rose"));
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0xff, 0x00, 0x88)));
+    assert_eq!(
+        app.theme.registry().names(),
+        [SYSTEM, "dark", "light", "mint", "rose"]
+    );
+    assert!(
+        std::mem::take(&mut app.query_colors),
+        "the terminal is asked for its colors again"
+    );
+    while rx.try_recv().is_ok() {}
+
+    // A theme that cannot load reports after the rebuild and before the
+    // status.
+    let client = client_load(config.path(), Some(&saved("absent")));
+    reload_with(&mut app, &tx, client);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(
+        lines(&mut app),
+        [
+            "Error: Failed to load theme \"absent\": Theme not found: absent",
+            "Fell back to the system theme.",
+            RELOADED,
+        ]
+    );
+}
+
+#[test]
+fn a_reload_keeps_use_theme_and_the_setting_when_settings_cannot_be_read() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    theme_file(&config.path().join("themes"), "mint", "#00ff88");
+    let mut app = attached();
+    let load = client_load(config.path(), None);
+    app.theme = ThemeController::new(load.themes, Some("dark".into()), Some("mint".into()), None);
+    app.theme.set_truecolor(true);
+    app.apply_theme();
+    theme_file(&config.path().join("themes"), "mint", "#123456");
+    // No settings host: the saved setting stays as it was.
+    let client = client_load(config.path(), None);
+    reload_with(&mut app, &tx, client);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(app.theme.setting(), Some("dark"));
+    assert_eq!(app.theme.run_override(), Some("mint"));
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0x12, 0x34, 0x56)));
+}
+
+#[test]
+fn settings_that_cannot_be_read_keep_the_theme_files_their_theme_paths_listed() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    theme_file(&config.path().join("elsewhere"), "listed", "#00ff88");
+    let listing = Saved(
+        Appearance {
+            theme: Some("listed".into()),
+            ..Appearance::default()
+        },
+        vec!["elsewhere/listed.json".into()],
+    );
+    let mut app = App::default();
+    let load = client_load(config.path(), Some(&listing));
+    app.theme_paths = load.theme_paths;
+    app.theme = ThemeController::new(load.themes, Some("listed".into()), None, None);
+    app.theme.set_truecolor(true);
+    app.apply_theme();
+    assert_eq!(app.theme.active(), "listed");
+    theme_file(&config.path().join("elsewhere"), "listed", "#123456");
+
+    // The settings file cannot be read at `/reload`: the theme its
+    // `theme_paths` listed is read again and stays, with no fallback notice.
+    let kept = app.theme_paths.clone();
+    let client = client_load_with(
+        config.path(),
+        Some(&Unreadable),
+        &Presentation::default(),
+        &kept,
+    );
+    reload_with(&mut app, &tx, client);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(lines(&mut app), [RELOADED]);
+    assert_eq!(app.theme.setting(), Some("listed"));
+    assert_eq!(app.theme.active(), "listed");
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0x12, 0x34, 0x56)));
+    assert_eq!(app.theme_paths, [PathBuf::from("elsewhere/listed.json")]);
+
+    // Settings read again replace them.
+    let kept = app.theme_paths.clone();
+    let client = client_load_with(
+        config.path(),
+        Some(&Saved(Appearance::default(), Vec::new())),
+        &Presentation::default(),
+        &kept,
+    );
+    reload_with(&mut app, &tx, client);
+    assert!(app.poll_reload(&tx));
+    assert!(app.theme_paths.is_empty());
+    assert_eq!(app.theme.active(), SYSTEM);
+}
+
+#[test]
+fn without_a_chat_the_keybindings_reload_too() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = App::default();
+    std::fs::write(
+        config.path().join("keybindings.json"),
+        r#"{"app.exit": "ctrl+q"}"#,
+    )
+    .unwrap();
+    let client = client_load(config.path(), None);
+    reload_with(&mut app, &tx, client);
+    assert!(rx.try_recv().is_err(), "nothing goes to the daemon");
+    assert!(app.poll_reload(&tx));
+    assert_eq!(lines(&mut app), [RELOADED]);
+    assert_eq!(exit_keys(&app), ["ctrl+q"]);
+}
+
+#[test]
+fn a_terminal_read_that_stopped_changes_nothing_of_the_terminal_s() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = attached();
+    assert!(!enter(&mut app, "/reload", &tx));
+    rx.try_recv().unwrap();
+    let (sender, receiver) = oneshot::channel();
+    app.reload.as_mut().unwrap().client = Client::Reading(receiver);
+    answer(&mut app);
+    assert!(
+        !app.poll_reload(&tx),
+        "the terminal's files are still being read"
+    );
+    let config = tempfile::tempdir().unwrap();
+    assert!(sender.send(client_load(config.path(), None)).is_ok());
+    assert!(app.poll_reload(&tx));
+    assert!(std::mem::take(&mut app.query_colors));
+    while rx.try_recv().is_ok() {}
+
+    // A read that stopped changes nothing of the terminal's, and the reload
+    // still ends.
+    assert!(!enter(&mut app, "/reload", &tx));
+    rx.try_recv().unwrap();
+    let (sender, receiver) = oneshot::channel::<ClientLoad>();
+    app.reload.as_mut().unwrap().client = Client::Reading(receiver);
+    drop(sender);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(lines(&mut app), [RELOADED]);
+    assert!(!app.query_colors);
+}
+
+/// The listing's rows from `[Theme conflicts]` on, for theme files loaded
+/// from `root` with `--theme` paths `cli`.
+fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
+    let options = Presentation {
+        theme_paths: cli.to_vec(),
+        ..Presentation::default()
+    };
+    let load = client_load_with(root, None, &options, &[]);
+    let mut app = attached();
+    app.client_resources = load.resources;
+    let rows = text(app.loaded_resources(200));
+    let start = rows
+        .iter()
+        .position(|row| row == "[Theme conflicts]")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    rows[start..].to_vec()
+}
+
+#[test]
+fn theme_conflicts_list_collisions_then_failed_paths_with_their_sources() {
+    let root = tempfile::tempdir().unwrap();
+    // The config directory is read at its real path.
+    let root = root.path().canonicalize().unwrap();
+    let dir = root.join("themes");
+    // Theme names are drawn without the terminal sequences they may hold.
+    let name = "e\u{1b}]52;c;aGk=\u{7}vil";
+    let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
+    document["name"] = name.into();
+    std::fs::create_dir_all(&dir).unwrap();
+    let winner = dir.join("a.json");
+    let loser = root.join("flag.json");
+    let broken = dir.join("broken.json");
+    std::fs::write(&winner, document.to_string()).unwrap();
+    std::fs::write(&loser, document.to_string()).unwrap();
+    std::fs::write(&broken, "{").unwrap();
+    let rows = theme_conflicts(&root, std::slice::from_ref(&loser));
+    assert!(rows.iter().all(|row| !row.contains('\u{1b}')), "{rows:?}");
+    assert_eq!(
+        rows[..4],
+        [
+            "[Theme conflicts]".to_owned(),
+            "  \"evil\" collision:".into(),
+            format!("    ✓ auto (user) {}", winner.display()),
+            // A path is labelled only at a theme that loaded.
+            format!("    ✗ {} (skipped)", loser.display()),
+        ]
+    );
+    assert_eq!(rows[4], format!("  {}", broken.display()));
+    assert!(
+        rows[5].starts_with(&format!("    Failed to parse theme {}: ", broken.display())),
+        "{}",
+        rows[5]
+    );
+}
+
+#[test]
+fn theme_paths_reach_the_terminal_without_escape_sequences() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let dir = root.join("e\u{1b}]52;c;aGk=\u{7}vil");
+    std::fs::create_dir_all(&dir).unwrap();
+    let broken = dir.join("broken.json");
+    std::fs::write(&broken, "{").unwrap();
+    let rows = theme_conflicts(&root, std::slice::from_ref(&broken));
+    assert!(
+        rows.iter()
+            .all(|row| !row.contains('\u{1b}') && !row.contains('\u{7}')),
+        "{rows:?}"
+    );
+    let shown = root.join("evil/broken.json");
+    assert_eq!(rows[1], format!("  {}", shown.display()));
+    assert!(
+        rows[2].starts_with(&format!("    Failed to parse theme {}: ", shown.display())),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_theme_file_loaded_twice_labels_its_skipped_copy_too() {
+    let root = tempfile::tempdir().unwrap();
+    // The config directory is read at its real path.
+    let root = root.path().canonicalize().unwrap();
+    let dir = root.join("themes");
+    theme_file(&dir, "twice", "#00ff88");
+    let file = dir.join("twice.json");
+    // The theme directory loads it, and `--theme` naming the directory loads
+    // it again.
+    assert_eq!(
+        theme_conflicts(&root, &[dir])[..4],
+        [
+            "[Theme conflicts]".to_owned(),
+            "  \"twice\" collision:".into(),
+            format!("    ✓ auto (user) {}", file.display()),
+            format!("    ✗ auto (user) {} (skipped)", file.display()),
+        ]
+    );
+}
+
+#[test]
+fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = attached();
+    std::fs::create_dir_all(config.path().join("themes")).unwrap();
+    std::fs::write(config.path().join("themes/broken.json"), "{").unwrap();
+    let client = client_load(config.path(), None);
+    reload_with(&mut app, &tx, client);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    let rows = text(app.loaded_resources(200));
+    let section = rows
+        .iter()
+        .position(|row| row == "[Theme conflicts]")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert!(rows[section + 1].ends_with("themes/broken.json"));
+
+    // Once the file is fixed, the section goes.
+    std::fs::remove_file(config.path().join("themes/broken.json")).unwrap();
+    let client = client_load(config.path(), None);
+    reload_with(&mut app, &tx, client);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert!(
+        !text(app.loaded_resources(200))
+            .iter()
+            .any(|row| row == "[Theme conflicts]")
     );
 }

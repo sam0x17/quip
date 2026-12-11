@@ -1,11 +1,19 @@
+use super::external::{
+    CLAUDE_PREFIX, ChatEnvironment, ClaudeModel, ClaudeResolution, ExternalProviders,
+    codex::{CODEX_PREFIX, CodexModel, CodexResolution},
+};
 use super::*;
-use crate::capacity::CapacityTarget;
+use crate::capacity::{CapacityTarget, host::HostFacts};
 use crate::engine::EngineRoutes;
-use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings};
+use crate::settings::ProvidersSettings;
+use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings};
 use quip_agent::{
-    compaction::{self, ConfiguredPrompt, FixedContextCosts, SystemTokenCache},
+    compaction::{self, ConfiguredPrompt, ContextOverrides, FixedContextCosts, SystemTokenCache},
     context::SystemState,
-    executor::{InferenceFuture, InferenceRoute, InferenceRouter, coordinated_tool_definitions},
+    executor::{
+        InferenceFuture, InferenceRoute, InferenceRouter, Routing, coordinated_tool_definitions,
+    },
+    redact::SecretRedactor,
 };
 use quip_models::catalog::{CatalogEntry, QWEN_REASONING_LEVELS, catalog_entry};
 use std::collections::HashSet;
@@ -58,24 +66,34 @@ pub(crate) struct BackendModels {
     pub(super) profile: ProviderProfile,
     pub(super) context_tokens: u64,
     pub(super) output_tokens: u32,
+    /// The profile whose capacity receipt lowers the ceiling of an endpoint
+    /// Quip does not manage when the daemon starts.
     pub(super) capacity_target: Option<CapacityTarget>,
+    /// The profile a managed engine resolves when it next launches. Its
+    /// configuration stays at the model's limit, so only the catalog of a
+    /// client that finds no daemon reads this.
+    pub(super) launch_target: Option<CapacityTarget>,
 }
 
 impl BackendModels {
-    /// An endpoint Quip does not manage, with the settings' models.
-    pub(crate) fn external(external: &ExternalQwenSettings) -> Self {
+    /// An endpoint Quip does not manage, with the settings' models, on a
+    /// host with the facts `host`.
+    pub(crate) fn external(external: &ExternalQwenSettings, host: &HostFacts) -> Self {
         Self {
             provider: "OpenAI-compatible",
             models: external.models().map(str::to_owned).collect(),
             profile: ExecutionConfig::external_profile(&external.model),
             context_tokens: external.context_tokens,
             output_tokens: external.output_tokens,
-            capacity_target: Some(CapacityTarget::external(external)),
+            capacity_target: Some(CapacityTarget::external(external, host)),
+            launch_target: None,
         }
     }
 
-    /// The managed oMLX server, with the Mac profile of `entry`.
-    pub(crate) fn omlx(managed: &ManagedOmlxSettings, entry: &CatalogEntry) -> Self {
+    /// The managed oMLX server, with the Mac profile of `entry`: the
+    /// model's limit, the backend's maximum. Each launch resolves its
+    /// generation's ceiling.
+    pub(crate) fn omlx(entry: &CatalogEntry) -> Self {
         let profile = entry.mac_profile;
         Self {
             provider: "oMLX",
@@ -83,29 +101,47 @@ impl BackendModels {
             profile: ProviderProfile::qwen_omlx(profile.model_alias),
             context_tokens: u64::from(profile.context_tokens),
             output_tokens: profile.max_output_tokens,
-            capacity_target: CapacityTarget::omlx(managed),
+            capacity_target: None,
+            launch_target: None,
         }
     }
 
-    /// The managed llama.cpp server, with the settings' limits.
+    /// The managed llama.cpp server: the model's limit and the largest
+    /// output a launch can stage, the backend's maximum. Each launch
+    /// resolves its generation's ceiling and `predict`.
     pub(crate) fn llama(managed: &ManagedLlamaSettings, entry: &CatalogEntry) -> Self {
         Self {
             provider: "llama.cpp",
             models: vec![entry.id.to_owned()],
             profile: ProviderProfile::qwen_llama_cpp(entry.id),
-            context_tokens: u64::from(managed.context_tokens),
-            output_tokens: managed.output_tokens,
-            capacity_target: CapacityTarget::llama(managed),
+            context_tokens: u64::from(entry.mac_profile.context_tokens),
+            output_tokens: managed
+                .output_tokens
+                .unwrap_or(ManagedLlamaSettings::MAX_DERIVED_OUTPUT_TOKENS),
+            capacity_target: None,
+            launch_target: None,
         }
     }
 
+    /// These managed models, listed as the launch with `target` would
+    /// serve them.
+    pub(crate) fn launching(mut self, target: Option<CapacityTarget>) -> Self {
+        self.launch_target = target;
+        self
+    }
+
     /// The catalog a daemon serving these models lists, after it applies a
-    /// capacity receipt in `state_dir` as it does at startup.
+    /// capacity receipt in `state_dir` as it does at startup or, for a
+    /// managed engine, at its next launch.
     pub(crate) fn catalog(&self, state_dir: &Path) -> Result<ChatModelCatalog> {
         let mut policy =
             CompactionPolicy::for_capacity(self.context_tokens, u64::from(self.output_tokens))
                 .map_err(|error| RuntimeError::State(error.to_string()))?;
-        if let Some(target) = &self.capacity_target {
+        if let Some(target) = self
+            .capacity_target
+            .as_ref()
+            .or(self.launch_target.as_ref())
+        {
             policy = receipt_policy(policy, target, state_dir).0;
         }
         let models: Vec<ChatModel> = self
@@ -150,11 +186,53 @@ impl ExecutionConfig {
     }
 
     /// The catalog `ListChatModels` returns. The first model is the one a
-    /// chat without a saved model uses.
+    /// chat without a saved model uses. A managed engine's models carry the
+    /// limits of its current generation.
     pub(crate) fn chat_model_catalog(&self) -> ChatModelCatalog {
+        let models = self.engine_routes.as_ref().map_or_else(
+            || self.chat_models.clone(),
+            |routes| routes.capacity().models.clone(),
+        );
         ChatModelCatalog {
-            models: self.chat_models.to_vec(),
-            default_model: self.chat_models.first().map(|model| model.id.clone()),
+            default_model: models.first().map(|model| model.id.clone()),
+            models: models.to_vec(),
+        }
+    }
+
+    /// The models with the limits of this configuration's capacity. A
+    /// managed engine's policy is the backend's maximum, so its models are
+    /// lowered to the ceiling its launch resolved.
+    fn models_at_capacity(&self) -> Arc<[ChatModel]> {
+        let policy = self
+            .policy
+            .with_ceiling(Some(self.capacity.limit))
+            .unwrap_or(self.policy);
+        self.chat_models
+            .iter()
+            .map(|model| with_limits(model.clone(), &policy, self.provider.profile()))
+            .collect()
+    }
+
+    /// The production request shape a capacity probe's prompts take: the
+    /// base and custom prompts and the native and coordinated-agent tool
+    /// schemas, with the filler `seed` and `image`.
+    pub(crate) fn probe_recall_spec(
+        &self,
+        seed: u64,
+        image: Option<crate::capacity::probe::ProbeImage>,
+    ) -> crate::capacity::probe::RecallSpec {
+        let mut tools = NativeTools::new().definitions();
+        tools.extend(coordinated_tool_definitions());
+        let mut system = self.base_system_prompt.clone();
+        if !self.custom_system_prompt.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(&self.custom_system_prompt);
+        }
+        crate::capacity::probe::RecallSpec {
+            system,
+            tools,
+            seed,
+            image,
         }
     }
 
@@ -231,6 +309,23 @@ impl ExecutionConfig {
             live,
             system_tokens: self.system_tokens.clone(),
             default_model: self.chat_models.first().map(|model| model.id.clone()),
+            routes: self.engine_routes.clone(),
+        }
+    }
+
+    /// The display profile of this configuration's capacity: a managed
+    /// engine's generation shows the ceiling its launch resolved.
+    pub(crate) fn display_profile(&self) -> DisplayProfile {
+        DisplayProfile {
+            model: self.provider.profile().model.clone(),
+            thinking: self
+                .request_options
+                .reasoning
+                .map_or("off", ReasoningLevel::as_str)
+                .into(),
+            context_tokens: self.capacity.limit,
+            automatic_compaction: self.policy.automatic(),
+            context_policy: None,
         }
     }
 }
@@ -290,6 +385,9 @@ struct NextTurnContext {
     system_tokens: SystemTokenCache,
     /// The model whose counts apply: the one a new chat uses.
     default_model: Option<String>,
+    /// A managed engine's routes, whose current generation lowers `policy`,
+    /// the backend's maximum, to the ceiling it launched with.
+    routes: Option<Arc<EngineRoutes>>,
 }
 
 /// The settings a turn starting now reads, from one read of the saved file.
@@ -309,15 +407,20 @@ impl NextTurnContext {
     /// touch the settings file.
     fn current(&self) -> TurnStart {
         let hot = self.live.as_ref().map(|live| live.current());
+        let policy = self.routes.as_ref().map_or(self.policy, |routes| {
+            self.policy
+                .with_ceiling(Some(routes.capacity().capacity.limit))
+                .unwrap_or(self.policy)
+        });
         let (policy, custom, thinking, block_images) = match &hot {
             Some(hot) => (
-                self.policy.with_overrides(hot.context.into()),
+                policy.with_overrides(hot.context.into()),
                 hot.custom_system_prompt.as_str(),
                 &hot.thinking,
                 hot.images.block_images,
             ),
             None => (
-                self.policy,
+                policy,
                 self.custom_system_prompt.as_str(),
                 &self.thinking,
                 self.block_images,
@@ -352,10 +455,11 @@ pub(crate) struct ImportDestination {
 }
 
 impl ImportDestination {
-    /// A new chat at the daemon's ceiling, with the compaction trigger, the
-    /// fixed prompt and tool costs and the image costs of a turn starting
-    /// now. Saved settings are read again, as a turn reads them, so this
-    /// can touch the settings file.
+    /// A new chat at the daemon's ceiling, or a managed engine's current
+    /// generation's, with the compaction trigger, the fixed prompt and tool
+    /// costs and the image costs of a turn starting now. Saved settings are
+    /// read again, as a turn reads them, so this can touch the settings
+    /// file.
     pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
         let TurnStart {
             policy,
@@ -420,23 +524,30 @@ impl DaemonDisplay {
             .map_or(self.backend_thinking, |model| {
                 default_level(model, &thinking, self.backend_thinking)
             });
+        // A managed engine's profile follows its current generation.
+        let profile = self.next_turn.routes.as_ref().map_or_else(
+            || self.profile.clone(),
+            |routes| routes.capacity().display.clone(),
+        );
         DisplayProfile {
             thinking: level.map_or("off", ReasoningLevel::as_str).into(),
             automatic_compaction: policy.automatic(),
             context_policy: Some(policy.view_with_fixed(fixed, counted)),
-            ..self.profile.clone()
+            ..profile
         }
     }
 }
 
-/// Per-chat ceilings offered for one backend. The last entry is the
-/// effective daemon ceiling and stands for automatic sizing.
+/// Per-chat ceilings offered for one backend generation. The last entry is
+/// the generation's effective ceiling and stands for automatic sizing.
 #[derive(Clone)]
-pub(super) struct ContextChoices {
+pub(crate) struct ContextChoices {
     limit: u64,
     choices: Arc<[u64]>,
     reason: Arc<str>,
     hint: &'static str,
+    /// The limit is the conservative fallback of an unmeasured host.
+    conservative: bool,
     /// The turn policy at the daemon ceiling, with the `[context]` settings.
     policy: CompactionPolicy,
     /// What every persistent chat's requests carry before history.
@@ -447,7 +558,10 @@ pub(super) struct ContextChoices {
 
 impl ContextChoices {
     /// The choices for turns that use `policy`, the daemon's policy with
-    /// the turn's `[context]` settings, and `custom_system_prompt`.
+    /// the turn's `[context]` settings, and `custom_system_prompt`. For an
+    /// endpoint Quip does not manage, `policy` is already at the ceiling of
+    /// `config`'s capacity; a managed engine's is the backend's maximum,
+    /// which [`Self::refit`] lowers to each generation's ceiling.
     pub(super) fn new(
         config: &ExecutionConfig,
         tools: &NativeTools,
@@ -460,9 +574,30 @@ impl ContextChoices {
             choices: context_choices(policy, fixed).into(),
             reason: config.capacity.reason().into(),
             hint: config.capacity.raise_hint(),
+            conservative: config.capacity.conservative(),
             policy,
             fixed,
             counted,
+        }
+    }
+
+    /// A generation's ceilings, `self`, for the turn policy and fixed costs
+    /// of `fitted`, which can come from later settings and a later custom
+    /// prompt than the ones these were built with. The turn policy is
+    /// lowered to the generation's ceiling; the reason, hint and fallback
+    /// flag stay the generation's.
+    fn refit(&self, fitted: &Self) -> Self {
+        let policy = fitted
+            .policy
+            .with_ceiling(Some(self.limit))
+            .unwrap_or(fitted.policy);
+        Self {
+            limit: policy.context_window,
+            choices: context_choices(policy, fitted.fixed).into(),
+            policy,
+            fixed: fitted.fixed,
+            counted: fitted.counted,
+            ..self.clone()
         }
     }
 
@@ -475,8 +610,40 @@ impl ContextChoices {
 
     /// A stored request above a later, smaller ceiling is clamped rather than
     /// discarded, so it applies again if the ceiling returns.
-    fn effective(&self, requested: Option<u64>) -> u64 {
+    pub(crate) fn effective(&self, requested: Option<u64>) -> u64 {
         requested.map_or(self.limit, |tokens| tokens.min(self.limit))
+    }
+}
+
+/// One engine generation's context capacity as chats see it: the limits the
+/// launch resolved, the per-chat ceilings `/model` offers, and the display
+/// profile. A managed engine builds one at every launch; an endpoint Quip
+/// does not manage has one for the daemon's lifetime.
+pub(crate) struct GenerationCapacity {
+    pub(crate) capacity: crate::capacity::ContextCapacity,
+    pub(crate) choices: ContextChoices,
+    pub(crate) display: DisplayProfile,
+    /// The chat models with this generation's limits.
+    pub(crate) models: Arc<[ChatModel]>,
+}
+
+impl GenerationCapacity {
+    /// The capacity of `config`, whose `capacity` the launch resolved.
+    pub(crate) fn new(config: &ExecutionConfig) -> Self {
+        Self {
+            capacity: config.capacity.clone(),
+            choices: ContextChoices::new(
+                config,
+                &NativeTools::new(),
+                &config.custom_system_prompt,
+                config
+                    .policy
+                    .with_ceiling(Some(config.capacity.limit))
+                    .unwrap_or(config.policy),
+            ),
+            display: config.display_profile(),
+            models: config.models_at_capacity(),
+        }
     }
 }
 
@@ -540,25 +707,263 @@ pub(super) struct ChatInference {
     /// The saved levels of the turn this serves, or read now for a chat
     /// model request.
     thinking: Arc<ThinkingPreferences>,
+    /// The daemon's ceilings for an endpoint Quip does not manage, fitted
+    /// to the turn's `[context]` settings and custom prompt. A managed
+    /// engine's come from its current generation, refitted to the same
+    /// settings and prompt by [`Self::context`].
     context: ContextChoices,
     provider: OpenAiProvider,
     admission: Arc<Semaphore>,
     managed: Option<Arc<EngineRoutes>>,
+    external: Option<ExternalChat>,
+}
+
+/// Where a chat reads `[providers]`: the daemon's live settings, read again
+/// at every model request, or the fixed values of a daemon without them.
+#[derive(Clone)]
+pub(super) enum ProvidersSource {
+    Live(Arc<crate::settings::LiveSettings>),
+    Fixed(Arc<ProvidersSettings>),
+}
+
+/// A chat's view of the external providers: its snapshot and directory, and
+/// where it reads `[providers]`. Every model request resolves with the
+/// settings saved by then, so turning a provider off stops a running turn
+/// at its next request (EP §12).
+#[derive(Clone)]
+pub(super) struct ExternalChat {
+    pub(super) providers: Arc<ExternalProviders>,
+    pub(super) environment: ChatEnvironment,
+    pub(super) settings: ProvidersSource,
+}
+
+impl ExternalChat {
+    /// The `[providers]` settings in force now and their generation.
+    fn settings(&self) -> (Arc<ProvidersSettings>, u64) {
+        match &self.settings {
+            ProvidersSource::Live(live) => {
+                let hot = live.current();
+                (Arc::new(hot.providers.clone()), hot.generation)
+            }
+            ProvidersSource::Fixed(settings) => (Arc::clone(settings), 0),
+        }
+    }
+
+    fn claude(&self) -> Arc<ClaudeResolution> {
+        let (settings, generation) = self.settings();
+        self.providers
+            .claude(&self.environment, &settings, generation)
+    }
+
+    fn codex(&self) -> Arc<CodexResolution> {
+        let (settings, generation) = self.settings();
+        self.providers
+            .codex(&self.environment, &settings, generation)
+    }
+
+    /// Every credential value the chat's Claude Code and Codex
+    /// configurations hold.
+    fn credentials(&self) -> Arc<quip_agent::secrets::Credentials> {
+        let mut credentials = (*self.claude().credentials()).clone();
+        credentials.extend(&self.codex().credentials());
+        Arc::new(credentials)
+    }
+}
+
+/// The redactor for a chat's tool and `!` results: its snapshot's secrets
+/// and every credential its Claude Code and Codex configurations hold,
+/// whether or not the provider is enabled or the credential is sent (EP
+/// §10.3). It asks the chat's resolutions again at each redaction, so a
+/// credential a configuration gains during a run is redacted too.
+pub(super) fn secret_redactor(
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    external: Option<&ExternalChat>,
+) -> SecretRedactor {
+    let pairs = environment
+        .iter()
+        .filter_map(|(name, value)| Some((name.to_str()?, value.to_str()?)));
+    let Some(external) = external else {
+        return SecretRedactor::new(pairs, &quip_agent::secrets::Credentials::default());
+    };
+    let redactor = SecretRedactor::new(pairs, &external.credentials());
+    let external = external.clone();
+    redactor.with_source(Arc::new(move || Some(external.credentials())))
+}
+
+/// One external model a chat can select.
+#[derive(Clone, Copy)]
+enum ExternalModel<'a> {
+    Claude(&'a ClaudeModel),
+    Codex(&'a CodexModel),
+}
+
+impl ExternalModel<'_> {
+    fn row(&self) -> &ChatModel {
+        match self {
+            Self::Claude(model) => &model.row,
+            Self::Codex(model) => &model.row,
+        }
+    }
+
+    /// The chat's ceiling on this model (EP §6.4).
+    fn ceiling(&self, preferences: &ChatModelPreferences) -> u64 {
+        match self {
+            Self::Claude(model) => model.ceiling(preferences),
+            Self::Codex(model) => model.ceiling(preferences),
+        }
+    }
+
+    /// The policy at `ceiling` under the `[context]` settings in
+    /// `overrides`, as the model's route builds it.
+    fn policy(&self, ceiling: u64, overrides: ContextOverrides) -> Option<CompactionPolicy> {
+        match self {
+            Self::Claude(model) => model.policy(ceiling),
+            Self::Codex(model) => model.policy(ceiling),
+        }
+        .map(|policy| policy.with_overrides(overrides))
+    }
+
+    /// The effort the chat shows for this model.
+    fn effort(&self, preferences: &ChatModelPreferences) -> Option<String> {
+        match self {
+            Self::Claude(model) => model.effort(preferences),
+            Self::Codex(model) => model.effort(preferences),
+        }
+        .or_else(|| self.row().external.as_ref()?.default_effort.clone())
+    }
+}
+
+/// The models one chat can select now: the daemon's, then the Claude and
+/// Codex models its configurations list.
+struct ChatView {
+    models: Vec<ChatModel>,
+    claude: Option<Arc<ClaudeResolution>>,
+    codex: Option<Arc<CodexResolution>>,
+}
+
+impl ChatView {
+    fn claude_model(&self, id: &str) -> Option<&ClaudeModel> {
+        self.claude.as_deref()?.model(id)
+    }
+
+    fn codex_model(&self, id: &str) -> Option<&CodexModel> {
+        self.codex.as_deref()?.model(id)
+    }
+
+    fn external(&self, id: &str) -> Option<ExternalModel<'_>> {
+        self.claude_model(id)
+            .map(ExternalModel::Claude)
+            .or_else(|| self.codex_model(id).map(ExternalModel::Codex))
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.models.iter().any(|model| model.id == id)
+    }
+
+    /// Why the chat's saved model cannot route: a Claude or Codex model
+    /// this chat's configuration does not serve. Never a fallback to
+    /// another model.
+    fn unavailable(&self, preferences: &ChatModelPreferences) -> Option<String> {
+        let id = preferences.model.as_deref()?;
+        if self.contains(id) {
+            return None;
+        }
+        let no_environment = |provider: &str, tool: &str| {
+            format!(
+                "provider_unavailable: {provider}.no_environment. The chat has no captured \
+                 environment to resolve {tool}'s configuration from."
+            )
+        };
+        if id.starts_with(CLAUDE_PREFIX) {
+            return match &self.claude {
+                Some(claude) => claude.unavailable(id),
+                None => Some(no_environment("claude", "Claude Code")),
+            };
+        }
+        if id.starts_with(CODEX_PREFIX) {
+            return match &self.codex {
+                Some(codex) => codex.unavailable(id),
+                None => Some(no_environment("codex", "Codex")),
+            };
+        }
+        None
+    }
 }
 
 impl ChatInference {
+    /// The ceilings of the current engine generation, which stay those of
+    /// the last generation while the engine is stopped.
+    fn context(&self) -> ContextChoices {
+        self.managed.as_ref().map_or_else(
+            || self.context.clone(),
+            |routes| routes.capacity().choices.refit(&self.context),
+        )
+    }
+
+    pub(super) fn with_external(mut self, external: Option<ExternalChat>) -> Self {
+        self.external = external;
+        self
+    }
+
+    fn view(&self) -> ChatView {
+        let claude = self.external.as_ref().map(ExternalChat::claude);
+        let codex = self.external.as_ref().map(ExternalChat::codex);
+        let claude_enabled = claude
+            .as_deref()
+            .is_some_and(|claude| !claude.is_disabled());
+        let codex_enabled = codex.as_deref().is_some_and(|codex| !codex.is_disabled());
+        // `claude/` and `codex/` are reserved while their provider is
+        // enabled (EP §6.1). Local rows carry the daemon's choices as their
+        // own context, so a panel that highlights one while an external
+        // model is current shows them.
+        let context = self.context();
+        let local = (!context.choices.is_empty()).then(|| ModelContext {
+            choices: context.choices.to_vec(),
+            default: context.limit,
+            reason: context.reason.to_string(),
+        });
+        // A managed engine's models carry its current generation's limits.
+        let local_models = self.managed.as_ref().map_or_else(
+            || self.models.clone(),
+            |routes| routes.capacity().models.clone(),
+        );
+        let mut models: Vec<ChatModel> = local_models
+            .iter()
+            .filter(|model| {
+                !(claude_enabled && model.id.starts_with(CLAUDE_PREFIX)
+                    || codex_enabled && model.id.starts_with(CODEX_PREFIX))
+            })
+            .map(|model| ChatModel {
+                context: model.context.clone().or_else(|| local.clone()),
+                ..model.clone()
+            })
+            .collect();
+        if let Some(claude) = &claude {
+            models.extend(claude.models().iter().map(|model| model.row.clone()));
+        }
+        if let Some(codex) = &codex {
+            models.extend(codex.models().iter().map(|model| model.row.clone()));
+        }
+        ChatView {
+            models,
+            claude,
+            codex,
+        }
+    }
+
     /// The chat's model and level. The chat's own level comes first, then
     /// the saved levels and the backend's default, each clamped to the
     /// levels the model offers, as an applied level is clamped.
     fn selection<'a>(
-        &'a self,
+        &self,
+        view: &'a ChatView,
         preferences: &ChatModelPreferences,
     ) -> (&'a ChatModel, Option<ReasoningLevel>) {
         let model = preferences
             .model
             .as_ref()
-            .and_then(|id| self.models.iter().find(|model| model.id == *id))
-            .unwrap_or(&self.models[0]);
+            .and_then(|id| view.models.iter().find(|model| model.id == *id))
+            .unwrap_or(&view.models[0]);
         (model, self.level_on(model, preferences.thinking))
     }
 
@@ -581,12 +986,18 @@ impl ChatInference {
     /// clamped to the model's levels and stored clamped, so
     /// the next switch starts from the clamped level; a model without levels
     /// leaves `off`. A chat without its own level keeps following the saved
-    /// levels and the backend's default.
+    /// levels and the backend's default. A Claude or Codex model takes an
+    /// effort instead of a level, so a switch to one keeps `own` as it is
+    /// for a later switch back.
     fn level_after_switch(
         &self,
+        view: &ChatView,
         own: Option<ReasoningLevel>,
         model: &ChatModel,
     ) -> Option<ReasoningLevel> {
+        if view.external(&model.id).is_some() {
+            return own;
+        }
         if saved_level(model, &self.thinking).is_some() {
             return None;
         }
@@ -595,6 +1006,31 @@ impl ChatInference {
                 .clamp(&model.thinking_levels)
                 .unwrap_or(ReasoningLevel::Off)
         })
+    }
+
+    /// `preferences` as a chat on the Claude or Codex `model` uses them:
+    /// without an effort of the chat's own that the model offers, the
+    /// effort `[thinking.models]` saves for the model, when it offers that
+    /// (EP §6.3). Otherwise the model's default applies.
+    fn with_saved_effort(
+        &self,
+        model: &ChatModel,
+        mut preferences: ChatModelPreferences,
+    ) -> ChatModelPreferences {
+        if let Some(external) = &model.external
+            && !preferences
+                .effort
+                .as_deref()
+                .is_some_and(|effort| external.offers_effort(effort))
+            && let Some(saved) = self
+                .thinking
+                .models
+                .get(&model.id)
+                .filter(|saved| external.offers_effort(saved))
+        {
+            preferences.effort = Some(saved.clone());
+        }
+        preferences
     }
 
     /// The global default as the thinking selector marks it: the saved default as saved, else
@@ -608,38 +1044,76 @@ impl ChatInference {
     }
 
     fn state(&self, session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
-        let (model, reasoning) = self.selection(&preferences);
+        let view = self.view();
+        let (model, reasoning) = self.selection(&view, &preferences);
         let default_thinking = self.default_level(model);
         // What a switch without a level gives, so a client can preview it.
-        let switch_thinking = self
+        let switch_thinking = view
             .models
             .iter()
             .filter(|other| other.id != model.id)
             .filter_map(|other| {
-                let own = self.level_after_switch(preferences.thinking, other);
+                let own = self.level_after_switch(&view, preferences.thinking, other);
                 Some((other.id.clone(), self.level_on(other, own)?))
             })
             .collect();
-        let context_tokens = self.context.effective(preferences.context_tokens);
-        let display = DisplayProfile {
+        let context = self.context();
+        let context_tokens = context.effective(preferences.context_tokens);
+        let mut display = DisplayProfile {
             model: model.id.clone(),
             thinking: reasoning.map_or("off", ReasoningLevel::as_str).into(),
             context_tokens,
-            automatic_compaction: self.context.policy.automatic(),
-            context_policy: self.context.view(context_tokens),
+            automatic_compaction: context.policy.automatic(),
+            context_policy: context.view(context_tokens),
         };
+        let mut context_limit = context.limit;
+        let mut context_choices = context.choices.to_vec();
+        let mut context_reason = context.reason.to_string();
+        let mut context_hint = context.hint.to_owned();
+        let mut context_conservative = context.conservative;
+        // The chat-level fields describe the current model (EP §6.4).
+        if let Some(external) = view.external(&model.id) {
+            let context = model.context.clone().unwrap_or_default();
+            display.thinking = external
+                .effort(&self.with_saved_effort(model, preferences.clone()))
+                .unwrap_or_else(|| "off".into());
+            display.context_tokens = external.ceiling(&preferences);
+            display.context_policy = external
+                .policy(display.context_tokens, self.context.policy.overrides)
+                .map(CompactionPolicy::view);
+            context_limit = model.context_tokens;
+            context_choices = context.choices;
+            context_reason = context.reason;
+            context_hint = String::new();
+            context_conservative = false;
+        }
+        // A saved model that cannot route stays named, so the chat shows
+        // what its next turn will refuse.
+        if view.unavailable(&preferences).is_some()
+            && let Some(saved) = &preferences.model
+        {
+            display.model = saved.clone();
+        }
         ChatModelState {
             session_id,
             preferences,
-            models: self.models.to_vec(),
+            models: view.models,
             display,
-            context_limit: self.context.limit,
-            context_choices: self.context.choices.to_vec(),
-            context_reason: self.context.reason.to_string(),
-            context_hint: self.context.hint.into(),
+            context_limit,
+            context_choices,
+            context_reason,
+            context_hint,
+            context_conservative,
             default_thinking,
             thinking_default: self.thinking_default(),
             switch_thinking,
+            providers: view
+                .claude
+                .as_deref()
+                .map(ClaudeResolution::status)
+                .into_iter()
+                .chain(view.codex.as_deref().map(CodexResolution::status))
+                .collect(),
         }
     }
 
@@ -649,13 +1123,14 @@ impl ChatInference {
             .await
     }
 
-    /// The effective ceiling a summary or turn in this chat must respect, or
-    /// `None` when the chat follows the daemon's ceiling.
-    pub(super) async fn context_ceiling(&self, id: SessionId) -> quip_store::Result<Option<u64>> {
+    /// The ceilings a summary in this chat must respect, as a route carries
+    /// them: the current generation's limit and the chat's effective
+    /// ceiling under it. An external model's route carries its own policy
+    /// instead.
+    pub(super) async fn context_ceilings(&self, id: SessionId) -> quip_store::Result<(u64, u64)> {
         let preferences = self.preferences(id).await?;
-        Ok(preferences
-            .context_tokens
-            .map(|_| self.context.effective(preferences.context_tokens)))
+        let context = self.context();
+        Ok((context.limit, context.effective(preferences.context_tokens)))
     }
 
     /// Applies one change, or one batch, as a single revision. Scoped
@@ -670,6 +1145,7 @@ impl ChatInference {
         preferences: &mut ChatModelPreferences,
         change: ChatModelChange,
     ) -> std::result::Result<(), ProtocolError> {
+        let view = self.view();
         let mut scoped_thinking = false;
         match change {
             ChatModelChange::Batch(changes) => {
@@ -680,10 +1156,10 @@ impl ChatInference {
                     .iter()
                     .any(|change| matches!(change, ChatModelChange::Thinking(_)));
                 for change in changes {
-                    self.apply_one(preferences, change, level, &mut scoped_thinking)?;
+                    self.apply_one(&view, preferences, change, level, &mut scoped_thinking)?;
                 }
             }
-            change => self.apply_one(preferences, change, false, &mut scoped_thinking)?,
+            change => self.apply_one(&view, preferences, change, false, &mut scoped_thinking)?,
         }
         let ChatModelPreferences {
             scoped_models,
@@ -704,6 +1180,7 @@ impl ChatInference {
     /// `level` says whether the change this belongs to sets a level.
     fn apply_one(
         &self,
+        view: &ChatView,
         preferences: &mut ChatModelPreferences,
         change: ChatModelChange,
         level: bool,
@@ -711,19 +1188,32 @@ impl ChatInference {
     ) -> std::result::Result<(), ProtocolError> {
         match change {
             ChatModelChange::Model(id) => {
-                let Some(model) = self.models.iter().find(|model| model.id == id) else {
+                if !view.contains(&id) {
                     return Err(protocol(
                         ErrorCode::InvalidRequest,
                         "model is unavailable on this inference backend",
                     ));
                 };
-                if !level {
-                    preferences.thinking = self.level_after_switch(preferences.thinking, model);
+                if !level && let Some(model) = view.models.iter().find(|model| model.id == id) {
+                    preferences.thinking =
+                        self.level_after_switch(view, preferences.thinking, model);
+                }
+                // An effort the new model does not offer is cleared.
+                if preferences.effort.as_ref().is_some_and(|effort| {
+                    view.external(&id).is_none_or(|model| {
+                        model
+                            .row()
+                            .external
+                            .as_ref()
+                            .is_none_or(|external| !external.offers_effort(effort))
+                    })
+                }) {
+                    preferences.effort = None;
                 }
                 preferences.model = Some(id);
             }
             ChatModelChange::Thinking(level) => {
-                let (selected, _) = self.selection(preferences);
+                let (selected, _) = self.selection(view, preferences);
                 if !selected.thinking_levels.contains(&level) {
                     return Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -732,36 +1222,66 @@ impl ChatInference {
                 }
                 preferences.thinking = Some(level);
             }
-            ChatModelChange::Context(None) => preferences.context_tokens = None,
-            ChatModelChange::Context(Some(tokens)) => {
-                if !self.context.choices.contains(&tokens) {
-                    let choices = self
-                        .context
-                        .choices
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+            ChatModelChange::Effort(None) => preferences.effort = None,
+            ChatModelChange::Effort(Some(effort)) => {
+                let (selected, _) = self.selection(view, preferences);
+                if !selected
+                    .external
+                    .as_ref()
+                    .is_some_and(|external| external.offers_effort(&effort))
+                {
                     return Err(protocol(
                         ErrorCode::InvalidRequest,
-                        format!(
-                            "context ceiling {tokens} is unavailable; choose one of {choices} tokens"
-                        ),
+                        "effort is unavailable for the current model",
                     ));
                 }
-                // The effective ceiling itself means automatic sizing, so a
-                // later measurement can raise or lower it.
-                preferences.context_tokens = (tokens != self.context.limit).then_some(tokens);
+                preferences.effort = Some(effort);
+            }
+            ChatModelChange::Context(tokens) => {
+                let (selected, _) = self.selection(view, preferences);
+                if let Some(context) = selected
+                    .context
+                    .as_ref()
+                    .filter(|_| view.external(&selected.id).is_some())
+                {
+                    let id = selected.id.clone();
+                    return match tokens {
+                        None => {
+                            preferences.context_by_model.remove(&id);
+                            Ok(())
+                        }
+                        Some(tokens) if !context.choices.contains(&tokens) => {
+                            Err(context_error(tokens, &context.choices))
+                        }
+                        // The default is automatic, so a later default applies.
+                        Some(tokens) if tokens == context.default => {
+                            preferences.context_by_model.remove(&id);
+                            Ok(())
+                        }
+                        Some(tokens) => {
+                            preferences.context_by_model.insert(id, tokens);
+                            Ok(())
+                        }
+                    };
+                }
+                match tokens {
+                    None => preferences.context_tokens = None,
+                    Some(tokens) => {
+                        let context = self.context();
+                        if !context.choices.contains(&tokens) {
+                            return Err(context_error(tokens, &context.choices));
+                        }
+                        // The effective ceiling itself means automatic sizing,
+                        // so a later measurement can raise or lower it.
+                        preferences.context_tokens = (tokens != context.limit).then_some(tokens);
+                    }
+                }
             }
             ChatModelChange::Scope(scope) => {
                 let ids: HashSet<_> = scope.iter().collect();
                 if ids.len() != scope.len()
-                    || ids.len() > self.models.len()
-                    || !ids.iter().all(|id| {
-                        self.models
-                            .iter()
-                            .any(|model| model.id.as_str() == id.as_str())
-                    })
+                    || ids.len() > view.models.len()
+                    || !ids.iter().all(|id| view.contains(id))
                 {
                     return Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -772,10 +1292,7 @@ impl ChatInference {
             }
             ChatModelChange::ScopedThinking(levels) => {
                 // A saved scope can name a model the daemon no longer routes.
-                if !levels
-                    .keys()
-                    .all(|id| self.models.iter().any(|model| model.id == *id))
-                {
+                if !levels.keys().all(|id| view.contains(id)) {
                     return Err(protocol(
                         ErrorCode::InvalidRequest,
                         "scoped thinking levels must name models in the chat's model scope",
@@ -790,6 +1307,18 @@ impl ChatInference {
     }
 }
 
+fn context_error(tokens: u64, choices: &[u64]) -> ProtocolError {
+    let choices = choices
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    protocol(
+        ErrorCode::InvalidRequest,
+        format!("context ceiling {tokens} is unavailable; choose one of {choices} tokens"),
+    )
+}
+
 fn batch_error() -> ProtocolError {
     protocol(
         ErrorCode::InvalidRequest,
@@ -801,40 +1330,79 @@ impl InferenceRouter for ChatInference {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_> {
         Box::pin(async move {
             let preferences = self.preferences(session).await?;
-            let (model, reasoning) = self.selection(&preferences);
+            let view = self.view();
+            if let Some(reason) = view.unavailable(&preferences) {
+                return Ok(Routing::Blocked(reason));
+            }
+            let (model, reasoning) = self.selection(&view, &preferences);
+            let effort = || self.with_saved_effort(model, preferences.clone());
+            if let (Some(external), Some(claude), Some(resolution)) = (
+                &self.external,
+                view.claude_model(&model.id),
+                view.claude.as_deref(),
+            ) {
+                return Ok(external.providers.route(
+                    &external.environment,
+                    session,
+                    resolution,
+                    claude,
+                    &effort(),
+                    self.context.policy.overrides,
+                ));
+            }
+            if let (Some(external), Some(codex), Some(resolution)) = (
+                &self.external,
+                view.codex_model(&model.id),
+                view.codex.as_deref(),
+            ) {
+                return Ok(external.providers.route_codex(
+                    &external.environment,
+                    session,
+                    resolution,
+                    codex,
+                    &effort(),
+                    self.context.policy.overrides,
+                ));
+            }
+            // Every local route carries the chat's ceiling. A managed route
+            // takes it from the generation it routes to.
             let mut route = match &self.managed {
                 Some(managed) => {
-                    let Some(route) = managed.route_model(session, run, private, &model.id).await
+                    let Some(route) = managed
+                        .route_model(session, run, private, &model.id, preferences.context_tokens)
+                        .await
                     else {
-                        return Ok(None);
+                        return Ok(None.into());
                     };
                     route
                 }
                 None => {
                     let provider = self.provider.clone().for_model(&model.id);
                     InferenceRoute {
+                        estimator: None,
                         provider: if private {
                             provider.without_cache_store()
                         } else {
                             provider
-                        },
+                        }
+                        .into(),
                         permit: self.admission.clone(),
                         gate: None,
                         reasoning,
-                        context_tokens: None,
+                        context_tokens: Some(self.context.effective(preferences.context_tokens)),
+                        context_limit: Some(self.context.limit),
                         model: None,
+                        policy: None,
+                        larger_policies: Vec::new(),
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
                     }
                 }
             };
             route.reasoning = reasoning;
-            route.context_tokens = preferences
-                .context_tokens
-                .map(|_| self.context.effective(preferences.context_tokens));
             // Every instance of a managed model counts alike.
             route.model = Some(model.id.clone());
-            Ok(Some(route))
+            Ok(Some(route).into())
         })
     }
 }
@@ -858,6 +1426,100 @@ impl Supervisor {
             provider: self.config.provider.clone(),
             admission: self.admission.clone(),
             managed: self.config.engine_routes.clone(),
+            external: None,
+        }
+    }
+
+    /// A chat's external provider context, from its record and snapshot.
+    /// `None` when it has no snapshot to resolve from.
+    pub(super) async fn external_chat(
+        &self,
+        journal: &JournalHandle,
+        session_id: SessionId,
+        ephemeral: Option<&Arc<EphemeralChat>>,
+    ) -> Option<ExternalChat> {
+        let session = journal
+            .call(move |store| store.get_session(session_id))
+            .await
+            .ok()?;
+        // Where the chat runs: an override moves its turns and their
+        // providers' settings with them.
+        let cwd = PathBuf::from(session.effective_cwd());
+        let environment = match ephemeral {
+            Some(chat) => ChatEnvironment::ephemeral(chat, cwd),
+            None => {
+                let id = session.environment?;
+                ChatEnvironment::stored(id, cwd, self.environments.load(id).ok()?)
+            }
+        };
+        Some(ExternalChat {
+            providers: Arc::clone(&self.external),
+            environment,
+            settings: self.providers_source(),
+        })
+    }
+
+    /// `/login`'s Recheck for one of a chat's providers (EP §6.5): what to
+    /// run off the supervisor's loop, since the checks spawn the provider's
+    /// CLI and wait for its endpoint. At most
+    /// [`super::external::MAX_CHECKS`] run at once.
+    pub(super) async fn provider_check(
+        &self,
+        session_id: SessionId,
+        provider: ExternalProviderId,
+        ephemeral: Option<Arc<EphemeralChat>>,
+    ) -> std::result::Result<
+        impl std::future::Future<Output = ServerResult> + Send + 'static,
+        ProtocolError,
+    > {
+        if ephemeral.as_ref().is_some_and(|chat| chat.id != session_id) {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "session binding does not match the chat",
+            ));
+        }
+        let journal = ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal);
+        journal
+            .call(move |store| store.get_session(session_id))
+            .await
+            .map_err(store_error)?;
+        let Some(external) = self
+            .external_chat(journal, session_id, ephemeral.as_ref())
+            .await
+        else {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "this chat has no environment snapshot to resolve providers from",
+            ));
+        };
+        let Some(permit) = external.providers.check_permit() else {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "other provider checks are running; retry shortly",
+            ));
+        };
+        let (settings, _) = external.settings();
+        Ok(async move {
+            let _permit = permit;
+            let report = super::external::checks::recheck(
+                Arc::clone(&external.providers),
+                &external.environment,
+                (*settings).clone(),
+                session_id,
+                provider,
+            )
+            .await;
+            ServerResult::ProviderCheck(Box::new(report))
+        })
+    }
+
+    /// Where chats read `[providers]` at each model request.
+    pub(super) fn providers_source(&self) -> ProvidersSource {
+        match &self.live_settings {
+            Some(live) => ProvidersSource::Live(Arc::clone(live)),
+            None => ProvidersSource::Fixed(Arc::new(self.config.providers.clone())),
         }
     }
 
@@ -897,7 +1559,10 @@ impl Supervisor {
         let journal = ephemeral
             .as_ref()
             .map_or(&self.journal, |chat| &chat.journal);
-        let models = self.chat_inference(journal);
+        let external = self
+            .external_chat(journal, session_id, ephemeral.as_ref())
+            .await;
+        let models = self.chat_inference(journal).with_external(external);
         let mut preferences = models.preferences(session_id).await.map_err(store_error)?;
         if let Some(update) = update {
             if update.expected_revision != preferences.revision {
@@ -1138,6 +1803,7 @@ mod tests {
             provider: config.provider.clone(),
             admission: Arc::new(Semaphore::new(1)),
             managed: None,
+            external: None,
         }
     }
 
@@ -1595,7 +2261,10 @@ mod tests {
                             inference
                                 .apply(&mut switched, ChatModelChange::Model(target.id.clone()))
                                 .unwrap();
-                            Some((target.id.clone(), inference.selection(&switched).1?))
+                            Some((
+                                target.id.clone(),
+                                inference.selection(&inference.view(), &switched).1?,
+                            ))
                         })
                         .collect::<BTreeMap<_, _>>();
                     assert_eq!(
@@ -1738,5 +2407,218 @@ mod tests {
         assert_eq!(choices.effective(None), 1_048_576);
         assert_eq!(choices.effective(Some(65_536)), 65_536);
         assert_eq!(choices.effective(Some(2_097_152)), 1_048_576);
+    }
+
+    /// A managed chat sees the capacity of the engine generation that is
+    /// running, or that ran last: a measurement saved between launches
+    /// changes its ceilings at the next launch, without a daemon restart.
+    mod generations {
+        use super::*;
+        use crate::{
+            capacity::{
+                CapacityReceipt, CapacityTarget, ReceiptLookup,
+                host::{HostFacts, MacFacts, PlatformFacts},
+            },
+            engine::omlx::ManagedInference,
+            journal::Job,
+            settings::ManagedOmlxSettings,
+        };
+        use quip_agent::executor::InferenceGate;
+        use quip_store::Store;
+
+        // 2026-12-09T00:00:00Z
+        const MEASURED_AT: TimestampMs = 1_796_774_400_000;
+
+        struct OpenGate;
+
+        impl InferenceGate for OpenGate {
+            fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
+                Ok(Box::new(()))
+            }
+        }
+
+        fn config() -> ExecutionConfig {
+            let mut config = ExecutionConfig::omlx_with_endpoint(
+                quip_models::EndpointConfig::new("http://127.0.0.1:9/v1/chat/completions").unwrap(),
+                "qwen4-abliterated",
+                std::env::current_exe().unwrap(),
+                1_048_576,
+                32_768,
+            )
+            .unwrap();
+            // The single slot serves the catalog model by its id.
+            config.configure_chat_models("oMLX", ["qwen4-abliterated"]);
+            config
+        }
+
+        /// A generation launched with the measurement `measured`, or with
+        /// none.
+        fn generation(measured: Option<u64>) -> (ManagedInference, Arc<GenerationCapacity>) {
+            let host = HostFacts {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                platform: PlatformFacts::Mac(MacFacts {
+                    model: Some("Mac17,6".into()),
+                    chip: Some("Apple M5 Max".into()),
+                    memory_bytes: Some(256 << 30),
+                    os_version: Some("27.2.1".into()),
+                    wired_limit_mb: Some(229_376),
+                    translated: false,
+                }),
+            };
+            let target = CapacityTarget::omlx_with_maximum(
+                &ManagedOmlxSettings::new("/fixture/python".into()),
+                3,
+                &host,
+            )
+            .unwrap();
+            let lookup = measured.map_or(ReceiptLookup::Missing, |tokens| {
+                ReceiptLookup::Matched(CapacityReceipt::new(
+                    target.profile.clone(),
+                    tokens,
+                    MEASURED_AT,
+                    "fixture probe",
+                ))
+            });
+            let mut config = config();
+            config.capacity = target.resolve_lookup(lookup);
+            let inference = ManagedInference::single(config.provider.clone(), Arc::new(OpenGate));
+            (inference, Arc::new(GenerationCapacity::new(&config)))
+        }
+
+        async fn session(journal: &JournalHandle) -> SessionId {
+            let id = SessionId::new();
+            let command = Command::CreateSession {
+                id,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: "/".into(),
+                name: "generation test".into(),
+                environment: None,
+            };
+            journal
+                .call(move |store| {
+                    store.execute_with_disposition(&CommandRequest::new(command), crate::now_ms())
+                })
+                .await
+                .unwrap();
+            id
+        }
+
+        /// The ceiling and limit a route for `session` carries, or `None`
+        /// while no generation runs.
+        async fn routed(chats: &ChatInference, session: SessionId) -> Option<(u64, u64)> {
+            match chats.route(session, None, false).await.unwrap() {
+                Routing::Ready(route) => {
+                    Some((route.context_tokens.unwrap(), route.context_limit.unwrap()))
+                }
+                Routing::Blocked(_) => None,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stored_ceiling_is_clamped_to_a_smaller_generation_and_restored_by_a_larger_one()
+        {
+            let (sender, mut receiver) = mpsc::channel::<Job>(16);
+            let mut store = Store::in_memory().unwrap();
+            let worker = tokio::spawn(async move {
+                while let Some(job) = receiver.recv().await {
+                    job(&mut store);
+                }
+            });
+            let journal = JournalHandle::new(sender);
+            let (automatic, pinned) = (session(&journal).await, session(&journal).await);
+            // An unmeasured 256 GiB Mac launches at its conservative
+            // fallback.
+            let (_, capacity) = generation(None);
+            assert_eq!(capacity.capacity.limit, 262_144);
+            let (inference, capacity) = generation(Some(1_048_576));
+            let routes = Arc::new(EngineRoutes::launched(inference, capacity));
+            let config = config();
+            let chats = ChatInference {
+                journal: journal.clone(),
+                models: config.chat_models.clone(),
+                default_reasoning: config.request_options.reasoning,
+                thinking: Arc::default(),
+                context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+                provider: config.provider.clone(),
+                admission: Arc::new(Semaphore::new(1)),
+                managed: Some(routes.clone()),
+                external: None,
+            };
+
+            // A measurement at the model's limit launches first. One chat
+            // chooses half of it.
+            let mut preferences = chats.preferences(pinned).await.unwrap();
+            chats
+                .apply(&mut preferences, ChatModelChange::Context(Some(524_288)))
+                .unwrap();
+            journal
+                .call(move |store| store.set_chat_model_preferences(pinned, preferences, 1))
+                .await
+                .unwrap();
+            assert_eq!(
+                routed(&chats, automatic).await,
+                Some((1_048_576, 1_048_576))
+            );
+            assert_eq!(routed(&chats, pinned).await, Some((524_288, 1_048_576)));
+
+            // A smaller measurement launches next: both chats get its limit,
+            // and the stored choice survives.
+            let (inference, capacity) = generation(Some(262_144));
+            routes.relaunch(inference, capacity);
+            assert_eq!(routed(&chats, automatic).await, Some((262_144, 262_144)));
+            assert_eq!(routed(&chats, pinned).await, Some((262_144, 262_144)));
+            let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
+            assert_eq!(state.preferences.context_tokens, Some(524_288));
+            assert_eq!(state.display.context_tokens, 262_144);
+            assert_eq!(state.context_limit, 262_144);
+            assert_eq!(state.context_choices.last(), Some(&262_144));
+            assert!(!state.context_choices.contains(&524_288));
+            assert_eq!(
+                state.context_reason,
+                "measured on 2026-12-09; configured 1,048,576"
+            );
+            assert_eq!(
+                state.context_hint,
+                "Raising it requires a new capacity measurement."
+            );
+            assert!(!state.context_conservative);
+            assert_eq!(routes.capacity().display.context_tokens, 262_144);
+
+            // A stopped engine routes nothing and still shows its last limit.
+            routes.stopped();
+            assert_eq!(routed(&chats, pinned).await, None);
+            let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
+            assert_eq!(state.context_limit, 262_144);
+
+            // A larger measurement restores the stored choice.
+            let (inference, capacity) = generation(Some(1_048_576));
+            routes.relaunch(inference, capacity);
+            assert_eq!(routed(&chats, pinned).await, Some((524_288, 1_048_576)));
+            assert_eq!(
+                routed(&chats, automatic).await,
+                Some((1_048_576, 1_048_576))
+            );
+            let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
+            assert_eq!(state.display.context_tokens, 524_288);
+            assert_eq!(state.context_choices.last(), Some(&1_048_576));
+
+            // A generation without a measurement says that its limit is the
+            // conservative fallback, which clients announce.
+            let (inference, capacity) = generation(None);
+            routes.relaunch(inference, capacity);
+            let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
+            assert_eq!(state.context_limit, 262_144);
+            assert!(state.context_conservative);
+            assert!(
+                state
+                    .context_reason
+                    .starts_with("conservative automatic limit"),
+                "{}",
+                state.context_reason
+            );
+            worker.abort();
+        }
     }
 }

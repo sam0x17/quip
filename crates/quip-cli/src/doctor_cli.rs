@@ -1,9 +1,15 @@
+use crate::capacity_view::{AUTO_PROBE_IDLE_NOTE, CapacityView};
+use crate::provider_cli;
 use quip_runtime::{
     AppliedSettings, AppliedState, Client, CredentialMode, ExecutionSettings, RuntimeError,
     RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
     applied_state,
-    capacity::{CapacityTarget, grouped},
-    engine::omlx::{OmlxError, provision},
+    capacity::{grouped, host::Eligibility},
+    engine::{
+        EngineIntent, INVALID_ENGINE_INTENT,
+        omlx::{OmlxError, provision},
+        read_engine_intent,
+    },
     goals_paused_notice, lifecycle_status,
     service::{
         CommandRunner, ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus,
@@ -12,7 +18,14 @@ use quip_runtime::{
     settings::AgentsRead,
     trust::TrustStore,
 };
-use quip_types::{ClientAction, ErrorCode, LifecycleStatus, ServerResult};
+use quip_runtime::{
+    providers::ProcessSpawner,
+    settings::{ProviderEnabled, ProvidersSettings},
+};
+use quip_types::{
+    CapacityCommand, ClientAction, ErrorCode, LifecycleStatus, MemoryMode, ProviderState,
+    ServerResult,
+};
 use serde::Serialize;
 use std::{
     env,
@@ -35,11 +48,15 @@ impl std::fmt::Display for ChecksFailed {
 
 impl std::error::Error for ChecksFailed {}
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     Ok,
     Notice,
+    /// Something to act on that is not a failure, such as an engine that
+    /// `quip engine stop` left stopped.
+    #[serde(rename = "warn")]
+    Warning,
     Failed,
 }
 
@@ -48,6 +65,7 @@ impl Status {
         match self {
             Self::Ok => "ok",
             Self::Notice => "notice",
+            Self::Warning => "warn",
             Self::Failed => "failed",
         }
     }
@@ -58,11 +76,16 @@ struct Check {
     name: &'static str,
     status: Status,
     detail: String,
+    /// Structured facts behind the detail, in JSON output only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
 struct Report {
     version: &'static str,
+    /// The source commit `quip --version` names, or `unknown`.
+    commit: &'static str,
     os: &'static str,
     architecture: &'static str,
     checks: Vec<Check>,
@@ -74,6 +97,7 @@ impl Report {
             name,
             status,
             detail: detail.into(),
+            data: None,
         });
     }
 
@@ -87,13 +111,14 @@ impl Report {
                 "Quip {} on {} {}",
                 self.version, self.os, self.architecture
             )?;
+            // A detail can name a path or carry an error's text.
             for item in &self.checks {
                 writeln!(
                     output,
                     "[{}] {}  {}",
                     item.status.label(),
                     item.name,
-                    item.detail
+                    crate::terminal_safe(&item.detail)
                 )?;
             }
         }
@@ -106,26 +131,49 @@ pub(crate) async fn run(
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let executable = env::current_exe()?;
+    let build = quip_runtime::build_identity();
     let mut report = Report {
-        version: env!("CARGO_PKG_VERSION"),
+        version: build.version(),
+        commit: build.short_commit(),
         os: env::consts::OS,
         architecture: env::consts::ARCH,
         checks: Vec::new(),
     };
-    check_host(&mut report);
+    report.record("version", Status::Ok, build.to_string());
+    // The GPU options of the configured profile, so doctor checks the GPU
+    // the engine would select; settings doctor cannot read check the default.
+    let gpu = SettingsStore::open(&paths.config)
+        .ok()
+        .and_then(|store| store.load().ok())
+        .map(|snapshot| snapshot.settings.execution.gpu_options())
+        .unwrap_or_default();
+    let (status, detail) = tokio::task::spawn_blocking(move || host_check(gpu)).await?;
+    report.record("managed_backend_host", status, detail);
     check_tools(&mut report, &executable);
     let (daemon, service) = tokio::join!(
         inspect_daemon(paths),
         inspect_service(paths, executable.clone())
     );
-    let live_context = daemon
+    let live = daemon
         .as_ref()
         .ok()
-        .and_then(|daemon| daemon.as_ref()?.context_tokens);
+        .and_then(Option::as_ref)
+        .map_or_else(LiveCapacity::default, |daemon| daemon.capacity);
+    let gpu_wait = daemon
+        .as_ref()
+        .ok()
+        .and_then(|daemon| daemon.as_ref()?.gpu_wait.clone());
     let status = report_daemon(
         &mut report,
         daemon.map(|daemon| daemon.map(|live| live.status)),
     );
+    if let Some(wait) = gpu_wait {
+        report.record(
+            "gpu_wait",
+            Status::Notice,
+            format!("A model dispatch waits for the GPU: {wait}"),
+        );
+    }
     let identity = status.as_ref().map(|status| &status.identity);
     let installed = report_service(&mut report, service);
     if cfg!(target_os = "linux") && installed {
@@ -144,9 +192,10 @@ pub(crate) async fn run(
         &executable,
         status.as_ref(),
         credential_mode,
-        live_context,
+        live,
     );
     check_goals(&mut report, status.as_ref());
+    check_providers(&mut report, paths).await;
     environments::check(&mut report, paths).await;
     check_trust(&mut report, paths);
 
@@ -161,8 +210,10 @@ pub(crate) async fn run(
     Ok(())
 }
 
-fn check_host(report: &mut Report) {
-    let (status, detail) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+/// Whether this host meets the managed backend's requirements. On Linux it
+/// runs the bounded `nvidia-smi` queries, so it runs off the async runtime.
+fn host_check(gpu: quip_runtime::capacity::host::EligibilityOptions) -> (Status, String) {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         match provision::probe_host() {
             Ok(host) => (
                 Status::Ok,
@@ -172,27 +223,41 @@ fn check_host(report: &mut Report) {
                     host.memory_bytes >> 30
                 ),
             ),
+            Err(provision::ProvisionError::Ineligible(ineligible)) => {
+                (Status::Notice, ineligible.summary())
+            }
             Err(error) => (Status::Notice, error.to_string()),
         }
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        let module = if Path::new("/sys/module/nvidia").is_dir()
-            || Path::new("/proc/driver/nvidia/version").is_file()
-        {
-            "NVIDIA kernel module detected."
-        } else {
-            "NVIDIA kernel module absent."
-        };
         (
             Status::Notice,
-            format!("Managed CUDA inference is still being qualified. {module}"),
+            candidate_host_detail(&quip_runtime::engine::candidate_host(gpu)),
         )
     } else {
         (
             Status::Notice,
             "Managed oMLX requires native Apple Silicon macOS.".into(),
         )
-    };
-    report.record("managed_backend_host", status, detail);
+    }
+}
+
+/// The Linux candidate's requirements this machine misses, or that it meets
+/// them, then each fact the check noted, such as a GPU that drives a display.
+fn candidate_host_detail(eligibility: &Eligibility) -> String {
+    let mut detail = String::from("Managed CUDA inference is still being qualified.");
+    if eligibility.is_eligible() {
+        detail.push_str(" This machine meets the RTX 4090 candidate's requirements.");
+    }
+    for requirement in &eligibility.unmet {
+        detail.push(' ');
+        detail.push_str(&requirement.line());
+        detail.push('.');
+    }
+    for notice in &eligibility.notices {
+        detail.push(' ');
+        detail.push_str(notice);
+    }
+    detail
 }
 
 fn executable_file(path: &Path) -> bool {
@@ -231,15 +296,27 @@ fn check_tools(report: &mut Report, executable: &Path) {
     }
 }
 
-/// The running daemon's lifecycle status and, when it executes turns, the
-/// daemon-wide context ceiling it applied at startup.
+/// The running daemon's lifecycle status, its capacity as it applies it
+/// now, and why a model dispatch waits for the GPU while one does.
 struct LiveDaemon {
     status: LifecycleStatus,
+    capacity: LiveCapacity,
+    gpu_wait: Option<String>,
+}
+
+/// What the running daemon applies now, which can differ from what the
+/// saved settings and records resolve to. Without a daemon both are empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LiveCapacity {
+    /// When it executes turns, the context ceiling its generation applies.
     context_tokens: Option<u64>,
+    /// The lower ceiling repeated capacity errors hold chats to, which
+    /// lives in the daemon's memory until the engine launches again.
+    cap_tokens: Option<u64>,
 }
 
 async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'static str> {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    let live = tokio::time::timeout(Duration::from_secs(4), async {
         let mut client = match Client::connect(paths).await {
             Ok(client) => client,
             Err(RuntimeError::Io(error))
@@ -262,13 +339,37 @@ async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'st
             }
             _ => None,
         };
-        Ok(Some(LiveDaemon {
-            status,
-            context_tokens,
-        }))
+        // A daemon from before capacity requests holds no cap.
+        let cap_tokens = match client
+            .request(ClientAction::Capacity(Box::new(CapacityCommand::Status)))
+            .await
+        {
+            Ok(ServerResult::Capacity(status)) => {
+                status.health.and_then(|health| health.cap_tokens)
+            }
+            _ => None,
+        };
+        Ok(Some((
+            client,
+            LiveDaemon {
+                status,
+                capacity: LiveCapacity {
+                    context_tokens,
+                    cap_tokens,
+                },
+                gpu_wait: None,
+            },
+        )))
     })
     .await
-    .map_err(|_| "The daemon status request timed out.")?
+    .map_err(|_| "The daemon status request timed out.")??;
+    let Some((mut client, mut live)) = live else {
+        return Ok(None);
+    };
+    // The engine status has its own bound, so a slow backend never hides
+    // the daemon's status.
+    live.gpu_wait = crate::engine_gpu_wait(&mut client).await;
+    Ok(Some(live))
 }
 
 fn socket_error(error: RuntimeError) -> &'static str {
@@ -460,13 +561,134 @@ async fn check_linger(report: &mut Report, runner: &dyn CommandRunner, uid: u32,
     }
 }
 
+/// The external providers' lines (EP §8.2), resolved in this process with
+/// the shell's environment and working directory. They are notices, not
+/// failures, unless the provider is `enabled = "on"`.
+async fn check_providers(report: &mut Report, paths: &RuntimePaths) {
+    // An unreadable settings file already failed `desired_settings`.
+    let Ok(settings) = provider_cli::saved_providers(paths) else {
+        return;
+    };
+    let spawner = ProcessSpawner::new(env::temp_dir()).allow_explicit_queries();
+    check_claude(report, paths, &settings, &spawner).await;
+    check_codex(report, paths, &settings, &spawner).await;
+}
+
+fn record_checks(report: &mut Report, checks: Vec<provider_cli::ProviderCheck>, on: bool) {
+    for check in checks {
+        let status = match check.level {
+            provider_cli::Level::Ok => Status::Ok,
+            provider_cli::Level::Failed if on => Status::Failed,
+            provider_cli::Level::Notice | provider_cli::Level::Failed => Status::Notice,
+        };
+        report.record(check.name, status, check.detail);
+    }
+}
+
+/// Local ids under a provider's reserved prefix are hidden while it is
+/// enabled (EP §6.1, §15 Q11).
+fn reserved_ids(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    check: &'static str,
+    prefix: &str,
+    name: &str,
+) {
+    let Ok(catalog) = SettingsStore::open(&paths.config)
+        .and_then(|store| store.load())
+        .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state))
+    else {
+        return;
+    };
+    for model in catalog
+        .models
+        .iter()
+        .filter(|model| model.id.starts_with(prefix))
+    {
+        report.record(
+            check,
+            Status::Notice,
+            format!(
+                "The local model {} is hidden while {name} models are enabled: {prefix} ids are reserved for them.",
+                model.id
+            ),
+        );
+    }
+}
+
+async fn check_claude(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    settings: &ProvidersSettings,
+    spawner: &ProcessSpawner,
+) {
+    if settings.claude.enabled == ProviderEnabled::Off {
+        report.record(
+            "providers.claude",
+            Status::Notice,
+            "Claude models are disabled in settings ([providers.claude] enabled = \"off\").",
+        );
+        return;
+    }
+    let mut claude = match provider_cli::resolve(settings, None) {
+        Ok(claude) => claude,
+        Err(error) => {
+            report.record("providers.claude", Status::Notice, error.to_string());
+            return;
+        }
+    };
+    let (checks, _) =
+        provider_cli::claude_checks(&mut claude, spawner, provider_cli::Mode::Doctor).await;
+    record_checks(
+        report,
+        checks,
+        settings.claude.enabled == ProviderEnabled::On,
+    );
+    if claude.state() != ProviderState::Disabled {
+        reserved_ids(report, paths, "providers.claude.ids", "claude/", "Claude");
+    }
+}
+
+async fn check_codex(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    settings: &ProvidersSettings,
+    spawner: &ProcessSpawner,
+) {
+    if settings.codex.enabled == ProviderEnabled::Off {
+        report.record(
+            "providers.codex",
+            Status::Notice,
+            "Codex models are disabled in settings ([providers.codex] enabled = \"off\").",
+        );
+        return;
+    }
+    let mut codex = match provider_cli::resolve_codex(settings, None, spawner) {
+        Ok(codex) => codex,
+        Err(error) => {
+            report.record("providers.codex", Status::Notice, error.to_string());
+            return;
+        }
+    };
+    let (checks, _) =
+        provider_cli::codex_checks(&mut codex, spawner, provider_cli::Mode::Doctor).await;
+    record_checks(
+        report,
+        checks,
+        settings.codex.enabled == ProviderEnabled::On,
+    );
+    if codex.state() != ProviderState::Disabled {
+        reserved_ids(report, paths, "providers.codex.ids", "codex/", "Codex");
+    }
+}
+
 fn check_settings(
     report: &mut Report,
     paths: &RuntimePaths,
     executable: &Path,
     daemon: Option<&LifecycleStatus>,
     credential_mode: CredentialMode,
-    live_context: Option<u64>,
+    live: LiveCapacity,
 ) {
     let store = match SettingsStore::open(&paths.config) {
         Ok(store) => store,
@@ -498,17 +720,17 @@ fn check_settings(
             return;
         }
     };
+    let desired = snapshot.as_ref().map(|snapshot| &snapshot.stamp);
+    let mut runs_saved = false;
     match store.load_applied(&paths.state) {
-        Ok(record) => check_applied(
-            report,
-            snapshot.as_ref().map(|snapshot| &snapshot.stamp),
-            record.as_ref(),
-            daemon,
-        ),
+        Ok(record) => {
+            check_applied(report, desired, record.as_ref(), daemon);
+            runs_saved = runs_saved_settings(desired, record.as_ref(), daemon);
+        }
         Err(error) => report.record("applied_settings", Status::Failed, error.to_string()),
     }
 
-    if let Some(snapshot) = snapshot {
+    if let Some(snapshot) = &snapshot {
         check_backend(
             report,
             &snapshot.settings,
@@ -516,7 +738,9 @@ fn check_settings(
             executable,
             credential_mode,
         );
-        check_context(report, &snapshot.settings, paths, live_context);
+        check_engine(report, &snapshot.settings, paths);
+        check_capacity(report, &snapshot.settings, paths, live, runs_saved);
+        check_previous_defaults(report, &snapshot.settings);
         check_lightpanda(report, &snapshot.settings);
     }
 }
@@ -556,44 +780,233 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
     }
 }
 
-/// Report the requested and effective context ceilings and why they differ.
-/// The daemon resolves its ceiling when it starts, so a running daemon can
-/// still use an older value than the saved settings and receipts produce.
-fn check_context(
+/// Whether the managed engine starts with the daemon, from the intent that
+/// `quip engine stop` and `quip engine start` record, read with the parser
+/// the daemon uses when it starts.
+fn check_engine(report: &mut Report, settings: &Settings, paths: &RuntimePaths) {
+    if settings.execution.managed_model().is_none() {
+        return;
+    }
+    let (status, detail) = engine_detail(read_engine_intent(&paths.state), &paths.state);
+    report.record("engine", status, detail);
+}
+
+fn engine_detail(intent: Result<EngineIntent, RuntimeError>, state: &Path) -> (Status, String) {
+    match intent {
+        Ok(EngineIntent::Inhibited) => (
+            Status::Warning,
+            "The inference engine is stopped by `quip engine stop` (intent inhibited-v1) and \
+             stays stopped across daemon restarts. Run `quip engine start` to use it."
+                .into(),
+        ),
+        Ok(EngineIntent::Enabled) => (
+            Status::Ok,
+            "The inference engine starts with the daemon (intent enabled-v1).".into(),
+        ),
+        Ok(EngineIntent::Unrecorded) => (
+            Status::Ok,
+            "The inference engine starts with the daemon; `quip engine stop` has not stopped it."
+                .into(),
+        ),
+        // Only a value this build does not know is the file's fault.
+        Err(RuntimeError::State(message)) if message == INVALID_ENGINE_INTENT => (
+            Status::Failed,
+            format!(
+                "{message}: the daemon does not start while {} holds it. Remove that file to \
+                 start the engine with the daemon.",
+                state.join("inference-engine").display()
+            ),
+        ),
+        // The directory or file cannot be trusted or read. Removing the file
+        // would drop an inhibition that keeps a shared GPU released.
+        Err(error) => (
+            Status::Failed,
+            format!(
+                "{error}: the daemon cannot read the engine intent in {} and does not start. \
+                 Make the directory and its inference-engine file owned by you and private \
+                 (`chmod 700` on the directory, `chmod 600` on the file), and keep the file: \
+                 it records whether `quip engine stop` stopped the engine.",
+                state.display()
+            ),
+        ),
+    }
+}
+
+/// Whether the running daemon applied the saved settings without startup
+/// overrides: it started from them, or applied every later change without
+/// a restart, which leaves the settings an engine start reads as they were
+/// saved. Only then does its next engine start use what the saved settings
+/// resolve to.
+fn runs_saved_settings(
+    desired: Option<&SettingsStamp>,
+    applied: Option<&AppliedSettings>,
+    daemon: Option<&LifecycleStatus>,
+) -> bool {
+    desired.is_some()
+        && daemon.is_some_and(|daemon| applied_state(desired, applied, daemon).is_applied())
+}
+
+/// Report the context ceiling and instance count the saved settings and
+/// capacity receipts give, why, and what the last probe did. `runs_saved`
+/// says whether the running daemon applied the saved settings.
+fn check_capacity(
     report: &mut Report,
     settings: &Settings,
     paths: &RuntimePaths,
-    live_context: Option<u64>,
+    live: LiveCapacity,
+    runs_saved: bool,
 ) {
-    let Some(target) = CapacityTarget::for_settings(settings) else {
+    let Some(view) = CapacityView::read(settings, &paths.state, &paths.config) else {
         return;
     };
-    let capacity = target.resolve(&paths.state);
-    let mut status = if capacity.ignored.is_some() {
-        Status::Notice
-    } else {
-        Status::Ok
+    let applies = match settings.execution {
+        ExecutionSettings::ExternalQwen(_) => Applies::DaemonStart,
+        _ if runs_saved => Applies::EngineStart,
+        _ => Applies::SavedSettings,
     };
-    let applies = if live_context == Some(capacity.limit) {
-        "the running daemon uses"
+    let (mut status, mut detail) = capacity_detail(&view, applies, live.context_tokens);
+    if let Some(cap) = live.cap_tokens {
+        status = Status::Notice;
+        detail.push_str(&live_cap_text(cap));
+    }
+    let memory_bytes = quip_runtime::capacity::host::HostFacts::detect()
+        .mac()
+        .and_then(|mac| mac.memory_bytes);
+    // Measured offload numbers hold while the run's candidate for it
+    // applies, so a switch to it uses them.
+    let offload_candidate = view.report.as_ref().is_some_and(|report| {
+        let offload = crate::settings_tui::with_memory_mode(settings, MemoryMode::SsdPle);
+        crate::settings_tui::mode_candidate(paths, &offload, report).is_some()
+    });
+    if let Some(suggestion) = view.memory_suggestion(memory_bytes, offload_candidate) {
+        detail.push(' ');
+        detail.push_str(&suggestion);
+    }
+    report.checks.push(Check {
+        name: "capacity",
+        status,
+        detail,
+        data: Some(view.json(live.cap_tokens)),
+    });
+}
+
+/// The cap the running daemon holds chats to after capacity errors.
+fn live_cap_text(cap: u64) -> String {
+    format!(
+        " The running daemon holds chats to {} tokens after capacity errors until the engine \
+         launches again.",
+        grouped(cap)
+    )
+}
+
+/// When the ceiling that the saved settings and receipts resolve to now
+/// takes effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applies {
+    /// An external endpoint's: the daemon resolves it when it starts.
+    DaemonStart,
+    /// A managed engine's, whose running daemon applied the saved settings:
+    /// the daemon resolves the receipt each time it starts the engine.
+    EngineStart,
+    /// A managed engine's, whose saved settings no running daemon applied
+    /// yet: the daemon reads settings when it starts.
+    SavedSettings,
+}
+
+/// The capacity check for `view`, which the saved settings and receipts
+/// resolve to now, against `live`, the running daemon's ceiling, which can
+/// be older.
+fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> (Status, String) {
+    let capacity = &view.capacity;
+    let mut status = Status::Ok;
+    let requested = if capacity.automatic {
+        "automatic".to_owned()
+    } else if view.managed() {
+        format!(
+            "{} tokens (context_tokens pin)",
+            grouped(capacity.configured)
+        )
     } else {
-        "the next daemon start uses"
+        format!(
+            "{} tokens (the endpoint's context)",
+            grouped(capacity.configured)
+        )
     };
     let mut detail = format!(
-        "Requested {} tokens; {applies} an effective ceiling of {} tokens ({}).",
-        grouped(capacity.configured),
-        grouped(capacity.limit),
-        capacity.cause()
+        "Context ceiling {}; requested {requested}. {}.",
+        view.ceiling(),
+        view.instances()
     );
-    if let Some(live) = live_context.filter(|live| *live != capacity.limit) {
+    if let Some(memory) = view.memory() {
+        detail.push_str(&format!(" Model memory: {}.", memory.label()));
+    }
+    let fallback = capacity.automatic && view.unmeasured();
+    if let Some(problem) = view.receipt_problem() {
         status = Status::Notice;
-        detail.push_str(&format!(
-            " The running daemon uses {} tokens; it reads settings and capacity receipts when it starts.",
-            grouped(live)
-        ));
+        detail.push(' ');
+        detail.push_str(&problem);
+        detail.push_str(&format!(" Using {} tokens", grouped(capacity.limit)));
+        detail.push_str(if fallback {
+            ", the conservative default, until it is measured again."
+        } else {
+            "."
+        });
+    } else if fallback && view.managed() {
+        status = Status::Notice;
+    }
+    if (fallback || view.receipt_problem().is_some()) && view.managed() {
+        detail.push_str(" Run `quip probe` to measure the largest context this host holds.");
+        if view.auto_probe == quip_types::AutoProbe::Idle {
+            detail.push_str(&format!(" {AUTO_PROBE_IDLE_NOTE}"));
+        }
+    }
+    if let Some(notice) = view.last_run_notice() {
+        status = Status::Notice;
+        detail.push(' ');
+        detail.push_str(&notice);
+    }
+    for notice in view.health_notices(quip_runtime::now_ms()) {
+        status = Status::Notice;
+        detail.push(' ');
+        detail.push_str(&notice);
+    }
+    for unreadable in &view.unreadable {
+        status = Status::Notice;
+        detail.push_str(&format!(" Unreadable {unreadable}."));
+    }
+    if let Some(live) = live.filter(|live| *live != capacity.limit) {
+        status = Status::Notice;
+        let live = grouped(live);
+        detail.push_str(&match applies {
+            Applies::EngineStart => format!(
+                " The running engine uses {live} tokens. The daemon reads capacity receipts each \
+                 time it starts the engine, so `quip engine restart` applies a new one; \
+                 settings apply when the daemon starts."
+            ),
+            Applies::SavedSettings => format!(
+                " The running engine uses {live} tokens. The running daemon has not applied the \
+                 saved settings, so `quip engine restart` still uses the settings it started \
+                 with; restart the daemon to apply them."
+            ),
+            Applies::DaemonStart => format!(
+                " The running daemon uses {live} tokens; it reads settings and capacity receipts \
+                 when it starts."
+            ),
+        });
     }
     detail.push_str(" Chats can choose a lower ceiling in /model.");
-    report.record("context", status, detail);
+    (status, detail)
+}
+
+/// Earlier setup releases saved managed llama.cpp's defaults explicitly, and
+/// the saved values now pin the context too small for Quip's prompt or the
+/// output at 1,024 tokens. Setup explains this too.
+fn check_previous_defaults(report: &mut Report, settings: &Settings) {
+    if let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution
+        && let Some(notice) = managed.previous_defaults_notice()
+    {
+        report.record("previous_defaults", Status::Notice, notice);
+    }
 }
 
 fn check_lightpanda(report: &mut Report, settings: &Settings) {
@@ -796,7 +1209,8 @@ fn check_backend(
                     Status::Ok,
                     format!(
                         "Managed oMLX preflight passed for {} ({} instances). Weights match the local verification receipt.",
-                        managed.model, managed.instances
+                        managed.model,
+                        managed.instance_count()
                     ),
                 ),
                 Err(SettingsError::ManagedOmlx(OmlxError::Io(error)))
@@ -822,7 +1236,22 @@ fn check_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_runtime::service::{CommandFuture, CommandOutput, ManagerCommand};
+    use crate::capacity_view::{
+        Change, Parts, stale_changes,
+        tests::{MEASURED_AT, mac_target, receipt, view},
+    };
+    use quip_runtime::{
+        capacity::{
+            AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, CapacityProbeReport, CapacityReceipt,
+            HostFact, ProbeDecision, ProbePhase, ProbeRun, ReceiptLookup, fingerprint,
+            health::{CapacityError, CapacityErrorKind, HealthRecord},
+            host::{
+                EligibilityOptions, GpuInventory, HostFacts, LinuxFacts, PlatformFacts,
+                gpu::{ComputeMode, GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage},
+            },
+        },
+        service::{CommandFuture, CommandOutput, ManagerCommand},
+    };
     use std::{ffi::OsString, sync::Mutex};
 
     /// Answers `loginctl` and records every invocation.
@@ -855,6 +1284,7 @@ mod tests {
         };
         let mut report = Report {
             version: "test",
+            commit: "unknown",
             os: "linux",
             architecture: "x86_64",
             checks: Vec::new(),
@@ -881,6 +1311,7 @@ mod tests {
         let error = store.load().unwrap_err();
         let mut report = Report {
             version: "test",
+            commit: "unknown",
             os: "linux",
             architecture: "x86_64",
             checks: Vec::new(),
@@ -951,6 +1382,728 @@ mod tests {
         }
     }
 
+    /// One RTX 4090 that drives a display in Exclusive_Process mode.
+    struct DisplayGpu;
+
+    impl GpuInventory for DisplayGpu {
+        fn devices(&self) -> io::Result<Vec<GpuDevice>> {
+            Ok(vec![GpuDevice {
+                uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
+                name: "NVIDIA GeForce RTX 4090".into(),
+                compute_capability: Some("8.9".into()),
+                memory_total_mib: Some(24_564),
+                driver: Some("595.91.07".into()),
+            }])
+        }
+
+        fn details(&self) -> io::Result<Vec<GpuDetails>> {
+            Ok(vec![GpuDetails {
+                uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
+                compute_mode: Some(ComputeMode::ExclusiveProcess),
+                mig_enabled: None,
+                display_active: Some(true),
+            }])
+        }
+
+        fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
+            unreachable!("eligibility reads no free memory")
+        }
+
+        fn usage(&self) -> io::Result<Vec<GpuUsage>> {
+            unreachable!("eligibility reads no GPU usage")
+        }
+
+        fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
+            unreachable!("eligibility reads no compute processes")
+        }
+    }
+
+    fn linux_host(memory_total_kib: u64) -> HostFacts {
+        HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(memory_total_kib),
+                ..LinuxFacts::default()
+            }),
+        }
+    }
+
+    /// A report of `receipt`'s measurement on a host with `facts`.
+    fn probe_report(receipt: &CapacityReceipt, facts: Vec<HostFact>) -> CapacityProbeReport {
+        CapacityProbeReport {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: "r1".into(),
+            probe_version: 1,
+            build: "quip 0.1.0 (unknown)".into(),
+            measured_at_ms: receipt.measured_at_ms,
+            duration_ms: 1,
+            profile: receipt.profile.clone(),
+            host_facts: facts,
+            conditions: Default::default(),
+            steps: Vec::new(),
+            memory_model: None,
+            vram_model: None,
+            decision: ProbeDecision {
+                context_tokens: receipt.context_tokens,
+                output_tokens: 32_768,
+                instances: receipt.profile.instances,
+                parallel: 1,
+                quantization: None,
+                ple_ssd_offload: false,
+                limited_by: "fixture".into(),
+                reasons: Vec::new(),
+            },
+            alternatives: Vec::new(),
+            quantizations: Vec::new(),
+        }
+    }
+
+    /// Doctor suggests SSD-backed embeddings when memory limits the
+    /// resident ceiling, with the report's measured numbers, or the
+    /// benchmark's when the probe did not measure offload; never once
+    /// offload is on.
+    #[test]
+    fn the_capacity_check_suggests_ssd_backed_embeddings_when_memory_limits_the_ceiling() {
+        let target = mac_target(true);
+        let measured = receipt(&target, 589_824);
+        let mut report = probe_report(&measured, Vec::new());
+        report.memory_model = Some(quip_runtime::capacity::MemoryModel {
+            resident_bytes: 62_706_000_000,
+            bytes_per_token: 46_080,
+            guard_bytes_per_token: None,
+        });
+        let offload = quip_runtime::capacity::ProbeAlternative {
+            instances: Some(1),
+            ple_ssd_offload: Some(true),
+            quantization: None,
+            available: true,
+            measured: true,
+            context_tokens: Some(1_048_576),
+            reason: None,
+            resident_bytes: Some(39_663_000_000),
+        };
+        let suggest = |report: CapacityProbeReport, candidate: bool| {
+            view(
+                target.clone(),
+                ReceiptLookup::Matched(measured.clone()),
+                Parts {
+                    report: Some(report),
+                    ..Parts::default()
+                },
+            )
+            .memory_suggestion(Some(128 << 30), candidate)
+        };
+        let mut with_offload = report.clone();
+        with_offload.alternatives.push(offload);
+        assert_eq!(
+            suggest(with_offload.clone(), true).as_deref(),
+            Some(
+                "Memory limits the resident ceiling of 589,824 tokens; SSD-backed embeddings \
+                 keep 36.9 GiB per instance resident instead of 58.4 GiB and allow 1,048,576 \
+                 tokens (measured), about 10% slower: choose Model memory in /settings or run \
+                 `quip settings set execution.qwen4_ple_ssd_offload true`."
+            )
+        );
+        // Without the run's offload candidate a switch runs at the
+        // fallback until a probe, so the number is only a prediction.
+        let expired = suggest(with_offload, false).unwrap();
+        assert!(
+            expired.contains("(predicted from the measured footprint)"),
+            "{expired}"
+        );
+        let benchmark = suggest(report.clone(), false).unwrap();
+        assert!(benchmark.contains("(benchmark estimate)"), "{benchmark}");
+
+        let mut pinned = target.clone();
+        pinned.profile.ple_ssd_offload = true;
+        let on = view(
+            pinned.clone(),
+            ReceiptLookup::Matched(receipt(&pinned, 589_824)),
+            Parts {
+                report: Some(report),
+                ..Parts::default()
+            },
+        );
+        assert_eq!(on.memory(), Some(quip_types::MemoryMode::SsdPle));
+        assert_eq!(on.memory_suggestion(Some(128 << 30), true), None);
+    }
+
+    fn run(phase: ProbePhase, detail: &str) -> ProbeRun {
+        ProbeRun {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: "r2".into(),
+            phase,
+            backend: "omlx".into(),
+            model: "qwen4-abliterated".into(),
+            started_at_ms: MEASURED_AT,
+            updated_at_ms: MEASURED_AT,
+            engine: None,
+            previous_receipt: None,
+            candidate: None,
+            detail: Some(detail.into()),
+            measurements: None,
+        }
+    }
+
+    const CHOOSE: &str = " Chats can choose a lower ceiling in /model.";
+    const PROBE: &str = " Run `quip probe` to measure the largest context this host holds.";
+
+    /// The capacity check names the ceiling and where it comes from for
+    /// each receipt state: a measurement, a stale one with the changed
+    /// fact, none, one below the minimum, and a context pin.
+    #[test]
+    fn the_capacity_check_explains_each_receipt_state() {
+        let target = mac_target(true);
+        let measured = receipt(&target, 589_824);
+        let check = |lookup, parts| {
+            capacity_detail(
+                &view(target.clone(), lookup, parts),
+                Applies::EngineStart,
+                None,
+            )
+        };
+        assert_eq!(
+            check(
+                ReceiptLookup::Matched(measured.clone()),
+                Parts {
+                    report: Some(probe_report(&measured, Vec::new())),
+                    ..Parts::default()
+                }
+            ),
+            (
+                Status::Ok,
+                "Context ceiling 589,824 tokens (measured 2026-12-09, probe v1); requested \
+                 automatic. 1 instance (recommended 1). Model memory: Resident."
+                    .to_owned()
+                    + CHOOSE
+            )
+        );
+
+        let fallback = "Context ceiling 262,144 tokens (conservative default; not measured); \
+                        requested automatic. 1 instance (automatic). Model memory: \
+                        Resident.";
+        assert_eq!(
+            check(ReceiptLookup::Missing, Parts::default()),
+            (Status::Notice, fallback.to_owned() + PROBE + CHOOSE)
+        );
+        // Doctor says so under `off` as well; `idle` adds that the daemon
+        // measures by itself.
+        let off = Parts {
+            auto_probe: quip_types::AutoProbe::Off,
+            ..Parts::default()
+        };
+        assert_eq!(
+            check(ReceiptLookup::Missing, off),
+            (Status::Notice, fallback.to_owned() + PROBE + CHOOSE)
+        );
+        let idle = Parts {
+            auto_probe: quip_types::AutoProbe::Idle,
+            ..Parts::default()
+        };
+        assert_eq!(
+            check(ReceiptLookup::Missing, idle),
+            (
+                Status::Notice,
+                format!("{fallback}{PROBE} {AUTO_PROBE_IDLE_NOTE}{CHOOSE}")
+            )
+        );
+        assert_eq!(
+            check(
+                ReceiptLookup::Stale {
+                    receipt: measured.clone(),
+                    changed: Default::default(),
+                },
+                Parts {
+                    changes: vec![Change {
+                        label: "driver".into(),
+                        before: "595.91.07".into(),
+                        after: "600.12.01".into(),
+                    }],
+                    ..Parts::default()
+                }
+            ),
+            (
+                Status::Notice,
+                fallback.to_owned()
+                    + " The saved measurement of 589,824 tokens from 2026-12-09 is for another \
+                       profile: driver 595.91.07 → 600.12.01. Using 262,144 tokens, the \
+                       conservative default, until it is measured again."
+                    + PROBE
+                    + CHOOSE
+            )
+        );
+        let small = receipt(&target, 8_192);
+        assert_eq!(
+            check(ReceiptLookup::BelowMinimum(small), Parts::default()),
+            (
+                Status::Notice,
+                fallback.to_owned()
+                    + " The saved measurement of 8,192 tokens is below the 16,384-token minimum \
+                       and is ignored. Using 262,144 tokens, the conservative default, until it \
+                       is measured again."
+                    + PROBE
+                    + CHOOSE
+            )
+        );
+
+        // A pin below the measurement sets the ceiling; without a
+        // measurement it is still the pin, and nothing asks for a probe.
+        let pinned = mac_target(false);
+        let check_pinned = |lookup| {
+            capacity_detail(
+                &view(pinned.clone(), lookup, Parts::default()),
+                Applies::EngineStart,
+                None,
+            )
+        };
+        assert_eq!(
+            check_pinned(ReceiptLookup::Matched(receipt(&pinned, 589_824))),
+            (
+                Status::Ok,
+                "Context ceiling 524,288 tokens (the context pin; measured 589,824 on \
+                 2026-12-09, probe v1); requested 524,288 tokens (context_tokens pin). 1 instance \
+                 (automatic). Model memory: Resident."
+                    .to_owned()
+                    + CHOOSE
+            )
+        );
+        assert_eq!(
+            check_pinned(ReceiptLookup::Missing),
+            (
+                Status::Ok,
+                "Context ceiling 524,288 tokens (configured backend limit; not measured on this \
+                 host); requested 524,288 tokens (context_tokens pin). 1 instance (automatic). \
+                 Model memory: Resident."
+                    .to_owned()
+                    + CHOOSE
+            )
+        );
+    }
+
+    /// The JSON carries the receipt, pins, fallback, stale fields, last run
+    /// and the last launch, and no GPU UUID beyond its last four characters.
+    #[test]
+    fn the_capacity_json_names_its_sources_and_cuts_gpu_uuids() {
+        let uuid = |tail: &str| format!("GPU-0b3c56a1-1111-2222-3333-44445555{tail}");
+        let facts = |tail: &str| {
+            vec![
+                HostFact::new("os", "linux"),
+                HostFact::new("gpu.0.model", "NVIDIA GeForce RTX 4090"),
+                HostFact::new("gpu.0.uuid", uuid(tail)),
+            ]
+        };
+        let mut target = mac_target(true);
+        let mut measured_profile = target.profile.clone();
+        measured_profile.host = fingerprint(&facts("6789"));
+        target.profile.host = fingerprint(&facts("4321"));
+        let measured = CapacityReceipt::new(
+            measured_profile,
+            184_320,
+            MEASURED_AT,
+            "quip-probe v1 llama k=1: fixture; run r1",
+        );
+        let report = probe_report(&measured, facts("6789"));
+        let changes = stale_changes(&measured, Some(&report), &target, &facts("4321"));
+        assert_eq!(
+            changes,
+            [Change {
+                label: "GPU UUID".into(),
+                before: "…6789".into(),
+                after: "…4321".into(),
+            }]
+        );
+        let lookup = ReceiptLookup::Stale {
+            receipt: measured.clone(),
+            changed: Default::default(),
+        };
+        // The engine ran on the fallback, without a receipt, and met two
+        // capacity errors and three degraded loads.
+        let now = quip_runtime::now_ms();
+        let mut health = HealthRecord::new(&target.profile.backend, &target.profile.model, None);
+        for (ago, prompt_tokens) in [(2_000, 200_000), (1_000, 150_000)] {
+            health.errors.push(CapacityError {
+                at_ms: now - ago,
+                kind: CapacityErrorKind::MemoryAdmission,
+                prompt_tokens,
+                ceiling_tokens: 262_144,
+            });
+        }
+        health.suspect_at_ms = Some(now - 500);
+        let applied = AppliedCapacity::new(
+            &target.profile,
+            &lookup,
+            &target.resolve_lookup(lookup.clone()),
+            1,
+            MEASURED_AT,
+        );
+        let view = view(
+            target.clone(),
+            lookup,
+            Parts {
+                changes,
+                pins: crate::capacity_view::Pins {
+                    instances: Some(1),
+                    ..Default::default()
+                },
+                report: Some(report),
+                run: Some(run(
+                    ProbePhase::Deferred,
+                    &format!("{} was in use by another process.", uuid("6789")),
+                )),
+                applied: Some(applied),
+                health: Some(health),
+                auto_probe: quip_types::AutoProbe::Off,
+                unreadable: Vec::new(),
+            },
+        );
+        let (status, detail) = capacity_detail(&view, Applies::EngineStart, None);
+        assert_eq!(status, Status::Notice);
+        // Doctor names the engine's capacity health whatever auto_probe is.
+        assert!(
+            detail.contains(
+                "Capacity errors at 150,000 tokens (2 in 24 h); the measured ceiling may be too \
+                 high for current memory use. Run /probe or choose a lower ceiling in /model."
+            ) && detail.contains("3 llama.cpp loads in 24 hours did not land entirely on the GPU"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("for another profile: GPU UUID …6789 → …4321. Using 262,144 tokens")
+                && detail.contains(
+                    "The last probe was deferred on 2026-12-09: GPU …6789 was in use by another \
+                 process."
+                ),
+            "{detail}"
+        );
+        let json = view.json(None);
+        let text = json.to_string();
+        assert!(!text.contains("0b3c56a1"), "{text}");
+        assert_eq!(json["receipt"]["state"], "stale");
+        assert_eq!(json["receipt"]["measured_at"], MEASURED_AT);
+        assert_eq!(
+            json["receipt"]["method"],
+            "quip-probe v1 llama k=1: fixture; run r1"
+        );
+        assert_eq!(json["pins"]["instances"], 1);
+        assert!(json["pins"]["context_tokens"].is_null());
+        assert_eq!(json["fallback"]["context_tokens"], 262_144);
+        assert_eq!(json["fallback"]["applies"], true);
+        assert_eq!(json["stale_fields"][0]["field"], "GPU UUID");
+        assert_eq!(json["stale_fields"][0]["after"], "…4321");
+        assert_eq!(json["last_run"]["phase"], "deferred");
+        assert_eq!(json["last_run"]["run_id"], "r2");
+        assert_eq!(json["health"]["context_tokens"], 262_144);
+        assert_eq!(json["health"]["receipt_applied"], false);
+        assert_eq!(json["health"]["capacity_errors_24h"], 2);
+        // The record's errors call for a cap, but only a running daemon
+        // holds one, and none answered.
+        assert_eq!(json["health"]["recorded_cap_tokens"], 135_000);
+        assert!(json["health"]["cap_tokens"].is_null(), "{json}");
+        assert_eq!(view.json(Some(135_000))["health"]["cap_tokens"], 135_000);
+        assert_eq!(
+            live_cap_text(135_000),
+            " The running daemon holds chats to 135,000 tokens after capacity errors until the \
+             engine launches again."
+        );
+        assert_eq!(json["health"]["suspect"], true);
+        assert_eq!(json["auto_probe"], "off");
+        assert_eq!(json["context_tokens"], 262_144);
+    }
+
+    #[test]
+    fn a_managed_engine_applies_a_new_context_at_its_next_start() {
+        let target = mac_target(false);
+        let view = view(target, ReceiptLookup::Missing, Parts::default());
+        let resolved = "Context ceiling 524,288 tokens (configured backend limit; not measured on \
+                        this host); requested 524,288 tokens (context_tokens pin). 1 instance \
+                        (automatic). Model memory: Resident.";
+        assert_eq!(
+            capacity_detail(&view, Applies::EngineStart, Some(524_288)),
+            (Status::Ok, resolved.to_owned() + CHOOSE)
+        );
+        assert_eq!(
+            capacity_detail(&view, Applies::EngineStart, Some(32_768)),
+            (
+                Status::Notice,
+                resolved.to_owned()
+                    + " The running engine uses 32,768 tokens. The daemon reads capacity \
+                       receipts each time it starts the engine, so `quip engine restart` \
+                       applies a new one; settings apply when the daemon starts."
+                    + CHOOSE
+            )
+        );
+    }
+
+    #[test]
+    fn the_doctor_explains_a_saved_previous_default_output_pin() {
+        let mut report = Report {
+            version: "test",
+            commit: "unknown",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        let managed = |output_tokens| Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(
+                quip_runtime::settings::ManagedLlamaSettings {
+                    output_tokens,
+                    ..Default::default()
+                },
+            ),
+            ..Settings::default()
+        };
+        check_previous_defaults(&mut report, &managed(Some(4_096)));
+        check_previous_defaults(&mut report, &managed(None));
+        check_previous_defaults(&mut report, &Settings::default());
+        assert!(report.checks.is_empty());
+        check_previous_defaults(&mut report, &managed(Some(1_024)));
+        let [check] = &report.checks[..] else {
+            panic!("one check")
+        };
+        assert_eq!(
+            (check.name, check.status),
+            ("previous_defaults", Status::Notice)
+        );
+        assert!(
+            check.detail.contains("`output_tokens = 1024` line"),
+            "{}",
+            check.detail
+        );
+    }
+
+    /// Saved settings that the running daemon has not applied, such as a
+    /// context pin saved while work was active, take effect at the next
+    /// daemon start, not at `quip engine restart`.
+    #[test]
+    fn saved_settings_the_running_daemon_has_not_applied_wait_for_a_daemon_start() {
+        let view = view(mac_target(false), ReceiptLookup::Missing, Parts::default());
+        assert_eq!(
+            capacity_detail(&view, Applies::SavedSettings, Some(1_048_576)),
+            (
+                Status::Notice,
+                "Context ceiling 524,288 tokens (configured backend limit; not measured on this \
+                 host); requested 524,288 tokens (context_tokens pin). 1 instance (automatic). \
+                 Model memory: Resident. The running engine uses 1,048,576 tokens. The running daemon has not applied \
+                 the saved settings, so `quip engine restart` still uses the settings it \
+                 started with; restart the daemon to apply them. Chats can choose a lower \
+                 ceiling in /model."
+                    .into()
+            )
+        );
+
+        let stamp = |revision| SettingsStamp {
+            revision,
+            digest: format!("sha256:{revision}"),
+        };
+        let identity = quip_types::DaemonIdentity {
+            instance_id: quip_types::CommandId::new(),
+            pid: 4_242,
+            state_dir: "/state".into(),
+            config_dir: "/config".into(),
+            executable: "/bin/quip".into(),
+            service_id: None,
+        };
+        let running = |identity: &quip_types::DaemonIdentity,
+                       settings: Option<quip_types::LiveSettingsStatus>| {
+            LifecycleStatus {
+                identity: identity.clone(),
+                generation: 0,
+                admission_open: true,
+                operation: None,
+                settings,
+                goals_paused_at_startup: 0,
+            }
+        };
+        let daemon = running(&identity, None);
+        let applied = AppliedSettings {
+            application: "quip".into(),
+            schema_version: 1,
+            state_dir: "/state".into(),
+            config_dir: "/config".into(),
+            daemon: identity.clone(),
+            captured: Some(stamp(3)),
+            effective_digest: "sha256:effective".into(),
+            has_overrides: false,
+            applied_at_ms: 1,
+        };
+        let saved = stamp(3);
+        assert!(runs_saved_settings(
+            Some(&saved),
+            Some(&applied),
+            Some(&daemon)
+        ));
+        // Saved again since the daemon started, which the daemon has not
+        // reported applying.
+        assert!(!runs_saved_settings(
+            Some(&stamp(4)),
+            Some(&applied),
+            Some(&daemon)
+        ));
+        // A daemon that applied the later save without a restart runs it,
+        // unless part of it waits for one.
+        let live = |restart_pending: Vec<String>| {
+            running(
+                &identity,
+                Some(quip_types::LiveSettingsStatus {
+                    structural: Some(stamp(3).to_revision()),
+                    hot: Some(stamp(4).to_revision()),
+                    restart_pending,
+                    error: None,
+                }),
+            )
+        };
+        assert!(runs_saved_settings(
+            Some(&stamp(4)),
+            Some(&applied),
+            Some(&live(Vec::new()))
+        ));
+        assert!(!runs_saved_settings(
+            Some(&stamp(4)),
+            Some(&applied),
+            Some(&live(vec!["capacity.auto_probe".into()]))
+        ));
+        // Started with overrides, recorded by another daemon, with no
+        // daemon running, or with no saved settings.
+        let overridden = AppliedSettings {
+            has_overrides: true,
+            ..applied.clone()
+        };
+        let other = running(
+            &quip_types::DaemonIdentity {
+                pid: 4_343,
+                ..identity.clone()
+            },
+            None,
+        );
+        assert!(!runs_saved_settings(
+            Some(&saved),
+            Some(&overridden),
+            Some(&daemon)
+        ));
+        assert!(!runs_saved_settings(
+            Some(&saved),
+            Some(&applied),
+            Some(&other)
+        ));
+        assert!(!runs_saved_settings(Some(&saved), Some(&applied), None));
+        assert!(!runs_saved_settings(Some(&saved), None, Some(&daemon)));
+        let startup = AppliedSettings {
+            captured: None,
+            ..applied
+        };
+        assert!(!runs_saved_settings(None, Some(&startup), Some(&daemon)));
+    }
+
+    /// The engine check reads the intent with the daemon's parser: an
+    /// enabled or unrecorded engine is ok, one `quip engine stop` left
+    /// stopped warns with the command that starts it, and an intent the
+    /// daemon refuses is the daemon's own error, with advice that depends on
+    /// whether the value or the directory is at fault.
+    #[test]
+    fn the_engine_check_follows_the_intent_the_daemon_honors() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let check = |state: &Path| engine_detail(read_engine_intent(state), state);
+        assert_eq!(
+            check(&state),
+            (
+                Status::Ok,
+                "The inference engine starts with the daemon; `quip engine stop` has not \
+                 stopped it."
+                    .into()
+            )
+        );
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let write = |intent: &[u8]| {
+            let path = state.join("inference-engine");
+            let _ = std::fs::remove_file(&path);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(intent)
+                .unwrap();
+        };
+        write(b"enabled-v1\n");
+        assert_eq!(
+            check(&state),
+            (
+                Status::Ok,
+                "The inference engine starts with the daemon (intent enabled-v1).".into()
+            )
+        );
+        write(b"inhibited-v1\n");
+        let (status, detail) = check(&state);
+        assert_eq!(status, Status::Warning);
+        assert_eq!(status.label(), "warn");
+        assert_eq!(
+            detail,
+            "The inference engine is stopped by `quip engine stop` (intent inhibited-v1) and \
+             stays stopped across daemon restarts. Run `quip engine start` to use it."
+        );
+        write(b"probing-v1\n");
+        let daemon = read_engine_intent(&state).unwrap_err().to_string();
+        assert_eq!(daemon, "invalid managed engine intent");
+        let (status, detail) = check(&state);
+        assert_eq!(status, Status::Failed);
+        assert!(
+            detail.starts_with(&format!("{daemon}: the daemon does not start")),
+            "{detail}"
+        );
+        assert!(detail.contains("inference-engine"), "{detail}");
+
+        // A state directory the daemon cannot trust is not the file's fault:
+        // the advice keeps an inhibition that holds a shared GPU released.
+        write(b"inhibited-v1\n");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = read_engine_intent(&state).unwrap_err().to_string();
+        let (status, detail) = check(&state);
+        assert_eq!(status, Status::Failed);
+        assert_eq!(
+            detail,
+            format!(
+                "{daemon}: the daemon cannot read the engine intent in {} and does not start. \
+                 Make the directory and its inference-engine file owned by you and private \
+                 (`chmod 700` on the directory, `chmod 600` on the file), and keep the file: it \
+                 records whether `quip engine stop` stopped the engine.",
+                state.display()
+            )
+        );
+        assert!(!detail.contains("Remove"), "{detail}");
+    }
+
+    #[test]
+    fn the_linux_host_check_shows_unmet_requirements_and_every_notice() {
+        let check = |memory_total_kib| {
+            candidate_host_detail(&Eligibility::llama(
+                &linux_host(memory_total_kib),
+                &DisplayGpu,
+                EligibilityOptions::default(),
+            ))
+        };
+        let notices = "The GPU is in Exclusive_Process compute mode, so Quip's llama.cpp worker \
+                       must be its only compute process. The GPU drives a display, whose memory \
+                       use varies and lowers the context Quip can hold.";
+        assert_eq!(
+            check(65_520_244),
+            format!(
+                "Managed CUDA inference is still being qualified. This machine meets the RTX \
+                 4090 candidate's requirements. {notices}"
+            )
+        );
+        assert_eq!(
+            check(32 * 1024 * 1024),
+            format!(
+                "Managed CUDA inference is still being qualified. System RAM: need at least 60 \
+                 GiB; found 32 GiB. {notices}"
+            )
+        );
+    }
+
     fn goal_report(paused: u64) -> Vec<(Status, String)> {
         let daemon = LifecycleStatus {
             identity: quip_types::DaemonIdentity {
@@ -969,6 +2122,7 @@ mod tests {
         };
         let mut report = Report {
             version: "test",
+            commit: "unknown",
             os: "linux",
             architecture: "x86_64",
             checks: Vec::new(),

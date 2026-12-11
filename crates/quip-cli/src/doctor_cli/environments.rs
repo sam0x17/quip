@@ -415,6 +415,7 @@ mod tests {
     fn empty() -> Report {
         Report {
             version: "test",
+            commit: "unknown",
             os: "macos",
             architecture: "aarch64",
             checks: Vec::new(),

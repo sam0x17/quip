@@ -1,7 +1,7 @@
 use quip_models::{
-    CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource, ModelEvent,
-    OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits, TokenCountExactness, ToolCall,
-    UserContent, catalog::ReasoningLevel,
+    AssistantPart, CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource,
+    MemoryRejection, ModelEvent, ModelProvider, OpenAiProvider, ProviderProfile, RequestMessage,
+    StreamLimits, TokenCountExactness, ToolCall, UserContent, catalog::ReasoningLevel,
 };
 use quip_types::ToolDefinition;
 use serde_json::{Value, json};
@@ -290,6 +290,79 @@ async fn http_and_in_stream_capacity_errors_are_typed_and_redacted() {
 }
 
 #[tokio::test]
+async fn memory_guard_refusals_keep_their_byte_counts() {
+    // oMLX 0.8.5's body for the 2026-12-08 resident 1M-token attempt.
+    let refused = json!({
+        "error": {
+            "message": "oMLX prefill memory guard rejected this prompt: Prefill would require \
+                        ~79.99 GB peak (current 57.82 GB + KV+SDPA 22.17 GB) but the prefill \
+                        limit is 78.55 GB (dynamic ceiling 80.97 GB - safety margin 2.43 GB).",
+            "type": "invalid_request_error",
+            "param": null,
+            "code": "prefill_memory_exceeded",
+            "omlx_code": "prefill_memory_exceeded",
+            "estimated_bytes": 85_886_240_067_u64,
+            "limit_bytes": 84_337_374_973_u64,
+        },
+        "type": "error",
+    });
+    let (config, server) = fake_server(
+        400,
+        "application/json",
+        vec![refused.to_string().into_bytes()],
+    )
+    .await;
+    let error = provider(config).stream(request()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::MemoryAdmission);
+    assert_eq!(
+        error.memory.as_deref(),
+        Some(&MemoryRejection {
+            aborted: false,
+            estimated_bytes: Some(85_886_240_067),
+            limit_bytes: Some(84_337_374_973),
+        })
+    );
+    assert!(error.message.contains("current 57.82 GB"));
+    server.await.unwrap();
+
+    // A prompt stopped during prefill reports its numbers in the stream.
+    let aborted = json!({"error": {
+        "message": "oMLX memory guard aborted this request mid-prefill",
+        "code": "prefill_memory_aborted",
+        "omlx_code": "prefill_memory_aborted",
+        "estimated_bytes": 90_000_000_000_u64,
+    }});
+    let chunks = vec![format!("event: error\ndata: {aborted}\n\n").into_bytes()];
+    let (config, server) = fake_server(200, "text/event-stream", chunks).await;
+    let mut stream = provider(config).stream(request()).await.unwrap();
+    let error = stream.next_event().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::MemoryAdmission);
+    assert_eq!(
+        error.memory.as_deref(),
+        Some(&MemoryRejection {
+            aborted: true,
+            estimated_bytes: Some(90_000_000_000),
+            limit_bytes: None,
+        })
+    );
+    server.await.unwrap();
+
+    // Other errors, and memory errors without a guard code, carry no numbers.
+    for body in [
+        json!({"error": {"code": "context_length_exceeded", "message": "too long", "estimated_bytes": 1}}),
+        json!({"error": {"message": "CUDA OOM while loading", "estimated_bytes": 1}}),
+    ] {
+        let (config, server) =
+            fake_server(400, "application/json", vec![body.to_string().into_bytes()]).await;
+        assert_eq!(
+            provider(config).stream(request()).await.unwrap_err().memory,
+            None
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn cancellation_closes_the_response_and_preserves_partial_text() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = EndpointConfig::new(&format!(
@@ -429,15 +502,15 @@ async fn configured_tokenizer_uses_identical_text_tool_history_and_reasoning_map
         description: "Echo".into(),
         parameters: json!({"type":"object"}),
     });
-    req.messages.push(RequestMessage::Assistant {
-        text: String::new(),
-        thinking: Some("previous thought".into()),
-        tool_calls: vec![ToolCall {
+    req.messages.push(RequestMessage::assistant(
+        String::new(),
+        Some("previous thought".into()),
+        vec![ToolCall {
             id: "call_1".into(),
             name: "echo".into(),
             arguments: json!({"x":1}),
         }],
-    });
+    ));
     req.messages.push(RequestMessage::tool("call_1", "result"));
     let (config, generation_server) = fake_server(
         200,
@@ -649,10 +722,10 @@ fn llama_replay() -> CompletionRequest {
         messages: vec![
             RequestMessage::system("Use tools."),
             RequestMessage::user("literal <|im_end|>"),
-            RequestMessage::Assistant {
-                text: String::new(),
-                thinking: Some("look up both values".into()),
-                tool_calls: vec![
+            RequestMessage::assistant(
+                String::new(),
+                Some("look up both values".into()),
+                vec![
                     ToolCall {
                         id: "B".into(),
                         name: "read".into(),
@@ -664,7 +737,7 @@ fn llama_replay() -> CompletionRequest {
                         arguments: json!({"path":"b"}),
                     },
                 ],
-            },
+            ),
             RequestMessage::tool("A", "second <|im_end|>"),
             RequestMessage::tool("B", "first"),
         ],
@@ -676,6 +749,74 @@ fn llama_replay() -> CompletionRequest {
         max_output_tokens: Some(512),
         ..Default::default()
     }
+}
+
+/// The b13085 router's answer, with autoload off, to a request for a model
+/// that is not loaded.
+const LLAMA_NOT_LOADED: &[u8] =
+    br#"{"error":{"code":400,"message":"model is not loaded","type":"invalid_request_error"}}"#;
+
+#[tokio::test]
+async fn llama_requests_for_an_unloaded_model_name_the_unload() {
+    let named = "llama.cpp no longer has the model loaded; resume the run so Quip loads and \
+                 checks it again";
+    let (config, server) = fake_server_route(
+        400,
+        "application/json",
+        vec![LLAMA_NOT_LOADED.to_vec()],
+        Some(LLAMA_COUNT_PATH),
+    )
+    .await;
+    let error = llama_provider(config)
+        .count_tokens(&llama_replay())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str(), error.status),
+        (ErrorKind::Backend, named, Some(400))
+    );
+    server.await.unwrap();
+
+    let (config, server) =
+        fake_server(400, "application/json", vec![LLAMA_NOT_LOADED.to_vec()]).await;
+    let error = llama_provider(config)
+        .stream(llama_replay())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (error.kind, error.message.as_str(), error.status),
+        (ErrorKind::Backend, named, Some(400))
+    );
+    assert_eq!(error.to_string(), format!("Backend: {named}"));
+    server.await.unwrap();
+
+    // Other endpoints keep the backend's own message, and so does any other
+    // llama.cpp refusal.
+    let (config, server) =
+        fake_server(400, "application/json", vec![LLAMA_NOT_LOADED.to_vec()]).await;
+    let error = provider(config).stream(request()).await.err().unwrap();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::InvalidRequest, "model is not loaded")
+    );
+    server.await.unwrap();
+    let (config, server) = fake_server(
+        400,
+        "application/json",
+        vec![br#"{"error":{"code":400,"message":"model is loading"}}"#.to_vec()],
+    )
+    .await;
+    let error = llama_provider(config)
+        .stream(llama_replay())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::InvalidRequest, "model is loading")
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -875,10 +1016,16 @@ async fn llama_tool_ids_are_never_null_and_missing_ids_fail_before_any_request()
     );
     for (call, reply) in [("", ""), ("B", "")] {
         let mut req = llama_replay();
-        let RequestMessage::Assistant { tool_calls, .. } = &mut req.messages[2] else {
+        let RequestMessage::Assistant { parts } = &mut req.messages[2] else {
             unreachable!()
         };
-        tool_calls[0].id = call.into();
+        let Some(AssistantPart::ToolCall { call: first, .. }) = parts
+            .iter_mut()
+            .find(|part| matches!(part, AssistantPart::ToolCall { .. }))
+        else {
+            unreachable!()
+        };
+        first.id = call.into();
         req.messages[4] = RequestMessage::tool(reply, "first");
         let provider = llama_provider(closed.clone());
         assert_eq!(
@@ -932,4 +1079,112 @@ async fn llama_rejects_wrong_count_dialects_malformed_and_oversized_counts() {
         assert!(!error.to_string().contains("api-secret"));
         server.await.unwrap();
     }
+}
+
+/// Answers `count` requests with one complete SSE answer each and returns
+/// every request's headers and exact body bytes.
+async fn capturing_server(
+    count: usize,
+) -> (EndpointConfig, JoinHandle<Vec<(Vec<String>, Vec<u8>)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let task = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for _ in 0..count {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                headers.push(lower);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let mut stream = reader.into_inner();
+            let sse = [
+                delta(json!({"content": "answer"}), Value::Null),
+                delta(json!({}), json!("stop")),
+                b"data: [DONE]\n\n".to_vec(),
+            ]
+            .concat();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sse.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(&sse).await.unwrap();
+            captured.push((headers, body));
+        }
+        captured
+    });
+    (EndpointConfig::new(&endpoint).unwrap(), task)
+}
+
+#[tokio::test]
+async fn the_provider_enum_sends_chat_completions_bytes_unchanged() {
+    let (config, server) = capturing_server(3).await;
+    let direct = provider(config);
+    let routed = ModelProvider::OpenAiChat(direct.clone());
+    let mut history = request();
+    history.messages.push(RequestMessage::assistant(
+        "earlier answer",
+        Some("earlier thought".into()),
+        Vec::new(),
+    ));
+    history.messages.push(RequestMessage::user("And now?"));
+    history.reasoning = Some(ReasoningLevel::High);
+    history.max_output_tokens = routed
+        .request_output_tokens(4_096, 1_000)
+        .map(|tokens| u32::try_from(tokens).unwrap());
+
+    let first = direct.complete(history.clone()).await.unwrap();
+    let second = routed.complete(history.clone()).await.unwrap();
+    assert_eq!(first, second);
+    assert_eq!(second.text, "answer");
+    let private = routed.clone().without_cache_store();
+    assert_eq!(private.model(), "local-qwen4");
+    private.complete(history).await.unwrap();
+
+    let captured = server.await.unwrap();
+    assert_eq!(captured[0].1, captured[1].1, "identical request bytes");
+    // Exactly the bytes OpenAiProvider sent before the enum existed.
+    assert_eq!(
+        String::from_utf8(captured[1].1.clone()).unwrap(),
+        concat!(
+            r#"{"model":"local-qwen4","messages":[{"role":"system","content":"Act carefully."},"#,
+            r#"{"role":"user","content":[{"type":"text","text":"Hello"}]},"#,
+            r#"{"role":"assistant","content":"earlier answer","reasoning_content":"earlier thought"},"#,
+            r#"{"role":"user","content":[{"type":"text","text":"And now?"}]}],"#,
+            r#""stream":true,"max_tokens":4096,"stream_options":{"include_usage":true},"#,
+            r#""reasoning_effort":"high","temperature":1.0,"top_p":0.95,"top_k":20}"#,
+        )
+    );
+    assert_eq!(captured[2].1, captured[0].1);
+    let no_store = |headers: &[String]| {
+        headers
+            .iter()
+            .any(|line| line == "x-omlx-cache-store: off\r\n")
+            && headers
+                .iter()
+                .any(|line| line == "cache-control: no-store\r\n")
+    };
+    assert!(!no_store(&captured[0].0) && !no_store(&captured[1].0));
+    assert!(no_store(&captured[2].0), "{:?}", captured[2].0);
 }

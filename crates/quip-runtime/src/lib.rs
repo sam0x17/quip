@@ -12,6 +12,7 @@ mod paths;
 
 #[cfg(feature = "server")]
 mod browser;
+mod build_identity;
 #[cfg(feature = "server")]
 pub mod capacity;
 #[cfg(feature = "client")]
@@ -56,8 +57,23 @@ mod preparation;
 pub mod prompt;
 #[cfg(feature = "server")]
 mod resources;
+#[cfg(feature = "client")]
+pub mod rpc;
 #[cfg(feature = "server")]
 mod server;
+/// Claude as this process's environment and working directory resolve it,
+/// for `quip provider`, `quip doctor` and the CLI's model flags (EP §6.8,
+/// §8.2).
+#[cfg(feature = "server")]
+pub mod providers {
+    pub use crate::execution::external::checks::*;
+    pub use crate::execution::external::codex_report::*;
+    pub use crate::execution::external::report::*;
+    pub use quip_external_config::codex::catalog::CatalogSource;
+    pub use quip_external_config::command::stop_all as stop_credential_commands;
+    pub use quip_external_config::{EnvView, Notice, ProcessSpawner, Spawner};
+    pub use quip_models::wire::anthropic::Reachability;
+}
 #[cfg(feature = "server")]
 pub mod service;
 #[cfg(feature = "server")]
@@ -79,6 +95,7 @@ pub mod update_queue;
 
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
+pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
 pub use client::{
     Client, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc, reconciliation,
@@ -99,9 +116,9 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 #[cfg(feature = "server")]
 pub use settings::{
     APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
-    CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings, MAX_SETTINGS_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION, Settings,
-    SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
+    CapacitySettings, CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings,
+    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION,
+    Settings, SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
     SettingsStamp, SettingsStore, SkillPreferences, applied_state,
 };
 #[cfg(feature = "server")]

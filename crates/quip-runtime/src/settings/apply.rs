@@ -53,6 +53,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("auto_update", ApplyClass::Client),
     ("external_editor", ApplyClass::Client),
     ("appearance", ApplyClass::Client),
+    ("theme_paths", ApplyClass::Client),
     ("lightpanda", ApplyClass::Immediate),
     // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
@@ -65,11 +66,15 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
+    ("providers", ApplyClass::NextUse),
     // Every model download reads it when it starts.
     ("pirate_face_fallback", ApplyClass::NextUse),
     ("system_prompt", ApplyClass::NextTurn),
     ("skills", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
+    // The engine plan, the probe and the idle probe timer read it when the
+    // daemon starts.
+    ("capacity", ApplyClass::DaemonStart),
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
@@ -122,8 +127,10 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         revision: _,
         auto_update: _,
         execution: _,
+        capacity: _,
         system_prompt: _,
         prompt_paths: _,
+        theme_paths: _,
         external_editor: _,
         appearance: _,
         skills: _,
@@ -136,6 +143,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         goals: _,
         ui: _,
         images: _,
+        providers: _,
         lightpanda: _,
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
@@ -426,6 +434,7 @@ mod tests {
 auto_update = false
 system_prompt = "prompt"
 prompt_paths = ["prompts"]
+theme_paths = ["themes"]
 external_editor = "editor"
 lightpanda = false
 lightpanda_executable = "/bin/lightpanda"
@@ -452,6 +461,9 @@ max_depth = 5
 [agents.mail]
 paused_root = "one_turn"
 
+[capacity]
+auto_probe = "idle"
+
 [model_storage.locations]
 qwen4-standard = "/models/qwen"
 
@@ -461,6 +473,9 @@ url = "http://127.0.0.1:1/mcp"
 
 [extensions.example]
 command = "/bin/true"
+
+[providers.claude]
+enabled = "auto"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
         settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
@@ -503,16 +518,19 @@ command = "/bin/true"
         ("auto_update", ApplyClass::Client),
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
+        ("theme_paths", ApplyClass::Client),
         ("lightpanda", ApplyClass::Immediate),
         ("default_project_trust", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
         ("prompt_paths", ApplyClass::NextUse),
+        ("providers", ApplyClass::NextUse),
         ("pirate_face_fallback", ApplyClass::NextUse),
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
         ("execution", ApplyClass::DaemonStart),
+        ("capacity", ApplyClass::DaemonStart),
         ("model_storage", ApplyClass::DaemonStart),
         ("lightpanda_executable", ApplyClass::DaemonStart),
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
@@ -623,12 +641,18 @@ command = "/bin/true"
             ApplyClass::NextTurn
         );
         assert_eq!(class_of(&path("appearance.theme")), ApplyClass::Client);
+        assert_eq!(class_of(&path("theme_paths")), ApplyClass::Client);
         assert_eq!(
             class_of(&path("lightpanda_executable")),
             ApplyClass::DaemonStart
         );
         assert_eq!(class_of(&path("lightpanda")), ApplyClass::Immediate);
         assert_eq!(class_of(&path("unknown_table.x")), ApplyClass::DaemonStart);
+        // A chat reads `[providers]` again at every model request.
+        assert_eq!(
+            class_of(&path("providers.claude.enabled")),
+            ApplyClass::NextUse
+        );
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);
         assert!(ApplyClass::NextUse > ApplyClass::Immediate);

@@ -3,20 +3,27 @@ mod context;
 pub(super) mod immediate;
 mod info;
 mod levels;
+mod theme;
 mod thinking;
 
+use super::dialog::joined_lines;
+use super::models::grouped;
 use crate::{
     editor::Editor,
     settings::{
-        Draft, ModelSummary, Overview, ProfileFuture, SaveControl, SaveStatus, Session, Snapshot,
-        Source,
+        Draft, InstanceReport, InstanceRow, MemoryChoices, ModelSummary, Overview, ProfileFuture,
+        SaveControl, SaveStatus, Session, Snapshot, Source,
+    },
+    theme::{
+        Appearance,
+        registry::{Registry, SYSTEM},
     },
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use immediate::{Setting, Shown};
 use quip_runtime::RuntimePaths;
-use quip_types::{ChatModelState, DisplayProfile, ThinkingLevel, TranscriptPreset};
+use quip_types::{ChatModelState, DisplayProfile, MemoryMode, ThinkingLevel, TranscriptPreset};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -39,12 +46,16 @@ const EDIT_HINT: &[(&str, &str)] = &[
 const INPUT_HINT: &[(&str, &str)] = &[("enter", "submit"), ("escape/ctrl+c", "cancel")];
 const MODEL_TITLE: &str = "Model for all Quip agents";
 const INSTANCE_TITLE: &str = "Separate model copies in RAM";
+const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply and probe", "Apply", "Cancel"];
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
+const MEMORY_TITLE: &str = "Model memory";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Effect {
     Stay,
     Close,
+    /// Open the hardware probe's plan, as `/probe` does.
+    Probe,
     /// A setting that saves at once took its next value, which the panel
     /// shows; `previous` is the value it showed before.
     Change {
@@ -63,11 +74,15 @@ pub(super) enum Effect {
 }
 
 /// The rows of the main page, in order. Code finds a row by what it is,
-/// never by its position, so adding a row moves no other row's behavior.
+/// never by its position, so adding a row moves no other row's behavior. A
+/// managed engine adds the model memory and hardware probe rows after the
+/// instance count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainRow {
     Model,
     Instances,
+    Memory,
+    Probe,
     IdleUnload,
     Backend,
     Lightpanda,
@@ -92,9 +107,11 @@ enum MainRow {
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 24] = [
+const MAIN_ROWS: [MainRow; 26] = [
     MainRow::Model,
     MainRow::Instances,
+    MainRow::Memory,
+    MainRow::Probe,
     MainRow::IdleUnload,
     MainRow::Backend,
     MainRow::Lightpanda,
@@ -118,12 +135,6 @@ const MAIN_ROWS: [MainRow; 24] = [
     MainRow::Save,
     MainRow::Close,
 ];
-
-impl MainRow {
-    fn index(self) -> usize {
-        MAIN_ROWS.iter().position(|row| *row == self).unwrap()
-    }
-}
 
 /// What the daemon reported, for the read-only rows and the context page.
 #[derive(Default)]
@@ -158,6 +169,83 @@ pub(super) struct Outcome {
     /// The appearance a partial save wrote, to show now: the modal stays
     /// open and no longer counts it as a change.
     pub appearance: Option<quip_types::Appearance>,
+    /// The theme setting chosen in the Theme submenu that this save wrote,
+    /// with `None` inside for `system`. The modal sets it, for a partial
+    /// save too: the theme then applies at once and ends `--use-theme`.
+    pub theme: Option<Option<String>>,
+    /// Whether the save sent no draft: the row above Close, named "Apply
+    /// saved settings / reload resources" while nothing changed, applied
+    /// the saved settings, and the app then reloads as `/reload` does.
+    pub reload: bool,
+}
+
+/// The terminal's themes, which the Appearance page shows beside the draft and the app fills
+/// in when the panel opens.
+pub(super) struct Themes {
+    /// The themes the Theme submenu offers, `system` first.
+    pub(super) names: Vec<String>,
+    /// The terminal's appearance, which picks the theme of a `light/dark` pair.
+    pub(super) terminal: Appearance,
+    /// The theme setting this run applies, `None` for `system`: `--use-theme`, else the saved
+    /// theme the terminal started with or last saved from this panel. It differs from the
+    /// file's theme while `--use-theme` names another or after a hand edit of the file, and
+    /// the terminal keeps showing it until a theme is chosen in the panel.
+    pub(super) run_theme: Option<String>,
+}
+
+impl Default for Themes {
+    fn default() -> Self {
+        Self {
+            names: Registry::default()
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            terminal: Appearance::Dark,
+            run_theme: None,
+        }
+    }
+}
+
+/// The Appearance page's rows, in order. Code finds a row by what it is,
+/// never by its position, as on the main page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppearanceRow {
+    /// Saves at once, as Ctrl+T does.
+    ShowThinking,
+    ExpandTools,
+    /// The transcript preset: compact or full sets the switches below.
+    Preset,
+    CollapseReads,
+    CollapseShell,
+    CollapseChanges,
+    CollapseOther,
+    CollapseMail,
+    Theme,
+    /// Read only: the keybindings in use, the upstream defaults until key
+    /// handling reads the keymap.
+    Keybindings,
+    Back,
+}
+
+const APPEARANCE_ROWS: [AppearanceRow; 11] = [
+    AppearanceRow::ShowThinking,
+    AppearanceRow::ExpandTools,
+    AppearanceRow::Preset,
+    AppearanceRow::CollapseReads,
+    AppearanceRow::CollapseShell,
+    AppearanceRow::CollapseChanges,
+    AppearanceRow::CollapseOther,
+    AppearanceRow::CollapseMail,
+    AppearanceRow::Theme,
+    AppearanceRow::Keybindings,
+    AppearanceRow::Back,
+];
+
+impl AppearanceRow {
+    fn index(self) -> usize {
+        APPEARANCE_ROWS.iter().position(|row| *row == self).unwrap()
+    }
 }
 
 pub(super) struct Modal {
@@ -165,6 +253,9 @@ pub(super) struct Modal {
     session: Arc<dyn Session>,
     models: Vec<ModelSummary>,
     max_instances: Option<u32>,
+    instance_report: Option<InstanceReport>,
+    memory: Option<MemoryChoices>,
+    hardware_probe: Option<String>,
     overview: Overview,
     live: Live,
     original: Draft,
@@ -184,6 +275,10 @@ pub(super) struct Modal {
     external_alias: Option<String>,
     error: Option<String>,
     result: Option<PendingSave>,
+    themes: Themes,
+    /// Whether a theme was chosen in the Theme submenu, even the saved one. Saving then ends
+    /// `--use-theme`, as choosing a theme in the upstream submenu does.
+    theme_chosen: bool,
     /// Whether this terminal still runs or queues a save of a row that
     /// saves at once. A draft save waits until none is left, so the
     /// session has moved past each of them before it compares the file.
@@ -206,9 +301,18 @@ enum Mode {
     Main,
     Model,
     Instances,
+    /// Confirm a count that differs from the one measured, or automatic
+    /// while it runs another count than the measurement recommends.
+    InstanceChange(Box<Draft>),
+    Memory,
+    /// Confirm a memory mode without a measurement at the draft's count.
+    MemoryChange(Box<Draft>),
     Unavailable(&'static str, &'static str),
+    /// A read-only explanation the host wrote.
+    Note(&'static str, String),
     Appearance,
     Interface,
+    Theme(Box<theme::Menu>),
     Agents(agents::Page),
     Context,
     Thinking,
@@ -269,7 +373,11 @@ impl Modal {
             draft,
             models,
             max_instances,
+            instance_report,
+            memory,
+            hardware_probe,
             session,
+            theme_paths: _,
             preferences,
             overview,
         } = source.open(paths)?;
@@ -281,6 +389,9 @@ impl Modal {
             draft,
             models,
             max_instances,
+            instance_report,
+            memory,
+            hardware_probe,
             session,
             overview,
             live: Live {
@@ -298,8 +409,16 @@ impl Modal {
             external_alias: profile.map(|profile| profile.model.clone()),
             error: None,
             result: None,
+            themes: Themes::default(),
+            theme_chosen: false,
             writes: None,
         })
+    }
+
+    /// Show the app's themes, terminal appearance and theme setting in use on the Appearance
+    /// page.
+    pub(super) fn set_themes(&mut self, themes: Themes) {
+        self.themes = themes;
     }
 
     /// Makes a draft save wait for the saves of the rows that save at
@@ -343,14 +462,36 @@ impl Modal {
     }
 
     pub(super) fn open_appearance(&mut self) {
-        self.selected = MainRow::Appearance.index();
+        self.selected = self.main_index(MainRow::Appearance);
         self.show(Mode::Appearance);
+    }
+
+    /// The main page's rows in order: every row, but the model memory and
+    /// hardware probe rows only with a managed engine that reports them.
+    fn main_rows(&self) -> Vec<MainRow> {
+        let managed = self.draft.managed_omlx.is_some();
+        MAIN_ROWS
+            .into_iter()
+            .filter(|row| match row {
+                MainRow::Memory => managed && self.memory.is_some(),
+                MainRow::Probe => managed && self.hardware_probe.is_some(),
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// Where `row` is on the main page.
+    fn main_index(&self, row: MainRow) -> usize {
+        self.main_rows()
+            .iter()
+            .position(|candidate| *candidate == row)
+            .unwrap_or(0)
     }
 
     /// Opens the default thinking level list on `level`, for Ctrl+S in
     /// `/thinking`. Enter there chooses it for the draft.
     pub(super) fn open_thinking(&mut self, level: ThinkingLevel) {
-        self.selected = MainRow::Thinking.index();
+        self.selected = self.main_index(MainRow::Thinking);
         self.show(Mode::Thinking);
         if let Some(index) = self
             .thinking_choices()
@@ -391,7 +532,9 @@ impl Modal {
         match (&self.mode, self.selected) {
             (Mode::Context, 0) => Some(Setting::AutoCompact),
             (Mode::Context, 1) => Some(Setting::BlockImages),
-            (Mode::Appearance, 0) => Some(Setting::HideThinking),
+            (Mode::Appearance, row) if row == AppearanceRow::ShowThinking.index() => {
+                Some(Setting::HideThinking)
+            }
             (Mode::Interface, row) => Setting::INTERFACE.get(row).copied(),
             _ => None,
         }
@@ -404,7 +547,49 @@ impl Modal {
     }
 
     pub(super) fn changed_appearance(&self) -> Option<quip_types::Appearance> {
-        (self.draft.appearance != self.original.appearance).then_some(self.draft.appearance)
+        (self.draft.appearance != self.original.appearance).then(|| self.draft.appearance.clone())
+    }
+
+    /// The theme setting the terminal shows while the panel is open: the Theme submenu's
+    /// highlight once it has moved, else a theme chosen in this panel and not saved yet. Until
+    /// then the terminal keeps the theme this run applies, even when the file names another,
+    /// so opening the panel neither undoes `--use-theme` nor applies a hand edit; the Theme
+    /// row notes the difference.
+    pub(super) fn theme_preview(&self) -> Option<String> {
+        if let Mode::Theme(menu) = &self.mode
+            && let Some(preview) = menu.preview()
+        {
+            return Some(preview.to_owned());
+        }
+        self.theme_chosen.then(|| self.theme_setting().to_owned())
+    }
+
+    /// The draft's theme setting, `system` without one, as the upstream `getThemeSelection() ||
+    /// SYSTEM_THEME_NAME`.
+    fn theme_setting(&self) -> &str {
+        self.draft
+            .appearance
+            .theme
+            .as_deref()
+            .filter(|theme| !theme.is_empty())
+            .unwrap_or(SYSTEM)
+    }
+
+    /// `Theme: <setting>`, and ` (this run: <name>)` while the terminal applies another
+    /// setting: `--use-theme`, or the theme it started with when the file was edited since.
+    fn theme_label(&self) -> String {
+        let setting = self.theme_setting();
+        let mut label = format!("Theme: {}", joined_lines(setting));
+        let run = self
+            .themes
+            .run_theme
+            .as_deref()
+            .filter(|run| !run.is_empty())
+            .unwrap_or(SYSTEM);
+        if run != setting {
+            label.push_str(&format!(" (this run: {})", joined_lines(run)));
+        }
+        label
     }
 
     /// Whether a save is in flight. Its outcome closes the panel or shows
@@ -472,20 +657,33 @@ impl Modal {
                 profile: None,
                 saved: None,
                 appearance: None,
+                theme: None,
+                reload: false,
             },
         };
         self.result = None;
         // The saved part is no longer an unsaved change; the rest stays in
         // the draft for a retry.
+        let partial = outcome.saved.is_some();
         if let Some(mut saved) = outcome.saved.take() {
             // The rows that save at once keep what the panel shows, which
             // the host never saves from the draft.
             saved.appearance.hide_thinking = self.draft.appearance.hide_thinking;
             saved.context.auto_compaction = self.draft.context.auto_compaction;
             outcome.appearance =
-                (saved.appearance != self.original.appearance).then_some(saved.appearance);
+                (saved.appearance != self.original.appearance).then(|| saved.appearance.clone());
             self.original = saved;
             self.sync_preferences();
+        }
+        // A theme chosen in the submenu applies once a save wrote it: the
+        // whole draft, or a partial save whose saved part holds it. The Theme
+        // row then names no other theme for this run.
+        let wrote_theme = outcome.close
+            || (partial && self.original.appearance.theme == self.draft.appearance.theme);
+        if self.theme_chosen && wrote_theme {
+            self.theme_chosen = false;
+            self.themes.run_theme = self.draft.appearance.theme.clone();
+            outcome.theme = Some(self.draft.appearance.theme.clone());
         }
         if !outcome.close {
             self.error = Some(outcome.message.clone());
@@ -498,10 +696,30 @@ impl Modal {
             return Effect::Stay;
         };
         if let Some(&(_, index)) = self.hit_rows.iter().find(|(y, _)| *y == relative) {
+            if self.result.is_none()
+                && let Mode::Theme(menu) = &mut self.mode
+            {
+                let outcome = menu.click(index);
+                self.theme_outcome(outcome);
+                return Effect::Stay;
+            }
             self.selected = index;
             return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         }
         Effect::Stay
+    }
+
+    /// One mouse wheel step. The upstream theme lists move without wrapping; the other pages take it
+    /// as an arrow key.
+    pub(super) fn wheel(&mut self, down: bool) -> Effect {
+        if self.result.is_none()
+            && let Mode::Theme(menu) = &mut self.mode
+        {
+            menu.wheel(down);
+            return Effect::Stay;
+        }
+        let code = if down { KeyCode::Down } else { KeyCode::Up };
+        self.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
@@ -515,6 +733,11 @@ impl Modal {
             return Effect::Stay;
         }
         self.error = None;
+        if let Mode::Theme(menu) = &mut self.mode {
+            let outcome = menu.key(key);
+            self.theme_outcome(outcome);
+            return Effect::Stay;
+        }
         if cancel {
             if matches!(self.mode, Mode::Main) {
                 return Effect::Close;
@@ -539,19 +762,24 @@ impl Modal {
             _ => 0,
         };
         let size = match self.mode {
-            Mode::Main => MAIN_ROWS.len(),
+            Mode::Main => self.main_rows().len(),
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
-            Mode::Instances => self.max_instances.unwrap_or_default() as usize,
-            Mode::Appearance => 9,
+            Mode::Instances => self.instance_options().len(),
+            Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
+            Mode::Memory => self
+                .memory
+                .as_ref()
+                .map_or(0, |memory| memory.options.len()),
+            Mode::Appearance => APPEARANCE_ROWS.len(),
             Mode::Interface => Setting::INTERFACE.len() + 1,
             Mode::Context => context::ROWS,
             Mode::Thinking => self.thinking_choices().len() + 1,
             Mode::Models => self.levels.as_ref().map_or(1, levels::Models::rows),
             Mode::ModelLevel(model) => self.level_rows(model),
             Mode::Info(page) => self.info_entries(page).len() + 1,
-            Mode::Unavailable(..) => 1,
-            Mode::Edit(_) => unreachable!(),
+            Mode::Unavailable(..) | Mode::Note(..) => 1,
+            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
         };
         self.selected = self
             .selected
@@ -568,7 +796,7 @@ impl Modal {
                 return Effect::Change { setting, previous };
             }
             let toggle = match (&self.mode, self.selected) {
-                (Mode::Main, row) => match MAIN_ROWS[row] {
+                (Mode::Main, row) => match self.main_rows()[row] {
                     MainRow::Lightpanda => self.draft.lightpanda.as_mut(),
                     MainRow::SkillDiscovery => Some(&mut self.draft.skills_enabled),
                     MainRow::CodexSkills => Some(&mut self.draft.codex_skills),
@@ -579,12 +807,20 @@ impl Modal {
                     MainRow::AutoUpdate => Some(&mut self.draft.auto_update),
                     _ => None,
                 },
-                (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
-                (Mode::Appearance, 3) => Some(&mut self.draft.appearance.collapse.reads),
-                (Mode::Appearance, 4) => Some(&mut self.draft.appearance.collapse.shell),
-                (Mode::Appearance, 5) => Some(&mut self.draft.appearance.collapse.changes),
-                (Mode::Appearance, 6) => Some(&mut self.draft.appearance.collapse.other),
-                (Mode::Appearance, 7) => Some(&mut self.draft.appearance.collapse.mail),
+                (Mode::Appearance, row) => {
+                    let collapse = &mut self.draft.appearance.collapse;
+                    match APPEARANCE_ROWS[row] {
+                        AppearanceRow::ExpandTools => {
+                            Some(&mut self.draft.appearance.expand_tool_output)
+                        }
+                        AppearanceRow::CollapseReads => Some(&mut collapse.reads),
+                        AppearanceRow::CollapseShell => Some(&mut collapse.shell),
+                        AppearanceRow::CollapseChanges => Some(&mut collapse.changes),
+                        AppearanceRow::CollapseOther => Some(&mut collapse.other),
+                        AppearanceRow::CollapseMail => Some(&mut collapse.mail),
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             if let Some(value) = toggle {
@@ -597,13 +833,24 @@ impl Modal {
         }
 
         match self.mode {
-            Mode::Main => match MAIN_ROWS[self.selected] {
+            Mode::Main => match self.main_rows()[self.selected] {
                 MainRow::Model if self.model_choice_count() == 0 => self.show(Mode::Unavailable(
                     MODEL_TITLE,
                     "No inference model is available.",
                 )),
                 MainRow::Model => self.show(Mode::Model),
                 MainRow::Instances => self.open_instance_picker(),
+                MainRow::Memory => self.open_memory_picker(),
+                // The probe measures the saved settings, and opening its
+                // plan closes this panel, so unsaved changes come first.
+                MainRow::Probe if self.draft != self.original => {
+                    self.error = Some(
+                        "Save or discard the changes first: the probe measures the saved \
+                         settings."
+                            .into(),
+                    );
+                }
+                MainRow::Probe => return Effect::Probe,
                 MainRow::IdleUnload if self.draft.managed_omlx.is_some() => {
                     self.edit(Field::IdleTimeout)
                 }
@@ -653,41 +900,81 @@ impl Modal {
                     "On Apple Silicon, run `quip setup --model {model}` to activate managed oMLX."
                 ));
             }
-            Mode::Instances => {
-                let mut candidate = self.draft.clone();
-                candidate.managed_omlx.as_mut().unwrap().instances =
-                    NonZeroU32::new(self.selected as u32 + 1).unwrap();
-                self.accept_edit(candidate);
-            }
-            // The preset row goes from compact to full and back; custom
-            // switches go to compact. The switches change in the draft, and
-            // whether thinking shows saves at once, as Show thinking does.
-            Mode::Appearance if self.selected == 2 => {
-                let mut appearance = self.draft.appearance;
-                appearance.apply(match appearance.preset() {
-                    Some(TranscriptPreset::Compact) => TranscriptPreset::Full,
-                    Some(TranscriptPreset::Full) | None => TranscriptPreset::Compact,
-                });
-                self.draft.appearance.collapse = appearance.collapse;
-                if appearance.hide_thinking != self.shown.flag(Setting::HideThinking) {
-                    let previous = self.shown.cycle(Setting::HideThinking);
-                    self.sync_preferences();
-                    return Effect::Change {
-                        setting: Setting::HideThinking,
-                        previous,
-                    };
+            Mode::Instances => self.select_instances(),
+            Mode::InstanceChange(_) => self.confirm_instances(),
+            Mode::Memory => self.select_memory(),
+            Mode::MemoryChange(_) => self.confirm_memory(),
+            Mode::Appearance => match APPEARANCE_ROWS[self.selected] {
+                // The preset row goes from compact to full and back; custom
+                // switches go to compact. The switches change in the draft,
+                // and whether thinking shows saves at once, as Show thinking
+                // does.
+                AppearanceRow::Preset => {
+                    let mut appearance = self.draft.appearance.clone();
+                    appearance.apply(match appearance.preset() {
+                        Some(TranscriptPreset::Compact) => TranscriptPreset::Full,
+                        Some(TranscriptPreset::Full) | None => TranscriptPreset::Compact,
+                    });
+                    self.draft.appearance.collapse = appearance.collapse;
+                    if appearance.hide_thinking != self.shown.flag(Setting::HideThinking) {
+                        let previous = self.shown.cycle(Setting::HideThinking);
+                        self.sync_preferences();
+                        return Effect::Change {
+                            setting: Setting::HideThinking,
+                            previous,
+                        };
+                    }
                 }
-            }
-            Mode::Appearance | Mode::Interface => self.show(Mode::Main),
+                AppearanceRow::Theme => {
+                    let menu = theme::Menu::open(
+                        self.theme_setting(),
+                        self.themes.names.clone(),
+                        self.themes.terminal,
+                    );
+                    self.show(Mode::Theme(Box::new(menu)));
+                }
+                AppearanceRow::Keybindings => {}
+                AppearanceRow::Back => self.show(Mode::Main),
+                // Show thinking saves at once and the checkboxes change
+                // above.
+                AppearanceRow::ShowThinking
+                | AppearanceRow::ExpandTools
+                | AppearanceRow::CollapseReads
+                | AppearanceRow::CollapseShell
+                | AppearanceRow::CollapseChanges
+                | AppearanceRow::CollapseOther
+                | AppearanceRow::CollapseMail => unreachable!(),
+            },
+            Mode::Interface => self.show(Mode::Main),
             Mode::Agents(page) => self.select_agent_option(page),
             Mode::Context => self.select_context_option(),
             Mode::Thinking => self.select_thinking_default(),
             Mode::Models => self.select_model(),
             Mode::ModelLevel(model) => return self.select_level(model),
-            Mode::Info(_) | Mode::Unavailable(..) => self.show(Mode::Main),
-            Mode::Edit(_) => unreachable!(),
+            Mode::Info(_) | Mode::Unavailable(..) | Mode::Note(..) => self.show(Mode::Main),
+            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
         }
         Effect::Stay
+    }
+
+    /// Act on what the Theme submenu returned. A chosen theme goes into the draft, `system`
+    /// as no setting, and the page returns to its Theme row, as the upstream `SettingsList` does.
+    fn theme_outcome(&mut self, outcome: theme::Outcome) {
+        match outcome {
+            theme::Outcome::Stay => {}
+            theme::Outcome::Cancel => self.show(Mode::Appearance),
+            theme::Outcome::Choose(setting) => {
+                let mut candidate = self.draft.clone();
+                candidate.appearance.theme = (setting != SYSTEM).then_some(setting);
+                if let Err(error) = self.session.validate(&candidate) {
+                    self.error = Some(error);
+                    return;
+                }
+                self.draft = candidate;
+                self.theme_chosen = true;
+                self.show(Mode::Appearance);
+            }
+        }
     }
 
     pub(super) fn paste(&mut self, text: &str) {
@@ -715,6 +1002,9 @@ impl Modal {
             Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_)) => {
                 Mode::Agents(agents::Page::Permissions)
             }
+            Mode::Theme(_) => Mode::Appearance,
+            Mode::InstanceChange(_) => Mode::Instances,
+            Mode::MemoryChange(_) => Mode::Memory,
             Mode::Edit(edit) if matches!(edit.field, Field::Budget(_)) => Mode::Context,
             Mode::ModelLevel(_) => Mode::Models,
             _ => Mode::Main,
@@ -736,6 +1026,9 @@ impl Modal {
             _ => {}
         }
         self.selected = match mode {
+            // Leaving the Theme submenu returns to its row, as the reference
+            // agent's `SettingsList` does.
+            Mode::Appearance if matches!(self.mode, Mode::Theme(_)) => AppearanceRow::Theme.index(),
             Mode::Main => self.main_selection,
             Mode::Agents(page) => page.selected(self.draft.agents, self.agents_selection),
             Mode::Context => self.context_selection,
@@ -747,11 +1040,8 @@ impl Modal {
                 .iter()
                 .position(|model| Some(model.id) == self.model_alias())
                 .unwrap_or(0),
-            Mode::Instances => self
-                .draft
-                .managed_omlx
-                .map_or(0, |m| m.instances.get() as usize - 1)
-                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+            Mode::Instances => self.saved_instance_choice(),
+            Mode::Memory => self.saved_memory_choice(),
             _ => 0,
         };
         self.mode = mode;
@@ -777,6 +1067,250 @@ impl Modal {
             (true, Some(_)) => Mode::Instances,
         };
         self.show(mode);
+    }
+
+    /// The instance picker's choices: with a measurement, automatic and then
+    /// each count with what the report says of it; otherwise the counts the
+    /// RAM limit allows.
+    fn instance_options(&self) -> Vec<String> {
+        match &self.instance_report {
+            Some(report) if !self.instance_rows().is_empty() => {
+                std::iter::once(automatic_label(report))
+                    .chain(
+                        self.instance_rows()
+                            .iter()
+                            .map(|row| format!("{}: {}", row.count, row.detail)),
+                    )
+                    .collect()
+            }
+            Some(_) => (1..=self.max_instances.unwrap_or_default())
+                .map(|count| count.to_string())
+                .collect(),
+            None => (1..=self.max_instances.unwrap_or_default())
+                .map(|count| count.to_string())
+                .collect(),
+        }
+    }
+
+    /// The choice the draft holds.
+    fn saved_instance_choice(&self) -> usize {
+        let Some(managed) = self.draft.managed_omlx else {
+            return 0;
+        };
+        match &self.instance_report {
+            Some(_) if self.instance_rows().is_empty() => (managed.instances.get() as usize - 1)
+                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+            Some(_) if managed.automatic => 0,
+            Some(_) => self
+                .instance_rows()
+                .iter()
+                .position(|row| row.count == managed.instances.get())
+                .map_or(0, |index| index + 1),
+            None => (managed.instances.get() as usize - 1)
+                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+        }
+    }
+
+    /// The instance editor's rows for the draft's memory mode: the same
+    /// resolved configuration the Model memory row shows.
+    fn instance_rows(&self) -> Vec<&InstanceRow> {
+        let memory = self
+            .draft
+            .managed_omlx
+            .map_or(MemoryMode::Resident, |managed| managed.memory);
+        self.instance_report
+            .as_ref()
+            .map_or_else(Vec::new, |report| {
+                report
+                    .rows
+                    .iter()
+                    .filter(|row| row.memory == memory)
+                    .collect()
+            })
+    }
+
+    fn select_instances(&mut self) {
+        let mut candidate = self.draft.clone();
+        let managed = candidate.managed_omlx.as_mut().unwrap();
+        let rows: Vec<InstanceRow> = self.instance_rows().into_iter().cloned().collect();
+        let Some(report) = self.instance_report.as_ref().filter(|_| !rows.is_empty()) else {
+            // An unchanged count keeps an automatic count automatic.
+            let count = NonZeroU32::new(self.selected as u32 + 1).unwrap();
+            if count != managed.instances {
+                managed.instances = count;
+                managed.automatic = false;
+            }
+            self.accept_edit(candidate);
+            return;
+        };
+        if self.selected == 0 {
+            // Automatic runs the measured count until a probe measures the
+            // recommended one, so the switch asks first when they differ.
+            let changed = !managed.automatic;
+            managed.automatic = true;
+            managed.instances = NonZeroU32::new(report.measured).unwrap_or(NonZeroU32::MIN);
+            if !changed || report.measured == report.recommended {
+                self.accept_edit(candidate);
+            } else if let Err(error) = self.session.validate(&candidate) {
+                self.error = Some(error);
+            } else {
+                self.show(Mode::InstanceChange(Box::new(candidate)));
+            }
+            return;
+        }
+        let row = &rows[self.selected - 1];
+        if !row.available {
+            self.error = Some(format!("{} instances: {}.", row.count, row.detail));
+            return;
+        }
+        let measured = if row.memory == report.memory {
+            report.measured
+        } else {
+            self.memory_measured_counts(row.memory)
+                .first()
+                .copied()
+                .unwrap_or_default()
+        };
+        let count = NonZeroU32::new(row.count).unwrap_or(NonZeroU32::MIN);
+        let changed = managed.automatic || managed.instances != count;
+        managed.automatic = false;
+        managed.instances = count;
+        if !changed || row.count == measured {
+            self.accept_edit(candidate);
+        } else if let Err(error) = self.session.validate(&candidate) {
+            self.error = Some(error);
+        } else {
+            self.show(Mode::InstanceChange(Box::new(candidate)));
+        }
+    }
+
+    /// Apply and probe, apply, or go back to the counts.
+    fn confirm_instances(&mut self) {
+        let Mode::InstanceChange(candidate) = &self.mode else {
+            return;
+        };
+        let candidate = (**candidate).clone();
+        match self.selected {
+            choice @ (0 | 1) => {
+                self.draft = candidate;
+                self.show(Mode::Main);
+                self.start_save(choice == 0);
+            }
+            _ => self.show(Mode::Instances),
+        }
+    }
+
+    fn open_memory_picker(&mut self) {
+        let Some(memory) = &self.memory else {
+            return;
+        };
+        match &memory.fixed {
+            Some(reason) => {
+                let reason = reason.clone();
+                self.show(Mode::Note(MEMORY_TITLE, reason));
+            }
+            None => self.show(Mode::Memory),
+        }
+    }
+
+    /// `Resident: 58.4 GiB, 589,824 tokens measured` and `SSD-backed: …`.
+    fn memory_options(&self) -> Vec<String> {
+        let Some(memory) = &self.memory else {
+            return Vec::new();
+        };
+        let saved = self.original.managed_omlx.map(|managed| managed.memory);
+        memory
+            .options
+            .iter()
+            .map(|option| {
+                let name = match option.mode {
+                    MemoryMode::SsdPle => "SSD-backed",
+                    mode => mode.label(),
+                };
+                let suffix = if saved == Some(option.mode) {
+                    " (saved)"
+                } else {
+                    ""
+                };
+                format!("{name}{suffix}: {}", option.detail)
+            })
+            .collect()
+    }
+
+    fn saved_memory_choice(&self) -> usize {
+        let mode = self.draft.managed_omlx.map(|managed| managed.memory);
+        self.memory
+            .as_ref()
+            .and_then(|memory| {
+                memory
+                    .options
+                    .iter()
+                    .position(|option| Some(option.mode) == mode)
+            })
+            .unwrap_or(0)
+    }
+
+    fn memory_measured_counts(&self, mode: MemoryMode) -> Vec<u32> {
+        self.memory
+            .as_ref()
+            .and_then(|memory| memory.options.iter().find(|option| option.mode == mode))
+            .map_or_else(Vec::new, |option| option.measured_counts.clone())
+    }
+
+    /// A mode measured at the draft's count applies with the save, its
+    /// measured ceiling switched in without a probe; any other mode asks
+    /// to apply and probe, or apply at the fallback.
+    fn select_memory(&mut self) {
+        let Some(option) = self
+            .memory
+            .as_ref()
+            .and_then(|memory| memory.options.get(self.selected))
+            .cloned()
+        else {
+            return;
+        };
+        let mut candidate = self.draft.clone();
+        let Some(managed) = candidate.managed_omlx.as_mut() else {
+            return;
+        };
+        if managed.memory == option.mode {
+            self.back();
+            return;
+        }
+        managed.memory = option.mode;
+        let measured = if managed.automatic {
+            !option.measured_counts.is_empty()
+        } else {
+            option.measured_counts.contains(&managed.instances.get())
+        };
+        if measured {
+            if managed.automatic
+                && let Some(count) = option.measured_counts.first().copied()
+            {
+                managed.instances = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
+            }
+            self.accept_edit(candidate);
+        } else if let Err(error) = self.session.validate(&candidate) {
+            self.error = Some(error);
+        } else {
+            self.show(Mode::MemoryChange(Box::new(candidate)));
+        }
+    }
+
+    /// Apply and probe, apply, or go back to the modes.
+    fn confirm_memory(&mut self) {
+        let Mode::MemoryChange(candidate) = &self.mode else {
+            return;
+        };
+        let candidate = (**candidate).clone();
+        match self.selected {
+            choice @ (0 | 1) => {
+                self.draft = candidate;
+                self.show(Mode::Main);
+                self.start_save(choice == 0);
+            }
+            _ => self.show(Mode::Memory),
+        }
     }
 
     fn edit(&mut self, field: Field) {
@@ -921,7 +1455,10 @@ impl Modal {
     }
 
     fn main_options(&self) -> Vec<String> {
-        MAIN_ROWS.iter().map(|row| self.main_label(*row)).collect()
+        self.main_rows()
+            .into_iter()
+            .map(|row| self.main_label(row))
+            .collect()
     }
 
     fn main_label(&self, row: MainRow) -> String {
@@ -955,13 +1492,32 @@ impl Modal {
                     let limit = self
                         .max_instances
                         .map_or_else(|| "unknown".into(), |count| count.to_string());
-                    format!(
-                        "Separate model instances: {} (RAM limit {limit})",
-                        managed.instances
-                    )
+                    let instances = match &self.instance_report {
+                        Some(report) if managed.automatic => automatic_label(report),
+                        Some(report) => format!(
+                            "{} (saved; recommended {})",
+                            managed.instances, report.recommended
+                        ),
+                        None => format!("{} (RAM limit {limit})", managed.instances),
+                    };
+                    format!("Separate model instances: {instances}")
                 }
                 None => format!("Separate model instances: {unmanaged}"),
             },
+            MainRow::Memory => {
+                let memory = match (&self.memory, self.draft.managed_omlx) {
+                    (Some(MemoryChoices { fixed: Some(_), .. }), _) => {
+                        "SSD-backed embeddings (always on with llama.cpp)".to_owned()
+                    }
+                    (_, Some(managed)) => managed.memory.label().to_owned(),
+                    _ => String::new(),
+                };
+                format!("Model memory: {memory}")
+            }
+            MainRow::Probe => format!(
+                "Hardware probe: {} · Re-run",
+                self.hardware_probe.as_deref().unwrap_or("not measured")
+            ),
             MainRow::IdleUnload => match self.draft.managed_omlx {
                 Some(managed) if managed.idle_timeout_seconds == 0 => {
                     "Unload after idle: never".into()
@@ -1054,40 +1610,107 @@ impl Modal {
                 },
                 self.model_options(),
             ),
-            Mode::Instances => page(
-                INSTANCE_TITLE,
-                (1..=self.max_instances.unwrap_or_default())
-                    .map(|count| count.to_string())
+            Mode::Instances => page(INSTANCE_TITLE, self.instance_options()),
+            Mode::InstanceChange(candidate) => ListPage {
+                title: INSTANCE_TITLE.into(),
+                context: self
+                    .instance_report
+                    .as_ref()
+                    .map(|report| {
+                        let automatic = candidate
+                            .managed_omlx
+                            .is_some_and(|managed| managed.automatic);
+                        if automatic {
+                            format!(
+                                "Automatic runs {}, the measured count, until a probe \
+                                 measures the recommended {} ({}).",
+                                instance_count(report.measured),
+                                report.recommended,
+                                report.probe_duration
+                            )
+                        } else {
+                            format!(
+                                "Changing instances invalidates the capacity measurement. \
+                                 Quip uses {} until it is measured again ({}).",
+                                grouped(report.fallback_tokens),
+                                report.probe_duration
+                            )
+                        }
+                    })
+                    .into_iter()
                     .collect(),
-            ),
+                options: change_choices(),
+                note: None,
+            },
+            Mode::Memory => page(MEMORY_TITLE, self.memory_options()),
+            Mode::MemoryChange(candidate) => ListPage {
+                title: MEMORY_TITLE.into(),
+                context: self
+                    .memory
+                    .as_ref()
+                    .map(|memory| {
+                        let mode = candidate
+                            .managed_omlx
+                            .map_or(MemoryMode::Resident, |managed| managed.memory);
+                        format!(
+                            "{} has no measurement at this instance count. Quip uses {} \
+                             until it is measured ({}).",
+                            mode.label(),
+                            grouped(memory.fallback_tokens),
+                            memory.probe_duration
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+                options: change_choices(),
+                note: None,
+            },
             Mode::Agents(agent_page) => {
                 page(agent_page.title(), agent_page.options(self.draft.agents))
             }
             Mode::Appearance => {
-                let appearance = self.draft.appearance;
+                let appearance = &self.draft.appearance;
                 let collapse = appearance.collapse;
                 let preset = match appearance.preset() {
                     Some(TranscriptPreset::Compact) => "compact",
                     Some(TranscriptPreset::Full) => "full",
                     None => "custom",
                 };
-                let mut page = page(
-                    "Appearance",
-                    vec![
-                        checkbox(
+                let options = APPEARANCE_ROWS
+                    .iter()
+                    .map(|row| match row {
+                        AppearanceRow::ShowThinking => checkbox(
                             Setting::HideThinking.label(),
                             !self.shown.flag(Setting::HideThinking),
                         ),
-                        checkbox("Expand tool output", appearance.expand_tool_output),
-                        format!("Transcript: {preset}"),
-                        checkbox("Collapse reads and searches", collapse.reads),
-                        checkbox("Collapse shell commands", collapse.shell),
-                        checkbox("Collapse edits and writes", collapse.changes),
-                        checkbox("Collapse other tools", collapse.other),
-                        checkbox("Collapse agent mail", collapse.mail),
-                        "Back to settings".into(),
-                    ],
-                );
+                        AppearanceRow::ExpandTools => {
+                            checkbox("Expand tool output", appearance.expand_tool_output)
+                        }
+                        AppearanceRow::Preset => format!("Transcript: {preset}"),
+                        AppearanceRow::CollapseReads => {
+                            checkbox("Collapse reads and searches", collapse.reads)
+                        }
+                        AppearanceRow::CollapseShell => {
+                            checkbox("Collapse shell commands", collapse.shell)
+                        }
+                        AppearanceRow::CollapseChanges => {
+                            checkbox("Collapse edits and writes", collapse.changes)
+                        }
+                        AppearanceRow::CollapseOther => {
+                            checkbox("Collapse other tools", collapse.other)
+                        }
+                        AppearanceRow::CollapseMail => {
+                            checkbox("Collapse agent mail", collapse.mail)
+                        }
+                        AppearanceRow::Theme => self.theme_label(),
+                        // Key handling uses the upstream defaults until it
+                        // reads the keymap, which brings the file and its
+                        // issues here.
+                        AppearanceRow::Keybindings => "Keybindings: defaults".into(),
+                        AppearanceRow::Back => "Back to settings".into(),
+                    })
+                    .collect();
+                let mut page = page("Appearance", options);
                 page.note = self.preference_note();
                 page
             }
@@ -1115,7 +1738,7 @@ impl Modal {
             Mode::Models => self.models_page(),
             Mode::ModelLevel(model) => self.level_page(*model),
             Mode::Info(info_page) => self.info_page(*info_page),
-            Mode::Unavailable(..) | Mode::Edit(_) => return None,
+            Mode::Theme(_) | Mode::Unavailable(..) | Mode::Note(..) | Mode::Edit(_) => return None,
         })
     }
 
@@ -1199,6 +1822,9 @@ impl Modal {
                 Mode::Main
                 | Mode::Model
                 | Mode::Instances
+                | Mode::InstanceChange(_)
+                | Mode::Memory
+                | Mode::MemoryChange(_)
                 | Mode::Appearance
                 | Mode::Interface
                 | Mode::Agents(_)
@@ -1283,7 +1909,25 @@ impl Modal {
                     rows.push(Line::raw(""));
                     rows.push(footer);
                 }
+                Mode::Theme(menu) => {
+                    let room = usize::from(height)
+                        .saturating_sub(2 + error_height(self.error.as_deref(), width, muted));
+                    let (lines, hits) = menu.rows(width, room);
+                    let start = rows.len();
+                    self.hit_rows = hits
+                        .into_iter()
+                        .map(|(row, index)| (start + row, index))
+                        .collect();
+                    rows.extend(lines);
+                }
                 Mode::Unavailable(title, explanation) => {
+                    push_text(&mut rows, title, " ", width, accent);
+                    rows.push(Line::raw(""));
+                    push_text(&mut rows, explanation, " ", width, muted);
+                    rows.push(Line::raw(""));
+                    rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
+                }
+                Mode::Note(title, explanation) => {
                     push_text(&mut rows, title, " ", width, accent);
                     rows.push(Line::raw(""));
                     push_text(&mut rows, explanation, " ", width, muted);
@@ -1334,8 +1978,15 @@ impl Modal {
     /// would find the terminal's own write in the file and refuse it as
     /// another client's change.
     fn save(&mut self) {
+        self.start_save(false);
+    }
+
+    /// Save and apply the draft; with `probe`, then measure the context of
+    /// the daemon that applied it.
+    fn start_save(&mut self, probe: bool) {
         let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
+        let applies_saved = draft.is_none();
         let (sender, receiver) = oneshot::channel();
         let (control, progress) = SaveControl::new();
         self.result = Some(PendingSave {
@@ -1357,18 +2008,27 @@ impl Modal {
                             profile: None,
                             saved: None,
                             appearance: None,
+                            theme: None,
+                            reload: false,
                         });
                         return;
                     }
                 }
             }
-            let outcome = match session.save_with_progress(draft, control).await {
+            let saved = if probe {
+                session.save_and_probe(draft, control)
+            } else {
+                session.save_with_progress(draft, control)
+            };
+            let outcome = match saved.await {
                 Ok(applied) => Outcome {
                     message: applied.message,
                     close: applied.retry.is_none(),
                     profile: applied.profile,
                     saved: applied.retry,
                     appearance: None,
+                    theme: None,
+                    reload: applies_saved,
                 },
                 Err(message) => Outcome {
                     message,
@@ -1376,6 +2036,8 @@ impl Modal {
                     profile: None,
                     saved: None,
                     appearance: None,
+                    theme: None,
+                    reload: false,
                 },
             };
             let _ = sender.send(outcome);
@@ -1383,11 +2045,38 @@ impl Modal {
     }
 }
 
+/// Automatic with the count it runs now, the measured one, and the count a
+/// probe would measure when that differs: `Automatic (2)` or `Automatic (1
+/// until a probe; recommended 2)`.
+fn automatic_label(report: &InstanceReport) -> String {
+    if report.measured == report.recommended {
+        format!("Automatic ({})", report.measured)
+    } else {
+        format!(
+            "Automatic ({} until a probe; recommended {})",
+            report.measured, report.recommended
+        )
+    }
+}
+
+/// The choices of a change that invalidates the capacity measurement.
+fn change_choices() -> Vec<String> {
+    INSTANCE_CHANGE_CHOICES
+        .iter()
+        .map(|choice| (*choice).to_owned())
+        .collect()
+}
+
+/// `1 instance` or `2 instances`.
+fn instance_count(count: u32) -> String {
+    format!("{count} instance{}", if count == 1 { "" } else { "s" })
+}
+
 pub(super) fn input_hint(muted: Style) -> Line<'static> {
     hint(INPUT_HINT, muted)
 }
 
-fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static> {
+pub(super) fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     for (index, &(key, action)) in entries.iter().enumerate() {
         if index > 0 {
@@ -1399,7 +2088,13 @@ fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static>
     Line::from(spans)
 }
 
-fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16, style: Style) {
+pub(super) fn push_text(
+    rows: &mut Vec<Line<'static>>,
+    text: &str,
+    prefix: &str,
+    width: u16,
+    style: Style,
+) {
     let body_width = usize::from(width).saturating_sub(prefix.width() + 1).max(1);
     let text = safe_text(text);
     for line in text.lines() {
@@ -1506,15 +2201,15 @@ fn push_words(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u1
     }
 }
 
-const CHECKED: &str = "[✔]";
-const UNCHECKED: &str = "[ ]";
+pub(super) const CHECKED: &str = "[✔]";
+pub(super) const UNCHECKED: &str = "[ ]";
 
-fn checkbox(label: &str, checked: bool) -> String {
+pub(super) fn checkbox(label: &str, checked: bool) -> String {
     let marker = if checked { CHECKED } else { UNCHECKED };
     format!("{marker}  {label}")
 }
 
-fn push_choices(
+pub(super) fn push_choices(
     rows: &mut Vec<Line<'static>>,
     options: &[String],
     selected: usize,
@@ -1623,6 +2318,10 @@ impl super::App {
         match effect {
             Effect::Stay => {}
             Effect::Close => self.settings = None,
+            Effect::Probe => {
+                self.settings = None;
+                self.open_probe_plan(actions);
+            }
             Effect::Change { setting, previous } => self.change_preference(setting, previous),
             Effect::OpenLevels => {
                 let state = self.models.state();
@@ -1650,12 +2349,62 @@ impl super::App {
         modal.open_thinking(level);
         true
     }
+
+    /// Ctrl+S on a Claude or Codex model's effort in `/thinking`: opens
+    /// `/settings` on that model's own page of the thinking level per
+    /// model with `effort` selected, since `[thinking].default` does not
+    /// reach those models. Says whether it opened; when it did not, the
+    /// status says why.
+    pub(super) fn open_model_effort(&mut self, model: &str, effort: &str) -> bool {
+        self.open_settings();
+        if self.settings.is_none() {
+            return false;
+        }
+        self.models.modal = None;
+        let state = self.models.state();
+        if let Some(modal) = &mut self.settings {
+            modal.open_model_level(state, model, effort);
+        }
+        true
+    }
 }
 
 /// A modal over a fixture settings file, for other tests of the app.
 #[cfg(test)]
 pub(super) fn test_modal() -> Modal {
     tests::fixture(false).1
+}
+
+/// A modal whose save has finished, closing it, for other tests of the
+/// app.
+#[cfg(test)]
+pub(super) fn saved_modal() -> Modal {
+    let mut modal = test_modal();
+    let (sender, result) = oneshot::channel();
+    let (control, progress) = SaveControl::new();
+    let _ = sender.send(Outcome {
+        message: "Settings saved.".into(),
+        close: true,
+        profile: None,
+        saved: None,
+        appearance: None,
+        theme: None,
+        reload: false,
+    });
+    modal.result = Some(PendingSave {
+        result,
+        control,
+        progress,
+    });
+    modal
+}
+
+/// A managed oMLX modal with its hardware probe row focused.
+#[cfg(test)]
+pub(super) fn probe_row_modal() -> Modal {
+    let (_, mut modal) = tests::memory_modal(&[2], &[2]);
+    modal.selected = modal.main_index(MainRow::Probe);
+    modal
 }
 
 /// The fixture settings file as a source, for other tests of the app.
@@ -1668,20 +2417,28 @@ pub(super) fn test_source() -> Arc<dyn Source> {
 mod tests {
     use super::*;
     use crate::settings::{
-        Applied, Backend, BackendMode, Configured, ManagedOmlxDraft, SaveFuture,
+        Applied, Backend, BackendMode, Configured, InstanceRow, ManagedOmlxDraft, SaveFuture,
     };
     use quip_types::{ContextBudget, ContextClamp, ContextPolicyView};
     use std::sync::Mutex;
 
+    /// How long the CLI says a Mac probe takes.
+    const MAC_PROBE: &str = "about 8 minutes, usually under 20, at most 45";
+
     pub(super) struct Host {
         initial: Draft,
         max_instances: Option<u32>,
+        instance_report: Option<InstanceReport>,
+        memory: Option<MemoryChoices>,
+        hardware_probe: Option<String>,
         overview: Overview,
         session: Arc<HostSession>,
     }
 
     struct HostSession {
         saved: Mutex<Vec<Option<Draft>>>,
+        /// Saves that then started a context probe.
+        probed: Mutex<Vec<Option<Draft>>>,
         fail: bool,
     }
 
@@ -1700,7 +2457,11 @@ mod tests {
                     },
                 ],
                 max_instances: self.max_instances,
+                instance_report: self.instance_report.clone(),
+                memory: self.memory.clone(),
+                hardware_probe: self.hardware_probe.clone(),
                 session: self.session.clone(),
+                theme_paths: Vec::new(),
                 preferences: Default::default(),
                 overview: self.overview.clone(),
             })
@@ -1732,6 +2493,17 @@ mod tests {
                 })
             })
         }
+
+        fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, _: SaveControl) -> SaveFuture {
+            Box::pin(async move {
+                self.probed.lock().unwrap().push(draft);
+                Ok(Applied {
+                    message: "Shared settings applied. Measuring the context.".into(),
+                    profile: None,
+                    retry: None,
+                })
+            })
+        }
     }
 
     pub(super) fn fixture(fail: bool) -> (Host, Modal) {
@@ -1748,9 +2520,13 @@ mod tests {
                 ..Draft::default()
             },
             max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
             overview: Overview::default(),
             session: Arc::new(HostSession {
                 saved: Mutex::new(Vec::new()),
+                probed: Mutex::new(Vec::new()),
                 fail,
             }),
         };
@@ -1777,11 +2553,12 @@ mod tests {
     /// Moves to a row of the main page by what it is and presses Enter.
     fn select_row(modal: &mut Modal, row: MainRow) {
         assert!(matches!(modal.mode, Mode::Main));
-        select(modal, row.index());
+        let index = modal.main_index(row);
+        select(modal, index);
     }
 
     fn option(modal: &Modal, row: MainRow) -> String {
-        modal.main_options()[row.index()].clone()
+        modal.main_options()[modal.main_index(row)].clone()
     }
 
     fn screen(modal: &mut Modal, width: u16, height: u16) -> Vec<String> {
@@ -1839,7 +2616,9 @@ mod tests {
         host.initial.model_alias = Some("qwen4-abliterated".into());
         host.initial.managed_omlx = Some(ManagedOmlxDraft {
             instances: NonZeroU32::MIN,
+            automatic: true,
             idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
         });
         host.max_instances = Some(3);
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
@@ -1926,7 +2705,7 @@ mod tests {
         modal.draft.lightpanda = Some(true);
         select_row(&mut modal, MainRow::Lightpanda);
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, MainRow::Lightpanda.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Lightpanda));
         assert_eq!(modal.draft.lightpanda, Some(false));
         assert_eq!(
             option(&modal, MainRow::Lightpanda),
@@ -1986,7 +2765,7 @@ mod tests {
         modal.key(key(KeyCode::Char(' ')));
         assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::Hold);
         modal.key(key(KeyCode::Esc));
-        assert_eq!(modal.selected, MainRow::Agents.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Agents));
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
         assert!(host.session.saved.lock().unwrap().is_empty());
     }
@@ -2030,7 +2809,7 @@ mod tests {
             "[✔]  Automatic Quip updates"
         );
 
-        let auto_update = MainRow::AutoUpdate.index();
+        let auto_update = modal.main_index(MainRow::AutoUpdate);
         modal.rows(40, 18, Style::default(), Style::default());
         let &(row, _) = modal
             .hit_rows
@@ -2041,6 +2820,48 @@ mod tests {
         assert_eq!(modal.selected, auto_update);
         assert!(!modal.draft.auto_update);
         assert!(modal.original.auto_update);
+    }
+
+    #[test]
+    fn appearance_lists_its_rows_with_the_theme_and_the_default_keybindings_by_name() {
+        let (_, mut modal) = fixture(false);
+        modal.open_appearance();
+        let shown = |modal: &mut Modal| -> Vec<String> {
+            modal
+                .rows(100, 32, Style::default(), Style::default())
+                .0
+                .iter()
+                .map(|line| line.to_string().trim_end().to_owned())
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        let rows = shown(&mut modal);
+        let theme = rows
+            .iter()
+            .position(|row| row.starts_with("   Theme"))
+            .unwrap_or_else(|| panic!("{rows:?}"));
+        assert_eq!(
+            rows[theme..theme + 3],
+            [
+                "   Theme         system",
+                "   Keybindings   defaults",
+                "   Back to settings",
+            ],
+            "{rows:?}"
+        );
+        // The keybinding row is read only.
+        select(&mut modal, AppearanceRow::Keybindings.index());
+        assert!(matches!(modal.mode, Mode::Appearance));
+        assert_eq!(modal.selected, AppearanceRow::Keybindings.index());
+        // The Theme row opens the submenu, which returns to the Theme row.
+        select(&mut modal, AppearanceRow::Theme.index());
+        assert!(matches!(modal.mode, Mode::Theme(_)));
+        modal.key(key(KeyCode::Esc));
+        assert!(matches!(modal.mode, Mode::Appearance));
+        assert_eq!(modal.selected, AppearanceRow::Theme.index());
+        select(&mut modal, AppearanceRow::Back.index());
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(modal.selected, modal.main_index(MainRow::Appearance));
     }
 
     #[test]
@@ -2157,7 +2978,7 @@ mod tests {
             modal.key(key(KeyCode::Char(' ')));
             assert!(switch(modal.draft.appearance.collapse), "row {index}");
         }
-        select(&mut modal, 8);
+        select(&mut modal, AppearanceRow::Back.index());
         assert!(matches!(modal.mode, Mode::Main));
     }
 
@@ -2211,6 +3032,8 @@ mod tests {
                     profile: None,
                     saved: None,
                     appearance: None,
+                    theme: None,
+                    reload: false,
                 })
                 .is_ok()
         );
@@ -2397,6 +3220,285 @@ mod tests {
         }
     }
 
+    /// A modal over a managed Mac profile with automatic instances and a
+    /// measurement of one instance that recommends two of three.
+    fn measured_modal() -> (Host, Modal) {
+        let (mut host, _) = fixture(false);
+        host.initial.model_alias = Some("qwen4-abliterated".into());
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::new(2).unwrap(),
+            automatic: true,
+            idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
+        });
+        host.max_instances = Some(3);
+        let row = |count, detail: &str, available| InstanceRow {
+            count,
+            detail: detail.into(),
+            available,
+            memory: MemoryMode::Resident,
+        };
+        host.instance_report = Some(InstanceReport {
+            recommended: 2,
+            measured: 2,
+            rows: vec![
+                row(1, "1,048,576 predicted", true),
+                row(2, "1,048,576 measured", true),
+                row(
+                    3,
+                    "unavailable, 3 resident copies need 175.5 GiB of the 172.8 GiB budget",
+                    false,
+                ),
+            ],
+            fallback_tokens: 262_144,
+            probe_duration: MAC_PROBE.into(),
+            memory: MemoryMode::Resident,
+        });
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        (host, modal)
+    }
+
+    fn text(modal: &mut Modal) -> Vec<String> {
+        let (rows, _) = modal.rows(200, 40, Style::default(), Style::default());
+        rows.into_iter().map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn the_instance_editor_lists_the_measurement_and_refuses_unavailable_counts() {
+        let (host, mut modal) = measured_modal();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: Automatic (2)"
+        );
+        select(&mut modal, 1);
+        assert!(matches!(modal.mode, Mode::Instances));
+        assert_eq!(modal.selected, 0);
+        let text = text(&mut modal);
+        let rows: Vec<&str> = text.iter().map(|row| row.trim_end()).collect();
+        assert!(rows.contains(&" ▸ Automatic (2)"), "{rows:?}");
+        assert!(rows.contains(&"   1   1,048,576 predicted"), "{rows:?}");
+        assert!(rows.contains(&"   2   1,048,576 measured"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("   3   unavailable, 3 resident")),
+            "{rows:?}"
+        );
+
+        // An unavailable count is refused with its reason.
+        select(&mut modal, 3);
+        assert!(matches!(modal.mode, Mode::Instances));
+        assert_eq!(
+            modal.error.as_deref(),
+            Some(
+                "3 instances: unavailable, 3 resident copies need 175.5 GiB of the 172.8 GiB \
+                 budget."
+            )
+        );
+        // The measured count applies without a new measurement.
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Main));
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (2, false));
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: 2 (saved; recommended 2)"
+        );
+        // Automatic again removes the saved count.
+        select(&mut modal, 1);
+        assert_eq!(modal.selected, 2);
+        select(&mut modal, 0);
+        assert!(modal.draft.managed_omlx.unwrap().automatic);
+        assert!(modal.draft == host.initial);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_count_asks_to_apply_and_probe_or_apply() {
+        for choice in INSTANCE_CHANGE_CHOICES {
+            let (host, mut modal) = measured_modal();
+            select(&mut modal, 1);
+            select(&mut modal, 1);
+            assert!(matches!(modal.mode, Mode::InstanceChange(_)));
+            // Nothing changes until a choice is made.
+            assert!(modal.draft == host.initial);
+            let text = text(&mut modal).join("\n");
+            assert!(
+                text.contains(
+                    "Changing instances invalidates the capacity measurement. Quip uses 262,144 \
+                     until it is measured again (about 8 minutes, usually under 20, at most \
+                     45)."
+                ),
+                "{text}"
+            );
+            for option in INSTANCE_CHANGE_CHOICES {
+                assert!(text.contains(option), "{text}");
+            }
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Instances));
+                assert!(modal.draft == host.initial);
+                assert!(!modal.pending());
+                continue;
+            }
+            assert!(modal.pending());
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(outcome.close);
+            let managed = modal.draft.managed_omlx.unwrap();
+            assert_eq!((managed.instances.get(), managed.automatic), (1, false));
+            let (saved, probed) = (
+                host.session.saved.lock().unwrap().clone(),
+                host.session.probed.lock().unwrap().clone(),
+            );
+            let expected = vec![Some(modal.draft.clone())];
+            if choice == "Apply and probe" {
+                assert!(saved.is_empty());
+                assert!(probed == expected);
+                assert!(outcome.message.contains("Measuring the context"));
+            } else {
+                assert!(saved == expected);
+                assert!(probed.is_empty());
+            }
+        }
+    }
+
+    /// After a measurement under the historical pin of one, automatic runs
+    /// the measured count, not the recommended one, until a probe measures
+    /// that: the label says both, and switching to it from the pin asks to
+    /// apply and probe.
+    #[tokio::test]
+    async fn automatic_shows_the_measured_count_until_a_probe_measures_the_recommended_one() {
+        let (mut host, _) = measured_modal();
+        let report = host.instance_report.as_mut().unwrap();
+        report.measured = 1;
+        report.rows[0].detail = "1,048,576 measured".into();
+        report.rows[1].detail = "1,048,576 predicted".into();
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+
+        // An automatic draft holds the count it runs now.
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::MIN,
+            automatic: true,
+            idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
+        });
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: Automatic (1 until a probe; recommended 2)"
+        );
+
+        // The historical pin of one.
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::MIN,
+            automatic: false,
+            idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
+        });
+        for choice in INSTANCE_CHANGE_CHOICES {
+            host.session.saved.lock().unwrap().clear();
+            host.session.probed.lock().unwrap().clear();
+            let mut modal = Modal::open(&host, &paths, None).unwrap();
+            assert_eq!(
+                modal.main_options()[1],
+                "Separate model instances: 1 (saved; recommended 2)"
+            );
+            select(&mut modal, 1);
+            assert_eq!(
+                modal.instance_options()[0],
+                "Automatic (1 until a probe; recommended 2)"
+            );
+            select(&mut modal, 0);
+            assert!(matches!(modal.mode, Mode::InstanceChange(_)));
+            assert!(modal.draft == host.initial);
+            let text = text(&mut modal).join("\n");
+            assert!(
+                text.contains(
+                    "Automatic runs 1 instance, the measured count, until a probe measures the \
+                     recommended 2 (about 8 minutes, usually under 20, at most 45)."
+                ),
+                "{text}"
+            );
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Instances));
+                assert!(modal.draft == host.initial);
+                continue;
+            }
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(outcome.close);
+            let managed = modal.draft.managed_omlx.unwrap();
+            assert_eq!((managed.instances.get(), managed.automatic), (1, true));
+            let (saved, probed) = (
+                host.session.saved.lock().unwrap().len(),
+                host.session.probed.lock().unwrap().len(),
+            );
+            if choice == "Apply and probe" {
+                assert_eq!((saved, probed), (0, 1));
+            } else {
+                assert_eq!((saved, probed), (1, 0));
+            }
+        }
+
+        // With the recommended count measured, automatic needs no probe.
+        host.instance_report.as_mut().unwrap().measured = 2;
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        select(&mut modal, 1);
+        select(&mut modal, 0);
+        assert!(matches!(modal.mode, Mode::Main));
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (2, true));
+    }
+
+    #[test]
+    fn without_a_measurement_the_editor_keeps_the_ram_limit_counts() {
+        let (mut host, _) = measured_modal();
+        host.instance_report = None;
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: 2 (RAM limit 3)"
+        );
+        select(&mut modal, 1);
+        assert_eq!(modal.instance_options(), ["1", "2", "3"]);
+        assert_eq!(modal.selected, 1);
+        // The unchanged count keeps automatic, and another count saves it.
+        select(&mut modal, 1);
+        assert!(modal.draft == host.initial);
+        select(&mut modal, 1);
+        select(&mut modal, 2);
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (3, false));
+        assert!(matches!(modal.mode, Mode::Main));
+    }
+
     /// A save that wrote only its live part, such as the agent permissions
     /// while a busy daemon defers a model change, keeps the modal open on
     /// its message and the draft, and no longer counts that part as unsaved.
@@ -2444,7 +3546,7 @@ mod tests {
         .unwrap();
 
         assert!(!outcome.close);
-        assert_eq!(outcome.appearance, Some(modal.draft.appearance));
+        assert_eq!(outcome.appearance, Some(modal.draft.appearance.clone()));
         assert_eq!(modal.error.as_deref(), Some(outcome.message.as_str()));
         assert_eq!(modal.original.agents, modal.draft.agents);
         assert_eq!(modal.original.appearance, modal.draft.appearance);
@@ -2477,6 +3579,9 @@ mod tests {
             assert!(!modal.pending());
             assert_eq!(outcome.close, !fail);
             assert!(outcome.profile.is_none());
+            // Only "Apply saved settings / reload resources", which saves no
+            // draft, reloads.
+            assert!(!outcome.reload);
             assert!(outcome.message.starts_with(if fail {
                 "Settings changed"
             } else {
@@ -2490,6 +3595,234 @@ mod tests {
             assert_eq!(saved.len(), 1);
             assert!(saved[0].as_ref() == Some(&modal.draft));
         }
+    }
+
+    #[tokio::test]
+    async fn applying_the_saved_settings_sends_no_draft_and_asks_for_a_reload() {
+        for fail in [false, true] {
+            let (host, mut modal) = fixture(fail);
+            assert_eq!(
+                option(&modal, MainRow::Save),
+                "Apply saved settings / reload resources"
+            );
+            select_row(&mut modal, MainRow::Save);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // A refused apply keeps the panel open and reloads nothing.
+            assert_eq!(outcome.close, !fail);
+            assert_eq!(outcome.reload, !fail);
+            let saved = host.session.saved.lock().unwrap();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].is_none());
+        }
+    }
+
+    /// A managed oMLX host whose Model memory row annotates both modes;
+    /// each mode is measured at the counts given.
+    pub(super) fn memory_modal(resident: &[u32], ssd: &[u32]) -> (Host, Modal) {
+        let (mut host, _) = measured_modal();
+        host.initial.managed_omlx.as_mut().unwrap().automatic = false;
+        host.memory = Some(MemoryChoices {
+            fixed: None,
+            options: vec![
+                crate::settings::MemoryOption {
+                    mode: MemoryMode::Resident,
+                    detail: "58.4 GiB, 589,824 tokens measured".into(),
+                    measured_counts: resident.to_vec(),
+                },
+                crate::settings::MemoryOption {
+                    mode: MemoryMode::SsdPle,
+                    detail: "36.9 GiB, 1,048,576 measured, ~10% slower".into(),
+                    measured_counts: ssd.to_vec(),
+                },
+            ],
+            fallback_tokens: 262_144,
+            probe_duration: MAC_PROBE.into(),
+        });
+        host.hardware_probe = Some("measured 2026-12-09, 589,824 tokens".into());
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        (host, modal)
+    }
+
+    /// The Model memory row lists both modes with what the report says of
+    /// each, in the select list every settings page uses; a mode measured
+    /// at the saved count applies with the save, its ceiling switched in by
+    /// the host without a probe.
+    #[tokio::test]
+    async fn the_model_memory_row_annotates_each_mode_and_applies_a_measured_one() {
+        let (host, mut modal) = memory_modal(&[2], &[2]);
+        let main = modal.main_options();
+        assert_eq!(
+            main[1],
+            "Separate model instances: 2 (saved; recommended 2)"
+        );
+        assert_eq!(main[2], "Model memory: Resident");
+        assert_eq!(
+            main[3],
+            "Hardware probe: measured 2026-12-09, 589,824 tokens · Re-run"
+        );
+        assert_eq!(main[4], "Unload after idle: 900 seconds");
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Memory));
+        let rows = text(&mut modal);
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+        assert!(rows.contains(&" Model memory"), "{rows:?}");
+        assert!(
+            rows.contains(&" ▸ Resident (saved)   58.4 GiB, 589,824 tokens measured"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&"   SSD-backed         36.9 GiB, 1,048,576 measured, ~10% slower"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&" ↑↓ navigate  enter select  escape/ctrl+c cancel"),
+            "{rows:?}"
+        );
+        select(&mut modal, 1);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(
+            modal.main_options()[2],
+            "Model memory: SSD-backed embeddings"
+        );
+        assert_eq!(modal.draft.managed_omlx.unwrap().memory, MemoryMode::SsdPle);
+        // The instance editor is a view over the same configuration.
+        assert_eq!(modal.draft.managed_omlx.unwrap().instances.get(), 2);
+        modal.save();
+        let outcome = loop {
+            if let Some(outcome) = modal.take_outcome() {
+                break outcome;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(outcome.close);
+        let saved = host.session.saved.lock().unwrap();
+        assert_eq!(
+            saved[0].as_ref().unwrap().managed_omlx.unwrap().memory,
+            MemoryMode::SsdPle
+        );
+        assert!(host.session.probed.lock().unwrap().is_empty());
+    }
+
+    /// A mode with no measurement at the saved count asks, as the instance
+    /// editor does, to apply and probe, apply at the stated fallback, or
+    /// cancel.
+    #[tokio::test]
+    async fn an_unmeasured_memory_mode_asks_to_apply_and_probe() {
+        for choice in INSTANCE_CHANGE_CHOICES {
+            let (host, mut modal) = memory_modal(&[2], &[]);
+            select(&mut modal, 2);
+            select(&mut modal, 1);
+            assert!(matches!(modal.mode, Mode::MemoryChange(_)));
+            assert!(modal.draft == host.initial);
+            let shown = text(&mut modal).join("\n");
+            assert!(
+                shown.contains(
+                    "SSD-backed embeddings has no measurement at this instance count. Quip uses \
+                     262,144 until it is measured (about 8 minutes, usually under 20, at most \
+                     45)."
+                ),
+                "{shown}"
+            );
+            for option in INSTANCE_CHANGE_CHOICES {
+                assert!(shown.contains(option), "{shown}");
+            }
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Memory));
+                assert!(modal.draft == host.initial);
+                continue;
+            }
+            let outcome = loop {
+                if let Some(outcome) = modal.take_outcome() {
+                    break outcome;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert!(outcome.close);
+            let (probed, saved) = (
+                host.session.probed.lock().unwrap(),
+                host.session.saved.lock().unwrap(),
+            );
+            let sent = if choice == "Apply and probe" {
+                assert!(saved.is_empty());
+                &probed[0]
+            } else {
+                assert!(probed.is_empty());
+                &saved[0]
+            };
+            assert_eq!(
+                sent.as_ref().unwrap().managed_omlx.unwrap().memory,
+                MemoryMode::SsdPle
+            );
+        }
+    }
+
+    /// Managed llama.cpp always maps the embeddings from the GGUF file: the
+    /// row is read-only and says why.
+    #[test]
+    fn the_linux_memory_row_is_read_only() {
+        let (mut host, _) = memory_modal(&[], &[]);
+        host.initial.managed_omlx.as_mut().unwrap().memory = MemoryMode::SsdPle;
+        host.memory = Some(MemoryChoices {
+            fixed: Some(
+                "SSD-backed embeddings (always on with llama.cpp): llama.cpp maps the \
+                 embeddings from the GGUF file."
+                    .into(),
+            ),
+            options: Vec::new(),
+            fallback_tokens: 0,
+            probe_duration: "about 2 minutes".into(),
+        });
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[2],
+            "Model memory: SSD-backed embeddings (always on with llama.cpp)"
+        );
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Note(..)));
+        let shown = text(&mut modal).join("\n");
+        assert!(
+            shown.contains("llama.cpp maps the embeddings from the GGUF file."),
+            "{shown}"
+        );
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert!(modal.draft == host.initial);
+    }
+
+    /// The hardware probe row asks the app for the probe's plan, as `/probe`
+    /// opens it; it changes no setting. With unsaved changes it asks for
+    /// them to be saved or discarded first, since the probe measures the
+    /// saved settings and the plan closes the panel.
+    #[test]
+    fn the_hardware_probe_row_opens_the_plan_once_nothing_is_unsaved() {
+        let mut modal = super::probe_row_modal();
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Probe);
+        assert!(modal.draft == modal.original);
+
+        modal.draft.system_prompt = "unsaved".into();
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert_eq!(
+            modal.error.as_deref(),
+            Some("Save or discard the changes first: the probe measures the saved settings.")
+        );
+        assert_eq!(modal.draft.system_prompt, "unsaved");
     }
 
     /// A daemon on a 32,768-token window with a configured 65,536-token
@@ -2674,7 +4007,7 @@ mod tests {
 
         modal.key(key(KeyCode::Esc));
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, MainRow::Context.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Context));
         assert_eq!(
             option(&modal, MainRow::Context),
             "Context policy: compaction off"
@@ -2743,7 +4076,7 @@ mod tests {
         assert_eq!(modal.selected, 4);
         select(&mut modal, 3);
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, MainRow::Thinking.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Thinking));
         assert_eq!(modal.draft.thinking_default, Some(ThinkingLevel::Xhigh));
         assert_eq!(option(&modal, MainRow::Thinking), "Default thinking: xhigh");
 
@@ -2913,7 +4246,7 @@ mod tests {
         );
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, MainRow::Backend.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Backend));
 
         select_row(&mut modal, MainRow::McpServers);
         let text = screen(&mut modal, 100, 40);
@@ -2928,7 +4261,7 @@ mod tests {
         );
         // Enter on any row returns, since nothing here changes.
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
-        assert_eq!(modal.selected, MainRow::McpServers.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::McpServers));
 
         select_row(&mut modal, MainRow::Extensions);
         let text = screen(&mut modal, 100, 40);
@@ -2947,7 +4280,7 @@ mod tests {
             " Change extensions in [extensions] (quip settings edit)."
         );
         modal.key(key(KeyCode::Esc));
-        assert_eq!(modal.selected, MainRow::Extensions.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Extensions));
         assert!(modal.draft == host.initial);
     }
 
@@ -2970,7 +4303,7 @@ mod tests {
     #[test]
     fn the_rows_that_save_at_once_open_their_pages() {
         let (host, mut modal) = fixture(false);
-        for _ in 0..MainRow::ModelThinking.index() {
+        for _ in 0..modal.main_index(MainRow::ModelThinking) {
             modal.key(key(KeyCode::Down));
         }
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::OpenLevels);

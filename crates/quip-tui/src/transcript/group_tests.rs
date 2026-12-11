@@ -21,6 +21,7 @@ fn call(call_id: &str, name: &str, arguments: serde_json::Value) -> ContentBlock
         call_id: call_id.into(),
         name: name.into(),
         arguments,
+        item: None,
     }
 }
 
@@ -33,7 +34,10 @@ fn read(call_id: &str, path: &str) -> ContentBlock {
 }
 
 fn thinking(text: &str) -> ContentBlock {
-    ContentBlock::Thinking { text: text.into() }
+    ContentBlock::Thinking {
+        text: text.into(),
+        seal: None,
+    }
 }
 
 fn said(text: &str) -> ContentBlock {
@@ -537,6 +541,8 @@ fn the_failure_line_is_the_last_output_line_or_left_out() {
                 },
                 preview: output[..head].into(),
                 kind: TextBlobKind::Text,
+                item: None,
+                seal: None,
             },
             resource("Full captured raw output"),
         ],
@@ -573,6 +579,8 @@ fn the_failure_line_is_the_last_output_line_or_left_out() {
             },
             preview: output[..head].into(),
             kind: TextBlobKind::Text,
+            item: None,
+            seal: None,
         }],
     );
     for (id, lines) in [
@@ -1689,7 +1697,7 @@ fn incremental_rows_equal_rows_drawn_from_scratch() {
             incremental.rows(width);
             incremental.set_visibility(!appearance.hide_thinking, false);
             let check = |incremental: &mut Transcript, step: &str| {
-                let mut fresh = chat.transcript(appearance);
+                let mut fresh = chat.transcript(appearance.clone());
                 fresh.overrides.clone_from(&incremental.overrides);
                 let rows = incremental.rows(width).to_vec();
                 assert_eq!(rows, fresh.rows(width), "{appearance:?} at {width} {step}");

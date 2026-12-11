@@ -1,4 +1,6 @@
-use super::super::super::tests::{attached, chat_model_update, key, model_state, sent_change};
+use super::super::super::tests::{
+    attached, chat_model_update, claude_state, key, model_state, on_claude, sent_change,
+};
 use super::super::{MainRow, Modal, Mode};
 use super::*;
 use crate::settings::{
@@ -74,9 +76,13 @@ impl Source for Host {
             draft,
             models: Vec::new(),
             max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
             session: self.session.clone(),
             preferences: self.preferences.clone(),
             overview: Default::default(),
+            theme_paths: Vec::new(),
         })
     }
 
@@ -202,7 +208,8 @@ fn choose(app: &mut App, index: usize, actions: &mpsc::Sender<Action>) {
 /// Opens a page of the main page, from the main page.
 fn open(app: &mut App, row: MainRow, actions: &mpsc::Sender<Action>) {
     assert!(matches!(modal(app).mode, Mode::Main));
-    choose(app, row.index(), actions);
+    let index = modal(app).main_index(row);
+    choose(app, index, actions);
 }
 
 /// Changes `setting` on the Terminal interface page, which is open.
@@ -276,7 +283,10 @@ async fn the_terminal_interface_page_lists_its_rows() {
     // The way back has neither a description nor the change hint.
     choose(&mut app, Setting::INTERFACE.len(), &actions);
     assert!(matches!(modal(&app).mode, Mode::Main));
-    assert_eq!(modal(&app).selected, MainRow::Interface.index());
+    assert_eq!(
+        modal(&app).selected,
+        modal(&app).main_index(MainRow::Interface)
+    );
 }
 
 /// The rows show the saved values, Show thinking what the transcript shows,
@@ -301,11 +311,11 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
     app.command("/settings", &actions);
     let main = modal(&app).main_options();
     assert_eq!(
-        main[MainRow::Context.index()],
+        main[modal(&app).main_index(MainRow::Context)],
         "Context policy: compaction off"
     );
     assert_eq!(
-        main[MainRow::ModelThinking.index()],
+        main[modal(&app).main_index(MainRow::ModelThinking)],
         "Thinking per model: 2 configured"
     );
     open(&mut app, MainRow::Interface, &actions);
@@ -535,7 +545,7 @@ async fn automatic_compaction_changes_the_footer_at_once() {
     press(&mut app, KeyCode::Char(' '), &actions);
     assert!(!app.effective_profile().unwrap().automatic_compaction);
     assert_eq!(
-        modal(&app).main_options()[MainRow::Context.index()],
+        modal(&app).main_options()[modal(&app).main_index(MainRow::Context)],
         "Context policy: compaction off"
     );
     finish_writes(&mut app, &actions).await;
@@ -719,9 +729,12 @@ async fn the_level_pages_save_a_level_per_model_and_return() {
     // Escape on the first page returns to the main page on its row.
     press(&mut app, KeyCode::Esc, &actions);
     assert!(matches!(modal(&app).mode, Mode::Main));
-    assert_eq!(modal(&app).selected, MainRow::ModelThinking.index());
     assert_eq!(
-        modal(&app).main_options()[MainRow::ModelThinking.index()],
+        modal(&app).selected,
+        modal(&app).main_index(MainRow::ModelThinking)
+    );
+    assert_eq!(
+        modal(&app).main_options()[modal(&app).main_index(MainRow::ModelThinking)],
         "Thinking per model: none"
     );
     assert!(modal(&app).original == modal(&app).draft);
@@ -785,6 +798,62 @@ async fn a_level_for_the_chats_model_applies_to_the_chat() {
             .any(|action| matches!(action, Action::SetChatModels(_)))
     );
     assert_eq!(modal(&app).shown.levels.len(), 1);
+}
+
+/// A Claude model is listed by its row label and provider and offers its
+/// efforts, saved under its full ID. An effort for the chat's model applies
+/// to the chat as `ChatModelChange::Effort` without a status, and clearing
+/// it gives the chat the model's default effort.
+#[tokio::test]
+async fn a_claude_models_page_offers_its_efforts_and_applies_them_as_effort() {
+    let (mut app, host, _) = with_host(Saved::default(), false, Vec::new());
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::ModelThinking, &actions);
+    assert_eq!(options(&app)[0], "claude-opus-5-5 [Claude]: default");
+    choose(&mut app, 0, &actions);
+    assert_eq!(
+        screen(&mut app, 100)[1],
+        " Thinking level for claude-opus-5-5 [Claude]"
+    );
+    assert_eq!(options(&app), ["low", "medium", "high", "xhigh", "max"]);
+    app.status = "before".into();
+    choose(&mut app, 4, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Effort(Some("max".into()))
+    );
+    assert_eq!(app.status, "before");
+    state.preferences.effort = Some("max".into());
+    state.display.thinking = "max".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Effort(Some("max".into()))),
+    );
+    assert_eq!(app.status, "before");
+    assert!(app.settings.is_some());
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [(
+            "thinking.models.\"claude/claude-opus-5-5\"".to_owned(),
+            None,
+            Some("max".to_owned())
+        )]
+    );
+    while messages.try_recv().is_ok() {}
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(options(&app)[4], "max (current)");
+    assert_eq!(options(&app)[5], "Use the model's default (medium)");
+    choose(&mut app, 5, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Effort(Some("medium".into()))
+    );
 }
 
 /// A refused level for the chat's model returns the chat to the level it
@@ -860,6 +929,58 @@ async fn a_refused_level_returns_the_chat_to_its_level() {
     chat_model_update(&mut app, &state, None);
     finish_writes(&mut app, &actions).await;
     assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(messages.try_recv().is_err());
+}
+
+/// A refused effort for the chat's Claude model returns the chat to the
+/// effort it had, quietly: the refusal stays in the status through the
+/// receipts of both the effort and its return.
+#[tokio::test]
+async fn a_refused_effort_returns_the_chat_to_its_effort() {
+    let refusals = vec![PreferenceRefusal::Changed];
+    let (mut app, _, release) = with_host(Saved::default(), true, refusals);
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::ModelThinking, &actions);
+    choose(&mut app, 0, &actions);
+    choose(&mut app, 4, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Effort(Some("max".into()))
+    );
+
+    // The refusal comes before the chat change's receipt, which the
+    // chat's return waits for.
+    release.send(true).unwrap();
+    for _ in 0..200 {
+        app.poll_settings(&actions);
+        if app.preference_writes.queue.running.is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(messages.try_recv().is_err());
+    assert!(app.preference_writes.saving());
+    state.preferences.effort = Some("max".into());
+    state.display.thinking = "max".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Effort(Some("max".into()))),
+    );
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(app.poll_settings(&actions));
+    assert_eq!(sent_change(&mut messages), ChatModelChange::Effort(None));
+    assert!(!app.preference_writes.saving());
+    state.preferences.effort = None;
+    state.display.thinking = "medium".into();
+    chat_model_update(&mut app, &state, Some(ChatModelChange::Effort(None)));
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(app.settings.is_some());
     assert!(messages.try_recv().is_err());
 }
 
@@ -1101,7 +1222,8 @@ async fn the_preset_saves_thinking_at_once_and_the_switches_with_the_draft() {
     // The save carries the switches with the thinking choice the terminal
     // shows, which the host leaves out.
     press(&mut app, KeyCode::Esc, &actions);
-    choose(&mut app, MainRow::Save.index(), &actions);
+    let index = modal(&app).main_index(MainRow::Save);
+    choose(&mut app, index, &actions);
     for _ in 0..200 {
         if app.settings.is_none() {
             break;
@@ -1132,7 +1254,8 @@ async fn a_draft_save_waits_for_the_writes_not_finished() {
         choose(&mut app, 1, &actions);
         app.settings.as_mut().unwrap().draft.context.reserve_tokens = Some(4096);
         press(&mut app, KeyCode::Esc, &actions);
-        choose(&mut app, MainRow::Save.index(), &actions);
+        let index = modal(&app).main_index(MainRow::Save);
+        choose(&mut app, index, &actions);
         assert!(modal(&app).pending());
         for _ in 0..20 {
             app.poll_settings(&actions);

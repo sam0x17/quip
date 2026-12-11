@@ -1,0 +1,937 @@
+use super::*;
+use clap::Parser;
+use quip_runtime::{
+    ExecutionSettings,
+    capacity::{CapacityProfile, CapacityReceipt},
+    settings::{ManagedLlamaSettings, ManagedOmlxSettings},
+};
+use quip_types::{CapacityProgress, EngineBackend};
+use std::{
+    collections::VecDeque,
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Parser)]
+struct Cli {
+    #[command(flatten)]
+    probe: ProbeArgs,
+}
+
+fn parse(args: &[&str]) -> std::result::Result<ProbeArgs, clap::Error> {
+    Cli::try_parse_from(std::iter::once("probe").chain(args.iter().copied())).map(|cli| cli.probe)
+}
+
+#[test]
+fn flags_parse_and_conflicting_ones_are_refused() {
+    let args = parse(&["--dry-run", "--when-idle", "--wait", "90s", "--json"]).unwrap();
+    assert!(args.dry_run && args.when_idle && args.json);
+    assert_eq!(args.wait, Some(90));
+    assert_eq!(parse(&["--wait", "10m"]).unwrap().wait, Some(600));
+    assert_eq!(parse(&["--wait", "1h"]).unwrap().wait, Some(3600));
+    assert_eq!(parse(&["--wait", "45"]).unwrap().wait, Some(45));
+    assert_eq!(
+        parse(&["--apply", "run-1", "--at-request-boundary"])
+            .unwrap()
+            .apply
+            .as_deref(),
+        Some("run-1")
+    );
+    for ok in [
+        &["--context-only", "--include-offload", "--resume"][..],
+        &["--instances-only", "--yes"],
+        &["--status", "--json"],
+        &["--cancel", "--json"],
+        &["--unpin", "--yes", "--json"],
+        &["--unpin", "--yes", "--wait", "90s"],
+        &["--plan", "--json"],
+        &["--allow-partial-offload", "--dry-run", "--context-only"],
+    ] {
+        assert!(parse(ok).is_ok(), "{ok:?}");
+    }
+    for refused in [
+        &["--context-only", "--instances-only"][..],
+        &["--plan", "--dry-run"],
+        &["--plan", "--context-only"],
+        &["--apply", "r", "--dry-run"],
+        &["--apply", "r", "--context-only"],
+        &["--when-idle", "--at-turn-boundary"],
+        &["--when-idle", "--at-request-boundary"],
+        &["--at-turn-boundary", "--at-request-boundary"],
+        &["--cancel", "--dry-run"],
+        &["--cancel", "--status"],
+        &["--status", "--apply", "r"],
+        &["--unpin", "--dry-run"],
+        &["--unpin", "--when-idle"],
+        &["--instances-only", "--resume"],
+        &["--wait", "2h"],
+        &["--wait", "0"],
+        &["--wait", "5d"],
+        &["--wait", "ten"],
+        &["--allow-partial-offload", "--plan"],
+        &["--allow-partial-offload", "--include-offload"],
+        &["--allow-partial-offload", "--apply", "r"],
+        &["--allow-partial-offload", "--instances-only"],
+        &["--allow-partial-offload", "--cancel"],
+        &["--allow-partial-offload", "--unpin"],
+    ] {
+        assert!(parse(refused).is_err(), "{refused:?} was accepted");
+    }
+}
+
+#[test]
+fn the_request_follows_the_flags() {
+    let CapacityCommand::Start(request) = start_command(&parse(&[]).unwrap()) else {
+        panic!("a start");
+    };
+    assert_eq!(request, CapacityProbeRequest::default());
+    let CapacityCommand::Start(request) = start_command(
+        &parse(&[
+            "--context-only",
+            "--dry-run",
+            "--include-offload",
+            "--when-idle",
+            "--wait",
+            "2m",
+        ])
+        .unwrap(),
+    ) else {
+        panic!("a start");
+    };
+    assert_eq!(
+        request,
+        CapacityProbeRequest {
+            scope: CapacityScope::ContextOnly,
+            start: CapacityStart::Idle,
+            dry_run: true,
+            wait_seconds: Some(120),
+            include_offload: true,
+            trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
+        }
+    );
+    let CapacityCommand::Start(request) =
+        start_command(&parse(&["--allow-partial-offload"]).unwrap())
+    else {
+        panic!("a start");
+    };
+    assert!(request.allow_partial_offload);
+    assert_eq!(
+        start_command(&parse(&["--apply", "r7", "--at-request-boundary"]).unwrap()),
+        CapacityCommand::Apply(CapacityApplyRequest {
+            run_id: "r7".into(),
+            start: CapacityStart::RequestBoundary,
+            wait_seconds: None,
+        })
+    );
+}
+
+/// With the engine stopped by `quip engine stop`, a probe says it runs its
+/// own engines, and installing a candidate says it runs none.
+#[test]
+fn an_inhibited_engine_is_explained_for_what_the_run_does() {
+    assert!(inhibited_line(&parse(&[]).unwrap()).contains("The probe runs its own engines"));
+    let apply = inhibited_line(&parse(&["--apply", "r7"]).unwrap());
+    assert!(apply.contains("Installing the candidate starts no engine"));
+    assert!(!apply.contains("runs its own engines"));
+}
+
+#[test]
+fn exit_codes_follow_how_the_run_ended() {
+    assert_eq!(exit_code(CapacityPhase::Applied), 0);
+    assert_eq!(exit_code(CapacityPhase::Proposed), 0);
+    assert_eq!(exit_code(CapacityPhase::Deferred), 3);
+    assert_eq!(exit_code(CapacityPhase::Cancelled), 4);
+    assert_eq!(exit_code(CapacityPhase::Failed), 1);
+    assert_eq!(exit_code(CapacityPhase::Interrupted), 1);
+    assert_eq!(exit_code(CapacityPhase::Unknown), 1);
+}
+
+/// Replies in order and records what was asked.
+struct Daemon {
+    replies: VecDeque<std::result::Result<CapacityStatus, Refused>>,
+    sent: Arc<Mutex<Vec<CapacityCommand>>>,
+}
+
+impl CapacityClient for Daemon {
+    async fn request(&mut self, command: CapacityCommand) -> Result<CapacityStatus> {
+        self.sent.lock().unwrap().push(command);
+        self.replies
+            .pop_front()
+            .expect("a scripted reply")
+            .map_err(Into::into)
+    }
+}
+
+/// Ctrl-C pressed this many times as soon as the follower listens.
+struct Presses(u32);
+
+impl Interrupts for Presses {
+    async fn next(&mut self) {
+        if self.0 == 0 {
+            std::future::pending::<()>().await;
+        }
+        self.0 -= 1;
+    }
+}
+
+/// Time that passes only as the follower sleeps.
+#[derive(Clone, Default)]
+struct FakeClock(Arc<Mutex<Duration>>);
+
+impl Clock for FakeClock {
+    fn now(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+
+    async fn sleep(&mut self, duration: Duration) {
+        *self.0.lock().unwrap() += duration;
+    }
+}
+
+#[derive(Clone, Default)]
+struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Buffer {
+    fn lines(&self) -> Vec<String> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(Into::into)
+            .collect()
+    }
+}
+
+fn summary(tokens: u64, reason: &str) -> CapacitySummary {
+    CapacitySummary {
+        context_tokens: tokens,
+        instances: 1,
+        automatic: true,
+        measured_at: None,
+        reason: reason.into(),
+        memory: Vec::new(),
+    }
+}
+
+fn run(phase: CapacityPhase, step: Option<(u32, &str, Option<u64>)>) -> CapacityRun {
+    CapacityRun {
+        run_id: "r1".into(),
+        phase,
+        started_at: 1,
+        updated_at: 1,
+        detail: None,
+        deferred: None,
+        progress: step.map(|(step, detail, eta)| CapacityProgress {
+            step,
+            steps: 5,
+            detail: detail.into(),
+            eta_seconds: eta,
+            notice: None,
+        }),
+        before: None,
+        after: None,
+        proposal: None,
+        applies_at_next_start: false,
+        automatic: false,
+    }
+}
+
+fn status(run: Option<CapacityRun>) -> CapacityStatus {
+    CapacityStatus {
+        backend: EngineBackend::Omlx,
+        current: Some(summary(
+            262_144,
+            "conservative automatic limit; not measured on this host",
+        )),
+        run,
+        work: None,
+        health: None,
+        auto_probe: Default::default(),
+    }
+}
+
+fn ended(phase: CapacityPhase, detail: &str) -> CapacityStatus {
+    let mut run = run(phase, None);
+    run.detail = Some(detail.into());
+    match phase {
+        CapacityPhase::Applied => {
+            run.before = Some(summary(
+                262_144,
+                "conservative automatic limit; not measured on this host",
+            ));
+            run.after = Some(summary(589_824, "measured on 2026-12-09"));
+        }
+        CapacityPhase::Deferred => run.deferred = Some("gpu_busy".into()),
+        _ => {}
+    }
+    status(Some(run))
+}
+
+struct Followed<T = Option<CapacityStatus>> {
+    result: T,
+    lines: Vec<String>,
+    sent: Vec<CapacityCommand>,
+}
+
+/// Follow a probe for `args` against `replies`, the first answering the
+/// opening status request, with output in `mode`.
+async fn follow(
+    args: &[&str],
+    replies: Vec<CapacityStatus>,
+    mode: Mode,
+    interrupts: Presses,
+) -> Followed {
+    let followed = attempt(
+        args,
+        replies.into_iter().map(Ok).collect(),
+        mode,
+        interrupts,
+    )
+    .await;
+    Followed {
+        result: followed.result.unwrap(),
+        lines: followed.lines,
+        sent: followed.sent,
+    }
+}
+
+/// [`follow`] with replies that may be refusals, keeping an error.
+async fn attempt(
+    args: &[&str],
+    replies: Vec<std::result::Result<CapacityStatus, Refused>>,
+    mode: Mode,
+    interrupts: Presses,
+) -> Followed<Result<Option<CapacityStatus>>> {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut daemon = Daemon {
+        replies: replies.into(),
+        sent: sent.clone(),
+    };
+    let buffer = Buffer::default();
+    let mut output = Output::to(mode, Box::new(buffer.clone()));
+    let result = follow_command(
+        &mut daemon,
+        &parse(args).unwrap(),
+        &mut output,
+        FakeClock::default(),
+        interrupts,
+    )
+    .await;
+    assert!(daemon.replies.is_empty(), "unused replies");
+    let sent = sent.lock().unwrap().clone();
+    Followed {
+        result,
+        lines: buffer.lines(),
+        sent,
+    }
+}
+
+/// The exit status a follower's error carries.
+fn exit_status(result: &Result<Option<CapacityStatus>>) -> Option<i32> {
+    result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<ProbeExit>())
+        .map(|exit| exit.0)
+}
+
+/// `--json` writes one event per change of the run and the final status as
+/// the last line; repeated polls of an unchanged run write nothing.
+#[tokio::test]
+async fn json_prints_one_event_per_change_and_the_final_status_last() {
+    let measuring = run(
+        CapacityPhase::Measuring,
+        Some((3, "Validating 589,824 tokens", Some(120))),
+    );
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        status(Some(run(CapacityPhase::Pending, None))),
+        status(Some(measuring.clone())),
+        status(Some(measuring)),
+        ended(
+            CapacityPhase::Applied,
+            "applied 589,824 tokens with 1 instance",
+        ),
+    ];
+    let followed = follow(&["--json"], replies, Mode::Json, Presses(0)).await;
+    assert_eq!(
+        followed.sent,
+        [
+            CapacityCommand::Status,
+            CapacityCommand::Start(CapacityProbeRequest::default()),
+            CapacityCommand::Status,
+            CapacityCommand::Status,
+            CapacityCommand::Status,
+            CapacityCommand::Status,
+        ]
+    );
+    let values: Vec<serde_json::Value> = followed
+        .lines
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let phases: Vec<&str> = values[..values.len() - 1]
+        .iter()
+        .map(|value| {
+            assert_eq!(value["event"], "run");
+            value["run"]["phase"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(phases, ["pending", "measuring", "applied"]);
+    let last = values.last().unwrap();
+    assert_eq!(last["backend"], "omlx");
+    assert_eq!(last["run"]["phase"], "applied");
+    assert_eq!(last["run"]["after"]["context_tokens"], 589_824);
+    let result = followed.result.unwrap();
+    assert_eq!(exit_code(result.run.unwrap().phase), 0);
+}
+
+/// Without a terminal a step is written when it starts and repeated every
+/// 30 seconds while it runs with an ETA, however often the daemon is asked.
+#[tokio::test]
+async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
+    let validating = |eta| {
+        status(Some(run(
+            CapacityPhase::Measuring,
+            Some((5, "Validating 589,824 tokens", Some(eta))),
+        )))
+    };
+    let mut replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        status(Some(run(
+            CapacityPhase::Measuring,
+            Some((1, "Loading the model", None)),
+        ))),
+    ];
+    // 70 seconds of half-second polls on one step.
+    replies.extend((0..140).map(|poll| validating(170 - poll / 2)));
+    replies.push(ended(
+        CapacityPhase::Applied,
+        "applied 589,824 tokens with 1 instance",
+    ));
+    let followed = follow(&[], replies, Mode::Lines, Presses(0)).await;
+    assert_eq!(
+        followed.lines,
+        [
+            "probe: Probing model capacity (run r1). The model stops while it is measured; \
+             Ctrl-C keeps the current 262,144-token limit.",
+            "probe: waiting for running work to finish",
+            "probe: step 1/5 loading the model",
+            "probe: step 5/5 validating 589,824 tokens (ETA 2:50)",
+            "probe: step 5/5 validating 589,824 tokens (ETA 2:20)",
+            "probe: step 5/5 validating 589,824 tokens (ETA 1:50)",
+            "probe: Context ceiling: 589,824 tokens (measured on 2026-12-09); was 262,144 \
+             (conservative automatic limit; not measured on this host).",
+            "probe: Instances: 1.",
+        ]
+    );
+}
+
+/// At a terminal each step the run moves on from stays as a line, without
+/// an outcome the progress does not carry: a size the backend rejected is
+/// followed by a smaller one, and a load that failed by the failure.
+#[tokio::test]
+async fn a_terminal_lists_the_steps_without_claiming_they_passed() {
+    let step = |step, detail| {
+        status(Some(run(
+            CapacityPhase::Measuring,
+            Some((step, detail, Some(100))),
+        )))
+    };
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        step(1, "Loading the model"),
+        step(5, "Validating 622,592 tokens"),
+        step(5, "Validating 622,592 tokens"),
+        step(5, "Validating 589,824 tokens"),
+        ended(
+            CapacityPhase::Applied,
+            "applied 589,824 tokens with 1 instance",
+        ),
+    ];
+    let followed = follow(&[], replies, Mode::Terminal, Presses(0)).await;
+    assert_eq!(
+        followed.lines,
+        [
+            "Probing model capacity (run r1). The model stops while it is measured; Ctrl-C \
+             keeps the current 262,144-token limit.",
+            "  Loading the model",
+            "  Validating 622,592 tokens",
+            "Context ceiling: 589,824 tokens (measured on 2026-12-09); was 262,144 \
+             (conservative automatic limit; not measured on this host).",
+            "Instances: 1.",
+        ]
+    );
+    assert!(
+        !followed
+            .lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("ok"))
+    );
+
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        step(1, "Loading the model"),
+        status(Some(run(CapacityPhase::Restoring, None))),
+        ended(CapacityPhase::Failed, "the model did not load"),
+    ];
+    let followed = follow(&[], replies, Mode::Terminal, Presses(0)).await;
+    assert_eq!(
+        followed.lines[1..],
+        [
+            "  Loading the model",
+            "The probe failed: the model did not load.",
+        ]
+    );
+}
+
+/// Ctrl-C cancels the run once and follows it to its end, which exits 4; a
+/// deferred run exits 3 and says why.
+#[tokio::test]
+async fn an_interrupt_cancels_and_a_deferred_run_says_why() {
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        status(Some(run(CapacityPhase::Restoring, None))),
+        status(Some(run(CapacityPhase::Restoring, None))),
+        ended(CapacityPhase::Cancelled, "cancelled"),
+    ];
+    let followed = follow(&[], replies, Mode::Lines, Presses(1)).await;
+    assert_eq!(
+        followed.sent[2..],
+        [
+            CapacityCommand::Cancel,
+            CapacityCommand::Status,
+            CapacityCommand::Status
+        ]
+    );
+    assert_eq!(
+        followed.lines.last().unwrap(),
+        "probe: The probe was cancelled: cancelled."
+    );
+    assert_eq!(exit_code(followed.result.unwrap().run.unwrap().phase), 4);
+
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        ended(
+            CapacityPhase::Deferred,
+            "GPU …6789 was in use by another process",
+        ),
+    ];
+    let followed = follow(&[], replies, Mode::Lines, Presses(0)).await;
+    assert_eq!(
+        followed.lines.last().unwrap(),
+        "probe: The probe was deferred (gpu busy): GPU …6789 was in use by another process. \
+         Nothing changed; run `quip probe` again later."
+    );
+    assert_eq!(exit_code(followed.result.unwrap().run.unwrap().phase), 3);
+}
+
+/// A running probe is followed rather than started twice; `--cancel` with
+/// nothing running says so; a dry run names the `--apply` command.
+#[tokio::test]
+async fn a_running_probe_is_followed_and_cancel_needs_one() {
+    let measuring = run(CapacityPhase::Measuring, Some((2, "Calibrating", None)));
+    let replies = vec![
+        status(Some(measuring)),
+        ended(CapacityPhase::Applied, "applied"),
+    ];
+    let followed = follow(&[], replies, Mode::Lines, Presses(0)).await;
+    assert_eq!(
+        followed.sent,
+        [CapacityCommand::Status, CapacityCommand::Status]
+    );
+    assert_eq!(
+        followed.lines[0],
+        "probe: A probe is already running (run r1); showing its progress."
+    );
+
+    let followed = follow(
+        &["--cancel"],
+        vec![status(Some(ended(CapacityPhase::Failed, "x").run.unwrap()))],
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert!(followed.result.is_none());
+    assert_eq!(followed.lines[0], "probe: No probe is running.");
+
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        ended(
+            CapacityPhase::Proposed,
+            "measured 589,824 tokens with 1 instance; not applied (dry run)",
+        ),
+    ];
+    let followed = follow(&["--dry-run"], replies, Mode::Lines, Presses(0)).await;
+    assert_eq!(
+        followed.lines[followed.lines.len() - 2..],
+        [
+            "probe: Dry run r1: measured 589,824 tokens with 1 instance; not applied (dry run).",
+            "probe: Apply it within 7 days with `quip probe --apply r1`.",
+        ]
+    );
+}
+
+/// The daemon's refusal of a start while another probe runs.
+fn busy() -> Refused {
+    Refused {
+        code: ErrorCode::Busy,
+        message: "a capacity probe (run r1) is running; wait for it to finish or cancel it".into(),
+    }
+}
+
+/// A probe someone else started is followed only for a request it carries
+/// out. A dry run, a candidate's apply, a context-only probe or offload
+/// validation is refused with status 3 instead of ending with that run's
+/// outcome, whether the opening status or the daemon's refusal of the start
+/// shows the run.
+#[tokio::test]
+async fn another_clients_probe_is_followed_only_when_it_does_what_was_asked() {
+    let measuring = || status(Some(run(CapacityPhase::Measuring, None)));
+    for args in [
+        &["--dry-run"][..],
+        &["--apply", "r7"],
+        &["--context-only"],
+        &["--include-offload"],
+        &["--allow-partial-offload"],
+    ] {
+        let followed = attempt(args, vec![Ok(measuring())], Mode::Lines, Presses(0)).await;
+        assert_eq!(exit_status(&followed.result), Some(3), "{args:?}");
+        assert_eq!(followed.sent, [CapacityCommand::Status], "{args:?}");
+        assert!(
+            followed.lines[0].starts_with(
+                "probe: A probe is already running (run r1), and it \
+                 does not do what `"
+            ),
+            "{:?}",
+            followed.lines
+        );
+        assert!(followed.lines[0].ends_with(
+            "so nothing started. Wait for it to end, or cancel it with `quip probe --cancel`, \
+             then run this again."
+        ));
+
+        // The run started between the status and the start.
+        let followed = attempt(
+            args,
+            vec![Ok(status(None)), Err(busy()), Ok(measuring())],
+            Mode::Json,
+            Presses(0),
+        )
+        .await;
+        assert_eq!(exit_status(&followed.result), Some(3), "{args:?}");
+        assert_eq!(followed.sent.len(), 3);
+        // JSON output still ends with the status.
+        let last: serde_json::Value = serde_json::from_str(followed.lines.last().unwrap()).unwrap();
+        assert_eq!(last["run"]["phase"], "measuring");
+    }
+
+    // A plain probe or a start policy follows the run that won the race.
+    for args in [&[][..], &["--when-idle", "--wait", "90s"]] {
+        let followed = attempt(
+            args,
+            vec![
+                Ok(status(None)),
+                Err(busy()),
+                Ok(status(Some(run(CapacityPhase::Pending, None)))),
+                Ok(ended(CapacityPhase::Applied, "applied")),
+            ],
+            Mode::Lines,
+            Presses(0),
+        )
+        .await;
+        assert_eq!(
+            followed.lines[0],
+            "probe: A probe is already running (run r1); showing its progress."
+        );
+        assert_eq!(followed.sent.len(), 4);
+        let ended = followed.result.unwrap().unwrap();
+        assert_eq!(exit_code(ended.run.unwrap().phase), 0);
+    }
+}
+
+/// A second Ctrl-C stops following a run the first one cancelled, and the
+/// first one already does for `--cancel`; the daemon still ends the run.
+#[tokio::test]
+async fn a_second_interrupt_stops_following() {
+    let restoring = || status(Some(run(CapacityPhase::Restoring, None)));
+    let followed = attempt(
+        &[],
+        vec![
+            Ok(status(None)),
+            Ok(status(Some(run(CapacityPhase::Pending, None)))),
+            Ok(restoring()),
+            Ok(restoring()),
+        ],
+        Mode::Lines,
+        Presses(2),
+    )
+    .await;
+    assert_eq!(exit_status(&followed.result), Some(130));
+    assert_eq!(
+        followed.sent[1..],
+        [
+            CapacityCommand::Start(CapacityProbeRequest::default()),
+            CapacityCommand::Cancel,
+            CapacityCommand::Status,
+        ]
+    );
+    assert_eq!(
+        followed.lines[followed.lines.len() - 3..],
+        [
+            "probe: Cancelling the probe; production comes back with its limits. Press Ctrl-C \
+             again to stop waiting.",
+            "probe: restoring production",
+            "probe: Stopped waiting; the daemon still cancels the probe and brings production \
+             back. Run `quip probe --status` to see how it ends.",
+        ]
+    );
+
+    let measuring = || status(Some(run(CapacityPhase::Measuring, None)));
+    let followed = attempt(
+        &["--cancel"],
+        vec![Ok(measuring()), Ok(restoring())],
+        Mode::Lines,
+        Presses(1),
+    )
+    .await;
+    assert_eq!(exit_status(&followed.result), Some(130));
+    assert_eq!(
+        followed.sent,
+        [CapacityCommand::Status, CapacityCommand::Cancel]
+    );
+}
+
+/// A phase from a later daemon may be an end: it is not followed as a
+/// running probe, and following stops when a run reaches one, saying so.
+#[tokio::test]
+async fn a_phase_this_client_does_not_know_ends_the_following() {
+    let unknown = |run_id: &str| {
+        let mut run = run(CapacityPhase::Unknown, None);
+        run.run_id = run_id.into();
+        status(Some(run))
+    };
+    // A later daemon's last run is not followed; a new one starts.
+    let followed = follow(
+        &[],
+        vec![
+            unknown("r0"),
+            status(Some(run(CapacityPhase::Pending, None))),
+            unknown("r1"),
+        ],
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert_eq!(
+        followed.sent[..2],
+        [
+            CapacityCommand::Status,
+            CapacityCommand::Start(CapacityProbeRequest::default()),
+        ]
+    );
+    assert_eq!(
+        followed.lines.last().unwrap(),
+        "probe: Probe run r1 is in a phase this quip does not know, from a newer daemon, so it \
+         cannot follow the run; it may have ended. Run `quip probe --status` with the quip that \
+         matches the daemon."
+    );
+    assert_eq!(
+        followed.result.unwrap().run.unwrap().phase,
+        CapacityPhase::Unknown
+    );
+
+    // `--cancel` still asks the daemon to cancel such a run.
+    let followed = follow(
+        &["--cancel"],
+        vec![unknown("r1"), unknown("r1"), unknown("r1")],
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert_eq!(
+        followed.sent,
+        [
+            CapacityCommand::Status,
+            CapacityCommand::Cancel,
+            CapacityCommand::Status
+        ]
+    );
+    assert!(followed.lines[0].starts_with("probe: Cancelling probe run r1."));
+}
+
+fn omlx(instances: Option<u32>) -> Settings {
+    Settings {
+        execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings {
+            instances: instances.and_then(NonZeroU32::new),
+            ..ManagedOmlxSettings::new("/fixture/python".into())
+        }),
+        ..Settings::default()
+    }
+}
+
+fn llama(context_tokens: Option<u32>) -> Settings {
+    Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+            context_tokens,
+            ..ManagedLlamaSettings::default()
+        }),
+        ..Settings::default()
+    }
+}
+
+/// `--unpin` removes only what earlier setups wrote: llama.cpp's old
+/// default contexts, a context equal to the matching measurement, and the
+/// Mac's always-saved `instances = 1`.
+#[test]
+fn unpin_names_only_pins_earlier_setups_wrote() {
+    let measured = |tokens| {
+        ReceiptLookup::Matched(CapacityReceipt::new(
+            CapacityProfile {
+                host: "sha256:host".into(),
+                backend: "llama.cpp".into(),
+                backend_revision: "b1".into(),
+                model: "qwen4-abliterated".into(),
+                weights: "w:Q3_K_M".into(),
+                instances: 1,
+                ple_ssd_offload: false,
+            },
+            tokens,
+            1,
+            "quip-probe v1",
+        ))
+    };
+    let lines = |settings: &Settings, lookup: &ReceiptLookup| -> Vec<String> {
+        historical_pins(settings, lookup)
+            .into_iter()
+            .map(|pin| pin.line)
+            .collect()
+    };
+    assert_eq!(
+        lines(&llama(Some(32_768)), &ReceiptLookup::Missing),
+        ["context_tokens = 32768"]
+    );
+    assert_eq!(
+        lines(&llama(Some(8_192)), &ReceiptLookup::Missing),
+        ["context_tokens = 8192"]
+    );
+    assert_eq!(
+        lines(&llama(Some(184_320)), &measured(184_320)),
+        ["context_tokens = 184320"]
+    );
+    assert!(lines(&llama(Some(184_320)), &measured(172_032)).is_empty());
+    assert!(lines(&llama(Some(65_536)), &ReceiptLookup::Missing).is_empty());
+    assert!(lines(&llama(None), &ReceiptLookup::Missing).is_empty());
+    assert_eq!(
+        lines(&omlx(Some(1)), &ReceiptLookup::Missing),
+        ["instances = 1"]
+    );
+    assert!(lines(&omlx(Some(2)), &ReceiptLookup::Missing).is_empty());
+    assert!(lines(&omlx(None), &ReceiptLookup::Missing).is_empty());
+
+    let ExecutionSettings::ManagedLlamaCpp(managed) =
+        without_historical_pins(&llama(Some(32_768)), &ReceiptLookup::Missing).execution
+    else {
+        panic!("llama.cpp");
+    };
+    assert_eq!(managed.context_tokens, None);
+    let ExecutionSettings::ManagedOmlx(managed) =
+        without_historical_pins(&omlx(Some(1)), &ReceiptLookup::Missing).execution
+    else {
+        panic!("oMLX");
+    };
+    assert_eq!(managed.instances, None);
+}
+
+mod setup;
+mod unpin;
+
+/// `--allow-partial-offload` is refused on a Mac before the daemon is
+/// asked, and its result names the spilled context and how to use it.
+#[tokio::test]
+async fn partial_offload_is_for_llama_and_its_result_says_how_to_use_it() {
+    let (_root, paths) = unpin::installed(omlx(None));
+    let error = super::run(&paths, &parse(&["--allow-partial-offload"]).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), PARTIAL_OFFLOAD_LLAMA_ONLY);
+
+    let alternative = |reason: &str| quip_runtime::capacity::ProbeAlternative {
+        instances: None,
+        ple_ssd_offload: None,
+        quantization: Some("Q3_K_M".into()),
+        available: false,
+        measured: true,
+        context_tokens: Some(262_144),
+        reason: Some(reason.into()),
+        resident_bytes: None,
+    };
+    let mut report: quip_runtime::capacity::CapacityProbeReport =
+        serde_json::from_value(serde_json::json!({
+            "schema_version": quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+            "run_id": "r1",
+            "probe_version": 1,
+            "build": "quip 0.1.0 (unknown)",
+            "measured_at_ms": 1,
+            "duration_ms": 1,
+            "profile": {
+                "host": "sha256:host",
+                "backend": "llama.cpp",
+                "backend_revision": "b13085",
+                "model": "qwen4-abliterated",
+                "weights": "Q3_K_M",
+                "instances": 1,
+                "ple_ssd_offload": false,
+            },
+            "host_facts": [],
+            "conditions": {},
+            "steps": [],
+            "decision": {
+                "context_tokens": 184_320,
+                "output_tokens": 23_040,
+                "instances": 1,
+                "parallel": 1,
+                "ple_ssd_offload": false,
+                "limited_by": "GPU memory",
+                "reasons": [],
+            },
+            "alternatives": [],
+            "quantizations": [],
+        }))
+        .unwrap();
+    assert_eq!(partial_offload_text(&report), None);
+    report.alternatives.push(alternative(
+        "with CPU spill: 262,144 passed, recall exact, decode 65 tokens/s at depth (−40%)",
+    ));
+    assert_eq!(
+        partial_offload_text(&report).unwrap(),
+        "Partial offload: with CPU spill: 262,144 passed, recall exact, decode 65 tokens/s at \
+         depth (−40%). The receipt keeps 184,320 tokens, measured entirely on the GPU. To use \
+         262,144 tokens, run `quip settings set capacity.allow_partial_offload true` and pin \
+         context_tokens = 262144 with `quip settings edit`; replies at that depth are slower."
+    );
+    report.alternatives[0] = alternative("with CPU spill: 262,144 did not load");
+    assert_eq!(
+        partial_offload_text(&report).unwrap(),
+        "Partial offload: with CPU spill: 262,144 did not load. The receipt keeps 184,320 \
+         tokens, measured entirely on the GPU."
+    );
+}

@@ -115,6 +115,17 @@ impl App {
         }
         // The picker draws over both modals, so it also takes their keys.
         let picker = self.screen == Screen::Picker;
+        if self.probe.modal.is_some() && !picker {
+            match self.probe.key(key) {
+                super::probe::Effect::Send(command) => {
+                    self.probe.requests.push(command);
+                    self.send_probe_requests(actions);
+                }
+                super::probe::Effect::Close | super::probe::Effect::Hide => self.status.clear(),
+                super::probe::Effect::Stay => {}
+            }
+            return false;
+        }
         if self.models.modal.is_some() && !picker {
             self.model_key(key, actions);
             return false;
@@ -164,6 +175,13 @@ impl App {
                 return true;
             }
             self.import_prompt_key(key, actions);
+            return false;
+        }
+        if self.login.dialog.is_some() && !picker {
+            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+                return true;
+            }
+            self.login_key(key, actions);
             return false;
         }
         // The reference agent's manager and selector replace the editor and
@@ -270,6 +288,11 @@ impl App {
             KeyCode::Esc if self.running_shell().is_some() => self.cancel_shell(actions),
             KeyCode::Esc if self.extension_running.is_some() => {
                 self.cancel_extension_command(actions);
+            }
+            // The banner takes an Escape nothing above wants, as the
+            // reference agent's aborts come first.
+            KeyCode::Esc if self.probe.banner.is_some() && self.editor.text().is_empty() => {
+                self.probe.dismiss_banner();
             }
             KeyCode::Esc if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
             // A command still waiting for its receipt keeps the pause

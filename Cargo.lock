@@ -2893,6 +2893,7 @@ name = "quip-agent"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "quip-external-config",
  "quip-external-session",
  "quip-models",
  "quip-secrets",
@@ -2942,7 +2943,11 @@ dependencies = [
 name = "quip-external-config"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "idna",
+ "quip-secrets",
  "quip-types",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2984,6 +2989,8 @@ dependencies = [
  "fs2",
  "librqbit",
  "librqbit-core",
+ "quip-external-config",
+ "quip-secrets",
  "quip-types",
  "reqwest 0.12.28",
  "rustix",
@@ -3006,6 +3013,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "fs2",
+ "libproc",
  "lzma-rust2",
  "plist",
  "quip-agent",
@@ -3036,6 +3044,7 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "regex",
+ "zeroize",
 ]
 
 [[package]]

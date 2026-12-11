@@ -1,0 +1,8 @@
+# A credential value leaves `quip_external_config::Secret` only on its way to
+# the wire, in quip-models' external HTTP layer, which allows this lint at
+# that one call site (EP §10.2). `Secret` exists only with the `credentials`
+# feature, so builds without it can't resolve the path: `allow-invalid` keeps
+# those quiet.
+disallowed-methods = [
+    { path = "quip_external_config::secret::Secret::expose", reason = "only quip-models' external HTTP layer may read a credential value (EP §10.2)", allow-invalid = true },
+]

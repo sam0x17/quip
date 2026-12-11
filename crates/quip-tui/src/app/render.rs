@@ -324,6 +324,51 @@ impl App {
                 cursor: None,
             };
         }
+        let open_chat = self.session.as_ref().map(|session| super::probe::OpenChat {
+            name: &session.name,
+            used: self
+                .usage
+                .as_ref()
+                .map_or(0, |usage| prompt_tokens(usage) + usage.output),
+            ceiling: self
+                .models
+                .state()
+                .filter(|state| state.session_id == session.id)
+                .and_then(|state| state.preferences.context_tokens),
+        });
+        if let Some(body) =
+            self.probe
+                .rows(width, height.saturating_sub(5), self.spinner(), open_chat)
+        {
+            let border = role("border");
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(
+                body.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.push(rule(width, border));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
+        if let Some((rows, cursor)) = self.login_rows(width) {
+            let mut dock = vec![Line::raw("")];
+            dock.extend(
+                rows.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: cursor.map(|(column, row)| (column, row.saturating_add(1))),
+            };
+        }
         if let Some((body, cursor)) = self
             .model_rows(width, height)
             .or_else(|| self.permission_rows(width, height))
@@ -445,6 +490,10 @@ impl App {
                 dock,
                 cursor: None,
             };
+        }
+        if let Some(banner) = &self.probe.banner {
+            dock.extend(super::probe::banner_rows(banner, width));
+            dock.push(Line::raw(""));
         }
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
@@ -630,11 +679,13 @@ impl App {
             && self.preferences.quiet_startup != quip_types::QuietStartup::On
             && self.settings.is_none()
             && self.models.modal.is_none()
+            && self.probe.modal.is_none()
             && self.permissions.selector.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
             && !self.mcp.is_open()
+            && self.login.dialog.is_none()
             && self.directory_prompt.is_none()
             && !self.trust_open()
             && width >= 7
@@ -757,6 +808,14 @@ impl App {
         if let Some(agent) = &self.agent {
             cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));
         }
+        if let Some(wait) = &self.gpu_wait
+            && self.is_working()
+        {
+            cwd.push_str(&format!(" • waiting for GPU: {wait}"));
+        }
+        if let Some(probe) = self.probe.footer() {
+            cwd.push_str(&format!(" • {probe}"));
+        }
 
         let mut parts = Vec::new();
         if self.totals.input > 0 {
@@ -809,15 +868,17 @@ impl App {
         let mut model = self
             .effective_profile()
             .map(|profile| {
+                // An external model shows its label: `(Claude) claude-opus-5-5`.
+                let name = self.models.model_label().unwrap_or(&profile.model);
                 if !self.models.reasoning_visible() {
-                    return profile.model.clone();
+                    return name.to_owned();
                 }
                 let thinking = if profile.thinking == "off" {
                     "thinking off"
                 } else {
                     &profile.thinking
                 };
-                format!("{} • {thinking}", profile.model)
+                format!("{name} • {thinking}")
             })
             .or_else(|| self.model.clone())
             .unwrap_or_else(|| "no-model".into());

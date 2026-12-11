@@ -203,6 +203,7 @@ fn call(call_id: &str, name: &str, arguments: Value) -> ContentBlock {
         call_id: call_id.into(),
         name: name.into(),
         arguments,
+        item: None,
     }
 }
 
@@ -494,7 +495,10 @@ fn hidden_thinking_screens_match_their_goldens() {
     let _palette = TestPalette::Dark.install();
     let mut goldens = Goldens::new();
     let family = family();
-    let thinking = |text: &str| ContentBlock::Thinking { text: text.into() };
+    let thinking = |text: &str| ContentBlock::Thinking {
+        text: text.into(),
+        seal: None,
+    };
     let mut chat = Chat::new(family.main, None, "");
     chat.user("Wait for the tester, then check the tree.")
         .assistant(vec![
@@ -517,7 +521,7 @@ fn hidden_thinking_screens_match_their_goldens() {
     let mut appearance = Appearance::full();
     appearance.hide_thinking = true;
     for (width, height) in SIZES {
-        let mut app = chat.attached(appearance, &family.names);
+        let mut app = chat.attached(appearance.clone(), &family.names);
         goldens.check("agents-thinking-01-hidden", &mut app, width, height);
         let rows = transcript_text(&mut app, width);
         let labels = |rows: &[String]| {

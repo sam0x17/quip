@@ -11,8 +11,8 @@ use crate::{
     transcript::safe_text,
 };
 use quip_types::{
-    DoubleEscapeAction, QuietStartup, ReasoningLevel, SessionId, ThinkingLevel, TreeFilterMode,
-    TuiMode,
+    ChatModelChange, DoubleEscapeAction, QuietStartup, ReasoningLevel, SessionId, ThinkingLevel,
+    TreeFilterMode, TuiMode,
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -370,14 +370,17 @@ struct Queue {
     chat: HashMap<String, ChatLevel>,
 }
 
-/// The chat's level around the levels `/settings` saves for its model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The chat's level or effort around the levels `/settings` saves for its
+/// model.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ChatLevel {
     session: SessionId,
-    /// The chat's level before the first change not yet saved.
-    before: ReasoningLevel,
-    /// The level the latest change gave the chat.
-    set: ReasoningLevel,
+    /// What the chat showed before the first change not yet saved.
+    before: String,
+    /// The change that gives the chat that level or effort back.
+    restore: ChatModelChange,
+    /// What the latest change gave the chat to show.
+    set: String,
 }
 
 impl Queue {
@@ -523,8 +526,10 @@ impl App {
 
     /// Saves a level chosen for a model, or clears it. A level for the
     /// chat's model applies to the chat at once, and clearing it gives the
-    /// chat the default level. The chat's level before the first such
-    /// change waits beside the save, for a refusal to restore.
+    /// chat the default level; for a Claude or Codex model the level is an
+    /// effort, which applies as `ChatModelChange::Effort`, and clearing it
+    /// gives the model's default effort. The chat's level before the first
+    /// such change waits beside the save, for a refusal to restore.
     pub(super) fn change_model_level(
         &mut self,
         model: String,
@@ -537,33 +542,57 @@ impl App {
                 .models
                 .iter()
                 .find(|candidate| candidate.id == model && candidate.id == state.display.model)?;
+            if let Some(external) = &chat_model.external {
+                let effort = level
+                    .clone()
+                    .filter(|effort| external.offers_effort(effort))
+                    .or_else(|| external.default_effort.clone());
+                let shown = effort.clone().unwrap_or_else(|| "off".to_owned());
+                let restore = ChatModelChange::Effort(state.preferences.effort.clone());
+                return Some((
+                    state.session_id,
+                    (ChatModelChange::Effort(effort), shown),
+                    Some((state.display.thinking.clone(), restore)),
+                ));
+            }
             let requested = match &level {
                 Some(level) => level.clone(),
                 None => self.default_level_name(),
             };
             let set = ThinkingLevel::parse(&requested)?.clamp(&chat_model.thinking_levels)?;
-            let before =
-                ThinkingLevel::parse(&state.display.thinking).and_then(ThinkingLevel::reasoning);
-            Some((state.session_id, set, before))
+            let before = ThinkingLevel::parse(&state.display.thinking)
+                .and_then(ThinkingLevel::reasoning)
+                .map(|before| {
+                    (
+                        before.as_str().to_owned(),
+                        ChatModelChange::Thinking(before),
+                    )
+                });
+            Some((
+                state.session_id,
+                (ChatModelChange::Thinking(set), set.as_str().to_owned()),
+                before,
+            ))
         });
         self.preference_writes
             .queue
             .change(Target::Level(model.clone()), previous, level);
         self.start_preference_write();
-        let Some((session, set, before)) = chat else {
+        let Some((session, (change, set), before)) = chat else {
             return;
         };
-        if self.set_chat_thinking_quietly(actions, set)
-            && let Some(before) = before
+        if self.set_chat_thinking_quietly(actions, change)
+            && let Some((before, restore)) = before
         {
             self.preference_writes
                 .queue
                 .chat
                 .entry(model)
-                .and_modify(|chat| *chat = ChatLevel { set, ..*chat })
+                .and_modify(|chat| chat.set.clone_from(&set))
                 .or_insert(ChatLevel {
                     session,
                     before,
+                    restore,
                     set,
                 });
         }
@@ -598,10 +627,10 @@ impl App {
         let unchanged = self.models.state().is_some_and(|state| {
             state.session_id == chat.session
                 && state.display.model == model
-                && state.display.thinking == chat.set.as_str()
+                && state.display.thinking == chat.set
         });
         if unchanged && chat.before != chat.set {
-            self.set_chat_thinking_quietly(actions, chat.before);
+            self.set_chat_thinking_quietly(actions, chat.restore);
         }
         true
     }

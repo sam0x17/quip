@@ -2,12 +2,13 @@
 
 use quip_runtime::{
     AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, MAX_SETTINGS_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES, Settings, SettingsError, SettingsStore,
+    MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings, SettingsError, SettingsStore,
 };
 use quip_types::{CommandId, DaemonIdentity};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
+    num::NonZeroU32,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -416,13 +417,66 @@ fn omitted_agent_defaults_survive_unrelated_edits_and_accept_a_permission_change
 }
 
 #[test]
+fn the_linux_output_limit_follows_the_launched_context_unless_pinned() {
+    use quip_runtime::settings::ManagedLlamaSettings;
+    let automatic = ManagedLlamaSettings::default();
+    // An eighth of the context, as a request at that ceiling reserves.
+    for (context, output) in [
+        (16_384, 2_048),
+        (32_768, 4_096),
+        (184_320, 23_040),
+        (262_144, 32_768),
+        (1_048_576, 32_768),
+    ] {
+        assert_eq!(automatic.output_tokens_for(context), output, "{context}");
+    }
+    // An explicit output limit wins at every context it fits.
+    let pinned = ManagedLlamaSettings {
+        output_tokens: Some(1_024),
+        ..ManagedLlamaSettings::default()
+    };
+    for context in [16_384, 184_320, 1_048_576] {
+        assert_eq!(pinned.output_tokens_for(context), 1_024);
+    }
+    // A pin the launched context cannot hold gives way so the engine starts.
+    let large = ManagedLlamaSettings {
+        output_tokens: Some(20_000),
+        ..ManagedLlamaSettings::default()
+    };
+    assert_eq!(large.output_tokens_for(32_768), 20_000);
+    assert_eq!(large.output_tokens_for(16_384), 2_048);
+    // Validation still checks a pin against the configured context.
+    let settings = |managed| Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(managed),
+        ..Settings::default()
+    };
+    assert!(settings(large).validate().is_ok());
+    assert!(
+        settings(ManagedLlamaSettings {
+            output_tokens: Some(32_768),
+            ..ManagedLlamaSettings::default()
+        })
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
 fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
     use quip_runtime::settings::ManagedLlamaSettings;
-    let capacity = |settings: &Settings| match &settings.execution {
-        ExecutionSettings::ManagedLlamaCpp(managed) => {
-            (managed.context_tokens, managed.output_tokens)
-        }
+    let managed = |settings: &Settings| match &settings.execution {
+        ExecutionSettings::ManagedLlamaCpp(managed) => managed.clone(),
         _ => panic!("expected managed Linux"),
+    };
+    // The launch limits at the configured context.
+    let capacity = |settings: &Settings| {
+        let managed = managed(settings);
+        let context = managed.configured_context_tokens();
+        (context, managed.output_tokens_for(context))
+    };
+    let pins = |settings: &Settings| {
+        let managed = managed(settings);
+        (managed.context_tokens, managed.output_tokens)
     };
     let execution_keys = |toml: &str| {
         let document: toml_edit::DocumentMut = toml.parse().unwrap();
@@ -445,7 +499,8 @@ fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
     let keys = execution_keys(&created.toml);
     assert!(!keys.contains(&"context_tokens".to_owned()), "{keys:?}");
     assert!(!keys.contains(&"output_tokens".to_owned()), "{keys:?}");
-    assert_eq!(capacity(&created.settings), (32_768, 1_024));
+    assert_eq!(capacity(&created.settings), (32_768, 4_096));
+    assert_eq!(pins(&created.settings), (None, None));
 
     // Earlier releases saved the old default explicitly. Typed updates, which
     // setup also uses, keep it and its comment.
@@ -455,6 +510,7 @@ fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
     );
     let legacy = store.update_document(&created.stamp, &legacy).unwrap();
     assert_eq!(capacity(&legacy.settings), (8_192, 1_024));
+    assert_eq!(pins(&legacy.settings), (Some(8_192), Some(1_024)));
     let mut settings = legacy.settings.clone();
     settings.system_prompt = "unrelated edit".into();
     let updated = store.update(&legacy.stamp, settings).unwrap();
@@ -472,6 +528,7 @@ fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
         .replace("context_tokens = 8192 # saved by setup\n", "");
     let adopted = store.update_document(&updated.stamp, &adopted).unwrap();
     assert_eq!(capacity(&adopted.settings), (32_768, 1_024));
+    assert_eq!(pins(&adopted.settings), (None, Some(1_024)));
 
     // An explicit choice equal to today's default stays in the file.
     let pinned = adopted
@@ -482,6 +539,132 @@ fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
     settings.system_prompt = "another edit".into();
     let updated = store.update(&pinned.stamp, settings).unwrap();
     assert!(updated.toml.contains("context_tokens = 32768"));
+    assert_eq!(pins(&updated.settings), (Some(32_768), Some(1_024)));
+
+    // Typed settings serialize only the pins they hold.
+    let mut typed = managed(&updated.settings);
+    typed.output_tokens = None;
+    let encoded = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(typed),
+        ..Settings::default()
+    }
+    .to_toml()
+    .unwrap();
+    let keys = execution_keys(&encoded);
+    assert!(keys.contains(&"context_tokens".to_owned()), "{keys:?}");
+    assert!(!keys.contains(&"output_tokens".to_owned()), "{keys:?}");
+    let decoded = Settings::from_toml(&encoded).unwrap();
+    assert_eq!(pins(&decoded), (Some(32_768), None));
+
+    // The struct still rejects keys it does not know.
+    let unknown = encoded.replace("[execution]\n", "[execution]\ncontext_pin = 4096\n");
+    assert!(Settings::from_toml(&unknown).is_err());
+}
+
+#[test]
+fn the_unqualified_gpu_choice_is_saved_only_when_set() {
+    use quip_runtime::settings::ManagedLlamaSettings;
+    let encode = |allow_unqualified_gpu| {
+        Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+                allow_unqualified_gpu,
+                ..ManagedLlamaSettings::default()
+            }),
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap()
+    };
+    // Files without the choice stay readable by builds that predate it.
+    let qualified = encode(false);
+    assert!(!qualified.contains("allow_unqualified_gpu"), "{qualified}");
+    let decoded = Settings::from_toml(&qualified).unwrap();
+    assert!(!decoded.execution.gpu_options().allow_unqualified_gpu);
+
+    let unqualified = encode(true);
+    assert!(
+        unqualified.contains("allow_unqualified_gpu = true"),
+        "{unqualified}"
+    );
+    let decoded = Settings::from_toml(&unqualified).unwrap();
+    assert!(decoded.execution.gpu_options().allow_unqualified_gpu);
+    // Other backends always select only a qualified GPU.
+    assert!(
+        !Settings::default()
+            .execution
+            .gpu_options()
+            .allow_unqualified_gpu
+    );
+}
+
+/// The `[capacity]` table is written only when a value differs from its
+/// default, so files at the defaults stay readable by builds before it, and
+/// a value this build does not know is refused by name rather than read as
+/// another mode.
+#[test]
+fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
+    use quip_runtime::CapacitySettings;
+    use quip_types::AutoProbe;
+    let defaults = Settings::default().to_toml().unwrap();
+    assert!(!defaults.contains("[capacity]"), "{defaults}");
+    assert!(!defaults.contains("auto_probe"), "{defaults}");
+    assert_eq!(
+        Settings::from_toml(&defaults).unwrap().capacity,
+        CapacitySettings::default()
+    );
+    assert_eq!(CapacitySettings::default().auto_probe, AutoProbe::Prompt);
+    assert!(!CapacitySettings::default().allow_partial_offload);
+
+    for capacity in [
+        CapacitySettings {
+            auto_probe: AutoProbe::Idle,
+            allow_partial_offload: false,
+        },
+        CapacitySettings {
+            auto_probe: AutoProbe::Off,
+            allow_partial_offload: true,
+        },
+        CapacitySettings {
+            auto_probe: AutoProbe::Prompt,
+            allow_partial_offload: true,
+        },
+    ] {
+        let encoded = Settings {
+            capacity,
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap();
+        assert!(encoded.contains("[capacity]"), "{encoded}");
+        assert_eq!(
+            encoded.contains("auto_probe"),
+            capacity.auto_probe != AutoProbe::Prompt,
+            "{encoded}"
+        );
+        assert_eq!(
+            encoded.contains("allow_partial_offload = true"),
+            capacity.allow_partial_offload,
+            "{encoded}"
+        );
+        assert_eq!(Settings::from_toml(&encoded).unwrap().capacity, capacity);
+    }
+
+    // An explicit default reads as the default.
+    let explicit = format!("{defaults}\n[capacity]\nauto_probe = \"prompt\"\n");
+    assert_eq!(
+        Settings::from_toml(&explicit).unwrap().capacity,
+        CapacitySettings::default()
+    );
+    let unknown_mode = format!("{defaults}\n[capacity]\nauto_probe = \"sometimes\"\n");
+    assert!(matches!(
+        Settings::from_toml(&unknown_mode),
+        Err(SettingsError::Invalid(message)) if message.contains("auto_probe")
+    ));
+    let unknown_key = format!("{defaults}\n[capacity]\nprobe_interval = 3\n");
+    assert!(matches!(
+        Settings::from_toml(&unknown_key),
+        Err(SettingsError::UnknownSetting(name)) if name == "probe_interval"
+    ));
 }
 
 #[test]
@@ -690,6 +873,236 @@ fn transcript_switches_round_trip_and_are_written_only_when_changed() {
     assert!(
         matches!(&error, SettingsError::UnknownSetting(name) if name == "diffs"),
         "{error}"
+    );
+}
+
+#[test]
+fn a_theme_setting_round_trips_with_its_comments() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    // A version-1 file without the key loads, and the default writes none.
+    assert_eq!(initial.settings.appearance.theme, None);
+    assert!(!initial.toml.contains("theme"), "{}", initial.toml);
+    let document = format!(
+        "{}\n# Presentation\n[appearance] # this terminal's look\n\
+         theme = \"light/dark\" # follow the terminal\n",
+        initial.toml
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(
+        edited.settings.appearance.theme.as_deref(),
+        Some("light/dark")
+    );
+
+    // An unrelated typed edit keeps the key and its comments.
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated.toml.contains(
+            "# Presentation\n[appearance] # this terminal's look\n\
+             theme = \"light/dark\" # follow the terminal\n"
+        ),
+        "{}",
+        unrelated.toml
+    );
+
+    // A typed edit of the theme changes only its value.
+    let mut settings = unrelated.settings.clone();
+    settings.appearance.theme = Some("solarized".into());
+    let renamed = store.update(&unrelated.stamp, settings).unwrap();
+    let revision = |snapshot: &quip_runtime::SettingsSnapshot| {
+        format!("revision = {}\n", snapshot.stamp.revision)
+    };
+    assert_eq!(
+        renamed.toml,
+        unrelated
+            .toml
+            .replace(&revision(&unrelated), &revision(&renamed))
+            .replace("\"light/dark\"", "\"solarized\"")
+    );
+    assert_eq!(
+        store.load().unwrap().settings.appearance.theme.as_deref(),
+        Some("solarized")
+    );
+
+    // The upstream `system` is stored as no theme, which removes the key.
+    let mut settings = renamed.settings.clone();
+    settings.appearance.theme = None;
+    let cleared = store.update(&renamed.stamp, settings).unwrap();
+    assert_eq!(cleared.settings.appearance.theme, None);
+    assert!(!cleared.toml.contains("theme ="), "{}", cleared.toml);
+    assert!(cleared.toml.contains("# Presentation"), "{}", cleared.toml);
+}
+
+#[test]
+fn a_theme_setting_is_checked_for_its_bounds_only() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let with_theme = |theme: &str| {
+        format!(
+            "{}\n[appearance]\ntheme = {}\n",
+            initial.toml,
+            toml_edit::Value::from(theme)
+        )
+    };
+
+    // The client decides what a name means: three parts, a name no file
+    // defines, an escape sequence it must strip before drawing, and the
+    // longest accepted setting all load.
+    let longest = "é".repeat(quip_types::Appearance::MAX_THEME_BYTES / 2);
+    for accepted in [
+        "a/b/c",
+        "no such theme",
+        " dark ",
+        "\u{1b}]0;title\u{7}",
+        longest.as_str(),
+    ] {
+        let settings = Settings::from_toml(&with_theme(accepted)).unwrap();
+        assert_eq!(settings.appearance.theme.as_deref(), Some(accepted));
+        settings.validate().unwrap();
+    }
+    let saved = store
+        .update_document(&initial.stamp, &with_theme("a/b/c"))
+        .unwrap();
+    assert_eq!(saved.settings.appearance.theme.as_deref(), Some("a/b/c"));
+
+    // A theme over 4096 bytes, or one with NUL, fails validation and leaves
+    // the file untouched, whether it comes as a document or a typed edit.
+    let before = fs::read(fixture.settings()).unwrap();
+    let message = "invalid settings: appearance theme must be at most 4096 bytes without NUL";
+    for refused in [
+        "x".repeat(quip_types::Appearance::MAX_THEME_BYTES + 1),
+        "dark\0".to_owned(),
+    ] {
+        let error = store
+            .update_document(&saved.stamp, &with_theme(&refused))
+            .unwrap_err();
+        assert_eq!(error.to_string(), message);
+        let mut settings = saved.settings.clone();
+        settings.appearance.theme = Some(refused);
+        let error = store.update(&saved.stamp, settings).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+    }
+}
+
+#[test]
+fn theme_paths_round_trip_with_their_comments_within_their_bounds() {
+    use std::os::unix::ffi::OsStrExt;
+    // A version-1 file from before either key loads without them.
+    let earlier = Settings::from_toml(include_str!("fixtures/settings/v1-commented.toml")).unwrap();
+    assert!(earlier.theme_paths.is_empty());
+    assert_eq!(earlier.appearance.theme, None);
+
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    assert!(initial.settings.theme_paths.is_empty());
+    assert!(!initial.toml.contains("theme_paths"), "{}", initial.toml);
+    let document = initial.toml.replace(
+        "revision = 0\n",
+        "revision = 0\n# Terminal themes\n\
+         theme_paths = [\"~/themes\", \"work/solarized.json\"] # mine first\n",
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(
+        edited.settings.theme_paths,
+        [PathBuf::from("~/themes"), "work/solarized.json".into()]
+    );
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated.toml.contains(
+            "# Terminal themes\ntheme_paths = [\"~/themes\", \"work/solarized.json\"] # mine first\n"
+        ),
+        "{}",
+        unrelated.toml
+    );
+    let mut settings = unrelated.settings.clone();
+    settings.theme_paths.clear();
+    let cleared = store.update(&unrelated.stamp, settings).unwrap();
+    assert!(cleared.settings.theme_paths.is_empty());
+    assert!(!cleared.toml.contains("theme_paths"), "{}", cleared.toml);
+
+    // At most 128 paths, each nonempty UTF-8 of at most 4096 bytes without
+    // NUL. A refused list leaves the file as it was.
+    let accepted = |paths: Vec<PathBuf>| {
+        let settings = Settings {
+            theme_paths: paths,
+            ..Settings::default()
+        };
+        settings.validate().is_ok()
+    };
+    assert!(accepted(vec!["themes".into(); 128]));
+    assert!(accepted(vec!["t".repeat(4096).into()]));
+    let message = "invalid settings: theme paths must be bounded UTF-8 paths";
+    let before = fs::read(fixture.settings()).unwrap();
+    for refused in [
+        vec![PathBuf::from("themes"); 129],
+        vec![PathBuf::new()],
+        vec!["t".repeat(4097).into()],
+        vec!["themes\0".into()],
+        vec![PathBuf::from(std::ffi::OsStr::from_bytes(b"themes\xff"))],
+    ] {
+        assert!(!accepted(refused.clone()));
+        let mut settings = cleared.settings.clone();
+        settings.theme_paths = refused;
+        let error = store.update(&cleared.stamp, settings).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+    }
+    let revision = format!("revision = {}\n", cleared.stamp.revision);
+    let error = store
+        .update_document(
+            &cleared.stamp,
+            &cleared
+                .toml
+                .replace(&revision, &format!("{revision}theme_paths = [\"\"]\n")),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), message);
+    assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+}
+
+#[test]
+fn pattern_entries_in_theme_paths_load_and_are_kept_as_written() {
+    // The upstream `themes` takes globs and `!`, `+` and `-` overrides. Quip does
+    // not interpret them yet, but a list copied from upstream must still load.
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let entries = [
+        "!old.json",
+        "~/themes/*.json",
+        "dark?.json",
+        "+keep.json",
+        "-drop.json",
+    ];
+    let list = entries.map(|entry| format!("{entry:?}")).join(", ");
+    let document = initial.toml.replace(
+        "revision = 0\n",
+        &format!("revision = 0\ntheme_paths = [{list}]\n"),
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(edited.settings.theme_paths, entries.map(PathBuf::from));
+    edited.settings.validate().unwrap();
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated
+            .toml
+            .contains(&format!("theme_paths = [{list}]\n")),
+        "{}",
+        unrelated.toml
+    );
+    assert_eq!(
+        store.load().unwrap().settings.theme_paths,
+        entries.map(PathBuf::from)
     );
 }
 
@@ -1178,13 +1591,17 @@ python = '/private/runtime with spaces/venv/bin/python'
         panic!("managed fixture parsed as a different engine");
     };
     assert_eq!(managed.model, "qwen4-abliterated");
-    assert_eq!(managed.instances.get(), 1);
+    assert_eq!(managed.instances, None);
+    assert_eq!(managed.instance_count().get(), 1);
+    assert_eq!(managed.context_tokens, None);
     assert_eq!(managed.idle_timeout_seconds, 900);
     assert_eq!(managed.port, None);
     assert!(managed.replay_thinking);
     assert!(!managed.qwen4_ple_ssd_offload);
     let encoded = settings.to_toml().unwrap();
     assert!(!encoded.contains("qwen4_ple_ssd_offload"));
+    assert!(!encoded.contains("instances"));
+    assert!(!encoded.contains("context_tokens"));
     assert_eq!(Settings::from_toml(&encoded).unwrap(), settings);
     assert!(
         settings
@@ -1216,6 +1633,64 @@ qwen4_ple_ssd_offload = true
 }
 
 #[test]
+fn managed_omlx_pins_stay_explicit_and_new_files_omit_them() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let created = store
+        .initialize(Settings {
+            execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new(
+                "/private/venv/bin/python".into(),
+            )),
+            ..Settings::default()
+        })
+        .unwrap();
+    assert!(!created.toml.contains("instances"), "{}", created.toml);
+    assert!(!created.toml.contains("context_tokens"), "{}", created.toml);
+
+    // Earlier releases always saved the count. It stays as a pin through
+    // unrelated typed updates.
+    let legacy = created
+        .toml
+        .replace("[execution]\n", "[execution]\ninstances = 1\n");
+    let legacy = store.update_document(&created.stamp, &legacy).unwrap();
+    let ExecutionSettings::ManagedOmlx(managed) = &legacy.settings.execution else {
+        panic!("expected managed oMLX");
+    };
+    assert_eq!(managed.instances, NonZeroU32::new(1));
+    let mut settings = legacy.settings.clone();
+    settings.system_prompt = "unrelated edit".into();
+    let updated = store.update(&legacy.stamp, settings).unwrap();
+    assert!(updated.toml.contains("instances = 1"), "{}", updated.toml);
+
+    // A context pin round-trips, and removing both keys returns to automatic.
+    let pinned = updated
+        .toml
+        .replace("[execution]\n", "[execution]\ncontext_tokens = 65536\n");
+    let pinned = store.update_document(&updated.stamp, &pinned).unwrap();
+    let ExecutionSettings::ManagedOmlx(managed) = &pinned.settings.execution else {
+        panic!("expected managed oMLX");
+    };
+    assert_eq!(managed.context_tokens, Some(65_536));
+    let mut settings = pinned.settings.clone();
+    settings.system_prompt = "another edit".into();
+    let kept = store.update(&pinned.stamp, settings).unwrap();
+    assert!(
+        kept.toml.contains("context_tokens = 65536"),
+        "{}",
+        kept.toml
+    );
+    let automatic = kept
+        .toml
+        .replace("context_tokens = 65536\n", "")
+        .replace("instances = 1\n", "");
+    let automatic = store.update_document(&kept.stamp, &automatic).unwrap();
+    let ExecutionSettings::ManagedOmlx(managed) = &automatic.settings.execution else {
+        panic!("expected managed oMLX");
+    };
+    assert_eq!((managed.instances, managed.context_tokens), (None, None));
+}
+
+#[test]
 fn managed_omlx_settings_reject_invalid_models_paths_and_bounds() {
     let base = "schema_version = 1\nrevision = 0\n[execution]\nmode = 'managed_omlx'\n";
     for invalid in [
@@ -1223,6 +1698,9 @@ fn managed_omlx_settings_reject_invalid_models_paths_and_bounds() {
         "python = '/python'\nmodel = 'not-in-catalog'\n",
         "python = '/python'\ninstances = 0\n",
         "python = '/python'\ninstances = 17\n",
+        "python = '/python'\ncontext_tokens = 16383\n",
+        "python = '/python'\ncontext_tokens = 1048577\n",
+        "python = '/python'\ncontext_pin = 65536\n",
         "python = '/python'\nidle_timeout_seconds = 30\n",
         "python = '/python'\nport = 0\n",
         "python = '/python'\nmax_active_runs = 0\n",

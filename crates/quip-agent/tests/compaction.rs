@@ -1,5 +1,7 @@
 use quip_agent::compaction::*;
-use quip_agent::context::{NativeProjection, project_native};
+use quip_agent::context::{
+    ContextEstimator, LocalEstimator, NativeProjection, SystemState, project_native,
+};
 use quip_types::*;
 use std::collections::VecDeque;
 use std::fs::Permissions;
@@ -55,6 +57,7 @@ fn manual<'a>(projection: &'a NativeProjection, policy: CompactionPolicy) -> Com
         41,
         policy,
         FixedContextCosts::default(),
+        LocalEstimator::for_policy(policy),
         CompactionReason::Manual,
     )
     .unwrap()
@@ -476,8 +479,15 @@ fn a_reserve_that_crowds_out_the_system_prompt_gives_way_to_the_automatic_one() 
     ]);
     // The trigger a manual compaction plans with, or why it cannot plan.
     let plan = |policy, fixed| {
-        plan_compaction(&history, 41, policy, fixed, CompactionReason::Manual)
-            .map(|plan| plan.map(|plan| plan.policy.trigger_tokens()))
+        plan_compaction(
+            &history,
+            41,
+            policy,
+            fixed,
+            LocalEstimator::for_policy(policy),
+            CompactionReason::Manual,
+        )
+        .map(|plan| plan.map(|plan| plan.policy.trigger_tokens()))
     };
     for system_prompt in [968_000, 1_000_000] {
         let costs = fixed(system_prompt);
@@ -854,8 +864,40 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
         Some(
             "the 1048576-token context cannot hold the system prompt and tool schemas (about \
              1000000 tokens) and a summary below its 983040-token compaction trigger; raise the \
-             context to 2097152 tokens or more"
+             context to 2097152 tokens or more with a capacity measurement or a context_tokens \
+             setting, or shorten the system prompt or project instructions such as AGENTS.md"
         )
+    );
+    // A generation limited to 32,768 tokens compacts at 24,576, and a chat
+    // under it is measured against that limit, not the model's.
+    let generation = maximum.with_ceiling(Some(32_768)).unwrap();
+    assert_eq!(generation.trigger_tokens(), 24_576);
+    assert_eq!(
+        chat.ceiling_shortfall(generation, fixed(10_000, 10_000, 0))
+            .as_deref(),
+        Some(
+            "the chat's 16384-token context ceiling cannot hold its system prompt and tool \
+             schemas (about 20000 tokens) and a summary below the compaction trigger; choose \
+             32768 tokens or more in /model"
+        )
+    );
+    // When even the generation cannot hold them, the shortfall names a
+    // larger context and how to get one, or a shorter prompt.
+    let shortfall = generation
+        .ceiling_shortfall(generation, fixed(15_000, 10_000, 0))
+        .unwrap();
+    assert!(
+        shortfall.starts_with("the 32768-token context cannot hold"),
+        "{shortfall}"
+    );
+    assert!(
+        shortfall.contains("raise the context to 65536 tokens or more with a capacity measurement"),
+        "{shortfall}"
+    );
+    assert!(
+        chat.ceiling_shortfall(generation, fixed(15_000, 10_000, 0))
+            .unwrap()
+            .starts_with("the 16384-token context cannot hold"),
     );
     // So does a lowered ceiling whose configured window cannot hold them.
     let linux = CompactionPolicy::for_capacity(32_768, 1_024).unwrap();
@@ -1012,6 +1054,57 @@ fn fixed_costs_charge_a_system_override_in_place_of_the_base_text() {
 }
 
 #[test]
+fn an_external_shortfall_names_the_smallest_choice_that_holds_fixed_costs() {
+    use quip_agent::compaction::FixedContextCosts;
+    let fixed = |tokens: u64| FixedContextCosts {
+        system_prompt: tokens / 2,
+        tool_schemas: tokens - tokens / 2,
+        images: 0,
+        other: 0,
+    };
+    // Claude's choices for a 1M model, each compacting 33,000 below it.
+    let at = |window| {
+        CompactionPolicy::for_external(window, 64_000, window - 33_000, ContextOverrides::default())
+            .unwrap()
+    };
+    let (small, medium, large) = (at(200_000), at(400_000), at(1_000_000));
+    let larger = [small, medium, large];
+    // A choice holds them when a summary still fits below its trigger, as
+    // a local ceiling does.
+    let room = small.summary_room();
+    assert_eq!(small.choice_shortfall(&larger, fixed(167_000 - room)), None);
+    assert!(
+        small
+            .choice_shortfall(&larger, fixed(167_000 - room + 1))
+            .is_some()
+    );
+    assert_eq!(
+        small.choice_shortfall(&larger, fixed(170_000)).as_deref(),
+        Some(
+            "the chat's 200000-token context ceiling cannot hold its system prompt and tool \
+             schemas (about 170000 tokens) and a summary below the compaction trigger; choose \
+             400000 tokens or more in /model"
+        )
+    );
+    assert!(
+        small
+            .choice_shortfall(&larger, fixed(500_000))
+            .unwrap()
+            .ends_with("choose 1000000 tokens or more in /model")
+    );
+    // When no choice holds them the largest is named, and at the largest
+    // compaction reports what it cannot fit.
+    assert!(
+        medium
+            .choice_shortfall(&larger, fixed(990_000))
+            .unwrap()
+            .ends_with("choose 1000000 tokens or more in /model")
+    );
+    assert_eq!(large.choice_shortfall(&larger, fixed(990_000)), None);
+    assert_eq!(small.choice_shortfall(&[], fixed(190_000)), None);
+}
+
+#[test]
 fn estimates_label_their_method_and_include_all_fixed_costs() {
     let mut projection = projection(vec![Message::text(Role::User, "history".repeat(100))]);
     projection.system.content = "Original system instruction".into();
@@ -1033,6 +1126,7 @@ fn estimates_label_their_method_and_include_all_fixed_costs() {
         7,
         CompactionPolicy::mac_qwen(),
         fixed,
+        &LocalEstimator::REPLAY,
         CompactionReason::Manual,
     )
     .unwrap()
@@ -1055,6 +1149,7 @@ fn estimates_label_their_method_and_include_all_fixed_costs() {
             7,
             CompactionPolicy::mac_qwen(),
             impossible,
+            &LocalEstimator::REPLAY,
             CompactionReason::Manual
         )
         .err(),
@@ -1071,6 +1166,7 @@ fn lazy_cursor_preserves_unicode_and_streams_large_json_arguments() {
             call_id: "call-one".into(),
             name: "write".into(),
             arguments: arguments.clone(),
+            item: None,
         }],
         tool_call_id: None,
         model: None,
@@ -1199,6 +1295,7 @@ async fn reconstructed_checkpoint_fits_including_wrapper_and_output_reserve() {
             41,
             policy,
             fixed,
+            LocalEstimator::for_policy(policy),
             CompactionReason::CapacityRecovery,
         )
         .unwrap()
@@ -1230,6 +1327,7 @@ async fn prior_summary_can_exceed_new_output_cap_when_it_fits_the_request() {
         41,
         CompactionPolicy::for_capacity(4_096, 4_096).unwrap(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -1257,9 +1355,16 @@ async fn threshold_can_shrink_only_the_prior_checkpoint_and_retain_the_entire_ta
         system_prompt: 6_000,
         ..FixedContextCosts::default()
     };
-    let plan = plan_compaction(&history, 41, policy, fixed, CompactionReason::Threshold)
-        .unwrap()
-        .unwrap();
+    let plan = plan_compaction(
+        &history,
+        41,
+        policy,
+        fixed,
+        LocalEstimator::for_policy(policy),
+        CompactionReason::Threshold,
+    )
+    .unwrap()
+    .unwrap();
     let ids = history.message_source_ids().collect::<Vec<_>>();
     assert_eq!(plan.first_kept, Some(ids[1]));
     assert_eq!(plan.messages_to_summarize().len(), 1);
@@ -1288,6 +1393,7 @@ async fn oversized_and_checkpoint_only_histories_stream_without_losing_prior_byt
                     41,
                     CompactionPolicy::for_capacity(4_096, 4_096).unwrap(),
                     FixedContextCosts::default(),
+                    &LocalEstimator::REPLAY,
                     reason,
                 )
                 .unwrap()
@@ -1328,6 +1434,7 @@ async fn failed_recovery_preserves_the_existing_checkpoint() {
         41,
         CompactionPolicy::for_capacity(4_096, 4_096).unwrap(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -1347,6 +1454,7 @@ fn tool_history(result: String) -> NativeProjection {
             call_id: "tool-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"fixture"}),
+            item: None,
         }],
         tool_call_id: None,
         model: None,
@@ -1376,6 +1484,7 @@ fn retention_keeps_whole_tool_groups_and_capacity_recovery_summarizes_giant_tail
         19,
         CompactionPolicy::for_capacity(32_768, 32_768).unwrap(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -1395,6 +1504,7 @@ fn pending_tool_calls_and_invalid_source_boundaries_are_never_summarized() {
             1,
             CompactionPolicy::mac_qwen(),
             FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
             CompactionReason::Manual
         ),
         Err(CompactionError::InvalidProjection(_))
@@ -1407,6 +1517,7 @@ fn pending_tool_calls_and_invalid_source_boundaries_are_never_summarized() {
             1,
             CompactionPolicy::mac_qwen(),
             FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
             CompactionReason::Manual
         ),
         Err(CompactionError::InvalidProjection(_))
@@ -1494,6 +1605,7 @@ async fn invalid_summaries_never_produce_a_checkpoint() {
                     call_id: "a".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({}),
+                    item: None,
                 }],
             },
             CompactionError::ToolCallingSummary,
@@ -1546,6 +1658,7 @@ async fn truncated_tool_calls_and_nontext_content_are_rejected_without_retry() {
                 call_id: "a".into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({}),
+                item: None,
             },
             CompactionError::ToolCallingSummary,
         ),
@@ -1809,6 +1922,7 @@ async fn summarizing_a_message_frees_its_image_tokens() {
                 images,
                 ..costs.fixed
             },
+            LocalEstimator::for_policy(policy),
             CompactionReason::Threshold,
         )
         .err(),
@@ -1819,6 +1933,7 @@ async fn summarizing_a_message_frees_its_image_tokens() {
         41,
         policy,
         costs.clone(),
+        LocalEstimator::for_policy(policy),
         CompactionReason::Threshold,
     )
     .unwrap()
@@ -1867,6 +1982,7 @@ fn threshold_shrinks_the_summary_to_keep_the_newest_image_prompt() {
         41,
         policy,
         costs.clone(),
+        LocalEstimator::for_policy(policy),
         CompactionReason::Threshold,
     )
     .unwrap()
@@ -1890,9 +2006,16 @@ fn threshold_shrinks_the_summary_to_keep_the_newest_image_prompt() {
     *text_costs.message_images.last_mut().unwrap() = 0;
     text.messages.last_mut().unwrap().content[0] =
         ContentBlock::text("x".repeat((retained * 8 / 9) as usize));
-    let plan = plan_compaction(&text, 41, policy, text_costs, CompactionReason::Threshold)
-        .unwrap()
-        .unwrap();
+    let plan = plan_compaction(
+        &text,
+        41,
+        policy,
+        text_costs,
+        LocalEstimator::for_policy(policy),
+        CompactionReason::Threshold,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(plan.first_kept, None);
     assert_eq!(plan.maximum_summary_tokens, 8_192);
 }
@@ -1907,9 +2030,14 @@ fn an_image_prompt_that_cannot_fit_beside_a_minimal_summary_is_never_summarized(
         CompactionReason::RequestLimit,
         CompactionReason::CapacityRecovery,
     ] {
-        let Err(CompactionError::NewestMessageTooLarge { tokens, limit }) =
-            plan_compaction(&history, 41, policy, costs.clone(), reason)
-        else {
+        let Err(CompactionError::NewestMessageTooLarge { tokens, limit }) = plan_compaction(
+            &history,
+            41,
+            policy,
+            costs.clone(),
+            LocalEstimator::for_policy(policy),
+            reason,
+        ) else {
             panic!("{reason:?} must refuse to summarize the newest images");
         };
         assert!(tokens > 8 * SCREENSHOT);
@@ -1917,9 +2045,16 @@ fn an_image_prompt_that_cannot_fit_beside_a_minimal_summary_is_never_summarized(
         assert!(limit + policy.summary_initial_output_tokens < policy.trigger_tokens());
     }
     // The user asked for manual compaction, which summarizes everything.
-    let plan = plan_compaction(&history, 41, policy, costs, CompactionReason::Manual)
-        .unwrap()
-        .unwrap();
+    let plan = plan_compaction(
+        &history,
+        41,
+        policy,
+        costs,
+        LocalEstimator::for_policy(policy),
+        CompactionReason::Manual,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(plan.first_kept, None);
 }
 
@@ -1933,6 +2068,7 @@ fn capacity_recovery_keeps_only_a_final_image_prompt() {
         41,
         policy,
         image_costs(&history, 10_000),
+        LocalEstimator::for_policy(policy),
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -1946,6 +2082,7 @@ fn capacity_recovery_keeps_only_a_final_image_prompt() {
         41,
         policy,
         image_costs(&text, 10_000),
+        LocalEstimator::for_policy(policy),
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -1959,6 +2096,7 @@ fn capacity_recovery_keeps_only_a_final_image_prompt() {
             41,
             policy,
             image_costs(&alone, 10_000),
+            LocalEstimator::for_policy(policy),
             CompactionReason::CapacityRecovery
         )
         .unwrap()
@@ -1978,14 +2116,22 @@ fn request_limits_keep_only_the_newest_unit_and_need_older_messages() {
             41,
             policy,
             costs.clone(),
+            LocalEstimator::for_policy(policy),
             CompactionReason::Threshold
         )
         .unwrap()
         .is_none()
     );
-    let plan = plan_compaction(&history, 41, policy, costs, CompactionReason::RequestLimit)
-        .unwrap()
-        .unwrap();
+    let plan = plan_compaction(
+        &history,
+        41,
+        policy,
+        costs,
+        LocalEstimator::for_policy(policy),
+        CompactionReason::RequestLimit,
+    )
+    .unwrap()
+    .unwrap();
     let ids = history.message_source_ids().collect::<Vec<_>>();
     assert_eq!(plan.first_kept, ids.last().copied());
     assert_eq!(plan.messages_to_summarize().len(), 32);
@@ -2002,6 +2148,7 @@ fn request_limits_keep_only_the_newest_unit_and_need_older_messages() {
             41,
             policy,
             image_costs(&alone, 10_000),
+            LocalEstimator::for_policy(policy),
             CompactionReason::RequestLimit
         )
         .unwrap()
@@ -2020,10 +2167,381 @@ fn image_costs_must_cover_every_message() {
             41,
             CompactionPolicy::mac_qwen(),
             costs,
+            &LocalEstimator::REPLAY,
             CompactionReason::Manual
         ),
         Err(CompactionError::InvalidProjection(_))
     ));
+}
+
+fn reasoning_history() -> NativeProjection {
+    let mut answer = Message::text(Role::Assistant, "The answer is in src/lib.rs.");
+    answer.content.insert(
+        0,
+        ContentBlock::thinking("Look for the parser first. ".repeat(40)),
+    );
+    let mut history = projection(vec![
+        Message::text(Role::User, "Where is the parser?"),
+        answer,
+        image_prompt("And in this screenshot?", 2),
+    ]);
+    history.system.content = "Original system instruction".into();
+    history
+        .system
+        .sections
+        .push(("goal".into(), "Finish the declared goal".into()));
+    history.system.tools.push(ToolDefinition {
+        name: "read".into(),
+        description: "Read an exact path".into(),
+        parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
+    });
+    history
+}
+
+#[test]
+fn the_local_estimator_reproduces_the_previous_estimates() {
+    // Per fixture: each message's tokens with thinking replayed and without,
+    // the request's tokens both ways, and the system prompt and tool schema
+    // costs. The message and request numbers are the ones the local estimate
+    // gave before the estimator existed, and the fixed costs those of the
+    // calibrated fixed-prompt estimate; a change to the count that both
+    // share fails here even when the two still agree.
+    type Pinned = (&'static [u64], &'static [u64], [u64; 2], [u64; 2]);
+    let fixtures: [(NativeProjection, Pinned); 5] = [
+        (
+            reasoning_history(),
+            (
+                &[58, 1_301, 309],
+                &[58, 72, 309],
+                [15_752, 14_523],
+                [54, 58],
+            ),
+        ),
+        (
+            tool_history("small tool result".repeat(30)),
+            (
+                &[508, 103, 616],
+                &[508, 103, 616],
+                [11_227, 11_227],
+                [32, 0],
+            ),
+        ),
+        (
+            tool_history("oversized tool output 🦊".repeat(20_000)),
+            (
+                &[508, 103, 585_042],
+                &[508, 103, 585_042],
+                [595_653, 595_653],
+                [32, 0],
+            ),
+        ),
+        (
+            screenshot_turns(4, image_prompt("Compare these four.", 4)),
+            (
+                &[183, 59, 183, 59, 183, 59, 183, 59, 552],
+                &[183, 59, 183, 59, 183, 59, 183, 59, 552],
+                [27_856, 27_856],
+                [32, 0],
+            ),
+        ),
+        (
+            checkpoint_projection("Prior summary", vec![Message::text(Role::User, "Continue")]),
+            (&[170, 44], &[170, 44], [10_214, 10_214], [32, 0]),
+        ),
+    ];
+    for (history, (replayed, without, requests, [system_prompt, tool_schemas])) in &fixtures {
+        let costs = image_costs(history, 10_000);
+        for (replay, pinned, request) in
+            [(true, replayed, requests[0]), (false, without, requests[1])]
+        {
+            let estimator = LocalEstimator::new(replay);
+            let tokens = history
+                .messages
+                .iter()
+                .map(|message| estimator.message_tokens(message))
+                .collect::<Vec<_>>();
+            assert_eq!(&tokens, pinned, "replay: {replay}");
+            let total = pinned.iter().sum::<u64>();
+            assert_eq!(estimator.messages_tokens(&history.messages), total);
+            assert_eq!(
+                estimate_messages_for_context(&history.messages, replay).tokens,
+                total
+            );
+            assert_eq!(
+                estimator.request_tokens(history, &costs),
+                TokenEstimate {
+                    tokens: request,
+                    method: EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
+                }
+            );
+            assert_eq!(request, total + costs.total());
+            assert_eq!(
+                estimator.fixed_costs(&history.system),
+                FixedContextCosts {
+                    system_prompt: *system_prompt,
+                    tool_schemas: *tool_schemas,
+                    images: 0,
+                    other: 0,
+                }
+            );
+            assert_eq!(
+                estimator.fixed_costs(&history.system),
+                FixedContextCosts::from_system(&history.system, 0, 0)
+            );
+        }
+    }
+    let fixtures = fixtures.map(|(history, _)| history);
+    let reasoning = &fixtures[0];
+    assert!(
+        LocalEstimator::REPLAY.messages_tokens(&reasoning.messages)
+            > LocalEstimator::WITHOUT_THINKING.messages_tokens(&reasoning.messages),
+        "thinking counts only when it is replayed"
+    );
+    let mut policy = CompactionPolicy::mac_qwen();
+    assert_eq!(*LocalEstimator::for_policy(policy), LocalEstimator::REPLAY);
+    policy.replay_thinking = false;
+    assert_eq!(
+        *LocalEstimator::for_policy(policy),
+        LocalEstimator::WITHOUT_THINKING
+    );
+}
+
+#[test]
+fn sealed_thinking_stays_out_of_local_estimates_and_summary_transcripts() {
+    let blobs = quip_store::BlobStore::in_memory();
+    let long = "SEALED-BLOB-REASONING ".repeat(1_000);
+    let source = blobs
+        .put(long.as_bytes(), "text/plain", long.len() as u64)
+        .unwrap();
+    let seal = || {
+        Some(Box::new(ReasoningSeal {
+            family: SealFamily::Anthropic,
+            model: "claude-opus-5-5".into(),
+            endpoint: "3f9c0a61d2b84e07".into(),
+            kind: SealKind::Signature,
+            payload: "SEAL-PAYLOAD".into(),
+            item_id: None,
+            summary: Vec::new(),
+        }))
+    };
+    let mut unsealed = Message::text(Role::Assistant, "answer");
+    unsealed
+        .content
+        .insert(0, ContentBlock::thinking("unsealed reasoning"));
+    let mut sealed = unsealed.clone();
+    sealed.content.splice(
+        0..0,
+        [
+            ContentBlock::Thinking {
+                text: "SEALED-REASONING ".repeat(50),
+                seal: seal(),
+            },
+            ContentBlock::TextBlob {
+                source,
+                preview: "SEALED-BLOB-REASONING".into(),
+                kind: TextBlobKind::Thinking,
+                seal: seal(),
+                item: None,
+            },
+        ],
+    );
+    sealed.content.push(ContentBlock::Thinking {
+        text: "SEALED-FOREIGN".into(),
+        seal: Some(Box::new(ReasoningSeal::unreadable())),
+    });
+    for replay in [true, false] {
+        let estimator = LocalEstimator::new(replay);
+        assert_eq!(
+            estimator.message_tokens(&sealed),
+            estimator.message_tokens(&unsealed),
+            "replay: {replay}"
+        );
+    }
+    assert!(
+        LocalEstimator::REPLAY.message_tokens(&unsealed)
+            > LocalEstimator::WITHOUT_THINKING.message_tokens(&unsealed),
+        "unsealed thinking still counts when it is replayed"
+    );
+    let transcript = |message: &Message| {
+        let mut cursor = TranscriptCursor::with_blobs(std::slice::from_ref(message), &blobs);
+        let mut result = String::new();
+        while let Some((chunk, next)) = cursor.preview(509).unwrap() {
+            result.push_str(&chunk);
+            cursor = next;
+        }
+        result
+    };
+    let summarized = transcript(&sealed);
+    assert!(!summarized.contains("SEALED"), "{summarized}");
+    assert!(summarized.contains("unsealed reasoning") && summarized.contains("answer"));
+    assert_eq!(summarized, transcript(&unsealed));
+}
+
+/// Charges every message `per_message` tokens, and a summary containing
+/// `large` far more than any window, so a test can see where each number
+/// came from.
+struct Flat {
+    per_message: u64,
+    large: &'static str,
+}
+
+impl ContextEstimator for Flat {
+    fn request_tokens(&self, projection: &NativeProjection, costs: &ContextCosts) -> TokenEstimate {
+        TokenEstimate {
+            tokens: self.messages_tokens(&projection.messages) + costs.total(),
+            method: EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
+        }
+    }
+
+    fn message_tokens(&self, message: &Message) -> u64 {
+        let large = message.content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text, .. } if text.contains(self.large)),
+        );
+        if large { 1 << 40 } else { self.per_message }
+    }
+
+    fn fixed_costs(&self, _: &SystemState) -> FixedContextCosts {
+        FixedContextCosts::default()
+    }
+}
+
+#[tokio::test]
+async fn plans_size_the_threshold_retention_and_summary_with_their_estimator() {
+    let history = projection(
+        (0..6)
+            .map(|turn| {
+                let role = if turn % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                };
+                Message::text(role, format!("Turn {turn}: ").repeat(1_000))
+            })
+            .collect(),
+    );
+    let ids = history.message_source_ids().collect::<Vec<_>>();
+    let mut policy = CompactionPolicy::for_capacity(65_536, 4_096).unwrap();
+    policy.keep_recent_tokens = 250;
+    let fixed = FixedContextCosts::default();
+    let local = plan_compaction(
+        &history,
+        41,
+        policy,
+        fixed,
+        LocalEstimator::for_policy(policy),
+        CompactionReason::Threshold,
+    )
+    .unwrap()
+    .expect("about 54K local tokens pass the 48K trigger");
+    assert_eq!(
+        local.estimated_tokens_before.tokens,
+        estimate_messages(&history.messages).tokens
+    );
+    // No single local message fits 250 tokens, so only the newest is kept.
+    assert_eq!(local.first_kept, ids.last().copied());
+
+    let flat = Flat {
+        per_message: 100,
+        large: "LARGE-SUMMARY",
+    };
+    assert!(
+        plan_compaction(
+            &history,
+            41,
+            policy,
+            fixed,
+            &flat,
+            CompactionReason::Threshold,
+        )
+        .unwrap()
+        .is_none(),
+        "600 tokens never reach the trigger"
+    );
+    let plan = plan_compaction(&history, 41, policy, fixed, &flat, CompactionReason::Manual)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.estimated_tokens_before.tokens, 600);
+    assert_eq!(plan.estimated_retained_tokens.tokens, 200);
+    assert_eq!(plan.first_kept, Some(ids[4]));
+    assert_eq!(plan.messages_to_summarize().len(), 4);
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("Short summary."))]);
+    prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+
+    // The summary check counts the checkpoint with the same estimator.
+    let plan = plan_compaction(&history, 41, policy, fixed, &flat, CompactionReason::Manual)
+        .unwrap()
+        .unwrap();
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("A LARGE-SUMMARY."))]);
+    assert!(matches!(
+        prepare_checkpoint(plan, &mut provider, &Cancellation::default()).await,
+        Err(CompactionError::SummaryTooLarge { tokens, .. }) if tokens == 1 << 40
+    ));
+}
+
+#[test]
+fn external_policies_trigger_at_the_cli_threshold_less_the_output_reserve() {
+    // EP §5.7's worked numbers for a 128K-output Claude model; Claude Code
+    // compacts 33,000 tokens below the window.
+    for (window, output, trigger) in [
+        (400_000, 32_768, 367_000),
+        (200_000, 25_000, 167_000),
+        (1_000_000, 32_768, 967_000),
+    ] {
+        let policy = CompactionPolicy::for_external(
+            window,
+            128_000,
+            window - 33_000,
+            ContextOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(policy.context_window, window);
+        assert_eq!(policy.output_tokens, output, "{window}");
+        assert_eq!(policy.trigger_tokens(), trigger, "{window}");
+        assert_eq!(policy.reserve_tokens, window - trigger);
+    }
+    // A CLI threshold above the window less the output reserve is lowered to it.
+    let policy =
+        CompactionPolicy::for_external(100_000, 64_000, 99_000, ContextOverrides::default())
+            .unwrap();
+    assert_eq!(policy.output_tokens, 12_500);
+    assert_eq!(policy.trigger_tokens(), 87_500);
+}
+
+/// The `[context]` settings reach an external policy (EP §5.7): a reserve
+/// lowers the trigger below the CLI's threshold but never raises it, the
+/// tail and automatic compaction apply as they do locally, and rebuilding
+/// the policy under other settings keeps the CLI's threshold.
+#[test]
+fn context_settings_apply_to_external_policies_only_lowering_the_trigger() {
+    let overrides = |reserve, keep_recent| ContextOverrides {
+        automatic: false,
+        reserve,
+        keep_recent,
+    };
+    let external = |settings| CompactionPolicy::for_external(400_000, 128_000, 367_000, settings);
+    let earlier = external(overrides(Some(50_000), Some(20_000))).unwrap();
+    assert_eq!(earlier.trigger_tokens(), 350_000);
+    assert_eq!(earlier.reserve_tokens, 50_000);
+    assert_eq!(earlier.reserve_clamp, None);
+    assert_eq!(earlier.keep_recent_tokens, 20_000);
+    assert!(!earlier.automatic());
+    assert_eq!(earlier.external_trigger, Some(367_000));
+    // A reserve smaller than the CLI's leaves its threshold, and says the
+    // backend set the reserve.
+    let later = external(overrides(Some(20_000), None)).unwrap();
+    assert_eq!(later.trigger_tokens(), 367_000);
+    assert_eq!(later.reserve_clamp, Some(ContextClamp::Backend));
+    // Applying settings to the CLI's policy is building it with them, and
+    // dropping them again restores the CLI's threshold.
+    let plain = external(ContextOverrides::default()).unwrap();
+    assert_eq!(
+        plain.with_overrides(overrides(Some(50_000), Some(20_000))),
+        earlier
+    );
+    assert_eq!(earlier.with_overrides(ContextOverrides::default()), plain);
+    assert_eq!(plain.trigger_tokens(), 367_000);
 }
 
 /// A format 2 mail batch from a child, one message per body.
@@ -2116,6 +2634,7 @@ async fn compaction_keeps_the_newest_unread_mail() {
         41,
         CompactionPolicy::mac_qwen(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -2144,6 +2663,7 @@ async fn compaction_keeps_the_newest_unread_mail() {
         42,
         CompactionPolicy::mac_qwen(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -2174,6 +2694,7 @@ async fn a_second_capacity_recovery_keeps_the_unread_mail() {
             41,
             CompactionPolicy::mac_qwen(),
             FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
             CompactionReason::CapacityRecovery,
         )
         .unwrap()
@@ -2222,6 +2743,7 @@ fn request_limit_compaction_keeps_the_newest_unread_mail() {
         41,
         CompactionPolicy::mac_qwen(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::RequestLimit,
     )
     .unwrap()
@@ -2257,6 +2779,7 @@ async fn capacity_recovery_projects_an_oversized_batch_as_excerpts() {
         41,
         policy,
         FixedContextCosts::default(),
+        LocalEstimator::for_policy(policy),
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -2271,7 +2794,7 @@ async fn capacity_recovery_projects_an_oversized_batch_as_excerpts() {
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<String>();

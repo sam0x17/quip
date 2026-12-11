@@ -6,6 +6,7 @@
 //! Source attribution for its compatibility rules is retained in `UPSTREAM-NOTICE.md` beside this module.
 
 pub mod counters;
+mod estimate;
 mod groups;
 pub mod legacy;
 mod mail;
@@ -14,6 +15,7 @@ pub mod notices;
 pub(crate) mod stored;
 mod system;
 
+pub use estimate::{ContextEstimator, ExternalChatState, ExternalEstimator, LocalEstimator};
 pub use groups::MessageGroup;
 pub use mail::whole_mail;
 pub use native::{

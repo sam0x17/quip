@@ -971,7 +971,7 @@ async fn known_refusal(client: &mut Client, run: RunId) -> String {
     let outcome = tool.outcome.as_ref().unwrap();
     assert!(outcome.is_error, "{outcome:?}");
     assert_ne!(outcome.structured_content["outcome_unknown"], true);
-    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+    let [ContentBlock::Text { text, .. }] = &outcome.content[..] else {
         panic!("expected one text block: {outcome:?}");
     };
     text.clone()

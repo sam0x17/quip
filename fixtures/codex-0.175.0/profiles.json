@@ -1,0 +1,164 @@
+{
+ "codex_version": "0.175.0",
+ "command": [
+  "debug",
+  "prompt-input",
+  "hi"
+ ],
+ "about": "Q19: how Codex 0.175.0 reads profiles. Each case ran `codex [--profile <profile>] debug prompt-input hi` with a fresh CODEX_HOME holding only `files`, offline (see README.md). `codex` is the observed exit status, the start of stderr's first line and, where that line names a temporary path, a part after it; `quip` is what Quip's resolver reports for the same files with [providers.codex] profile set to `profile`.",
+ "cases": [
+  {
+   "name": "a legacy table blocks the selected profile",
+   "files": {
+    "config.toml": "[profiles.work]\nmodel = \"gpt-5.5\"\n"
+   },
+   "profile": "work",
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: --profile `work` cannot be used while"
+   },
+   "quip": {
+    "code": "codex.legacy_profile"
+   }
+  },
+  {
+   "name": "the selected profile's file is read",
+   "files": {
+    "config.toml": "",
+    "work.config.toml": "model_provider = \"absent-provider\"\n"
+   },
+   "profile": "work",
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: Model provider `absent-provider` not found"
+   },
+   "quip": {
+    "code": "codex.provider_not_found",
+    "provider": "absent-provider",
+    "source": "profile_config"
+   }
+  },
+  {
+   "name": "without a selected profile its file is not read",
+   "files": {
+    "config.toml": "",
+    "work.config.toml": "model_provider = \"absent-provider\"\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 0
+   },
+   "quip": {
+    "code": "codex.needs_codex_login",
+    "provider": "openai",
+    "source": "default"
+   }
+  },
+  {
+   "name": "a legacy profile line blocks Codex",
+   "files": {
+    "config.toml": "profile = \"work\"\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: legacy `profile = \"work\"` config is no longer supported"
+   },
+   "quip": {
+    "code": "codex.legacy_profile"
+   }
+  },
+  {
+   "name": "a legacy table for another profile is never read",
+   "files": {
+    "config.toml": "[profiles.other]\nmodel_provider = \"absent-provider\"\n",
+    "work.config.toml": ""
+   },
+   "profile": "work",
+   "codex": {
+    "exit": 0
+   },
+   "quip": {
+    "code": "codex.needs_codex_login",
+    "provider": "openai",
+    "source": "default"
+   }
+  },
+  {
+   "name": "a syntax error in the user config stops Codex",
+   "files": {
+    "config.toml": "model_provider = \"gw\"\n[model_providers.gw\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: ",
+    "stderr_contains": "config.toml:2:20: unclosed table, expected `]`"
+   },
+   "quip": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in the selected profile stops Codex",
+   "files": {
+    "config.toml": "",
+    "work.config.toml": "model_provider = \"corp\n"
+   },
+   "profile": "work",
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: ",
+    "stderr_contains": "work.config.toml:1:23: invalid basic string"
+   },
+   "quip": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed provider key stops Codex",
+   "files": {
+    "config.toml": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = [\"https://gw.example/v1\"]\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: ",
+    "stderr_contains": "config.toml:4:12: invalid type: sequence, expected a string"
+   },
+   "quip": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a reserved provider id stops Codex",
+   "files": {
+    "config.toml": "[model_providers.ollama]\nname = \"x\"\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: ",
+    "stderr_contains": "model_providers contains reserved built-in provider IDs: `ollama`"
+   },
+   "quip": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "an openai table at Codex's defaults is accepted",
+   "files": {
+    "config.toml": "[model_providers.openai]\nrequires_openai_auth = false\nwire_api = \"responses\"\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 0
+   },
+   "quip": {
+    "code": "codex.needs_codex_login",
+    "provider": "openai",
+    "source": "default"
+   }
+  }
+ ]
+}

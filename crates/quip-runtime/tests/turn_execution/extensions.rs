@@ -105,10 +105,9 @@ fn model_saw(request: &Value, text: &str) -> bool {
 
 fn outcome_contains(tool: &ToolInvocation, text: &str) -> bool {
     tool.outcome.as_ref().is_some_and(|result| {
-        result
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::Text { text: body } if body.contains(text)))
+        result.content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text: body, .. } if body.contains(text)),
+        )
     })
 }
 
@@ -768,7 +767,7 @@ fn tool_report(tool: &ToolInvocation) -> String {
         .content
         .iter()
         .map(|block| match block {
-            ContentBlock::Text { text } => text.as_str(),
+            ContentBlock::Text { text, .. } => text.as_str(),
             other => panic!("unexpected content {other:?}"),
         })
         .collect()

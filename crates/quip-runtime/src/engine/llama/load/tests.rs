@@ -1,0 +1,1562 @@
+use super::*;
+use crate::engine::llama::{
+    LlamaGate,
+    fake_router::{
+        FREE_AFTER_MIB, FakeProc, FakeRouter, LoadScript, MODEL, ProgressScript, ROUTER_PID,
+        WORKER_MIB, alive, full_offload_memory, memory,
+    },
+    gpu::ComputeApp,
+    idle,
+    placement::{Evidence, MemoryReports, SseTask, WeightPlacement, watch_memory_reports},
+};
+use quip_agent::executor::InferenceGate;
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::{Arc, Mutex as StdMutex, atomic::AtomicBool},
+};
+use tokio::sync::{RwLock, watch};
+
+const EXPECTED: WeightPlacement = WeightPlacement {
+    gpu_bytes: 17_157_345_792,
+    host_bytes: 29_715_747_712 - 17_644_137_984,
+    projector_bytes: 899_263_424,
+};
+const CONTEXT: u32 = 184_320;
+/// The capacity planner's estimate for these weights and projector.
+const ESTIMATE: VramModel = VramModel {
+    weights_bytes: EXPECTED.gpu_bytes,
+    projector_bytes: EXPECTED.projector_bytes,
+    overhead: crate::capacity::plan::QWEN4_B13085_OVERHEAD,
+};
+/// File-backed RSS after a full load and after a spilled one, in KiB.
+const FULL_RSS_KIB: u64 = 576_716;
+const SPILLED_RSS_KIB: u64 = 16_462_643;
+
+fn timing() -> LoadTiming {
+    LoadTiming {
+        stall: Duration::from_secs(10),
+        limit: Duration::from_secs(20),
+        poll: Duration::from_millis(20),
+        unload_timeout: Duration::from_secs(5),
+        unresponsive_polls: 5,
+        gpu_poll: Duration::from_secs(5),
+        retry_interval: Duration::from_secs(300),
+    }
+}
+
+/// A wait clock that moves only when the test advances it. Load polling
+/// keeps real time.
+struct ManualClock {
+    start: Instant,
+    elapsed: watch::Sender<Duration>,
+    /// Every wait sleep the loader has started.
+    sleeps: StdMutex<Vec<Duration>>,
+}
+
+impl ManualClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start: Instant::now(),
+            elapsed: watch::channel(Duration::ZERO).0,
+            sleeps: StdMutex::default(),
+        })
+    }
+
+    fn advance(&self, by: Duration) {
+        self.elapsed.send_modify(|elapsed| *elapsed += by);
+    }
+
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.lock().unwrap().clone()
+    }
+
+    /// Wait until the loader has started `count` wait sleeps.
+    async fn slept(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.sleeps.lock().unwrap().len() < count {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the dispatch never started wait {count}"));
+    }
+
+    /// Advance one poll at a time up to `total`, waiting for each poll.
+    async fn poll_for(&self, total: Duration) {
+        let step = timing().gpu_poll;
+        for _ in 0..total.as_secs() / step.as_secs() {
+            let polls = self.sleeps().len();
+            self.advance(step);
+            self.slept(polls + 1).await;
+        }
+    }
+}
+
+impl WaitClock for ManualClock {
+    fn now(&self) -> Instant {
+        self.start + *self.elapsed.borrow()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.sleeps.lock().unwrap().push(duration);
+        let deadline = *self.elapsed.borrow() + duration;
+        let mut elapsed = self.elapsed.subscribe();
+        Box::pin(async move {
+            let _ = elapsed.wait_for(|elapsed| *elapsed >= deadline).await;
+        })
+    }
+}
+
+const PRESET: &str = "preset-digest";
+
+/// A private directory for the fake `/proc` tree and the VRAM records.
+fn private_temp() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+/// A dispatch gate over the fake router, with GPU admission always granted.
+struct Harness {
+    fake: FakeRouter,
+    gate: LlamaGate,
+    clock: Arc<ManualClock>,
+    _directories: Vec<tempfile::TempDir>,
+    _reports: Option<SseTask>,
+}
+
+impl Harness {
+    async fn cpu() -> Self {
+        let fake = FakeRouter::start().await;
+        let loader = Loader::new(fake.router(true), ROUTER_PID, CONTEXT, None, timing());
+        Self::with_loader(fake, loader, Vec::new(), None)
+    }
+
+    /// GPU offload with the placement check, a fake `/proc` and GPU, and the
+    /// event stream reader.
+    async fn gpu(rss_file_kib: u64, memory: Option<serde_json::Value>) -> Self {
+        Self::gpu_with(rss_file_kib, memory, timing()).await
+    }
+
+    async fn gpu_with(
+        rss_file_kib: u64,
+        memory: Option<serde_json::Value>,
+        timing: LoadTiming,
+    ) -> Self {
+        Self::gpu_recorded(rss_file_kib, memory, timing, private_temp()).await
+    }
+
+    /// GPU offload whose VRAM records live in `records`.
+    async fn gpu_recorded(
+        rss_file_kib: u64,
+        memory: Option<serde_json::Value>,
+        timing: LoadTiming,
+        records: tempfile::TempDir,
+    ) -> Self {
+        Self::gpu_sized(
+            rss_file_kib,
+            memory,
+            timing,
+            records,
+            CONTEXT,
+            Some(ESTIMATE),
+        )
+        .await
+    }
+
+    /// GPU offload at `context` tokens, with the planning estimate
+    /// `estimate`.
+    async fn gpu_sized(
+        rss_file_kib: u64,
+        memory: Option<serde_json::Value>,
+        timing: LoadTiming,
+        records: tempfile::TempDir,
+        context: u32,
+        estimate: Option<VramModel>,
+    ) -> Self {
+        let fake = FakeRouter::start().await;
+        let proc = private_temp();
+        fake.with(|state| {
+            state.proc = Some(FakeProc {
+                root: proc.path().to_owned(),
+                rss_file_kib,
+            });
+            state.memory = memory;
+        });
+        let reports = MemoryReports::new();
+        let task = watch_memory_reports(fake.router(true), reports.clone());
+        let placement = PlacementCheck::new(EXPECTED, reports)
+            .with_proc_root(proc.path().to_owned(), Duration::from_millis(500));
+        let offload = Offload {
+            placement,
+            gpu: fake.gpu_read(),
+            expected: ExpectedVram::open(records.path(), PRESET.into(), context),
+            estimate,
+        };
+        let loader = Loader::new(
+            fake.router(true),
+            ROUTER_PID,
+            context,
+            Some(offload),
+            timing,
+        );
+        Self::with_loader(fake, loader, vec![proc, records], Some(task))
+    }
+
+    fn with_loader(
+        fake: FakeRouter,
+        loader: Loader,
+        directories: Vec<tempfile::TempDir>,
+        reports: Option<SseTask>,
+    ) -> Self {
+        let clock = ManualClock::new();
+        let gate = LlamaGate {
+            transition: Arc::new(RwLock::new(())),
+            accepting: AtomicBool::new(true),
+            pid: ROUTER_PID,
+            owned: Arc::new(|| true),
+            activity: idle::Activity::new(),
+            loader: loader.with_clock(clock.clone()),
+        };
+        Self {
+            fake,
+            gate,
+            clock,
+            _directories: directories,
+            _reports: reports,
+        }
+    }
+
+    /// Run a dispatch beside `test`, which drives the fake and the clock
+    /// while the dispatch waits.
+    async fn dispatch_while(&self, test: impl Future<Output = ()>) -> Result<(), String> {
+        let (result, ()) = tokio::join!(self.dispatch(), test);
+        result
+    }
+
+    fn waiting(&self) -> Option<String> {
+        self.gate.loader.wait_status()
+    }
+
+    fn gpu_reads(&self) -> usize {
+        self.fake.with(|state| state.gpu_reads)
+    }
+
+    async fn dispatch(&self) -> Result<(), String> {
+        let _lease = self.gate.acquire()?;
+        self.gate.check_dispatch().await
+    }
+
+    /// The last full load the loader has recorded.
+    fn recorded(&self) -> Option<FullLoad> {
+        self.gate.loader.offload.as_ref()?.expected.last()
+    }
+}
+
+#[tokio::test]
+async fn an_unloaded_model_is_loaded_before_dispatch_and_only_once() {
+    let harness = Harness::cpu().await;
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.status(), "loaded");
+    assert_eq!(harness.fake.load_requests(), 1);
+    let worker = harness.fake.model_pid().unwrap();
+    assert!(alive(worker));
+
+    harness.dispatch().await.unwrap();
+    harness.fake.request().await;
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.model_pid(), Some(worker));
+}
+
+#[tokio::test]
+async fn a_model_another_client_loaded_gets_no_second_load_request() {
+    let harness = Harness::cpu().await;
+    harness.fake.load().await;
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_worker_that_exits_after_dispatch_is_not_reloaded_by_a_request() {
+    let harness = Harness::cpu().await;
+    harness.dispatch().await.unwrap();
+    let worker = harness.fake.model_pid().unwrap();
+    // The worker exits between the dispatch check and the turn's requests.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    assert!(!alive(worker));
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://{}/v1/chat/completions",
+            harness.fake.address
+        ))
+        .bearer_auth(crate::engine::llama::fake_router::KEY)
+        .body(serde_json::json!({"model": MODEL}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(harness.fake.model_pid(), None);
+    // The next dispatch loads and checks it again.
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert!(alive(harness.fake.model_pid().unwrap()));
+}
+
+#[tokio::test]
+async fn a_failed_load_blocks_dispatch_with_the_exit_code() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    // A display holds 50 MiB, which the estimated need of 24,000 MiB still
+    // admits.
+    harness.fake.with(|state| {
+        state.load = LoadScript::Fail(1);
+        state.gpu.non_compute_mib = 50;
+    });
+    let error = harness.dispatch().await.unwrap_err();
+    assert_eq!(
+        error,
+        "model name=local-qwen4 failed to load: its llama.cpp worker exited with code 1; \
+         the GPU had 24,016 MiB free. The weights and the 184,320-token context must fit in \
+         free GPU memory; free GPU memory or lower context_tokens"
+    );
+    assert_eq!(harness.fake.load_requests(), 1);
+
+    // The next dispatch tries again once the GPU has room.
+    harness.fake.with(|state| state.load = LoadScript::Succeed);
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_cpu_load_names_the_exit_code_without_gpu_advice() {
+    let harness = Harness::cpu().await;
+    harness
+        .fake
+        .with(|state| state.load = LoadScript::Fail(134));
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "model name=local-qwen4 failed to load: its llama.cpp worker exited with code 134"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_status_connection_is_a_named_error() {
+    let harness = Harness::cpu().await;
+    harness.fake.with(|state| state.drop_status = true);
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp stopped responding while loading local-qwen4"
+    );
+    assert_eq!(harness.fake.load_requests(), 0);
+}
+
+#[tokio::test]
+async fn a_load_without_progress_is_unloaded_after_the_stall_timeout() {
+    let fake = FakeRouter::start().await;
+    fake.with(|state| state.load = LoadScript::Stuck);
+    let timing = LoadTiming {
+        stall: Duration::from_secs(1),
+        ..timing()
+    };
+    // Without GPU offload there is no event stream, so no progress either.
+    let loader = Loader::new(fake.router(true), ROUTER_PID, CONTEXT, None, timing);
+    let harness = Harness::with_loader(fake, loader, Vec::new(), None);
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp reported no progress loading local-qwen4 for 1 seconds"
+    );
+    assert_eq!(harness.fake.unload_requests(), 1);
+    harness.fake.wait_for("unloaded").await;
+}
+
+/// GPU offload with a one-second stall timeout and a worker that reports
+/// loading progress every 100 ms.
+async fn progressing(reports: u32, repeat: bool, limit: Duration) -> Harness {
+    let timing = LoadTiming {
+        stall: Duration::from_secs(1),
+        limit,
+        ..timing()
+    };
+    let harness = Harness::gpu_with(FULL_RSS_KIB, Some(full_offload_memory()), timing).await;
+    harness.fake.with(|state| {
+        state.progress = Some(ProgressScript {
+            interval: Duration::from_millis(100),
+            reports,
+            repeat,
+        });
+    });
+    harness
+}
+
+#[tokio::test]
+async fn a_load_that_keeps_progressing_outlives_the_stall_timeout() {
+    let harness = progressing(u32::MAX, false, Duration::from_secs(20)).await;
+    // A cold read from slow storage: three stall timeouts long.
+    harness
+        .fake
+        .with(|state| state.load_delay = Duration::from_secs(3));
+    let started = Instant::now();
+    harness.dispatch().await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(harness.fake.status(), "loaded");
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+}
+
+#[tokio::test]
+async fn a_load_whose_progress_stops_is_unloaded_after_the_stall_timeout() {
+    // Progress for 1.5 seconds, then silence while the model stays loading.
+    let harness = progressing(15, false, Duration::from_secs(20)).await;
+    harness.fake.with(|state| state.load = LoadScript::Stuck);
+    let started = Instant::now();
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp reported no progress loading local-qwen4 for 1 seconds"
+    );
+    // The stall is counted from the last report, not from the load request.
+    assert!(started.elapsed() >= Duration::from_millis(2_500));
+    assert_eq!(harness.fake.unload_requests(), 1);
+    harness.fake.wait_for("unloaded").await;
+}
+
+#[tokio::test]
+async fn a_repeated_progress_value_is_not_progress() {
+    let harness = progressing(u32::MAX, true, Duration::from_secs(20)).await;
+    harness.fake.with(|state| state.load = LoadScript::Stuck);
+    let started = Instant::now();
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp reported no progress loading local-qwen4 for 1 seconds"
+    );
+    assert!(started.elapsed() < Duration::from_millis(2_500));
+    assert_eq!(harness.fake.unload_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_progressing_load_still_ends_at_the_limit() {
+    let harness = progressing(u32::MAX, false, Duration::from_secs(2)).await;
+    harness.fake.with(|state| state.load = LoadScript::Stuck);
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp did not finish loading local-qwen4 within 2 seconds"
+    );
+    assert_eq!(harness.fake.unload_requests(), 1);
+    harness.fake.wait_for("unloaded").await;
+}
+
+#[tokio::test]
+async fn a_refused_load_request_is_a_named_error() {
+    let harness = Harness::cpu().await;
+    harness
+        .fake
+        .with(|state| state.load = LoadScript::Refuse("500 Internal Server Error"));
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp refused to load local-qwen4 (HTTP 500)"
+    );
+}
+
+#[tokio::test]
+async fn a_load_that_ends_without_a_failure_is_interrupted() {
+    let harness = Harness::cpu().await;
+    harness.fake.with(|state| state.load = LoadScript::Stuck);
+    let control = harness.fake.control();
+    let fake = harness.fake.clone();
+    let unload = tokio::spawn(async move {
+        fake.wait_for("loading").await;
+        control.unload(MODEL).await.unwrap();
+    });
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp stopped loading local-qwen4 before it was ready"
+    );
+    unload.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unowned_listener_gets_no_load_request() {
+    let fake = FakeRouter::start().await;
+    let loader = Loader::new(fake.router(false), ROUTER_PID, CONTEXT, None, timing());
+    assert_eq!(
+        loader.ensure_loaded(&idle::Activity::new()).await,
+        Err(LoadError::ListenerUnavailable)
+    );
+    assert_eq!(fake.load_requests(), 0);
+}
+
+#[tokio::test]
+async fn a_fully_offloaded_load_is_verified_once() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness.dispatch().await.unwrap();
+    let worker = harness.fake.model_pid().unwrap();
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+    assert!(alive(worker));
+}
+
+#[tokio::test]
+async fn the_file_backed_rss_alone_can_verify_full_offload() {
+    // An older router sends no memory report.
+    let harness = Harness::gpu(FULL_RSS_KIB, None).await;
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.unload_requests(), 0);
+}
+
+async fn assert_unloaded(harness: &Harness, worker: u32) {
+    assert_eq!(harness.fake.unload_requests(), 1);
+    assert_eq!(harness.fake.status(), "unloaded");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while alive(worker) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the spilled worker kept running");
+}
+
+/// Dispatch until a spilled load has been unloaded and the dispatch waits,
+/// then cancel it. Returns the wait message and the worker.
+async fn spilled(harness: &Harness) -> (String, u32) {
+    // Boxed, so that dropping it cancels the dispatch here.
+    let mut dispatch = Box::pin(harness.dispatch());
+    tokio::select! {
+        result = &mut dispatch => panic!("a spilled load must wait, not end with {result:?}"),
+        () = harness.clock.slept(1) => {}
+    }
+    let message = harness.waiting().expect("a waiting dispatch shows why");
+    drop(dispatch);
+    assert_eq!(harness.waiting(), None);
+    let workers = harness.fake.with(|state| state.workers.clone());
+    assert_eq!(workers.len(), 1);
+    (message, workers[0])
+}
+
+const RETRY_NOTE: &str = "Quip loads it again at most once every 5 minutes.";
+
+/// Dispatch a load that blocks the run, and return the error and the worker.
+async fn blocked(harness: &Harness) -> (String, u32) {
+    let error = harness.dispatch().await.unwrap_err();
+    assert_eq!(harness.waiting(), None);
+    let workers = harness.fake.with(|state| state.workers.clone());
+    assert_eq!(workers.len(), 1);
+    (error, workers[0])
+}
+
+#[tokio::test]
+async fn a_load_with_model_file_pages_resident_is_unloaded() {
+    // Nothing shows that this load ever fit, and no other compute process
+    // was on the GPU, so waiting would hide that it does not fit.
+    let harness = Harness::gpu(SPILLED_RSS_KIB, Some(full_offload_memory())).await;
+    let (error, worker) = blocked(&harness).await;
+    assert_eq!(
+        error,
+        "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
+         worker holds 16,076 MiB of the model file in memory; full offload stays under 4,090 \
+         MiB), so Quip unloaded it. The weights and the 184,320-token context must fit in \
+         free GPU memory; free GPU memory or lower context_tokens"
+    );
+    assert_unloaded(&harness, worker).await;
+}
+
+#[tokio::test]
+async fn a_load_short_of_the_pinned_gpu_bytes_is_unloaded() {
+    let short = 17_157_345_792 * 99 / 100 - 1;
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(memory(short, 12_060_602_368))).await;
+    let (error, worker) = blocked(&harness).await;
+    assert!(
+        error.starts_with("llama.cpp loaded local-qwen4 with part of it on the CPU"),
+        "{error}"
+    );
+    assert!(
+        error.contains("full offload puts at least 16,198 MiB there"),
+        "{error}"
+    );
+    assert_unloaded(&harness, worker).await;
+}
+
+#[tokio::test]
+async fn a_missing_report_never_hides_a_spill() {
+    let harness = Harness::gpu(SPILLED_RSS_KIB, None).await;
+    let (error, worker) = blocked(&harness).await;
+    assert!(error.contains("part of it on the CPU"), "{error}");
+    assert_unloaded(&harness, worker).await;
+}
+
+#[tokio::test]
+async fn an_unverifiable_load_is_unloaded_and_blocks_the_run() {
+    // Even a load that fit before: no GPU change makes the worker readable.
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    // The worker's /proc entry is never written.
+    harness.fake.with(|state| state.proc = None);
+    harness.fake.with(|state| state.gpu.worker_mib = None);
+    let (error, worker) = blocked(&harness).await;
+    assert_eq!(
+        error,
+        "Quip could not confirm that llama.cpp loaded local-qwen4 entirely on the GPU (the \
+         worker's memory could not be read), so Quip unloaded it"
+    );
+    assert_unloaded(&harness, worker).await;
+    // The next dispatch loads again at once.
+    harness
+        .fake
+        .with(|state| state.gpu.worker_mib = Some(WORKER_MIB));
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.starts_with("Quip could not confirm"), "{error}");
+    assert_eq!(harness.fake.load_requests(), 2);
+}
+
+#[tokio::test]
+async fn a_classified_spill_carries_its_evidence() {
+    let harness = Harness::gpu(SPILLED_RSS_KIB, Some(full_offload_memory())).await;
+    // Another client loaded the model.
+    harness.fake.load().await;
+    let error = harness
+        .gate
+        .loader
+        .check_placement(&mut LoadState::default(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        LoadError::Placement {
+            verdict: Verdict::Spilled(Evidence::FileResident { .. }),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_report_from_an_earlier_load_never_verifies_a_new_one() {
+    // The first load spills and waits, since the same load fit before; the
+    // retry reports nothing on the stream, so only its own file-backed RSS
+    // and VRAM can decide.
+    let harness = recorded_harness(Some(memory(1, 1))).await;
+    rss_file(&harness, SPILLED_RSS_KIB);
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            harness.fake.with(|state| {
+                state.memory = None;
+                state.gpu.idle_free_mib += 1;
+            });
+            rss_file(&harness, FULL_RSS_KIB);
+            harness.clock.advance(Duration::from_secs(300));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(harness.waiting(), None);
+}
+
+/// The file-backed RSS of the next worker, in KiB.
+fn rss_file(harness: &Harness, kib: u64) {
+    harness.fake.with(|state| {
+        if let Some(proc) = &mut state.proc {
+            proc.rss_file_kib = kib;
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_full_load_records_the_workers_vram() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    assert_eq!(harness.recorded(), None);
+    harness.dispatch().await.unwrap();
+    assert_eq!(
+        harness.recorded(),
+        Some(FullLoad {
+            worker_mib: WORKER_MIB,
+            free_after_mib: FREE_AFTER_MIB,
+        })
+    );
+}
+
+fn python(used_mib: u64) -> Vec<ComputeApp> {
+    vec![ComputeApp {
+        pid: 48_213,
+        name: Some("python3".into()),
+        used_mib: Some(used_mib),
+    }]
+}
+
+#[tokio::test]
+async fn a_full_load_beside_another_compute_job_records_nothing() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    // The other job starts while the model loads, so the loaded model waits
+    // for it.
+    harness
+        .fake
+        .with(|state| state.load_delay = Duration::from_millis(300));
+    harness
+        .dispatch_while(async {
+            while harness.fake.load_requests() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            harness.fake.with(|state| {
+                state.gpu.idle_free_mib += 600;
+                state.gpu.foreign = python(600);
+            });
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "Another compute job is using the GPU. Process 48213 (python3) uses 600 MiB."
+            );
+            harness.fake.with(|state| state.gpu.foreign.clear());
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.recorded(), None);
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+}
+
+/// A loader whose records hold the 184,320-token full load.
+async fn recorded_harness(memory: Option<serde_json::Value>) -> Harness {
+    recorded_harness_with(
+        memory,
+        FullLoad {
+            worker_mib: WORKER_MIB,
+            free_after_mib: FREE_AFTER_MIB,
+        },
+    )
+    .await
+}
+
+async fn recorded_harness_with(memory: Option<serde_json::Value>, load: FullLoad) -> Harness {
+    let records = private_temp();
+    ExpectedVram::open(records.path(), PRESET.into(), CONTEXT)
+        .record(load)
+        .await;
+    Harness::gpu_recorded(FULL_RSS_KIB, memory, timing(), records).await
+}
+
+#[tokio::test]
+async fn a_worker_below_the_recorded_vram_is_unloaded_as_spilled_without_the_memory_report() {
+    // The file-backed RSS looks full and the router sent no memory report,
+    // but the worker sits on a plateau below the last full load.
+    let harness = recorded_harness(None).await;
+    harness
+        .fake
+        .with(|state| state.gpu.worker_mib = Some(WORKER_MIB - 175));
+    let (message, worker) = spilled(&harness).await;
+    assert_eq!(
+        message,
+        format!(
+            "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
+             worker holds 22,769 MiB of GPU memory; the last full load of this context held \
+             22,944 MiB, and a full load holds at least 22,816 MiB), so Quip unloaded it. The \
+             weights and the 184,320-token context must fit in free GPU memory; free GPU \
+             memory or lower context_tokens. {WAITING_FOR_CHANGE} {RETRY_NOTE}"
+        )
+    );
+    assert_unloaded(&harness, worker).await;
+    // A spilled load never replaces the record.
+    assert_eq!(harness.recorded().unwrap().worker_mib, WORKER_MIB);
+}
+
+#[tokio::test]
+async fn a_stale_vram_record_is_replaced_when_both_direct_signals_say_full() {
+    // A record from a larger projector, or one inflated by creep: the
+    // memory report and the file-backed RSS both see a full load.
+    let harness = recorded_harness_with(
+        Some(full_offload_memory()),
+        FullLoad {
+            worker_mib: 23_730,
+            free_after_mib: FREE_AFTER_MIB,
+        },
+    )
+    .await;
+    // The GPU has the memory the record asks for.
+    harness
+        .fake
+        .with(|state| state.gpu.idle_free_mib = 23_730 + FREE_AFTER_MIB);
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.unload_requests(), 0);
+    assert_eq!(
+        harness.recorded(),
+        Some(FullLoad {
+            worker_mib: WORKER_MIB,
+            free_after_mib: 23_730 + FREE_AFTER_MIB - WORKER_MIB,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_worker_within_the_recorded_vram_is_verified_and_recorded_again() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness
+        .fake
+        .with(|state| state.gpu.worker_mib = Some(WORKER_MIB - 100));
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.unload_requests(), 0);
+    assert_eq!(harness.recorded().unwrap().worker_mib, WORKER_MIB - 100);
+}
+
+/// The recorded worker VRAM and the 1,024 MiB reserve.
+const RECORDED_NEED: &str = "the 184,320-token context needs 23,968 MiB.";
+const NON_COMPUTE: &str = "No compute process accounts for the memory in use: it is non-compute GPU memory use \
+     (display or graphics).";
+
+#[tokio::test]
+async fn non_compute_gpu_memory_holds_the_load_until_it_is_released() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| state.gpu.non_compute_mib = 2_048);
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                format!("GPU has 22,018 MiB free; {RECORDED_NEED} {NON_COMPUTE}")
+            );
+            // Real time alone never polls; each five-second poll reads the
+            // GPU once and sends nothing to the router.
+            let reads = harness.gpu_reads();
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(harness.gpu_reads(), reads);
+            harness.clock.poll_for(Duration::from_secs(60)).await;
+            assert_eq!(harness.gpu_reads(), reads + 12);
+            assert_eq!(harness.fake.load_requests(), 0);
+            harness.fake.with(|state| state.gpu.non_compute_mib = 0);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.waiting(), None);
+    let sleeps = harness.clock.sleeps();
+    assert_eq!(sleeps.len(), 13);
+    assert!(sleeps.iter().all(|sleep| *sleep == Duration::from_secs(5)));
+}
+
+#[tokio::test]
+async fn another_compute_job_is_named_and_waited_out_before_loading() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| state.gpu.foreign = python(2_600));
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                format!("GPU has 21,466 MiB free; {RECORDED_NEED} Process 48213 (python3) uses 2,600 MiB.")
+            );
+            // Enough free memory does not make Quip compete with it.
+            harness.fake.with(|state| state.gpu.idle_free_mib += 2_600);
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "Another compute job is using the GPU. Process 48213 (python3) uses 2,600 MiB."
+            );
+            assert_eq!(harness.fake.load_requests(), 0);
+            harness.fake.with(|state| state.gpu.foreign.clear());
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_loaded_model_waits_for_another_compute_job_without_unloading() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness.dispatch().await.unwrap();
+    harness.fake.with(|state| state.gpu.foreign = python(600));
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "Another compute job is using the GPU. Process 48213 (python3) uses 600 MiB."
+            );
+            harness.fake.with(|state| state.gpu.foreign.clear());
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+}
+
+/// The idle controller over the harness's gate, with a short idle period,
+/// until dropped.
+struct IdleRelease(tokio::task::JoinHandle<()>);
+
+impl Drop for IdleRelease {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn idle_release(harness: &Harness) -> IdleRelease {
+    IdleRelease(tokio::spawn(idle::run(
+        harness.gate.activity.clone(),
+        harness.gate.transition.clone(),
+        harness.fake.router(true),
+        Duration::from_millis(200),
+    )))
+}
+
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !done() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} never happened"));
+}
+
+#[tokio::test]
+async fn a_loaded_model_waiting_for_another_compute_job_is_released_after_the_idle_period() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness.dispatch().await.unwrap();
+    let worker = harness.fake.model_pid().unwrap();
+    harness.fake.with(|state| state.gpu.foreign = python(600));
+    let mut controller = None;
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            // The waiting dispatch holds its lease, but sends the router
+            // nothing until the GPU is free.
+            controller = Some(idle_release(&harness));
+            eventually("the idle unload", || harness.fake.unload_requests() == 1).await;
+            harness.fake.wait_for("unloaded").await;
+            assert!(!alive(worker));
+            // The next reading waits for the free memory a load needs.
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                format!(
+                    "GPU has 23,466 MiB free; {RECORDED_NEED} Process 48213 (python3) uses 600 MiB."
+                )
+            );
+            harness.fake.with(|state| state.gpu.foreign.clear());
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(harness.fake.unload_requests(), 1);
+    assert!(alive(harness.fake.model_pid().unwrap()));
+    drop(controller);
+}
+
+#[tokio::test]
+async fn a_dispatch_leaving_its_gpu_wait_waits_for_an_idle_unload_in_progress() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness.dispatch().await.unwrap();
+    let worker = harness.fake.model_pid().unwrap();
+    harness.fake.with(|state| {
+        state.gpu.foreign = python(600);
+        state.unload_delay = Duration::from_millis(300);
+    });
+    let mut controller = None;
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            controller = Some(idle_release(&harness));
+            eventually("the idle unload", || harness.fake.unload_requests() == 1).await;
+            // The other job ends while the worker is still exiting. The next
+            // reading must not find the exiting worker loaded and verified.
+            assert_eq!(harness.fake.status(), "loaded");
+            harness.fake.with(|state| state.gpu.foreign.clear());
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert!(!alive(worker));
+    assert_eq!(harness.fake.load_requests(), 2);
+    let reloaded = harness.fake.model_pid().unwrap();
+    assert_ne!(reloaded, worker);
+    assert!(alive(reloaded));
+    drop(controller);
+}
+
+const WAITING_FOR_CHANGE: &str =
+    "Waiting for more free GPU memory or a change in the GPU's compute processes;";
+
+#[tokio::test]
+async fn a_spilled_load_that_fit_before_is_retried_after_the_gpu_changes_and_five_minutes() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    rss_file(&harness, SPILLED_RSS_KIB);
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            let message = harness.waiting().unwrap();
+            assert!(
+                message.contains("16,076 MiB of the model file"),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(&format!("{WAITING_FOR_CHANGE} {RETRY_NOTE}")),
+                "{message}"
+            );
+            // The next load would be full, but nothing on the GPU changed:
+            // the same load would spill again.
+            rss_file(&harness, FULL_RSS_KIB);
+            harness.clock.poll_for(Duration::from_secs(600)).await;
+            assert_eq!(harness.fake.load_requests(), 1);
+            assert_eq!(harness.waiting().unwrap(), message);
+            // A display lets go of 1 MiB.
+            harness.fake.with(|state| state.gpu.idle_free_mib += 1);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(harness.fake.unload_requests(), 1);
+    assert_eq!(harness.waiting(), None);
+}
+
+#[tokio::test]
+async fn a_failed_load_that_fit_before_is_not_retried_until_free_memory_rises() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| state.load = LoadScript::Fail(1));
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            let failed = harness.waiting().unwrap();
+            assert!(
+                failed.starts_with("model name=local-qwen4 failed to load"),
+                "{failed}"
+            );
+            harness.fake.with(|state| state.load = LoadScript::Succeed);
+            // Five and ten minutes pass with the GPU as it was.
+            harness.clock.poll_for(Duration::from_secs(600)).await;
+            assert_eq!(harness.fake.load_requests(), 1);
+            assert_eq!(harness.waiting().unwrap(), failed);
+            harness.fake.with(|state| state.gpu.idle_free_mib += 1);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_load_beside_another_compute_job_waits_for_it_to_leave_even_without_a_record() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness.fake.with(|state| {
+        state.load = LoadScript::Fail(1);
+        state.load_delay = Duration::from_millis(300);
+    });
+    harness
+        .dispatch_while(async {
+            // Another job takes the GPU while the model loads.
+            eventually("the load request", || harness.fake.load_requests() == 1).await;
+            harness.fake.with(|state| state.gpu.foreign = python(60));
+            harness.clock.slept(1).await;
+            let failed = harness.waiting().unwrap();
+            assert!(
+                failed.starts_with(
+                    "model name=local-qwen4 failed to load: its llama.cpp worker exited with \
+                     code 1; the GPU had 24,006 MiB free."
+                ),
+                "{failed}"
+            );
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "Another compute job is using the GPU. Process 48213 (python3) uses 60 MiB."
+            );
+            // It leaves, and a display takes the same memory: free memory
+            // stays at its level after the failure, still above the
+            // estimated need, but the compute processes changed. The failed
+            // load waits out the rest of its interval.
+            harness.fake.with(|state| {
+                state.gpu.foreign.clear();
+                state.gpu.non_compute_mib = 60;
+                state.load = LoadScript::Succeed;
+            });
+            harness.clock.poll_for(Duration::from_secs(290)).await;
+            assert_eq!(harness.fake.load_requests(), 1);
+            assert_eq!(harness.waiting().unwrap(), failed);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+}
+
+#[tokio::test]
+async fn the_last_failed_load_holds_the_next_dispatch_to_the_same_limit_until_a_full_load() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    rss_file(&harness, SPILLED_RSS_KIB);
+    let (message, _) = spilled(&harness).await;
+    rss_file(&harness, FULL_RSS_KIB);
+    // A cancelled and resent turn, or the next queued run, loads nothing.
+    let mut dispatch = Box::pin(harness.dispatch());
+    tokio::select! {
+        result = &mut dispatch => panic!("the dispatch must wait, not end with {result:?}"),
+        () = harness.clock.slept(2) => {}
+    }
+    assert_eq!(harness.waiting().unwrap(), message);
+    assert_eq!(harness.fake.load_requests(), 1);
+    harness.fake.with(|state| state.gpu.idle_free_mib += 1);
+    harness.clock.advance(Duration::from_secs(300));
+    dispatch.await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    // A full load clears the failure: after an unload the next dispatch
+    // loads at once.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 3);
+}
+
+#[tokio::test]
+async fn a_failed_load_that_fit_before_waits_for_memory_and_retries_after_five_minutes() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| {
+        state.load = LoadScript::Fail(1);
+        state.load_delay = Duration::from_millis(300);
+    });
+    harness
+        .dispatch_while(async {
+            // A display takes 2 GiB while the model loads.
+            while harness.fake.load_requests() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            harness.fake.with(|state| state.gpu.non_compute_mib = 2_048);
+            harness.clock.slept(1).await;
+            let failed = format!(
+                "model name=local-qwen4 failed to load: its llama.cpp worker exited with code 1; \
+                 the GPU had 22,018 MiB free. The weights and the 184,320-token context must fit \
+                 in free GPU memory; free GPU memory or lower context_tokens. Waiting for more \
+                 free GPU memory or a change in the GPU's compute processes; {RETRY_NOTE}"
+            );
+            assert_eq!(harness.waiting().unwrap(), failed);
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                format!("GPU has 22,018 MiB free; {RECORDED_NEED} {NON_COMPUTE}")
+            );
+            // The display lets go, and the next attempt still waits for the
+            // retry interval.
+            harness.fake.with(|state| {
+                state.gpu.non_compute_mib = 0;
+                state.load = LoadScript::Succeed;
+            });
+            harness.clock.poll_for(Duration::from_secs(290)).await;
+            assert_eq!(harness.fake.load_requests(), 1);
+            assert_eq!(harness.waiting().unwrap(), failed);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+}
+
+#[tokio::test]
+async fn cancelling_a_waiting_dispatch_clears_its_status_and_loads_nothing() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| state.gpu.non_compute_mib = 2_048);
+    // Boxed, so that dropping it cancels the dispatch here.
+    let mut dispatch = Box::pin(harness.dispatch());
+    tokio::select! {
+        result = &mut dispatch => panic!("the dispatch must wait, not end with {result:?}"),
+        () = harness.clock.slept(1) => {}
+    }
+    assert!(harness.waiting().is_some());
+    drop(dispatch);
+    assert_eq!(harness.waiting(), None);
+    assert_eq!(harness.fake.load_requests(), 0);
+    // Nothing is left holding the loader.
+    harness.fake.with(|state| state.gpu.non_compute_mib = 0);
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+/// A loader at `context` tokens without a recorded full load.
+async fn unrecorded(context: u32, estimate: Option<VramModel>) -> Harness {
+    Harness::gpu_sized(
+        FULL_RSS_KIB,
+        Some(full_offload_memory()),
+        timing(),
+        private_temp(),
+        context,
+        estimate,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn without_a_recorded_load_the_planning_estimate_sizes_the_need() {
+    // The planner's requirement at the minimum context and at the measured
+    // ceiling: the estimate of the worker plus the 1,024 MiB reserve and the
+    // 32 MiB creep allowance.
+    for (context, mib) in [(32_768, 20_081), (184_320, 24_000)] {
+        let expected = required_free_bytes(&ESTIMATE, u64::from(context)).div_ceil(MIB);
+        assert_eq!(expected, mib);
+        let harness = unrecorded(context, Some(ESTIMATE)).await;
+        assert_eq!(
+            harness.gate.loader.need(),
+            Some(LoadNeed {
+                context_tokens: context,
+                mib,
+                source: NeedSource::Estimated,
+            })
+        );
+    }
+
+    let harness = unrecorded(CONTEXT, Some(ESTIMATE)).await;
+    harness
+        .fake
+        .with(|state| state.gpu.non_compute_mib = WORKER_MIB + FREE_AFTER_MIB - (24_000 - 1));
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "GPU has 23,999 MiB free; the 184,320-token context needs an estimated 24,000 \
+                 MiB. No compute process uses the GPU. Unless a display or other non-compute \
+                 use releases memory, the context does not fit this GPU; lower context_tokens."
+            );
+            assert_eq!(harness.fake.load_requests(), 0);
+            harness.fake.with(|state| state.gpu.non_compute_mib -= 1);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    // The full load is recorded and becomes the need.
+    assert_eq!(
+        harness.gate.loader.need().map(|need| need.source),
+        Some(NeedSource::Measured)
+    );
+}
+
+#[tokio::test]
+async fn an_estimate_above_the_gpus_total_memory_blocks_the_run_without_a_load() {
+    // A smaller GPU, idle.
+    let harness = unrecorded(CONTEXT, Some(ESTIMATE)).await;
+    harness.fake.with(|state| {
+        state.gpu.total_mib = Some(23_999);
+        state.gpu.idle_free_mib = 23_500;
+    });
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "the 184,320-token context needs an estimated 24,000 MiB of free GPU memory, more than \
+         the GPU's 23,999 MiB in total; lower context_tokens"
+    );
+    assert_eq!(harness.fake.load_requests(), 0);
+    assert_eq!(harness.waiting(), None);
+}
+
+#[tokio::test]
+async fn without_a_record_or_an_estimate_the_weights_projector_and_overhead_must_fit() {
+    // 17,221 MiB of weights and projector, 512 MiB of overhead and the
+    // 1,024 MiB reserve.
+    let need = 17_221 + 512 + 1_024;
+    let harness = unrecorded(CONTEXT, None).await;
+    harness
+        .fake
+        .with(|state| state.gpu.non_compute_mib = WORKER_MIB + FREE_AFTER_MIB - (need - 1));
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                format!(
+                    "GPU has 18,756 MiB free; the weights and projector need at least 18,757 \
+                     MiB before the 184,320-token context. {NON_COMPUTE}"
+                )
+            );
+            harness.fake.with(|state| state.gpu.non_compute_mib -= 1);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_recorded_load_needs_its_worker_vram_and_at_most_the_reserve_it_left() {
+    // That load left only 900 MiB free, so waiting for the full reserve
+    // could wait for a GPU the same load already fit.
+    let harness = recorded_harness_with(
+        Some(full_offload_memory()),
+        FullLoad {
+            worker_mib: WORKER_MIB,
+            free_after_mib: 900,
+        },
+    )
+    .await;
+    harness
+        .fake
+        .with(|state| state.gpu.non_compute_mib = WORKER_MIB + FREE_AFTER_MIB - 23_843);
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                format!(
+                    "GPU has 23,843 MiB free; the 184,320-token context needs 23,844 MiB. \
+                     {NON_COMPUTE}"
+                )
+            );
+            harness.fake.with(|state| state.gpu.non_compute_mib -= 1);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_waiting_dispatch_waits_out_an_unreadable_gpu_for_a_minute() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| state.gpu.non_compute_mib = 2_048);
+    let result = harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            // nvidia-smi stalls once on a busy GPU.
+            harness.fake.with(|state| state.gpu.unreadable = true);
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "Quip could not read the GPU's memory and compute processes. It tries again in \
+                 5 seconds, and blocks the run after 11 more failed readings in a row."
+            );
+            // A good reading starts the count again.
+            harness.fake.with(|state| state.gpu.unreadable = false);
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            let message = harness.waiting().unwrap();
+            assert!(message.starts_with("GPU has 22,018 MiB free"), "{message}");
+            harness.fake.with(|state| state.gpu.unreadable = true);
+            harness.clock.poll_for(Duration::from_secs(55)).await;
+            let message = harness.waiting().unwrap();
+            assert!(
+                message.ends_with("after 1 more failed readings in a row."),
+                "{message}"
+            );
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await;
+    // The twelfth failed reading in a row blocks the run.
+    assert_eq!(result.unwrap_err(), "could not verify NVIDIA GPU admission");
+    assert_eq!(harness.fake.load_requests(), 0);
+}
+
+#[tokio::test]
+async fn a_waiting_dispatch_waits_out_a_dip_in_available_system_memory() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| state.gpu.foreign = python(2_600));
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            // The other job's host memory pushes available memory below
+            // 16 GiB for a while.
+            harness
+                .fake
+                .with(|state| state.gpu.available_ram_kib = 16 * 1024 * 1024 - 104_858);
+            harness.clock.poll_for(Duration::from_secs(60)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "llama.cpp needs 16 GiB of available system memory; 15.8 GiB is available. \
+                 Waiting for system memory."
+            );
+            harness.fake.with(|state| {
+                state.gpu.available_ram_kib = 64 * 1024 * 1024;
+                state.gpu.foreign.clear();
+            });
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn low_system_memory_or_an_unreadable_gpu_blocks_the_dispatch() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness
+        .fake
+        .with(|state| state.gpu.available_ram_kib = 8 * 1024 * 1024);
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp needs 16 GiB of available system memory"
+    );
+    harness.fake.with(|state| {
+        state.gpu.available_ram_kib = 64 * 1024 * 1024;
+        state.gpu.unreadable = true;
+    });
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "could not verify NVIDIA GPU admission"
+    );
+    assert_eq!(harness.fake.load_requests(), 0);
+    assert_eq!(harness.waiting(), None);
+}
+
+/// A capacity health monitor for a generation launched without a receipt.
+fn health() -> Arc<HealthMonitor> {
+    measured_health(None)
+}
+
+/// A capacity health monitor for a generation launched with a receipt
+/// measured at `measured` tokens with the model entirely on the GPU.
+fn measured_health(measured: Option<u64>) -> Arc<HealthMonitor> {
+    let health = Arc::new(HealthMonitor::in_memory());
+    health.launched(
+        &crate::capacity::AppliedCapacity {
+            schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+            applied_at_ms: 1_796_774_400_000,
+            backend: "llama.cpp".into(),
+            model: MODEL.into(),
+            receipt_digest: measured.map(|_| format!("sha256:{}", "a".repeat(64))),
+            context_tokens: u64::from(CONTEXT),
+            instances: 1,
+            automatic: false,
+            reason: "fixture".into(),
+        },
+        measured,
+    );
+    health
+}
+
+/// Every load that is not entirely on the GPU is reported to the engine's
+/// health, and the third within a day with no other compute job on the GPU
+/// marks the receipt suspect, so status suggests a re-probe.
+#[tokio::test]
+async fn three_spilled_loads_without_another_job_mark_the_receipt_suspect() {
+    let mut harness = Harness::gpu(SPILLED_RSS_KIB, Some(full_offload_memory())).await;
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    for load in 1..=3 {
+        let error = harness.dispatch().await.unwrap_err();
+        assert!(error.contains("part of it on the CPU"), "{error}");
+        assert_eq!(harness.fake.unload_requests(), load);
+        let suspect = monitor.status().and_then(|health| health.suspect);
+        assert_eq!(suspect.is_some(), load == 3, "{suspect:?}");
+    }
+    let suspect = monitor.status().unwrap().suspect.unwrap();
+    assert!(
+        suspect.contains("Run /probe to measure it again."),
+        "{suspect}"
+    );
+}
+
+/// With `allow_partial_offload` and a context pinned above the receipt's
+/// full-offload measurement, every load after an idle unload spills as
+/// expected. Each shows the kept notice, and none marks the receipt suspect.
+/// At or below the measurement, kept spills count as any others do.
+#[tokio::test]
+async fn kept_spills_above_the_measurement_never_mark_the_receipt_suspect() {
+    for (measured, suspect) in [(131_072, false), (u64::from(CONTEXT), true)] {
+        let mut harness = Harness::gpu(SPILLED_RSS_KIB, Some(full_offload_memory())).await;
+        let monitor = measured_health(Some(measured));
+        harness.gate.loader.health = Some(monitor.clone());
+        harness.gate.loader.keep_partial = true;
+        for load in 1..=3 {
+            harness.dispatch().await.unwrap();
+            // A second dispatch on the kept worker reports nothing new.
+            harness.dispatch().await.unwrap();
+            assert_eq!(harness.fake.load_requests(), load);
+            let status = monitor.status().unwrap();
+            assert!(status.degraded.is_some(), "{status:?}");
+            assert_eq!(
+                status.suspect.is_some(),
+                suspect && load == 3,
+                "measured {measured}, load {load}: {status:?}"
+            );
+            harness.fake.control().unload(MODEL).await.unwrap();
+            harness.fake.wait_for("unloaded").await;
+        }
+        assert_eq!(monitor.record().unwrap().loads.len(), 3);
+    }
+}
+
+/// A kept load whose worker cannot be found is reported once: later
+/// dispatches know it by the router reporting no load since, and a new load
+/// is checked again.
+#[tokio::test]
+async fn a_kept_load_without_a_worker_is_reported_once() {
+    let mut harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    // The worker's /proc entry is never written.
+    harness.fake.with(|state| state.proc = None);
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    harness.gate.loader.keep_partial = true;
+    for _ in 0..3 {
+        harness.dispatch().await.unwrap();
+    }
+    assert_eq!(harness.fake.load_requests(), 1);
+    let record = monitor.record().unwrap();
+    let [load] = record.loads.as_slice() else {
+        panic!("one degraded load: {record:?}");
+    };
+    assert_eq!(load.verdict, crate::capacity::PlacementVerdict::Unknown);
+    assert!(load.kept);
+    assert!(
+        monitor
+            .status()
+            .unwrap()
+            .degraded
+            .unwrap()
+            .starts_with("Quip could not confirm that llama.cpp loaded local-qwen4 entirely")
+    );
+
+    // After an idle unload the next load is checked and reported again.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    harness.dispatch().await.unwrap();
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(monitor.record().unwrap().loads.len(), 2);
+}
+
+/// `allow_partial_offload` keeps a spilled load, which then serves the
+/// next dispatches with a persistent notice, until a load lands on the GPU.
+/// Without it the same load is unloaded and the dispatch waits.
+#[tokio::test]
+async fn allow_partial_offload_keeps_a_spilled_load_with_a_notice() {
+    let mut harness = Harness::gpu(SPILLED_RSS_KIB, Some(full_offload_memory())).await;
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    harness.gate.loader.keep_partial = true;
+    harness.dispatch().await.unwrap();
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.status(), "loaded");
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+    assert_eq!(harness.waiting(), None);
+    let status = monitor.status().unwrap();
+    let notice = status.degraded.unwrap();
+    assert!(
+        notice.starts_with(
+            "llama.cpp loaded local-qwen4 with part of it on the CPU (the worker holds 16,076 \
+             MiB of the model file in memory"
+        ),
+        "{notice}"
+    );
+    assert!(
+        notice.ends_with(
+            "allow_partial_offload keeps the load, so replies at the 184,320-token context may \
+             be slower; the next load after an idle unload tries the GPU again."
+        ),
+        "{notice}"
+    );
+    assert_eq!(status.suspect, None);
+
+    // The idle release unloads it, and the next load lands on the GPU.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    rss_file(&harness, FULL_RSS_KIB);
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(monitor.status(), None);
+
+    // Without the setting, a spilled load that fit before is unloaded and
+    // the dispatch waits for the GPU.
+    let mut harness = recorded_harness(Some(full_offload_memory())).await;
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    rss_file(&harness, SPILLED_RSS_KIB);
+    let (message, worker) = spilled(&harness).await;
+    assert!(message.contains("so Quip unloaded it"), "{message}");
+    assert_unloaded(&harness, worker).await;
+    assert_eq!(monitor.status(), None);
+}

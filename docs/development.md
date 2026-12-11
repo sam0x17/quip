@@ -145,6 +145,13 @@ message or tool group, so a request whose newest message exceeds a size limit
 on its own blocks with that limit instead, as it does after automatic
 compaction. `/compact` still works.
 
+These settings reach a Claude or Codex model's policy as well. There the
+trigger is the lowest of the provider CLI's own threshold, the window less the
+output reserve and the window less a configured reserve, so a setting can only
+make compaction earlier, never later. With automatic compaction off, such a
+chat sends a request over the trigger as it is and blocks one that would need
+compaction to fit, as above.
+
 The daemon reads `[context]` again whenever a turn starts, goal and child
 turns included, so a saved change applies from the next turn without a
 restart, and a running turn keeps the policy it started with. `/compact`
@@ -293,20 +300,23 @@ comment on the removed table's header moves to the end of the file.
 It refuses a path that names a table, such as `mcp` or `agents`, so that a
 whole table and its comments are never removed by accident, and a path that
 names no setting, so that a misspelled key does not report success.
-`schema_version` and `revision` cannot be set. Every edit keeps comments and
-rejects concurrent changes to the underlying file. The custom prompt is limited
-to 64 KiB.
+`schema_version` and `revision` cannot be set. A few values are checked
+against the backend: `capacity.auto_probe` takes `prompt`, `idle` or `off`,
+`capacity.allow_partial_offload` can be `true` only on managed llama.cpp, and
+`execution.qwen4_ple_ssd_offload` (`true` or `false`) applies to managed oMLX
+only. Every edit keeps comments and rejects concurrent changes to the
+underlying file. The custom prompt is limited to 64 KiB.
 
 A running daemon reads some settings again after it starts. Each one belongs
 to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` | In the terminal that saved it; other terminals when they start. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
-| `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
+| `next_daemon_start` | `[execution]`, `[capacity]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
@@ -386,7 +396,8 @@ permissions applied. The model change was not applied because the daemon is
 busy. Retry Save and apply after the current work finishes.` **Discard changes
 and close** then discards only the rest.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
-thinking blocks and expanding tool output, and how compact the transcript is.
+thinking blocks and expanding tool output, how compact the transcript is, and
+the theme.
 Thinking is hidden by default, as in Claude Code. Ctrl-T and Ctrl-O toggle
 those views in the current client. **Show thinking** saves at once, outside
 the draft, as "Terminal preferences" below describes, and Ctrl-T saves its
@@ -421,6 +432,31 @@ A switch that is on draws its kind's successful calls as one-line rows (see
 [Terminal controls](#terminal-controls)); one that is off draws each in its
 box. Settings apply in the terminal as soon as the panel saves them. The table
 is written only when a switch differs from its default.
+
+**Theme** opens the theme submenu, as in the reference agent: `system`, then
+**automatic**, then every other theme the terminal found, with the current one
+checked. Moving the highlight previews that theme across the terminal, and Esc
+or Ctrl-C goes back to the theme shown before. **automatic** opens the
+automatic menu, which picks one theme for a light terminal and one for a dark
+one; each list previews the highlighted theme alone, **Apply** keeps the pair,
+and **Change mode** returns to a single theme, the one the pair shows now.
+These menus take the reference agent's keys: the arrows, which wrap around,
+Page Up, Page Down, Enter, Esc and Ctrl-C, Space in the automatic menu, and
+clicks and the mouse wheel in fullscreen; `j` and `k` do not move them. A
+chosen theme stays on screen while the panel is open and goes into the draft,
+and choosing `system` removes the setting. **Save and apply changes** applies
+it at once in this terminal, also when the save applies only part of the draft
+and the theme is in that part; other terminals use it when they start.
+Discarding the draft returns to the theme shown before. While this terminal
+shows another theme than the file names, because `--use-theme` selects one for
+the run or the file was edited since the terminal started or last ran
+`/reload`, the row reads, for example, `Theme: dark (this run: light)`.
+Opening the panel keeps the theme shown rather than previewing the file's, so
+it never undoes `--use-theme` or applies a hand edit by itself. Saving a theme
+chosen in the submenu, even the saved one, applies it and ends `--use-theme`,
+as in the reference agent. The read-only **Keybindings** row reads `defaults`
+for now, even when the terminal loaded a keybinding file; a later batch will
+make it name the file in use and how many issues it has.
 
 The panel also lists the settings that new turns and goal recovery read.
 **Context policy** shows `automatic compaction` or `compaction off` and opens a
@@ -464,8 +500,33 @@ enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
 `[ui]` rows that "Terminal preferences" below describes.
 
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
-instance count, and sets the idle unload interval in seconds. Use `0` to keep
-models loaded while the daemon runs. When you select a model whose weights are missing,
+instance count, and sets the idle unload interval in seconds. Without a capacity measurement
+for this Mac and profile, the instance picker offers the counts the RAM limit
+allows; a changed count is saved as a pin, and saving an automatic count
+unchanged keeps it automatic. With one, the row reads `Automatic (2)` or `2
+(saved; recommended 2)`, and the picker lists **Automatic** and each count up
+to the RAM limit with what the measurement's report says of it: `2: 1,048,576
+measured`, `1: 1,048,576 predicted`, or `3: unavailable, …` with the reason,
+which the picker refuses. The RAM limit stays the upper bound even when the
+report predicts more. **Automatic** removes a saved count and runs the count
+the measurement ran with until a full probe measures the recommended one, so
+after a probe under the `instances = 1` that earlier releases saved, it reads
+`Automatic (1 until a probe; recommended 2)`. Choosing a count other than
+the measured one asks first: `Changing instances invalidates the capacity
+measurement. Quip uses 262,144 until it is measured again (about 8 minutes,
+usually under 20, at most 45).` Choosing **Automatic** while it would run
+another count than the recommended one asks too: `Automatic runs 1
+instance, the measured count, until a probe measures the recommended 2
+(about 8 minutes, usually under 20, at most 45).` The duration is the one
+`quip probe` plans for the backend. **Apply and
+probe** saves and applies the draft through the settings transaction and
+then asks the daemon that runs it for a probe that lets running turns finish
+(`quip probe --status` follows it): a context-only probe at a saved count,
+and a full probe, which chooses the count, for **Automatic**. A foreground
+daemon, which applies settings only when restarted, is not probed, and the
+message names the probe to run after the restart. **Apply** saves and
+applies without a probe, and **Cancel** returns to the counts. Use `0` to
+keep models loaded while the daemon runs. When you select a model whose weights are missing,
 choose **Save and apply changes** to download and verify it. The panel shows
 bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
 again resumes a partial download when the source still matches.
@@ -477,6 +538,13 @@ daemons apply saved `next_daemon_start` changes on restart. External inference u
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
 
+When the draft has no changes, the row above **Close** reads **Apply saved
+settings / reload resources**. It applies the saved settings and then reloads
+as `/reload` does. The panel's message shows above the reload's warnings and
+status, or above its error when the reload fails. A reload it cannot start,
+while a response streams or compaction runs, gets the same warning as
+`/reload`, below the panel's message.
+
 Until the setup transaction finishes, it keeps the settings documents from
 before and after the change in a private record, `service/setup.json` in the
 config directory. Rerun `quip setup` after an interruption to finish or undo
@@ -486,18 +554,74 @@ limit it to 512 KiB. They refuse a larger record with `service ownership check
 failed: service file exceeds its size limit` and change nothing, so recover an
 interrupted setup before rolling back to such a build.
 
+With a managed engine, **Model memory** sets how the engine holds the Qwen4
+per-layer embeddings, and **Hardware probe** shows the measurement, such as
+`Hardware probe: measured 2026-12-09, 589,824 tokens · Re-run`, `stale:
+measured for another host or profile` or `not measured`. Enter on it opens
+the plan `/probe` shows, and nothing starts before Enter there. With unsaved
+changes it asks for them to be saved or discarded first, since the probe
+measures the saved settings. Model memory offers **Resident**,
+the default, and **SSD-backed** embeddings with what each costs. A matching
+report gives its numbers: `Resident: 58.4 GiB, 589,824 tokens measured` and
+`SSD-backed: 36.9 GiB, 1,048,576 measured, ~10% slower` after a probe with
+`--include-offload`. Without one, the row uses the benchmark below and says so:
+`36.9 GiB, ~10% slower (benchmark)`. A mode reads as measured only while a
+receipt or an unexpired candidate of that run applies to it; after the
+candidate expires the row gives the report's footprint without a context,
+such as `36.9 GiB measured, ~10% slower`. The instance picker lists the
+counts the report gives for the chosen mode. Saving uses the settings
+transaction of the instance picker. When the last probe validated the new
+mode at the instance count that will run, saving applies that measurement
+as a receipt without probing again, and the rows keep reading that run's
+report. Otherwise choosing the mode asks first, as a count does:
+`SSD-backed embeddings has no measurement at this instance count. Quip uses
+262,144 until it is measured (about 8 minutes, usually under 20, at most
+45).` with **Apply and probe**, **Apply** and **Cancel**, and a save that
+leaves the new mode at the fallback says so: `SSD-backed embeddings has no
+measurement that applies, so Quip uses 262,144 tokens until a probe measures
+it.` The probe
+never turns SSD-backed embeddings on by itself. On Linux the row reads
+`SSD-backed embeddings (always on with llama.cpp)` and cannot be changed,
+since llama.cpp maps the embeddings from the GGUF file. The row and the
+instance picker edit the same draft, which may later give each instance its
+own mode.
+
 `quip doctor` checks local setup and prints the saved settings revision,
 the revision loaded by the daemon, whether later saves are in effect or which
 paths wait for a restart, service and socket status, and the
 readiness of the configured model and tools. Its read-only checks include
 the cached verification receipt for managed model files and the startup
 configuration for an external endpoint. `quip doctor --json` emits the same
-report for scripts. Failed checks exit with status 1. Notices such as a fresh
-configuration or a stopped daemon exit with status 0 when all other checks pass.
+report for scripts. Failed checks exit with status 1. Notices and warnings,
+such as a fresh configuration, a stopped daemon or an engine `quip engine stop`
+left stopped, exit with status 0 when all other checks pass.
 When the running daemon paused goals at startup because
 `goals.resume_after_restart` is false, a `goals` notice says how many. The
 count describes that startup, so the notice stays while the daemon runs, even
 after the goals have been resumed, and its hint covers only goals still paused.
+The `providers.claude.*` and `providers.codex.*` checks are described under
+[Provider commands](#provider-commands); they fail the doctor only when that
+provider's `enabled` is `"on"`. `quip doctor
+--probe` runs `quip probe` with its defaults first and then the report; it
+exits with the probe's status when the checks pass. With `--json`, the probe's
+`probe:` lines go to standard error, so standard output holds only the report.
+
+The doctor's first check, `version`, and `quip --version` name the build the
+same way: `quip 0.1.0 (7a1ba8403e19)`, the release and the source
+commit shortened to 12 characters. A packager can set `QUIP_BUILD_COMMIT`
+when building; a build outside a Git checkout without it says `unknown`. The
+JSON report carries the same value in `commit`. A crates.io install's update
+check accepts a new build that prints this form or the bare `quip 0.1.0` of
+the first release, so the parenthesized detail must stay the line's only
+addition (see [the update check](update-check.md)). With a managed backend, the
+`engine` check reads the `inference-engine` intent file with the parser the
+daemon uses when it starts, so the two cannot disagree: `inhibited-v1`, which
+`quip engine stop` writes, is a warning (`warn`) that names `quip engine
+start`, and a file the daemon would refuse fails with the daemon's own error.
+Only a value this build does not know comes with the advice to remove the
+file. When the state directory or the file is not private to you, or cannot
+be read, the check says to fix its ownership and permissions and to keep the
+file, which may hold an inhibition that keeps a shared GPU released.
 
 The doctor's `environment_snapshots` check reads every environment snapshot of a
 bound state directory in one pass, from the directory and the journal
@@ -517,21 +641,692 @@ with the number of chats, the IDs of the first five and `/env refresh` as the
 fix. Both name snapshots and chats by ID, and servers and variables by the names
 in the settings; neither shows a snapshot's variable names or values.
 
-The doctor's `context` check reports the context ceiling requested by the
-saved backend settings, the effective ceiling, and why they differ. The
-effective ceiling is the smallest of the model limit, the backend's launch
-limit, and a capacity measurement for this host. Without a measurement, the
-configured limit applies. Measurements are receipts in the private state
+The doctor's `capacity` check, which replaces the earlier `context` check,
+reports the context ceiling, where it comes from and the instance count, such
+as `Context ceiling 589,824 tokens (measured 2026-12-09, probe v1); requested
+automatic. 1 instance (recommended 1).` The effective ceiling is the smallest
+of the model limit, the backend's launch limit, a context pin, and a capacity
+measurement for this host. Without a matching measurement, an automatic
+managed context uses the conservative fallback: 262,144 tokens on a Mac with
+128 GiB of memory or more, 131,072 on a smaller Mac and 32,768 on Linux. The
+check is then a notice that names `quip probe`, as it is for a stale
+measurement, with the facts that changed, one below the minimum, an
+unreadable one, or a last probe that was deferred, failed, cancelled or
+interrupted. A context pin or an external endpoint uses its configured limit.
+The check ends with the memory mode, such as `Model memory: Resident.` With
+managed oMLX in resident mode, it suggests SSD-backed embeddings when memory
+limits the resident ceiling, or when another instance fits only with them,
+and gives the numbers the report measured or the benchmark's, labelled as
+such. Offload numbers read as measured only while the probe's offload
+candidate applies; otherwise they are predicted from the measured footprint:
+`Memory limits the resident ceiling of 589,824 tokens; SSD-backed
+embeddings keep 36.9 GiB per instance resident instead of 58.4 GiB and allow
+1,048,576 tokens (measured), about 10% slower: choose Model memory in
+/settings or run `quip settings set execution.qwen4_ple_ssd_offload true`.`
+`--json` adds a `data` object to the check with the effective limits, the
+receipt's state, size, date and method, the pins, the fallback and whether it
+applies, the stale fields, the last run, and `health`, the limits the last
+engine launch recorded in `applied.json` and whether it used this receipt.
+GPU UUIDs in the check, in text and JSON, keep only their last four
+characters, such as `…6789`, because doctor output gets pasted into bug
+reports. `quip status` adds the same summary as `data.capacity`, such as
+`Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · memory:
+Resident · no probe running` or `Capacity: probe validating 589,824 tokens, step 5/5, ETA 1:42`,
+and prints it at a terminal; it asks the daemon and reads the files when the
+daemon does not answer. Measurements are receipts in the private state
 directory under `capacity/`, one per backend and model. Each records the
-largest stable context, its date, and the profile it applies to: a digest
-of the platform, memory, processor and GPU models, the backend release, the
-model weights, the instance count and PLE offload. The daemon ignores a
-receipt for a different host or profile, or one below the 16,384-token
-minimum, and the doctor reports a notice. The daemon reads settings and
-receipts when it starts. When the running daemon uses a different ceiling,
-the doctor reports a notice with both values. Quip does not run capacity
-measurements yet; until a probe writes a receipt, the configured limit is
-unmeasured.
+largest stable context, its date, and the profile it applies to:
+
+- the host: a digest of the platform, memory, and processor and GPU models,
+  plus the macOS major version and `iogpu.wired_limit_mb` on a Mac, or each
+  GPU's UUID and the NVIDIA driver version on Linux;
+- the backend release, with a digest of the launch settings that change what
+  the backend allocates, apart from the context and output sizes. For
+  llama.cpp it also names the server binary and the CUDA runtime, and the
+  digest covers the installed tier's files and the rules that judge a load
+  fully on the GPU;
+- the model weights and, for GGUF weights, the installed quantization tier;
+- the instance count and PLE offload.
+
+Quip reads these facts without running another program: on a Mac from
+sysctl values, on Linux from `/proc`. On Linux, the GPU UUIDs come from the
+driver's `/proc/driver/nvidia/gpus/*/information` files. Without a persistence
+daemon, the driver lists a UUID only once something has opened the GPU since
+boot. When one is missing, Quip opens that GPU's device file once, as
+`nvidia-smi` does, and reads the file again, so the doctor and the daemon
+digest the same facts. The daemon reads the facts again each time it starts
+an engine, because some change without a reboot: after `sudo sysctl
+iogpu.wired_limit_mb=…`, the next engine start treats a receipt measured
+before the change as stale, as the doctor does. Each process opens a GPU's
+device file at most once. A process's cgroup memory limits are not host facts:
+the doctor runs in the terminal's cgroup and the daemon in its service's, so
+the limits would make every receipt look stale from one of them. They are read
+per process, as inputs to a memory budget. Inside a container with its own
+cgroup namespace, such as `docker run --memory 64g`, the container's limit sits
+at the root of the visible cgroup tree, and it counts as well.
+
+The daemon ignores a receipt for a different host or profile, or one below
+the 16,384-token minimum, and the doctor reports a notice that names the
+changed fields, such as `host and backend revision`. Receipts written before
+the macOS and driver facts joined the host digest are ignored the same way.
+An automatic instance count accepts a receipt measured with any count this
+host can run, and the launch then runs that count. The daemon reads settings
+when it starts. It reads a managed engine's receipt each time it starts the
+engine: at daemon start, `quip engine start` and `quip engine restart`. A new
+measurement therefore applies at the next engine start without a daemon
+restart, while an external endpoint's applies at the next daemon start. Chats,
+`/model` and the display profile show the limits of the engine generation
+that launched last, also while the engine is stopped. When the running engine
+or daemon uses a different ceiling, the doctor reports a notice with both
+values. It says the next engine start uses the saved settings' ceiling only
+when the running daemon applied exactly those settings; after a deferred or
+overridden settings change it names the next daemon start instead.
+`quip probe --plan` does not ask the daemon, so it gives the ceiling of an
+engine start with the settings it plans. Until `quip probe` writes a receipt,
+the conservative fallback applies.
+
+Capacity values in the settings file are pins, and a missing value is
+automatic:
+
+- Managed oMLX `instances`: without it, one instance runs until a matching
+  receipt names another count. A launch stages one model alias per instance,
+  each limited to one concurrent request, and Quip routes each request to an
+  alias through its own slot. Earlier releases always saved this key, so an
+  existing file keeps its count as a pin, which ignores a receipt measured
+  with another count. Remove the line to make the count automatic; earlier
+  builds read a missing count as one instance.
+- Managed oMLX `context_tokens`: a context pin from 16,384 tokens to the
+  model's limit. Without it, a matching receipt's ceiling applies, or else
+  262,144 tokens with 128 GiB of unified memory or more and 131,072 below.
+  Earlier builds launched an unmeasured Mac at the model's 1,048,576 tokens,
+  which a 128 GiB Mac cannot hold; after this change a chat above the
+  fallback compacts at its next turn until `quip probe` measures the Mac.
+  To get a larger context back, run `quip probe` (or `/probe` in a chat):
+  the engine then uses the largest context that held. Under the default
+  `auto_probe = "prompt"` Quip offers the probe and never starts it itself.
+  `quip update` says so after it activates a build whose daemon runs such a
+  context, and offers the probe at a terminal unless `quip engine stop`
+  stopped the engine. The automatic update that a terminal chat starts runs
+  in the background and says nothing, and an update from an earlier build
+  runs that build's update code, so the terminal chat says it instead: once
+  for each such ceiling, when it attaches a chat or finds the relaunched
+  daemon at its next refresh, it names the ceiling, the compaction of longer
+  chats and `quip probe`. Other clients, such as print mode, do not. A pin
+  keeps the old limit. Each launch writes the ceiling as every alias's
+  `max_context_window` and the sampling default, with an output limit of an
+  eighth of it, at most the model's 32,768 tokens; chat requests use the
+  same limit for the chat's ceiling. The 131,072-token fallback below 128 GiB
+  therefore allows 16,384 output tokens rather than 32,768, as any ceiling
+  below 262,144 does. Builds before this one refuse a managed oMLX file that
+  sets it, so remove the line before rolling back to one.
+- Managed llama.cpp `context_tokens`: without it, a matching receipt sets the
+  router's `ctx-size`, up to the model limit, and without one the shipped
+  default of 32,768 tokens applies.
+- Managed llama.cpp `output_tokens`: without it, `predict` is an eighth of the
+  launched context, at most 32,768 tokens, so 4,096 at the default context,
+  and each request asks for at most an eighth of the chat's ceiling. A pin
+  sets `predict` when it is below the launched context, and otherwise the
+  derived value does. It also caps every request at the pin or an eighth of
+  the chat's ceiling, whichever is smaller; the pinned llama.cpp lets a
+  request's `max_tokens` override `predict`. Earlier builds used 1,024, and
+  setup releases before the 32,768-token default saved `output_tokens = 1024`
+  explicitly, next to `context_tokens = 8192`. Setup keeps such lines, since
+  it cannot tell whether you chose them, and setup and `quip doctor` explain
+  how to remove them.
+
+- Managed llama.cpp `allow_unqualified_gpu`: `quip setup --linux-candidate
+  --allow-unqualified-gpu` saves `allow_unqualified_gpu = true`, and later
+  setups keep it. Setup's requirement check, the engine, the probe's routers,
+  `quip probe --plan` and doctor then accept an NVIDIA GPU that meets every
+  requirement but is not a qualified model, and choose the same GPU. A
+  measurement on such a GPU says so in its receipt's method (`llama Q3_K_M on
+  an unqualified GPU`). The key is written only when set. Builds before this
+  one refuse a file that sets it, so remove the line before rolling back to
+  one.
+
+An explicit value stays in the file as a pin, even when it equals the default.
+Earlier builds read the other llama.cpp keys the same way, so a rollback needs
+no edit for them.
+
+`quip probe --plan` shows what the automatic probe would choose on this host.
+It starts no daemon or engine and writes no file. It prints the host facts,
+whether the host meets the managed backend's requirements, the capacity
+receipt with the reason it is missing or stale, the pins, and the predicted
+quantization tier, context and instance count with the reasons. It also prints
+the fallback for an automatic profile without a matching receipt and how long
+a probe would stop the model: on a Mac about 8 minutes, usually under 20 and
+at most 45, and on Linux about 2 minutes per quantization and at most 20.
+`--json` prints the same plan as one `quip-probe-plan-v1` object. Both forms
+show each host fact as people read it, with GPU UUIDs and the host fingerprint
+cut to their first 8 hexadecimal digits, so a pasted plan carries no whole
+hardware ID. The receipt lookup uses the facts the plan shows. Without a saved managed backend, it plans the
+profile `quip setup` would install: managed oMLX on a Mac, managed llama.cpp on
+Linux. An external endpoint keeps its configured context and is not probed.
+
+`quip probe` without `--plan` measures through the running daemon, which runs
+the probe as an engine transition (below). It shows the start, follows the
+run until it ends and prints the context and instances before and after:
+
+- Scope. The default measures the context and, for an automatic count, the
+  instances. `--context-only` keeps the instance count. `--instances-only`
+  measures nothing on Linux and reports the one-instance bound; on a Mac it
+  compares the plan's recommendation with the running count, reports a
+  pinned count with `quip probe --unpin`, and runs a full probe only when an
+  automatic count would change. `--include-offload` also validates PLE SSD
+  offload on a Mac. The report then lists SSD-backed embeddings at every
+  instance count, the measured one validated and the others planned from
+  its measured footprint, each with the reason it fits or does not. A
+  validated offload alternative is kept as candidate `RUN-ssd-ple`, which
+  applies once the settings switch to SSD-backed embeddings, through
+  `/settings` or `quip probe --apply RUN-ssd-ple`. The run's own measurement
+  is kept beside it as `RUN-resident`, so switching back to resident
+  embeddings within 7 days applies it again without a probe.
+- Start. `--at-turn-boundary` is the default; `--when-idle` and
+  `--at-request-boundary` choose the other policies, and `--wait 90s`, `10m`
+  or `1h` bounds the drain (10 minutes by default, at most an hour).
+- `--dry-run` measures and keeps a candidate receipt under
+  `capacity/candidates/`, applying nothing, and names `quip probe --apply
+  RUN`. `--apply RUN` installs that candidate without measuring while it is
+  under 7 days old and matches the host and profile; it still drains, stops
+  and relaunches production, and a failed launch restores the previous
+  receipt.
+- `--resume` checks before the start that the last run kept a load and
+  calibration of this profile from the last 7 days, and fails without them;
+  any run reuses them anyway, so the flag sends nothing to the daemon.
+- `--status` prints the capacity in use and the latest run. `--cancel`
+  cancels the running probe, follows it to its end and exits 0; with no run
+  it says so. A second `quip probe` while one runs follows that run instead
+  of starting another, with or without a start policy or `--wait`. With
+  `--apply`, `--dry-run`, `--context-only` or `--include-offload`, which the
+  running probe would not honor, it starts nothing and exits 3, naming the
+  run, including when another client's probe starts between its status
+  request and its start.
+- `--unpin` removes pins earlier setups wrote, through the settings
+  transaction (`ServiceManager::activate_settings`), so the service daemon
+  restarts with the change and rolls back if the new one fails: managed
+  llama.cpp's explicit `context_tokens` of 8,192 or 32,768, or one equal to
+  the matching measurement, and a Mac's `instances = 1`, which earlier
+  releases always saved. It names each line first and asks at a terminal.
+  Elsewhere it needs `--yes`; without it, it names the lines and the command
+  and changes nothing. A daemon that refuses to stop for running work leaves
+  everything as it was, and so does a running capacity probe, which the
+  transaction's stop would cancel: `--unpin` asks the daemon for its probe
+  run first and sends no stop while one runs. It retries after 2 seconds,
+  then twice as long each time up to 30, for `--wait` (10 minutes by
+  default). Still busy then, it says nothing changed and exits 3; Ctrl-C
+  while it waits to retry stops it with nothing changed and exits 130.
+  Without a service daemon only the file changes, and the settings apply
+  when the daemon starts. A run whose result conflicts with a pin prints the
+  proposal. When an earlier setup wrote that pin, it offers the removal at a
+  terminal, where Ctrl-C answers no, or applies it with `--yes`; without a
+  terminal it names `quip probe --unpin --yes`. A pin you chose stays for
+  `quip settings edit`.
+- Output. At a terminal a spinner shows the step and ETA and keeps each step
+  the run moved on from as a line. The progress does not say how a step
+  ended, so the line has no outcome: a size the backend rejected is followed
+  by a smaller one, and a failed load by the failure. Elsewhere each step
+  prints a `probe:` line when it starts and again every 30 seconds while it
+  runs with an ETA. `--json` prints one `{"event":"run","run":…}` line each
+  time the run changes and the final `CapacityStatus` as the last line.
+  Ctrl-C cancels the probe and waits for production to come back; a second
+  Ctrl-C, or the first after `--cancel`, stops waiting while the daemon
+  finishes the cancel. A run in a phase this quip does not know, from a
+  newer daemon, may have ended, so it is not followed: the command says so
+  and exits 1.
+- Exit status: 0 for an applied run, a dry run or a proposal left alone, 3
+  for a deferred run (busy, GPU busy, memory pressure) or a request another
+  client's running probe would not honor, 4 for a cancelled run, 130 when a
+  second Ctrl-C stops the wait, and 1 for a failure, an interrupted run, an
+  unknown phase, a missing daemon or a refused request.
+- `--allow-partial-offload`, on managed llama.cpp only, measures one more
+  context after the ceiling: a third more than the ceiling, rounded up to a
+  multiple of 65,536 tokens and at most the model limit, so 262,144 above
+  180,224. That load runs with llama.cpp's fit, which may put part of the
+  model on the CPU, and is validated as the ceiling was. The receipt keeps
+  the ceiling measured entirely on the GPU; the larger context is reported
+  as an alternative that writes no candidate, such as `Partial offload:
+  with CPU spill: 262,144 passed, recall exact, decode 76 tokens/s at depth
+  (−38%).`, with the commands that use it: `quip settings set
+  capacity.allow_partial_offload true` and a `context_tokens` pin. Another
+  GPU job or a failure during that step is said in the alternative and
+  leaves the ceiling's result in place. On a Mac the flag is refused before
+  the daemon is asked, and a daemon from before it measures without it.
+
+Capacity settings live in a `[capacity]` table, written only when a value
+differs from its default; builds before it refuse a file that has the table,
+so remove it before rolling back. `quip daemon rollback` says so after it
+restores the registration, naming the `quip settings set` commands that
+return each key to its default, which removes the table. `quip settings set`
+changes both keys:
+
+- `auto_probe = "prompt" | "idle" | "off"`, default `"prompt"`. Under
+  `prompt` a missing or stale receipt is said in doctor, `quip status`, the
+  update notice and a TUI banner once per daemon generation, and nothing
+  runs without you. Under `idle` the daemon also starts a full probe with
+  the `--when-idle` policy by itself once no turn, summary or model request
+  has run for 10 minutes, while the receipt is missing, stale or unreadable,
+  the engine is not stopped by `quip engine stop`, no probe was deferred in
+  the last 24 hours and no automatic probe started in the last 24 hours,
+  however it ended. The probe's start gate then runs as for any probe, and
+  an automatic probe also needs the weights in the page cache, so it never
+  causes a cold load; a gate that fails defers the run, which holds the next
+  automatic one for a day. `capacity/auto-probe.json` names the last
+  automatic run, so the hold survives a daemon restart and status marks the
+  run `automatic`. The TUI banner reports the outcome while the daemon that
+  ran it is running, until it is dismissed in any terminal; after a restart
+  the unmeasured host's offer, if any, takes its place. On a shared GPU
+  host this mode still yields to other GPU jobs. Under `off` only doctor
+  mentions an unmeasured host.
+- `allow_partial_offload = true`, managed llama.cpp only: production loads
+  with llama.cpp's fit instead of full offload, so a load that does not fit
+  the free GPU memory spills part of the model to the CPU and is kept, with
+  a notice in status and the TUI that replies at that context may be
+  slower, instead of being unloaded while the request waits for GPU memory.
+  The next load after an idle unload tries the GPU again. A
+  `context_tokens` pin may then exceed the measurement. Every probe measures
+  the ceiling entirely on the GPU whatever the setting says, so the preset
+  digest that names a receipt's backend build leaves it out, and changing it
+  keeps the receipt.
+
+The daemon keeps the engine's capacity health in
+`capacity/health-<backend>-<model>.json`, for the receipt the engine runs
+with; a new receipt starts it again. It holds sizes, kinds and times only,
+never prompts or replies:
+
+- Capacity errors model requests meet (the memory guard's refusal, a context
+  overflow such as llama.cpp's `exceed_context_size_error`, a llama.cpp
+  allocation failure). Each model turn counts once, however often its retry
+  after a compaction or its token count fails, and each run once, so one
+  long request cannot set the cap by itself. Two within 24 hours at prompt
+  sizes at or below 90% of the generation's ceiling hold the ceiling at 90%
+  of the smallest failing prompt, never below the 32,768-token minimum
+  ceiling, with the notice
+  `Capacity errors at 430,000 tokens (2 in 24 h); the measured ceiling may
+  be too high for current memory use. Run /probe or choose a lower ceiling
+  in /model.` The cap lives in memory and only lowers the ceiling; the next
+  engine launch, a daemon restart or a new receipt clears it, because what
+  the Mac's guard admits depends on what else runs. Within the 24 hours one
+  more error sets it again.
+- llama.cpp loads that were Spilled or Unknown. Three within 24 hours with
+  no other compute process on the GPU mark the receipt suspect until a new
+  receipt, and status and the TUI suggest `/probe` unless `auto_probe =
+  "off"`. A load `allow_partial_offload` keeps at a context above the
+  receipt's measurement, or with no measurement, spills by design: it is
+  recorded once with its notice but never counts toward a suspect receipt.
+
+`quip status` adds `held to 387,000 tokens after capacity errors`, `partly on
+the CPU` and `re-probe suggested` to its capacity line, and doctor's
+`capacity` check names the cap the running daemon holds, read from its
+capacity status, and the suspect receipt whatever `auto_probe` says; with no
+daemon running there is no cap. Its JSON adds `capacity_errors_24h`,
+`cap_tokens` (the running daemon's), `recorded_cap_tokens` (what the
+recorded errors call for, which a relaunch may have cleared),
+`degraded_loads_24h` and `suspect` under `health`, and `auto_probe`. Older
+builds ignore the health and automatic-probe files.
+
+The prediction comes from planning estimates, not measurements, and changes no
+limit:
+
+- On a Mac, one instance is estimated at 58.4 GiB resident plus 45 KiB per
+  context token, and the memory budget is total memory less 16 GiB and 5%.
+  Each instance's context is what the budget holds with every instance running
+  a request, up to the model limit. The instance count is the largest, within
+  the existing bound of one instance per 64 GiB above a 16 GiB reserve, at
+  which each instance still holds 262,144 tokens and half the context of one
+  instance. On a 128 GiB Mac that is one instance at up to 1,048,576 tokens.
+  The probe's budget also keeps 12% of memory free beside what other
+  applications use when it starts, which the plan cannot know, so the
+  measured ceiling is lower on a busy desktop. At the model limit or a
+  measured cost per token the plan's context is therefore an upper bound: the
+  text says `at most`, and the JSON sets `prediction.upper_bound`.
+- On Linux, the plan predicts the worker's GPU memory with every layer on the
+  GPU and picks the best quantization tier that has download pins and fits
+  ([capacity planning](linux-feasibility.md#capacity-planning)). Memory held
+  by Quip's own loaded worker counts as free, because a probe stops it first;
+  other compute processes' memory does not. It always plans one instance with
+  one inference slot and says why.
+- The conservative fallback is 262,144 tokens on a Mac with 128 GiB or more,
+  131,072 on a smaller Mac, 32,768 on Linux and the configured value for an
+  external endpoint. An automatic profile without a matching receipt
+  launches with it, and the plan says which ceiling it sets now.
+
+The runtime library has a capacity probe and the parts it measures with, and
+the daemon runs it when a client asks through the protocol's `capacity`
+action (below), as `quip probe` and `quip setup` do:
+
+- Probe engines. A probe takes the managed engine's lease, so it can run only
+  while the production engine is stopped, and stages each engine generation
+  in `managed-omlx/probe-<run>/generation-*` or
+  `managed-llama/probe-<run>/generation-*` under the state directory. A
+  probe runs one engine at a time: a second probe engine is refused until
+  the first has exited. Pruning production generations never enters a probe
+  directory. The probe removes its directory when it ends, and the next
+  probe or production start removes one an interrupted probe left.
+- A probe oMLX generation has no idle timeout and stages the instance count
+  it measures, as production does with that count; a count the Mac's memory
+  does not allow is refused before anything is staged. It keeps production's
+  SSD cache settings, so it allocates the prefix cache and recurrent-state
+  snapshots production does, but caches in `ssd-cache` inside the probe
+  generation. It keeps production's prefill memory guard at the `aggressive`
+  tier, and listens on its own ephemeral port with its own key, even when the
+  settings pin a port.
+- A probe llama.cpp router runs the production preset and placement keys at
+  the candidate context, adds `--models-memory-margin 1024` so
+  `GET /v1/models` reports llama.cpp's own memory estimate (`memory.min`) and
+  the loaded worker's allocation (`memory.effective`), has no idle release,
+  and discards its output like production. The margin is the router's own
+  option, so a probe worker's VRAM record has production's key. Its process
+  group runs at nice 19, so under the BFQ and CFQ I/O schedulers a cold
+  load's reads also drop to the lowest best-effort level. The router does not
+  start, and a load is refused, when another process computes on the GPU,
+  available system memory is under 16 GiB, or free VRAM is under the weights
+  and projector it places on the GPU plus 1,536 MiB. Stopping it kills its whole process group, so
+  a worker a crashed router left dies too, and returns once no process of
+  the group runs.
+- Nothing routes chats to a probe engine.
+- The fill-and-recall request, a port of the qualification's
+  `context_probe.py`. It sends Quip's system prompt and tool schemas, then
+  seeded filler words with four random `XXXX-XXXX` markers at the start, a
+  third, two thirds and the end, one synthetic PNG at the backend's largest
+  image size (2,048 pixels a side and 4,098 tokens on oMLX, 1,472 pixels and
+  2,118 tokens on llama.cpp, counting the image delimiters), and an
+  instruction to list the markers and then count. Reasoning is off,
+  temperature 0, and the output limit 256 tokens; llama.cpp also gets
+  `ignore_eos`, so every decode sample is 256 tokens long. The prompt is sized
+  with the backend's own token count: a calibration counts the request
+  without filler and with a 32,768-token sample, and each prompt then takes
+  one to three counts to land within 64 tokens below its target. A prompt
+  passes when the response completes, the first four codes it writes are the
+  four markers in order whatever text surrounds them, and the backend's
+  reported prompt tokens equal the counted size. The layout is not judged:
+  on the RTX 4090 the model wrote the codes on one line, one per line after
+  their labels, or inside a tool call, at 6,000 tokens as at 179,000. Neither the prompt nor the
+  response is stored or logged; a probe keeps only numbers.
+- Oracles that load a probe engine and send it the request. The oMLX oracle
+  loads the model with a short request and reads oMLX's accounting of the
+  model's memory and the guard's dynamic ceiling, recording no ceiling when
+  `/health` reports one in another shape. A guard refusal becomes the
+  guard's estimate and limit in bytes, with the current, KV, ceiling and
+  margin figures of its message, and a model unloaded by the end of a
+  response fails the step as an eviction. The llama.cpp oracle loads the
+  model explicitly, reports a failed worker's exit code, checks the load's
+  placement as every production load is checked and unloads a load that is
+  not entirely on the GPU, and reads the router's memory figures. A worker
+  that exits during a request reports its exit code. A dropped connection is
+  a disconnect on both.
+- Samplers that read the host while a probe measures. A Mac sample, every
+  250 ms, has the free level (`kern.memorystatus_level`), swap use, the
+  probe engine's footprint and lifetime peak from `proc_pid_rusage`, and the
+  status of another local oMLX backend, such as the legacy Qwen harness's,
+  through a reader
+  the probe supplies. A Linux sample, every second, has the selected GPU's
+  free memory, utilization and compute processes from `nvidia-smi`, split
+  into the probe router's process group and every other process,
+  `MemAvailable`, memory pressure, the swap-in and swap-out counters, and
+  the probe worker's resident memory and `/proc/<pid>/io` `read_bytes`. The
+  Mac engine, the worker and the router's group leader are known by the
+  start time they had when the sampler was told about them, so a reused PID
+  is never taken for one, and one that had already exited is never read. A
+  value that cannot be read is left out of the sample. Samples hold numbers,
+  PIDs and command names only.
+- Start gates over at least three samples spanning 10 seconds. A Mac probe
+  needs at least 50% of memory free with the model unloaded, the other
+  backend idle or absent, and swap grown by at most 64 MiB. A Linux probe
+  needs no other compute process on the GPU, utilization under 10%, at least
+  16 GiB of `MemAvailable` and memory pressure `some avg10` under 5 in every
+  sample; a kernel without pressure information skips that condition. An
+  automatic probe also needs `fincore` to find at least 90% of the weights
+  in the page cache, and unknown residency, including no weight files at
+  all, counts as cold. A refusal lists every unmet condition once, with its
+  worst value.
+- Abort rules for each new sample. A Mac step stops when the free level
+  falls under 12%, the footprint peak passes the budget `B`, swap grows by
+  more than 1 GiB, or the other backend loads a model. `B` is the smaller of
+  total memory less 16 GiB and 5%, and 88% of total memory less what other
+  processes used when the probe started. The peak is the kernel's lifetime
+  maximum when it rose during the step, which also catches a spike between
+  two samples, and otherwise the largest sampled footprint. A Linux step
+  stops when another compute process appears, free GPU memory falls under
+  the 1,024 MiB reserve, `MemAvailable` falls under 8 GiB, memory pressure
+  `full avg10` rises over 5, or swap-in stays above 2,048 pages a second
+  for 10 seconds. Swap-out alone never stops a step, since cold loads in the
+  qualification swapped out up to 5 GiB while over 37 GiB stayed available.
+  A value unreadable in two samples in a row stops a step; one failed read
+  does not, and a sample that could not read the GPU at all lacks its free
+  memory too. Another compute process stops the probe engine at once; every
+  other abort cancels the request. From 2 seconds after the cancel, the
+  engine is stopped when the latest sample is still under 12% free or over
+  `B` with its current footprint on a Mac, or under the GPU reserve or
+  8 GiB available on Linux, when one of those values stays unreadable, or
+  once the probe's memory rises more than 64 MiB past the most it reached in
+  those 2 seconds: the footprint on a Mac, and the probe's VRAM, the GPU
+  memory in use and the worker's resident memory on Linux. The bar is that
+  most, not a steady rise, because a prefill that frees buffers after each
+  chunk grows in a sawtooth, and whether a backend abandons a cancelled
+  prefill is unverified.
+- Load costs. Before a Linux load, `fincore` predicts it warm, with at least
+  90% of the files in the page cache, cold, or unknown. After it, the
+  worker's `read_bytes` decides: a load that read at least 10% of the files
+  from storage was cold. The report's load step keeps both, with the load's
+  duration and swap traffic. A probe plans 90 seconds for a cold or unknown
+  load and 5 for a warm one until it measures one of that kind. Before a
+  load that may be cold, it says how much the load may read and how much
+  swap the last cold load caused. Its time budget runs on a clock that tests
+  control: 20 minutes soft and 45 hard on a Mac, and 8 and 20 per
+  quantization tier on Linux.
+- The Mac search. After the start gate, the probe launches its engine,
+  reads the engine's footprint before the load and takes the budget `B`
+  from total memory, the lowest free level during the gate and that
+  footprint. The load gives `R`, and calibrations at 32,768 and 131,072
+  tokens give `s`, with a third at 65,536 and a least-squares fit when the
+  slope is not positive or above four times the planning estimate. The first
+  candidate is `(B - R) / s`, capped at the model limit and, for `k`
+  instances, the context each keeps with all of them busy. A validation
+  sends `C - 1,024` tokens. A guard refusal retries at 97% of the context
+  the guard's own numbers allow. A contract abort, a recall miss after one
+  retry with new markers, or decode under 5 tokens a second steps down to
+  seven eighths. A pass whose peak stayed within 85% of `B` steps up 6.25%
+  once if the soft budget allows. After three validations without a pass,
+  the largest calibration that passed stands, 131,072 tokens when both
+  did. Calibrations reused from an earlier run are asked again first,
+  largest first, and the first that passes in this run stands; when none
+  does, the run fails. When another backend loads a model,
+  or free memory falls under 12% while the probe's own peak stayed within
+  `B`, the probe stops its engine, waits 30 seconds and retries the step
+  once if the start gate passes over the last 10 seconds; otherwise the run
+  is deferred for memory pressure. An automatic instance count is planned
+  again with the measured `R` and `s`, and a new count relaunches the
+  engine. Every engine runs with the profile's PLE SSD offload, off unless
+  pinned. Without the pin, offload is validated as an alternative only when
+  the run asks for it; with it, the resident profile is listed unmeasured.
+- The Linux search. `A` comes from the lowest `memory.free` during the
+  gate, and the first load is at the VRAM model's ceiling for `A`, each load
+  in a router of its own. A load passes when its placement was verified
+  entirely on the GPU and its short request left at least 1,056 MiB free,
+  the reserve and the creep allowance. A spilled, unknown or unreported
+  placement fails the load, and the report keeps its placement with the
+  VRAM the search predicted. Each measured load corrects the model: a line
+  through two measured points, else the planning model moved by the error
+  of the largest one, or 3% higher when a load failed before anything was
+  measured. A failed load after a measurement that missed the planning
+  prediction by more than 3% adds a load at 65,536 tokens for the second
+  point, and the next load goes to the corrected ceiling below the failure.
+  A first pass with room for at least one more 4,096-token step steps up
+  once, by as many steps as the free memory past the reserve holds. At most
+  four loads search. The validation sends `C - 1,024` tokens on the same
+  load and needs the markers back, deep decode at least 75% of the load's short
+  request, and the reserve kept throughout; a failure steps down 4,096
+  tokens once.
+- The probe controller. It refuses a run while `probe-run.json` holds an
+  unfinished one, and records each phase there before it changes and the
+  probe engine's identity once it starts. Each request carries its own
+  cancel, which the daemon keeps a clone of. It waits for the drain barrier
+  (10 minutes by default, then `Deferred: busy`), stops production,
+  measures, writes the report, and in `Applying` writes the receipt with
+  the previous one kept in the run record before launching production. A
+  cancel, deferral or failure after production stopped passes through
+  `Restoring`, which relaunches production with the receipt in place, and so
+  does a stop that failed; in `Applying`, a cancel before the launch or a
+  failed launch restores the previous receipt first. However a run ends, it
+  reopens the dispatch the drain barrier closed, last. Details are cleaned
+  of control characters and cut short before they are recorded, and a
+  backend's error keeps only its kind and HTTP status, since its own words
+  can echo the request. A dry run writes a candidate and ends `Proposed`.
+  At the hard time budget a validated result applies, and with nothing
+  validated the previous limits stay. Calibrations and VRAM points stay in
+  the run record, and a later run of the same profile within 7 days reuses
+  them and starts at the prediction.
+- Decisions. The receipt names the measured profile with the chosen
+  instance count, and its method reads `quip-probe v1 omlx resident k=1:
+  validated <C> (recall 4/4, peak <X> GiB of B <B> GiB, min free <F>%);
+  quip <version> (<commit>); run <id>`, with `omlx offload` for a pinned
+  offload, or `calibrated <C> after failed validations`,
+  cut to 1,024 bytes without control characters. Output tokens are 32,768
+  on a Mac and `min(32,768, C / 8)` on Linux. The report records the instance count, one slot, the reasons for
+  both, which on Linux name the one-router and one-slot bounds, every
+  alternative count, the memory model or the measured VRAM points, and each
+  step. A pinned context or instance count that differs from the
+  measurement is returned as a proposal; the probe never changes settings.
+- Crash recovery decisions. From `probe-run.json` and `applied.json`, an
+  unfinished run is marked `Interrupted`, and its recorded probe engine is
+  stopped when the run had stopped production. An applying run is marked
+  `Applied` instead when `applied.json` names its candidate from a launch at
+  or after the run's last record; otherwise its previous receipt is
+  restored, or its own removed when there was none. No other phase has
+  replaced the receipt.
+
+The daemon runs a probe as an engine transition, which owns the engine
+controller until production is back (design sections 2.3 and 8). A client
+sends `ClientAction::Capacity` with `start`, `status`, `cancel` or `apply`.
+An apply names a dry run's ID, with the start policy and wait; it is refused
+as not found without that candidate and as a conflict when the candidate
+expired or no longer matches, and otherwise runs as a probe that measures
+nothing, from the production stop straight to `Applying`. A start
+carries the scope (`full`, or `context_only`, which keeps the instance
+count), the start policy, a dry-run flag, the pending wait in seconds (10
+minutes by default, at most an hour, since new turns wait as long), whether
+to validate PLE SSD offload, and the trigger (`explicit`, `setup` or
+`automatic`); every field has a default, so `{}` is an explicit full probe
+at the turn boundary. Each answer is a `CapacityStatus`: the backend, the
+limits production uses, and the running or last run with its phase,
+progress, deferral reason, the limits before and after it, and any proposal.
+A second start or an apply while a probe runs is refused as `Busy` with a
+message that names the running run, which a status reports; the earlier
+answer, that run's status, let a client take another probe for its own. A
+run whose record still holds a running phase while no probe runs, because
+its end could not be written, is reported as `interrupted`. A daemon without a
+managed engine refuses a start as an invalid request, and an engine stopped
+by `quip engine stop` refuses setup's and automatic probes with a conflict.
+
+- Start policies. `turn_boundary`, the default, closes dispatch at once: the
+  supervisor starts no new turn, goal continuation, agent turn or summary.
+  Running turns go on, their later model requests included.
+  When no turn or summary runs and no local inference is active or queued,
+  the probe takes the engine's transition lock. `idle` waits for that state
+  first, then closes dispatch and checks it again. `request_boundary` takes
+  the lock at once: requests already sent finish before production stops,
+  and a running turn's next model request waits in `route_model` on the lock
+  as `WaitingForModel`, then runs against the new limit with its tool
+  results. Cancelling a waiting turn pauses it. A run that has not drained
+  within its wait ends `Deferred` for `busy`, with nothing changed.
+- Holding, not revoking. Dispatch stays closed and route requests wait until
+  production is back; then the lock is released, dispatch reopens and the
+  goal and agent schedulers wake. While a probe holds the engine, a goal is
+  not parked as if the engine were disabled, and a held continuation is not
+  charged as an attempt without progress.
+- Held turns. While dispatch is closed, `StartTurn`, `ResumeTurn` and a
+  summary start answer `Busy` with what the probe is doing and "retry the
+  same command ID", such as "a hardware probe is waiting for running work to
+  finish" during the drain and "a hardware probe is measuring the engine
+  (step 2 of 5, about 4 minutes left)" while it measures; nothing is
+  accepted. `quip_types::is_probe_hold` recognizes the refusal. The TUI
+  keeps a held prompt pending, sends the same command again and shows
+  `Waiting: <what the probe is doing>; retrying…`. Print mode, `quip
+  session prompt` and `quip run resume` send it again after 1, 2 and 4
+  seconds and then every 5 seconds, printing what the probe is doing
+  whenever that changes. The design has new turns wait in the daemon's
+  queue instead; a client asks again because print mode gives each request
+  30 seconds, and a probe runs for minutes.
+- Engine and lifecycle commands. While a probe runs, `quip engine status`
+  answers from the probe's progress: the engine as it was when the probe
+  started, without its process once production has stopped, and the run in
+  the new `probe` field. `quip engine stop` cancels the probe and waits for
+  it to end, however long its engine takes to stop, then stops and inhibits
+  the engine. A production engine the probe stopped stays stopped and is
+  inhibited when the probe ends, so it stays stopped across a daemon
+  restart even when the daemon stops before the held command runs. Other
+  engine commands answer `Busy` naming the run. A lifecycle stop or
+  restart cancels the probe first and waits up to 30 seconds for it; when
+  the daemon will stop, because the stop is forced or no work can refuse
+  it, the probe skips the production relaunch. If the stop is refused or
+  aborted after all, production is started once more; a launch that fails
+  leaves it stopped, and the run's detail ends with "Run `quip engine start`
+  to retry". Daemon shutdown cancels a probe the same way, and one that
+  does not end within 30 seconds is recovered at the next start.
+- Applying. Production launches with the new receipt, publishes the new
+  generation's capacity, so chats see the new limit without a daemon
+  restart, and stages `k` aliases for a new automatic instance count. Every
+  production launch now writes `applied.json`: at daemon start, at `quip
+  engine start` and when a probe brings production back. A failed launch
+  restores the previous receipt and launches with it. An applied run
+  appends a `capacity_applied` record with the run ID, backend, model and
+  the context, instance count and reason before and after to
+  `capacity/history.json`, which keeps the latest 32 records within 64 KiB.
+  The journal is not used, because its event rows belong to a chat.
+- An inhibited engine. An explicit probe runs only probe engines and leaves
+  production stopped and the intent `inhibited-v1`. The receipt is written,
+  chats are shown the limit the next launch resolves, the run says
+  `Applied at next engine start (engine stopped by quip engine stop).` with
+  `applies_at_next_start` set, and `quip engine start` launches with it and
+  writes `applied.json`.
+- Crash recovery. Before production launches, the daemon reads
+  `probe-run.json` and applies the decisions above. It stops a recorded
+  probe engine only when the process with that PID started at the recorded
+  time and runs the recorded executable (`/proc/<pid>/stat` and `exe` on
+  Linux, `proc_pid_rusage` and `proc_pidpath` on macOS): SIGTERM to its
+  process group when it leads one, SIGKILL after 10 seconds. It then removes
+  the engine's directory when that lies inside a `probe-*` directory, and
+  reports the recovered run as the last one.
+- Protocol. The capacity requests do not change `PROTOCOL_VERSION`. An
+  older daemon answers the new action with a decodable invalid-request error
+  that names `quip restart`, and older clients ignore the new `probe` field
+  of `EngineStatus`; a version bump would refuse every request between a new
+  client and an older daemon.
+  A run phase this client does not know, from a later daemon, reads as
+  `unknown`, so engine status still decodes during that daemon's probes.
+
+`tests/capacity_probe.rs` runs the recall request and the oMLX oracle
+against an in-process fake oMLX server that applies the guard's estimate and
+refusal body, and the Mac search through the controller with that oracle and
+fake, and the llama.cpp oracle's tests use the fake router. Its `daemon`
+module checks a daemon without a managed engine and an undecodable capacity
+request over the socket. The controller's tests run whole probes against
+simulated oMLX engines and llama.cpp routers whose memory follows a script,
+with simulated samplers on a manual clock and a fake production engine. The
+samplers' tests read a fake `/proc` tree, a scripted GPU inventory and a
+scripted Mac reader on a manual clock, and also this host's own files on
+Linux and macOS. The daemon's probe tests, in
+`engine/controller/probe/tests.rs`, run on Apple silicon Macs: a daemon in
+directories with spaces in their paths runs the mock oMLX, which forwards
+chats to an in-test model server, and a scripted measurement whose probe
+engine is a real process holding the engine lease. They cover each start
+policy with running turns and goals and the refusal a held turn gets while
+the probe drains and measures, a deferral, cancels in every phase, a failed
+and then an applied change of the instance count from one to two and a
+failed change back to one, engine and daemon stops, an engine stop that
+outlasts a slow probe end with and without a daemon stop, a daemon stop
+aborted after the probe gave way to it with every later launch failing, a
+crash in `Measuring` and in `Applying`, an inhibited engine, and a dry run
+whose candidate `apply` installs later without measuring. On Linux,
+`engine/controller/probe/llama_tests.rs` runs a daemon on managed llama.cpp
+whose production routers are the fixture router, with a scripted
+measurement: the applied receipt's `ctx-size` reaches the relaunched
+router's preset, `applied.json` and the history record it, a failed launch
+restores the previous receipt and relaunches with it, and once the engine
+stops nothing holds the lease. On Linux and macOS, the orphan stop's tests
+stop a process group by its leader's identity and leave alone a process
+whose start time or executable differs. `quip-types`'
+`tests/capacity_wire.rs` fixes the wire forms.
 
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
@@ -592,6 +1387,45 @@ images may reach the model, and attach no images that must not.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
 
+`theme` under `[appearance]` holds the theme setting: a theme name such as
+`"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
+terminal and the second for a dark one. Leaving it out means the generated
+`system` theme. Only its length is checked, at most 4096 bytes without NUL, so
+a misspelled or missing theme never makes the settings unreadable. The terminal
+applies the theme when it starts, before the first frame. For a pair it takes
+the light or dark name from the background color the terminal reports, else
+from `COLORFGBG`, else dark, and chooses again when the terminal's reply
+arrives. A name it cannot load falls back to `system` with the reference
+agent's notice:
+
+```text
+Error: Failed to load theme "solarized": Theme not found: solarized
+Fell back to the system theme.
+```
+
+The top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more
+theme files or directories in the reference agent's theme format. Unlike the
+reference agent's `themes` setting, each entry is a plain path: glob entries
+(with `*` or `?`) and `!pattern`, `+path` and `-path` overrides are not
+supported yet. Such an entry still loads and is kept as written, so a list
+copied from the reference agent never makes the settings unreadable. A
+relative entry starts at the config directory, not at the chat's working
+directory as `prompt_paths` does, and a leading `~` names the home directory.
+It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
+NUL. The terminal reads both keys when it starts and at `/reload`; when the
+settings cannot be read at `/reload`, it keeps the theme setting and the
+`theme_paths` it read last. A theme chosen in the settings panel and saved
+also applies at once in the terminal that saved it; a hand edit, or a change
+to `theme_paths`, takes effect at the next `/reload`, at **Apply saved settings
+/ reload resources** in `/settings`, or in the next terminal, even when the
+panel saves a changed draft in the meantime. Theme names and
+paths are drawn without their control characters. Neither key is written at
+its default, but a `theme_paths = []` written by hand stays in the file, and
+saving it reports no change. A build from before these keys refuses a file
+that contains either key, even `theme_paths = []`, so remove them before
+rolling back to one. [Theme files](#theme-files) describes where the terminal
+looks for themes and how it reports problems with them.
+
 A chat that uses a global `SYSTEM.md` keeps its text in a separate system
 prompt section on each branch. A build without `SYSTEM.md` support sends that
 section after the built-in instructions instead of in their place, so the chat
@@ -605,14 +1439,71 @@ running. The stop inhibits automatic loading across daemon restarts.
 `quip engine start` clears the inhibitor and starts the backend. Engine stop
 and restart refuse while inference requests are active or queued, or while a
 model is loading. Pass `--force` to interrupt Quip's inference for the operation.
+A turn waiting for the GPU counts as active and does not end on its own, so the
+refusals from engine and daemon stop or restart, and a deferred settings
+application, name the wait; cancel that turn or pass `--force`.
+While a capacity probe runs, `quip engine status` reports it, `quip engine
+stop` ends it before stopping the engine, and a daemon stop or restart ends it
+within 30 seconds (see the capacity probe above).
+
+With managed llama.cpp, Quip loads the model before it sends a request, with
+every layer on the GPU. Before the load, it checks that no other compute
+process uses the GPU and that the GPU has the free memory the load needs: the
+GPU memory the worker held after the last full load of the same launch settings
+and context, plus a 1,024 MiB reserve. Without such a load it is the capacity
+planner's estimate of the worker at the launched context, plus the reserve
+and 32 MiB for growth after new request shapes: 20,081 MiB at 32,768 tokens for
+Q3_K_M. An estimate above the GPU's total memory blocks the run, since waiting
+cannot help. Until both hold, the turn waits for the model and Quip reads the
+GPU every 5 seconds. The wait names each compute process by PID, name and
+memory, or reports non-compute GPU memory use, such as a display. A loaded
+model also waits while another compute process runs. A waiting turn does not
+hold the model: the idle unload still runs, so after the idle timeout the model
+is unloaded and loaded again once the GPU is free. Cancel the turn to stop
+waiting; the run pauses as for any cancel.
+
+If a load puts part of the model on the CPU, or its worker exits, Quip unloads
+it. The turn waits when the same load fit before or another compute process was
+running. It loads again only after free GPU memory rose above its level after
+the failure or the GPU's compute processes changed, and at most once every 5
+minutes, because each load may read the weights from disk. Later turns wait for
+the same change until a load succeeds. Otherwise the launched context does
+not fit, and the run is blocked with the reason, such as the worker's exit code
+and the GPU's free memory: free GPU memory or lower `context_tokens`, then
+retry the turn with `/run-resume`.
+If Quip cannot confirm where the model went, it unloads the model and blocks
+the run. Quip checks placement from the router's memory report, the worker's
+file-backed memory, and the worker's GPU memory against the last full load of
+the same weights, projector, launch settings and context. A worker below that
+load by more than 0.5% or 128 MiB, whichever is larger, counts as part of the
+model on the CPU. When the memory report and the file-backed memory both show
+a full load, they outrank an older record, which the new load replaces. Less
+than 16 GiB of available system memory, or a GPU Quip cannot read, blocks the
+run when the dispatch first checks. A turn already waiting waits out a dip in
+system memory, and an unreadable GPU for up to 12 readings in a row, one
+minute. llama.cpp never loads the model on its own: if its process stops
+during a turn, the next request is refused and the run is blocked until you
+resume it, when Quip loads and checks the model again. Each engine start
+removes the previous generation directories under `managed-llama/` once the
+new router is healthy. The record of full loads, `managed-llama/vram-loads.json`,
+stays. A managed oMLX start keeps the three newest previous generation
+directories under `managed-omlx/`, whose `omlx.log` files help after a crash,
+and removes older ones once the new server is healthy.
+
+The idle unload counts requests other clients send to the router directly:
+when its token, time or decode counters change, or a load Quip did not
+request appears, the idle period starts again.
 
 `quip engine status` reports the inference backend, automatic loading status,
 and available activity. For managed llama.cpp, `loaded_models` counts a model
 with weights in memory and `sleeping_models` counts a resident model process
 without weights. Both are zero when the model process has exited, as it does
-after an idle unload. External endpoints support inspection through this
-command. `quip daemon status` reports the service registration and lifecycle.
-`quip status` reports the daemon and its durable event cursor.
+after an idle unload. While a turn waits for the GPU, `gpu_wait` holds the
+reason. External endpoints support inspection through this command. `quip
+daemon status` reports the service registration and lifecycle. `quip status`
+reports the daemon and its durable event cursor, with the engine's `gpu_wait`
+while a turn waits for the GPU and the capacity line in `data.capacity`. The
+terminal chat shows the same reason in its footer.
 
 The Cargo install from the official Git repository follows `main`. Opening
 a terminal chat starts a background check at most once an hour. If a new
@@ -644,6 +1535,15 @@ switches the executable on PATH after the replacement daemon starts. If you
 interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
+
+When the activated daemon runs an automatic context without a measurement,
+`quip update` prints the conservative ceiling and the compaction it causes on
+standard error after the JSON status. At a terminal it then offers `quip
+probe`, whose lines go to standard error unless standard output is a
+terminal, so a redirected status stays JSON. The update's exit status stays
+0 whatever the probe does. While `quip engine stop` keeps the engine stopped,
+it offers no probe and says why. Automatic updates print nothing; the
+terminal chat names the ceiling instead.
 
 ### Move a state or config directory
 
@@ -1662,17 +2562,112 @@ is not sandboxed.
 
 On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
 `quip setup` prepares the pinned oMLX environment and starts the owned Quip
-daemon. It installs Lightpanda when enabled. `quip setup --model qwen4-standard`
-chooses that model for activation. A rerun uses the saved model and verifies
-existing files. If the default model directory is absent, setup looks for the
-same pinned model in the legacy harness and can reuse it from its original
-location.
+daemon. It installs Lightpanda when enabled. It ends with `Quip is ready`
+only when the engine can start with the daemon. When `quip engine stop` left
+the intent at `inhibited-v1`, the engine stays stopped, setup runs no probe,
+and it ends with ``Quip is installed. The inference engine is stopped (quip
+engine stop). Run `quip engine start` to use it, then `quip probe` to measure
+this hardware.`` An intent file it cannot read ends setup with the error and
+`quip doctor`.
 
-To reduce unified memory use, run `quip settings edit` and set
-`qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
-daemon restarts, oMLX reads the Qwen4 PLE embedding rows from the existing model
-files. This keeps the 8-bit weights and can slow generation. The memory guard
-still checks each request.
+Once the daemon it activated runs, setup measures the hardware unless a
+capacity measurement of this host and profile already applies. Then it prints
+``Context: 589,824 tokens (measured 2026-12-09, probe v1). Run `quip probe` to
+measure again.`` and asks the daemon for nothing, so an identical rerun keeps
+the daemon and its process. Otherwise it asks the daemon for a full probe
+that starts once no turn runs and no inference is active, and shows its
+progress on standard error as `quip probe` does. Ctrl-C cancels the probe
+alone: setup still ends normally, with the conservative limit and `quip probe`
+to measure later; a second Ctrl-C stops waiting while the daemon finishes
+the cancel. A press while setup still connects starts no probe, and one
+while it asks the daemon to start cancels the probe as soon as it runs.
+A probe the daemon refuses or that fails leaves setup successful
+with the same advice. `--skip-probe` starts no probe and says which limit
+applies until one runs, and `--reprobe` measures even when a measurement
+applies. When a measurement applies and the saved settings keep a pin an
+earlier setup wrote (a managed llama.cpp `context_tokens` of 8,192 or 32,768
+or one equal to the measurement, or a Mac's `instances = 1` when the
+measurement recommends more), setup names it and asks at a terminal whether
+to remove it through the settings transaction, retrying a busy daemon as
+`quip probe --unpin --yes` does. Ctrl-C at the question answers no, and
+Ctrl-C during the retry stops it with nothing changed; setup still ends
+normally. Elsewhere it prints `quip probe --unpin` at a terminal, or `quip
+probe --unpin --yes`.
+
+`quip setup --model qwen4-standard` chooses that model for activation. A rerun
+uses the saved model and verifies existing files. If the default model
+directory is absent, setup looks for the same pinned model in the legacy
+harness and can reuse it from its original location.
+
+Before it downloads anything, setup checks every requirement and names each
+one the machine misses with the required and found values, for example:
+
+```
+Quip's managed inference cannot run on this Mac:
+  - Unified memory: need at least 96 GiB for the resident 8-bit profile; found 64 GiB
+To use another inference server instead, set mode = "external_qwen" with `quip settings edit`.
+```
+
+An x86_64 build of Quip running under Rosetta is refused with a request to
+install the arm64 build. `quip doctor` prints the same requirements on one
+line, on a Mac and on x86_64 Linux. On Linux, facts that do not refuse the
+host, such as a GPU that drives a display, appear as notices in setup, in the
+doctor's `managed_backend_host` line and in the daemon's log.
+
+On Linux the check also plans the quantization tier from the selected GPU's
+free memory, counting Quip's own loaded worker as free, and then checks the
+disk space the chosen tier's weights still need where setup puts them, so a
+refusal lists the disk with the rest:
+
+```
+Quip's managed inference cannot run on this machine:
+  - NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer); found NVIDIA GeForce RTX 3080 (compute 8.6, 10,240 MiB, driver 560.35.03)
+  - Disk: Q3_K_M weights need 30,615,031,392 bytes in /home/u/.quip/models/qwen4-abliterated; 12,884,901,888 free
+```
+
+An eligible host gets the plan and the disk line before the downloads start,
+such as `Plan: Q3_K_M, predicted ceiling 184,320 tokens; Q4_K_M needs 24,880
+MiB …` and `Disk: Q3_K_M weights need 30,615,031,392 bytes in …; … free`, or
+`Disk: verified Q3_K_M weights in …; nothing to download`. A GPU that is
+eligible but too busy to hold the model now is a notice, not a refusal: setup
+continues and the probe waits for the memory. Only Q3_K_M has download pins,
+so it is the tier the plan chooses. `--allow-unqualified-gpu` (with
+`--linux-candidate`) accepts an NVIDIA GPU that meets every requirement but is
+not a qualified model, and saves that choice (see the settings above). When
+setup refuses such a GPU, the refusal ends with `To use the NVIDIA RTX 6000
+Ada Generation anyway, pass --allow-unqualified-gpu; its measurements will
+say the GPU is unqualified.`
+
+On Linux, setup also reads the header of each verified GGUF weights file, after
+hashing it and again when a rerun reuses it. It refuses weights whose
+GPU-resident bytes, under the placement rules of the pinned llama.cpp build,
+differ from the pinned value, because the file or those rules changed. The
+header read is bounded: at most 64 MiB, 65,536 tensors and 4,096 metadata
+entries ([capacity planning](linux-feasibility.md#capacity-planning)).
+
+After the local engine steps and before the hardware measurement, setup
+lists the external models it found, as
+a chat started in the current directory would find them under `auto`: for
+example "Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings
+env) via llm-gateway.example.com" or "Codex: can't be used (codex.chatgpt)",
+with the full reason for a configuration Quip can't use. When Quip finds no
+credential it can use, setup asks `claude auth status --json` or `codex
+login status`, as `quip provider check` does, so a claude.ai or ChatGPT
+login is named rather than reported as no credential. In a terminal it asks "Show Claude models in Quip? [Y/n]" and the
+same for Codex. Yes turns `off` into `auto` and keeps `auto` or `on`; no
+turns `auto` or `on` into `off`; any other answer changes nothing. Setup
+never asks for a credential and prints labels only. Without a terminal it
+asks nothing, keeps `[providers]` as saved, and for each provider that is off
+prints the `quip settings set providers.<name>.enabled auto` command that
+shows it. Both providers ship `off` until their live gates pass.
+
+To reduce unified memory use with managed oMLX, choose **SSD-backed** in
+the **Model memory** row of `/settings`, or run `quip settings set
+execution.qwen4_ple_ssd_offload true`, which saves the setting for the next
+daemon start and names a measured candidate to apply with `quip probe
+--apply`, if there is one. oMLX then reads the Qwen4 PLE embedding rows from
+the existing model files. This keeps the 8-bit weights and can slow
+generation. The memory guard still checks each request.
 
 Resident PLE is the default. A paired benchmark on a 128 GiB M5 Max used the
 same 8-bit abliterated weights in two fresh oMLX processes per mode. The four
@@ -2350,11 +3345,15 @@ Current limits:
   and Codex transfers use protocol 3, those from before status mail and
   background jobs use protocol 4, those from before turns held for
   unreadable settings use protocol 5, those from before environment bindings
-  use protocol 6, and those from before the per-chat MCP and reload requests
-  use protocol 7; this build uses protocol 8. Older daemons still accept
-  lifecycle requests such as `quip restart`. A protocol 3 to 7 daemon answers
-  every other request from this client, new actions included, with a version
-  mismatch, which the client reports with a hint to run `quip restart`. Only
+  use protocol 6, those from before the per-chat MCP and reload requests
+  use protocol 7, and those from before the Claude and Codex effort choice
+  and `/login`'s Recheck use protocol 8; this build uses protocol 9. Older
+  daemons still accept lifecycle requests such as `quip restart`. A protocol
+  3 to 8 daemon answers every other request from this client, new actions
+  included, with a version mismatch, which the client reports with a hint to
+  run `quip restart`. So a daemon from before the providers answers a
+  Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
+  with that mismatch and hint, as it answers this client's other requests. Only
   daemons from before protocol 3 close the connection on a request they cannot
   read; the client reports that with the same hint. A terminal still open from
   an older build gets a mismatch from an updated daemon; open it again. Run
@@ -2438,11 +3437,69 @@ use it). The CLI calls them through `quip_runtime::interchange_client`.
 
 Tests use synthetic stores. `fixtures/fake-cli/{claude,codex}` are POSIX sh
 stand-ins that answer only `claude --version`, `codex --version` and
-`codex debug models --bundled`, the only commands Quip may spawn. They log
-their arguments and home to `$FAKE_CLI_LOG` and fail unless the home is a
-fresh, empty directory. Like the real one, the fake `codex` prints a catalog
-larger than 64 KiB, which is why the bundled query may print up to 16 MiB while
-a version query may print 64 KiB.
+`codex debug models --bundled`, the only commands of these CLIs Quip may
+spawn, plus `claude auth status --json` (explicit checks, and the settling of an Anthropic
+profile on disk) and the explicit-only `codex login status`. The fake
+`codex login status` prints Codex 0.175's line for `FAKE_CODEX_LOGIN`
+(`chatgpt`, `apikey`, `token`, `pat`, `bedrock` or `error`; anything else is
+signed out); Quip keeps only its leading phrase. They log their arguments and home to
+`$FAKE_CLI_LOG`. The static queries fail unless the home is a fresh, empty
+directory, with their own status (95) when it holds a credential or
+configuration file. `auth status --json` prints a fixture captured from Claude
+Code 2.1.340 (`fixtures/claude-2.1.340`, with its capture method) and fails
+unless nonessential traffic is off and no child-session variable is set. Like
+the real one, the fake `codex` prints a catalog larger than 64 KiB, which is
+why the bundled query may print up to 16 MiB while a version query may print
+64 KiB. `fixtures/fake-cli/ant` answers only `ant auth print-credentials
+--access-token`, with a sentinel token from `FAKE_ANT_TOKEN_FILE` or
+`FAKE_ANT_TOKEN`, or fails with `FAKE_ANT_FAIL` on standard error, and logs
+its folder and arguments to `$FAKE_CLI_LOG`. The credential-command tests
+(`crates/quip-external-config/tests/credential_commands.rs`,
+`crates/quip-models/tests/credential_commands.rs`) run small `/bin/sh`
+helpers and these fakes in temporary homes; none runs a real helper, `ant`
+or Codex auth command, or reads or refreshes a real token.
+
+The external-provider tests never leave loopback. With
+`QUIP_TEST_DENY_EGRESS=1` (set for every CI job), or once a test starts a fake
+provider, `quip_models::external::egress` refuses non-loopback URLs before a
+request is sent, answers only `localhost` names without DNS, and refuses
+redirects that leave loopback; other redirects follow the client's own policy,
+so the external provider layer, which follows none, follows none in tests
+either. It covers only HTTP clients built through
+`egress::guard` and requests passed to `egress::check_request`: the external
+provider layer and its test harness. The workspace's other HTTP clients (the
+OpenAI-compatible provider, the model downloader, the oMLX and llama.cpp
+engines, Linux provisioning and MCP) don't consult it. `FakeAnthropic` and
+`FakeResponses` in `crates/quip-models/tests/support` serve scripted Messages
+and Responses streams on 127.0.0.1 and capture each request; the Responses
+fake's base URL ends in `/v1`, as a Codex provider's does. Credential tests use random sentinels
+(`crates/quip-external-config/tests/support/sentinel.rs`) and check every
+rendered output, error and captured request for the whole sentinel and its
+first and last eight characters.
+
+The Anthropic provider's request goldens are in
+`crates/quip-models/tests/fixtures/external/anthropic/`: a synthetic
+conversation, one entry per row of the thinking table, the cache settings,
+`max_tokens` and betas, and images per tier. A golden compares key order too,
+because the request body is what the prompt cache sees. After an intended
+change to a request, rewrite them and review the diff:
+
+```sh
+QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test anthropic_provider --locked
+git diff crates/quip-models/tests/fixtures/external/anthropic
+```
+
+The Responses provider's goldens in
+`crates/quip-models/tests/fixtures/external/responses/` pin the synthetic
+conversation (instructions, replayed reasoning, a tool call and its result
+with an image, a later system message), one body per combination of effort,
+summary, verbosity, cache key and tools, and images in user messages and tool
+results:
+
+```sh
+QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test responses_provider --locked
+git diff crates/quip-models/tests/fixtures/external/responses
+```
 
 #### Importing a session
 
@@ -2968,8 +4025,8 @@ user shell command.
 | 4, 5 | Print mode only: interrupted, cancelled. |
 | 6 | A choice is needed and there is no terminal or `--yes`. |
 | 7 | Not found: an external store, a session id, a chat or a file, or model files Pirate Face does not mirror. |
-| 8 | Unreachable: no daemon is running, or no source could serve a model download. |
-| 9 | Reserved: a provider rejected the credentials. |
+| 8 | Unreachable: no daemon is running, no source could serve a model download, or a provider endpoint is unreachable (`quip provider check`). |
+| 9 | A provider rejected the credentials (`quip provider check`). |
 | 130 | This client received Ctrl-C. |
 
 The [user guide](interchange.md#exit-codes) maps them to the three transfer
@@ -3047,6 +4104,358 @@ sandbox check has run so far, for an unprivileged user in a Debian container.
 Per D-9 nothing resumes a session in your own Claude Code or Codex setup. The
 [user guide](interchange.md#seeing-the-result-yourself) describes the check
 you can run yourself after a real export.
+
+### Claude models in chats
+
+With `[providers.claude] enabled` set to `"on"` or `"auto"`, each chat also
+lists the Claude models the user's Claude Code configuration would use. The
+setting ships `"off"` until the live gate passes.
+
+```toml
+[providers.claude]
+enabled = "on"                   # auto | on | off (default off)
+honor_claude_code_env = true     # Claude Code's model knobs, such as CLAUDE_CODE_EFFORT_LEVEL
+thinking_display = "summarized"  # summarized | omitted
+cache_ttl = "5m"                 # 5m | 1h; CLAUDE_CODE_PROMPT_CACHE_TTL wins when honoured
+# default_context = 200000       # at least 49384; unset: 400K for 1M models, else CLAUDE_CODE_AUTO_COMPACT_WINDOW
+models = []                      # extra wire ids to list
+max_concurrent_requests = 4
+```
+
+- **Per chat.** A chat resolves from its own captured environment and
+  working directory, as a `claude` started there would. The direct Messages
+  API path takes an API key, a bearer token, a gateway, `apiKeyHelper` or an
+  Anthropic profile's `ant` token; a claude.ai login is reported as
+  unavailable until the Claude-session transport lands.
+  Resolutions are cached by snapshot, directory and settings generation for
+  at most 15 seconds, so an edited Claude Code settings file applies within
+  that, and a saved Quip setting at the chat's next model request.
+- **Credential commands.** `apiKeyHelper` from the managed or user settings
+  (managed wins) fills each header slot that `ANTHROPIC_AUTH_TOKEN` and
+  `ANTHROPIC_API_KEY` leave empty, as Claude Code does. With both slots
+  empty, an Anthropic profile (`ANTHROPIC_PROFILE`, a complete set of
+  federation variables, or the active or default profile under
+  `ANTHROPIC_CONFIG_DIR`, else `~/.config/anthropic`) takes a bearer token
+  from `ant auth print-credentials --access-token` and sends it to the
+  profile's own `base_url` unless `ANTHROPIC_BASE_URL` is set; without `ant`
+  in an absolute `PATH` entry the chat is `claude.ant_missing`. Claude Code
+  puts its claude.ai login ahead of a profile on disk (but not of
+  `ANTHROPIC_PROFILE` or federation), so for one of those Quip runs `claude
+  auth status --json` first: the daemon keeps the answer for ten minutes per
+  binary, config dir and environment (30 seconds after a failure), and
+  `quip provider show`, `check` and the model flags ask it each time. A
+  claude.ai login gives `claude.subscription`, a key Claude Code keeps gives
+  `claude.keychain_key`, any other answer or no `claude` on `PATH` uses the
+  profile, and no answer gives `claude.profile_unconfirmed`. Listing,
+  resolving and `quip provider show` run neither credential command; a
+  chat's request, and the reachability check of `quip provider check` and
+  the doctor, do. A helper
+  runs as `/bin/sh -c <helper>` from `$HOME`, never from the chat's folder
+  (`claude.command_no_home` without an absolute `HOME`), and one whose first
+  word is a relative path such as `./get-key` is refused
+  (`claude.helper_relative`). Each run gets the chat's environment with the
+  settings `env` values Quip reads (credential, endpoint and model
+  variables and `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`), `PATH` without empty,
+  `.` or relative entries, no standard input and its own process group,
+  which the timeout kills whole: 60 seconds for a helper, 30 for `ant`. A
+  helper still running after 10 seconds writes "quip: waiting for
+  apiKeyHelper in user settings to print a credential" to the daemon log, or
+  to standard error in `quip provider check` and the doctor. A command runs
+  before a request's deadline starts, so a slow one is never reported as the
+  host not answering, and one past its own timeout fails as that command.
+  The trimmed standard output, at most 64 KiB, is the credential and stays
+  in memory. It is reused for 5 minutes (a helper's
+  `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` overrides that) or until a JWT's `exp`;
+  concurrent requests share one run; and a 401, or a 403 for a helper, runs
+  the command again and sends the request once more. Each new value meets
+  the subscription-token guard before it is sent. A helper that fails three
+  runs in a row, or `ant` once, fails the request with `Authentication`,
+  the guidance (`claude.helper_failed`, `claude.ant_failed`) and one line of
+  its standard error, scrubbed and cut to 512 bytes; the next message runs
+  it again.
+- **Rows.** Claude models are `claude/<wire id>` with `display_id` set to
+  the wire id, the badge `Claude`, efforts instead of thinking levels, and
+  their own context choices: a 1M model offers 200K, 400K (the default) and
+  1M. `ChatModelChange::Effort` and `Context` set the chat's effort and
+  per-model ceiling (`context_by_model`); a model switch clears an effort the
+  new model lacks. A chat without an effort of its own that the model
+  offers uses the effort `[thinking.models]` saves under the model's full
+  ID, such as `claude/claude-opus-5-5`, when the model offers it, else the
+  model's default; `[thinking].default` does not reach these models.
+  `--thinking` and `:<level>` reach efforts by clamping: the level itself
+  when the model offers it, else the first effort above it, else the
+  nearest below.
+- **Routes.** A Claude request takes a permit from the provider's own
+  semaphore (`max_concurrent_requests`), not local admission. It compacts at
+  Claude Code's threshold, the ceiling less 33,000 tokens, while keeping
+  Quip's output reserve (`CompactionPolicy::for_external`). The `[context]`
+  settings apply as well: a configured reserve can only lower that trigger,
+  and with automatic compaction off the chat does not compact on its own and
+  blocks a request that would need compaction to fit, as a local chat does. No
+  Claude ceiling is below 49,384 tokens, Quip's smallest ceiling plus that
+  33,000: a smaller `default_context` is refused, and a smaller
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` is raised to it. A
+  ceiling whose trigger cannot hold the system prompt and tool schemas blocks
+  the chat and names the smallest larger choice that can, as a local ceiling
+  does. Its estimate is the previous reply's usage plus a Claude counter over
+  newer messages while the prefix is unchanged; otherwise Quip counts with
+  `count_tokens` where the endpoint answers it, else with the counter. A
+  failed count falls back to the estimate, except that a count that finds the
+  request over the window compacts before any request is sent. Messages record
+  the internal id. A chat whose saved Claude model its configuration no longer
+  serves blocks with `provider_unavailable: <code>` and the guidance; it is
+  never sent to a local model.
+- **Redaction.** Every tool result and `!` command output is journaled with
+  the chat's credential values replaced by `<redacted:NAME>`: secrets in its
+  snapshot and every credential in the env blocks of Claude Code's settings
+  files, whether Claude is on or off and whether Quip sends, refuses or never
+  uses the credential. URL passwords, credential query values and custom
+  headers that carry a credential count; a routing header such as
+  `x-portkey-provider` does not, since tool output can hold a file the model
+  edits next. A credential added to the settings during a run is redacted
+  from then on. The daemon keeps the last four values each credential
+  command printed, so a value is redacted (`<redacted:apiKeyHelper>`,
+  `<redacted:ant>`) after the command has printed a newer one. Full raw
+  output saved as a blob is kept as captured; reading it back goes through
+  the same redaction.
+- **Children.** A child that `agent_spawn` starts without naming a model
+  runs on its parent's selected model, with the parent's thinking, effort
+  and ceiling for it, written as the child's own model settings when it is
+  registered. Naming the daemon's model runs the child on that model. The
+  agent record's `model` stays the daemon's model string, which the
+  scheduler checks at claim; the child-models design replaces both.
+- **Goals.** `quip goal create`, `queue`, `replace` and `status` print
+  "Goal runs on Claude claude-opus-5-5 (metered API usage)" on standard error
+  when the chat's model is a metered or gateway-billed external model.
+
+- **In the terminal.** `/model` lists the rows with the `[Claude]` badge
+  (or `[Codex]`, followed by "untested" for an untested Codex model) and
+  names the endpoint host on the name line ("Model Name: Claude Opus
+  5.5 via llm-gateway.example.com"). The Effort and Context rows follow the
+  highlighted model: a Claude row lists its efforts (`low` to `max`) and its
+  own ceilings, and a 1M model reads `200K ─ ●400K (Recommended) ─ 1M`, so
+  1M is one Right away. Home selects the default. Choosing the default
+  saves `Context(None)`, any other choice `Context(Some(tokens))`, and an
+  effort `Effort(Some(id))`. Shift+Tab and `/effort LEVEL` walk and name the
+  model's efforts. When an enabled provider is unusable it lists no rows and
+  the panel ends with one dim line, "Claude unavailable: <guidance> Run
+  `quip provider check claude`." With more than one provider listed, the
+  footer shows the provider before the model: `(Claude) claude-opus-5-5 •
+  medium`. While a daemon retry waits, the working row reads
+  "Retrying (1/3) in 5s... (escape to cancel)", and a retry that fails adds
+  "Error: Retry failed after 3 attempts: <error>" to the transcript.
+  The daemon does not retry yet, so neither appears until retries are on.
+
+The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
+these paths against `FakeAnthropic` with sentinel credentials.
+
+### Codex models in chats
+
+With `[providers.codex] enabled` set to `"on"` or `"auto"`, each chat also
+lists the models the user's Codex configuration would serve through a
+provider Quip can call directly: an API key, a bearer token, a gateway, or a
+local provider without credentials. The setting ships `"off"`.
+
+```toml
+[providers.codex]
+enabled = "on"                 # auto | on | off (default off)
+# profile = "work"             # Codex's --profile: $CODEX_HOME/work.config.toml joins the layers
+reasoning_summary = "auto"     # auto | concise | detailed | none; Codex's model_reasoning_summary wins
+untested_models = false        # also list Responses Lite and code-mode models
+models = []                    # extra slugs to list
+max_concurrent_requests = 4
+# credential_env = "MY_KEY"    # the bearer for a provider that would need the Codex login
+```
+
+- **Per chat.** A chat resolves from its own captured environment and
+  working directory, as a `codex` started there would: `CODEX_HOME` (or
+  `~/.codex`), the system, user, profile and managed layers, the provider
+  (a `requirements.toml` pin, `model_provider`, else `openai`) and its table
+  (a table of that id in `requirements.toml` replaces the layers' whole):
+  `base_url` (or `openai_base_url` for `openai`), `http_headers`,
+  `env_http_headers`, `query_params`, `wire_api`, `requires_openai_auth`,
+  and the credential: `env_key`, `experimental_bearer_token` (even empty),
+  the `[auth]` command, none when `requires_openai_auth = false`, Quip's
+  `credential_env`, then `CODEX_API_KEY`. A FedRAMP key (`sk-proj-fedramp-`
+  or `sk-svcacct-fedramp-`) adds `X-OpenAI-Fedramp: true` and, for a
+  provider named `OpenAI` without its own base URL, goes to
+  `https://gov.api.openai.com/v1`, as in Codex. Values are read into memory
+  only, and each value's source names the layer that set it.
+- **Auth commands.** A provider's `[model_providers.<id>.auth]` table is
+  merged key by key over the layers, as Codex merges it, and read as Codex
+  0.175 reads it: `command` (required, not blank), `args`, `timeout_ms`
+  (default 5,000), `refresh_interval_ms` (default 300,000; 0 never expires
+  the token by age) and `cwd` (relative to the file that sets it, with `~`
+  expanded; default `CODEX_HOME`). Other keys are ignored, as Codex ignores
+  them without `--strict-config`. An absolute `command` runs as it is, one
+  with a `/` from `cwd`, and a bare name from `PATH`. The command runs only
+  when a request needs a token, with the chat's environment, `PATH`
+  without empty, `.` or relative entries, no standard input and its own
+  process group, which `timeout_ms` kills whole. Its trimmed standard
+  output is the bearer, reused until `refresh_interval_ms` passes or the
+  endpoint answers 401, which runs it again and sends the request once
+  more; concurrent requests share one run. Each new token meets the ChatGPT
+  token guard before it is sent. A failed run fails the request with
+  `Authentication` and `codex.auth_command_failed`, with one line of its
+  standard error, scrubbed and cut to 512 bytes. The command and its
+  arguments are held as secrets and scrubbed from error text, and tool
+  output is redacted of the last four tokens the command printed
+  (`<redacted:auth.command>`).
+- **Refusals.** What makes Codex 0.175 refuse to start makes Quip use
+  nothing from the configuration: a layer, trusted project layer or
+  `requirements.toml` it can't read or parse, or a key of the wrong type
+  (`codex.config_error`), and an invalid table under any provider id, such
+  as a reserved id, an empty name or an `openai` table that changes more
+  than `model_catalog_url` (`codex.provider_invalid`).
+- **Guards.** `chatgpt.com`, `chatgpt-staging.com` and their subdomains,
+  `chat.openai.com` and the host of the resolved `chatgpt_base_url`,
+  compared after IDNA mapping and
+  without a trailing dot, are refused before any byte is sent
+  (`codex.chatgpt_backend`), as is any credential, header or query value
+  that holds a ChatGPT access token (`codex.chatgpt_token`). There is no path
+  rule: a bearer gateway on its own host that serves `/backend-api/codex` is
+  direct. The Codex login itself (`auth.json`) is never read or used: a
+  provider that needs it is `codex.needs_codex_login`. A legacy top-level
+  `profile =` is `codex.legacy_profile`, as Codex refuses it.
+- **Rows.** The catalog is `model_catalog_json`, else `models_cache.json`,
+  else `codex debug models --bundled`, else none. The daemon keeps the
+  answers of `codex --version` and `codex debug models --bundled` per binary
+  path, size and modification time; a timeout or failed start is retried
+  after 30 seconds, concurrent first calls share one run, and the run
+  leaves the runtime worker free. A provider named `OpenAI`,
+  as Codex decides it, lists the catalog's API models by priority; any other
+  lists its `model`, the extra `models` and Codex's default. Listed models
+  are `codex/<slug>` with `display_id` set to the slug, the badge `Codex`,
+  the catalog's reasoning levels as efforts with Codex's default, images
+  when the catalog's input modalities include them, and context choices up
+  to Codex's effective window (the window at its effective percent, 95% by
+  default). Models that use Responses Lite or a code-mode tool format are
+  hidden (`codex.model_not_drivable`) unless `untested_models = true`, which
+  lists them marked "untested". `model` from the layers is the default; when
+  it is not listed, Codex's default is. When either is not drivable, the next
+  drivable model is, with a `codex.default_replaced` notice.
+- **Routes.** A Codex request goes to the provider's Responses endpoint with
+  `ResponsesProvider`, the chat's effort (else the one `[thinking.models]`
+  saves for the model, else the catalog default), Quip's
+  `reasoning_summary` when the model supports summaries and the effort is
+  not `none`, the catalog's verbosity, and the chat id as
+  `prompt_cache_key`. It takes a permit from the provider's own semaphore.
+  It compacts at Codex's auto-compact threshold while keeping Quip's output
+  reserve (gpt-5.5's 258,400-token window compacts at 226,100), and also
+  before 12,000 input items, with reason `request_limit`, below the API's
+  16,384-item cap. The `[context]` settings apply as well: a configured
+  reserve can only lower the token trigger, and with automatic compaction
+  off the chat compacts at neither trigger and blocks a request that would
+  need compaction to fit, as a local chat does. The estimate is the previous
+  reply's usage plus an OpenAI estimate over newer messages.
+- **Redaction.** Tool results and `!` output are redacted of the Codex
+  credential values, as for Claude.
+
+The runtime tests in `crates/quip-runtime/tests/turn_execution/codex.rs` run
+these paths against `FakeResponses` with a temporary `CODEX_HOME` and
+sentinel credentials.
+
+### Provider commands
+
+`quip provider` reports what a chat started in the current directory would
+use, resolved in the invoking process from Claude Code's files and the
+environment, as the daemon does. It prints labels only: variable names,
+settings layers, the endpoint host and the base URL without its userinfo or
+query, never a credential value.
+
+```sh
+quip provider list [--json]
+quip provider show claude|codex [--cwd DIR | --session ID] [--json]
+quip provider check [claude|codex] [--cwd DIR]
+```
+
+- `list` prints one row per provider: `enabled`, a status (`ready`,
+  `disabled` or `unavailable`) and a detail, which is the credential and
+  host when ready and otherwise the reason with its code. It runs no Codex
+  command while Codex is off.
+- `show claude` names the Claude Code version, the status and reason, the
+  config directory, the endpoint and the variable and layer that set it,
+  each credential slot ("Bearer token  (ANTHROPIC_AUTH_TOKEN, user settings
+  env)"), custom header names, an ignored project `.claude/` directory, the
+  default model and its source, billing, and one line per model with its API
+  window, default ceiling, output limit, efforts (the default starred) and
+  images. `--session ID` shows what that chat resolved, from the daemon.
+  It exits 3 when a chat started there would not list Claude, which
+  includes `[providers.claude] enabled = "off"`, and 7 for a missing
+  directory or unknown chat.
+- `check` runs the explicit checks and prints `[ok|notice|failed] name
+  detail` lines: `providers.claude.cli`, `.version` (oldest supported 2.1.0,
+  tested 2.1.340), `.credential` (or `.guard` for a refused token),
+  `.login` (`claude auth status --json`, compared with Quip's slots; a
+  subscription login refines `no_usable_credential`), `.reachable`,
+  `.project`, `.managed`, `.tls` and `.config`. Reachability is one free
+  `GET /v1/models?limit=1` with a 5 second timeout: 200 is reachable, 404 is
+  reachable without a Models API, and 401 or 403 is a rejected credential.
+  An answer from a host other than Anthropic's that carries
+  `anthropic-ratelimit-unified-*` headers adds a `.guard` notice that the
+  gateway appears to serve a subscription login upstream; nothing is
+  refused.
+  It exits 3 when Claude is unusable or off in settings, 8 when the endpoint
+  does not answer and 9 when it rejects the credential; a 5xx is a notice.
+  With Claude off, `quip provider check` alone prints that it is disabled
+  and runs nothing; `quip provider check claude` checks it anyway and still
+  exits 3 when everything answers.
+- `quip doctor` runs the same checks except `.login`, which it shows only
+  when Claude Code disagrees. They are notices unless `enabled = "on"`; with
+  Claude off the doctor prints one notice that it is disabled in settings.
+  A local model whose id starts with `claude/` gets a `providers.claude.ids`
+  notice, since an enabled Claude hides it.
+- `show codex` names the Codex version, the status and reason, `CODEX_HOME`,
+  the profile, the provider and the key that chose it, the base URL and its
+  source, the credential ("Bearer token  (experimental_bearer_token of
+  model_providers.gateway in ~/.codex/config.toml)"), header and query
+  names, the default model, billing, the catalog source, one line per model
+  (untested ones marked), and a `not yet` line for each model hidden as not
+  drivable. It exits 3 when a chat started there would not list Codex,
+  including `[providers.codex] enabled = "off"`.
+- `check codex` prints `providers.codex.cli`, `.version` (tested 0.175.0),
+  `.credential` (or `.guard` for a refused destination or token), `.login`,
+  `.reachable` and the `.project`, `.managed`, `.tls`, `.guard` and `.config`
+  notices. `.login` runs `codex login status` with the user's `CODEX_HOME`,
+  the one Codex command Quip runs there, and only for `check` and the
+  doctor; Quip keeps its leading phrase ("Logged in using ChatGPT") and
+  nothing after it. When the provider needs the Codex login, the phrase
+  narrows the reason (`codex.chatgpt`, `codex.api_key_login`,
+  `codex.token_login`, `codex.cloud_provider` or `codex.not_logged_in`).
+  Reachability is one `GET <base_url>/models` with a 5 second timeout, read
+  as for Claude. The exits are those of `check claude`.
+- `quip provider check` without a name checks each provider that is not off
+  and prints a notice for each that is. The first failing provider decides
+  the exit; with both off it exits 3.
+- The doctor shows `.login` only when it narrows the reason or fails, and a
+  local model whose id starts with `codex/` gets a `providers.codex.ids`
+  notice while Codex is enabled.
+
+The model flags and `--list-models` include Claude when it is enabled.
+`--model` takes `claude/claude-opus-5-5`, the label `claude-opus-5-5` alone,
+or `Claude/claude-opus-5-5`, and Claude Code's aliases resolve after
+`claude/` or with `--provider claude` (`--provider claude --model opus:high`).
+An unknown id prints the error any unknown model gets. With Codex enabled,
+`--model` also takes `codex/gpt-5.5` or the slug `gpt-5.5`. The rows come from
+the same in-process resolution, which reads Claude Code's and Codex's files,
+credentials included, into memory only and sends nothing.
+
+In print mode a turn that an unusable provider blocks exits 3 with
+`quip: provider unavailable (claude.no_usable_credential): <guidance>` on
+standard error. `--json` writes a typed record before `run_end`:
+
+```json
+{"version":1,"type":"error","run_id":"…","error":"provider_unavailable","code":"claude.no_usable_credential","guidance":"…"}
+```
+
+`rpc` returns the blocked run unchanged; its reason reads
+`provider_unavailable: <code>. <guidance>`, which
+`quip_types::ProviderUnavailable::parse` splits.
+
+The CLI tests in `crates/quip-cli/tests/print/providers.rs` and
+`crates/quip-cli/tests/print/codex.rs` run these commands with temporary
+homes, sentinel credentials, the fake `claude` and `codex`, `FakeAnthropic`
+and `FakeResponses`.
 
 ### Persistent goals
 
@@ -3548,16 +4957,21 @@ three times in a row, with no image read in between, also keeps the line
 without a size. Images in user messages keep the
 `[Image: <type>, <bytes> bytes, blob <hash>]` line. The terminal does not draw images inline yet.
 
-Colors follow a generated `system` theme. At startup the client asks the
-terminal for its foreground, background and 16 palette colors. It draws with
-ANSI fallback colors until they arrive, then repaints everything, including
-saved Markdown, with colors solved from them. Transcript notices and labels
-use these theme tokens: status and history notices,
-truncation notes and imported-entry notes use `dim`, interrupted output `error`,
-unexecuted tool fragments `warning`, and the labels of custom messages, skills,
-panels and agent activity a bold `customMessageLabel`. The text of
-those cards uses `customMessageText`, but their labels and the headings, quotes
-and code in their Markdown do not. The Q logo keeps its own colors.
+Colors follow the theme that `[appearance] theme` names, or a generated
+`system` theme without one. A theme file, or the built-in `dark` or `light`,
+colors the first frame. For the `system` theme, the client asks the terminal at
+startup, and again at `/reload`, for its foreground, background and 16 palette
+colors. It draws with ANSI fallback colors until they first arrive, then
+repaints everything, including saved Markdown, with colors solved from them. A
+color the terminal does not report again at `/reload` keeps its earlier value.
+Transcript notices and labels use these theme tokens: status and history
+notices, truncation notes and imported-entry notes use `dim`, interrupted
+output `error`, unexecuted tool fragments `warning`, and the labels of custom
+messages, skills, panels and agent activity a bold `customMessageLabel`. The
+text of those cards uses `customMessageText`, but their labels and the
+headings, quotes and code in their Markdown do not. The Q logo keeps its own
+colors under every theme, and picks them from the background the terminal
+reports.
 
 | Control | Behavior |
 | --- | --- |
@@ -3947,8 +5361,40 @@ The hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
 shared chats and points to `/export` for an HTML page or a JSONL file another
 Quip can import. `/bug` asks for `quip doctor` output in a GitHub
-issue. `/login` and `/logout` describe endpoint credentials in
-`[execution.auth]`, since Quip has no provider login. `/changelog` shows the
+issue. `/login` opens a "Select provider to configure:" selector over the
+chat's providers, with a search line, arrow keys and a status suffix on each
+row:
+`✓ env: ANTHROPIC_API_KEY` for a key from the shell, `✓ configured` for one
+from settings, a helper or a Codex provider, `• not configured`, `• off in
+settings`, or a short reason Quip can't use it, such as `• ChatGPT login
+can't be used by Quip`. When the two providers authenticate differently,
+each row carries a tag: `[API key]`, `[account]` for a helper, `ant`
+profile or Codex auth command, or `[subscription]` for a Claude
+subscription, a ChatGPT login or a Codex provider that needs Codex's own
+login. Enter opens the provider's panel, for a provider configured outside
+Quip: the status, then, once its first check finishes,
+`quip provider show`'s fields and `quip provider check`'s lines, and the
+full reason for an unusable provider. Opening a panel for the first time in
+a chat checks the provider; Enter rechecks. A provider that is off in
+settings is not checked until Enter, which its panel offers as "check
+anyway", since the check runs its credential command and sends a request.
+The daemon drops the chat's cached resolution, resolves the provider again
+from the chat's environment snapshot and directory, and runs
+`claude --version` and `claude auth status --json`, or `codex --version`,
+`codex debug models --bundled` and `codex login status`, plus the free
+reachability request, with any credential command run through the daemon's
+credential cache, so the check probes with the value the chat sends. The
+daemon keeps the login answer for the chat until its next Recheck: when
+Quip found no credential it can use, the chat's rows, `/model` and a
+blocked turn then give the narrower reason, such as `codex.chatgpt` for a
+ChatGPT login, and the selector shows it. Escape goes back to the selector
+the panel was opened from. `/login claude` or `/login codex` opens that
+panel directly, and Escape then closes it; any other argument starts the
+search. Quip never signs in, and the panel shows labels, never a
+credential. An older daemon refuses the check and the panel says to run
+`quip restart`. `/logout` says that there are no stored credentials to
+remove, since Quip stores none, and points to
+`claude auth logout` and `codex logout`. `/changelog` shows the
 installed version and source revision with a link to the commit history.
 `/appearance` opens the Appearance page of `/settings`.
 
@@ -3956,7 +5402,7 @@ installed version and source revision with a link to the commit history.
 Other table includes Alt-O, since it works in both modes. In fullscreen mode a
 Fullscreen table follows the other tables. Regular mode leaves it out
 because its keys work only in fullscreen.
-Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/goal`, `/tree`,
+Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/probe`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
 `/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
@@ -4009,62 +5455,74 @@ Tab switches between scoped and all models. Down past the last model, or Tab
 without a scope, reaches the **Effort** row and then the **Context** slider.
 The effort row lists the levels of the highlighted model and marks the level
 the chat would get on it. Left and Right change the focused row, and Home on
-the slider selects max. Enter saves the rows you changed together as one
+the slider selects the highlighted model's default: max for a local model,
+400K for a 1M Claude model. Enter saves the rows you changed together as one
 change. An effort row you did not change saves no level, so after a model
 switch the daemon picks the level as it does for Ctrl+P, which is the level
-the row showed. An effort row you changed saves its level with a model
-switch, even a level the chat already has, unless the new model offers only
-one. Esc closes the panel without saving. If another client saves first, the
-panel stays open with the refreshed values. Rows you did not change,
-including the model, follow the other client's save, and Enter applies only
-your changes. `/model ID` switches directly when the ID matches one model.
-`/effort` opens the same panel on the effort row, and `/effort LEVEL` sets the
-level directly. `/thinking` opens the thinking selector, with its
+the row showed. For a Claude or Codex model the row does not yet show an
+effort `[thinking.models]` saves for it, and shows the model's default
+instead. An effort row you changed saves its level or effort with a model
+switch, even one the chat already has or the row showed, unless the new model
+offers only one. Esc closes the panel without saving. If another client saves
+first, the panel stays open with the refreshed values. Rows you did not
+change, including the model, follow the other client's save, and Enter applies
+only your changes. `/model ID` switches directly when the ID matches one
+model. `/effort` opens the same panel on the effort row, and `/effort LEVEL`
+sets the level directly. `/thinking` opens the thinking selector, with its
 "Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
-the default level, the chat model state's `thinking_default`, with ` · default`.
-Enter sets the chat's level. Ctrl+S sets the chat's level too, as Enter
-does, then closes the selector and opens `/settings` on the **Default
+the default level, the chat model state's `thinking_default`, with
+` · default`. Enter sets the chat's level. Ctrl+S sets the chat's level too,
+as Enter does, then closes the selector and opens `/settings` on the **Default
 thinking** list with the same level selected, so the panel's save is the only
 writer of `[thinking].default`: Enter there puts the level in the draft, and
 **Save and apply changes** saves it. Ctrl+S itself never writes the settings
 file. When `/settings` cannot open, the status says why, the selector stays
 open until the chat's receipt, and the status then reads
-`Thinking level: LEVEL · REASON`. Ctrl+P and Shift+Tab still cycle models and
-levels.
+`Thinking level: LEVEL · REASON`. On a Claude or Codex model the selector
+lists the model's efforts, Enter and Ctrl+S send `ChatModelChange::Effort`,
+and Ctrl+S opens the model's own page of **Thinking per model** with the
+effort selected instead, since `[thinking].default` does not reach the model;
+when it cannot open, the status reads `Effort: EFFORT · REASON`. Ctrl+P and
+Shift+Tab still cycle models and levels.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of the seven levels, else
 `[thinking].default`, else the backend's default, `high`. Each is clamped to
-the levels the model offers: the level itself, else the first offered level above
-it, else the nearest below. On Quip's models `minimal` gives `low`, `medium`
-gives `high` and `max` gives `xhigh`. A chat's own level is clamped the same
-way, and a model without levels gets none. A `[thinking.models]` value that is
-not one of the seven levels, such as an external provider's effort name, is
-kept but ignored here. A model switch in a chat that does not also set
-a level, such as Ctrl+P, `/model ID` or a `/model` save with the effort row
-unchanged, drops the chat's own level when a saved level or default applies
-to the new model. The chat then follows the saved levels, so a later save
-reaches it. Otherwise the chat keeps its own level, saved clamped to the new
-model, so the next switch starts from the clamped level; a
-model without levels leaves `off`. A switch that sets a level keeps it. The
-launch flags differ: `--model` without a level on a chat with its
-own level, after `resume`, `continue` or `--session`, keeps that level clamped
-to the model. The daemon reads
-`[thinking]` again when each turn starts, so a saved change applies from the
-next turn without a restart, and a running turn keeps its levels. A chat's
-model state reports `default_thinking`, the level the chat gets on its current
-model without its own, and `thinking_default`, the saved default as saved, or
-the backend's default, which the thinking selector marks. Its `switch_thinking` gives
-the level a switch to each other model with levels would leave the chat,
+the levels the model offers: the level itself, else the first offered level
+above it, else the nearest below. On Quip's models `minimal` gives `low`,
+`medium` gives `high` and `max` gives `xhigh`. A chat's own level is clamped
+the same way, and a model without levels gets none. A `[thinking.models]`
+value that is not one of the seven levels, such as an external provider's
+effort name, is kept but ignored here. A model switch in a chat that does not
+also set a level, such as Ctrl+P, `/model ID` or a `/model` save with the
+effort row unchanged, drops the chat's own level when a saved level or default
+applies to the new model. The chat then follows the saved levels, so a later
+save reaches it. Otherwise the chat keeps its own level, saved clamped to the
+new model, so the next switch starts from the clamped level; a model without
+levels leaves `off`. A switch that sets a level keeps it. The launch flags
+differ: `--model` without a level on a chat with its own level, after
+`resume`, `continue` or `--session`, keeps that level clamped to a local
+model. A Claude or Codex model takes no effort from it, so the chat uses its
+own effort when the model offers it, else the one `[thinking.models]` saves,
+else the model's default, as after `/model`. The daemon reads `[thinking]`
+again when each turn starts, so a saved change applies from the next turn
+without a restart, and a running turn keeps its levels. A chat's model state
+reports `default_thinking`, the level the chat gets on its current model
+without its own, and `thinking_default`, the saved default as saved, or the
+backend's default, which the thinking selector marks. Its `switch_thinking`
+gives the level a switch to each other model with levels would leave the chat,
 which `/model` shows. `GetDisplayProfile` reports the level a new chat gets on
 the daemon's default model. Choose them under **Default thinking** and
 **Thinking per model** in `/settings`, or save them in the settings file or
-with `quip settings set thinking.default medium` and `quip settings set
-thinking.models.ID LEVEL`, quoting an ID that contains a dot.
+with `quip settings set thinking.default medium` and
+`quip settings set thinking.models.ID LEVEL`, quoting an ID that contains a
+dot.
 
 The launch flags choose a model and level before the chat's first turn.
-`--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
-that matches one of the daemon's models, with an optional `:LEVEL` suffix.
+`--model PATTERN` takes an exact model ID or label, `provider/ID`,
+`provider/label` or a pattern that matches one of the daemon's models, with an
+optional `:LEVEL` suffix; Claude rows are described under
+[Provider commands](#provider-commands).
 `--provider NAME` narrows the search and needs `--model`. `--thinking LEVEL`
 takes the levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
 `max`, and overrides the suffix. Without `--model` it applies to the chat's
@@ -4085,11 +5543,12 @@ provider and ID. The model flags' diagnostics print first. The command exits 0,
 even after a model error, before piped input is read. With `--print` or
 `--json` the table goes to stderr, since in print mode stdout
 belongs to the answer. When no daemon is running, it lists the models the saved settings
-give a daemon, after any capacity receipt, without resolving a credential. If
+give a daemon, after any capacity receipt. With Claude enabled, the Claude rows
+a chat in the current directory would list are added. If
 the daemon refuses the request, a warning says so and the settings' models are
 listed instead.
 
-Each chat uses the daemon's effective context ceiling unless you choose a
+Each chat uses the backend's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
 smallest size whose compaction trigger, under the saved `[context]` reserve,
@@ -4098,17 +5557,63 @@ schemas, and room for a summary. Project
 instructions, skills, browser and MCP tools add to that cost per chat. When a
 chosen ceiling cannot hold them, the turn stops before calling the model, and
 `/compact` fails before summarizing. Both name the smallest ceiling that fits.
-When the daemon's own context cannot hold them, the turn stops the same way
-and names the context to configure.
-Choose it in `/model`, then use `/run-resume`. The last position, max, follows
-the daemon ceiling when it changes. A smaller ceiling starts automatic
-compaction sooner in that chat and also bounds `/compact`. If the daemon's
+Choose it in `/model`, then use `/run-resume`. When even the backend's ceiling
+cannot hold them, as a long AGENTS.md can at Linux's unmeasured 32,768 tokens,
+the turn stops the same way and names the context to configure, which a
+capacity measurement or `context_tokens` can give, or asks for a shorter
+prompt. The last position, max, follows
+the backend ceiling when it changes. A smaller ceiling starts automatic
+compaction sooner in that chat and also bounds `/compact`. If the backend's
 ceiling later falls below a saved choice, the chat uses the ceiling until it
 rises again. The footer shows the chat's ceiling. `/session` adds the
-effective daemon ceiling and why it has that value. The panel says what would
-raise the daemon ceiling: a larger `context_tokens` in the backend settings, a
-new capacity measurement, or nothing when it is the model's own limit. The
-daemon applies either change when it restarts.
+effective backend ceiling and why it has that value. The panel says what would
+raise the backend ceiling: a larger `context_tokens` in the backend settings, a
+new capacity measurement, either one for an automatic limit that was never
+measured, or nothing when it is the model's own limit. A managed engine applies
+a new measurement when it next starts, such as after `quip engine restart`. A
+settings change, or an external endpoint's measurement, applies when the
+daemon restarts. For a local model, with the slider focused, the hint reads
+`←/→ ceiling · Home
+automatic · p re-probe hardware`, and `p` opens the plan `/probe` shows
+over the panel: Enter starts the probe, and Esc returns to the panel as it
+was. While a probe runs `p` does nothing, and with a search typed it types. An
+unmeasured backend ceiling is marked `(not measured)` after the slider, and a
+stale one `(stale: host changed)` with the facts that changed. While a probe
+runs, the row reads `probing…` and cannot change; once the probe applies, the
+panel reads the new limits. The panel also shows the memory mode, such as
+`Model memory: Resident. Change it in /settings.` An external model has no
+probe control.
+
+`/probe` measures this host through the daemon, as `quip probe` does. It opens
+a dialog built from the settings components: what the probe measures and how
+long it takes, how it interrupts work, the capacity now, and the chats running
+and waiting, followed by **Start probe**, a **Start at the next request
+boundary** checkbox (`r` toggles it), on a Mac an **Include SSD-backed
+embeddings** checkbox, and **Cancel**. Running turns finish first by default.
+During the probe it shows the step, percentage, ETA and phase, and `c`
+cancels. Esc hides the dialog while the footer keeps `probe 50%`, and
+`/probe status` brings it back. The result shows the context and instances
+before and after, the reason, and whether this chat compacts at its next
+turn: it does once its context passes the compaction point of the new
+ceiling, or of its own lower ceiling, which is the window less a reserve of
+a quarter of it, at most 65,536 tokens, such as 524,288 tokens of 589,824.
+Otherwise the result names that point. `/probe context` and `/probe dry-run`
+start `quip probe --context-only` and `--dry-run`, and **Start probe** runs
+the default full probe. `/probe instances` decides as `quip probe
+--instances-only` does: for a pinned, unchanged or Linux count it says why
+and starts nothing, and when the automatic count would change it starts the
+full probe that measures it. `/probe status` and `/probe cancel` match
+`--status` and `--cancel`. The terminal also reads the daemon's capacity in
+the background once a chat opens, when `/model` opens, after a settings save
+and on a new connection, so a restarted daemon or a probe started elsewhere
+shows, and asks a running probe for its progress once a second however the
+daemon answers. A daemon that refuses a background read, such as an older
+one, is said once on the status line, not in the transcript. Once
+per daemon start, a chat on a managed engine whose
+automatic context is not measured shows `This host's capacity is not measured: chats use a conservative
+262,144-token context. /probe measures it (about 8 minutes, usually under 20,
+at most 45).` above the editor. Esc on an empty editor dismisses it for that
+daemon, also in terminals opened later.
 
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
@@ -4206,7 +5711,8 @@ any other `/reload` waits for a pending receipt with the draft kept. Otherwise
 it closes the `/mcp` manager and shows `Reloading keybindings, extensions,
 skills, prompts, themes, and context files...` in the editor's place, which
 takes every key but a double Ctrl+C, while the daemon reloads the chat's
-resources and the terminal reads its settings file again off the UI thread.
+resources and the terminal reads its settings, keybinding and theme files
+again off the UI thread, with the run's theme flags.
 The daemon restarts the chat's MCP connections, unless a turn runs in the
 chat, and its extension processes, and lists the chat's context files,
 templates, skills and extensions again. Other chats keep their MCP connections
@@ -4215,8 +5721,12 @@ above describes. Nothing changes until both halves answer. Then the chat is
 rebuilt: earlier status, warning and error lines leave the transcript, a Show
 thinking choice changed in the settings file since this terminal last applied
 or saved one takes effect, while a Ctrl+T choice whose save was refused (for
-example without a settings file) and the Ctrl+O state stay, and the startup
-listing and the slash menu follow the new resources. A warning
+example without a settings file) and the Ctrl+O state stay, the keymap and
+the theme files are replaced and the saved theme applies, with `--use-theme`
+kept and the fallback notice for a theme that cannot load, the terminal asks
+for its colors again and keeps the earlier value of any it does not report,
+and the startup listing, with its `[Theme conflicts]`, and the slash menu
+follow the new resources. A warning
 says when the MCP servers were not restarted because a turn runs, and
 `Reloaded keybindings, extensions, skills, prompts, themes, and context files`
 follows. The terminal then reads the chat's models again and connects its MCP
@@ -4227,7 +5737,7 @@ anyway, since the listing request restarts them alongside, but the transcript,
 the listing and the slash menu stay as they were, and an inventory read still
 in flight, such as the one after attaching, arrives as usual; after a
 successful reload such a read never replaces the reload's inventory. Without
-an open chat only the settings file is read. Leaving the chat ends its reload
+an open chat only the terminal's own files are read. Leaving the chat ends its reload
 without a message. A persistent chat's reload goes on a connection of its own,
 so it does not wait for a command's receipt, and a slow skill tree does not
 hold up the terminal's other requests. Before the warning about MCP servers,
@@ -4238,9 +5748,10 @@ restart to apply: <paths>. Choose "Apply saved settings / reload resources" in
 settings before it lists the resources, so the listing shows what the chat's
 next turn reads, and a daemon that runs without inference reports neither.
 
-After a `/settings` save the terminal reads the chat's resources again
+After any other `/settings` save the terminal reads the chat's resources again
 without a status, so the listing and the slash menu follow changed
-`prompt_paths` and extensions without `/reload`.
+`prompt_paths` and extensions without `/reload`. **Apply saved settings /
+reload resources** runs the whole reload instead.
 
 ### Terminal preferences
 
@@ -4311,24 +5822,116 @@ changes** pressed while one of these saves is still running or queued shows
 Esc meanwhile cancels it with `Settings save cancelled.`
 
 **Thinking per model** opens the page `Thinking level per model`, which lists
-the chat's models as `<id> [<provider>]: <level>`, with `default` for a model
-without a level, the chat's model first, then the daemon's default model,
-then by provider. Typing filters the list by model ID and provider, best
-match first, and selects the first match; Backspace edits the filter, which
+the chat's models as `/model` labels them, `<label> [<provider>]: <level>`,
+such as `claude-opus-5-5 [Claude]`, with `default` for a model without a
+level, the chat's model first, then the daemon's default model, then by
+provider; a Claude or Codex model without efforts is not listed. Typing
+filters the list by label and provider, best match first, and selects the
+first match; Backspace edits the filter, which
 the page shows, and a model's page returns to the filtered list. Up and Down
 wrap around, and Page Up and Page Down move by ten rows and stop at the ends.
 A model opens its levels, or `off` alone for a model
-without reasoning, with `(current)` on the saved level and the selection on
-it, and **Use the default (LEVEL)** when a level is saved, which names the
-default it reverts to. Choosing a level saves `[thinking.models]` and returns
-to the list; Esc on a model's page returns to the list, and Esc on the list
-returns to the main page. A level chosen for the chat's model also becomes
-the chat's level, and clearing it gives the chat the default clamped to the
-model's levels, without a status. When that save is refused, the chat returns
+without reasoning, or a Claude or Codex model's efforts, with `(current)` on
+the saved level and the selection on it, and **Use the default (LEVEL)** when
+a level is saved, which names the default it reverts to (**Use the model's
+default (EFFORT)** for an effort). Choosing a level saves `[thinking.models]`
+under the model's full ID and returns to the list; Esc on a model's page
+returns to the list, and Esc on the list returns to the main page. A level
+chosen for the chat's model also becomes the chat's level, and clearing it
+gives the chat the default clamped to the model's levels, without a status;
+for a Claude or Codex model the effort goes as `ChatModelChange::Effort`, and
+clearing it gives the chat the model's default effort. When that save is refused, the chat returns
 to the level it had, unless its level changed again in the meantime. Clearing
 the last level removes the emptied `[thinking.models]` and `[thinking]` tables
 unless a comment is attached to them. Without models from the daemon, the list
 says `No models available.` and to start the daemon or run `quip setup`.
+
+### Theme files
+
+When it starts, the terminal gathers theme files in the reference agent's order, and the
+first file to claim a name keeps it:
+
+1. each `theme_paths` entry, in order. An entry that does not exist is skipped
+   without a note;
+2. the `.json` files in `themes` under the config directory, `~/.quip/themes`
+   by default;
+3. the `.json` files in `themes` under the compatible agent directory (see
+   [Project instructions and prompt
+   templates](#project-instructions-and-prompt-templates));
+4. each `--theme PATH`, in the order given. A path that does not exist gets
+   the note `theme path does not exist`, and one that is neither a directory
+   nor a `.json` file gets `theme path is not a json file`.
+
+The reference agent's three theme flags apply to the terminal chat that `quip`, `resume`,
+`continue` or `--session` opens, and only for that run:
+
+```sh
+"$QUIP_DEV_BIN" --theme ~/themes/solarized.json --use-theme solarized
+"$QUIP_DEV_BIN" --use-theme light/dark
+"$QUIP_DEV_BIN" resume --no-themes --theme ./work-theme
+```
+
+`--theme PATH` loads a theme file or directory and can repeat. Because these
+paths load last, a theme whose name the earlier sources already claim keeps
+their file, as in the reference agent. A relative path starts at the working directory, and a
+leading `~` and a `file://` URL expand. `--use-theme NAME` or
+`--use-theme LIGHT/DARK` replaces the saved theme setting for the run without
+saving it; a theme that cannot load falls back to `system` with the reference agent's notice,
+and saving a theme in `/settings` ends it. `--no-themes` loads neither the
+`theme_paths` setting nor the two `themes` directories, while `--theme` paths
+still load, and a name can still be found in a `themes` directory, as the reference agent
+finds one in its own. A `--use-theme` without a theme name, or followed by an
+argument that starts with `-`, prints the reference agent's `Error: --use-theme requires a
+theme name`, in command-line order with any `--thinking` warnings, and exits 1
+before anything starts. Print mode accepts the flags and ignores them, as the reference agent
+applies them only to its terminal. Like the model flags, they may also follow
+`resume` or `continue`, the last `--use-theme` wins, `--theme` paths add up,
+and other subcommands refuse them.
+
+A directory loads its `.json` files in name order. It follows symlinks to
+files and skips subdirectories and names that start with a dot. A `themes`
+directory that cannot be read, or is a file, is skipped without a note, as the reference agent
+skips its own. A file reached twice loads once. A theme named `system` is ignored, because `system` always
+means the reference agent's generated theme, and a theme named `dark` or `light` replaces the reference agent's
+built-in one. A name that none of these files claims is looked up as
+`<name>.json` in the two `themes` directories, as the reference agent looks in its own, and a
+name found nowhere fails with the reference agent's `Theme not found: <name>`.
+
+When two files claim one name, or a file cannot be read or loaded, a
+`[Theme conflicts]` section follows the header, whether or not the header is
+expanded. It uses the reference agent's layout and colors, with paths under the home directory
+shortened to `~`:
+
+```text
+[Theme conflicts]
+  "solarized" collision:
+    ✓ user ~/work/solarized.json
+    ✗ ~/.quip/themes/solarized.json (skipped)
+  compatible agent directory/themes/broken.json
+    Variable reference not found: base03
+```
+
+A path that is a loaded theme's file starts with the reference agent's label for where it came
+from: `user` for a `theme_paths` file and `auto (user)` for a file found in
+either `themes` directory. Other paths, such as a skipped copy, have no label.
+A `--theme` file takes the label of the `theme_paths` or
+`themes` file at the same path, even when `--no-themes` keeps those from
+loading. Otherwise they are `user` under either `themes` directory, `project`
+under `themes` in the working directory's `.quip` or legacy project directory, and
+`path (temp)` elsewhere, as in the reference agent. Escape sequences and
+other control characters are removed from theme names and paths before they
+are drawn, so a theme file cannot send them to the terminal.
+
+While a custom theme is on screen, the terminal watches its file as the reference agent's theme
+watcher does: `<name>.json` in `themes` under the config directory, else in
+`themes` under the compatible agent directory, whichever exists when the theme is shown,
+whatever file the theme was loaded from. It looks four times a second, and once
+a change has held for one look it reads the file again away from the screen's
+work and repaints with it. A file that is missing or does not load keeps the
+last theme that did, without a note. `system`, the built-in `dark` and `light`,
+a custom theme of either name and a theme with no file in either directory are
+not watched. `/reload` reads every theme file again and lists the problems it
+finds under `[Theme conflicts]`.
 
 ### Print, piped input, and JSONL
 
@@ -4413,6 +6016,211 @@ A session-level JSONL RPC is in development. Its records,
 error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
 separately from the daemon's local protocol. It refuses an `id` that is not a string of at most 256
 bytes with an `invalid_request` failure that names the command but has no `id`.
+`quip_runtime::rpc::serve_rpc`, in the client build, serves it over any pair
+of byte streams; the command line does not start it yet. It checks the daemon
+with `Status`, reporting one that does not answer within 5 s as `busy`, as at
+its 64-connection cap, and asks for `WaitEvents` heads, so a daemon from before
+that action fails with a `quip restart` hint before any chat is made. It then
+creates a new chat with the model flags and name, binds a saved chat by ID or
+continues the newest saved chat in the working directory, applies the flags,
+and only then writes one `rpc_ready` record; a failed start writes nothing to
+stdout and returns the reason. As the reference agent's `--continue` does,
+continuing in a directory without a saved chat starts a new saved chat there,
+named by the name flag, where print mode's `--continue` fails as not found.
+Each input line runs in its own task and gets
+one response with its `id` when it finishes, in any order. `hello`, `ping`,
+`cancel`, `subscribe` and `abort_bash` answer at once. The read commands share at most two general daemon
+connections, closed after 45 s unused, before the daemon's 60 s idle limit,
+and at most two of `get_messages`, `get_entries`, `get_tree`,
+`get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
+`get_state`, `get_available_models`, `get_available_thinking_levels`,
+`get_session_stats`, `get_commands`, `get_queue`, and the steering and
+follow-up modes, which accept only `one-at-a-time`. As in the reference agent 1.8,
+`get_fork_messages` lists the user messages of every branch in the order they
+were written, and `get_last_assistant_text` passes over replies that only
+call tools and stopped or failed replies without text. Other commands answer
+`Unknown command` until they are served. At most 32 requests are in flight
+beside `hello`, `ping`, `cancel`, `subscribe` and `abort_bash`; `cancel` drops a read's daemon request,
+which closes that connection. Results have the reference agent's shapes: `AgentMessage` values,
+session entries with ISO times, and models with zero costs and no `baseUrl`.
+Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
+result over the 64 MiB record limit fails `too_large` with a paging hint,
+before stored text past that limit is read. The
+control connection holds an ephemeral chat for the process and sends `Status`
+whenever it has been idle for 30 s, whatever stdout is doing. Other
+connections bind to the chat by replaying its creation request, which the
+daemon answers from the chat's stored receipt. A chat the daemon made again
+that way, as after the control connection was lost, has the replay's creation
+time, so chat reads then fail `session_unavailable`; so do they after a replay
+refused as a conflict, while one refused as `busy`, as while the daemon
+prepares a shutdown it may still refuse, fails only that read.
+One task writes stdout from bounded queues: responses wait within 128 MiB, so
+a host that stops reading in time stops the reading of stdin. The daemon's
+`ServeOptions::client_idle_limit` shortens its 60 s idle limit for tests of
+the keepalive.
+The process streams the bound chat as event records over a daemon connection
+of its own, bound to an ephemeral chat as the others are, whose `WaitEvents`
+long poll of 15 s keeps it busy while the host reads. It asks only for as many
+events as the event queue, 1,024 records and 16 MiB, has room for, so a host
+that stops reading holds the stream back without losing an event, and the
+daemon keeps nothing for it. While the queue is full the stream asks for
+nothing, so its connection may idle out and only the control connection's
+keepalive holds an ephemeral chat. `RpcTuning` sizes the queue, which tests
+make small. Each journal event becomes records in the session events' shapes:
+`agent_start` and `turn_start` when a run starts, starts again at a higher
+epoch or begins a scheduled retry; `message_start` and `message_end` for user
+messages and tool results; `tool_execution_start` and `tool_execution_end`,
+with `durationMs` from the events' times and `outcome: "unknown"` for a call
+whose outcome is unknown; `queue_update`, `session_info_changed`,
+`thinking_level_changed` and the compaction records, with reason `threshold`,
+or `manual` for a compaction this process runs; and, when a run stops
+working, the open reply ended `aborted`, `turn_end` with the results so far,
+`agent_end` with at most 8 MiB of messages (`messagesOmitted` counts the
+rest) and `agent_settled`, unless a scheduled retry or an active goal goes on,
+which `agent_end` says with `willRetry` or `goalContinues`. A reply streams
+from the live run's previews: `message_start` when its stream begins, then
+deltas taken exactly from the previews' byte offsets, with `resync {reason:
+"stream_gap"}` where bytes fell between two previews. Its journal node ends
+each block with the stored content, giving a block no preview streamed its
+start there, and later previews of that stream are ignored. Records from the
+journal carry its `seq`. Quip's own records are `run_state` for a run waiting
+without a retry, `session_archived`, `session_unarchived`, `model_changed`,
+`branch_changed`, followed by `resync {reason: "branch_changed"}` when a reply
+was streaming, `goal_changed` and, under `subscribe {journal: true}`,
+`journal_event` with each event in its native form. Images in events are blob
+references unless `subscribe {images: "inline"}`. A record over the 64 MiB
+limit is written with each content field replaced by `{"type": "omitted",
+"bytes": N}`, then `resync {reason: "record_omitted", seq}`. `subscribe` turns
+session events (`sessionEvents`), journal events, previews and inline images on
+or off, keeping what it leaves out, and answers the cursor the stream continues
+from and the chat's head; with `after`, a cursor no later than that head, it
+rewinds the stream there and writes `resync {reason: "replay"}`, and session
+events resume at the next run that starts, with that run's messages even when
+another branch was selected since. The stream's cursor never passes the chat's
+head, however far other chats move the journal, so every cursor the process
+reports, in `rpc_ready`, `get_state`, `ping`, `subscribe` and resync records,
+can rewind it. `get_events` pages the chat's
+journal events in their native form, at most 256 at a time, with the chat's
+head. A lost daemon connection writes `connection_state {state: "lost"}`; the
+stream connects again after 100 ms, doubling to 2 s, writes
+`connection_state {state: "restored", daemonPid}`, and `resync {reason:
+"reconnected"}` when a reply was streaming, and continues from its cursor. An
+ephemeral chat gone with its daemon writes `resync {reason: "session_lost"}`,
+after which chat commands fail `session_unavailable`, and a daemon that comes
+back speaking another protocol ends the process with `RpcExit::DaemonIncompatible`,
+exit code 3. After each page the writer publishes the cursor it has written
+through, so a response can wait, for at most 10 s, until the event records
+its command caused are written, and is otherwise written with
+`eventsPending`; the commands that change the chat use it.
+The commands that change the chat run one at a time in the order they were
+read, each answered before the next starts: `new_session`, `switch_session`,
+`fork`, `clone`, `set_session_name`, `delete_session`, `set_model`,
+`cycle_model`, `set_thinking_level`, `cycle_thinking_level` and
+`set_context_tokens`. `cancel` stops one until it sends its durable command;
+after that it answers `too_late` and the command completes. A read waits for
+the changes read before it, though not for other reads, and holds up no change
+read after it, so it describes the chat those changes bound and what they
+changed and is answered after them: a `get_state` or `get_messages` sent right
+after `switch_session` reads the new chat, and one sent after a rename has the
+new name. `hello`, `ping`, `cancel`, `subscribe` and `abort_bash` wait for nothing. Renames, deletion
+and model changes read the chat's revision just before they send and, when
+another client changed the chat in between, read it and send once more, so the
+last writer wins; with `expectedRevision`, the `sessionRevision` or
+`modelRevision` that `get_state` reports, a change is compare-and-set and a
+stale revision fails `conflict`. A change's response carries `commandId` and
+`events` when the daemon journaled a command, and follows the event records of
+what it changed. `set_session_name` trims the name. `delete_session` archives
+the bound chat, which stays bound, as when another client archives it:
+`session_archived` is written, reads keep working and changes fail `conflict`
+with the daemon's `session is archived`. `set_model` takes a model the daemon
+routes by provider and ID. `cycle_model` moves to the next model of the chat's
+scope, or of every model, giving it the scope's level for it or the chat's
+level clamped to it in the same revision, and answers `null` when there is no
+other model. `set_thinking_level` takes one of `off`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max` and clamps it to the model's levels: that
+level, else the nearest above, else the nearest below. `cycle_thinking_level`
+moves to the model's next level and answers `null` for a model without
+thinking. `set_context_tokens` takes one of the sizes the daemon offers, or
+`null` for automatic sizing.
+Binding another chat opens a new control connection first, so a daemon at its
+connection cap fails the command before anything changes. `new_session`
+creates a chat in the working directory, ephemeral when the process started
+with one. `switch_session` binds a chat named by ID, in `sessionPath` or
+`sessionId`; any other `sessionPath` is a file, relative to the working
+directory, which it imports first: a Quip export or session file, or a Claude
+Code or Codex transcript through the interchange importer. Importing the same
+file again binds the chat the first import created. Switching to the chat
+already bound changes nothing, unless it was deleted: a deleted chat, bound or
+not, fails `not_found` with the daemon's `This chat was deleted.`. `fork` copies the history
+before a user message and answers that message's text, and `clone` copies the
+active path; both refuse an ephemeral chat as `unsupported`. The new chat gets
+the process's model flags but not its name. Commands already running finish on
+the chat and connections they took, and the last chat's connections close when
+they finish, which ends an ephemeral chat nothing else holds. The event stream
+drops what it knew, writes `resync {reason: "session_changed"}` and
+`session_bound`, and streams the new chat from its head; the switch's response
+follows them, and a `subscribe {after}` read before the switch fails
+`conflict`. `export_html` and `export_jsonl` wait for the changes read before
+them, then write the bound chat to `outputPath`, relative to the working
+directory, or to `quip-session-<chat ID>.html` or `.jsonl` there, over a
+general connection of their own. Cancelling one closes that connection, which
+discards what the daemon staged, and removes the partial file. An ephemeral
+chat cannot be exported.
+`compact`, `bash` and the extension commands that `prompt` names take their
+place in that order only to start: once the daemon runs the job they give it
+up, so later changes and reads go on while it runs, and `cancel` then asks the
+job to stop instead of answering `too_late`. A host that leaves leaves its
+compaction or shell running. Every request about a job names it, so a poll
+the daemon cannot be reached for, or is too busy to take, is sent again until
+it answers, and a start is sent again a few times while the daemon's queue is
+full; a job that may have started never fails `retryable`, since sending the
+command again would start another job, and its error says to check what it
+did. `compact` summarizes the bound chat's older
+context into a checkpoint, as `/compact` does, following `customInstructions`
+of at most 8,192 bytes. It writes `compaction_start {reason: "manual"}` when
+the job starts, follows the job every 250 ms on a general connection, and
+answers `{summary, firstKeptEntryId, tokensBefore: null,
+estimatedTokensAfter: null}` after the checkpoint's `compaction_end`. A job
+that ends without a checkpoint writes `compaction_end` with `aborted: true`
+when `cancel` stopped it, and the command fails `cancelled` with `Compaction
+cancelled`; otherwise the record has an `errorMessage` and the command fails
+`conflict` with `Nothing to compact (session too small)` or `Already
+compacted`, or with the daemon's reason. `get_state` reports `isCompacting`
+while the process's own compaction runs. `bash` runs `command` in the chat's
+directory as a `!` command does, kept out of the model's context with
+`excludeFromContext`, and follows it every 100 ms. Its output arrives as
+`bash_execution_update {id, delta}` records carrying the command's `id`,
+deltas taken exactly from the running output's offsets, and a record after
+output that fell between two polls has `"gap": true`. When the command ends,
+the records finish its output from the final output, up to the notes Quip
+adds about how it ended, or, when that is shortened, from the full captured
+output at the raw byte the daemon says the last poll's output ended on, or
+with a last `{delta: "", gap: true}` when neither can continue them exactly,
+as when a poll fails. The answer is `{output,
+exitCode, cancelled, truncated}` with the final output: `exitCode` only for a
+command that exited, a `failure` reason for one that did not finish normally,
+and `fullOutput`, a blob reference `read_blob` reads, when the output was
+shortened or not valid UTF-8. `cancel` stops the shell and the command
+succeeds with `cancelled: true`; `abort_bash` cancels every shell command the
+process runs, as `cancel` does, and the one running on the chat's active
+branch, whichever client started it, and succeeds when none runs. A `prompt`
+whose message is `/name arguments`, the name ending at the first space,
+naming one of the chat's extension commands as `get_commands` last listed
+them, runs that command at once on a daemon connection of its own, waiting up
+to 15 minutes for the extension; arguments over 16 KiB fail
+`invalid_request`. The first such message of a binding before any
+`get_commands` lists the commands itself, once for messages sent together, and
+holds up no change read after it. Its output becomes an
+`extension_ui_request` with method `notify`, `message` and `notifyType`
+`info` or `error`; its panel one with method `setWidget`, `widgetKey`
+`<extension>:<panel>`, `widgetLines` and `widgetTitle`; and a failure
+`extension_error {extensionPath: "command:<name>", event: "command", error,
+extension}`. These records precede the answer, `{disposition: "handled"}`.
+`cancel` closes the command's connection, which cancels it in the daemon.
+`steer` and `follow_up` refuse an extension command with `Extension command
+"/<name>" cannot be queued. Use prompt() or execute the command when not
+streaming.`; other prompts and queued messages fail `unsupported` until turns
+are served.
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview
 of a watched run, answered as soon as either has something new and otherwise
@@ -4438,8 +6246,11 @@ command runs, the daemon decodes its output as UTF-8 read by read, replacing
 invalid bytes with U+FFFD as a lossy decode of the whole output would and
 holding back a character until its last byte arrives, and keeps the newest
 16 KiB on character boundaries. Its record's `output_offset` counts the decoded bytes
-dropped before `output`, so successive polls give exact deltas; a finished
-command's record has its final output and no offset.
+dropped before `output`, so successive polls give exact deltas, and
+`output_raw_end` names the raw byte the decoded output ends on, which differs
+only where invalid bytes were replaced. A finished command's record has its
+final output, no offset, and `printed_bytes`, how much of the output the
+command printed before Quip's notes about how it ended.
 These actions are additive, so the local protocol version is unchanged; a daemon
 from before them answers with a `quip restart` hint. The TUI, print mode and
 `quip rpc` still poll.
@@ -5282,9 +7093,16 @@ The TUI's normal, build, and development dependency trees must exclude
 the TUI separately and checks all three dependency kinds so test helpers cannot
 silently pull execution back into the terminal client.
 
-`quip-external-config` has a `credentials` feature reserved for external
-providers. The runtime client and TUI trees include the crate without that
-feature, and CI checks both. Its tests run with the feature on and off, so the
+`quip-external-config` has a `credentials` feature for the external
+providers: the `Secret` type and Claude credential selection. The runtime
+client and TUI trees include the crate without that feature, and CI checks
+both. Only `quip-models`' external HTTP layer may call `Secret::expose`; the
+workspace `clippy.toml` lists it under `disallowed-methods`, so a call anywhere
+else fails strict Clippy. The runtime gets a chat's credential values for
+redaction from `AnthropicProvider::redaction_credentials`, which reads them
+there into a `quip_secrets::Credentials` set that gives no value back, so no
+other crate can print one.
+The configuration crate's tests run with the feature on and off, so the
 credential canary passes either way:
 
 ```sh
@@ -5294,9 +7112,9 @@ cargo test -p quip-external-config --no-default-features --locked
 `quip-agent` depends on `quip-external-session` for the transcript readers.
 That crate stays a pure leaf: no regex, Tokio, clock or Quip server crate, so
 the runtime client can keep using it. Secret redaction lives in
-`quip-secrets`, whose only dependencies are `regex` and `aho-corasick`: the
-runtime client redacts listings with it, and `quip-agent` re-exports it as
-`quip_agent::secrets` for imports and exports.
+`quip-secrets`, whose only dependencies are `regex`, `aho-corasick` and
+`zeroize`: the runtime client redacts listings with it, and `quip-agent`
+re-exports it as `quip_agent::secrets` for imports and exports.
 
 ## CI and packaging
 
@@ -5347,11 +7165,13 @@ cargo package --workspace --list --locked --allow-dirty
 ```
 
 Packages leave out the integration tests that need the workspace: those that
-read the shared `fixtures/` directory or build the example extension. Each such
-test file has a `!tests/...` entry in its crate's `include` list, and Cargo drops
-its target from the packaged manifest with an "ignoring test" warning. Add one
-when a new integration test reads outside its crate. A unit test that reads a shared fixture returns early when
-the fixture is missing outside a Git checkout, as
+read the shared `fixtures/` directory, build the example extension or share
+another crate's test support, as the Claude and Codex tests share `quip-models`'
+fake providers and `quip-external-config`'s privacy sentinels. Each such test
+file has a `!tests/...` entry in its crate's `include` list, and Cargo drops its
+target from the packaged manifest with an "ignoring test" warning. Add one when
+a new integration test reads outside its crate. A unit test that reads a shared
+fixture returns early when the fixture is missing outside a Git checkout, as
 `packaged_pins_match_the_repository_evidence` in `quip-models` does.
 
 To build, test and install from the archives, run the package rehearsal with
@@ -5371,7 +7191,9 @@ directory and Cargo home. Cargo packages and builds each workspace member in
 dependency order. The script checks each archive's lockfile against the staged
 digests before adding the archive to the registry. It then unpacks each
 published archive and runs its tests with all features against the registry.
-Finally it installs `quip-cli` from the registry, checks its version and
+Finally it installs `quip-cli` from the registry, checks that `quip --version`
+names the release and the commit as `unknown`, or as the `QUIP_BUILD_COMMIT` a
+packager set, since a crate from the registry has no Git checkout, and
 verifies that `quip path` reports the supplied state and config directories.
 The script removes the temporary directory on exit. It builds and tests every
 crate from scratch in that directory; set `TMPDIR` to put it on another disk.
@@ -5601,6 +7423,40 @@ The theme reader differs from the reference agent's in three ways:
 - Quip skips theme files over 256 KiB and rejects names over 1024 bytes, which
   the reference agent does not.
 
+Theme discovery follows the reference agent 1.8.0's resource loader
+(`resource-loader.js` and `package-manager.js`), with its precedence, source
+labels and diagnostic text. It differs in these ways:
+
+- Quip also reads `themes` under its own config directory, between
+  `theme_paths` and the compatible agent directory, and looks up a theme by
+  name there as well as in that directory.
+- `theme_paths` entries are plain paths, without the reference agent's
+  patterns and overrides.
+- The reference agent searches a directory named in its `themes` setting
+  recursively, skipping `node_modules`. It also honours `.gitignore`, `.ignore`
+  and `.fdignore` files there and in its own `themes` directory. Quip reads
+  only a directory's top level and ignores those files.
+- The reference agent reads a directory in the order the file system returns.
+  Quip sorts by file name, so which file wins a collision does not depend on
+  the file system.
+- One directory loads at most 256 theme files and one startup reads at most
+  4 MiB of theme files. Past either limit the rest are skipped, with a note
+  under `[Theme conflicts]` that the reference agent has no counterpart for. A
+  file over 256 KiB is skipped with the note `theme file exceeds 256 KiB`.
+- `--use-theme ""` gets the `--use-theme requires a theme name` error. The
+  reference agent starts instead, tries to load a theme named `""` and falls
+  back to `system` with its notice.
+- The theme flags also take clap's `--theme=PATH` and `--use-theme=NAME`
+  forms, which the reference agent reads as unknown flags.
+- A Quip subcommand name after `--theme` or `--use-theme`, such as `resume`,
+  `stop` or `doctor`, is read as the subcommand, as it is after the model
+  flags. `--theme stop` stops with clap's `a value is required` error and exit
+  status 2, where the reference agent loads a theme path named `stop`, and
+  `--use-theme doctor` gets the `--use-theme requires a theme name` error.
+- `--use-theme -` takes the `-` as the theme name and prints the
+  `--use-theme requires a theme name` error once. The reference agent prints
+  it and then `Unknown option: -`.
+
 The terminal's key bindings follow the reference agent 1.8.0's keybinding code,
 recorded in `crates/quip-tui/tests/fixtures/reference-keys.json` by the
 `reference-keys.mjs` script next to it. The reference agent picks its default
@@ -5645,16 +7501,18 @@ Alt+Up and Alt+Down. In addition, a key such as `!` that a terminal types with
 Shift also matches when the terminal reports the Shift, which the reference
 agent's CSI-u reading does not.
 
-At startup the terminal reads `keybindings.toml` or `keybindings.json` from the
-config directory, or else `keybindings.json` from the compatible agent directory
-(see [Project instructions and prompt
+At startup and at `/reload` the terminal reads `keybindings.toml` or
+`keybindings.json` from the config directory, or else `keybindings.json` from
+the compatible agent directory (see [Project instructions and prompt
 templates](#project-instructions-and-prompt-templates)). It notes each entry
-that the reference agent would ignore, and each key that two actions on the same screen both claim when the
-file set one of them. A file that cannot be read or parsed leaves the
-default keys in place, and a parse error gives the parser's line and column. The
+that the reference agent would ignore, and each key that two actions on the
+same screen both claim when the file set one of them. A file that cannot be
+read or parsed leaves the default keys in place at startup and the keymap in
+use at `/reload`, and a parse error gives the parser's line and column. The
 notes leave out the file's path, which is kept beside them to head the list, as
-a theme file's diagnostics are listed under its path. Key handling does not read
-this keymap yet, so the file has no effect.
+a theme file's diagnostics are listed under its path. Key handling does not
+read this keymap yet, so the file has no effect, and the Keybindings row of
+`/settings` → Appearance reads `defaults`.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.

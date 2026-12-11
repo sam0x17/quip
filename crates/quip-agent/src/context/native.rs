@@ -158,7 +158,7 @@ impl ProjectionBuilder {
                         .content
                         .iter()
                         .filter_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
+                            ContentBlock::Text { text, .. } => Some(text.as_str()),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -275,7 +275,7 @@ impl ProjectionBuilder {
                 }
                 if let NodePayload::CustomMessage { kind, .. } = &node.payload
                     && kind == IMPORT_BOUNDARY_KIND
-                    && let [ContentBlock::Text { text }] = message.content.as_slice()
+                    && let [ContentBlock::Text { text, .. }] = message.content.as_slice()
                 {
                     if is_import_start_notice(text) {
                         result.import_notices.push(ImportNotice {
@@ -383,6 +383,7 @@ fn mailbox_messages_as(
         name: "quip_agent_mail".into(),
         call_id: call_id.clone(),
         arguments: serde_json::json!({}),
+        item: None,
     }];
     let invalid = |_| ProjectionError::InvalidPath("invalid agent mailbox context".into());
     // An answer run's mail opens with why the agent is stopped and what its
@@ -425,6 +426,8 @@ fn mailbox_messages_as(
                     source: source.clone(),
                     preview: String::new(),
                     kind: quip_types::TextBlobKind::Text,
+                    seal: None,
+                    item: None,
                 },
                 "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
                     quip_types::ContentBlock::Image {
@@ -447,6 +450,7 @@ fn validate_native_message(message: &Message, id: NodeId, issues: &mut Vec<Proje
                 call_id,
                 name,
                 arguments,
+                ..
             } => {
                 message.role == Role::Assistant
                     && !call_id.is_empty()
@@ -458,6 +462,7 @@ fn validate_native_message(message: &Message, id: NodeId, issues: &mut Vec<Proje
                 source,
                 preview,
                 kind,
+                ..
             } => {
                 preview.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES
                     && source.media_type == "text/plain"
@@ -651,7 +656,7 @@ mod mail_formats {
 
     fn body(message: &Message) -> &str {
         match message.content.as_slice() {
-            [ContentBlock::Text { text }, ..] => text,
+            [ContentBlock::Text { text, .. }, ..] => text,
             other => panic!("unexpected content: {other:?}"),
         }
     }

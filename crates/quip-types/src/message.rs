@@ -1,6 +1,7 @@
 use crate::{NodeId, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 
 /// Largest complete executable skill body. Journal entries retain its blob reference.
 pub const MAX_SKILL_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -40,15 +41,46 @@ pub struct BlobRef {
 pub enum ContentBlock {
     Text {
         text: String,
+        /// Only in an assistant message: what the Responses output item
+        /// that held the text carried besides it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_item"
+        )]
+        item: Option<Box<ItemTag>>,
     },
     /// The preview is for display only; context uses the complete verified body.
     TextBlob {
         source: BlobRef,
         preview: String,
         kind: TextBlobKind,
+        /// Only with `kind = Thinking`: the seal of a long thinking block
+        /// stored as a blob, which moves here with its text.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_seal"
+        )]
+        seal: Option<Box<ReasoningSeal>>,
+        /// Only with `kind = Text` in an assistant message: the item tag of
+        /// a long text block stored as a blob, which moves here with its
+        /// text.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_item"
+        )]
+        item: Option<Box<ItemTag>>,
     },
     Thinking {
         text: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_seal"
+        )]
+        seal: Option<Box<ReasoningSeal>>,
     },
     Image {
         source: BlobRef,
@@ -57,6 +89,13 @@ pub enum ContentBlock {
         call_id: String,
         name: String,
         arguments: Value,
+        /// What the Responses output item of the call carried besides it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_item"
+        )]
+        item: Option<Box<ItemTag>>,
     },
     Resource {
         source: BlobRef,
@@ -72,8 +111,230 @@ pub enum ContentBlock {
 
 impl ContentBlock {
     pub fn text(value: impl Into<String>) -> Self {
-        Self::Text { text: value.into() }
+        Self::Text {
+            text: value.into(),
+            item: None,
+        }
     }
+
+    /// A tool call without an item tag.
+    pub fn tool_call(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: Value,
+    ) -> Self {
+        Self::ToolCall {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments,
+            item: None,
+        }
+    }
+
+    /// Readable reasoning without a seal, as local models produce it.
+    pub fn thinking(value: impl Into<String>) -> Self {
+        Self::Thinking {
+            text: value.into(),
+            seal: None,
+        }
+    }
+
+    /// The reasoning seal this block carries, if any.
+    pub fn seal(&self) -> Option<&ReasoningSeal> {
+        match self {
+            Self::Thinking { seal, .. } | Self::TextBlob { seal, .. } => seal.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The item tag this block carries, if any.
+    pub fn item(&self) -> Option<&ItemTag> {
+        match self {
+            Self::Text { item, .. } | Self::TextBlob { item, .. } | Self::ToolCall { item, .. } => {
+                item.as_deref()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What an OpenAI Responses output item carried besides its text or call,
+/// kept so that a later request can send the item back as the API returned
+/// it (EP §5.3.1): the item's id (`msg_…`, `fc_…`), which goes back only
+/// with the reasoning item that led to it, and a message's `phase`, such as
+/// `commentary` for a preamble or `final_answer`. Other providers never set
+/// one, and every other target leaves it out.
+///
+/// A tag is optional history, like a seal: an older Quip ignores the field,
+/// and a tag this build cannot read loads as none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemTag {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+impl ItemTag {
+    /// The tag, or `None` when it holds nothing.
+    pub fn boxed(self) -> Option<Box<Self>> {
+        (self.id.is_some() || self.phase.is_some()).then(|| Box::new(self))
+    }
+
+    /// Bytes the tag adds to its message, for storage bounds.
+    pub fn byte_length(&self) -> usize {
+        self.id.as_ref().map_or(0, String::len) + self.phase.as_ref().map_or(0, String::len)
+    }
+}
+
+/// Largest seal kept with a thinking block, counted by
+/// [`ReasoningSeal::byte_length`]: half a journal record, the most an
+/// assistant message may hold. A larger seal is dropped and the block keeps
+/// its readable text. Smaller seals are also dropped, largest first, while
+/// their message is too large for its record.
+pub const MAX_SEAL_PAYLOAD_BYTES: usize = 512 * 1024;
+
+/// Opaque reasoning a provider returned with a thinking block, kept so that
+/// the same provider can read it again in a later request. Only the family,
+/// endpoint and model that produced a seal may receive it back; every other
+/// target leaves it out, and a local model receives no sealed block at all.
+/// Local models never produce one.
+///
+/// HTML exports leave seals out. Quip's own JSONL export copies the journal,
+/// seals included, so a chat imported for the same account and endpoint can
+/// still replay them.
+///
+/// A seal is optional history. An older Quip ignores the field. A seal this
+/// build cannot read, such as one of a newer family, loads as
+/// [`ReasoningSeal::unreadable`] instead of making its message unreadable;
+/// its block keeps its text, and no target receives it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningSeal {
+    pub family: SealFamily,
+    /// The wire model id that produced the seal.
+    pub model: String,
+    /// The endpoint's key: 16 lowercase hex characters derived from the
+    /// family and the endpoint URL, with no credential and no query.
+    pub endpoint: String,
+    pub kind: SealKind,
+    /// Exactly as the provider sent it.
+    pub payload: String,
+    /// The provider's id for an OpenAI reasoning item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// OpenAI summary parts, kept for exact replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary: Vec<String>,
+}
+
+impl ReasoningSeal {
+    /// Stands in for a stored seal this build cannot decode. Its block is
+    /// still sealed, so no target receives it as readable reasoning, and it
+    /// holds none of the original seal.
+    pub fn unreadable() -> Self {
+        Self {
+            family: SealFamily::Unknown,
+            model: String::new(),
+            endpoint: String::new(),
+            kind: SealKind::Unknown,
+            payload: String::new(),
+            item_id: None,
+            summary: Vec::new(),
+        }
+    }
+
+    /// Whether this build knows the seal's family and kind, which a provider
+    /// needs before it can send the seal back.
+    pub fn is_readable(&self) -> bool {
+        self.family != SealFamily::Unknown && self.kind != SealKind::Unknown
+    }
+
+    /// Bytes the seal adds to its message, for storage bounds.
+    pub fn byte_length(&self) -> usize {
+        self.model.len()
+            + self.endpoint.len()
+            + self.payload.len()
+            + self.item_id.as_ref().map_or(0, String::len)
+            + self.summary.iter().map(String::len).sum::<usize>()
+    }
+}
+
+impl fmt::Debug for ReasoningSeal {
+    /// The payload is opaque and can be large, so only its start is shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown: String = self.payload.chars().take(16).collect();
+        let payload = if shown.len() < self.payload.len() {
+            format!("{shown}…")
+        } else {
+            shown
+        };
+        f.debug_struct("ReasoningSeal")
+            .field("family", &self.family)
+            .field("model", &self.model)
+            .field("endpoint", &self.endpoint)
+            .field("kind", &self.kind)
+            .field("payload", &payload)
+            .field("item_id", &self.item_id)
+            .field("summary_parts", &self.summary.len())
+            .finish()
+    }
+}
+
+/// The provider family whose API issued a seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SealFamily {
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
+    /// A seal this build cannot read; see [`ReasoningSeal::unreadable`].
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+/// What a seal's payload holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealKind {
+    /// An Anthropic thinking block's signature.
+    Signature,
+    /// An Anthropic redacted thinking block's data.
+    Redacted,
+    /// An OpenAI reasoning item's encrypted content.
+    Encrypted,
+    /// A seal this build cannot read; see [`ReasoningSeal::unreadable`].
+    Unknown,
+}
+
+/// A seal that does not decode, such as one of a family this build does not
+/// know, loads as [`ReasoningSeal::unreadable`] rather than failing its whole
+/// message. Its block stays sealed, so it is never taken for a local model's
+/// own reasoning. A null seal is no seal.
+fn lenient_seal<'de, D>(deserializer: D) -> Result<Option<Box<ReasoningSeal>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let seal = serde_json::from_value::<ReasoningSeal>(value)
+        .ok()
+        .filter(ReasoningSeal::is_readable)
+        .unwrap_or_else(ReasoningSeal::unreadable);
+    Ok(Some(Box::new(seal)))
+}
+
+/// An item tag that does not decode, such as a newer build's, loads as none
+/// rather than failing its whole message, and so does an empty one.
+fn lenient_item<'de, D>(deserializer: D) -> Result<Option<Box<ItemTag>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<ItemTag>(value)
+        .ok()
+        .and_then(ItemTag::boxed))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

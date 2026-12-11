@@ -75,6 +75,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("default_project_trust", "immediate"),
         ("pirate_face_fallback", "next_use"),
         ("appearance", "client"),
+        ("theme_paths", "client"),
         ("context", "next_turn"),
         ("thinking", "next_turn"),
         ("ui", "client"),
@@ -255,6 +256,88 @@ fn stdin_documents_carry_preference_tables_up_to_eight_mebibytes() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("8388608-byte limit"));
     assert_eq!(store.load().unwrap().toml, stored.toml);
+}
+
+#[test]
+fn a_stdin_document_saves_an_automatic_theme_for_the_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let initial = store.load().unwrap();
+    let document = format!(
+        "{}\n[appearance]\ntheme = \"light/dark\" # follow the terminal\n",
+        initial.toml
+    );
+    let saved = receipt(&cli(root.path(), &["update", "--stdin"], Some(&document)));
+    assert_eq!(saved["activation"], "client");
+    assert_eq!(
+        saved["changes"],
+        serde_json::json!([{"path": "appearance.theme", "class": "client"}])
+    );
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .toml
+            .contains("theme = \"light/dark\" # follow the terminal")
+    );
+    let shown = cli(root.path(), &["show", "--json"], None);
+    success(&shown);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    // Thinking is hidden by default.
+    assert_eq!(
+        shown["settings"]["appearance"],
+        serde_json::json!({
+            "hide_thinking": true,
+            "expand_tool_output": false,
+            "theme": "light/dark",
+        })
+    );
+
+    // A theme no file defines still saves; one over the bound does not.
+    receipt(&cli(
+        root.path(),
+        &["set", "appearance.theme", "a/b/c"],
+        None,
+    ));
+    assert_eq!(
+        store.load().unwrap().settings.appearance.theme.as_deref(),
+        Some("a/b/c")
+    );
+    let before = store.load().unwrap().toml;
+    let long = "x".repeat(quip_types::Appearance::MAX_THEME_BYTES + 1);
+    let output = cli(root.path(), &["set", "appearance.theme", &long], None);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("at most 4096 bytes without NUL"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(store.load().unwrap().toml, before);
+}
+
+#[test]
+fn an_empty_theme_paths_list_written_by_hand_stays_and_reports_no_change() {
+    // Such a file still stops a build from before the key, so the rollback
+    // notes cannot rely on defaults never being written.
+    let root = tempfile::tempdir().unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let initial = store.load().unwrap();
+    let document = initial
+        .toml
+        .replace("revision = 0\n", "revision = 0\ntheme_paths = []\n");
+    assert_ne!(document, initial.toml);
+    let saved = receipt(&cli(root.path(), &["update", "--stdin"], Some(&document)));
+    assert_eq!(saved["activation"], "none");
+    assert_eq!(saved["changes"], serde_json::json!([]));
+    let stored = store.load().unwrap();
+    assert!(stored.settings.theme_paths.is_empty());
+    assert!(
+        stored.toml.contains("\ntheme_paths = []\n"),
+        "{}",
+        stored.toml
+    );
 }
 
 fn receipt(output: &Output) -> serde_json::Value {

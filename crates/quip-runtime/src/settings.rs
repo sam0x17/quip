@@ -6,12 +6,17 @@ mod extensions;
 pub(crate) mod filesystem;
 mod live;
 mod mcp;
+mod providers;
 mod store;
 mod tables;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
 pub use mcp::{McpServerSettings, McpSettings};
+pub use providers::{
+    CacheTtlSetting, ClaudeProviderSettings, CodexProviderSettings, MINIMUM_CLAUDE_CONTEXT,
+    ProviderEnabled, ProvidersSettings, ReasoningSummarySetting, ThinkingDisplaySetting,
+};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
@@ -91,6 +96,13 @@ pub struct Settings {
     /// Additional Markdown prompt files or directories, relative to the session cwd.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_paths: Vec<PathBuf>,
+    /// Additional theme files or directories for the terminal. Relative
+    /// entries start at the config directory, and a leading `~` names the
+    /// home directory. Only the terminal reads them. Each entry is a plain
+    /// path: the upstream glob entries and its `!`, `+` and `-` overrides are kept as
+    /// written but not supported yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub theme_paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_editor: Option<String>,
     #[serde(default, skip_serializing_if = "appearance_is_default")]
@@ -115,6 +127,9 @@ pub struct Settings {
     pub ui: UiPreferences,
     #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
     pub images: ImagePreferences,
+    /// `[providers]`: external providers whose models chats can use.
+    #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
+    pub providers: ProvidersSettings,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,6 +151,8 @@ pub struct Settings {
     /// it when it starts.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub pirate_face_fallback: bool,
+    #[serde(default, skip_serializing_if = "CapacitySettings::is_default")]
+    pub capacity: CapacitySettings,
 }
 
 impl Default for Settings {
@@ -147,6 +164,7 @@ impl Default for Settings {
             execution: ExecutionSettings::JournalOnly,
             system_prompt: String::new(),
             prompt_paths: Vec::new(),
+            theme_paths: Vec::new(),
             external_editor: None,
             appearance: Appearance::default(),
             skills: SkillPreferences::default(),
@@ -159,12 +177,49 @@ impl Default for Settings {
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
+            providers: ProvidersSettings::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
             default_project_trust: DefaultProjectTrust::Ask,
             pirate_face_fallback: enabled_by_default(),
+            capacity: CapacitySettings::default(),
         }
+    }
+}
+
+/// How the daemon keeps the engine's capacity measured (design sections
+/// 5.5a, 6.5 and 6.6). The table is written only when a value differs from
+/// its default. Builds before it refuse a file that has it, so remove the
+/// `[capacity]` table before rolling back to one.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CapacitySettings {
+    /// What happens when the receipt is stale or missing: `prompt` says so,
+    /// `idle` also probes once the daemon is idle, `off` says so only in
+    /// doctor.
+    #[serde(skip_serializing_if = "quip_types::AutoProbe::is_prompt")]
+    pub auto_probe: quip_types::AutoProbe,
+    /// Keep a llama.cpp load that put part of the model on the CPU, with a
+    /// persistent notice, instead of unloading it and waiting for GPU
+    /// memory. Production then lets llama.cpp fit the model to the free GPU
+    /// memory, and a context pin may exceed the full-offload measurement.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_partial_offload: bool,
+}
+
+impl CapacitySettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> SettingsResult<()> {
+        if self.auto_probe == quip_types::AutoProbe::Unknown {
+            return Err(SettingsError::Invalid(
+                "capacity.auto_probe must be prompt, idle or off",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -212,25 +267,44 @@ pub enum ExecutionSettings {
 /// Candidate Linux CUDA profile with one inference slot.
 ///
 /// The 32,768-token default context passed long-prompt recall on the RTX 4090.
-/// It is a measured lower bound; the usable ceiling is not established yet.
+/// It is a measured lower bound and the automatic context's fallback: a
+/// capacity receipt for this host sets the ceiling of each engine launch.
 /// Measured with the Qwen4 tokenizer, Quip's system prompt and tool definitions
 /// take about 7,300 tokens with the default Lightpanda browser tools (3,200
 /// without them), so the earlier 8,192-token default could not hold an agent
-/// turn. Reasoning tokens count against the output limit.
+/// turn. Reasoning tokens count against the output limit, which follows the
+/// launched context unless it is pinned.
 ///
-/// Saved settings omit capacities equal to the current default. A missing value
-/// follows the shipped default, including later measured changes.
+/// `context_tokens` and `output_tokens` are pins. Saved settings omit a
+/// capacity the user did not choose, and a missing value follows the shipped
+/// default, including later measured changes. An explicit value stays in the
+/// file and is a pin, even when it equals the default. Builds from before
+/// pins read both keys the same way, so a binary rollback needs no edit.
+///
+/// `allow_unqualified_gpu`, which `quip setup --allow-unqualified-gpu`
+/// saves, is written only when set. Builds before it refuse a file that sets
+/// it, so remove the line before rolling back to one.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ManagedLlamaSettings {
     pub model: String,
     pub idle_timeout_seconds: u32,
-    #[serde(skip_serializing_if = "ManagedLlamaSettings::default_context")]
-    pub context_tokens: u32,
-    #[serde(skip_serializing_if = "ManagedLlamaSettings::default_output")]
-    pub output_tokens: u32,
+    /// Context pin in tokens. `None` is automatic: a matching capacity
+    /// receipt sets the ceiling, and [`Self::DEFAULT_CONTEXT_TOKENS`]
+    /// applies without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
+    /// Output pin in tokens. `None` derives the limit from the launched
+    /// context; see [`Self::output_tokens_for`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
     pub max_active_runs: usize,
     pub replay_thinking: bool,
+    /// Run on an NVIDIA GPU that meets every requirement but is not a
+    /// qualified model. Setup, the engine and the probe then select the GPU
+    /// the same way, and a measurement on it says it is unqualified.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unqualified_gpu: bool,
 }
 
 impl Default for ManagedLlamaSettings {
@@ -238,45 +312,101 @@ impl Default for ManagedLlamaSettings {
         Self {
             model: default_managed_model(),
             idle_timeout_seconds: default_idle_timeout(),
-            context_tokens: Self::DEFAULT_CONTEXT_TOKENS,
-            output_tokens: Self::DEFAULT_OUTPUT_TOKENS,
+            context_tokens: None,
+            output_tokens: None,
             max_active_runs: default_active_runs(),
             replay_thinking: true,
+            allow_unqualified_gpu: false,
         }
     }
 }
 
 impl ManagedLlamaSettings {
     pub const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
-    pub const DEFAULT_OUTPUT_TOKENS: u32 = 1_024;
+    /// The largest output limit derived from a context ceiling, the most
+    /// output a request reserves.
+    pub const MAX_DERIVED_OUTPUT_TOKENS: u32 = 32_768;
     /// Earlier setup releases saved this default explicitly. A saved value
     /// cannot show whether the user chose it, so setup keeps it and explains
     /// how to adopt the current default.
     pub const PREVIOUS_DEFAULT_CONTEXT_TOKENS: u32 = 8_192;
+    /// The output limit earlier releases used. Setup releases before the
+    /// 32,768-token default saved it explicitly beside the context, and it
+    /// is kept and explained the same way.
+    pub const PREVIOUS_DEFAULT_OUTPUT_TOKENS: u32 = 1_024;
 
-    fn default_context(tokens: &u32) -> bool {
-        *tokens == Self::DEFAULT_CONTEXT_TOKENS
+    /// How setup, the engine and the probe choose this profile's GPU.
+    pub fn gpu_options(&self) -> crate::capacity::host::EligibilityOptions {
+        crate::capacity::host::EligibilityOptions {
+            allow_unqualified_gpu: self.allow_unqualified_gpu,
+        }
     }
 
-    fn default_output(tokens: &u32) -> bool {
-        *tokens == Self::DEFAULT_OUTPUT_TOKENS
+    /// The context pin, or the shipped default that an automatic context
+    /// falls back to without a matching capacity receipt.
+    pub fn configured_context_tokens(&self) -> u32 {
+        self.context_tokens.unwrap_or(Self::DEFAULT_CONTEXT_TOKENS)
     }
 
-    /// Explain how to adopt the current default when the saved context is the
-    /// earlier default, which is too small for Quip's prompt and tools.
-    pub fn previous_default_context_notice(&self) -> Option<String> {
-        (self.context_tokens == Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS).then(|| {
-            format!(
+    /// The `predict` limit of an engine launched with this context: the
+    /// pin, or an eighth of the context up to 32,768 tokens, which is what
+    /// a request at that ceiling reserves for output. A pin at or above the
+    /// context, which a smaller measured ceiling can leave, gives way to the
+    /// derived value so the engine can still start.
+    pub fn output_tokens_for(&self, context_tokens: u32) -> u32 {
+        match self.output_tokens {
+            Some(pin) if pin < context_tokens => pin,
+            _ => (context_tokens / 8).clamp(1, Self::MAX_DERIVED_OUTPUT_TOKENS),
+        }
+    }
+
+    /// Explain how to adopt the current defaults when the saved context or
+    /// output is an earlier release's default, which setup saved explicitly.
+    /// The earlier context is too small for Quip's prompt and tools, and the
+    /// earlier output pin caps every reply at 1,024 tokens however large a
+    /// measured context is.
+    pub fn previous_defaults_notice(&self) -> Option<String> {
+        let mut found = Vec::new();
+        let mut lines = Vec::new();
+        if self.context_tokens == Some(Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS) {
+            found.push(
                 "The saved RTX 4090 profile uses 8,192 context tokens, the previous default. \
                  Quip's system prompt and tools need about 7,300 tokens with the browser tools, \
-                 so agent turns cannot fit. \
-                 Setup keeps saved values because it cannot tell whether you chose this one. \
-                 To use the current 32,768-token default, run `quip settings edit`, delete the \
-                 `context_tokens = {}` line under [execution], and run \
-                 `quip setup --linux-candidate` again.",
-                Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS,
-            )
-        })
+                 so agent turns cannot fit; without the pin the context is 32,768 tokens or a \
+                 capacity measurement.",
+            );
+            lines.push(format!(
+                "`context_tokens = {}`",
+                Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS
+            ));
+        }
+        if self.output_tokens == Some(Self::PREVIOUS_DEFAULT_OUTPUT_TOKENS) {
+            found.push(if found.is_empty() {
+                "The saved RTX 4090 profile pins output at 1,024 tokens, the previous default. \
+                 Every reply, reasoning included, stops there; without the pin a request can \
+                 use an eighth of the chat's context ceiling, up to 32,768 tokens."
+            } else {
+                "It also pins output at 1,024 tokens, the previous default. Every reply, \
+                 reasoning included, stops there; without the pin a request can use an eighth \
+                 of the chat's context ceiling, up to 32,768 tokens."
+            });
+            lines.push(format!(
+                "`output_tokens = {}`",
+                Self::PREVIOUS_DEFAULT_OUTPUT_TOKENS
+            ));
+        }
+        let (chosen, defaults, line) = match lines.len() {
+            0 => return None,
+            1 => ("this one", "default", "line"),
+            _ => ("them", "defaults", "lines"),
+        };
+        Some(format!(
+            "{} Setup keeps saved values because it cannot tell whether you chose {chosen}. To \
+             use the current {defaults}, run `quip settings edit`, delete the {} {line} under \
+             [execution], and run `quip setup --linux-candidate` again.",
+            found.join(" "),
+            lines.join(" and "),
+        ))
     }
 
     fn validate(&self) -> SettingsResult<()> {
@@ -288,10 +418,11 @@ impl ManagedLlamaSettings {
                 "active-run limit must be between 1 and 64",
             ));
         }
-        if self.context_tokens < 2
-            || self.context_tokens > 1_048_576
-            || self.output_tokens == 0
-            || self.output_tokens >= self.context_tokens
+        let context = self.configured_context_tokens();
+        if !(2..=1_048_576).contains(&context)
+            || self
+                .output_tokens
+                .is_some_and(|output| output == 0 || output >= context)
         {
             return Err(SettingsError::Invalid(
                 "invalid context or output capacity for the CUDA profile",
@@ -313,8 +444,19 @@ pub struct ManagedOmlxSettings {
     pub python: PathBuf,
     #[serde(default = "default_managed_model")]
     pub model: String,
-    #[serde(default = "one_instance")]
-    pub instances: NonZeroU32,
+    /// Instance pin. `None` is automatic: one instance until a capacity
+    /// measurement chooses the count. Earlier releases always saved this
+    /// key, so an existing file keeps its count as a pin, and a new file
+    /// omits it. A build from before automatic counts reads a missing key
+    /// as one instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<NonZeroU32>,
+    /// Context pin in tokens, from 16,384 to the model's limit. `None` is
+    /// automatic: a capacity measurement for this host sets the ceiling.
+    /// Builds from before this key refuse a file that sets it, so remove the
+    /// line before rolling back to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_seconds: u32,
     /// If absent, use an available private loopback port selected at startup.
@@ -333,7 +475,8 @@ impl ManagedOmlxSettings {
         Self {
             python,
             model: default_managed_model(),
-            instances: one_instance(),
+            instances: None,
+            context_tokens: None,
             idle_timeout_seconds: default_idle_timeout(),
             port: None,
             max_active_runs: default_active_runs(),
@@ -342,31 +485,43 @@ impl ManagedOmlxSettings {
         }
     }
 
+    /// The pinned instance count, or one when the count is automatic.
+    pub fn instance_count(&self) -> NonZeroU32 {
+        self.instances.unwrap_or(NonZeroU32::MIN)
+    }
+
     fn validate(&self) -> SettingsResult<()> {
         if !self.python.is_absolute() || self.python.as_os_str().len() > 4096 {
             return Err(SettingsError::Invalid(
                 "managed oMLX requires an absolute Python executable path",
             ));
         }
-        if quip_models::catalog::catalog_entry(&self.model).is_none() {
+        let Some(entry) = quip_models::catalog::catalog_entry(&self.model) else {
             return Err(SettingsError::Invalid("unknown model for managed oMLX"));
+        };
+        if self.context_tokens.is_some_and(|tokens| {
+            u64::from(tokens) < quip_agent::compaction::MINIMUM_CONTEXT_CEILING
+                || tokens > entry.mac_profile.context_tokens
+        }) {
+            return Err(SettingsError::Invalid(
+                "the oMLX context pin must be between 16,384 tokens and the model's limit",
+            ));
         }
         if !(1..=64).contains(&self.max_active_runs) {
             return Err(SettingsError::Invalid(
                 "active-run limit must be between 1 and 64",
             ));
         }
-        crate::engine::omlx::validate_preferences(self.instances, self.idle_timeout_seconds)?;
+        crate::engine::omlx::validate_preferences(
+            self.instance_count(),
+            self.idle_timeout_seconds,
+        )?;
         Ok(())
     }
 }
 
 fn default_managed_model() -> String {
     quip_models::catalog::DEFAULT_MODEL_ID.to_owned()
-}
-
-fn one_instance() -> NonZeroU32 {
-    NonZeroU32::MIN
 }
 
 fn default_idle_timeout() -> u32 {
@@ -681,12 +836,25 @@ impl Settings {
                 "prompt paths must be bounded UTF-8 paths",
             ));
         }
+        if self.theme_paths.len() > 128
+            || self.theme_paths.iter().any(|path| {
+                path.to_str()
+                    .is_none_or(|p| p.is_empty() || p.len() > 4096 || p.contains('\0'))
+            })
+        {
+            return Err(SettingsError::Invalid(
+                "theme paths must be bounded UTF-8 paths",
+            ));
+        }
+        self.appearance.validate().map_err(SettingsError::Invalid)?;
         self.model_storage.validate()?;
+        self.capacity.validate()?;
         self.mcp.validate()?;
         self.extensions.validate()?;
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
+        self.providers.validate()?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
                 "agent limits or permissions are inconsistent",
@@ -825,11 +993,12 @@ impl Settings {
                 "execution helper must be an existing absolute file",
             ));
         }
+        let backend =
+            BackendModels::external(external, &crate::capacity::host::HostFacts::detect());
         let mut config =
-            ExecutionConfig::for_backend(endpoint, BackendModels::external(external), exec_helper)
-                .map_err(|_| {
-                    SettingsError::Invalid("execution configuration could not be constructed")
-                })?;
+            ExecutionConfig::for_backend(endpoint, backend, exec_helper).map_err(|_| {
+                SettingsError::Invalid("execution configuration could not be constructed")
+            })?;
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
         self.apply_execution_preferences(&mut config, external.replay_thinking);
@@ -839,7 +1008,7 @@ impl Settings {
     /// The models a daemon started from these settings lists, for a client
     /// that finds no daemon. Nothing starts and no credential is resolved. A
     /// capacity receipt in `state_dir` lowers the ceilings as it does when
-    /// the daemon starts. A daemon started with endpoint options instead of
+    /// the daemon starts or, for a managed engine, when it next launches. A daemon started with endpoint options instead of
     /// saved settings lists its own models.
     pub fn chat_model_catalog(
         &self,
@@ -848,17 +1017,20 @@ impl Settings {
         self.validate()?;
         let backend = match &self.execution {
             ExecutionSettings::JournalOnly => return Ok(Default::default()),
-            ExecutionSettings::ExternalQwen(external) => BackendModels::external(external),
+            ExecutionSettings::ExternalQwen(external) => {
+                BackendModels::external(external, &crate::capacity::host::HostFacts::detect())
+            }
             ExecutionSettings::ManagedOmlx(managed) => BackendModels::omlx(
-                managed,
                 catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?,
-            ),
+            )
+            .launching(crate::capacity::CapacityTarget::for_settings(self)),
             ExecutionSettings::ManagedLlamaCpp(managed) => BackendModels::llama(
                 managed,
                 catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown Linux model"))?,
-            ),
+            )
+            .launching(crate::capacity::CapacityTarget::for_settings(self)),
         };
         backend
             .catalog(state_dir)
@@ -881,6 +1053,7 @@ impl Settings {
         config.thinking = self.thinking.clone();
         config.request_options.block_images = self.images.block_images;
         config.skill_settings = self.skills.skill_settings();
+        config.providers = self.providers.clone();
         config.lightpanda =
             self.lightpanda_executable
                 .clone()
@@ -979,6 +1152,15 @@ impl ExecutionSettings {
             Self::ManagedOmlx(managed) => Some(&managed.model),
             Self::ManagedLlamaCpp(managed) => Some(&managed.model),
             _ => None,
+        }
+    }
+
+    /// How the managed llama.cpp profile chooses its GPU, or the default
+    /// options, which allow only a qualified GPU, for any other backend.
+    pub fn gpu_options(&self) -> crate::capacity::host::EligibilityOptions {
+        match self {
+            Self::ManagedLlamaCpp(managed) => managed.gpu_options(),
+            _ => Default::default(),
         }
     }
 }

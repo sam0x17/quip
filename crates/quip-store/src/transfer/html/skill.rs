@@ -18,7 +18,7 @@ pub(super) struct TreeSkill {
 /// any.
 fn joined<'a>(content: &'a [ContentBlock], separator: &str) -> Option<Cow<'a, str>> {
     let mut texts = content.iter().filter_map(|block| match block {
-        ContentBlock::Text { text } => Some(text.as_str()),
+        ContentBlock::Text { text, .. } => Some(text.as_str()),
         _ => None,
     });
     let first = texts.next()?;
@@ -133,6 +133,7 @@ impl<W: Write> Renderer<'_, W> {
             source,
             preview,
             kind: TextBlobKind::Text,
+            ..
         }) = content.first()
         else {
             return Ok(None);

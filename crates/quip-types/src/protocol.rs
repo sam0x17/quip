@@ -111,6 +111,14 @@ pub struct EngineStatus {
     pub process_id: Option<u32>,
     pub activity: Option<EngineActivity>,
     pub affected_runs: Vec<RunId>,
+    /// Why a dispatch is waiting for GPU memory or for another compute job
+    /// to finish, while one is. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait: Option<String>,
+    /// The capacity probe that runs as the engine's transition, which a
+    /// held model request waits for. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Box<CapacityRun>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +452,17 @@ pub struct UserShellRecord {
     /// continues no running tail and has 0. Older daemons omit it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub output_offset: u64,
+    /// Once the command ends, how many bytes at the start of `output` are
+    /// its output; the notes Quip adds about how it ended follow them.
+    /// Running commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printed_bytes: Option<u64>,
+    /// While the command runs, the bytes of its raw output that its decoded
+    /// output up to the end of `output` came from. It differs from
+    /// `output_offset + output.len()` only where invalid bytes became
+    /// U+FFFD. Finished commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_raw_end: Option<u64>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -525,6 +544,15 @@ pub enum ClientAction {
     SetChatModels(ChatModelUpdate),
     /// The daemon's routable models and its default, without a chat.
     ListChatModels,
+    /// Resolve one of the chat's external providers again and run its
+    /// explicit checks with the chat's environment snapshot (EP §6.5's
+    /// Recheck): the CLI's version, its own login cross-check and a free
+    /// reachability request. Protocol 9 added it, so an older daemon
+    /// answers it with a version mismatch.
+    CheckProvider {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+    },
     GetSessionStats {
         session_id: SessionId,
     },
@@ -769,6 +797,10 @@ pub enum ClientAction {
     ReloadSessionResources {
         session_id: SessionId,
     },
+    // auto-probe
+    /// Start, watch or cancel a capacity probe. Daemons from before it
+    /// answer `invalid_request`.
+    Capacity(Box<CapacityCommand>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -804,6 +836,7 @@ pub enum ServerResult {
     DisplayProfile(Option<DisplayProfile>),
     ChatModels(ChatModelState),
     ChatModelCatalog(ChatModelCatalog),
+    ProviderCheck(Box<ProviderCheckReport>),
     SessionCard(SessionCard),
     SessionStats(SessionStats),
     GoalCard(Option<GoalCard>),
@@ -885,6 +918,8 @@ pub enum ServerResult {
     // mcp-reload
     /// A chat's resources after a reload.
     ResourcesReloaded(Box<ResourceReload>),
+    // auto-probe
+    Capacity(Box<CapacityStatus>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

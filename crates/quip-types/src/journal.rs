@@ -375,6 +375,8 @@ impl InputAttachment {
                 source: self.source.clone(),
                 preview: self.label.clone(),
                 kind: TextBlobKind::Text,
+                seal: None,
+                item: None,
             }
         } else {
             ContentBlock::Image {

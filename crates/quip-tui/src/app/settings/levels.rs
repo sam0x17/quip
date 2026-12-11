@@ -1,14 +1,15 @@
 //! The thinking level per model pages: `[thinking.models]`, the level a
-//! chat on a model starts at when it has none of its own. The first page
-//! lists the chat's models with their levels, which typing filters by ID and
-//! provider, and the second the levels of one model. Each choice saves at
-//! once and returns to the first page.
+//! chat on a model starts at when it has none of its own, or for a Claude or
+//! Codex model the effort. The first page lists the chat's models by the
+//! labels and providers `/model` shows, which typing filters, and the second
+//! the levels or efforts of one model, saved under its full ID. Each choice
+//! saves at once and returns to the first page.
 
 use super::{Effect, ListPage, Modal, Mode};
 use crate::{app::models::level_description, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::model_select::locale_compare;
-use quip_types::{ChatModelState, ReasoningLevel};
+use quip_types::{ChatModel, ChatModelState, ReasoningLevel};
 
 const TITLE: &str = "Thinking level per model";
 /// Rows Page Up and Page Down move the first page's selection by.
@@ -16,27 +17,63 @@ const PAGE: usize = 10;
 
 /// A model the first page lists.
 struct Model {
+    /// The key its level saves under, such as `claude/claude-opus-5-5`.
     id: String,
+    /// The label its `/model` row shows, such as `claude-opus-5-5`.
+    label: String,
     provider: String,
-    levels: Vec<ReasoningLevel>,
+    /// The names its page offers, each with what it does: Quip's levels, or
+    /// `off` alone without reasoning; or a Claude or Codex model's efforts.
+    offered: Vec<(String, String)>,
+    /// A Claude or Codex model's default effort, which clearing its level
+    /// gives; `None` for Quip's models, whose default is the default level.
+    default_effort: Option<Option<String>>,
 }
 
 impl Model {
-    fn name(&self) -> String {
-        format!("{} [{}]", safe_text(&self.id), safe_text(&self.provider))
+    fn new(model: &ChatModel) -> Self {
+        let (offered, default_effort) = match &model.external {
+            Some(external) => (
+                external
+                    .efforts
+                    .iter()
+                    .map(|effort| (effort.id.clone(), effort.description.clone()))
+                    .collect(),
+                Some(external.default_effort.clone()),
+            ),
+            None => {
+                let levels = if model
+                    .thinking_levels
+                    .iter()
+                    .any(|level| *level != ReasoningLevel::Off)
+                {
+                    model.thinking_levels.clone()
+                } else {
+                    vec![ReasoningLevel::Off]
+                };
+                let offered = levels
+                    .into_iter()
+                    .map(|level| {
+                        (
+                            level.as_str().to_owned(),
+                            level_description(level).to_owned(),
+                        )
+                    })
+                    .collect();
+                (offered, None)
+            }
+        };
+        Self {
+            id: model.id.clone(),
+            label: model.label().to_owned(),
+            provider: model.provider.clone(),
+            offered,
+            default_effort,
+        }
     }
 
-    /// The levels the model offers, or `off` alone without reasoning.
-    fn offered(&self) -> Vec<ReasoningLevel> {
-        if self
-            .levels
-            .iter()
-            .any(|level| *level != ReasoningLevel::Off)
-        {
-            self.levels.clone()
-        } else {
-            vec![ReasoningLevel::Off]
-        }
+    fn name(&self) -> String {
+        format!("{} [{}]", safe_text(&self.label), safe_text(&self.provider))
     }
 }
 
@@ -52,14 +89,13 @@ impl Models {
     pub(super) fn new(state: Option<&ChatModelState>) -> Self {
         let mut models: Vec<Model> = state
             .map(|state| {
+                // A Claude or Codex model without efforts has nothing to
+                // save.
                 state
                     .models
                     .iter()
-                    .map(|model| Model {
-                        id: model.id.clone(),
-                        provider: model.provider.clone(),
-                        levels: model.thinking_levels.clone(),
-                    })
+                    .map(Model::new)
+                    .filter(|model| !model.offered.is_empty())
                     .collect()
             })
             .unwrap_or_default();
@@ -95,7 +131,7 @@ impl Models {
     fn shown(&self) -> Vec<usize> {
         quip_types::fuzzy::fuzzy_filter((0..self.models.len()).collect(), &self.filter, |&index| {
             let model = &self.models[index];
-            format!("{} [{}]", model.id, model.provider)
+            format!("{} [{}]", model.label, model.provider)
         })
     }
 
@@ -109,7 +145,8 @@ impl Models {
 /// A row of a model's page.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
-    Level(ReasoningLevel),
+    /// The level or effort at this position of [`Model::offered`].
+    Level(usize),
     /// Removes the model's level, so its chats use the default.
     Clear,
 }
@@ -119,6 +156,33 @@ impl Modal {
     pub(super) fn open_levels(&mut self, state: Option<&ChatModelState>) {
         self.levels = Some(Models::new(state));
         self.show(Mode::Models);
+    }
+
+    /// Opens `model`'s page over the chat's models with `level` selected,
+    /// else the first page when the model is not listed.
+    pub(super) fn open_model_level(
+        &mut self,
+        state: Option<&ChatModelState>,
+        model: &str,
+        level: &str,
+    ) {
+        self.open_levels(state);
+        let Some(index) = self
+            .level_models()
+            .iter()
+            .position(|entry| entry.id == model)
+        else {
+            return;
+        };
+        self.show(Mode::ModelLevel(index));
+        let offered = &self.level_models()[index].offered;
+        if let Some(row) = self
+            .level_choices(index)
+            .iter()
+            .position(|choice| matches!(choice, Choice::Level(at) if offered[*at].0 == level))
+        {
+            self.selected = row;
+        }
     }
 
     fn level_models(&self) -> &[Model] {
@@ -229,7 +293,7 @@ impl Modal {
         let Some(model) = self.level_models().get(model) else {
             return Vec::new();
         };
-        let mut choices: Vec<Choice> = model.offered().into_iter().map(Choice::Level).collect();
+        let mut choices: Vec<Choice> = (0..model.offered.len()).map(Choice::Level).collect();
         if self.shown.levels.contains_key(&model.id) {
             choices.push(Choice::Clear);
         }
@@ -243,14 +307,14 @@ impl Modal {
 
     /// The row the model's saved level is on, else the first.
     pub(super) fn current_level_choice(&self, model: usize) -> usize {
-        let saved = self
-            .level_models()
-            .get(model)
-            .and_then(|model| self.shown.levels.get(&model.id));
+        let Some(entry) = self.level_models().get(model) else {
+            return 0;
+        };
+        let saved = self.shown.levels.get(&entry.id);
         self.level_choices(model)
             .iter()
             .position(|choice| {
-                matches!(choice, Choice::Level(level) if saved.map(String::as_str) == Some(level.as_str()))
+                matches!(choice, Choice::Level(at) if saved == Some(&entry.offered[*at].0))
             })
             .unwrap_or_default()
     }
@@ -269,24 +333,36 @@ impl Modal {
             .level_choices(model)
             .into_iter()
             .map(|choice| match choice {
-                Choice::Level(level) => format!(
-                    "{}{}: {}",
-                    level.as_str(),
-                    if saved.map(String::as_str) == Some(level.as_str()) {
+                Choice::Level(at) => {
+                    let (name, description) = &entry.offered[at];
+                    let current = if saved == Some(name) {
                         " (current)"
                     } else {
                         ""
-                    },
-                    level_description(level)
-                ),
-                Choice::Clear => format!("Use the default ({})", safe_text(&self.default_level())),
+                    };
+                    if description.is_empty() {
+                        format!("{}{current}", safe_text(name))
+                    } else {
+                        format!("{}{current}: {}", safe_text(name), safe_text(description))
+                    }
+                }
+                Choice::Clear => match &entry.default_effort {
+                    None => format!("Use the default ({})", safe_text(&self.default_level())),
+                    Some(Some(effort)) => {
+                        format!("Use the model's default ({})", safe_text(effort))
+                    }
+                    Some(None) => "Use the model's default".to_owned(),
+                },
             })
             .collect();
+        let context = if entry.default_effort.is_some() {
+            "An effort for this chat's model also becomes the chat's effort."
+        } else {
+            "A level for this chat's model also becomes the chat's level."
+        };
         ListPage {
             title: format!("Thinking level for {}", entry.name()),
-            context: vec![
-                "A level for this chat's model also becomes the chat's level.".to_owned(),
-            ],
+            context: vec![context.to_owned()],
             options,
             note: None,
         }
@@ -307,11 +383,12 @@ impl Modal {
         let Some(choice) = self.level_choices(model).get(self.selected).copied() else {
             return Effect::Stay;
         };
-        let Some(id) = self.level_models().get(model).map(|model| model.id.clone()) else {
+        let Some(entry) = self.level_models().get(model) else {
             return Effect::Stay;
         };
+        let id = entry.id.clone();
         let level = match choice {
-            Choice::Level(level) => Some(level.as_str().to_owned()),
+            Choice::Level(at) => Some(entry.offered[at].0.clone()),
             Choice::Clear => None,
         };
         let previous = match &level {

@@ -1,0 +1,48 @@
+{
+  "claude_code": "2.1.340",
+  "variable": "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+  "truthy_in_shell": [
+    "1",
+    "true",
+    "yes",
+    "on"
+  ],
+  "not_truthy": [
+    "0",
+    "false",
+    ""
+  ],
+  "set_only_in_settings_env": "no effect: Claude Code reads it from the process environment",
+  "ignored_from_settings": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "apiKeyHelper"
+  ],
+  "still_applied_from_settings": [
+    "model",
+    "ANTHROPIC_BETAS"
+  ],
+  "observed": {
+    "ANTHROPIC_API_KEY": "auth status: none",
+    "apiKeyHelper": "auth status: none",
+    "CLAUDE_CODE_USE_BEDROCK": "auth status: firstParty",
+    "CLAUDE_CODE_OAUTH_TOKEN": "auth status: none",
+    "ANTHROPIC_AUTH_TOKEN": "auth status: none (MBH=1 in the shell, token in user settings)",
+    "ANTHROPIC_BASE_URL": "-p went to the shell's base URL",
+    "ANTHROPIC_CUSTOM_HEADERS": "-p sent no settings header",
+    "ANTHROPIC_MODEL": "-p used the settings model key",
+    "ANTHROPIC_DEFAULT_MODEL": "-p used claude-opus-5-5",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "-p used claude-opus-5-5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "--model sonnet used claude-sonnet-5-5",
+    "model": "-p used it",
+    "ANTHROPIC_BETAS": "-p sent the settings beta"
+  }
+}

@@ -224,9 +224,30 @@ async fn request(
     private: bool,
     action: ClientAction,
 ) -> Result<ServerResult, TuiError> {
+    own_connection(
+        paths,
+        session_id,
+        private,
+        action,
+        REPLY_TIMEOUT,
+        "the daemon did not answer the extension command",
+    )
+    .await
+}
+
+/// Sends `action` for `session_id` on a new connection, bound to the chat
+/// when it is private, and waits up to `limit` for the reply.
+pub(super) async fn own_connection(
+    paths: &RuntimePaths,
+    session_id: SessionId,
+    private: bool,
+    action: ClientAction,
+    limit: Duration,
+    late: &'static str,
+) -> Result<ServerResult, TuiError> {
     let mut client = side_connection(paths, session_id, private).await?;
-    tokio::time::timeout(REPLY_TIMEOUT, client.request(action))
+    tokio::time::timeout(limit, client.request(action))
         .await
-        .map_err(|_| TuiError::Message("the daemon did not answer the extension command".into()))?
+        .map_err(|_| TuiError::Message(late.into()))?
         .map_err(Into::into)
 }

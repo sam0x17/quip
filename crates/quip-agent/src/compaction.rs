@@ -5,7 +5,7 @@
 //! preparation future cancels its in-flight summary future and creates no result.
 
 use crate::context::{
-    NativeProjection, SystemState, compaction_message,
+    ContextEstimator, NativeProjection, SystemState, compaction_message,
     notices::{neutralize_notice_lines, split_import_notices, with_import_notices_and_end},
     user_shell_message,
 };
@@ -42,6 +42,12 @@ const SUMMARY_FRAME_TOKENS: u64 = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EstimateMethod {
     ConservativeUtf8BytesPlusOneEighth,
+    /// An external model's usage for an earlier request with the same
+    /// prefix, plus a counter over the messages after it (EP §5.5).
+    Anchored,
+    /// A destination counter over the whole request, such as
+    /// [`quip_types::TokenCounter::ClaudeEstimate`].
+    Counter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,12 +57,33 @@ pub struct TokenEstimate {
 }
 
 impl TokenEstimate {
-    fn new(tokens: u64) -> Self {
-        Self {
-            tokens,
-            method: EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
-        }
+    pub(crate) fn new(tokens: u64) -> Self {
+        Self::with_method(tokens, EstimateMethod::ConservativeUtf8BytesPlusOneEighth)
     }
+
+    pub const fn with_method(tokens: u64, method: EstimateMethod) -> Self {
+        Self { tokens, method }
+    }
+}
+
+/// The bytes of `system`'s prompt as it is sent: the base text, which is the
+/// `SYSTEM.md` override when there is one, then each other section after a
+/// blank line.
+fn system_prompt_bytes(system: &SystemState) -> u64 {
+    system.base_text().len() as u64
+        + system
+            .prompt_sections()
+            .map(|value| value.len() as u64 + 2)
+            .sum::<u64>()
+}
+
+fn tool_bytes(tool: &quip_types::ToolDefinition) -> u64 {
+    tool.name.len() as u64
+        + tool.description.len() as u64
+        + 64
+        + Fragments::json(&tool.parameters)
+            .map(|piece| piece.byte_length())
+            .sum::<u64>()
 }
 
 fn byte_tokens(bytes: u64) -> u64 {
@@ -173,6 +200,28 @@ impl FixedContextCosts {
             .saturating_add(self.tool_schemas)
             .saturating_add(self.images)
             .saturating_add(self.other)
+    }
+
+    /// The system prompt and tool schemas of `system` under a destination
+    /// counter, such as an external model's: the prompt as it is sent, as
+    /// one message, and each tool schema as one tool block.
+    /// [`Self::from_system`] is the local estimate of the same text.
+    pub fn from_system_counted(system: &SystemState, counter: quip_types::TokenCounter) -> Self {
+        use crate::context::counters::{count_bytes, framing};
+        let tools = system
+            .tools
+            .iter()
+            .map(|tool| {
+                count_bytes(counter, tool_bytes(tool)).saturating_add(framing(counter, 0, 1))
+            })
+            .fold(0_u64, u64::saturating_add);
+        Self {
+            system_prompt: count_bytes(counter, system_prompt_bytes(system))
+                .saturating_add(framing(counter, 1, 0)),
+            tool_schemas: tools,
+            images: 0,
+            other: 0,
+        }
     }
 
     /// The estimate of `system`'s prompt and tool schemas, charging the
@@ -322,6 +371,10 @@ pub struct CompactionPolicy {
     pub reserve_clamp: Option<ContextClamp>,
     /// Set when `keep_recent_tokens` differs from the configured tail.
     pub keep_recent_clamp: Option<ContextClamp>,
+    /// For an external model's policy, the provider CLI's own compaction
+    /// threshold at this window, which no setting raises; see
+    /// [`CompactionPolicy::for_external`]. `None` for a local model.
+    pub external_trigger: Option<u64>,
 }
 
 /// The smallest per-chat context ceiling Quip offers. Smaller windows cannot
@@ -423,7 +476,64 @@ impl CompactionPolicy {
             overrides,
             reserve_clamp: clamp(overrides.reserve, reserve),
             keep_recent_clamp: clamp(overrides.keep_recent, keep_recent),
+            external_trigger: None,
         })
+    }
+
+    /// The policy for an external model (EP §5.7): [`Self::for_capacity_with`]'s
+    /// output reserve, recent tail and automatic compaction under the
+    /// `[context]` settings, with the compaction trigger at the provider
+    /// CLI's own threshold when that is lower. `cli_trigger` is where the CLI
+    /// compacts at this window (Claude Code: the window less 33,000 tokens).
+    /// The trigger is the lowest of `cli_trigger`, the window less the output
+    /// reserve, and the window less a configured reserve as
+    /// [`Self::for_capacity_with`] clamps it, so a setting can only make
+    /// external compaction earlier, and the trigger never leaves less than
+    /// the output reserve.
+    pub fn for_external(
+        context_window: u64,
+        provider_max_output_tokens: u64,
+        cli_trigger: u64,
+        overrides: ContextOverrides,
+    ) -> Result<Self, CompactionError> {
+        Ok(
+            Self::for_capacity_with(context_window, provider_max_output_tokens, overrides)?
+                .below_external_trigger(cli_trigger),
+        )
+    }
+
+    /// This policy with its trigger at most `cli_trigger`, as
+    /// [`Self::for_external`] sets it.
+    fn below_external_trigger(self, cli_trigger: u64) -> Self {
+        let mut trigger = cli_trigger.min(self.context_window.saturating_sub(self.output_tokens));
+        if self.overrides.reserve.is_some() {
+            trigger = trigger.min(self.context_window.saturating_sub(self.reserve_tokens));
+        }
+        let reserve_tokens = self.context_window - trigger.max(1);
+        Self {
+            reserve_tokens,
+            reserve_clamp: self
+                .overrides
+                .reserve
+                .filter(|configured| *configured != reserve_tokens)
+                .map(|_| ContextClamp::Backend),
+            external_trigger: Some(cli_trigger),
+            ..self
+        }
+    }
+
+    /// The reserve this policy has without a configured one: the automatic
+    /// reserve, or for an external model the one its CLI's threshold leaves.
+    fn unconfigured_reserve(self) -> u64 {
+        match self.external_trigger {
+            Some(cli_trigger) => {
+                let trigger = cli_trigger
+                    .min(self.context_window.saturating_sub(self.output_tokens))
+                    .max(1);
+                self.context_window - trigger
+            }
+            None => automatic_reserve(self.context_window, self.output_tokens),
+        }
     }
 
     pub fn mac_qwen() -> Self {
@@ -439,7 +549,8 @@ impl CompactionPolicy {
     /// This policy's window with other `[context]` settings, as the daemon
     /// builds each turn's policy when the turn starts. The same settings
     /// leave the policy unchanged, and so does a policy whose window or
-    /// output limit cannot hold a request.
+    /// output limit cannot hold a request. An external model's policy keeps
+    /// its CLI's threshold.
     pub fn with_overrides(self, overrides: ContextOverrides) -> Self {
         if overrides == self.overrides {
             return self;
@@ -449,10 +560,16 @@ impl CompactionPolicy {
             self.provider_max_output_tokens,
             overrides,
         ) {
-            Ok(policy) => Self {
-                replay_thinking: self.replay_thinking,
-                ..policy
-            },
+            Ok(policy) => {
+                let policy = Self {
+                    replay_thinking: self.replay_thinking,
+                    ..policy
+                };
+                match self.external_trigger {
+                    Some(cli_trigger) => policy.below_external_trigger(cli_trigger),
+                    None => policy,
+                }
+            }
             Err(_) => self,
         }
     }
@@ -509,6 +626,8 @@ impl CompactionPolicy {
     /// Rebuild the policy for a smaller per-chat context ceiling or backend
     /// window, keeping its overrides. A ceiling at or above this policy's
     /// window leaves it unchanged; the configured window is never raised.
+    /// This is for a local model's policy: an external model's is built at
+    /// the chat's ceiling by [`Self::for_external`].
     pub fn with_ceiling(self, ceiling: Option<u64>) -> Result<Self, CompactionError> {
         match ceiling {
             Some(ceiling) if ceiling < self.context_window => {
@@ -524,15 +643,29 @@ impl CompactionPolicy {
         }
     }
 
+    /// This policy lowered to a backend generation's context `limit`, and
+    /// the chat policy under it for the chat's own `ceiling`. A `None` keeps
+    /// the level above it. The first policy is the maximum a chat ceiling is
+    /// measured against in [`Self::ceiling_shortfall`].
+    pub fn with_ceilings(
+        self,
+        limit: Option<u64>,
+        ceiling: Option<u64>,
+    ) -> Result<(Self, Self), CompactionError> {
+        let maximum = self.with_ceiling(limit)?;
+        Ok((maximum, maximum.with_ceiling(ceiling)?))
+    }
+
     /// The policy for one request with these fixed costs. When a configured
-    /// reserve, larger than the automatic one, does not
+    /// reserve, larger than the automatic one (for an external model, the
+    /// one its CLI's threshold leaves), does not
     /// [hold](Self::holds_fixed) the fixed costs, the request uses the
     /// automatic reserve and reports [`ContextClamp::SystemPrompt`]. The
     /// request then runs, compacts or fails exactly as it would without the
     /// override, so the fixed costs never stop a request under a configured
     /// reserve that they would not stop under the automatic one.
     pub fn with_fixed_costs(self, fixed: FixedContextCosts) -> Self {
-        let automatic = automatic_reserve(self.context_window, self.output_tokens);
+        let automatic = self.unconfigured_reserve();
         if self.overrides.reserve.is_none()
             || self.holds_fixed(fixed.total())
             || automatic >= self.reserve_tokens
@@ -567,21 +700,48 @@ impl CompactionPolicy {
         };
         if self.context_window < maximum.context_window && holds(maximum.context_window) {
             let suggested = smallest_ceiling_where(maximum.context_window, holds);
-            return Some(format!(
-                "the chat's {}-token context ceiling cannot hold its system prompt and tool \
-                 schemas (about {needed} tokens) and a summary below the compaction trigger; \
-                 choose {suggested} tokens or more in /model",
-                self.context_window
-            ));
+            return Some(self.shortfall(needed, suggested));
         }
         Some(format!(
             "the {}-token context cannot hold the system prompt and tool schemas (about \
              {needed} tokens) and a summary below its {}-token compaction trigger; raise the \
-             context to {} tokens or more",
+             context to {} tokens or more with a capacity measurement or a context_tokens \
+             setting, or shorten the system prompt or project instructions such as AGENTS.md",
             self.context_window,
             self.with_fixed_costs(fixed).trigger_tokens(),
             smallest_ceiling_where(LARGEST_WINDOW, holds)
         ))
+    }
+
+    /// [`Self::ceiling_shortfall`] for a model with a fixed set of context
+    /// choices, such as an external model: `larger` holds the policies at
+    /// its choices above this one, and the reason names the smallest that
+    /// [holds](Self::holds_fixed_costs) the fixed costs, else the largest.
+    /// At the largest choice there is none, and compaction reports what it
+    /// cannot fit. Every policy is judged as a request would use it, fitted
+    /// to the fixed costs by [`with_fixed_costs`](Self::with_fixed_costs).
+    pub fn choice_shortfall(self, larger: &[Self], fixed: FixedContextCosts) -> Option<String> {
+        if self.holds_fixed_costs(fixed) {
+            return None;
+        }
+        let mut larger = larger
+            .iter()
+            .filter(|policy| policy.context_window > self.context_window);
+        let suggested = larger
+            .clone()
+            .filter(|policy| policy.holds_fixed_costs(fixed))
+            .min_by_key(|policy| policy.context_window)
+            .or_else(|| larger.by_ref().max_by_key(|policy| policy.context_window))?;
+        Some(self.shortfall(fixed.total(), suggested.context_window))
+    }
+
+    fn shortfall(self, needed: u64, suggested: u64) -> String {
+        format!(
+            "the chat's {}-token context ceiling cannot hold its system prompt and tool schemas \
+             (about {needed} tokens) and a summary below the compaction trigger; choose \
+             {suggested} tokens or more in /model",
+            self.context_window
+        )
     }
 
     /// Whether a chat at this policy's window can compact beside `fixed`:
@@ -886,6 +1046,7 @@ pub struct CompactionPlan<'a> {
     pub fixed_costs: FixedContextCosts,
     pub policy: CompactionPolicy,
     pub maximum_summary_tokens: u64,
+    estimator: &'a dyn ContextEstimator,
     messages: &'a [Message],
     previous_summary: &'a str,
     import_notices: Vec<String>,
@@ -972,6 +1133,9 @@ pub fn estimate_messages(messages: &[Message]) -> TokenEstimate {
     estimate_messages_for_context(messages, true)
 }
 
+/// The local estimate of `messages`: serialized UTF-8 bytes plus one eighth.
+/// Thinking counts only when `replay_thinking`, and sealed thinking never
+/// does, because a local request leaves it out.
 pub fn estimate_messages_for_context(messages: &[Message], replay_thinking: bool) -> TokenEstimate {
     TokenEstimate::new(
         messages
@@ -1005,11 +1169,16 @@ fn summary_fixed_tokens() -> u64 {
 /// user message that has images: the summary budget shrinks to make room for
 /// it, and planning fails when even a minimal summary cannot fit beside it.
 /// Only manual compaction, which the user asks for, may summarize it.
+///
+/// `estimator` sizes the threshold test, the retained messages and the
+/// summary; it should be the one the route's model uses, so the plan matches
+/// the request it makes room for.
 pub fn plan_compaction<'a>(
     projection: &'a NativeProjection,
     source_revision: Revision,
     policy: CompactionPolicy,
     costs: impl Into<ContextCosts>,
+    estimator: &'a dyn ContextEstimator,
     reason: CompactionReason,
 ) -> Result<Option<CompactionPlan<'a>>, CompactionError> {
     let costs = costs.into();
@@ -1033,12 +1202,9 @@ pub fn plan_compaction<'a>(
         ));
     }
     let estimate = |messages: std::ops::Range<usize>| {
-        estimate_messages_for_context(
-            &projection.messages[messages.clone()],
-            policy.replay_thinking,
-        )
-        .tokens
-        .saturating_add(costs.images(messages))
+        estimator
+            .messages_tokens(&projection.messages[messages.clone()])
+            .saturating_add(costs.images(messages))
     };
     let mut end = 0;
     let mut boundaries = vec![0];
@@ -1058,7 +1224,7 @@ pub fn plan_compaction<'a>(
             "tool groups omit messages",
         ));
     }
-    let estimated = TokenEstimate::new(estimate(0..count).saturating_add(fixed.total()));
+    let estimated = estimator.request_tokens(projection, &costs);
     if reason == CompactionReason::Threshold && estimated.tokens <= policy.trigger_tokens() {
         return Ok(None);
     }
@@ -1084,7 +1250,7 @@ pub fn plan_compaction<'a>(
     let available = policy
         .trigger_tokens()
         .checked_sub(fixed.total())
-        .and_then(|value| value.checked_sub(estimate_messages(&[compaction_message("")]).tokens))
+        .and_then(|value| value.checked_sub(estimator.message_tokens(&compaction_message(""))))
         .and_then(|value| value.checked_sub(notice_tokens))
         .ok_or(CompactionError::FixedContextTooLarge)?;
     let summary_room = policy
@@ -1182,13 +1348,7 @@ pub fn plan_compaction<'a>(
         let shortened = unread.excerpt.as_ref().map(|excerpt| {
             whole
                 .saturating_sub(estimate(unread.start + 1..unread.start + 2))
-                .saturating_add(
-                    estimate_messages_for_context(
-                        std::slice::from_ref(excerpt),
-                        policy.replay_thinking,
-                    )
-                    .tokens,
-                )
+                .saturating_add(estimator.message_tokens(excerpt))
         });
         if whole <= room {
             keep = unread.start;
@@ -1245,6 +1405,7 @@ pub fn plan_compaction<'a>(
         fixed_costs: fixed,
         policy,
         maximum_summary_tokens: summary_limit,
+        estimator,
         messages: &projection.messages[start..keep],
         previous_summary,
         import_notices,
@@ -1300,7 +1461,7 @@ fn checked_summary(response: SummaryResponse, limit: u64) -> Result<String, Comp
     }
     let mut bytes = 0_u64;
     for content in &response.content {
-        if let ContentBlock::Text { text } = content {
+        if let ContentBlock::Text { text, .. } = content {
             bytes = bytes.saturating_add(text.len() as u64).saturating_add(1);
         }
     }
@@ -1310,7 +1471,7 @@ fn checked_summary(response: SummaryResponse, limit: u64) -> Result<String, Comp
     }
     let mut summary = String::with_capacity(usize::try_from(bytes).unwrap_or(0));
     for content in response.content {
-        if let ContentBlock::Text { text } = content {
+        if let ContentBlock::Text { text, .. } = content {
             if !summary.is_empty() {
                 summary.push('\n');
             }
@@ -1387,7 +1548,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         &neutralize_notice_lines(&result.text),
         plan.import_end,
     );
-    let checkpoint_tokens = estimate_messages(&[compaction_message(&summary)]).tokens;
+    let checkpoint_tokens = plan.estimator.message_tokens(&compaction_message(&summary));
     let checkpoint_limit = plan
         .policy
         .trigger_tokens()
@@ -1622,6 +1783,10 @@ pub async fn summarize_abandoned_branch<P: SummaryProvider>(
 
 /// A cloneable cursor lets rejected chunks be retried at the same source offset.
 /// Only a bounded chunk and a depth-sized serializer stack are materialized.
+///
+/// The transcript leaves out sealed thinking. A seal's reasoning belongs to
+/// the hosted provider that issued it, and every summary model is local, so
+/// the summarizer sees what its own requests would.
 #[derive(Clone)]
 pub struct TranscriptCursor<'a> {
     fragments: Fragments<'a>,
@@ -1866,6 +2031,9 @@ enum FragmentAction<'a> {
     Object(serde_json::map::Iter<'a>, bool),
 }
 
+/// The serialized form of messages, for local estimates and summary
+/// transcripts. Sealed thinking is left out, as Chat Completions requests
+/// leave it out.
 #[derive(Clone)]
 struct Fragments<'a> {
     stack: Vec<FragmentAction<'a>>,
@@ -1930,23 +2098,22 @@ impl<'a> Iterator for Fragments<'a> {
                 A::Blocks(blocks) => {
                     if let Some((block, rest)) = blocks.split_first() {
                         self.stack.push(A::Blocks(rest));
-                        if !self.replay_thinking
-                            && matches!(
-                                block,
-                                ContentBlock::Thinking { .. }
-                                    | ContentBlock::TextBlob {
-                                        kind: TextBlobKind::Thinking,
-                                        ..
-                                    }
-                            )
+                        if matches!(
+                            block,
+                            ContentBlock::Thinking { .. }
+                                | ContentBlock::TextBlob {
+                                    kind: TextBlobKind::Thinking,
+                                    ..
+                                }
+                        ) && (!self.replay_thinking || block.seal().is_some())
                         {
                             continue;
                         }
                         match block {
-                            ContentBlock::Text { text: value } => {
+                            ContentBlock::Text { text: value, .. } => {
                                 self.push([text("[Text]\n"), text(value), text("\n")])
                             }
-                            ContentBlock::Thinking { text: value } => {
+                            ContentBlock::Thinking { text: value, .. } => {
                                 self.push([text("[Thinking]\n"), text(value), text("\n")])
                             }
                             ContentBlock::TextBlob { source, kind, .. } => self.push([
@@ -1984,6 +2151,7 @@ impl<'a> Iterator for Fragments<'a> {
                                 call_id,
                                 name,
                                 arguments,
+                                ..
                             } => self.push([
                                 text("[ToolCall]\nid: "),
                                 text(call_id),

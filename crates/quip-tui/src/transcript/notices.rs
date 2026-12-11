@@ -147,6 +147,7 @@ mod tests {
                 call_id: format!("call-{path}"),
                 name: "read".into(),
                 arguments: serde_json::json!({ "path": path }),
+                item: None,
             });
         }
         node(NodePayload::Message(message))
@@ -175,6 +176,7 @@ mod tests {
                 message: message.into(),
                 cause: None,
                 retry_attempt: None,
+                ..Default::default()
             }),
         })
     }

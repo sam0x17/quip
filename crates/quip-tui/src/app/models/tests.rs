@@ -1,4 +1,6 @@
-use super::super::tests::{attached, chat_model_update, key, model_state, panel_text, sent_change};
+use super::super::tests::{
+    attached, chat_model_update, claude_state, key, model_state, on_claude, panel_text, sent_change,
+};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -33,6 +35,34 @@ fn a_chosen_level_goes_with_a_model_switch_even_when_the_chat_has_it() {
         ChatModelChange::Batch(vec![
             ChatModelChange::Model("qwen-standard".into()),
             ChatModelChange::Thinking(ReasoningLevel::High),
+        ])
+    );
+}
+
+/// A switch to a Claude or Codex model carries an effort the user chose
+/// on the effort row even when it matches the row's preview, which does not
+/// show an effort `[thinking.models]` saves for the model.
+#[test]
+fn a_chosen_effort_goes_with_a_switch_to_an_external_model() {
+    let mut app = attached();
+    let state = claude_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    for _ in 0..3 {
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    }
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
+    let text = panel_text(&app, 110);
+    assert!(text.contains("Effort   low · ●medium · high"), "{text}");
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("claude/claude-opus-5-5".into()),
+            ChatModelChange::Effort(Some("medium".into())),
         ])
     );
 }
@@ -187,5 +217,77 @@ async fn ctrl_s_sets_the_chat_level_and_opens_the_default_in_settings() {
     let change = sent_change(&mut messages);
     chat_model_update(&mut app, &state, Some(change));
     assert_eq!(app.status, "Thinking level: xhigh");
+    assert!(messages.try_recv().is_err());
+}
+
+/// On a Claude model, `/thinking` lists its efforts, and Ctrl+S sends the
+/// effort as `ChatModelChange::Effort` and opens `/settings` on the model's
+/// own page of the thinking level per model, keyed by its full ID, with the
+/// effort chosen: `[thinking].default` does not reach the model.
+#[tokio::test]
+async fn ctrl_s_on_an_effort_opens_the_models_own_level_in_settings() {
+    let mut app = attached();
+    app.paths =
+        Some(quip_runtime::RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap());
+    app.settings_source = Some(super::super::settings::test_source());
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/thinking", &actions);
+    let text = panel_text(&app, 110);
+    assert!(text.contains("→ ✓ medium"), "{text}");
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(ctrl_s(), &actions);
+    assert!(app.models.modal.is_none());
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Effort(Some("high".into())));
+    let modal = app.settings.as_mut().expect("/settings opens");
+    let (rows, _) = modal.rows(100, 40, Default::default(), Default::default());
+    let text: Vec<_> = rows.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        text[1], " Thinking level for claude-opus-5-5 [Claude]",
+        "{text:#?}"
+    );
+    let selected: Vec<_> = text.iter().filter(|row| row.contains('▸')).collect();
+    assert_eq!(selected.len(), 1, "{text:#?}");
+    assert!(selected[0].starts_with(" ▸ high"), "{text:#?}");
+    // The receipt reports the effort, as after Enter, and leaves the panel
+    // open.
+    state.preferences.effort = Some("high".into());
+    state.display.thinking = "high".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Effort: high");
+    assert!(app.settings.is_some());
+
+    // Without a settings source, Ctrl+S still sets the chat's effort and
+    // says why `/settings` did not open, then adds the effort once the
+    // receipt is in.
+    let mut app = attached();
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    app.command("/thinking", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(ctrl_s(), &actions);
+    assert!(app.settings.is_none());
+    assert!(app.models.modal.is_some());
+    assert_eq!(app.status, "Global settings are unavailable.");
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Effort(Some("high".into())));
+    state.preferences.effort = Some("high".into());
+    state.display.thinking = "high".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert!(app.models.modal.is_none());
+    assert_eq!(
+        app.status,
+        "Effort: high · Global settings are unavailable."
+    );
+    // A later change reports only itself.
+    app.command("/thinking", &actions);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    let change = sent_change(&mut messages);
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Effort: high");
     assert!(messages.try_recv().is_err());
 }

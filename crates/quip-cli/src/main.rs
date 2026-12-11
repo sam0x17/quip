@@ -2,11 +2,16 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use quip_runtime::chat_setup::{self, ChatSetup, PreparedSetup};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
-use std::{io::IsTerminal, path::PathBuf, sync::Arc};
+use std::{
+    io::IsTerminal,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
 
 mod agent_cli;
 mod argv;
 mod asset_download;
+mod capacity_view;
 mod cargo_install;
 mod chat_flags;
 mod daemon_cli;
@@ -18,6 +23,8 @@ mod exit;
 mod export_cli;
 mod extension_cli;
 mod external_cli;
+#[cfg(test)]
+mod fake_daemon;
 mod goal_cli;
 mod import_cli;
 mod list_models;
@@ -25,6 +32,8 @@ mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
+mod probe_cli;
+mod provider_cli;
 mod release_update;
 mod session_env_cli;
 mod settings_cli;
@@ -38,10 +47,15 @@ use chat_flags::ChatFlags;
 use daemon_cli::DaemonAction;
 use settings_cli::SettingsAction;
 
+/// `<version> (<commit>)`: the release and the source commit this build
+/// names, or `unknown` when it was built outside a Git checkout without
+/// `QUIP_BUILD_COMMIT`. The doctor's `version` check prints the same.
+static VERSION: LazyLock<String> = LazyLock::new(|| quip_runtime::build_identity().version_text());
+
 #[derive(Parser)]
 #[command(
     name = "quip",
-    version,
+    version = VERSION.as_str(),
     about = "Local agent runtime (development build)",
     long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. On x86_64 Linux, quip setup --linux-candidate installs the experimental RTX 4090 profile. Use quip doctor to check the installation.",
     subcommand_precedence_over_arg = true
@@ -223,6 +237,8 @@ enum Action {
     },
     /// Install and start managed inference on Apple Silicon or an NVIDIA RTX 4090.
     Setup(setup_cli::SetupArgs),
+    /// Measure this host's model capacity, or plan it with --plan.
+    Probe(probe_cli::ProbeArgs),
     /// Inspect and update global settings.
     Settings {
         #[command(subcommand)]
@@ -259,11 +275,19 @@ enum Action {
     },
     /// Show the running daemon and its durable event cursor.
     Status,
+    /// Inspect the external model providers: Claude Code's configuration as Quip uses it.
+    Provider {
+        #[command(subcommand)]
+        command: provider_cli::ProviderAction,
+    },
     /// Check local configuration, service status, and startup prerequisites.
     Doctor {
         /// Print the diagnostic report as JSON.
         #[arg(long)]
         json: bool,
+        /// Run `quip probe` with its defaults first, then the full report.
+        #[arg(long)]
+        probe: bool,
     },
     /// Manage persistent sessions.
     Session {
@@ -496,6 +520,10 @@ fn main() {
             diagnostics.print();
             std::process::exit(exit::code_for(error.as_ref()).code());
         }
+        // The probe command said how its run ended.
+        if let Some(exit) = error.downcast_ref::<probe_cli::ProbeExit>() {
+            std::process::exit(exit.0);
+        }
         if let Some(failure) = error.downcast_ref::<diagnostics::Failure>() {
             failure.print();
             std::process::exit(exit::code_for(error.as_ref()).code());
@@ -551,10 +579,16 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         export_cli::capture_local_offset();
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(arguments))
+        .build()?;
+    let result = runtime.block_on(run(arguments));
+    // A credential command still running, such as a hung `apiKeyHelper`
+    // whose request was dropped, holds a thread of the blocking pool, and
+    // dropping the runtime waits for it: stop it first.
+    quip_runtime::providers::stop_credential_commands();
+    drop(runtime);
+    result
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
@@ -594,9 +628,6 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let chat = chat_target(&arguments)?;
-    if let Some(Action::Setup(args)) = &arguments.command {
-        setup_cli::preflight(args).await?;
-    }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),
     }) = &arguments.command
@@ -634,11 +665,15 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         list_models::run(&paths, &setup, search.as_deref(), print_mode).await;
         return Ok(());
     }
+    if let Some(Action::Setup(args)) = &arguments.command {
+        setup_cli::preflight(&paths, args).await?;
+    }
     if let Some(chat) = chat {
         return run_chat(
             paths,
             chat,
             &setup,
+            &chat_flags,
             arguments.prompt,
             arguments.print,
             arguments.json,
@@ -664,8 +699,20 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             daemon_cli::run(paths, DaemonAction::Restart { force }).await?
         }
         Action::Engine { command } => engine_cli::run(paths, command).await?,
-        Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
+        Action::Doctor { json, probe } => {
+            let probed = if probe {
+                probe_cli::before_doctor(&paths, json).await
+            } else {
+                0
+            };
+            doctor_cli::run(&paths, json).await?;
+            if probed != 0 {
+                return Err(probe_cli::ProbeExit(probed).into());
+            }
+        }
+        Action::Provider { command } => provider_cli::run(&paths, command).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
+        Action::Probe(args) => probe_cli::run(&paths, &args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
         Action::Extension { command } => extension_cli::run(paths, command).await?,
@@ -690,6 +737,31 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Session {
             command: SessionAction::Export(args),
         } => export_cli::run(&paths, args).await?,
+        Action::Status => {
+            let mut client = exit::connect(&paths).await?;
+            let mut status = serde_json::to_value(client.request(ClientAction::Status).await?)?;
+            let gpu_wait = engine_gpu_wait(&mut client).await;
+            let capacity = capacity_line(&paths, &mut client).await;
+            if let Some(data) = status
+                .get_mut("data")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if let Some(wait) = gpu_wait {
+                    data.insert("gpu_wait".into(), wait.into());
+                }
+                if let Some(line) = &capacity {
+                    data.insert("capacity".into(), line.clone().into());
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            // The JSON stays parseable; a person at a terminal also sees
+            // the line.
+            if let Some(line) = capacity
+                && std::io::IsTerminal::is_terminal(&std::io::stderr())
+            {
+                eprintln!("{line}");
+            }
+        }
         Action::Session {
             command: SessionAction::Import(args),
         } => import_cli::run(&paths, args).await?,
@@ -701,7 +773,6 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             let request = match action {
                 #[cfg(target_os = "macos")]
                 Action::ClipboardRead { .. } => unreachable!("handled before runtime startup"),
-                Action::Status => ClientAction::Status,
                 Action::Events { after, limit } => ClientAction::ReadEvents { after, limit },
                 Action::Session { command } => session_action(command, &paths, &mut client).await?,
                 Action::Run { command } => match run_action(command, &mut client).await? {
@@ -718,12 +789,15 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Action::Daemon { .. }
+                | Action::Status
                 | Action::Start
                 | Action::Stop { .. }
                 | Action::Restart { .. }
                 | Action::Engine { .. }
                 | Action::Doctor { .. }
+                | Action::Provider { .. }
                 | Action::Setup(_)
+                | Action::Probe(_)
                 | Action::Settings { .. }
                 | Action::Mcp { .. }
                 | Action::Extension { .. }
@@ -741,13 +815,48 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Resume { .. }
                 | Action::Continue { .. } => unreachable!(),
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&client.request(request).await?)?
-            );
+            // A prompt or resume waits while a capacity probe holds new turns.
+            let result = print::request_past_probe(&mut client, request).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
     Ok(())
+}
+
+/// How long `quip status` waits for the engine's status.
+const ENGINE_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Why a model dispatch waits for the GPU. The daemon answers its own status
+/// from the journal, so this asks the engine. A transition in progress, an
+/// external backend or a daemon from before the GPU wait shows nothing.
+async fn engine_gpu_wait(client: &mut Client) -> Option<String> {
+    let status = client.request(ClientAction::Engine(EngineCommand::Status));
+    match tokio::time::timeout(ENGINE_STATUS_TIMEOUT, status).await {
+        Ok(Ok(ServerResult::Engine(status))) => status.gpu_wait,
+        _ => None,
+    }
+}
+
+/// `quip status`'s capacity line: the daemon's capacity and running probe,
+/// or what the saved settings and receipts give when the daemon does not
+/// answer, as a daemon from before the capacity protocol does not.
+async fn capacity_line(paths: &RuntimePaths, client: &mut Client) -> Option<String> {
+    let request = client.request(ClientAction::Capacity(Box::new(CapacityCommand::Status)));
+    let live = match tokio::time::timeout(ENGINE_STATUS_TIMEOUT, request).await {
+        Ok(Ok(ServerResult::Capacity(status))) => Some(*status),
+        _ => None,
+    };
+    let view = if live.as_ref().is_some_and(|status| status.current.is_some()) {
+        None
+    } else {
+        quip_runtime::SettingsStore::open(&paths.config)
+            .and_then(|store| store.load())
+            .ok()
+            .and_then(|snapshot| {
+                capacity_view::CapacityView::read(&snapshot.settings, &paths.state, &paths.config)
+            })
+    };
+    capacity_view::status_line(live.as_ref(), view.as_ref())
 }
 
 /// This process's working directory. When it was removed, the error is
@@ -804,6 +913,7 @@ async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
     setup: &ChatSetup,
+    flags: &ChatFlags,
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
@@ -839,6 +949,8 @@ async fn run_chat(
     }
     // Capture attachments before creating a session. Paths are never opened by the daemon.
     let cwd = process_cwd()?;
+    // Print mode ignores the theme flags, which apply only to the terminal.
+    let presentation = flags.presentation(&cwd);
     let mut content = tokio::task::spawn_blocking(move || {
         quip_runtime::prompt::UserPrompt::with_files(&paths_to_read, &cwd)
     })
@@ -919,6 +1031,7 @@ async fn run_chat(
         },
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
+        presentation,
     )
     .await
     .map_err(chat_error)?;
@@ -945,9 +1058,20 @@ async fn prepare_chat_setup(
 ) -> Result<PreparedSetup, Box<dyn std::error::Error>> {
     let (prepared, diagnostics) = if setup.needs_catalog() {
         let mut client = exit::connect(paths).await?;
-        tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
             .await
-            .map_err(|_| "the daemon did not list its models in time")??
+            .map_err(|_| "the daemon did not list its models in time")??;
+        // A new chat here resolves Claude and Codex with this environment,
+        // so the flags see the rows it will list (EP §6.1).
+        let claude = provider_cli::flags_claude(paths);
+        let models = provider_cli::with_claude(catalog, claude.as_ref());
+        let codex = provider_cli::flags_codex(paths);
+        let models = provider_cli::with_codex(models, codex.as_ref());
+        let setup = ChatSetup {
+            models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
+            ..setup.clone()
+        };
+        chat_setup::resolve(&setup, &models)
     } else {
         chat_setup::resolve(setup, &[])
     };

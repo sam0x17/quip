@@ -43,6 +43,37 @@ journal format or the library APIs.
   (default `true`) turns it off. A model Pirate Face does not mirror exits 7,
   a licence-gated listing 3, and no reachable source or no peers 8.
   [Model downloads and the Pirate Face fallback](https://github.com/sam0x17/quip/blob/main/docs/development.md#model-downloads-and-the-pirate-face-fallback)
+- `quip probe`, and `/probe` in chat, measure the largest context the managed
+  engine holds on this host, with recall checked at each size, and save it as
+  a capacity receipt. `--dry-run` keeps the result as a candidate that
+  `--apply RUN` installs later; `--status`, `--cancel` and `--unpin` report,
+  stop a run and remove pins earlier setups wrote. Setup runs the probe
+  unless a measurement already matches or `--skip-probe` is given, and
+  `quip doctor --probe` runs it before the report.
+  [Saved settings and capacity](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
+- Capacity receipts under `capacity/` in the state directory, one per host,
+  backend build, model, weights and instance count. A managed engine applies
+  the matching receipt each time it launches, so a new measurement takes
+  effect at the next engine start. `/session`, `/model`, `quip status` and
+  doctor name the ceiling in use and why it has that value, and the daemon
+  holds the ceiling below a receipt that keeps meeting capacity errors.
+- A `[capacity]` settings table: `auto_probe` (`prompt`, the default, `idle`
+  or `off`) says whether a missing or stale receipt is only reported or also
+  measured once the daemon has been idle for 10 minutes, and
+  `allow_partial_offload`, on managed llama.cpp, keeps a load that spilled
+  part of the model to the CPU. Both apply when the daemon next starts.
+  Builds before the table refuse a file that has it; `quip daemon rollback`
+  names the commands that remove it.
+- `quip --version` and doctor's `version` check name the source commit, as in
+  `quip 0.1.0 (7a1ba8403e19)`. A build from crates.io has no Git checkout and
+  says `unknown` unless the packager sets `QUIP_BUILD_COMMIT`. The update
+  check accepts a new release that prints either this form or the bare
+  `quip 0.1.0`.
+- Doctor's `engine` check reads the `inference-engine` intent file with the
+  daemon's own parser: an engine `quip engine stop` left stopped is a warning
+  that names `quip engine start`, and a file the daemon would refuse fails
+  with the daemon's error. Its `capacity` check replaces the `context` check
+  and reports the receipt, its health and the automatic probe.
 - `/env` shows the chat's environment snapshot and how many variables this
   terminal would add, remove or change, by count only. `/env refresh` and
   `quip session refresh-env CHAT_ID` bind the chat, and the agent chats that
@@ -139,6 +170,40 @@ journal format or the library APIs.
   resources are ignored because it is not trusted or because they changed.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
+- Claude and Codex models in chats, both off by default. With
+  `[providers.claude] enabled`, a chat lists the Claude models that Claude
+  Code's configuration in its folder selects, as `claude/<id>`, and sends
+  them over the Anthropic Messages API to the endpoint, with the
+  credentials, that Claude Code would use, including an `apiKeyHelper` and an
+  Anthropic profile's `ant` token. `[providers.codex] enabled` lists the
+  models of the provider Codex's configuration selects, as `codex/<slug>`,
+  over the OpenAI Responses API, with its `[auth]` command. Quip never signs
+  in, refuses claude.ai and ChatGPT logins and the ChatGPT backend, and
+  removes the providers' credential values from tool output. A chat reads
+  `[providers]` at each model request, so turning a provider off stops a
+  running turn at its next request.
+  [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats),
+  [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats)
+- `/model` shows Claude and Codex rows with their efforts and context
+  choices, and the footer names the provider.
+- `/login` lists Claude and Codex with each one's state, credential source
+  and auth type. A provider's panel shows where its settings come from and
+  rechecks it in the daemon. `/logout` points to `claude auth logout` and
+  `codex logout`, and `quip setup` asks whether to show Claude and Codex
+  models.
+- `quip provider list`, `quip provider show claude|codex` and
+  `quip provider check [claude|codex]` report where a provider's endpoint,
+  credential and models come from, by label only, and check the endpoint
+  with one free models request. They exit 3 when the provider is off or
+  unusable, 7 for a missing directory or chat, 8 for an unreachable endpoint
+  and 9 for a rejected credential.
+  [Provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
+- `quip doctor` reports Claude and Codex.
+- `--model`, `--provider`, `--thinking` and `--list-models` cover enabled
+  Claude and Codex models: `claude/<id>`, a label, Claude Code's aliases
+  with `--provider claude`, `codex/<slug>` or a slug. `--thinking` and
+  `:<level>` choose among a model's efforts. A print-mode turn that an
+  unusable provider blocks exits 3 with a typed `provider_unavailable` error.
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
   global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the
   global configuration directory of the coding agent whose v3 sessions Quip
@@ -149,7 +214,10 @@ journal format or the library APIs.
   [Project instructions and prompt templates](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-instructions-and-prompt-templates)
 - The preference tables apply without a restart. A turn reads `[context]`
   (automatic compaction, the reserve and the recent tail) and `[thinking]`
-  (the default level and a level per model) when it starts.
+  (the default level and a level per model) when it starts. The `[context]`
+  settings apply to Claude and Codex models too, where a reserve can only
+  make compaction earlier than the provider CLI's own threshold, and with
+  automatic compaction off such a chat blocks instead of compacting.
   `[images] block_images` sends `Image reading is disabled.` in place of
   images from the next model request, `[goals] resume_after_restart = false`
   pauses running and waiting goals when the daemon next starts, and terminals
@@ -172,12 +240,16 @@ journal format or the library APIs.
   `high`, clamped to the levels the model offers, and `[thinking].default`
   takes any of seven levels, from `off` to `max`. Ctrl+S in `/thinking` sets
   the chat's level, as Enter does, and opens the default thinking level in
-  `/settings` on that level, and `/thinking` marks the default level. Each
-  chat's model state reports the default level it would take and the
-  context policy at its own ceiling: whether compaction is automatic,
-  the trigger, and the reserve and recent tail in effect and as configured.
-  `GetDisplayProfile` reports the daemon's, and the footer's ` (auto)`
-  follows a saved change at once.
+  `/settings` on that level, and `/thinking` marks the default level. A
+  Claude or Codex model takes its effort the same way: the chat's own, else
+  the one `[thinking.models]` saves under the model's full ID, else the
+  model's default. Thinking per model lists those models by their `/model`
+  labels with their efforts, and Ctrl+S on an effort in `/thinking` opens
+  the model's own page. Each chat's model state reports the default level it
+  would take and the context policy at its own ceiling: whether compaction
+  is automatic, the trigger, and the reserve and recent tail in effect and
+  as configured. `GetDisplayProfile` reports the daemon's, and the footer's
+  ` (auto)` follows a saved change at once.
 - `/settings` shows the inference backend, the context policy and its
   budgets, the default thinking level, the thinking level per model, goal
   recovery, MCP servers and extensions.
@@ -187,6 +259,31 @@ journal format or the library APIs.
   line, and a scheduled retry counts down in the dock.
 - With automatic compaction off, a run that outgrows the model's context
   blocks instead of compacting, and `/compact` still works.
+- The terminal chat takes color themes in the reference agent's theme
+  format. `theme` under `[appearance]` names a theme or a `light/dark` pair
+  that follows the terminal's background, and the top-level `theme_paths`
+  lists more theme files or directories, relative to the config directory.
+  Themes also load from `themes` under the config directory and the
+  compatible agent directory, and the first file to claim a name keeps it. A
+  theme that cannot load falls back to `system` with a notice, and the
+  startup listing's `[Theme conflicts]` section names the files that lost a
+  name or did not load. A `theme_paths` glob or `!`, `+` or `-` override
+  loads as a plain path for now. Earlier builds refuse a settings file that
+  contains either key, so remove them before rolling back.
+  [Theme files](https://github.com/sam0x17/quip/blob/main/docs/development.md#theme-files)
+- `/settings` → Appearance has a Theme row. It opens a theme menu, for one
+  theme or an automatic light and dark pair, that previews the highlighted
+  theme across the terminal, and the chosen theme applies once it is saved.
+- While a custom theme is on screen, the terminal watches its file and
+  repaints with each edit once the writes stop.
+- `/reload` also reads the theme files and the theme settings again and
+  lists theme problems under `[Theme conflicts]`. **Apply saved settings /
+  reload resources** in `/settings` applies the saved settings and then
+  reloads as `/reload` does.
+- `--theme PATH` loads more theme files for one terminal chat and can repeat,
+  `--use-theme NAME` or `--use-theme LIGHT/DARK` applies a theme for the run
+  without saving it, and `--no-themes` loads only the `--theme` paths. Print
+  mode accepts and ignores them.
 
 ### Changed
 
@@ -227,9 +324,10 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 8, for turns that wait while `settings.toml`
-  cannot be read, for environment bindings, and for the per-chat MCP view,
-  `/reload`, project trust, skill commands and the resource listing. Run
+- The local protocol is now 9, for turns that wait while `settings.toml`
+  cannot be read, for environment bindings, for the per-chat MCP view,
+  `/reload`, project trust, skill commands and the resource listing, and for
+  the Claude and Codex effort choice and `/login`'s Recheck. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
@@ -277,6 +375,21 @@ journal format or the library APIs.
   review. The inventory's JSON gives each model's `directory` in place of
   `canonical_directory`, and its `runtime` is the label.
   [Directory labels](https://github.com/sam0x17/quip/blob/main/docs/development.md#directory-labels)
+- On Linux, Quip asks llama.cpp for every layer on the GPU with its fit logic
+  off, so a model and context that do not fit fail to load instead of
+  quietly moving tensors to the CPU and running slower.
+  `[capacity] allow_partial_offload` brings the spill back for those who
+  want it.
+- An unmeasured Mac's automatic context drops from the model's 1,048,576
+  tokens, which a 128 GiB Mac cannot hold, to a conservative 262,144 tokens
+  with 128 GiB of unified memory or more and 131,072 below. It stays there
+  until `quip probe` measures the Mac, and a chat above it compacts at its
+  next turn. To get a larger context back, run `quip probe` (or `/probe` in a
+  chat; about 8 minutes, usually under 20, at most 45): the managed engine
+  then uses the largest context that held. Under the default
+  `[capacity] auto_probe = "prompt"`, doctor, `quip status`, the update notice
+  and a terminal banner offer the probe; nothing runs without you. A
+  `context_tokens` pin keeps its value.
 
 ### Removed
 

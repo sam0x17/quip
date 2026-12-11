@@ -1,0 +1,239 @@
+//! The oracle of a capacity probe's oMLX engine.
+//!
+//! oMLX loads the model on the first request, so a load is the first recall
+//! prompt. After every response the oracle reads `/api/status`: a model the
+//! backend unloaded under memory pressure fails the step however the response
+//! ended. The memory guard's refusal of a prompt, which arrives within
+//! seconds, becomes a [`GuardRejection`] with the guard's byte counts and the
+//! figures of its message, from which the Mac search derives its next
+//! candidate.
+
+use super::{OmlxEngine, OmlxError, http::Control};
+use crate::capacity::probe::{Answer, GuardRejection, Oracle, OracleError, RecallPrompt, collect};
+use quip_models::{EndpointConfig, ModelError, OpenAiProvider, ProviderProfile, StreamLimits};
+use std::{
+    net::SocketAddrV4,
+    time::{Duration, Instant},
+};
+
+const GIB: f64 = (1_u64 << 30) as f64;
+
+/// What a probe load reported.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OmlxLoad {
+    /// From sending the first request, which loads the model, to the end of
+    /// its response.
+    pub load_time: Duration,
+    /// oMLX's accounting of the loaded model's memory.
+    pub model_bytes: u64,
+    /// The memory guard's dynamic ceiling after the load, when oMLX reports
+    /// it. It is recorded, never used to decide.
+    pub guard_ceiling_bytes: Option<u64>,
+    pub warmup: Answer,
+}
+
+/// Loads a probe engine's model and sends it recall prompts.
+pub struct OmlxOracle {
+    control: Control,
+    pid: u32,
+    provider: OpenAiProvider,
+}
+
+impl OmlxOracle {
+    /// The oracle of `engine`'s first model alias.
+    pub fn new(engine: &OmlxEngine) -> Result<Self, OmlxError> {
+        let state = &engine.admission.0;
+        let alias = state
+            .aliases
+            .first()
+            .ok_or(OmlxError::Invalid("oMLX engine has no model alias"))?;
+        Self::connect(state.address, &state.api_key, alias, engine.pid)
+    }
+
+    /// The oracle of the oMLX server listening on `address` as process
+    /// `pid`, which serves `alias` and accepts `api_key`. Control requests
+    /// confirm the listener belongs to `pid` before they send the key.
+    pub fn connect(
+        address: SocketAddrV4,
+        api_key: &str,
+        alias: &str,
+        pid: u32,
+    ) -> Result<Self, OmlxError> {
+        let invalid = |_| OmlxError::Invalid("invalid oMLX probe endpoint");
+        let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
+            .map_err(invalid)?
+            .with_api_key(api_key)
+            .with_tokenizer_endpoint(&format!("http://{address}/v1/tokenize"))
+            .map_err(invalid)?;
+        Ok(Self {
+            control: Control::new(address, api_key)?,
+            pid,
+            provider: OpenAiProvider::new(
+                endpoint,
+                ProviderProfile::qwen_omlx(alias),
+                StreamLimits::default(),
+            )
+            .map_err(invalid)?,
+        })
+    }
+
+    async fn status(&self) -> Result<super::OmlxStatus, OracleError> {
+        self.control
+            .inspect(self.pid)
+            .await
+            .map_err(|error| match error {
+                OmlxError::Unreachable => OracleError::Disconnected,
+                error => OracleError::Backend(error.to_string()),
+            })
+    }
+}
+
+impl Oracle for OmlxOracle {
+    type Load = OmlxLoad;
+
+    fn provider(&self) -> &OpenAiProvider {
+        &self.provider
+    }
+
+    /// Send `warmup`, which loads the model, and read oMLX's memory
+    /// accounting and the guard's ceiling.
+    async fn load(&mut self, warmup: &RecallPrompt) -> Result<OmlxLoad, OracleError> {
+        let started = Instant::now();
+        let warmup = self.ask(warmup).await?;
+        let load_time = started.elapsed();
+        let status = self.status().await?;
+        let guard_ceiling_bytes = self
+            .control
+            .guard_ceiling(self.pid)
+            .await
+            .map_err(|error| OracleError::Backend(error.to_string()))?;
+        Ok(OmlxLoad {
+            load_time,
+            model_bytes: status.accounted_model_bytes,
+            guard_ceiling_bytes,
+            warmup,
+        })
+    }
+
+    /// Send `prompt`. A guard refusal reports the guard's numbers, and a
+    /// model unloaded by the time the response ends is an eviction.
+    async fn ask(&mut self, prompt: &RecallPrompt) -> Result<Answer, OracleError> {
+        let answer =
+            collect(&self.provider, prompt).await.map_err(|error| {
+                match guard_rejection(&error) {
+                    Some(rejection) => OracleError::Guard(rejection),
+                    None => error.into(),
+                }
+            })?;
+        if self.status().await?.loaded_models == 0 {
+            return Err(OracleError::Evicted);
+        }
+        Ok(answer)
+    }
+}
+
+/// The guard's numbers from an oMLX memory guard refusal: its byte counts,
+/// and the figures of a message such as "Prefill would require ~79.99 GB
+/// peak (current 57.82 GB + KV+SDPA 22.17 GB) but the prefill limit is
+/// 78.55 GB (dynamic ceiling 80.97 GB - safety margin 2.43 GB)", whose "GB"
+/// are GiB.
+pub(crate) fn guard_rejection(error: &ModelError) -> Option<GuardRejection> {
+    let memory = *error.memory.as_deref()?;
+    let figure = |label: &str| -> Option<u64> {
+        let start = error.message.find(label)? + label.len();
+        let rest = &error.message[start..];
+        let end = rest
+            .find(|character: char| !character.is_ascii_digit() && character != '.')
+            .unwrap_or(rest.len());
+        if !rest[end..].starts_with(" GB") {
+            return None;
+        }
+        let gib: f64 = rest[..end].parse().ok()?;
+        (gib.is_finite() && gib >= 0.0).then(|| (gib * GIB).round() as u64)
+    };
+    Some(GuardRejection {
+        aborted: memory.aborted,
+        estimated_bytes: memory.estimated_bytes,
+        limit_bytes: memory.limit_bytes,
+        current_bytes: figure("(current "),
+        kv_bytes: figure("KV+SDPA "),
+        ceiling_bytes: figure("dynamic ceiling "),
+        margin_bytes: figure("safety margin "),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_models::{ErrorKind, MemoryRejection};
+
+    fn gib(value: f64) -> Option<u64> {
+        Some((value * GIB).round() as u64)
+    }
+
+    #[test]
+    fn a_guard_refusal_keeps_its_byte_counts_and_message_figures() {
+        // oMLX 0.8.5's refusal of the 2026-12-08 resident 1M-token attempt.
+        let mut error = ModelError::new(
+            ErrorKind::MemoryAdmission,
+            "oMLX prefill memory guard rejected this prompt: Prefill would require ~79.99 GB \
+             peak (current 57.82 GB + KV+SDPA 22.17 GB) but the prefill limit is 78.55 GB \
+             (dynamic ceiling 80.97 GB - safety margin 2.43 GB).",
+        );
+        error.memory = Some(Box::new(MemoryRejection {
+            aborted: false,
+            estimated_bytes: Some(85_886_240_067),
+            limit_bytes: Some(84_337_374_973),
+        }));
+        let rejection = guard_rejection(&error).unwrap();
+        assert_eq!(
+            rejection,
+            GuardRejection {
+                aborted: false,
+                estimated_bytes: Some(85_886_240_067),
+                limit_bytes: Some(84_337_374_973),
+                current_bytes: gib(57.82),
+                kv_bytes: gib(22.17),
+                ceiling_bytes: gib(80.97),
+                margin_bytes: gib(2.43),
+            }
+        );
+        // The message's figures agree with the byte counts to a hundredth of
+        // a GiB.
+        let estimated = rejection.current_bytes.unwrap() + rejection.kv_bytes.unwrap();
+        assert!(estimated.abs_diff(85_886_240_067) < (GIB / 100.0) as u64);
+        let limit = rejection.ceiling_bytes.unwrap() - rejection.margin_bytes.unwrap();
+        assert!(limit.abs_diff(84_337_374_973) < (GIB / 100.0) as u64);
+        assert_eq!(
+            OracleError::Guard(rejection).to_string(),
+            "the backend's memory guard refused the prompt"
+        );
+
+        // An aborted prefill without figures keeps what it sent.
+        let mut aborted = ModelError::new(
+            ErrorKind::MemoryAdmission,
+            "oMLX memory guard aborted this request mid-prefill",
+        );
+        aborted.memory = Some(Box::new(MemoryRejection {
+            aborted: true,
+            estimated_bytes: Some(90_000_000_000),
+            limit_bytes: None,
+        }));
+        assert_eq!(
+            guard_rejection(&aborted),
+            Some(GuardRejection {
+                aborted: true,
+                estimated_bytes: Some(90_000_000_000),
+                ..GuardRejection::default()
+            })
+        );
+
+        // Other memory errors carry no guard numbers.
+        let other = ModelError::new(ErrorKind::MemoryAdmission, "out of memory");
+        assert_eq!(guard_rejection(&other), None);
+        assert_eq!(
+            OracleError::from(other),
+            OracleError::OutOfMemory("during the response".into())
+        );
+    }
+}

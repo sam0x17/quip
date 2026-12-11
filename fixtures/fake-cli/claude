@@ -1,25 +1,62 @@
 #!/bin/sh
 # Synthetic stand-in for the Claude Code CLI in Quip's tests.
 #
-# It answers `--version` only. Every other invocation exits 97, which enforces
-# Quip's spawn allowlist: no session mode, no -p, no auth commands. Each run
-# appends one line to $FAKE_CLI_LOG (when set):
+# It answers two invocations. Every other one exits 97, which enforces Quip's
+# spawn allowlist: no session mode, no -p, no login commands and no
+# `auth status --text`. Each run appends one line to $FAKE_CLI_LOG (when set):
 #
 #   claude<TAB>CLAUDE_CONFIG_DIR=<dir><TAB><arguments>
 #
-# The run fails with 98 unless CLAUDE_CONFIG_DIR names an existing, empty
-# directory: Quip must give every spawn a fresh temporary home and never the
-# user's configuration. FAKE_CLAUDE_VERSION overrides the reported version.
+# `--version` is a static query. It fails with 98 unless CLAUDE_CONFIG_DIR
+# names an existing, empty directory (95 when that directory holds a
+# credential or configuration file): Quip must give it a fresh temporary home
+# and never the user's configuration. FAKE_CLAUDE_VERSION overrides the
+# reported version.
+#
+# `auth status --json` is the explicit-only row. It runs with the user's real
+# config dir, so the home is not checked, but it fails with 96 unless
+# CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 and with 94 when a child-session
+# variable is set. It prints the file named by FAKE_CLAUDE_AUTH (a fixture
+# from fixtures/claude-2.1.340/auth-status), writes FAKE_CLAUDE_AUTH_STDERR to
+# stderr, and exits with FAKE_CLAUDE_AUTH_EXIT (default 0; Claude Code 2.1.340
+# exits 1 when signed out). Without FAKE_CLAUDE_AUTH it fails with 93.
 
 home=${CLAUDE_CONFIG_DIR-}
 if [ -n "${FAKE_CLI_LOG-}" ]; then
     printf 'claude\tCLAUDE_CONFIG_DIR=%s\t%s\n' "$home" "$*" >> "$FAKE_CLI_LOG"
 fi
 
+if [ "$#" -eq 3 ] && [ "$1" = "auth" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
+    if [ "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC-}" != "1" ]; then
+        echo "fake claude: auth status without CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" >&2
+        exit 96
+    fi
+    if [ -n "${CLAUDECODE-}${CLAUDE_CODE_SESSION_ID-}${CLAUDE_CODE_ENTRYPOINT-}${CLAUDE_PID-}" ] ||
+        env | grep -q '^CLAUDE_CODE_CHILD_'; then
+        echo "fake claude: auth status inside another session" >&2
+        exit 94
+    fi
+    if [ -z "${FAKE_CLAUDE_AUTH-}" ] || [ ! -f "$FAKE_CLAUDE_AUTH" ]; then
+        echo "fake claude: FAKE_CLAUDE_AUTH names no fixture" >&2
+        exit 93
+    fi
+    cat "$FAKE_CLAUDE_AUTH"
+    if [ -n "${FAKE_CLAUDE_AUTH_STDERR-}" ]; then
+        printf '%s\n' "$FAKE_CLAUDE_AUTH_STDERR" >&2
+    fi
+    exit "${FAKE_CLAUDE_AUTH_EXIT:-0}"
+fi
+
 if [ -z "$home" ] || [ ! -d "$home" ] || [ -L "$home" ]; then
     echo "fake claude: CLAUDE_CONFIG_DIR is not an existing directory" >&2
     exit 98
 fi
+for name in .credentials.json settings.json settings.local.json .claude.json auth.json config.toml; do
+    if [ -e "$home/$name" ] || [ -L "$home/$name" ]; then
+        echo "fake claude: the temporary home holds $name" >&2
+        exit 95
+    fi
+done
 if [ -n "$(ls -A "$home")" ]; then
     echo "fake claude: CLAUDE_CONFIG_DIR is not empty" >&2
     exit 98

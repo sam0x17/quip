@@ -76,7 +76,7 @@ impl Control {
         serde_json::from_slice(&bytes).map_err(|_| OmlxError::InvalidStatus)
     }
 
-    async fn verify_health(&self, pid: u32) -> Result<(), OmlxError> {
+    async fn verify_health(&self, pid: u32) -> Result<Health, OmlxError> {
         let health: Health = self.get("/health", false).await?;
         if health.pid != pid {
             return Err(OmlxError::ForeignListener);
@@ -84,7 +84,15 @@ impl Control {
         if health.status != "healthy" {
             return Err(OmlxError::InvalidStatus);
         }
-        Ok(())
+        Ok(health)
+    }
+
+    /// The memory guard's current dynamic ceiling in bytes, which `/health`
+    /// reports as `engine_pool.final_ceiling` when the guard is on. It moves
+    /// with what the rest of the Mac uses.
+    pub(super) async fn guard_ceiling(&self, pid: u32) -> Result<Option<u64>, OmlxError> {
+        let health = self.verify_health(pid).await?;
+        Ok(health.engine_pool.as_ref().and_then(final_ceiling))
     }
 
     pub(super) async fn inspect(&self, pid: u32) -> Result<OmlxStatus, OmlxError> {
@@ -190,6 +198,18 @@ impl Control {
 struct Health {
     pid: u32,
     status: String,
+    /// Read only for a capacity probe's record, and leniently: every
+    /// production start and status check reads `/health`, and a change in
+    /// this part of it must not fail them.
+    #[serde(default)]
+    engine_pool: Option<serde_json::Value>,
+}
+
+/// `final_ceiling` from `/health`'s `engine_pool`, when it is a finite,
+/// non-negative number of bytes.
+fn final_ceiling(engine_pool: &serde_json::Value) -> Option<u64> {
+    let bytes = engine_pool.get("final_ceiling")?.as_f64()?;
+    (bytes.is_finite() && bytes >= 0.0).then_some(bytes as u64)
 }
 
 #[derive(Deserialize)]
@@ -212,4 +232,47 @@ struct Models {
 #[derive(Deserialize)]
 struct Model {
     id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `/health` stays readable whatever shape `engine_pool` takes, and only
+    /// a number of bytes is a guard ceiling.
+    #[test]
+    fn health_reads_the_guard_ceiling_leniently() {
+        let ceiling = |engine_pool: serde_json::Value| {
+            let health: Health = serde_json::from_value(
+                json!({"pid": 42, "status": "healthy", "engine_pool": engine_pool}),
+            )
+            .unwrap();
+            assert_eq!((health.pid, health.status.as_str()), (42, "healthy"));
+            health.engine_pool.as_ref().and_then(final_ceiling)
+        };
+        // oMLX 0.8.5 sends an integer.
+        assert_eq!(
+            ceiling(json!({"final_ceiling": 86_940_000_000_u64})),
+            Some(86_940_000_000)
+        );
+        assert_eq!(
+            ceiling(json!({"final_ceiling": 1.5e9})),
+            Some(1_500_000_000)
+        );
+        for other in [
+            json!({"final_ceiling": "80GB"}),
+            json!({"final_ceiling": {"bytes": 1}}),
+            json!({"final_ceiling": -1}),
+            json!({"final_ceiling": null}),
+            json!({}),
+            json!("pool"),
+            json!(null),
+        ] {
+            assert_eq!(ceiling(other.clone()), None, "{other}");
+        }
+        let health: Health =
+            serde_json::from_value(json!({"pid": 42, "status": "healthy"})).unwrap();
+        assert!(health.engine_pool.is_none());
+    }
 }

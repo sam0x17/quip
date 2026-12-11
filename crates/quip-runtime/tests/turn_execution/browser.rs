@@ -220,7 +220,7 @@ fn settled_tool<'a>(tools: &'a [ToolInvocation], path: &str) -> (&'a str, &'a To
 fn has_text(content: &[ContentBlock], needle: &str) -> bool {
     content
         .iter()
-        .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(needle)))
+        .any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains(needle)))
 }
 
 async fn serve_pages(listener: TcpListener, stale_hits: Arc<AtomicUsize>) {

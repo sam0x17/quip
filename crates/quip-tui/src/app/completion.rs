@@ -58,8 +58,8 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "Duplicate the current session at the current position",
     ),
     ("trust", "Save project trust decision for future sessions"),
-    ("login", "Explain how Quip configures endpoint credentials"),
-    ("logout", "Explain how to remove endpoint credentials"),
+    ("login", "<provider> — Configure provider authentication"),
+    ("logout", "Explain how to remove provider authentication"),
     ("new", "Start a new session"),
     ("compact", "Manually compact the session context"),
     ("resume", "Resume another session"),
@@ -73,7 +73,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "delete",
         "Delete (archive) the current chat after a y/N confirmation",
     ),
-    ("appearance", "Change transcript display preferences"),
+    (
+        "appearance",
+        "Change the theme and transcript display preferences",
+    ),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "List, message and control coordinated agents"),
     (
@@ -83,6 +86,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     (
         "reconcile",
         "[tool-id] succeeded|failed — Record what a tool call with an unknown outcome did",
+    ),
+    (
+        "probe",
+        "Measure how much context and how many instances fit",
     ),
     (
         "effort",
@@ -971,7 +978,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/34)",
+                "  (1/35)",
             ]
         );
         // Up wraps to the last entry, the built-in MCP extension's command.
