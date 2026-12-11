@@ -31,7 +31,8 @@ python3 scripts/check-reference-name.py
 
 The last command keeps the reference agent's name out of the tree. It splits
 every tracked text file, and every tracked path, into words, camelCase parts
-included, and fails on the name in any case. The only exceptions are exact
+included, and fails on the name in any case, alone or with an `s` for its
+plural or possessive. The only exceptions are exact
 literals, listed per file with their reasons in the script, that Quip must
 read or write unchanged: the directories, variables and launch agent label of
 older installations, and the persisted or wire names that existing journals,

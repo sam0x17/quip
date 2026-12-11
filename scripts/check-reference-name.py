@@ -2,9 +2,10 @@
 """Fail when a tracked text file names the reference agent outside the allowlist.
 
 Every file `git ls-files` lists is read, except binary ones. Each run of letters and
-digits is split at camelCase boundaries, and a word that equals the reference agent's
-two-letter name, ignoring case, is reported as `path:line` unless it lies inside a
-literal that the allowlist names for that exact file. An allowlisted literal that no
+digits is split at camelCase boundaries, keeping a plural such as `IDs` or `APIs` whole,
+and a word that equals the reference agent's two-letter name, or that name with an `s`
+for its plural or possessive, ignoring case, is reported as `path:line` unless it lies
+inside a literal that the allowlist names for that exact file. An allowlisted literal that no
 longer covers any occurrence is reported too, so the allowlist cannot outlive its need.
 """
 
@@ -18,7 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "p" + "i"
 
 ALNUM = re.compile(r"[A-Za-z0-9]+")
-WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+# An all-capitals word followed by a lone `s`, such as `PIDs`, is one plural word, so
+# its capitals are not split from it as a word of their own.
+WORDS = re.compile(r"[A-Z]{2,}s(?![a-z])|[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 
 
 def _(*parts):
@@ -88,7 +91,7 @@ ALLOWED = {
 def hits(line):
     for run in ALNUM.finditer(line):
         for word in WORDS.finditer(run.group()):
-            if word.group().lower() == NAME:
+            if word.group().lower() in (NAME, NAME + "s"):
                 yield run.start() + word.start()
 
 
