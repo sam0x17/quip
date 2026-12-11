@@ -62,8 +62,8 @@ pub struct SelectedSession {
 /// client shows it with the error.
 ///
 /// `first` marks the chat the process opened first, which alone gets the
-/// flags' name, as in [`chat_setup::apply`]: a new chat in the command that
-/// creates it, an existing one by a rename. Print mode opens one chat, its
+/// flags' name: a new chat in the command that creates it, an existing one
+/// by the rename [`chat_setup::apply`] makes. Print mode opens one chat, its
 /// first; a client that later switches to another chat passes `false`, so
 /// the chat it switches to keeps its own name.
 ///

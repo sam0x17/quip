@@ -96,11 +96,11 @@ async fn apply(
     client: &mut Client,
     session_id: SessionId,
     setup: &PreparedSetup,
-    first: bool,
+    apply_name: bool,
     origin: ChatOrigin,
 ) -> Result<Vec<Diagnostic>, RuntimeError> {
     let mut warnings = Vec::new();
-    chat_setup::apply(client, session_id, setup, first, origin, &mut warnings).await?;
+    chat_setup::apply(client, session_id, setup, apply_name, origin, &mut warnings).await?;
     Ok(warnings)
 }
 

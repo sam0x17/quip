@@ -332,9 +332,12 @@ pub fn resolve(setup: &ChatSetup, catalog: &ChatModelCatalog) -> (PreparedSetup,
     )
 }
 
-/// Applies a prepared setup to one chat. `first` marks the chat the process
-/// opened first, which alone gets the name. Each write is retried once when
-/// another client changed the chat in between.
+/// Applies a prepared setup to one chat. `apply_name` gives the chat the
+/// setup's name. Only the chat the process opened first gets it, and only
+/// when that chat already existed: one the process created got the name in
+/// the command that created it, and naming it again could undo a rename
+/// another client made since. Each write is retried once when another
+/// client changed the chat in between.
 ///
 /// The warnings to show go to `warnings` as each step makes them, so a
 /// later step that fails, or a caller's timeout that drops this future,
@@ -350,12 +353,12 @@ pub async fn apply(
     client: &mut Client,
     session_id: SessionId,
     setup: &PreparedSetup,
-    first: bool,
+    apply_name: bool,
     origin: ChatOrigin,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<()> {
     apply_tool_flags(client, session_id, setup, origin, warnings).await?;
-    apply_model_and_name(client, session_id, setup, first).await
+    apply_model_and_name(client, session_id, setup, apply_name).await
 }
 
 /// The first step of [`apply`]: an existing chat gets the setup's tool
@@ -378,18 +381,18 @@ pub async fn apply_tool_flags(
 }
 
 /// The steps of [`apply`] after the tool selection: the model, level and
-/// scope as one revision, then the name, for the chat the process opened
-/// first.
+/// scope as one revision, then, when `apply_name` is set, the name, as
+/// [`apply`] describes.
 pub async fn apply_model_and_name(
     client: &mut Client,
     session_id: SessionId,
     setup: &PreparedSetup,
-    first: bool,
+    apply_name: bool,
 ) -> Result<()> {
     if setup.models != ModelChoice::default() {
         apply_models(client, session_id, &setup.models).await?;
     }
-    if first && let Some(name) = &setup.name {
+    if apply_name && let Some(name) = &setup.name {
         rename(client, session_id, name).await?;
     }
     Ok(())
