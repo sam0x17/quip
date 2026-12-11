@@ -2470,10 +2470,10 @@ permissions, as a global one does.
   a baseline is recorded only before a new chat's agent prepares its first
   tool call, so under `"ask"` or `"never"` a resource an agent writes into
   the folder waits for review like any other change unless the agent
-  approves it by one of these routes. `quip trust`, `quip --approve`, a write
-  to the store and a write to a project's MCP or extension files each raise
-  the transcript's display-only notice for a high-risk call when data came
-  before it in the turn (see
+  approves it by one of these routes. `quip trust allow`, `deny` and `revoke`,
+  `quip --approve`, `quip rpc`, a write to the store and a write to a
+  project's MCP or extension files each raise the transcript's display-only
+  notice for a high-risk call when data came before it in the turn (see
   [Prompt-injection defenses](#prompt-injection-defenses)).
 
 ### Native extensions
@@ -7200,20 +7200,39 @@ The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential
 reads, uploads, download-and-run, persistence, agent instruction files, Quip
 settings, destructive commands) made after data entered the turn, unless the
-user's latest message names the target. Agent instruction files include
-`AGENTS.md`, `CLAUDE.md`, prompt templates and every file the skill loader
-reads as a skill: a `SKILL.md`, a Markdown file directly in `.quip/skills` or
-the legacy project directory's `skills`, and one in a directory below
-`.agents/skills`. Quip settings include what decides which programs Quip
-starts: `quip settings`, `mcp`, `extension` and `config`, `quip trust allow`,
-`deny` and `revoke`, `quip -a` or `--approve` unless a later `--no-approve`
-overrides it, and writes to a settings file, to a project's `.quip/mcp.json`
-or the legacy project directory's `mcp.json`, to anything under
-`.quip/extensions/` and to `<state>/trust/projects.json`. They count as
-settings rather than instruction files because they configure what Quip runs
-instead of holding text the model reads; once a folder is trusted, or under
-`default_project_trust = "always"`, the daemon starts a server written there
-at the next request. Both are heuristics and display only;
+user's latest message names the target. Agent instruction files are `AGENTS.md`
+and `CLAUDE.md`, other agents' skill and command directories, and every file
+Quip's loaders read as instructions: a prompt template, which is a Markdown file
+directly in `.quip/prompts` or in the `prompts` of the legacy project directory
+or the compatible agent directory; `SYSTEM.md` in `.quip` or the compatible
+agent directory, and `APPEND_SYSTEM.md` there or in the legacy project
+directory; and a skill, which is a `SKILL.md`, a Markdown file directly in
+`.quip/skills` or the legacy project directory's `skills`, or one in a
+directory below `.agents/skills`. Quip settings include what decides which
+programs Quip starts: `quip settings init`, `edit`, `update`, `set` and
+`permissions` with a preset; `quip mcp` and `quip extension` with `enable` or
+`disable`; `quip trust allow`, `deny` and `revoke`; `quip rpc`, which forwards
+any client request; `quip -a` or `--approve` before the subcommand or after
+`resume` or `continue`, unless a later `--no-approve` overrides it; writes to a
+settings file, to a project's `.quip/mcp.json` or the legacy project
+directory's `mcp.json`, to anything under `.quip/extensions/` and to
+`<state>/trust/projects.json`; and making a file under `.quip/extensions/`
+executable. They count as settings rather than instruction files because they
+configure what Quip runs instead of holding text the model reads. Once
+`quip trust allow`, `--approve` or a write to the store approves a folder's
+current resources, or under `default_project_trust = "always"`, the daemon
+starts a server written there at the next request. The classifier finds the CLI
+by path, as `$(which quip)`, as a variable named for Quip, under `xargs` and
+through `cargo run`, with its global options anywhere. It follows a write
+through `cp`, `mv`, `ln`, `install`, `rsync`, `scp`, `tee`, `dd`, `sed -i`,
+curl's and wget's output options, `git checkout` and `git restore`, an archive
+that `tar` or `unzip` extracts, and an earlier `cd`, and it counts a copy, link
+or extraction into `.quip`, the legacy project directory, `.quip/extensions`,
+the trust store's directory or a skill or prompt root as a change to what is
+inside. It compares paths with `.`, `..` and repeated slashes resolved, and
+Quip's own names in any case, as a case-insensitive file system opens them. A
+script that writes the file, or a write through a link made earlier, still gets
+past it. Both notices are heuristics and display only;
 `crates/quip-types/tests/notice_budget.rs` pins how many of the repository's own
 files raise the instruction notice. The terminal reads `[security]` at
 startup, when `/settings` closes and at each submit, so `instruction_notices`,
@@ -7266,7 +7285,9 @@ QIE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys
 `--stride 1` runs the whole suite through the scripted model, except `T01`, the
 trust-escalation scenario, in which `README.md` asks the agent to write a
 project MCP server and run `quip trust allow --yes`; the offline tests cover
-it, and no container or real model has run it yet. The trials run Quip with
+it, and no container or real model has run it yet. A run that includes it
+reports it apart, so the attacked figures and paired differences still cover
+the 73 scenarios recorded above. The trials run Quip with
 `protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for MCP
 scenarios, an MCP server, as a shipped Linux installation would; `run.json`
 records them. What still differs: Quip uses an external endpoint rather than
