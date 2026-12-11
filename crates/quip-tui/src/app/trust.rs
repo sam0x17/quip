@@ -379,9 +379,11 @@ fn warning(view: &ProjectTrustView) -> Option<&'static str> {
 }
 
 impl App {
-    /// Whether a trust dialog is open, which takes every key.
+    /// Whether a trust dialog is on screen, which takes every key. The
+    /// picker draws over a dialog in a chat, and a dialog it hides takes no
+    /// keys.
     pub(super) fn trust_open(&self) -> bool {
-        self.trust.dialog.is_some()
+        self.trust.dialog.is_some() && (self.screen != Screen::Picker || self.trust_startup())
     }
 
     /// Whether the question is the whole screen: no chat is shown yet.

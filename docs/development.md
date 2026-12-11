@@ -1298,10 +1298,11 @@ shows the chat without asking.
 chat trusts it now, and any resources pending review, then the choices
 without the session-only ones, marking the saved one with `✓` and starting
 on it. Enter saves the choice, which the chat applies at once, and reports
-`Saved trust decision: trusted.` or `untrusted.`; Escape closes it. In a
-child agent's chat it says `Child agents use the root chat's project
-trust.`, and with a daemon without project trust `Project trust is
-unavailable from this daemon. Run quip restart after updating.`
+`Saved trust decision: trusted.` or `untrusted.`; Escape closes it, and so
+does deleting the chat in another client. In a child agent's chat it says
+`Child agents use the root chat's project trust.`, and with a daemon
+without project trust `Project trust is unavailable from this daemon. Run
+quip restart after updating.`
 
 When a chat is shown in a folder whose valid resources do not start, a
 warning line follows its messages, after a blank row when the chat has any:

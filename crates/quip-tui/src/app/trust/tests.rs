@@ -575,6 +575,68 @@ fn trust_says_why_it_has_no_dialog() {
     assert!(!app.trust_open());
 }
 
+#[test]
+fn trust_never_answers_behind_the_picker_after_its_chat_is_deleted_elsewhere() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let row = |session: &quip_types::Session| crate::network::PickerRow {
+        ephemeral: false,
+        shell: None,
+        session: session.clone(),
+        run: None,
+        goal: None,
+        first_prompt: None,
+        message_count: 1,
+        coordination: Default::default(),
+    };
+
+    // Another client deletes the chat while `/trust` is open: the picker
+    // takes the keys, and Enter attaches the chat it selects.
+    let mut app = attached();
+    // The picker lists the chats of the folder the client started in.
+    app.launch_cwd = "/project with spaces".into();
+    let session = app.session.clone().unwrap();
+    let other = attached().session.unwrap();
+    app.update(Update::TrustDialog {
+        view: Box::new(view(session.id)),
+        status: None,
+    });
+    assert!(app.trust_open());
+    let mut archived = session.clone();
+    archived.archived = true;
+    app.update(Update::Session(archived));
+    app.update(Update::Picker(vec![row(&other)]));
+    assert!(!app.trust_open());
+    assert_eq!(app.status, "This chat was deleted in another client.");
+    press(&mut app, KeyCode::Enter, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == other.id));
+    assert!(rx.try_recv().is_err());
+
+    // A dialog the picker draws over takes no keys and no paste.
+    let mut app = attached();
+    // The picker lists the chats of the folder the client started in.
+    app.launch_cwd = "/project with spaces".into();
+    let session = app.session.clone().unwrap();
+    app.update(Update::TrustDialog {
+        view: Box::new(view(session.id)),
+        status: None,
+    });
+    app.update(Update::Picker(vec![row(&other)]));
+    assert!(!app.trust_open());
+    assert!(
+        !text(&app.inline_document(80, 40))
+            .iter()
+            .any(|row| row.contains("Project trust"))
+    );
+    app.event(crossterm::event::Event::Paste("abc".into()), &tx);
+    assert_eq!(app.editor.text(), "abc");
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Backspace, &tx);
+    }
+    press(&mut app, KeyCode::Enter, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == other.id));
+    assert!(rx.try_recv().is_err());
+}
+
 /// The transcript's rows, after the startup header.
 fn transcript(app: &mut App) -> Vec<String> {
     let rows = text(&app.inline_document(100, 40));
