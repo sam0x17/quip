@@ -2155,7 +2155,8 @@ differ from the pinned value, because the file or those rules changed. The
 header read is bounded: at most 64 MiB, 65,536 tensors and 4,096 metadata
 entries ([capacity planning](linux-feasibility.md#capacity-planning)).
 
-After the local engine steps, setup lists the external models it found, as
+After the local engine steps and before the hardware measurement, setup
+lists the external models it found, as
 a chat started in the current directory would find them under `auto`: for
 example "Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings
 env) via llm-gateway.example.com" or "Codex: can't be used (codex.chatgpt)",
@@ -5076,7 +5077,8 @@ new capacity measurement, either one for an automatic limit that was never
 measured, or nothing when it is the model's own limit. A managed engine applies
 a new measurement when it next starts, such as after `quip engine restart`. A
 settings change, or an external endpoint's measurement, applies when the
-daemon restarts. With the slider focused, the hint reads `←/→ ceiling · Home
+daemon restarts. For a local model, with the slider focused, the hint reads
+`←/→ ceiling · Home
 automatic · p re-probe hardware`, and `p` opens the plan `/probe` shows
 over the panel: Enter starts the probe, and Esc returns to the panel as it
 was. While a probe runs `p` does nothing, and with a search typed it types. An
@@ -5084,7 +5086,8 @@ unmeasured backend ceiling is marked `(not measured)` after the slider, and a
 stale one `(stale: host changed)` with the facts that changed. While a probe
 runs, the row reads `probing…` and cannot change; once the probe applies, the
 panel reads the new limits. The panel also shows the memory mode, such as
-`Model memory: Resident. Change it in /settings.`
+`Model memory: Resident. Change it in /settings.` An external model has no
+probe control.
 
 `/probe` measures this host through the daemon, as `quip probe` does. It opens
 a dialog built from the settings components: what the probe measures and how
