@@ -250,6 +250,10 @@ pub struct EligibilityOptions {
 }
 
 /// Which of the eligible GPUs managed llama.cpp may use.
+///
+/// The `[capacity] gpus` setting reads into this type, from `"all"` or a
+/// list of UUIDs. It has no serde or validation yet: the setting adds them
+/// to this type, wherever it then lives, rather than defining a second one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GpuChoice {
     /// Every eligible GPU, including one added later.
@@ -329,6 +333,10 @@ pub enum Exclusion {
 impl Exclusion {
     /// Such as `compute 6.1, needs 8.9` or `it is not chosen in
     /// capacity.gpus`.
+    ///
+    /// The second names the setting alone because no `/settings` page lists
+    /// GPUs yet. The page that adds them changes it to `it is unchecked in
+    /// /settings → GPUs (capacity.gpus)`.
     pub fn text(&self) -> &str {
         match self {
             Self::Ineligible(reason) => reason,
