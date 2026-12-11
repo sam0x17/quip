@@ -124,10 +124,11 @@ pub(crate) async fn stage_settings_model(
         ));
     }
     download(
+        &Route::Public,
         model,
         &manifest,
         &destination,
-        settings.pirate_face_fallback,
+        settings,
         cancellation,
         progress.clone(),
     )
@@ -157,11 +158,14 @@ async fn verify(
     result.map_err(|error| error.to_string())
 }
 
+/// Download `model` into `destination` through `route` as `settings` allow,
+/// with the five-second countdown after the privacy notice.
 async fn download(
+    route: &Route,
     model: &CatalogEntry,
     manifest: &ArtifactManifest,
     destination: &Path,
-    fallback: bool,
+    settings: &Settings,
     cancellation: &DownloadCancellation,
     progress: impl Fn(Stage) + Clone + Send + Sync + 'static,
 ) -> Result<(), String> {
@@ -185,14 +189,8 @@ async fn download(
         }
     }
 
-    let fetch = ModelFetch {
-        manifest,
-        source: &model.mac_artifact,
-        destination,
-        label: model.name,
-        fallback,
-    };
-    fetch_staged(&Route::Public, fetch, COUNTDOWN, cancellation, progress).await
+    let fetch = ModelFetch::for_settings(settings, model, manifest, destination);
+    fetch_staged(route, fetch, COUNTDOWN, cancellation, progress).await
 }
 
 /// Fetch a model for `/settings`: Pirate Face's messages become notices
@@ -361,7 +359,7 @@ mod tests {
     use std::{
         os::unix::fs::symlink,
         sync::{Arc, Mutex},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     fn managed_settings() -> Settings {
@@ -549,23 +547,26 @@ mod tests {
         seeder.stop().await;
     }
 
+    /// Staging follows the saved settings: with `pirate_face_fallback =
+    /// false`, Hugging Face's 403 ends the save and Pirate Face is never
+    /// asked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn staging_with_the_fallback_off_reports_the_hugging_face_error() {
+    async fn staging_with_the_setting_off_reports_the_hugging_face_error() {
         let model = Model::served_with(403).await;
-        let site = model.listed().await;
+        let entry = catalog_entry("qwen4-standard").unwrap();
+        let site = model.listed_as(entry.mac_artifact.repository).await;
         let mirror = LoopbackMirror::new(&site, &[], LONG);
         let destination = private_directory();
-        let fetch = ModelFetch {
-            manifest: &model.manifest,
-            source: &SOURCE,
-            destination: destination.path(),
-            label: LABEL,
-            fallback: false,
+        let settings = Settings {
+            pirate_face_fallback: false,
+            ..managed_settings()
         };
-        let error = fetch_staged(
+        let error = download(
             &Route::Loopback(mirror.clone()),
-            fetch,
-            QUICK,
+            entry,
+            &model.manifest,
+            destination.path(),
+            &settings,
             &DownloadCancellation::new(),
             |stage| {
                 assert!(
@@ -577,9 +578,88 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("HTTP 403"), "{error}");
-        assert!(error.ends_with("Pirate Face fallback is off (pirate_face_fallback = false)."));
+        assert!(
+            error.ends_with("Pirate Face fallback is off (pirate_face_fallback = false)."),
+            "{error}"
+        );
         assert!(site.requests().is_empty());
         assert_eq!(mirror.sessions(), 0);
+        assert!(!model.installed(destination.path()));
+    }
+
+    /// With the default settings, staging falls back to the model's own
+    /// repository and counts down five seconds, one a second, in the detail
+    /// line; cancelling the save at the last count joins no swarm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn staging_with_the_default_settings_counts_down_five_seconds() {
+        let model = Model::served_with(403).await;
+        let entry = catalog_entry("qwen4-standard").unwrap();
+        let site = model.listed_as(entry.mac_artifact.repository).await;
+        let mirror = LoopbackMirror::new(&site, &[], LONG);
+        let destination = private_directory();
+        let token = DownloadCancellation::new();
+        let cancel = token.clone();
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&stages);
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let timed = Arc::clone(&counts);
+        let error = download(
+            &Route::Loopback(mirror.clone()),
+            entry,
+            &model.manifest,
+            destination.path(),
+            &managed_settings(),
+            &token,
+            move |stage| {
+                if let Stage::Detail(text) = &stage {
+                    timed.lock().unwrap().push(Instant::now());
+                    if *text == countdown_line(1) {
+                        cancel.cancel();
+                    }
+                }
+                seen.lock().unwrap().push(stage);
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, DownloadError::Cancelled.to_string());
+        assert_eq!(mirror.sessions(), 0);
+        assert!(!model.installed(destination.path()));
+
+        let stages = staged(&stages);
+        let details: Vec<&String> = stages
+            .iter()
+            .filter(|stage| stage.starts_with("detail "))
+            .collect();
+        let expected: Vec<String> = (1..=5)
+            .rev()
+            .map(|left| format!("detail {}", countdown_line(left)))
+            .collect();
+        assert_eq!(details, expected.iter().collect::<Vec<_>>(), "{stages:#?}");
+        let counts = counts.lock().unwrap();
+        let elapsed = counts[4].duration_since(counts[0]);
+        assert!(elapsed >= Duration::from_millis(3_900), "{elapsed:?}");
+        // The notice named the model and came before the countdown.
+        let notice = stages
+            .iter()
+            .position(|stage| {
+                stage.starts_with(&format!(
+                    "notice Hugging Face refused access to this model (HTTP 403), so Quip is downloading {} (",
+                    entry.name
+                ))
+            })
+            .unwrap_or_else(|| panic!("no privacy notice in {stages:#?}"));
+        assert!(
+            notice
+                < stages
+                    .iter()
+                    .position(|stage| stage.starts_with("detail "))
+                    .unwrap()
+        );
+        assert_eq!(
+            site.listing_requests(),
+            vec![(entry.mac_artifact.repository.to_owned(), None)]
+        );
     }
 
     #[test]

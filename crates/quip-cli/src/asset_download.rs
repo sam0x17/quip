@@ -1,6 +1,7 @@
+use crate::model_cli::{model_name, platform_source};
 use indicatif::{DecimalBytes, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use quip_models::{
-    catalog::PinnedArtifact,
+    catalog::{CatalogEntry, PinnedArtifact},
     download::{
         ArtifactManifest, DownloadCancellation, DownloadError, DownloadOptions, DownloadProgress,
         Downloader, SwarmPhase, SwarmProgress,
@@ -10,6 +11,7 @@ use quip_models::{
         SwarmNotice,
     },
 };
+use quip_runtime::settings::Settings;
 use std::{
     fs::{self, DirBuilder, File},
     io::{self, IsTerminal},
@@ -64,9 +66,31 @@ pub(crate) struct ModelFetch<'a> {
     pub fallback: bool,
 }
 
+impl<'a> ModelFetch<'a> {
+    /// The fetch of `model` into `destination` that `settings` allow: from
+    /// the model's pin on this platform, continuing from Pirate Face only
+    /// when `pirate_face_fallback` is on. `quip model download`, `quip setup`
+    /// and `/settings` staging all build their fetch here, from the settings
+    /// they loaded when the download starts.
+    pub(crate) fn for_settings(
+        settings: &Settings,
+        model: &'a CatalogEntry,
+        manifest: &'a ArtifactManifest,
+        destination: &'a Path,
+    ) -> Self {
+        Self {
+            manifest,
+            source: platform_source(model),
+            destination,
+            label: model_name(model),
+            fallback: settings.pirate_face_fallback,
+        }
+    }
+}
+
 /// How long the CLI waits after the privacy notice on a terminal, so the user
 /// can press Ctrl-C before Quip joins the swarm.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Countdown {
     pub seconds: u64,
     pub tick: Duration,
@@ -76,6 +100,12 @@ pub(crate) const COUNTDOWN: Countdown = Countdown {
     seconds: 5,
     tick: Duration::from_secs(1),
 };
+
+/// The countdown after the privacy notice when stderr is a terminal, and
+/// none without one, where nobody may be there to press Ctrl-C.
+pub(crate) fn countdown_for(terminal: bool) -> Option<Countdown> {
+    terminal.then_some(COUNTDOWN)
+}
 
 /// The countdown line shown after the notice, `left` seconds before the
 /// swarm phase starts.
@@ -95,7 +125,7 @@ pub(crate) async fn run_model_fetch(
     token: &DownloadCancellation,
 ) -> Result<FetchSummary, FetchError> {
     let display = ProgressDisplay::new("Download", fetch.manifest.total_bytes());
-    let countdown = io::stderr().is_terminal().then_some(COUNTDOWN);
+    let countdown = countdown_for(io::stderr().is_terminal());
     fetch_through(&Route::Public, fetch, display, countdown, token).await
 }
 

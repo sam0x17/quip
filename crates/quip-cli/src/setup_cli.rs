@@ -2,8 +2,7 @@ use crate::{
     asset_download::{self, ModelFetch, ProgressDisplay},
     migration_cli::SourceArgs,
     model_cli::{
-        check_model_destination, model_name, platform_manifest, platform_source, platform_weights,
-        verify_model,
+        check_model_destination, model_name, platform_manifest, platform_weights, verify_model,
     },
 };
 use clap::{
@@ -595,13 +594,7 @@ async fn prepare_model(
             )
             .into());
         }
-        let fetch = ModelFetch {
-            manifest: &manifest,
-            source: platform_source(model),
-            destination: &destination,
-            label: model_name(model),
-            fallback: settings.pirate_face_fallback,
-        };
+        let fetch = ModelFetch::for_settings(settings, model, &manifest, &destination);
         asset_download::run_model_fetch(fetch, token).await?;
     }
     verify_model(config, model, &destination, manifest.total_bytes(), token).await?;

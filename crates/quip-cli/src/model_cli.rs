@@ -84,18 +84,11 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    let destination = destination(&store, &config, model, args.destination.as_deref())?;
+    let (destination, settings) = destination(&store, &config, model, args.destination.as_deref())?;
     if platform_weights::verified_model_path(&config, model.id, &destination).is_err() {
-        let fallback = stored_fallback(&store)?;
+        let fetch = ModelFetch::for_settings(&settings, model, &manifest, &destination);
         let token = DownloadCancellation::new();
         let operation = async {
-            let fetch = ModelFetch {
-                manifest: &manifest,
-                source: platform_source(model),
-                destination: &destination,
-                label: model_name(model),
-                fallback,
-            };
             asset_download::run_model_fetch(fetch, &token).await?;
             verify_model(&config, model, &destination, manifest.total_bytes(), &token).await
         };
@@ -116,22 +109,16 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     Ok(())
 }
 
-/// `pirate_face_fallback` as the settings file says when the download
-/// starts, and its default without a settings file.
-fn stored_fallback(store: &SettingsStore) -> Result<bool> {
-    match store.load() {
-        Ok(snapshot) => Ok(snapshot.settings.pirate_face_fallback),
-        Err(SettingsError::Missing) => Ok(Settings::default().pirate_face_fallback),
-        Err(error) => Err(error.into()),
-    }
-}
-
+/// The directory `model` downloads into, and the settings it was chosen
+/// under: the settings file as it is when the download starts, with any
+/// override saved into it, or the defaults without one. The download follows
+/// these settings, `pirate_face_fallback` included.
 fn destination(
     store: &SettingsStore,
     config: &Path,
     model: &CatalogEntry,
     override_path: Option<&Path>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Settings)> {
     let override_path = override_path.map(absolute).transpose()?;
     // An unrelated settings edit may win the first write. Re-read its fields
     // and validate the destination against the new snapshot before saving.
@@ -158,7 +145,7 @@ fn destination(
         if override_path.is_none()
             || settings.model_storage.locations.get(model.id) == Some(&selected)
         {
-            return Ok(selected);
+            return Ok((selected, settings));
         }
         settings
             .model_storage
@@ -169,7 +156,7 @@ fn destination(
             None => store.initialize(settings),
         };
         match result {
-            Ok(_) => return Ok(selected),
+            Ok(saved) => return Ok((selected, saved.settings)),
             Err(SettingsError::AlreadyExists | SettingsError::Conflict) => continue,
             Err(error) => return Err(error.into()),
         }
@@ -297,14 +284,29 @@ mod tests {
         );
     }
 
+    /// `run` builds its fetch from the settings `destination` returns, so a
+    /// stored `pirate_face_fallback = false` keeps the download off the swarm.
     #[test]
-    fn downloads_read_the_fallback_setting_from_the_settings_file() {
+    fn downloads_follow_the_fallback_setting_in_the_settings_file() {
         let root = tempfile::tempdir().unwrap();
-        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let config = home.join(".quip");
+        let store = SettingsStore::open(&config).unwrap();
+        let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        let manifest = platform_manifest(model).unwrap();
+        let fallback = |override_path: Option<&Path>| {
+            let (destination, settings) =
+                destination(&store, &config, model, override_path).unwrap();
+            let fetch = ModelFetch::for_settings(&settings, model, &manifest, &destination);
+            // Each platform falls back to the repository it downloads from.
+            assert_eq!(*fetch.source, *platform_source(model));
+            fetch.fallback
+        };
         // No settings file yet: the default, on.
-        assert!(stored_fallback(&store).unwrap());
+        assert!(fallback(None));
+        assert!(!config.join("settings.toml").exists());
         let initial = store.initialize(Settings::default()).unwrap();
-        assert!(stored_fallback(&store).unwrap());
+        assert!(fallback(None));
         let document = initial.toml.replace(
             "revision = 0\n",
             "revision = 0\npirate_face_fallback = false\n",
@@ -314,14 +316,22 @@ mod tests {
             "{document}"
         );
         store.update_document(&initial.stamp, &document).unwrap();
-        assert!(!stored_fallback(&store).unwrap());
-        // Each platform falls back to the repository it downloads from.
-        let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
-        let source = platform_source(model);
+        assert!(!fallback(None));
+        // A destination saved with the download keeps the setting off.
+        assert!(!fallback(Some(&home.join("elsewhere"))));
+        let saved = store.load().unwrap().settings;
+        assert!(!saved.pirate_face_fallback);
+        assert_eq!(
+            saved.model_storage.locations.get(model.id),
+            Some(&home.join("elsewhere"))
+        );
         if cfg!(target_os = "linux") {
-            assert_eq!(*source, model.linux_candidate.model_artifact);
+            assert_eq!(
+                *platform_source(model),
+                model.linux_candidate.model_artifact
+            );
         } else {
-            assert_eq!(*source, model.mac_artifact);
+            assert_eq!(*platform_source(model), model.mac_artifact);
         }
     }
 
@@ -333,7 +343,10 @@ mod tests {
         let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
         let _lock = store.lock_model_download(model.id).unwrap();
         let expected = config.join("models").join(model.id);
-        assert_eq!(destination(&store, &config, model, None).unwrap(), expected);
+        assert_eq!(
+            destination(&store, &config, model, None).unwrap().0,
+            expected
+        );
         assert!(expected.is_dir());
         assert!(!config.join("settings.toml").exists());
     }
@@ -359,16 +372,18 @@ mod tests {
         let default = catalog_entry(DEFAULT_MODEL_ID).unwrap();
 
         assert_eq!(
-            destination(&store, &config, standard, Some(&override_path)).unwrap(),
+            destination(&store, &config, standard, Some(&override_path))
+                .unwrap()
+                .0,
             override_path,
         );
         let saved = SettingsStore::open(&config).unwrap();
         assert_eq!(
-            destination(&saved, &config, standard, None).unwrap(),
+            destination(&saved, &config, standard, None).unwrap().0,
             override_path
         );
         assert_eq!(
-            destination(&saved, &config, default, None).unwrap(),
+            destination(&saved, &config, default, None).unwrap().0,
             shared.join(default.id)
         );
         assert_eq!(

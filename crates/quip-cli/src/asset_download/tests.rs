@@ -137,6 +137,43 @@ fn opens_the_same_private_destination_without_discarding_existing_files() {
     assert_eq!(std::fs::read(&existing).unwrap(), b"cached data");
 }
 
+/// Every model download builds its fetch with `for_settings`, so the stored
+/// `pirate_face_fallback` decides whether it may reach the swarm.
+#[test]
+fn a_model_fetch_falls_back_only_when_the_settings_allow_it() {
+    let model = quip_models::catalog::catalog_entry("qwen4-standard").unwrap();
+    let manifest = crate::model_cli::platform_manifest(model).unwrap();
+    let destination = Path::new("/nonexistent/quip-model");
+    for fallback in [true, false] {
+        let settings = Settings {
+            pirate_face_fallback: fallback,
+            ..Settings::default()
+        };
+        let fetch = ModelFetch::for_settings(&settings, model, &manifest, destination);
+        assert_eq!(fetch.fallback, fallback);
+        assert_eq!(*fetch.source, *platform_source(model));
+        assert_eq!(fetch.label, model_name(model));
+        assert_eq!(fetch.destination, destination);
+        assert!(std::ptr::eq(fetch.manifest, &manifest));
+    }
+    let default = ModelFetch::for_settings(&Settings::default(), model, &manifest, destination);
+    assert!(default.fallback);
+}
+
+/// A terminal gets the five-second countdown, one second at a time; a run
+/// without one goes on at once.
+#[test]
+fn only_a_terminal_counts_down_before_the_swarm() {
+    assert_eq!(
+        countdown_for(true),
+        Some(Countdown {
+            seconds: 5,
+            tick: Duration::from_secs(1),
+        })
+    );
+    assert_eq!(countdown_for(false), None);
+}
+
 // --- Model downloads through the fallback ------------------------------------
 
 pub(crate) const REPOSITORY: &str = "org/model";
@@ -216,10 +253,15 @@ impl Model {
 
     /// A site that lists this model's torrent for the catalog repository.
     pub(crate) async fn listed(&self) -> SiteFixture {
+        self.listed_as(REPOSITORY).await
+    }
+
+    /// A site that lists this model's torrent for `repository`.
+    pub(crate) async fn listed_as(&self, repository: &str) -> SiteFixture {
         let mut site = Site::default();
         let infohash = site.serve(&self.torrent);
         let listing = ListingJson::new(
-            REPOSITORY,
+            repository,
             vec![
                 (
                     "model-00001-of-00001.safetensors",
@@ -229,7 +271,7 @@ impl Model {
             ],
             Some(&infohash),
         );
-        site.listing(REPOSITORY, None, vec![listing.answer()]);
+        site.listing(repository, None, vec![listing.answer()]);
         SiteFixture::start(site).await
     }
 
