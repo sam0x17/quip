@@ -18,10 +18,10 @@ pub const AFTER_HELP: &str = "\
 Without options, prints the chat's selection as JSON: its own flags with the \
 revision a change expects, and the flags each ancestor saved, parent first, \
 which cap the chat as well. Any tool option replaces the whole selection, so \
-an option left out is cleared; --reset clears it all. The chat and its \
-sub-agents follow a change from their next tool call or model request, in a \
-running turn too, without a restart. A selection never widens the [tools] \
-settings or the agent permissions.
+an option left out is cleared; --reset clears it all, also a selection this \
+build cannot read. The chat and its sub-agents follow a change from their next \
+tool call or model request, in a running turn too, without a restart. A \
+selection never widens the [tools] settings or the agent permissions.
 
 --tools takes names, or * patterns, of the only tools to enable, or else only \
 +name and -name entries, which add a built-in tool to the default ones or \
@@ -152,29 +152,100 @@ pub async fn run(paths: &RuntimePaths, args: ToolsArgs) -> Result<()> {
     };
     let mut retried = false;
     loop {
-        let expected_revision = state.map_err(refusal)?.record.revision;
+        // A selection the daemon cannot decode, the chat's own or an
+        // ancestor's, fails the read. Default flags clear the chat's own
+        // whatever its revision, so a reset then sends a revision no record
+        // holds: a conflict means the chat's own selection is readable, and
+        // an ancestor's is the one to clear.
+        let (expected_revision, unreadable) = match state {
+            Ok(state) => (state.record.revision, None),
+            Err(error) if error.code == ErrorCode::Internal && flags.is_default() => {
+                (Revision::MAX, Some(error))
+            }
+            Err(error) => return Err(refusal(error)),
+        };
         let request = CommandRequest::new(Command::SetChatTools {
             session_id: args.id,
             expected_revision,
             flags: flags.clone(),
         });
-        match client
-            .request(ClientAction::Execute(Box::new(request)))
-            .await
-        {
-            Ok(result) => {
+        match (
+            client
+                .request(ClientAction::Execute(Box::new(request)))
+                .await,
+            unreadable,
+        ) {
+            (Ok(result), _) => {
                 println!("{}", serde_json::to_string_pretty(&result)?);
                 return Ok(());
             }
             // Another client changed the selection after the read. The whole
             // selection is replaced, so it is read again and replaced once more.
-            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Conflict && !retried => {
+            (Err(RuntimeError::Remote(error)), _)
+                if error.code == ErrorCode::Conflict && !retried =>
+            {
                 retried = true;
             }
-            Err(RuntimeError::Remote(error)) => return Err(refusal(error)),
-            Err(error) => return Err(error.into()),
+            (Err(RuntimeError::Remote(error)), Some(unreadable))
+                if error.code == ErrorCode::Conflict =>
+            {
+                return Err(ancestor_refusal(&mut client, args.id, unreadable).await);
+            }
+            (Err(RuntimeError::Remote(error)), _) => return Err(refusal(error)),
+            (Err(error), _) => return Err(error.into()),
         }
         state = read(&mut client, args.id).await?;
+    }
+}
+
+/// The refusal of a reset whose chat's own selection is readable but an
+/// ancestor's is not, naming that ancestor when it can be found.
+async fn ancestor_refusal(
+    client: &mut Client,
+    id: SessionId,
+    unreadable: ProtocolError,
+) -> Box<dyn Error> {
+    match unreadable_ancestor(client, id).await {
+        Ok(Some(ancestor)) => CliExit::new(
+            ExitCode::Error,
+            format!(
+                "the tool selection of chat {ancestor}, above this one, cannot be read: {}. \
+                 Clear it with quip session tools {ancestor} --reset.",
+                unreadable.message
+            ),
+        )
+        .into(),
+        Ok(None) | Err(_) => refusal(unreadable),
+    }
+}
+
+/// The highest ancestor whose selection cannot be read. A chat's read
+/// fails when any chat above it has an unreadable selection, so it is the
+/// last failing read on the way up.
+async fn unreadable_ancestor(client: &mut Client, id: SessionId) -> Result<Option<SessionId>> {
+    let mut found = None;
+    let mut next = parent(client, id).await?;
+    // A chat sits at most this many levels below its root.
+    for _ in 0..AgentSettings::MAX_DEPTH {
+        let Some(ancestor) = next else { break };
+        match read(client, ancestor).await? {
+            Err(error) if error.code == ErrorCode::Internal => found = Some(ancestor),
+            _ => break,
+        }
+        next = parent(client, ancestor).await?;
+    }
+    Ok(found)
+}
+
+async fn parent(client: &mut Client, id: SessionId) -> Result<Option<SessionId>> {
+    match client
+        .request(ClientAction::GetSession { session_id: id })
+        .await
+    {
+        Ok(ServerResult::Session(session)) if session.id == id => Ok(session.parent_id),
+        Ok(_) => Err("daemon returned the wrong session".into()),
+        Err(RuntimeError::Remote(error)) => Err(refusal(error)),
+        Err(error) => Err(error.into()),
     }
 }
 

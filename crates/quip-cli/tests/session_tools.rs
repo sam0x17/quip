@@ -287,6 +287,68 @@ fn a_chats_tool_selection_is_shown_replaced_and_reset() {
     assert_eq!(fixture.show(root.id).record, saved);
 }
 
+/// A selection this build cannot decode, as a later build or a hand edit
+/// can leave, fails every read of its chat and of the chats below it.
+/// `--reset` clears it whatever its revision; on a chat below it, whose own
+/// selection is readable, it names the chat to clear.
+#[test]
+fn reset_clears_a_selection_this_build_cannot_read() {
+    let fixture = Fixture::new();
+    let _daemon = fixture.daemon();
+    let root = fixture.create(None);
+    let child = fixture.create(Some(root.id));
+    fixture.set(root.id, &["--tools", "read"]);
+    let child_record = fixture.set(child.id, &["--tools", "grep"]);
+    rusqlite::Connection::open(fixture.path("state").join("journal.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE chat_tool_flags SET record = ?2 WHERE session_id = ?1",
+            [
+                root.id.to_string(),
+                r#"{"revision":7,"flags":{"tools":["read"],"allow_net":true}}"#.into(),
+            ],
+        )
+        .unwrap();
+    let problem = "serialization error: unknown field `allow_net`, expected one of `tools`, \
+                   `no_tools`, `exclude`, `no_mcp` at line 1 column 51";
+    for (id, options) in [
+        (root.id, &[][..]),
+        (child.id, &[]),
+        (root.id, &["--tools", "bash"]),
+    ] {
+        refused(
+            &fixture.tools(id, options),
+            1,
+            &format!("quip: {problem}\n"),
+        );
+    }
+    refused(
+        &fixture.tools(child.id, &["--reset"]),
+        1,
+        &format!(
+            "quip: the tool selection of chat {root}, above this one, cannot be read: {problem}. \
+             Clear it with quip session tools {root} --reset.\n",
+            root = root.id
+        ),
+    );
+
+    assert_eq!(
+        fixture.set(root.id, &["--reset"]),
+        ToolFlagRecord {
+            revision: 8,
+            flags: ToolFlags::default(),
+        }
+    );
+    assert_eq!(
+        fixture.show(child.id),
+        ChatToolsState {
+            session_id: child.id,
+            record: child_record,
+            ancestors: vec![None],
+        }
+    );
+}
+
 fn accept(listener: &UnixListener) -> BufReader<UnixStream> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
