@@ -729,3 +729,34 @@ fn print_mode_starts_project_resources_with_approve_and_says_why_it_does_not_wit
     assert_eq!(removed["removed"]["session_id"], approved);
     assert_eq!(grants().as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn an_unusable_store_stops_list_and_every_save_with_the_advice_to_move_it_aside() {
+    let fixture = Fixture::new();
+    write_project(&fixture.path("work"));
+    fixture.json(&["trust", "deny"]);
+    let store = fixture.path("state/trust/projects.json");
+    std::fs::write(&store, "not a store").unwrap();
+    let advice = format!(
+        "quip: trust store is invalid; move it aside: {}",
+        store.display()
+    );
+    for arguments in [
+        &["trust", "list"][..],
+        &["trust", "allow", "--yes"],
+        &["trust", "deny"],
+        &["trust", "revoke"],
+    ] {
+        let stderr = fixture.fails(arguments, 3);
+        assert!(stderr.starts_with(&advice), "{arguments:?}: {stderr}");
+    }
+    // Status still scans, and names the problem.
+    let status = fixture.json(&["trust", "status"]);
+    assert!(
+        status["store_problem"]
+            .as_str()
+            .unwrap()
+            .starts_with(&store.display().to_string()),
+        "{status}"
+    );
+}

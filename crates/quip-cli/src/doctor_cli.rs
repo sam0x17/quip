@@ -10,6 +10,7 @@ use quip_runtime::{
         SystemCommandRunner,
     },
     settings::AgentsRead,
+    trust::TrustStore,
 };
 use quip_types::{ClientAction, ErrorCode, LifecycleStatus, ServerResult};
 use serde::Serialize;
@@ -147,6 +148,7 @@ pub(crate) async fn run(
     );
     check_goals(&mut report, status.as_ref());
     environments::check(&mut report, paths).await;
+    check_trust(&mut report, paths);
 
     report.write(json, io::stdout().lock())?;
     if report
@@ -694,6 +696,37 @@ fn check_applied(
 /// Goals the running daemon paused when it started, because the settings it
 /// started from do not resume goals after a restart. The count stays for the
 /// daemon's life, so the hint covers only goals that are still paused.
+/// The saved project trust decisions: none, how many of each kind, or why
+/// the store cannot be used.
+fn check_trust(report: &mut Report, paths: &RuntimePaths) {
+    let snapshot = TrustStore::new(&paths.state).snapshot();
+    let file = &snapshot.file;
+    let (status, detail) = match &snapshot.problem {
+        Some(problem) => (Status::Failed, crate::trust_cli::invalid_store(problem)),
+        None if file.records.is_empty() && file.sessions.is_empty() => (
+            Status::Ok,
+            "No project trust decisions are saved.".to_owned(),
+        ),
+        None => {
+            let explicit = file
+                .records
+                .values()
+                .filter(|record| record.is_explicit())
+                .count();
+            (
+                Status::Ok,
+                format!(
+                    "Saved project trust decisions: {} for folders ({explicit} chosen, {} following a parent folder) and {} for single chats.",
+                    file.records.len(),
+                    file.records.len() - explicit,
+                    file.sessions.len(),
+                ),
+            )
+        }
+    };
+    report.record("project_trust", status, detail);
+}
+
 fn check_goals(report: &mut Report, daemon: Option<&LifecycleStatus>) {
     let Some(paused) = daemon
         .map(|daemon| daemon.goals_paused_at_startup)

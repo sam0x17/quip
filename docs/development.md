@@ -1228,6 +1228,10 @@ chat in the folder, they scan with the shell's environment and print, for each
 bare command, the file it resolved to and that a chat with a different `PATH`
 will show it as changed. A store that cannot be read makes `list` exit 3 with
 the advice to move it aside, and every save refuses with the same text.
+`quip doctor` reports the store as `project_trust`: that no decisions are
+saved, how many folder decisions (chosen, or following a parent folder) and
+chat decisions it holds, or, as a failed check, why it cannot be read and
+that it should be moved aside.
 `allow`, `deny` and `revoke` exit 3 where `QUIP_TOOL_PROCESS` is set, which
 nothing sets until tool processes are marked, and `quip rpc` there answers a
 trust choice with `InvalidRequest` without sending it to the daemon. An agent
