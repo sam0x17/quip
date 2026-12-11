@@ -512,9 +512,10 @@ command to switch to managed oMLX.
 
 When the draft has no changes, the row above **Close** reads **Apply saved
 settings / reload resources**. It applies the saved settings and then reloads
-as `/reload` does, with the panel's message above the reload's own line. A
-reload it cannot start, while a response streams or compaction runs, gets the
-same warning as `/reload`, below the panel's message.
+as `/reload` does. The panel's message shows above the reload's warnings and
+status, or above its error when the reload fails. A reload it cannot start,
+while a response streams or compaction runs, gets the same warning as
+`/reload`, below the panel's message.
 
 Until the setup transaction finishes, it keeps the settings documents from
 before and after the change in a private record, `service/setup.json` in the
