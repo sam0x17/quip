@@ -2816,10 +2816,19 @@ The hooks are `Client::exchange` and the server's connection loop for
 requests, `JournalHandle::call` and the connection's own journal calls for
 journal jobs, `quip_store::record_bytes_read`, a per-thread count of the
 stored record bytes that `check_record` validated, for record bytes, and
-`app::run`'s draws and `Worker::attach` in the terminal client. Without the
+`app::run`'s event sources and draws and `Worker::attach` in the terminal
+client. A request that the supervisor answers carries the connection's
+`perf_trace::daemon::Caller` in its `Control`, so the supervisor's journal
+jobs for it count as the request's. `app::run` notes each event with
+`Frames::receive` before it handles it, so a frame's latency includes the
+handling; the event that first made a frame due names it. Without the
 variable a hook costs a `OnceLock` load and a branch; the record-bytes count
 is always kept. Tracing changes no output: a `quip-tui` test draws the same
-frames traced and untraced and compares the buffers. The variable stays out
+frames traced and untraced and compares the buffers. A `quip-runtime` test
+runs a traced daemon with an executor in a child process, binds a chat of 40
+messages, reads its branch and asks for its chat models, and checks that
+each request counts the record bytes its jobs read and that no job was left
+untagged while a request waited. The variable stays out
 of environment snapshots, so tools, servers and extensions that a traced
 client's chat starts do not trace. The units run with the crates' tests:
 

@@ -8,9 +8,10 @@
 //! made a frame due, when none was before, names the frame, and its receipt
 //! starts the frame's latency; so the earliest such event since the last
 //! frame names it. A frame drawn only because work is under way, with no
-//! event behind it, is a `tick`. The run loop adds one line per event source
-//! and leaves its own lines as they were. Without a trace every method
-//! returns at once, and a frame draws exactly what it drew before.
+//! event behind it, is a `tick`. The run loop adds one line per event
+//! source, ahead of the code that handles it, and draws through
+//! [`Frames::draw`] and [`Frames::draw_inline`]. Without a trace every
+//! method returns at once, and a frame draws exactly what it drew before.
 
 use super::App;
 use crate::{TuiError, terminal::TerminalGuard, transcript::Transcript};

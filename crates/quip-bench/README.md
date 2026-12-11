@@ -492,12 +492,17 @@ harness notes on the shared monotonic clock when each step began.
 `trace_read::TraceFile::read` checks each file (a `start` record first, an
 `end` record with no drops last, every line parsed, a name that matches the
 process) and `TraceFile::leaks` that none holds a path, a fixture marker or
-the chat's ID. `idle_frames` and `attach_ipc` find the idle window's frames
-and the attach's requests, responses and daemon record bytes, and `excess`
-compares a fixture's actions with the first fixture's. The pass reports B2f
-(`frame.build[.<cause>]`), B4i (`ipc.*`, and the report's `ipc` section),
-`check.trace.idle_frames` and `check.trace`, and writes every frame with
-the step it fell in to `samples/trace.jsonl`. `--only trace` runs it alone.
+the chat's ID. `idle_frames` finds the idle window's frames, every one of
+them while the logo is out of view, and `attach_ipc` the attach's requests,
+responses and daemon record bytes and the journal jobs tagged `executor`
+that were queued and ran while the daemon handled one of its requests.
+`excess` compares a fixture's actions with the first fixture's. The pass
+reports B2f (`frame.build[.<cause>]`), B4i (`ipc.*`, and the report's `ipc`
+section), `check.trace.idle_frames` and `check.trace`, which also fails when
+`bind_session` or `read_branch` counted no record bytes, `read_branch`'s
+records are under half of its page, or a job went untagged, and writes every
+frame with the step it fell in to `samples/trace.jsonl`. `--only trace` runs
+it alone.
 
 `tests/quip_perf.rs` runs the `__pty-exec` self-test: `stty size` reads
 `40 120`, and the child leads its own session.

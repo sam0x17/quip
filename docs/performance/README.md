@@ -220,10 +220,11 @@ timeline:
   run time and record bytes, tagged with the request's action, or
   `executor` for work no request waits for);
 - the client's requests (`ipc`: round trip, request and response bytes);
-- the terminal client's frames (`frame`: cause, the time from the event
-  that made it due to the start of the frame, build and draw times, the
-  transcript's rows and re-renders, and whether the logo is visible), and
-  the `attach_done` mark when an attach has delivered its history.
+- the terminal client's frames (`frame`: cause, the time from the receipt
+  of the event that made it due, before the client handled it, to the start
+  of the frame, build and draw times, the transcript's rows and re-renders,
+  and whether the logo is visible), and the `attach_done` mark when an
+  attach has delivered its history.
 
 The action is the request's tag, so a new request needs no trace change.
 Records carry sizes, times, counts and those fixed names, never content,
@@ -248,15 +249,21 @@ streams text and tool calls. From the traces it reports:
   grew (`ipc.record_independence`, without `get_session_stats`, which reads
   the whole session by design). The report's IPC section lists every action
   of each fixture's window;
-- `check.trace.idle_frames`, frames other than the logo's in the idle window;
+- `check.trace.idle_frames`, every frame in the idle window: the fixtures'
+  windows are saturated, so the logo is out of view and its frames count
+  too;
 - `check.trace`, traces missing or incomplete (no `end` record, dropped
   records or lines that do not parse), traces that hold a path separator, a
-  fixture's content marker or the chat's ID, and steps that failed.
+  fixture's content marker or the chat's ID, steps that failed, and record
+  bytes that do not measure the attach's reads: none for `bind_session` or
+  `read_branch`, records under half of `read_branch`'s page, or a journal
+  job tagged `executor` that was queued and ran while the daemon handled a
+  request of the attach window.
 
-Work the executor sends to the journal on its own, including the answers to
-requests that the executor serves (`get_chat_models`,
-`list_extension_commands`, turn control), counts as `executor`, not as the
-request's.
+Journal work the supervisor does while it answers a request it serves
+(`get_chat_models`, `list_extension_commands`, turn control) counts as that
+request's. Work it does on its own, such as a turn's, counts as
+`executor`.
 
 **Qualification.** A run is qualified only when its host meets every
 precondition below. An unqualified run is still reported, with its reasons,
