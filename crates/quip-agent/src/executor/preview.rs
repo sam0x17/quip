@@ -370,4 +370,49 @@ mod tests {
             assert!(!encoded.contains("SIG-NEVER-PREVIEWED"));
         }
     }
+
+    #[test]
+    fn notices_are_kept_once_bounded_and_across_streams_and_publish_at_once() {
+        let recorder = Arc::new(Recorder::default());
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let mut progress = Progress::new(lease, Some(recorder.clone()));
+        progress.notices(["Quip is using the Codex pipe.", ""]);
+        let first = recorder.0.lock().unwrap().last().unwrap().notices.clone();
+        assert_eq!(first, ["Quip is using the Codex pipe."]);
+
+        progress.generation();
+        progress.event(&ModelEvent::Text("partial".into()));
+        // A stream's notice publishes at once, past the publish interval.
+        progress.event(&ModelEvent::Notice("Codex 0.176.0 is untested.".into()));
+        assert_eq!(
+            recorder.0.lock().unwrap().last().unwrap().notices,
+            [
+                "Quip is using the Codex pipe.",
+                "Codex 0.176.0 is untested."
+            ]
+        );
+        // A retried stream keeps them, and a repeat isn't added again.
+        progress.clear_stream();
+        progress.event(&ModelEvent::Notice("Codex 0.176.0 is untested.".into()));
+        let long = "é".repeat(PREVIEW_NOTICE_BYTES);
+        let many: Vec<String> = (0..MAX_PREVIEW_NOTICES).map(|n| format!("n{n}")).collect();
+        progress.notices(std::iter::once(long.as_str()).chain(many.iter().map(String::as_str)));
+        progress.flush();
+        let last = recorder.0.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last.text, "");
+        assert_eq!(last.notices.len(), MAX_PREVIEW_NOTICES);
+        assert_eq!(
+            last.notices[..2],
+            [
+                "Quip is using the Codex pipe.",
+                "Codex 0.176.0 is untested."
+            ]
+        );
+        assert_eq!(last.notices[2].len(), PREVIEW_NOTICE_BYTES);
+        assert!(last.notices[2].chars().all(|c| c == 'é'));
+        assert_eq!(last.notices[3..], many[..MAX_PREVIEW_NOTICES - 3]);
+    }
 }
