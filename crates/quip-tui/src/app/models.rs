@@ -3,8 +3,9 @@
 //!
 //! `/model` opens one panel for the model, its reasoning effort, and the
 //! chat's context ceiling. `/effort` opens the same panel on the effort row.
-//! `/thinking` opens the thinking selector, where Ctrl+S opens the default
-//! thinking level for new chats in `/settings` on the selected level.
+//! `/thinking` opens the thinking selector, where Ctrl+S sets the chat's
+//! level, as Enter does, and opens the default thinking level for new chats
+//! in `/settings` on that level.
 
 use super::{App, completion::match_score, input::dialog_key, keys, render::format_tokens};
 use crate::{editor::Editor, network::Action, transcript::safe_text};
@@ -43,6 +44,9 @@ pub(super) struct Controls {
     /// The pending thinking change came from a level `/settings` saved for
     /// the chat's model, which reports only a refusal.
     quiet: bool,
+    /// Why Ctrl+S in `/thinking` could not open `/settings`, which the
+    /// receipt of the chat change it sent reports beside the chat's level.
+    default_refused: Option<String>,
 }
 
 pub(super) enum Request {
@@ -92,8 +96,8 @@ enum Effect {
     Stay,
     Close,
     Change(ChatModelChange),
-    /// Ctrl+S in the thinking selector: the default level for new chats,
-    /// in `/settings`.
+    /// Ctrl+S in the thinking selector: the chat's level, and the default
+    /// level for new chats in `/settings`.
     OpenDefault(ReasoningLevel),
 }
 
@@ -341,6 +345,24 @@ impl App {
         self.models.saving
     }
 
+    /// Ctrl+S in the thinking selector: sets the chat's level at once, as
+    /// Enter does, and opens `/settings` on the default thinking level with
+    /// that level selected, so the panel's save stays the only writer of
+    /// `[thinking].default`. When `/settings` cannot open, the selector
+    /// stays until the receipt, and the status says why, then adds the
+    /// chat's level once the receipt is in.
+    fn set_default_thinking(&mut self, actions: &mpsc::Sender<Action>, level: ReasoningLevel) {
+        let refused =
+            (!self.open_default_thinking(level.into())).then(|| std::mem::take(&mut self.status));
+        self.set_chat_model(actions, ChatModelChange::Thinking(level));
+        if let Some(reason) = refused
+            && self.models.saving
+        {
+            self.status = reason.clone();
+            self.models.default_refused = Some(reason);
+        }
+    }
+
     pub(super) fn chat_models_update(
         &mut self,
         session_id: SessionId,
@@ -371,6 +393,9 @@ impl App {
         // another client can arrive first.
         let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
         let quiet = change.is_some() && std::mem::take(&mut self.models.quiet);
+        let refused = change
+            .as_ref()
+            .and_then(|_| self.models.default_refused.take());
         if change.is_some() {
             self.models.saving = false;
         }
@@ -403,10 +428,10 @@ impl App {
             Some(ChatModelChange::Thinking(_)) => {
                 self.models.modal = None;
                 let level = safe_text(&state.display.thinking);
-                self.status = if effort_alias {
-                    format!("Effort: {level}")
-                } else {
-                    format!("Thinking level: {level}")
+                self.status = match refused {
+                    Some(reason) => format!("Thinking level: {level} · {reason}"),
+                    None if effort_alias => format!("Effort: {level}"),
+                    None => format!("Thinking level: {level}"),
                 };
             }
             Some(ChatModelChange::Context(_)) => {
@@ -451,7 +476,7 @@ impl App {
                     self.status.clear();
                 }
             }
-            Effect::OpenDefault(level) => self.open_default_thinking(level.into()),
+            Effect::OpenDefault(level) => self.set_default_thinking(actions, level),
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
                 // The panel labels thinking as effort.
@@ -818,8 +843,8 @@ impl Modal {
             }
             _ => {}
         }
-        // `app.thinking.save` (keys::THINKING_SAVE) opens the default level
-        // for new chats in `/settings` on the selected level.
+        // `app.thinking.save` (keys::THINKING_SAVE) sets the chat's level and
+        // opens the default level for new chats in `/settings` on it.
         if matches!(self.mode, Mode::Thinking) && ctrl && !alt && key.code == KeyCode::Char('s') {
             return match items.get(selected).map(|item| &item.value) {
                 Some(ChatModelChange::Thinking(level)) => Effect::OpenDefault(*level),

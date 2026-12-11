@@ -1580,13 +1580,16 @@ impl super::App {
     }
 
     /// Ctrl+S in `/thinking`: opens `/settings` on the default thinking
-    /// level list with `level` selected, which saves with the draft.
-    pub(super) fn open_default_thinking(&mut self, level: ThinkingLevel) {
+    /// level list with `level` selected, which saves with the draft, and
+    /// says whether it opened. When it did not, the status says why.
+    pub(super) fn open_default_thinking(&mut self, level: ThinkingLevel) -> bool {
         self.open_settings();
-        if let Some(modal) = &mut self.settings {
-            self.models.modal = None;
-            modal.open_thinking(level);
-        }
+        let Some(modal) = &mut self.settings else {
+            return false;
+        };
+        self.models.modal = None;
+        modal.open_thinking(level);
+        true
     }
 }
 

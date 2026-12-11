@@ -437,7 +437,8 @@ titled `Default thinking level for new chats`: Quip's levels with their
 descriptions, a level Quip's models do not offer when one is saved, such as an
 imported `medium`, and **Use backend default**, which removes
 `[thinking].default`. The draft's choice is marked `(current)`. Ctrl+S in
-`/thinking` opens this list with the selector's level selected. **Thinking per
+`/thinking` sets the chat's level and opens this list with that level
+selected. **Thinking per
 model** reads `none` or `N configured` and opens the pages that set
 `[thinking.models]`, which save at once, as "Terminal preferences" below
 describes. **Resume goals after restart** is
@@ -3462,13 +3463,15 @@ your changes. `/model ID` switches directly when the ID matches one model.
 level directly. `/thinking` opens the thinking selector, with its
 "Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
 the default level, the chat model state's `thinking_default`, with ` · default`.
-Enter sets the chat's level. Ctrl+S closes the selector and opens `/settings`
-on the **Default thinking** list with the same level selected, so the panel's
-save is the only writer of `[thinking].default`: Enter there puts the level in
-the draft, and **Save and apply changes** saves it. Ctrl+S changes
-neither the chat's level nor the settings file. When `/settings` cannot open,
-the status says why and the selector stays open. Ctrl+P and Shift+Tab still
-cycle models and levels.
+Enter sets the chat's level. Ctrl+S sets the chat's level too, as Enter
+does, then closes the selector and opens `/settings` on the **Default
+thinking** list with the same level selected, so the panel's save is the only
+writer of `[thinking].default`: Enter there puts the level in the draft, and
+**Save and apply changes** saves it. Ctrl+S itself never writes the settings
+file. When `/settings` cannot open, the status says why, the selector stays
+open until the chat's receipt, and the status then reads
+`Thinking level: LEVEL · REASON`. Ctrl+P and Shift+Tab still cycle models and
+levels.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of the seven levels, else

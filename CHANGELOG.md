@@ -99,7 +99,8 @@ journal format or the library APIs.
   model in `[thinking.models]`, else `[thinking].default`, else the backend's
   `high`, clamped to the levels the model offers, and
   `[thinking].default` takes any of seven levels, from `off` to `max`. Ctrl+S in `/thinking`
-  opens the default thinking level in `/settings` on the selected level, and
+  sets the chat's level, as Enter does, and opens the default thinking level
+  in `/settings` on that level, and
   `/thinking` marks the default level. Each chat's model state reports the default level it would take and
   the context policy at its own ceiling: whether compaction is automatic,
   the trigger, and the reserve and recent tail in effect and as configured.

@@ -119,23 +119,26 @@ fn the_thinking_selector_names_its_keys_and_marks_the_saved_default() {
     }
 }
 
-/// Ctrl+S opens `/settings` on the default thinking level with the
-/// selected level chosen, so the panel's save is the only writer of the
-/// default. It changes neither the chat's level nor the settings file.
+/// Ctrl+S sets the chat's level at once, as Enter does, and opens
+/// `/settings` on the default thinking level with that level chosen, so the
+/// panel's save is the only writer of the default. The settings file is
+/// left alone.
 #[tokio::test]
-async fn ctrl_s_opens_the_default_thinking_level_in_settings() {
+async fn ctrl_s_sets_the_chat_level_and_opens_the_default_in_settings() {
     let mut app = attached();
     app.paths =
         Some(quip_runtime::RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap());
     app.settings_source = Some(super::super::settings::test_source());
-    let state = model_state(&app);
+    let mut state = model_state(&app);
     chat_model_update(&mut app, &state, None);
     let (actions, mut messages) = mpsc::channel(4);
     app.command("/thinking", &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
     app.key(ctrl_s(), &actions);
     assert!(app.models.modal.is_none());
-    assert!(!app.models.saving);
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Xhigh));
+    assert!(app.models.saving);
     assert!(messages.try_recv().is_err());
     let modal = app.settings.as_mut().expect("/settings opens");
     let (rows, _) = modal.rows(100, 40, Default::default(), Default::default());
@@ -147,14 +150,42 @@ async fn ctrl_s_opens_the_default_thinking_level_in_settings() {
     let selected: Vec<_> = text.iter().filter(|row| row.contains('▸')).collect();
     assert_eq!(selected.len(), 1, "{text:#?}");
     assert!(selected[0].starts_with(" ▸ xhigh"), "{text:#?}");
-    // Without a settings source, Ctrl+S says so and opens nothing.
+    // The receipt reports the chat's level, as after Enter, and leaves the
+    // panel open.
+    state.preferences.thinking = Some(ReasoningLevel::Xhigh);
+    state.display.thinking = "xhigh".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert!(!app.models.saving);
+    assert_eq!(app.status, "Thinking level: xhigh");
+    assert!(app.settings.is_some());
+
+    // Without a settings source, Ctrl+S still sets the chat's level and
+    // says why `/settings` did not open, then adds the level once the
+    // receipt is in.
     let mut app = attached();
-    let state = model_state(&app);
+    let mut state = model_state(&app);
     chat_model_update(&mut app, &state, None);
     app.command("/thinking", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
     app.key(ctrl_s(), &actions);
     assert!(app.settings.is_none());
     assert!(app.models.modal.is_some());
     assert_eq!(app.status, "Global settings are unavailable.");
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Xhigh));
+    state.preferences.thinking = Some(ReasoningLevel::Xhigh);
+    state.display.thinking = "xhigh".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert!(app.models.modal.is_none());
+    assert_eq!(
+        app.status,
+        "Thinking level: xhigh · Global settings are unavailable."
+    );
+    // A later change reports only itself.
+    app.command("/thinking", &actions);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    let change = sent_change(&mut messages);
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Thinking level: xhigh");
     assert!(messages.try_recv().is_err());
 }
