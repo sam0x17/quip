@@ -214,6 +214,9 @@ impl MessageOrigin {
 pub struct Provenance {
     pub origin: MessageOrigin,
     pub edited_by: Option<quip_types::NodeId>,
+    /// The edit appended an agent permissions note to a tool result's own
+    /// content, so its last block is Quip's and stays outside the wrapper.
+    pub permissions_note: bool,
 }
 
 impl Provenance {
@@ -221,6 +224,7 @@ impl Provenance {
         Self {
             origin,
             edited_by: None,
+            permissions_note: false,
         }
     }
 }

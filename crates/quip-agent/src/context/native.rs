@@ -291,6 +291,9 @@ impl ProjectionBuilder {
                     None
                 }
             };
+            // Whether an edit put an agent permissions note at the end of a
+            // tool result's own content, outside an import.
+            let mut permissions_note = false;
             if matches!(
                 node.payload,
                 NodePayload::Message(_) | NodePayload::CustomMessage { .. }
@@ -300,6 +303,9 @@ impl ProjectionBuilder {
                     None => message = None,
                     Some(content) => {
                         if let Some(message) = &mut message {
+                            permissions_note = !importing
+                                && message.role == Role::Tool
+                                && crate::executor::appends_note(&message.content, content);
                             message.content = content.clone();
                         }
                     }
@@ -334,6 +340,7 @@ impl ProjectionBuilder {
                     )
                 {
                     provenance.edited_by = Some(*editor);
+                    provenance.permissions_note = permissions_note;
                 }
                 result.provenance.push(provenance);
                 if let NodePayload::CustomMessage { kind, .. } = &node.payload
@@ -450,11 +457,13 @@ fn origin_of(node: &ConversationNode, message: &Message, importing: bool) -> Mes
 }
 
 /// Custom message kinds Quip writes itself: import boundaries, answer
-/// framing and Codex goal continuations. Every other kind is data.
+/// framing, Codex goal continuations and agent permission notes. Every other
+/// kind is data.
 pub(crate) fn is_quip_custom_kind(kind: &str) -> bool {
     kind == IMPORT_BOUNDARY_KIND
         || kind == crate::executor::ANSWER_FRAMING
         || kind == crate::interchange::import::GOAL_CONTINUE_KIND
+        || kind == crate::executor::PERMISSIONS_NOTE
 }
 
 /// How a mail node shows its messages.

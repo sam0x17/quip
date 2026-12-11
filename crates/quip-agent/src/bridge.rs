@@ -123,6 +123,10 @@ pub fn prepare_request(
         let mut text = String::new();
         // Resource references Quip writes stay outside a wrapper.
         let mut references = String::new();
+        // Where an agent permissions note Quip appended starts in `text`,
+        // and whether a newline joins it to the text before it. It stays
+        // outside a wrapper too.
+        let mut note_at = None;
         let mut has_skill = false;
         let mut thinking = String::new();
         let mut tool_text_seen = false;
@@ -130,7 +134,7 @@ pub fn prepare_request(
         let mut calls = Vec::new();
         let mut images = Vec::new();
         let mut user_content = Vec::new();
-        for block in &message.content {
+        for (position, block) in message.content.iter().enumerate() {
             budget.text(64)?;
             match block {
                 ContentBlock::Text { text: value } => {
@@ -139,7 +143,12 @@ pub fn prepare_request(
                         user_content.push(UserContent::Text(value.clone()));
                     } else {
                         if message.role == Role::Tool {
+                            let joined = tool_text_seen;
                             join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                            if provenance.permissions_note && position + 1 == message.content.len()
+                            {
+                                note_at = Some((text.len(), joined));
+                            }
                         }
                         text.push_str(value);
                     }
@@ -317,6 +326,15 @@ pub fn prepare_request(
                         && !has_skill
                         && !untrusted::is_quip_authored(tool);
                     if wrapped {
+                        // The note leaves the data with the newline that
+                        // joined it, and both return after the footer.
+                        let permissions_note = note_at.map(|(at, joined)| {
+                            let note = text.split_off(at);
+                            if joined {
+                                text.pop();
+                            }
+                            (note, joined)
+                        });
                         let source = match call {
                             Some((name, arguments)) => untrusted::tool_source(name, arguments),
                             None => DataSource::new("tool:unknown", None),
@@ -335,6 +353,13 @@ pub fn prepare_request(
                             untrusted::wrap(&id, &source, note.as_deref(), marking.datamark, &text);
                         // The header, footer and any datamarks, as built.
                         budget.text(text.len().saturating_sub(before))?;
+                        if let Some((permissions_note, joined)) = permissions_note {
+                            if !joined {
+                                budget.text(1)?;
+                            }
+                            text.push('\n');
+                            text.push_str(&permissions_note);
+                        }
                         if !images.is_empty() {
                             let image_id = marking.key.id(&node, 1);
                             let frame = ImageFrame {

@@ -2769,7 +2769,11 @@ With `"mark"`, every tool result except the receipts Quip writes itself
 one newline after the header and one before the footer that never belong to the
 data. User-shell output (the command stays outside) and imported messages are
 wrapped too, and so is each body of agent mail (`source="mail"`), while Quip's
-mail headers, reply call and authority line stay outside. Each ID is ten base32 characters of SHA-256 over a 32-byte key in
+mail headers, reply call and authority line stay outside. Agent permission
+notes stay outside too: the hidden message after a user's message, and the note
+at the end of the tool result a request answers, which follows the footer when
+Quip's context edit added exactly that note to the result's own content. A call
+the permissions refuse is an error result, wrapped like any other. Each ID is ten base32 characters of SHA-256 over a 32-byte key in
 `<state>/keys/untrusted-v1` (mode 0600), the node that supplied the content and
 the part, so it is stable for the prefix cache and unpredictable to the content.
 A system section, `untrusted_data`, explains the delimiters and lists the actions

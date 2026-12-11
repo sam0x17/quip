@@ -31,6 +31,7 @@ use model::{Compacted, has_partial, is_capacity};
 pub use model::{ImageSizes, context_costs};
 use notice::Notice;
 pub use notice::PERMISSIONS_NOTE;
+pub(crate) use notice::appends_note;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
