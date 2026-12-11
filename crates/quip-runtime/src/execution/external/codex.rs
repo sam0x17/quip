@@ -1138,9 +1138,9 @@ impl ExternalProviders {
     }
 
     /// Records as shown the one-time notices among `notices`, which a
-    /// client was just handed in a turn preview (CP §3.4).
+    /// client was just handed in a turn preview (CP §3.4, CT §3.3).
     pub(crate) fn notices_delivered(&self, notices: &[String]) {
-        self.pipes.delivered(notices);
+        self.notices.delivered(notices);
     }
 
     /// Codex's concurrency permit, separate from Claude's and from local

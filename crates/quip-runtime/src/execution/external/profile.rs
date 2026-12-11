@@ -7,9 +7,9 @@
 //! uses. The answer is kept per binary (path, size, modification time),
 //! config dir and environment: an answer for [`ANSWER_TTL`], a failure for
 //! [`RETRY_FAILURE_AFTER`]. Concurrent first asks for one key wait for one
-//! run, off the Tokio worker. Nothing else runs this check on the route
-//! path: the Claude-session transport's own use of it (CT §3.1) is not
-//! built yet.
+//! run, off the Tokio worker. The Claude-session transport refines
+//! `claude.no_usable_credential` with the same answers (CT §3.1), and
+//! forgets a config dir's once a step there was refused for its login.
 
 use super::codex::{Binary, off_the_worker};
 use super::lock;
@@ -123,6 +123,13 @@ impl ProfileChecks {
     /// again (EP §6.5's Recheck).
     pub(crate) fn clear(&self) {
         lock(&self.answers).clear();
+    }
+
+    /// Forgets the answers for `config_dir`, whatever the binary and
+    /// environment: a Claude-session step there was refused for its login
+    /// (CT §3.1).
+    pub(crate) fn forget(&self, config_dir: &Path) {
+        lock(&self.answers).retain(|key, _| key.config_dir != config_dir);
     }
 
     fn stands(&self, (outcome, at): &(Outcome, Instant)) -> bool {

@@ -1253,8 +1253,9 @@ impl Modal {
         rows.push(Line::raw(""));
         let detail = match panel.focus {
             Focus::List => model.map(|model| {
-                // Through the Codex pipe the login is Codex's own: say whose,
-                // and the plan usage it draws on once Codex reported it.
+                // Through the Codex pipe or the Claude-session transport the
+                // login is the CLI's own: say whose, and the plan usage it
+                // draws on once the provider reported it.
                 let login = model
                     .external
                     .as_ref()

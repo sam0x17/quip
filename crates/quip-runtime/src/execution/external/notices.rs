@@ -12,7 +12,7 @@
 //! answer when a client fetches a preview that holds the notice.
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -57,6 +57,112 @@ impl NoticeKey<'_> {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+}
+
+/// A [`NoticeKey`] a route carries until a client has its notice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OfferedKey {
+    scope: &'static str,
+    home: PathBuf,
+    kind: &'static str,
+    version: u32,
+}
+
+impl OfferedKey {
+    fn of(key: &NoticeKey<'_>) -> Self {
+        Self {
+            scope: key.scope,
+            home: key.home.to_owned(),
+            kind: key.kind,
+            version: key.version,
+        }
+    }
+
+    fn key(&self) -> NoticeKey<'_> {
+        NoticeKey {
+            scope: self.scope,
+            home: &self.home,
+            kind: self.kind,
+            version: self.version,
+        }
+    }
+}
+
+/// The most notice texts offered and not yet delivered; past it the
+/// offers start over, so at worst a notice is carried once more.
+const MAX_OFFERED: usize = 32;
+
+/// The daemon's one-time provider notices: the shown-state in the store,
+/// and the notices routes carry that no client has fetched yet, by text,
+/// with the keys each stands for. A notice counts as shown only once a
+/// client is handed a preview that holds it; until then every route for
+/// its key carries it again (CP §3.4, CT §3.3). Shared by the Codex pipe
+/// and the Claude-session transport.
+#[derive(Debug, Default)]
+pub(crate) struct Offers {
+    /// `None` without Quip state: every notice is due every time, which
+    /// only a test daemon sees.
+    store: Option<NoticeStore>,
+    offered: Mutex<HashMap<String, Vec<OfferedKey>>>,
+}
+
+impl Offers {
+    pub(crate) fn new(state: &Path) -> Self {
+        Self {
+            store: Some(NoticeStore::new(state)),
+            offered: Mutex::default(),
+        }
+    }
+
+    /// Whether a route carries `key`'s notice: no client has had it yet.
+    pub(crate) fn due(&self, key: &NoticeKey<'_>) -> bool {
+        self.store.as_ref().is_none_or(|store| !store.shown(key))
+    }
+
+    /// Notes that a route carries `text`, the notice for `key`, so that a
+    /// client fetching it records it as shown.
+    pub(crate) fn offer(&self, text: &str, key: &NoticeKey<'_>) {
+        if self.store.is_none() {
+            return;
+        }
+        let mut offered = self
+            .offered
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if offered.len() >= MAX_OFFERED && !offered.contains_key(text) {
+            offered.clear();
+        }
+        let keys = offered.entry(text.to_owned()).or_default();
+        let key = OfferedKey::of(key);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    /// Records as shown each offered notice among `notices`, which a client
+    /// was just handed.
+    pub(crate) fn delivered(&self, notices: &[String]) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let keys: Vec<OfferedKey> = {
+            let mut offered = self
+                .offered
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if offered.is_empty() {
+                return;
+            }
+            notices
+                .iter()
+                .filter_map(|notice| offered.remove(notice))
+                .flatten()
+                .collect()
+        };
+        for key in keys {
+            store.record(&key.key());
+        }
     }
 }
 
@@ -227,6 +333,35 @@ mod tests {
         }
         // No temporary file is left behind.
         assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_offered_notice_stays_due_until_a_client_has_it() {
+        let state = tempfile::tempdir().unwrap();
+        let home = state.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let offers = Offers::new(state.path());
+        let pipe = key(&home, "chatgpt", 1);
+        let session = NoticeKey {
+            scope: "claude-session",
+            ..key(&home, "subscription", 1)
+        };
+        assert!(offers.due(&pipe) && offers.due(&session));
+        offers.offer("pipe notice", &pipe);
+        offers.offer("pipe notice", &pipe);
+        offers.offer("session notice", &session);
+        // A preview without the notice records nothing.
+        offers.delivered(&["something else".into()]);
+        assert!(offers.due(&pipe) && offers.due(&session));
+        offers.delivered(&["session notice".into()]);
+        assert!(offers.due(&pipe) && !offers.due(&session));
+        offers.delivered(&["pipe notice".into()]);
+        assert!(!offers.due(&pipe));
+        // Without state every notice is due every time.
+        let bare = Offers::default();
+        bare.offer("pipe notice", &pipe);
+        bare.delivered(&["pipe notice".into()]);
+        assert!(bare.due(&pipe));
     }
 
     #[test]

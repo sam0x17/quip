@@ -1014,10 +1014,10 @@ async fn a_failing_helper_runs_three_times_per_message_on_the_first_party_endpoi
 }
 
 /// An Anthropic profile on disk comes after Claude Code's claude.ai login,
-/// as in Claude Code: with that login a chat gets `claude.subscription` and
-/// `ant` never runs; without it the profile's `ant` token goes to the
-/// profile's own base_url. The daemon asks `claude auth status --json`
-/// once per environment (EP §4.2.4 step 3, §4.4).
+/// as in Claude Code: with that login a chat goes through the Claude-session
+/// transport (CT §3.1) and `ant` never runs; without it the profile's `ant`
+/// token goes to the profile's own base_url. The daemon asks `claude auth
+/// status --json` once per environment (EP §4.2.4 step 3, §4.4).
 #[tokio::test]
 async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
     const ANT_TOKEN: &str = "quip-sentinel-ant-token-0008";
@@ -1082,15 +1082,37 @@ async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
             .collect::<Vec<_>>()
     };
 
-    // Signed in to claude.ai: that login takes the profile's place.
+    let asked = || {
+        runs("claude")
+            .iter()
+            .filter(|arguments| *arguments == "auth status --json")
+            .count()
+    };
+
+    // Signed in to claude.ai: that login takes the profile's place, through
+    // the Claude-session transport.
     let session = fixture
         .session_with_environment(&mut client, variables("claude-ai"))
         .await;
     let status = state(&mut client, session.id).await.providers[0].clone();
-    assert_eq!(status.state, ProviderState::Unavailable);
-    assert_eq!(status.code, "claude.subscription");
+    assert_eq!(status.state, ProviderState::Ready, "{}", status.guidance);
+    assert_eq!(status.endpoint, "Claude session");
+    assert_eq!(
+        status
+            .transport
+            .as_ref()
+            .map(|transport| transport.kind.as_str()),
+        Some("subscription")
+    );
     state(&mut client, session.id).await;
-    assert_eq!(runs("claude"), ["auth status --json"]);
+    assert_eq!(asked(), 1, "{:?}", runs("claude"));
+    assert!(
+        runs("claude")
+            .iter()
+            .all(|arguments| arguments == "auth status --json" || arguments == "--version"),
+        "{:?}",
+        runs("claude")
+    );
     assert!(runs("ant").is_empty());
 
     // Signed out: the profile is what Claude Code uses.
@@ -1107,7 +1129,7 @@ async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
         .map(|slot| (slot.source.as_str(), slot.layer.as_str()))
         .collect();
     assert_eq!(layers, [("ant", "ant CLI")]);
-    assert_eq!(runs("claude").len(), 2);
+    assert_eq!(asked(), 2);
     change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
         .await
         .unwrap();
@@ -1122,6 +1144,6 @@ async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
         Some(format!("Bearer {ANT_TOKEN}").as_str())
     );
     assert_eq!(runs("ant"), ["auth print-credentials --access-token"]);
-    assert_eq!(runs("claude").len(), 2, "the answer is reused");
+    assert_eq!(asked(), 2, "the answer is reused");
     daemon.stop().await;
 }

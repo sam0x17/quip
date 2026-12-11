@@ -175,17 +175,26 @@ async fn recheck_resolves_claude_again_and_runs_only_the_allowlisted_queries() {
         .await;
 
     // Nothing configured: auto hides Claude, and says why rather than that
-    // it is off.
+    // it is off. With no credential Quip can send, listing asks Claude Code
+    // which login it uses, once, for the Claude-session transport (CT §3.1).
     let before = state(&mut client, session.id).await.providers[0].clone();
     assert_eq!(before.state, ProviderState::Disabled);
     assert_ne!(before.code, "claude.disabled");
     assert!(!before.off_in_settings());
+    let listing = runs(&home, "claude");
     assert!(
-        runs(&home, "claude")
+        listing
             .iter()
-            .all(|arguments| arguments == "--version"),
-        "listing runs only static queries: {:?}",
-        runs(&home, "claude")
+            .all(|arguments| arguments == "--version" || arguments == "auth status --json"),
+        "listing runs only allowlisted queries: {listing:?}"
+    );
+    assert_eq!(
+        listing
+            .iter()
+            .filter(|arguments| *arguments == "auth status --json")
+            .count(),
+        1,
+        "{listing:?}"
     );
 
     // A credential appears; the listing keeps its cached answer for a while.
@@ -236,7 +245,8 @@ async fn recheck_resolves_claude_again_and_runs_only_the_allowlisted_queries() {
     let wire = serde_json::to_string(&report).unwrap();
     assert!(!wire.contains(TOKEN), "{wire}");
 
-    // Only the allowlisted rows ran, and the explicit one exactly once.
+    // Only the allowlisted rows ran: the explicit one once for the Recheck,
+    // after the listing's one.
     let claude_runs = runs(&home, "claude");
     assert!(
         claude_runs
@@ -249,7 +259,7 @@ async fn recheck_resolves_claude_again_and_runs_only_the_allowlisted_queries() {
             .iter()
             .filter(|arguments| *arguments == "auth status --json")
             .count(),
-        1,
+        2,
         "{claude_runs:?}"
     );
     assert!(runs(&home, "codex").is_empty());
@@ -500,14 +510,15 @@ async fn a_recheck_shares_the_chats_credential_command() {
 
 /// What `claude auth status --json` and `codex login status` answer a
 /// Recheck narrows the chat's reason until the next Recheck, so `/login`'s
-/// rows, `/model` and a blocked turn say what the check found. Listing
-/// never runs either query.
+/// rows, `/model` and a blocked turn say what the check found. With the
+/// Claude-session transport off, listing never runs either query (CT §3.1).
 #[tokio::test]
 async fn a_recheck_narrows_the_chats_reason_with_the_login_it_found() {
     let (_listener, endpoint) = listener().await;
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = ProviderEnabled::On;
+    config.providers.claude.session.enabled = quip_runtime::settings::ClaudeSessionEnabled::Off;
     config.providers.codex.enabled = ProviderEnabled::Auto;
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let home = home_with_clis(&fixture, "subscription home");
@@ -564,6 +575,15 @@ async fn a_recheck_narrows_the_chats_reason_with_the_login_it_found() {
     assert_eq!(claude.state, ProviderState::Unavailable);
     assert_eq!(claude.code, "claude.subscription");
     assert_eq!(claude.auth(), Some(ProviderAuth::Subscription));
+    assert!(
+        claude.guidance.ends_with(
+            "The Claude-session transport, which can use your Claude Code login, is off: \
+             [providers.claude.session] enabled = \"off\". See `quip provider session claude` \
+             to turn it on."
+        ),
+        "{}",
+        claude.guidance
+    );
     assert_eq!(
         line(&claude_report, "providers.claude.credential").detail,
         claude.guidance,

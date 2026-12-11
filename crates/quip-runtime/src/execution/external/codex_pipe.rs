@@ -18,7 +18,7 @@
 //! Every setting comes from Quip's user settings, the only layer that holds
 //! `[providers]` (EP §4.2.3).
 
-use super::notices::{NoticeKey, NoticeStore};
+use super::notices::{NoticeKey, Offers};
 use super::*;
 use crate::settings::{CodexPipeSettings, CodexProviderSettings};
 use quip_external_config::codex::{
@@ -110,18 +110,15 @@ pub(crate) struct Pipes {
     /// `$QUIP_STATE/codex-pipe`; without it no pipe is built.
     state: Option<PathBuf>,
     client_version: String,
-    notices: Option<NoticeStore>,
+    /// The daemon's one-time notices, shared with the Claude-session
+    /// transport.
+    notices: Arc<Offers>,
     pipes: Mutex<HashMap<PathBuf, (PipeKey, Arc<CodexPipe>)>>,
     presence: Mutex<HashMap<PathBuf, (Instant, DaemonPresence)>>,
     /// The last login read per home, which stands while its pipe has no
     /// open connection.
     logins: Mutex<HashMap<PathBuf, Option<AccountSummary>>>,
     failures: Mutex<HashMap<PathBuf, (Instant, &'static str, String)>>,
-    /// First-use notices routes carry that no client has fetched yet, by
-    /// text, with the home and kind each stands for. A notice counts as
-    /// shown only once a client is handed a preview that holds it; until
-    /// then every route for its home and kind carries it again.
-    offered: Mutex<HashMap<String, Vec<(PathBuf, PipeKind)>>>,
     permits: Mutex<Permits>,
     #[cfg(test)]
     pub(crate) fake: Mutex<Fake>,
@@ -136,11 +133,11 @@ pub(crate) struct Fake {
 }
 
 impl Pipes {
-    pub(crate) fn new(state: &Path, client_version: &str) -> Self {
+    pub(crate) fn new(state: &Path, client_version: &str, notices: Arc<Offers>) -> Self {
         Self {
             state: Some(state.join(PIPE_STATE_DIR)),
             client_version: client_version.to_owned(),
-            notices: Some(NoticeStore::new(state)),
+            notices,
             ..Self::default()
         }
     }
@@ -261,47 +258,13 @@ impl Pipes {
     /// no client has had it yet. Without Quip state it always does, which
     /// only a test daemon sees.
     pub(crate) fn notice_due(&self, home: &Path, kind: PipeKind) -> bool {
-        self.notices
-            .as_ref()
-            .is_none_or(|store| !store.shown(&notice_key(home, kind)))
+        self.notices.due(&notice_key(home, kind))
     }
 
     /// Notes that a route carries `text`, the first-use notice for `home`
     /// and `kind`, so that a client fetching it records it as shown.
     pub(crate) fn offer(&self, text: &str, home: &Path, kind: PipeKind) {
-        if self.notices.is_none() {
-            return;
-        }
-        let mut offered = lock(&self.offered);
-        if offered.len() >= MAX_HOMES && !offered.contains_key(text) {
-            offered.clear();
-        }
-        let keys = offered.entry(text.to_owned()).or_default();
-        if !keys.iter().any(|(at, of)| at == home && *of == kind) {
-            keys.push((home.to_owned(), kind));
-        }
-    }
-
-    /// Records as shown each first-use notice in `notices`, which a client
-    /// was just handed (CP §3.4).
-    pub(crate) fn delivered(&self, notices: &[String]) {
-        let Some(store) = &self.notices else {
-            return;
-        };
-        let keys: Vec<(PathBuf, PipeKind)> = {
-            let mut offered = lock(&self.offered);
-            if offered.is_empty() {
-                return;
-            }
-            notices
-                .iter()
-                .filter_map(|notice| offered.remove(notice))
-                .flatten()
-                .collect()
-        };
-        for (home, kind) in keys {
-            store.record(&notice_key(&home, kind));
-        }
+        self.notices.offer(text, &notice_key(home, kind));
     }
 }
 
@@ -517,7 +480,7 @@ mod tests {
     #[test]
     fn a_pipe_is_built_per_home_with_the_settings_and_rebuilt_when_they_change() {
         let state = tempfile::tempdir().unwrap();
-        let pipes = Pipes::new(state.path(), "1.0.0");
+        let pipes = Pipes::new(state.path(), "1.0.0", Arc::new(Offers::new(state.path())));
         let home = state.path().join("codex");
         let mut settings = CodexPipeSettings::default();
         let pipe = pipes.pipe(&home, &settings).unwrap();
@@ -573,7 +536,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let home = state.path().join("codex");
         std::fs::create_dir_all(&home).unwrap();
-        let pipes = Pipes::new(state.path(), "1.0.0");
+        let pipes = Pipes::new(state.path(), "1.0.0", Arc::new(Offers::new(state.path())));
         let pipe = pipes.pipe(&home, &CodexPipeSettings::default()).unwrap();
         // No socket under the temporary home: the read fails before any
         // connect.

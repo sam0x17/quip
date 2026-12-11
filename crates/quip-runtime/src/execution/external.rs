@@ -19,8 +19,13 @@
 //! An Anthropic profile on disk counts only once `claude auth status
 //! --json` names no claude.ai login ([`profile`], EP §4.2.4 step 3); that
 //! answer is kept for ten minutes per binary, config dir and environment.
+//!
+//! A login the Messages API can't take, such as a Claude subscription, goes
+//! through the Claude-session transport when its rule says so
+//! ([`claude_session`], CT §3): one `claude -p` per model request.
 
 pub(crate) mod checks;
+pub(crate) mod claude_session;
 pub(crate) mod codex;
 pub(crate) mod codex_pipe;
 pub(crate) mod codex_report;
@@ -48,6 +53,7 @@ use quip_external_config::{
         credentials::{self, Billing as ClaudeBilling, ClaudeConfig, Verdict},
         knobs::{self, CacheTtl, Knobs},
         models::{self, ApiWindow, ResolvedClaudeModel},
+        transport::{self as claude_transport, LoginKind, TransportChoice},
         windows::{self, AUTOCOMPACT_BUFFER, ContextDefaultSource},
     },
     codex::login::LoginState as CodexLoginState,
@@ -63,7 +69,7 @@ use quip_models::{
             memory::EndpointMemory,
             model::{ModelTraits, ThinkingDisplay},
         },
-        claude_session,
+        claude_session as session_wire,
         responses::ResponsesMemory,
     },
 };
@@ -245,9 +251,17 @@ impl ClaudeModel {
     }
 }
 
+/// How a ready Claude resolution reaches the model.
+pub(crate) enum ClaudeTransport {
+    /// The Messages API with the resolved credential.
+    Direct(AnthropicProvider),
+    /// One `claude -p` per model request (CT).
+    Session(claude_session::SessionRoute),
+}
+
 /// A usable Claude endpoint and the models it lists for one chat.
 pub(crate) struct ReadyClaude {
-    provider: AnthropicProvider,
+    transport: ClaudeTransport,
     /// The credential commands its slots run, on the daemon's cache.
     commands: Vec<CommandCredential>,
     pub(crate) models: Vec<ClaudeModel>,
@@ -284,6 +298,9 @@ pub(crate) struct ClaudeResolution {
     /// The `[providers.claude]` settings it was made under, which its
     /// routes also read.
     settings: ClaudeProviderSettings,
+    /// The sign-in epoch it was made under: a step refused for its login
+    /// resolves again ([`claude_session::Sessions::epoch`]).
+    epoch: u64,
 }
 
 impl ClaudeResolution {
@@ -296,6 +313,7 @@ impl ClaudeResolution {
             state,
             credentials: Arc::new(credentials),
             settings: settings.clone(),
+            epoch: 0,
         }
     }
 
@@ -354,6 +372,9 @@ impl ClaudeResolution {
                 status.state = ProviderState::Ready;
                 status.credentials = ready.credentials.clone();
                 status.endpoint = ready.host.clone();
+                if let ClaudeTransport::Session(route) = &ready.transport {
+                    status.transport = Some(route.status());
+                }
             }
         }
         status
@@ -439,12 +460,13 @@ pub(crate) struct ExternalProviders {
     logins: Mutex<HashMap<ChatEnvironmentKey, Logins>>,
     /// How many `/login` Rechecks run now.
     checks: Arc<AtomicUsize>,
+    /// The one-time notices of the Codex pipe and the Claude-session
+    /// transport (CP §3.4, CT §3.3).
+    notices: Arc<notices::Offers>,
     /// The Codex pipe to each `CODEX_HOME`'s daemon (CP).
     pipes: codex_pipe::Pipes,
-    /// `$QUIP_STATE/claude-session`, where the claude-session transport
-    /// keeps its step directories (CT §5.1); `None` without a state
-    /// directory.
-    claude_session_root: Option<std::path::PathBuf>,
+    /// The Claude-session transport's host, gate, permits and usage (CT).
+    sessions: claude_session::Sessions,
 }
 
 /// One chat environment's answers from the explicit login cross-checks.
@@ -490,9 +512,11 @@ impl ExternalProviders {
     /// one-time notices their shown-state, and the claude-session transport
     /// its step directories.
     pub(crate) fn with_state(state: &std::path::Path) -> Self {
+        let notices = Arc::new(notices::Offers::new(state));
         Self {
-            pipes: codex_pipe::Pipes::new(state, env!("CARGO_PKG_VERSION")),
-            claude_session_root: Some(state.join(claude_session::STATE_DIR)),
+            pipes: codex_pipe::Pipes::new(state, env!("CARGO_PKG_VERSION"), Arc::clone(&notices)),
+            sessions: claude_session::Sessions::new(state, Arc::clone(&notices)),
+            notices,
             ..Self::default()
         }
     }
@@ -504,13 +528,13 @@ impl ExternalProviders {
     /// with the transport switched off. Returns the sweep it started.
     pub(crate) fn sweep_claude_sessions_at_start(
         &self,
-    ) -> Option<tokio::task::JoinHandle<claude_session::SweepReport>> {
-        let root = self.claude_session_root.clone()?;
-        if !claude_session::has_leftovers(&root) {
+    ) -> Option<tokio::task::JoinHandle<session_wire::SweepReport>> {
+        let root = self.sessions.root()?.to_owned();
+        if !session_wire::has_leftovers(&root) {
             return None;
         }
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        Some(runtime.spawn_blocking(move || claude_session::sweep(&root)))
+        Some(runtime.spawn_blocking(move || session_wire::sweep(&root)))
     }
 
     /// The chat's Claude resolution, from the cache while it is fresh and
@@ -530,11 +554,15 @@ impl ExternalProviders {
             if let Some(cached) = cache.get(&environment.key)
                 && cached.generation == generation
                 && cached.resolution.settings == *settings
+                && cached.resolution.epoch == self.sessions.epoch()
             {
                 return Arc::clone(&cached.resolution);
             }
         }
-        let resolution = Arc::new(self.resolve(environment, settings));
+        let epoch = self.sessions.epoch();
+        let mut resolution = self.resolve(environment, settings);
+        resolution.epoch = epoch;
+        let resolution = Arc::new(resolution);
         let mut cache = lock(&self.cache);
         retain_fresh(&mut cache);
         cache.insert(
@@ -604,40 +632,96 @@ impl ExternalProviders {
     ) -> ClaudeState {
         let mut resolved = credentials::resolve(config, view, &RealFs);
         let label = quip_external_config::label(config_dir, view);
+        // A step refused for its login asks Claude Code again (CT §3.1).
+        if self.sessions.take_signed_out(config_dir) {
+            self.profile_checks.forget(config_dir);
+        }
+        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir())
+            .allow_explicit_queries();
         if resolved.profile_pending() {
-            let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir())
-                .allow_explicit_queries();
             let outcome = self.profile_checks.ask(&spawner, config, view, config_dir);
             resolved = resolved.settle_profile(&outcome, label.as_str());
         }
+        // The transport rule (CT §3.1): `no_usable_credential` is refined
+        // with Claude Code's own answer on the route path, unless the
+        // transport couldn't serve it; a failed check keeps the verdict.
+        let policy = claude_session::policy(settings);
+        let user_settings = resolved.session_user_settings();
+        let mut kind = resolved.login_kind();
+        let mut choice = claude_transport::choose(kind, &policy, user_settings);
+        if choice == TransportChoice::Refine {
+            choice = TransportChoice::Guidance { hint: None };
+            if let Ok(status) = self.profile_checks.ask(&spawner, config, view, config_dir) {
+                kind = LoginKind::refined(status.login());
+                resolved = resolved.refine(&status, label.as_str());
+                choice = claude_transport::choose(kind, &policy, user_settings);
+            }
+        }
+        let direct_billing = |endpoint: &credentials::ClaudeEndpoint| match endpoint.billing {
+            ClaudeBilling::Metered => Billing::Metered,
+            ClaudeBilling::Unknown => Billing::Unknown,
+        };
+        let hint = match choice {
+            TransportChoice::Session(plan) => {
+                let direct = match &resolved.verdict {
+                    Verdict::Ready(endpoint) => direct_billing(endpoint),
+                    _ => Billing::Unknown,
+                };
+                return self.session_endpoint(
+                    config,
+                    view,
+                    config_dir,
+                    label.as_str(),
+                    settings,
+                    kind,
+                    plan,
+                    direct,
+                );
+            }
+            TransportChoice::Guidance { hint } => hint,
+            TransportChoice::Direct | TransportChoice::Refine => None,
+        };
+        // The resolver's guidance, then the hint's sentence (CT §3.2).
+        let hinted = |text: String| match hint {
+            Some(hint) => format!("{text} {}", hint.guidance().text),
+            None => text,
+        };
         let mut endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
             Verdict::NotConfigured(reason) => {
+                // A Recheck's answer narrows the reason, with the rule's hint
+                // for the kind it names, as the Recheck's own lines give it
+                // (CT §3.2).
                 let narrowed = login
                     .filter(|_| reason.code == CLAUDE_NO_USABLE_CREDENTIAL.code)
-                    .and_then(|status| report::narrowed(&reason.text, status, label.as_str()));
+                    .and_then(|status| {
+                        let (verdict, reason) =
+                            report::narrowed(&reason.text, status, label.as_str())?;
+                        let kind = LoginKind::refined(status.login());
+                        let text = match claude_transport::choose(kind, &policy, user_settings) {
+                            TransportChoice::Guidance { hint: Some(hint) } => {
+                                format!("{} {}", reason.text, hint.guidance().text)
+                            }
+                            _ => reason.text,
+                        };
+                        Some((verdict, reason.code, text))
+                    });
                 return match narrowed {
-                    None => not_configured(settings, reason.code, &reason.text),
-                    Some((report::ClaudeVerdict::NotConfigured, reason)) => {
-                        not_configured(settings, reason.code, &reason.text)
+                    None => not_configured(settings, reason.code, &hinted(reason.text)),
+                    Some((report::ClaudeVerdict::NotConfigured, code, text)) => {
+                        not_configured(settings, code, &text)
                     }
-                    Some((_, reason)) => ClaudeState::Unavailable {
-                        code: reason.code,
-                        text: reason.text,
-                    },
+                    Some((_, code, text)) => ClaudeState::Unavailable { code, text },
                 };
             }
             Verdict::Unsupported(reason) | Verdict::Refused(reason) => {
                 return ClaudeState::Unavailable {
                     code: reason.code,
-                    text: reason.text,
+                    text: hinted(reason.text),
                 };
             }
         };
-        let billing = match endpoint.billing {
-            ClaudeBilling::Metered => Billing::Metered,
-            ClaudeBilling::Unknown => Billing::Unknown,
-        };
+        let billing = direct_billing(&endpoint);
         let host = endpoint.base_url.host.clone();
         let slots = credential_slots(&endpoint);
         let models: Vec<ClaudeModel> =
@@ -686,7 +770,7 @@ impl ExternalProviders {
                 .or_default(),
         );
         ClaudeState::Ready(Box::new(ReadyClaude {
-            provider: provider.with_memory(memory),
+            transport: ClaudeTransport::Direct(provider.with_memory(memory)),
             commands,
             models,
             credentials: slots,
@@ -819,6 +903,34 @@ impl ExternalProviders {
         let settings = &resolution.settings;
         let state = self.chat_state(environment, session);
         let external = model.external();
+        let provider = match &ready.transport {
+            ClaudeTransport::Direct(provider) => provider,
+            ClaudeTransport::Session(route) => {
+                let (provider, permit, notices) =
+                    match self.session_step(session, resolution, route, model, preferences, &state)
+                    {
+                        Ok(step) => step,
+                        Err(reason) => return Routing::Blocked(reason),
+                    };
+                return Routing::Ready(Box::new(InferenceRoute {
+                    provider,
+                    estimator: Some(Arc::new(ExternalEstimator::new(
+                        model.row.id.clone(),
+                        TokenCounter::ClaudeEstimate,
+                        state,
+                    ))),
+                    permit,
+                    gate: None,
+                    reasoning: None,
+                    context_tokens: None,
+                    policy: Some(policy),
+                    larger_policies: model.larger_policies(ceiling),
+                    revoked: Cancellation::new(),
+                    assignment: Box::new(()),
+                    notices,
+                }));
+            }
+        };
         let anthropic = AnthropicSettings {
             effort: model.effort(preferences),
             effort_knob: model.knobs.effort.as_ref().map(|(knob, _)| knob.clone()),
@@ -839,7 +951,7 @@ impl ExternalProviders {
             ..AnthropicSettings::new(external.wire_model.clone(), model.traits.clone())
         };
         Routing::Ready(Box::new(InferenceRoute {
-            provider: ModelProvider::from(ready.provider.with_settings(anthropic)),
+            provider: ModelProvider::from(provider.with_settings(anthropic)),
             estimator: Some(Arc::new(ExternalEstimator::new(
                 model.row.id.clone(),
                 TokenCounter::ClaudeEstimate,
@@ -1255,7 +1367,10 @@ mod tests {
         let ClaudeState::Ready(ready) = &resolution.state else {
             panic!("expected a usable Claude endpoint");
         };
-        ready.provider.endpoint_key().as_str().to_owned()
+        let ClaudeTransport::Direct(provider) = &ready.transport else {
+            panic!("expected the direct path");
+        };
+        provider.endpoint_key().as_str().to_owned()
     }
 
     #[test]
@@ -1468,16 +1583,16 @@ mod tests {
 
         // A live daemon's step, its instance locked, and an ended daemon's,
         // left without a lock.
-        let session_root = state.join(claude_session::STATE_DIR);
-        let (live, _) = claude_session::ClaudeSessionHost::open(&session_root).unwrap();
+        let session_root = state.join(session_wire::STATE_DIR);
+        let (live, _) = session_wire::ClaudeSessionHost::open(&session_root).unwrap();
         let step = live.step().unwrap();
         assert!(providers.sweep_claude_sessions_at_start().is_none());
         let ended = session_root
-            .join(claude_session::RUN_DIR)
+            .join(session_wire::RUN_DIR)
             .join("0193a6f0-0000-7000-8000-000000000000");
-        let left = ended.join(format!("{}left", claude_session::STEP_PREFIX));
-        std::fs::create_dir_all(left.join(claude_session::SESSION_DIR)).unwrap();
-        std::fs::write(left.join(claude_session::OVERLAY_FILE), "{}").unwrap();
+        let left = ended.join(format!("{}left", session_wire::STEP_PREFIX));
+        std::fs::create_dir_all(left.join(session_wire::SESSION_DIR)).unwrap();
+        std::fs::write(left.join(session_wire::OVERLAY_FILE), "{}").unwrap();
 
         let sweep = providers.sweep_claude_sessions_at_start().expect("a sweep");
         let report = sweep.await.unwrap();

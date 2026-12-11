@@ -867,6 +867,41 @@ fn a_codex_pipe_row_names_codexs_own_login_and_its_plan_usage() {
     );
 }
 
+/// A Claude model on the Claude-session transport names Claude Code's own
+/// login and the plan's usage its steps reported (CT §11.3), as a Codex
+/// pipe row does.
+#[test]
+fn a_claude_session_row_names_the_login_and_its_plan_usage() {
+    let mut claude = status(
+        ExternalProviderId::Claude,
+        ProviderState::Ready,
+        "",
+        "",
+        Vec::new(),
+    );
+    claude.endpoint = "Claude session".into();
+    claude.transport = Some(quip_types::ProviderTransport {
+        transport: "claude-session".into(),
+        kind: "subscription".into(),
+        login: "Claude subscription".into(),
+        plan_usage: None,
+    });
+    assert_eq!(
+        status_phrase(&claude),
+        "ready: Claude subscription via Claude session"
+    );
+    if let Some(transport) = claude.transport.as_mut() {
+        transport.plan_usage = Some(quip_types::PlanUsage {
+            primary_percent: Some(62),
+            secondary_percent: Some(40),
+        });
+    }
+    assert_eq!(
+        status_phrase(&claude),
+        "ready: Claude subscription via Claude session, plan 62%/40%"
+    );
+}
+
 /// The footer keeps its fixed fields: a Codex pipe model's plan usage shows
 /// on `/model`'s detail line and in `/login`, never in the footer.
 #[test]
