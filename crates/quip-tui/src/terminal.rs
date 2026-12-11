@@ -162,7 +162,7 @@ impl TerminalGuard {
     /// Switches a running chat's layout, as Pi's `switchTuiMode` does. Unlike
     /// [`TerminalGuard::activate_fullscreen`], entering fullscreen leaves the
     /// regular document on the main screen, where returning to the regular
-    /// layout finds it.
+    /// layout, or [`TerminalGuard::finish`], finds it.
     pub fn switch_layout(&mut self, mode: TerminalMode) -> Result<(), TuiError> {
         if mode == self.mode {
             return Ok(());
@@ -246,8 +246,15 @@ impl TerminalGuard {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> Result<(), TuiError> {
+        // `switch_layout` kept a regular document on the main screen. The
+        // exit lines replace it there, as Pi's `stopInteractiveTui` returns
+        // to the regular layout and renders over its saved state.
+        let kept = self.mode == TerminalMode::Fullscreen && !self.previous_inline.is_empty();
+        if kept {
+            self.activate_regular()?;
+        }
         let lines = if self.mode == TerminalMode::Regular {
-            if !lines.is_empty() {
+            if kept || !lines.is_empty() {
                 self.draw_inline(width, height, lines)?;
             }
             Vec::new()
