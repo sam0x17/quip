@@ -71,6 +71,37 @@ fn endpoint_keys_hash_the_family_and_the_url_with_its_port() {
 }
 
 #[test]
+fn codex_pipe_keys_hash_the_home_and_the_provider() {
+    let home = Path::new("/nonexistent-quip-home");
+    // Python: home = sha256(b"/nonexistent-quip-home")[:16 hex], then
+    // sha256(b"quip-endpoint-v1\nopenai_responses\ncodex-pipe://" + home + b"/gw").
+    let key = EndpointKey::codex_pipe(home, "gw");
+    assert_eq!(key.as_str(), "dd17a17eb7e6312d");
+    assert_eq!(
+        EndpointKey::codex_pipe(home, "openai").as_str(),
+        "809f771ce2ff78ef"
+    );
+    assert_eq!(
+        EndpointKey::codex_pipe(Path::new("/nonexistent-quip-other"), "gw").as_str(),
+        "3fa69bee16e2c4db"
+    );
+    // A home reached through a symlink keys as its real path.
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().join("home");
+    std::fs::create_dir(&real).unwrap();
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(
+        EndpointKey::codex_pipe(&link, "gw"),
+        EndpointKey::codex_pipe(&real, "gw")
+    );
+    assert_ne!(
+        EndpointKey::codex_pipe(&real, "gw"),
+        EndpointKey::new(Family::OpenAiResponses, &base("https://gw.example/v1"))
+    );
+}
+
+#[test]
 fn oauth_shaped_values_are_refused_in_any_secret_header() {
     let token = "sk-ant-oat01-QUIP-UNIT-0123456789";
     for (plan, source) in [

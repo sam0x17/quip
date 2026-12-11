@@ -131,22 +131,47 @@ impl EndpointKey {
         let port = base
             .port
             .unwrap_or(if base.scheme == "https" { 443 } else { 80 });
+        Self::of(
+            family,
+            &format!("{}://{}:{port}{}", base.scheme, base.host, base.path),
+        )
+    }
+
+    /// The codex-pipe transport's key (CP §6.3): the Responses family and
+    /// `codex-pipe://<sha16 of CODEX_HOME's real path>/<provider id>`. Two
+    /// homes, or two providers in one home, never share seals, and a pipe
+    /// seal never replays on the direct path, nor a direct one on the pipe.
+    pub fn codex_pipe(codex_home: &Path, provider_id: &str) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        let home = std::fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_owned());
+        let home = hex16(&Sha256::digest(home.as_os_str().as_bytes()));
+        Self::of(
+            Family::OpenAiResponses,
+            &format!("codex-pipe://{home}/{provider_id}"),
+        )
+    }
+
+    fn of(family: Family, url: &str) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"quip-endpoint-v1\n");
         hasher.update(family.as_str().as_bytes());
         hasher.update(b"\n");
-        hasher.update(format!("{}://{}:{port}{}", base.scheme, base.host, base.path).as_bytes());
-        let digest = hasher.finalize();
-        let mut key = String::with_capacity(16);
-        for byte in &digest[..8] {
-            key.push_str(&format!("{byte:02x}"));
-        }
-        Self(key)
+        hasher.update(url.as_bytes());
+        Self(hex16(&hasher.finalize()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The first 16 hex characters of a digest.
+fn hex16(digest: &[u8]) -> String {
+    let mut key = String::with_capacity(16);
+    for byte in &digest[..8] {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
 }
 
 impl fmt::Debug for EndpointKey {
