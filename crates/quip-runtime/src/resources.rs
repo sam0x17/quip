@@ -340,6 +340,8 @@ impl Inventory<'_> {
                 }
             },
         };
+        #[cfg(test)]
+        slow_discovery(self.environment, self.cancelled);
         let catalog = match skills::discover_with_cancellation(
             &paths,
             &turn.settings,
@@ -376,6 +378,33 @@ impl Inventory<'_> {
             .skill_diagnostics
             .extend(catalog.diagnostics.iter().map(skill_diagnostic));
         Ok(catalog.omitted_diagnostics)
+    }
+}
+
+/// A chat variable that slows skill discovery down in test builds, by the
+/// milliseconds it names, standing in for a slow or very large skill tree.
+/// It is read from the chat's captured environment, so it affects only that
+/// chat.
+#[cfg(test)]
+pub(crate) const SLOW_DISCOVERY: &str = "QUIP_TEST_SLOW_SKILL_DISCOVERY_MS";
+
+/// Waits as [`SLOW_DISCOVERY`] asks, until the request is cancelled.
+#[cfg(test)]
+fn slow_discovery(environment: &[(OsString, OsString)], cancelled: &AtomicBool) {
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    let Some(delay) = environment
+        .iter()
+        .find(|(name, _)| name == SLOW_DISCOVERY)
+        .and_then(|(_, value)| value.to_str()?.parse().ok())
+    else {
+        return;
+    };
+    let until = Instant::now() + Duration::from_millis(delay);
+    while Instant::now() < until && !cancelled.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

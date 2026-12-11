@@ -114,3 +114,6 @@ async fn restart(
         },
     )
 }
+
+#[cfg(test)]
+mod tests;
