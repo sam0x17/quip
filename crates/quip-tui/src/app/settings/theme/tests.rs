@@ -477,17 +477,29 @@ fn choosing_system_clears_the_setting_and_the_run_theme_is_noted() {
     );
 }
 
-/// Choose `mint` in the Theme submenu and save, then wait for the save to finish.
-async fn choose_mint_and_save(app: &mut App) {
-    press(app, KeyCode::Enter);
-    while app.settings.as_ref().unwrap().theme_preview().as_deref() != Some("mint") {
-        press(app, KeyCode::Down);
+/// More presses than any page or theme list here has rows.
+const PRESS_LIMIT: usize = 20;
+
+/// Press `code` until `done` holds. The theme lists wrap around, so the presses stop at
+/// [`PRESS_LIMIT`] and the test fails rather than hangs when the row never comes.
+fn press_until(app: &mut App, code: KeyCode, done: impl Fn(&Modal) -> bool) {
+    for _ in 0..PRESS_LIMIT {
+        if done(app.settings.as_ref().unwrap()) {
+            return;
+        }
+        press(app, code);
     }
-    press(app, KeyCode::Enter);
+    assert!(
+        done(app.settings.as_ref().unwrap()),
+        "not reached after {PRESS_LIMIT} presses of {code:?}"
+    );
+}
+
+/// From the Appearance page, choose "Save and apply changes" on the main page and wait for the
+/// save to finish.
+async fn save_and_wait(app: &mut App) {
     press(app, KeyCode::Esc);
-    while app.settings.as_ref().unwrap().selected != 12 {
-        press(app, KeyCode::Down);
-    }
+    press_until(app, KeyCode::Down, |modal| modal.selected == 12);
     press(app, KeyCode::Enter);
     let (actions, _receiver) = mpsc::channel::<Action>(8);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -499,6 +511,16 @@ async fn choose_mint_and_save(app: &mut App) {
     })
     .await
     .unwrap();
+}
+
+/// Choose `mint` in the Theme submenu and save, then wait for the save to finish.
+async fn choose_mint_and_save(app: &mut App) {
+    press(app, KeyCode::Enter);
+    press_until(app, KeyCode::Down, |modal| {
+        modal.theme_preview().as_deref() == Some("mint")
+    });
+    press(app, KeyCode::Enter);
+    save_and_wait(app).await;
 }
 
 #[tokio::test]
@@ -527,22 +549,10 @@ async fn a_failed_save_keeps_the_draft_and_its_preview() {
 #[tokio::test]
 async fn saving_other_settings_keeps_the_run_theme() {
     let (_root, mut app) = chat(Some("dark"), Some("light"), false);
-    let (actions, _receiver) = mpsc::channel::<Action>(8);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Char(' '));
-    press(&mut app, KeyCode::Esc);
-    while app.settings.as_ref().unwrap().selected != 12 {
-        press(&mut app, KeyCode::Down);
-    }
-    press(&mut app, KeyCode::Enter);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while app.settings.is_some() {
-            app.poll_settings(&actions);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    save_and_wait(&mut app).await;
+    assert!(app.settings.is_none());
     assert_eq!(app.theme.run_override(), Some("light"));
     assert_eq!(accent(), accent_of("light"));
     assert!(!app.thinking);
