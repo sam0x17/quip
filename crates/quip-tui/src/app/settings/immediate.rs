@@ -822,6 +822,16 @@ impl App {
                 if let Some(modal) = &self.settings {
                     modal.note_preference(&write.target.path());
                 }
+                // `/reload` applies the saved Show thinking choice only when
+                // it changed since this terminal applied or saved it.
+                if write.target == Target::Setting(Setting::HideThinking) {
+                    let default = quip_types::Appearance::default().hide_thinking;
+                    let saved = write
+                        .value
+                        .as_deref()
+                        .map_or(default, |value| value == "true");
+                    self.saved_hide_thinking = Some(saved);
+                }
                 // The daemon reads these when it answers, so the chat's
                 // model state follows the save.
                 if matches!(

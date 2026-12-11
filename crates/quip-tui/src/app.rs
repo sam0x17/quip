@@ -433,10 +433,11 @@ struct App {
     mcp: mcp::Manager,
     /// The `/reload` waiting for the daemon and the terminal's own files.
     reload: Option<reload::Reload>,
-    /// The saved Show thinking choice last applied, at startup or by a
-    /// `/settings` save. Ctrl+T, which the reference agent saves, changes only
-    /// `thinking`, so `/reload` applies the saved choice only when the file
-    /// changed it.
+    /// The saved Show thinking choice last applied or saved here: at
+    /// startup, by a `/settings` save, or by a save of Ctrl+T or Show
+    /// thinking that landed. Such a save can be refused, which leaves only
+    /// `thinking` changed, so `/reload` applies the saved choice only when
+    /// the file changed it since.
     saved_hide_thinking: Option<bool>,
     models: models::Controls,
     permissions: permissions::Permissions,

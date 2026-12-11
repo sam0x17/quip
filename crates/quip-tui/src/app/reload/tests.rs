@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     app::tests::{attached, key, running},
     network::Update,
-    settings::{Applied, Draft, SaveFuture, Session, Snapshot},
+    settings::{Applied, Draft, PreferenceFuture, SaveFuture, Session, Snapshot},
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use quip_types::{
@@ -50,7 +50,30 @@ impl Source for Host {
             models: Vec::new(),
             max_instances: None,
             session: Arc::new(Saves),
+            preferences: Default::default(),
+            overview: Default::default(),
         })
+    }
+}
+
+/// A settings host that also saves Show thinking at once, as a settings
+/// file does: Ctrl+T's choice lands in the flag.
+struct Saving(Arc<AtomicBool>);
+
+impl Source for Saving {
+    fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String> {
+        Host(Arc::clone(&self.0)).open(paths)
+    }
+
+    fn set_preference(
+        &self,
+        _paths: &RuntimePaths,
+        path: &str,
+        value: Option<&str>,
+    ) -> PreferenceFuture {
+        assert_eq!(path, "appearance.hide_thinking");
+        self.0.store(value == Some("true"), Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -544,6 +567,36 @@ async fn a_reload_keeps_a_ctrl_t_choice_unless_the_saved_choice_changed() {
     assert!(rx.try_recv().is_err());
 }
 
+/// A Ctrl+T choice that was saved counts as applied, so a later change to
+/// the saved choice made elsewhere still applies at the next reload.
+#[tokio::test]
+async fn a_reload_applies_a_change_made_elsewhere_after_a_saved_ctrl_t_choice() {
+    let hide = Arc::new(AtomicBool::new(false));
+    let (mut app, _root) = hosted_by(Arc::clone(&hide));
+    app.settings_source = Some(Arc::new(Saving(Arc::clone(&hide))) as Arc<dyn Source>);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.apply_appearance(Appearance {
+        hide_thinking: false,
+        expand_tool_output: false,
+        collapse: Default::default(),
+    });
+    app.key(key(KeyCode::Char('t'), KeyModifiers::CONTROL), &tx);
+    assert!(!app.thinking);
+    for _ in 0..500 {
+        if app.poll_preference_writes(&tx) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hide.load(Ordering::SeqCst), "Ctrl+T's choice was saved");
+    assert_eq!(app.saved_hide_thinking, Some(true));
+    // Another terminal shows thinking again in the file.
+    hide.store(false, Ordering::SeqCst);
+    reload_succeeds(&mut app, &tx, &mut rx).await;
+    assert!(app.thinking);
+    assert!(rx.try_recv().is_err());
+}
+
 #[test]
 fn a_failed_reload_changes_nothing_and_says_why() {
     let mut app = attached();
@@ -661,10 +714,11 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(4);
     app.open_settings();
-    // "Apply saved settings / reload resources".
-    for _ in 0..14 {
+    // "Apply saved settings / reload resources", the row above the last one.
+    for _ in 0..64 {
         app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
     }
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     for _ in 0..500 {
         app.poll_settings(&tx);
