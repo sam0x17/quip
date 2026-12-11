@@ -8,8 +8,9 @@
 //! - B2f, `frame.build` and `frame.build.<cause>`: from the receipt of the
 //!   event that made a frame due to the frame on the terminal, for every
 //!   frame of the pass. Gated at 50 ms p95 in full mode, reported in smoke.
-//! - The idle-frame gate, `check.trace.idle_frames`: frames other than the
-//!   logo's while the attached client sits idle with the logo out of view.
+//! - The idle-frame gate, `check.trace.idle_frames`: every frame drawn while
+//!   the attached client sits idle. The fixtures' windows are saturated, so
+//!   the logo is out of view and its frames count too.
 //! - B4i: `ipc.attach_requests` and `ipc.attach_response_bytes` before the
 //!   client's `attach_done` mark, and, against the first fixture, the
 //!   largest response of each action during the attach and 2 s after it
@@ -385,7 +386,7 @@ fn analyze(files: &[TraceFile], steps: &Steps, run: &mut Run) -> Result<Vec<Fram
         Err(problem) => problems.push(problem),
     }
     let idle = match steps.idle {
-        Some((from, to)) => trace_read::idle_frames(client, from, to)
+        Some((from, to)) => trace_read::idle_frames(client, from, to, false)
             .into_iter()
             .cloned()
             .collect(),

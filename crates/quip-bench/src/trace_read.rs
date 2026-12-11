@@ -169,12 +169,15 @@ pub fn frame_ms(frame: &Frame) -> f64 {
     (frame.event_us + frame.build_us + frame.draw_us) as f64 / 1e3
 }
 
-/// Frames other than the logo's that started between `from` and `to`: an
-/// idle client with the logo out of view draws none (design 3).
-pub fn idle_frames(client: &TraceFile, from: u64, to: u64) -> Vec<&Frame> {
+/// The frames that started between `from` and `to`, which an idle client
+/// does not draw (design 3). Where the scenario shows the Q logo
+/// (`logo_shown`), the logo's own frames are allowed while it is on screen;
+/// with the logo out of view, every frame counts, the logo's included.
+pub fn idle_frames(client: &TraceFile, from: u64, to: u64, logo_shown: bool) -> Vec<&Frame> {
     client
         .frames()
-        .filter(|frame| (from..=to).contains(&frame.t_us) && frame.cause != "logo")
+        .filter(|frame| (from..=to).contains(&frame.t_us))
+        .filter(|frame| !(logo_shown && frame.cause == "logo" && frame.logo_visible))
         .collect()
 }
 
@@ -349,15 +352,20 @@ mod tests {
         })
     }
 
-    fn frame(t_us: u64, cause: &'static str) -> Record {
-        Record::Frame(Frame {
+    fn frame_of(t_us: u64, cause: &'static str) -> Frame {
+        Frame {
             t_us,
             cause: Cow::Borrowed(cause),
             event_us: 1_000,
             build_us: 2_000,
             draw_us: 500,
+            logo_visible: true,
             ..Frame::default()
-        })
+        }
+    }
+
+    fn frame(t_us: u64, cause: &'static str) -> Record {
+        Record::Frame(frame_of(t_us, cause))
     }
 
     fn mark(t_us: u64) -> Record {
@@ -470,6 +478,11 @@ mod tests {
                 client(2_500, "read_branch", 2_000_000),
                 frame(2_000, "logo"),
                 frame(2_100, "tick"),
+                // A logo frame with the logo scrolled away.
+                Record::Frame(Frame {
+                    logo_visible: false,
+                    ..frame_of(2_200, "logo")
+                }),
                 END,
             ],
             "",
@@ -557,12 +570,17 @@ mod tests {
         assert_eq!(responses[0], ("get_session".into(), 600));
         assert!(responses.contains(&("get_session_stats".into(), 100)));
 
-        // Idle frames: the logo's are allowed.
-        let idle: Vec<&str> = idle_frames(&tui, 1_900, 2_200)
-            .iter()
-            .map(|frame| frame.cause.as_ref())
-            .collect();
-        assert_eq!(idle, ["tick"]);
+        // Idle frames: with the logo out of view every frame counts, and
+        // where the scenario shows it, only the logo's own frames while it
+        // is on screen are allowed.
+        let idle = |logo_shown| -> Vec<&str> {
+            idle_frames(&tui, 1_900, 2_400, logo_shown)
+                .iter()
+                .map(|frame| frame.cause.as_ref())
+                .collect()
+        };
+        assert_eq!(idle(false), ["logo", "tick", "logo"]);
+        assert_eq!(idle(true), ["tick", "logo"]);
         assert_eq!(frame_ms(tui.frames().next().unwrap()), 3.5);
 
         let unmarked = TraceFile::read(&write(
