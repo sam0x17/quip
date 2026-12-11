@@ -648,6 +648,27 @@ async fn a_failed_step_leaves_its_status_and_no_directory() {
     assert!(rig.fake.requests().is_empty());
 }
 
+/// A credential `claude` prints to stderr, whole or across the cut to 512
+/// bytes, is scrubbed from what the step shows, and the exit's `Debug`
+/// gives only stderr's size.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_on_standard_error_never_shows() {
+    let rig = Rig::new().await;
+    let mut process = rig.launch("stderr_secret", Limits::default()).await;
+    assert_eq!(next(&mut process).await, None);
+    let exit = process.finish().await;
+    assert_eq!(exit.status.unwrap().code(), Some(1));
+    let snapshot = rig.snapshot("x");
+    let shown = exit.stderr(&Scrubber::from_env(&snapshot));
+    rig.key.assert_absent("the shown stderr", &shown);
+    assert!(
+        shown.starts_with("fake claude: auth failed for <redacted>\n"),
+        "the scrubbed text is kept"
+    );
+    rig.key
+        .assert_absent("the exit's Debug", format!("{exit:?}"));
+}
+
 /// A cancel kills the whole process group, a child `claude` started
 /// included, at 0 ms, at 30 ms and mid-stream, and removes the step
 /// directory; partial output read before it stays the caller's.

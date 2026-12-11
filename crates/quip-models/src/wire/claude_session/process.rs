@@ -809,6 +809,7 @@ pub(crate) fn start_identity(_pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quip_external_config::scrub::REDACTED;
 
     #[test]
     fn this_process_has_a_stable_start_identity() {
@@ -826,27 +827,77 @@ mod tests {
         assert!(resident_bytes(std::process::id()).unwrap() > 1024 * 1024);
     }
 
-    #[test]
-    fn standard_error_is_scrubbed_before_the_cut() {
-        let secret = "sk-ant-api03-SENTINELSENTINELSENTINEL";
-        let env = EnvView::from_vars([("ANTHROPIC_API_KEY", secret)]);
-        let scrubber = Scrubber::from_env(&env);
-        let (_dir, step) = scratch_step();
-        let mut text = "x".repeat(MAX_STDERR - 10);
-        text.push(' ');
-        text.push_str(secret);
+    /// The exit of a step that printed `stderr`, the first
+    /// [`STDERR_WINDOW`] bytes of a longer stream when `cut`.
+    fn exit_with_stderr(stderr: &str, cut: bool) -> (tempfile::TempDir, StepExit) {
+        let (dir, step) = scratch_step();
         let exit = StepExit {
             status: None,
             killed: None,
             peak_rss: None,
             pid: 1,
             step,
-            stderr: text.into_bytes(),
-            stderr_cut: false,
+            stderr: stderr.as_bytes().to_vec(),
+            stderr_cut: cut,
         };
+        (dir, exit)
+    }
+
+    /// Standard error is scrubbed whole before it is cut to [`MAX_STDERR`]
+    /// bytes: no part of a secret across that cut shows, whether the
+    /// scrubber knows it by value or by its shape.
+    #[test]
+    fn standard_error_is_scrubbed_before_the_cut() {
+        let token = format!("SENTINEL{}", "0123456789abcdef".repeat(12));
+        let key = "sk-ant-api03-SENTINELSENTINELSENTINEL";
+        let env = EnvView::from_vars([
+            ("ANTHROPIC_AUTH_TOKEN", token.as_str()),
+            ("ANTHROPIC_API_KEY", key),
+        ]);
+        let scrubber = Scrubber::from_env(&env);
+        for (secret, fragment) in [(token.as_str(), "SENTINEL"), (key, "sk-ant")] {
+            // The secret starts 11 bytes before the cut, so the cut alone
+            // would leave its first 11 bytes.
+            let text = format!("{} {secret}", "x".repeat(MAX_STDERR - 12));
+            assert!(text[..MAX_STDERR].ends_with(&secret[..11]));
+            let (_dir, exit) = exit_with_stderr(&text, false);
+            let shown = exit.stderr(&scrubber);
+            assert!(shown.len() <= MAX_STDERR);
+            assert!(!shown.contains(fragment), "{shown}");
+            assert!(shown.ends_with(REDACTED), "{shown}");
+        }
+    }
+
+    /// When standard error ran past the kept window, the secret the window
+    /// ends inside is not whole, so exact matching can't see it; scrubbed
+    /// secrets before it shrink the text until that fragment would show.
+    /// The unfinished last word is dropped instead.
+    #[test]
+    fn a_secret_cut_by_the_kept_window_never_shows() {
+        let token = format!("SENTINEL{}", "0123456789abcdef".repeat(12));
+        let env = EnvView::from_vars([("ANTHROPIC_AUTH_TOKEN", token.as_str())]);
+        let scrubber = Scrubber::from_env(&env);
+        let text = format!(
+            "{} {}{}",
+            "x".repeat(45),
+            format!("{token} ").repeat(20),
+            &token[..30]
+        );
+        assert_eq!(text.len(), STDERR_WINDOW);
+        let (_dir, exit) = exit_with_stderr(&text, true);
         let shown = exit.stderr(&scrubber);
-        assert!(shown.len() <= MAX_STDERR);
-        assert!(!shown.contains("sk-ant-api03-SENT"), "{shown}");
+        assert!(shown.len() < MAX_STDERR, "the window's end is in view");
+        assert!(!shown.contains("SENTINEL"), "{shown}");
+        assert_eq!(shown.matches(REDACTED).count(), 20);
+
+        // The same bytes, when they are the whole stream, end in a whole
+        // word that isn't a secret, and are kept.
+        let whole = format!("{} {token} done", "x".repeat(45));
+        let (_dir, exit) = exit_with_stderr(&whole, false);
+        assert_eq!(
+            exit.stderr(&scrubber),
+            format!("{} {REDACTED} done", "x".repeat(45))
+        );
     }
 
     /// A two-entry session whose text is `PRIVATE-CONVERSATION`.

@@ -34,6 +34,7 @@
 //! | `slow_init` | waits `FAKE_CLAUDE_DELAY_MS` (default 30 s) before any stdout |
 //! | `hang_after_stop` | after `message_stop` prints nothing more and never exits |
 //! | `stderr_flood` | prints about 1 MiB to stderr before `system/init` |
+//! | `stderr_secret` | prints `$ANTHROPIC_API_KEY` to stderr twice, the second time across byte 512, and exits 1 before any stdout |
 //!
 //! `FAKE_CLAUDE_GRANDCHILD=1` starts a long `sleep` in its process group
 //! first, as a child Claude Code might leave behind.
@@ -121,6 +122,14 @@ fn main() {
     );
     match scenario.as_str() {
         "crash_before_init" => fail(1, "fake claude: crashed before init"),
+        "stderr_secret" => {
+            // As a failing client might print its credential: once whole,
+            // once starting just before the transport's 512-byte cut.
+            let key = env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+            let first = format!("fake claude: auth failed for {key}\n");
+            let filler = "x".repeat(500_usize.saturating_sub(first.len() + 1));
+            fail(1, &format!("{first}{filler} {key}"))
+        }
         "slow_init" => {
             let delay = env::var("FAKE_CLAUDE_DELAY_MS")
                 .ok()
