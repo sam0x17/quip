@@ -1589,6 +1589,12 @@ What a terminal chat shows:
   connects again after 100 ms, doubling to 1 s, and sends a prompt again
   with the same command ID, so the next daemon runs it once whether or not
   the old one recorded it. The row goes when a daemon answers.
+- Background reads, such as the capacity status the terminal reads when a
+  prompt is sent, say nothing while the daemon is away. A request the user
+  makes meanwhile, such as `/model`, `/probe`, `/reload` or an extension
+  command, says `Updating Quip to 1e0240e8… Try again when the daemon is
+  back.` in place of its answer; for a daemon nobody is starting, it says
+  the connection error and what to do.
 - Past the wait in the table the row turns red, `The Quip daemon is
   unavailable (2m 31s · reconnecting)`, and the status line adds what to do:
   run `quip doctor`, run `quip start`, or start a foreground daemon. The chat
@@ -1608,21 +1614,41 @@ While a turn waits before its model request, the daemon names the wait in
 the turn's preview once it has lasted 250 ms: `TurnPreview.wait` is
 `{"kind": "engine"}`, `{"kind": "queued", "ahead": 2}` or `{"kind":
 "model"}`. It is an optional field, so the daemon protocol stays at 9, and
-any phase but `waiting_for_model` clears it. `ahead` counts the turns that
-began waiting for the same inference slots earlier and still wait; tokio's
-semaphore serves them first. The progress row says `Queued… (3s · escape to
-interrupt)`, `Queued (2 ahead)…`, `Waiting for the engine…`, `Waiting for the
-GPU…` while the engine's `gpu_wait` is set, or `Loading the model…`. A
-scheduled model retry keeps its `Retrying (1/3) in 5s...` row.
+any phase but `waiting_for_model` clears it. `ahead` counts the turns and
+branch summaries that began waiting for the same inference slots earlier
+and still wait; tokio's semaphore serves them first. The progress row says
+`Queued… (3s · escape to interrupt)`, `Queued (2 ahead)…` or `Waiting for
+the engine…`. Only managed llama.cpp checks the GPU and loads its model
+before the request goes out, so only it shows `Waiting for the GPU…`, while
+the engine's `gpu_wait` is set, or `Loading the model…`; print mode says
+`Loading the model…` for both. Managed oMLX loads the model inside the
+request, which shows as `Working`. A scheduled model retry keeps its
+`Retrying (1/3) in 5s...` row.
+
+A model that does not fit in the memory free now is a wait too. oMLX
+answers such a request with 507, as on December 11, 2026, when a source
+update building beside it left 35.73 GB of the 60.68 GB the model needed.
+The executor neither compacts the chat, since a shorter prompt would not
+fit the model either, nor lowers the engine's context cap. It retries the
+request under the retry policy with the cause `memory`, and the retry row
+says `Waiting for memory: the model needs 60.68GB, and 35.73GB is
+available. Retrying (1/2) in 2s...`. When the retries run out, the turn
+blocks with oMLX's sentence, which says what to free. A prompt that the
+memory guard refuses still compacts.
 
 Print mode writes the same states as single stderr lines when stderr is a
 terminal, and with `--verbose` when it is not: `quip: Updating Quip to
 1e0240e8…`, `quip: Reconnected to the daemon.`, `quip: Queued (2 ahead)…`,
-`quip: Loading the model…` or `quip: Retrying (1/3) in 5s: <error>`, each
-once. It waits as the terminal does, silently without either. A persistent
-chat's turn is sent again with its command ID, and a turn already accepted
-is followed from its cursor on the next daemon. An ephemeral chat goes with
-its daemon, so print mode on one reports the lost connection. Interrupting
+`quip: Loading the model…`, `quip: Waiting for memory: …; retrying (1/2) in
+2s` or `quip: Retrying (1/3) in 5s: <error>`, each once. `Reconnected` follows
+only a state it showed. It waits as the terminal does, silently without
+either. A daemon that drains or goes before the turn is sent took nothing
+print mode follows: the chat is selected and the turn built again on the
+next daemon, and a new saved chat is created by the same command, which a
+daemon that took it answers from its receipt. A persistent chat's turn is
+sent again with its command ID, and a turn already accepted is followed from
+its cursor on the next daemon. An ephemeral chat goes with its daemon once
+its turn is sent, so print mode on one then reports the lost connection. Interrupting
 before the turn was confirmed prints the run and command to inspect once the
 daemon is back. `--json` writes the daemon's states as records before the
 session's: `{"version":1,"type":"status","state":"daemon_updating",
@@ -6136,7 +6162,9 @@ the reference agent 1.8.0, the first also with a bad `--model` and a lone `--pro
 temporary directories and a journal-only daemon.
 
 `--json` emits versioned JSONL records for session start, durable journal events,
-preview snapshots, and run end. Preview cursors and journal cursors are separate;
+preview snapshots, and run end, and `status` records for the daemon's updates
+and restarts, which can come before session start (see [updates, restarts and
+queued turns](#updates-restarts-and-queued-turns)). Preview cursors and journal cursors are separate;
 each preview replaces the previous display snapshot for its lease. Partial tool
 arguments in a preview are display data only. Once a preview's text, reasoning or
 tool-argument tail has dropped bytes from its front, `text_offset`,
