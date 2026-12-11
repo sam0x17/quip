@@ -871,8 +871,15 @@ impl App {
             self.update_theme();
         }
         if outcome.close {
-            self.read_resources_after_save(actions);
-            self.notice(safe_text(&outcome.message));
+            let message = safe_text(&outcome.message);
+            // "Apply saved settings / reload resources" reloads as `/reload`
+            // does; any other save reads the chat's resources again quietly.
+            if outcome.reload {
+                self.reload_after_apply(actions, message);
+            } else {
+                self.read_resources_after_save(actions);
+                self.notice(message);
+            }
         }
         true
     }

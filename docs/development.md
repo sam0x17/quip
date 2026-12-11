@@ -510,6 +510,12 @@ daemons apply saved `next_daemon_start` changes on restart. External inference u
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
 
+When the draft has no changes, the row above **Close** reads **Apply saved
+settings / reload resources**. It applies the saved settings and then reloads
+as `/reload` does, with the panel's message above the reload's own line. A
+reload it cannot start, while a response streams or compaction runs, gets the
+same warning as `/reload`, below the panel's message.
+
 Until the setup transaction finishes, it keeps the settings documents from
 before and after the change in a private record, `service/setup.json` in the
 config directory. Rerun `quip setup` after an interruption to finish or undo
@@ -657,8 +663,9 @@ NUL. The terminal reads both keys when it starts and at `/reload`; when the
 settings cannot be read at `/reload`, it keeps the theme setting and the
 `theme_paths` it read last. A theme chosen in the settings panel and saved
 also applies at once in the terminal that saved it; a hand edit, or a change
-to `theme_paths`, takes effect at the next `/reload` or in the next terminal,
-even when the panel saves other settings in the meantime. Theme names and
+to `theme_paths`, takes effect at the next `/reload`, at **Apply saved settings
+/ reload resources** in `/settings`, or in the next terminal, even when the
+panel saves a changed draft in the meantime. Theme names and
 paths are drawn without their control characters. Neither key is written at
 its default, but a `theme_paths = []` written by hand stays in the file, and
 saving it reports no change. A build from before these keys refuses a file
@@ -4378,9 +4385,10 @@ restart to apply: <paths>. Choose "Apply saved settings / reload resources" in
 settings before it lists the resources, so the listing shows what the chat's
 next turn reads, and a daemon that runs without inference reports neither.
 
-After a `/settings` save the terminal reads the chat's resources again
+After any other `/settings` save the terminal reads the chat's resources again
 without a status, so the listing and the slash menu follow changed
-`prompt_paths` and extensions without `/reload`.
+`prompt_paths` and extensions without `/reload`. **Apply saved settings /
+reload resources** runs the whole reload instead.
 
 ### Terminal preferences
 

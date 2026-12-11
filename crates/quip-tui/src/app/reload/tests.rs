@@ -720,26 +720,35 @@ fn reload_warnings_follow_their_order() {
     }
 }
 
+/// Polls the settings panel as the UI tick does until its save closed it.
+async fn settings_closed(app: &mut App, actions: &mpsc::Sender<Action>) {
+    for _ in 0..500 {
+        app.poll_settings(actions);
+        if app.settings.is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the settings save did not finish");
+}
+
 #[tokio::test]
 async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
     let (mut app, _root) = hosted();
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(4);
     app.open_settings();
-    // "Apply saved settings / reload resources", the row above the last one.
+    // "Automatic Quip updates", two rows above the last one, changes the
+    // draft; "Save and apply changes" below it saves the draft.
     for _ in 0..64 {
         app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
     }
     app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    for _ in 0..500 {
-        app.poll_settings(&tx);
-        if app.settings.is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(app.settings.is_none());
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    settings_closed(&mut app, &tx).await;
     assert!(matches!(rx.try_recv(), Ok(Action::ReadResources(session_id)) if session_id == id));
     assert!(rx.try_recv().is_err());
     assert!(app.reload.is_none());
@@ -748,6 +757,92 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
             .iter()
             .any(|row| row.contains("Reloaded keybindings"))
     );
+}
+
+#[tokio::test]
+async fn apply_saved_settings_reloads_as_reload_does() {
+    let (mut app, _root) = hosted();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    app.transcript.add_notice("Earlier notice".into(), false);
+    app.open_settings();
+    // "Apply saved settings / reload resources", the row above the last
+    // one, with no change in the draft.
+    for _ in 0..64 {
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    }
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    settings_closed(&mut app, &tx).await;
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
+    assert!(rx.try_recv().is_err());
+    assert!(app.reloading());
+    assert!(
+        screen(&mut app)
+            .iter()
+            .any(|row| row.contains("Reloading keybindings"))
+    );
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: reloaded(ResourceInventory::default(), McpReload::Restarted),
+    });
+    finished(&mut app, &tx).await;
+    // The panel's message stays after the reload's rebuild, before its
+    // status.
+    assert_eq!(
+        lines(&mut app),
+        ["Settings saved. New turns use them.", RELOADED]
+    );
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
+    assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    assert!(rx.try_recv().is_err());
+
+    // While a response streams, the panel's message is followed by the
+    // reference agent's refusal.
+    app.run = Some(running(&app));
+    app.reload_after_apply(&tx, "Shared settings applied.".into());
+    assert!(rx.try_recv().is_err());
+    assert!(!app.reloading());
+    assert_eq!(
+        lines(&mut app)[2..],
+        [
+            "Shared settings applied.",
+            "Warning: Wait for the current response to finish before reloading.",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_reload_after_apply_shows_the_panels_message_before_its_error() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    app.transcript.add_notice("Earlier notice".into(), false);
+    app.reload_after_apply(&tx, "Settings saved.".into());
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Err("the daemon did not answer within 30 seconds".into()),
+    });
+    assert!(app.poll_reload(&tx));
+    assert_eq!(
+        lines(&mut app),
+        [
+            "Earlier notice",
+            "Settings saved.",
+            "Error: Reload failed: the daemon did not answer within 30 seconds",
+        ]
+    );
+
+    // A request that cannot be sent starts no reload, and the message
+    // still shows.
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(1);
+    tx.try_send(Action::Latest).unwrap();
+    app.reload_after_apply(&tx, "Shared settings applied.".into());
+    assert!(!app.reloading());
+    assert_eq!(app.status, QUEUE_BUSY);
+    assert_eq!(lines(&mut app), ["Shared settings applied."]);
 }
 
 /// The menu rows for `draft`, typed into the editor.

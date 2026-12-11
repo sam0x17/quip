@@ -172,6 +172,11 @@ pub(super) struct Reload {
     /// The daemon's answer, once it arrived.
     daemon: Option<Result<ResourceReload, String>>,
     client: Client,
+    /// The settings panel's message when its "Apply saved settings /
+    /// reload resources" row started this reload. It shows once the
+    /// rebuild has dropped the earlier lines, ahead of the reload's
+    /// warnings and status, or before the error when the reload fails.
+    notice: Option<String>,
 }
 
 /// The terminal's half.
@@ -221,8 +226,30 @@ impl App {
             session_id,
             daemon: None,
             client,
+            notice: None,
         });
         true
+    }
+
+    /// The settings panel's "Apply saved settings / reload resources"
+    /// applied the saved settings: run `/reload`'s path, with the panel's
+    /// `message` shown where the reload leaves it, or at once when no
+    /// reload starts.
+    pub(super) fn reload_after_apply(&mut self, actions: &mpsc::Sender<Action>, message: String) {
+        if self.reload_refusal().is_some() {
+            // The refusal answers the reload that follows the panel's
+            // message.
+            self.notice(message);
+            self.start_reload(actions);
+            return;
+        }
+        if self.reload.is_none() && !self.start_reload(actions) {
+            self.notice(message);
+            return;
+        }
+        if let Some(reload) = &mut self.reload {
+            reload.notice = Some(message);
+        }
     }
 
     /// `/reload` while a command's receipt is pending. The reference agent's
@@ -268,9 +295,10 @@ impl App {
         }
     }
 
-    /// After a `/settings` save: the daemon lists a chat's prompt paths and
-    /// extensions from the saved settings, so the listing reads them again,
-    /// quietly.
+    /// After a `/settings` save of a draft: the daemon lists a chat's prompt
+    /// paths and extensions from the saved settings, so the listing reads
+    /// them again, quietly. "Apply saved settings / reload resources" runs
+    /// [`App::reload_after_apply`] instead.
     pub(super) fn read_resources_after_save(&self, actions: &mpsc::Sender<Action>) {
         if let Some(session) = &self.session {
             let _ = actions.try_send(Action::ReadResources(session.id));
@@ -317,6 +345,9 @@ impl App {
         };
         let daemon = match reload.daemon {
             Some(Err(message)) => {
+                if let Some(notice) = reload.notice {
+                    self.notice(notice);
+                }
                 self.transcript
                     .add_error(format!("Error: Reload failed: {message}"));
                 self.scroll.scroll_to_end();
@@ -332,6 +363,9 @@ impl App {
         // so this terminal's choice stays unless the saved one changed since
         // it was last applied or saved here.
         self.transcript.clear_notices();
+        if let Some(notice) = reload.notice {
+            self.notice(notice);
+        }
         if let Some(client) = client {
             let client = *client;
             if let Some(appearance) = &client.appearance

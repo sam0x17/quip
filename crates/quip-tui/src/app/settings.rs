@@ -168,6 +168,10 @@ pub(super) struct Outcome {
     /// with `None` inside for `system`. The modal sets it, for a partial
     /// save too: the theme then applies at once and ends `--use-theme`.
     pub theme: Option<Option<String>>,
+    /// Whether the save sent no draft: the row above Close, named "Apply
+    /// saved settings / reload resources" while nothing changed, applied
+    /// the saved settings, and the app then reloads as `/reload` does.
+    pub reload: bool,
 }
 
 /// The terminal's themes, which the Appearance page shows beside the draft and the app fills
@@ -610,6 +614,7 @@ impl Modal {
                 saved: None,
                 appearance: None,
                 theme: None,
+                reload: false,
             },
         };
         self.result = None;
@@ -1593,6 +1598,7 @@ impl Modal {
     fn save(&mut self) {
         let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
+        let applies_saved = draft.is_none();
         let (sender, receiver) = oneshot::channel();
         let (control, progress) = SaveControl::new();
         self.result = Some(PendingSave {
@@ -1615,6 +1621,7 @@ impl Modal {
                             saved: None,
                             appearance: None,
                             theme: None,
+                            reload: false,
                         });
                         return;
                     }
@@ -1628,6 +1635,7 @@ impl Modal {
                     saved: applied.retry,
                     appearance: None,
                     theme: None,
+                    reload: applies_saved,
                 },
                 Err(message) => Outcome {
                     message,
@@ -1636,6 +1644,7 @@ impl Modal {
                     saved: None,
                     appearance: None,
                     theme: None,
+                    reload: false,
                 },
             };
             let _ = sender.send(outcome);
@@ -2533,6 +2542,7 @@ mod tests {
                     saved: None,
                     appearance: None,
                     theme: None,
+                    reload: false,
                 })
                 .is_ok()
         );
@@ -2799,6 +2809,9 @@ mod tests {
             assert!(!modal.pending());
             assert_eq!(outcome.close, !fail);
             assert!(outcome.profile.is_none());
+            // Only "Apply saved settings / reload resources", which saves no
+            // draft, reloads.
+            assert!(!outcome.reload);
             assert!(outcome.message.starts_with(if fail {
                 "Settings changed"
             } else {
@@ -2811,6 +2824,35 @@ mod tests {
             let saved = host.session.saved.lock().unwrap();
             assert_eq!(saved.len(), 1);
             assert!(saved[0].as_ref() == Some(&modal.draft));
+        }
+    }
+
+    #[tokio::test]
+    async fn applying_the_saved_settings_sends_no_draft_and_asks_for_a_reload() {
+        for fail in [false, true] {
+            let (host, mut modal) = fixture(fail);
+            assert_eq!(
+                option(&modal, MainRow::Save),
+                "Apply saved settings / reload resources"
+            );
+            select_row(&mut modal, MainRow::Save);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // A refused apply keeps the panel open and reloads nothing.
+            assert_eq!(outcome.close, !fail);
+            assert_eq!(outcome.reload, !fail);
+            let saved = host.session.saved.lock().unwrap();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].is_none());
         }
     }
 
