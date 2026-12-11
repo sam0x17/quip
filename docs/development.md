@@ -3506,16 +3506,19 @@ A chat command line, `quip` without a subcommand or with `resume` or
 and exits 1 before the terminal changes. An option it does not define prints
 `Error: Unknown option: --foo`. Several long ones share one line, `Error:
 Unknown options: --foo, --bar`, printed only when no other error came first,
-while each short one, such as `-x` or the `z` of `-pz`, gets its own line. An
-option at the end without its value is reported the same way, as in `Error:
-Unknown option: --model`, except `--name`, which prints `Error: --name
-requires a value`, and `--tui-mode`, which prints `Error: --tui-mode requires
-regular or fullscreen`, or `Error: Invalid TUI mode "wide". Valid values:
-regular, fullscreen` for a value it does not take. These lines follow the
-chat flags' own warnings and errors, such as an invalid `--thinking` level,
-and come before the help or the version, so `quip --help --foo` exits 1.
-Other subcommands, and chat options that conflict, such as `--resume
---continue`, keep the parser's own error and exit 2.
+while each short one, such as `-x` or the `z` of `-pz`, gets its own line.
+`-n` with its value attached, as in `-ntt`, `-n=x` or the cluster `-pnt`, is
+refused as typed, `Error: Unknown option: -ntt`, rather than read as a name,
+so a mistyped `-nt` or `-nbt` cannot leave the chat's tools on. An option at
+the end without its value is reported the same way, as in `Error: Unknown
+option: --model`, except `--name`, which prints `Error: --name requires a
+value`, and `--tui-mode`, which prints `Error: --tui-mode requires regular or
+fullscreen`, or `Error: Invalid TUI mode "wide". Valid values: regular,
+fullscreen` for a value it does not take. These lines follow the chat flags'
+own warnings and errors, such as an invalid `--thinking` level, and come
+before the help or the version, so `quip --help --foo` exits 1. Other
+subcommands, and chat options that conflict, such as `--resume --continue`,
+keep the parser's own error and exit 2.
 
 The reference CLI's resource, prompt and trust flags that Quip does not
 implement yet are refused with a reason rather than as unknown options, so a

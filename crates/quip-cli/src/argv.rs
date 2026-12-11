@@ -7,7 +7,8 @@
 //! Only the chat's own arguments are rewritten: those before the first
 //! subcommand and after `resume` or `continue`. Nothing after `--` and no flag
 //! value changes, and how many values a flag takes comes from the clap
-//! definition itself.
+//! definition itself. A chat argument clap would misread, such as `-ntt`,
+//! which it reads as `-n tt`, is marked to be refused as typed instead.
 //!
 //! [`read_leniently`] reads a command line clap refused once more without
 //! each option it refused, so that a chat command line can report them all
@@ -42,11 +43,39 @@ const CHAT_SUBCOMMANDS: [&str; 2] = ["resume", "continue"];
 
 const LIST_MODELS: &str = "list-models";
 
-/// Returns `args`, the program name first, in the form `command` parses.
-pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command) -> Vec<OsString> {
+/// A command line in the form clap parses, with what [`normalize`] changed
+/// in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Line {
+    /// The arguments, the program name first.
+    pub args: Vec<OsString>,
+    /// The indices in `args` of the arguments to refuse as unknown options,
+    /// in order.
+    unknown: Vec<usize>,
+}
+
+impl Line {
+    /// The options refused before clap reads the line, in command-line
+    /// order: each short flag that begins like one of the multi-character
+    /// short flags and has its value attached, such as `-ntt`, `-n=x` or
+    /// the `-pnt` of a cluster. Clap would read the rest of it as the value,
+    /// so a mistyped `-nt` would name the chat and leave its tools on, while
+    /// the reference CLI refuses it as typed.
+    pub fn refused(&self) -> Vec<Refused> {
+        self.unknown
+            .iter()
+            .map(|&index| Refused::Unknown(self.args[index].to_string_lossy().into_owned()))
+            .collect()
+    }
+}
+
+/// Returns `args`, the program name first, in the form `command` parses,
+/// with the arguments to refuse before clap reads them.
+pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command) -> Line {
     command.build();
     let mut args = args.into_iter().peekable();
     let mut normalized: Vec<OsString> = args.next().into_iter().collect();
+    let mut unknown = Vec::new();
     let mut scope = &command;
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str() else {
@@ -104,6 +133,8 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
                 if takes_values(flag) {
                     if index + short.len_utf8() == text.len() {
                         skip_values(flag, &mut args, &mut normalized);
+                    } else if begins_multi_character_short(short) {
+                        unknown.push(normalized.len() - 1);
                     }
                     break;
                 }
@@ -119,7 +150,18 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
             scope = subcommand;
         }
     }
-    normalized
+    Line {
+        args: normalized,
+        unknown,
+    }
+}
+
+/// Whether `short` is the first letter of a multi-character short flag, as
+/// the `n` of `-nt` is.
+fn begins_multi_character_short(short: char) -> bool {
+    PI_SHORT_FLAGS
+        .iter()
+        .any(|(flag, _)| flag[1..].starts_with(short))
 }
 
 fn is_search(arg: &OsStr) -> bool {
@@ -189,21 +231,24 @@ pub enum Refused {
     InvalidValue { flag: String, value: String },
 }
 
-/// Reads `args`, the program name first, with `command`, leaving out each
-/// option it refuses as unknown, as missing its value or, for an option
-/// with a fixed set of values, as given another one, with that value.
-/// Returns what it read and the options it left out, in command-line order,
-/// or `None` when another error remains, which then stands as clap reports
-/// it.
-pub fn read_leniently(
-    args: &[OsString],
-    mut command: Command,
-) -> Option<(ArgMatches, Vec<Refused>)> {
-    let mut args = args.to_vec();
+/// Reads `line` with `command`, leaving out each option [`Line::refused`]
+/// names and each option clap refuses as unknown, as missing its value or,
+/// for an option with a fixed set of values, as given another one, with
+/// that value. Returns what it read and the options it left out, in
+/// command-line order, or `None` when another error remains, which then
+/// stands as clap reports it.
+pub fn read_leniently(line: &Line, mut command: Command) -> Option<(ArgMatches, Vec<Refused>)> {
     // Where each argument left stood on the command line, since clap can
     // refuse a later argument before an earlier option's missing value.
-    let mut positions: Vec<usize> = (0..args.len()).collect();
-    let mut refused = Vec::new();
+    let (mut positions, mut args): (Vec<usize>, Vec<OsString>) = line
+        .args
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter(|(index, _)| !line.unknown.contains(index))
+        .unzip();
+    let mut refused: Vec<(usize, Refused)> =
+        line.unknown.iter().copied().zip(line.refused()).collect();
     // Each pass leaves out at least one argument after the program name.
     for _ in 0..args.len() {
         let error = match command.try_get_matches_from_mut(&args) {
@@ -324,21 +369,31 @@ mod tests {
     use crate::chat_flags::OrderedFlag;
     use clap::{ArgAction, CommandFactory};
 
-    fn run(command: Command, argv: &[&str]) -> Vec<String> {
+    fn normalized(command: Command, argv: &[&str]) -> Line {
         normalize(
             std::iter::once("quip")
                 .chain(argv.iter().copied())
                 .map(OsString::from),
             command,
         )
-        .into_iter()
-        .skip(1)
-        .map(|arg| arg.into_string().unwrap())
-        .collect()
+    }
+
+    fn run(command: Command, argv: &[&str]) -> Vec<String> {
+        normalized(command, argv)
+            .args
+            .into_iter()
+            .skip(1)
+            .map(|arg| arg.into_string().unwrap())
+            .collect()
     }
 
     fn quip(argv: &[&str]) -> Vec<String> {
         run(crate::Arguments::command(), argv)
+    }
+
+    /// `argv` as Quip's command line, normalized.
+    fn line(argv: &[&str]) -> Line {
+        normalized(crate::Arguments::command(), argv)
     }
 
     #[test]
@@ -451,8 +506,8 @@ mod tests {
         }
     }
 
-    /// A short flag whose long flag the command lacks stays as typed, so
-    /// `-ne` there is `-n e`.
+    /// A short flag whose long flag the command lacks stays as typed, and
+    /// is refused rather than read as `-n e`.
     #[test]
     fn a_multi_character_short_flag_stays_as_typed_without_its_long_flag() {
         let command = || {
@@ -468,17 +523,67 @@ mod tests {
             run(command(), &["-ne", "-nt", "-na"]),
             ["-ne", "--no-tools", "-na"]
         );
+        assert_eq!(
+            normalized(command(), &["-ne", "-nt", "-na"]).refused(),
+            [unknown("-ne"), unknown("-na")]
+        );
+    }
+
+    /// `-n` with its value attached begins like a multi-character short
+    /// flag, so it is refused as typed: a mistyped `-nt` would otherwise
+    /// name the chat and leave its tools on.
+    #[test]
+    fn a_name_flag_with_its_value_attached_is_refused_as_typed() {
+        for (argv, expected) in [
+            (&["-ntt", "hello"][..], &["-ntt"][..]),
+            (&["-nfoo"], &["-nfoo"]),
+            (&["-n=x"], &["-n=x"]),
+            (&["-no-tools"], &["-no-tools"]),
+            (&["-pnt", "hello"], &["-pnt"]),
+            (&["-ntb", "-x", "-nbtt"], &["-ntb", "-nbtt"]),
+            (&["resume", "-ntt"], &["-ntt"]),
+            (&["--resume", "-ntt"], &["-ntt"]),
+            // Not with its value apart, nor where it is a value or a word.
+            (&["-n", "tt"], &[]),
+            (&["-n", "-ntt"], &[]),
+            (&["-pn", "-ntt"], &[]),
+            (&["--name=tt"], &[]),
+            (&["--model", "-ntt"], &[]),
+            (&["-t", "-ntt"], &[]),
+            (&["-nt", "-nbt", "-xt", "x"], &[]),
+            (&["--", "-ntt"], &[]),
+            (&["session", "rename", "ID", "-ntt"], &[]),
+        ] {
+            let line = line(argv);
+            let typed: Vec<_> = line
+                .refused()
+                .into_iter()
+                .map(|refused| match refused {
+                    Refused::Unknown(flag) => flag,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(typed, expected, "{argv:?}");
+            // The line is kept as typed.
+            assert_eq!(quip(argv).len(), argv.len(), "{argv:?}");
+        }
+        // Each is left out of the lenient read, in command-line order.
+        let (arguments, refused) = lenient(&["-x", "-ntt", "--foo", "hi"]).unwrap();
+        assert_eq!(refused, [unknown("-x"), unknown("-ntt"), unknown("--foo")]);
+        assert_eq!(arguments.chat.name, None);
+        assert!(!arguments.chat.no_tools);
+        assert_eq!(arguments.prompt, ["hi"]);
+        let (arguments, refused) = lenient(&["-n=x", "-n", "kept"]).unwrap();
+        assert_eq!(refused, [unknown("-n=x")]);
+        assert_eq!(arguments.chat.name.as_deref(), Some("kept"));
     }
 
     /// Reads `argv` leniently with Quip's command, as its arguments and the
     /// options left out.
     fn lenient(argv: &[&str]) -> Option<(crate::Arguments, Vec<Refused>)> {
         use clap::FromArgMatches;
-        let args: Vec<OsString> = std::iter::once("quip")
-            .chain(argv.iter().copied())
-            .map(OsString::from)
-            .collect();
-        let (mut matches, refused) = read_leniently(&args, crate::Arguments::command())?;
+        let line = line(argv);
+        let (mut matches, refused) = read_leniently(&line, crate::Arguments::command())?;
         Some((
             crate::Arguments::from_arg_matches_mut(&mut matches).unwrap(),
             refused,
@@ -584,12 +689,7 @@ mod tests {
         let parse = |argv: &[&str]| {
             use clap::FromArgMatches;
             let matches = crate::Arguments::command()
-                .try_get_matches_from(normalize(
-                    std::iter::once("quip")
-                        .chain(argv.iter().copied())
-                        .map(OsString::from),
-                    crate::Arguments::command(),
-                ))
+                .try_get_matches_from(line(argv).args)
                 .unwrap();
             crate::Arguments::from_arg_matches(&matches).unwrap()
         };

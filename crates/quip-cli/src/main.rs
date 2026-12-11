@@ -538,19 +538,28 @@ fn install_tls_provider() {
 }
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
-    let argv = argv::normalize(std::env::args_os(), Arguments::command());
-    let arguments = match Arguments::try_parse_from(&argv) {
-        Ok(arguments) => arguments,
-        Err(error) => {
-            // A chat command line reports the options clap refused in the
-            // reference CLI's words, after its chat flags' diagnostics, and
-            // exits 1. Its flags are checked before the help or the version
-            // is printed too, and an error among them exits 1 instead. Other
-            // command lines keep clap's error.
-            if let Some(found) = chat_line_diagnostics(&argv) {
+    let line = argv::normalize(std::env::args_os(), Arguments::command());
+    let arguments = match Arguments::try_parse_from(&line.args) {
+        Ok(arguments) if line.refused().is_empty() => arguments,
+        parsed => {
+            // A chat command line reports the options clap refused, and
+            // those the normalizer refused before clap could misread them,
+            // in the reference CLI's words, after its chat flags'
+            // diagnostics, and exits 1. Its flags are checked before the
+            // help or the version is printed too, and an error among them
+            // exits 1 instead. Other command lines keep clap's error, or,
+            // when clap read them, stop at the options the normalizer
+            // refused.
+            let found = chat_line_diagnostics(&line).or_else(|| {
+                parsed
+                    .is_ok()
+                    .then(|| diagnostics::with_refused(Vec::new(), line.refused()))
+            });
+            if let Some(found) = found {
                 diagnostics::report(found)?;
             }
-            error.exit()
+            // Each refused option is an error, so only clap's error is left.
+            parsed.unwrap_or_else(|error| error.exit())
         }
     };
     #[cfg(target_os = "macos")]
@@ -588,14 +597,14 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(run(arguments))
 }
 
-/// The diagnostics of a chat command line clap refused, or that asks for
-/// the help or the version, which clap answers as soon as it reads `--help`
-/// or `--version`. The command line is read again with those as plain
-/// switches and without each option clap refused as unknown or missing its
-/// value, so every chat flag is checked wherever it stands, and the refused
-/// options are reported after them. A command line for another command, or
-/// one that still does not parse, has none, and clap's error stands.
-fn chat_line_diagnostics(argv: &[std::ffi::OsString]) -> Option<Vec<chat_setup::Diagnostic>> {
+/// The diagnostics of a chat command line clap refused, that holds an
+/// option the normalizer refused, or that asks for the help or the version,
+/// which clap answers as soon as it reads `--help` or `--version`. The
+/// command line is read again with those as plain switches and without each
+/// refused option, so every chat flag is checked wherever it stands, and
+/// the refused options are reported after them. A command line for another
+/// command, or one that still does not parse, has none.
+fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic>> {
     use clap::{Arg, ArgAction, FromArgMatches};
     let plain = |command: clap::Command| {
         command
@@ -617,7 +626,7 @@ fn chat_line_diagnostics(argv: &[std::ffi::OsString]) -> Option<Vec<chat_setup::
     let command = plain(Arguments::command())
         .mut_subcommand("resume", plain)
         .mut_subcommand("continue", plain);
-    let (mut matches, refused) = argv::read_leniently(argv, command)?;
+    let (mut matches, refused) = argv::read_leniently(line, command)?;
     let arguments = Arguments::from_arg_matches_mut(&mut matches).ok()?;
     matches!(
         arguments.command,
@@ -1659,7 +1668,8 @@ mod tests {
             (vec!["--", "--updated-from"], ChatTarget::New),
         ] {
             let argv = ["quip", "--updated-from", "0.1.0"].into_iter().chain(rest);
-            let argv = argv::normalize(argv.map(std::ffi::OsString::from), Arguments::command());
+            let argv =
+                argv::normalize(argv.map(std::ffi::OsString::from), Arguments::command()).args;
             let arguments = Arguments::try_parse_from(&argv).unwrap();
             assert_eq!(arguments.updated_from.as_deref(), Some("0.1.0"), "{argv:?}");
             assert_eq!(chat_target(&arguments).unwrap(), Some(expected), "{argv:?}");

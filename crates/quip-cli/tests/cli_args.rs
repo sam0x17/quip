@@ -232,6 +232,34 @@ fn an_unknown_option_or_a_missing_value_exits_1_in_the_reference_words() {
     }
 }
 
+/// `-n` with its value attached begins like a multi-character short flag,
+/// so it is refused as typed instead of naming the chat: a mistyped `-nt`
+/// must not leave the chat's tools on.
+#[test]
+fn a_name_flag_with_its_value_attached_is_an_unknown_option() {
+    let fixture = Fixture::new();
+    for (arguments, stderr) in [
+        (
+            &["-p", "-ntt", "hello"][..],
+            "Error: Unknown option: -ntt\n",
+        ),
+        (&["-nfoo"], "Error: Unknown option: -nfoo\n"),
+        (&["-n=x", "hello"], "Error: Unknown option: -n=x\n"),
+        (&["-no-tools"], "Error: Unknown option: -no-tools\n"),
+        (&["-pnt", "hello"], "Error: Unknown option: -pnt\n"),
+        (&["resume", "-ntb"], "Error: Unknown option: -ntb\n"),
+        (
+            &["-ntt", "-x", "--foo", "-nfoo"],
+            "Error: Unknown option: -ntt\nError: Unknown option: -x\nError: Unknown option: -nfoo\n",
+        ),
+        (&["-ntt", "--help"], "Error: Unknown option: -ntt\n"),
+        // Before another subcommand too, where it would have been the name.
+        (&["-ntt", "status"], "Error: Unknown option: -ntt\n"),
+    ] {
+        fixture.refused(arguments, stderr);
+    }
+}
+
 /// Other commands keep clap's own error and its exit code 2, and so do the
 /// chat options' conflicts.
 #[test]
