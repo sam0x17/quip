@@ -33,8 +33,8 @@
 //! calls, then ends. A session step parks the thread for the chat's next
 //! step, which answers the held calls (CP §5), when the thread holds exactly
 //! what Quip would send a fresh one: no request Codex made on its own, no
-//! record Quip didn't expect, and Codex's output items equal, as the model
-//! sees them, to Quip's replay of the response. Otherwise, and in per-step
+//! record Quip didn't expect, and Codex's output items, of every type, equal,
+//! as the model sees them, to Quip's replay of the response. Otherwise, and in per-step
 //! mode, the thread is released: its open turn is interrupted, which makes
 //! Codex settle the held calls itself without sampling again, and the
 //! thread is unsubscribed. A call outside the `quip` namespace means
@@ -136,7 +136,8 @@ pub(crate) struct Adapter {
     calls: Vec<String>,
     foreign: usize,
     undeclared: usize,
-    /// The model's output items exactly as Codex reported them, in order.
+    /// The model's output items exactly as Codex reported them, in order:
+    /// every item that isn't one of Codex's records, of whatever type.
     outputs: Vec<Value>,
 }
 
@@ -221,7 +222,10 @@ impl Adapter {
             return Vec::new();
         };
         let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
-        if matches!(kind, "message" | "reasoning" | "function_call") && !is_codex_record(item) {
+        // An item of a type Quip doesn't replay stays in Codex's copy of the
+        // thread all the same, so it goes in too: the thread then holds
+        // something Quip's replay lacks, and isn't kept (CP §5.2).
+        if !is_codex_record(item) {
             self.outputs.push(item.clone());
         }
         match kind {
@@ -645,6 +649,7 @@ impl CodexPipeStream {
             || self.adapter.foreign > 0
             || self.adapter.undeclared > 0
             || self.unexpected > 0
+            || self.mapper.unknown_events() > 0
             || self.thread_closed
         {
             return None;
@@ -1337,6 +1342,30 @@ mod tests {
         ] {
             assert_eq!(is_codex_record(&item), record, "{item}");
         }
+    }
+
+    /// Every item Codex reports that isn't one of its records is kept for
+    /// the parking check, an item of a type Quip doesn't replay included, so
+    /// the check sees what Quip's replay lacks.
+    #[test]
+    fn every_output_item_is_kept_for_the_parking_check() {
+        let mut adapter = adapter(&["read"]);
+        let mut mapper = mapper();
+        let compaction =
+            json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"});
+        let message = json!({"type": "message", "role": "assistant",
+                             "content": [{"type": "output_text", "text": "Done."}]});
+        let mut events = adapter.raw_item(&compaction);
+        events.extend(adapter.raw_item(&message));
+        events.extend(
+            adapter
+                .raw_item(&json!({"type": "function_call_output", "call_id": "c", "output": "x"})),
+        );
+        events.push(Adapter::completed(None));
+        run(&mut mapper, events);
+        assert_eq!(adapter.outputs, [compaction, message]);
+        assert_eq!(mapper.unknown_events(), 1);
+        assert_eq!(mapper.finish().unwrap().text, "Done.");
     }
 
     #[test]

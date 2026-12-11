@@ -387,6 +387,40 @@ async fn outputs_that_dont_match_the_held_calls_start_fresh() {
     assert!(!loaded(&record).contains(&thread.as_str()));
 }
 
+/// An output item of a type Quip doesn't replay, such as `compaction`,
+/// would stay in Codex's copy of the thread but not in Quip's history, so
+/// the thread is released instead of parked, and the chat's next step
+/// starts fresh with exactly Quip's history (CP §5.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_output_item_quip_doesnt_replay_keeps_the_thread_from_being_parked() {
+    let mut fake = Fake::start("unknown_item");
+    let provider = fake.provider(chat(&fake, "chat-1"));
+    let first = step(&provider, opening(), &["read"]).await;
+    assert_eq!(first.result().unwrap().text, "Hello from Codex.");
+    assert!(!first.parked());
+    let thread = first.thread_id().clone();
+    let mut grown = with_response(opening(), first.result().unwrap());
+    drop(first);
+    let record = fake
+        .record_when(|record| unsubscribed(record).contains(&thread.as_str()))
+        .await;
+    assert!(!loaded(&record).contains(&thread.as_str()));
+    assert_eq!(provider.pipe().live_sessions(), 0);
+
+    grown.push(RequestMessage::user("again"));
+    let second = step(&provider, grown, &["read"]).await;
+    assert_eq!(second.thread_use(), ThreadUse::Fresh);
+    assert_ne!(second.thread_id(), &thread);
+    drop(second);
+    let record = fake.record();
+    no_violations(&record);
+    let input = request_input(&record, 1);
+    assert!(
+        input.iter().all(|item| item["type"] != "compaction"),
+        "{input:#?}"
+    );
+}
+
 /// Cancel interrupts the turn, keeps the partial output and releases the
 /// thread, whether the stream is cancelled or dropped (CP §8.3). The chat's
 /// next step starts fresh.

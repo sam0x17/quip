@@ -68,6 +68,9 @@ pub enum Scenario {
     /// As `Stall`, but `turn/start` is never answered: the turn starts and
     /// reports `turn/started` all the same.
     TurnStartAnswerLost,
+    /// A text answer after an output item of a type Quip doesn't replay: a
+    /// `compaction` item with opaque content.
+    UnknownItem,
 }
 
 /// How many `turn/interrupt` requests [`Scenario::OverloadedInterrupt`]
@@ -99,6 +102,7 @@ impl Scenario {
             "slow_interrupt" => Self::SlowInterrupt,
             "overloaded_interrupt" => Self::OverloadedInterrupt,
             "turn_start_answer_lost" => Self::TurnStartAnswerLost,
+            "unknown_item" => Self::UnknownItem,
             _ => return None,
         })
     }
@@ -202,6 +206,16 @@ impl Scenario {
                 response.stalls = true;
             }
             (Self::Silent, _) => response.stalls = true,
+            (Self::UnknownItem, _) => {
+                response.outputs.push(Output::Item(json!({
+                    "type": "compaction", "id": format!("cmp_fake_{tag}_{number}"),
+                    "encrypted_content": "opaque-probe",
+                })));
+                response.text(
+                    &format!("msg_fake_{tag}_{number}"),
+                    &["Hello", " from Codex."],
+                );
+            }
             _ => response.text(
                 &format!("msg_fake_{tag}_{number}"),
                 &["Hello", " from Codex."],
