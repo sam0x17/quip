@@ -526,8 +526,13 @@ impl PipeInner {
         lock(&self.extra_disabled).iter().cloned().collect()
     }
 
-    /// Turns `name` off for later threads; `false` when it already was.
+    /// Turns `name` off for later threads; `false` when it already was, or
+    /// when no thread's config can address it ([`quip_codex_pipe::addressable`]),
+    /// which every later `thread/start` would then fail on.
     pub(crate) fn disable_mcp(&self, name: &str) -> bool {
+        if !quip_codex_pipe::addressable(name) {
+            return false;
+        }
         let added = lock(&self.extra_disabled).insert(name.to_owned());
         if added {
             self.notice(PipeNotice::McpServerDisabled {

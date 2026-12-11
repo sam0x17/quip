@@ -71,6 +71,11 @@ pub enum Scenario {
     /// An MCP server reports starting for the thread only once the turn
     /// has started, after the request went out.
     McpStartupAfterTurn,
+    /// As `McpStartupStatus`, for a server named `@scope/docs`.
+    McpStartupScoped,
+    /// An MCP server named `my.server`, which no thread config can address,
+    /// reports starting for the first thread right after `thread/start`.
+    McpStartupDotted,
     /// The scaffold holds a developer message besides Quip's system
     /// prompt, as a thread whose permissions text wasn't turned off would.
     EchoExtraDeveloper,
@@ -157,6 +162,8 @@ impl Scenario {
             "mcp_startup_late" => Self::McpStartupLate,
             "mcp_startup_stubborn" => Self::McpStartupStubborn,
             "mcp_startup_after_turn" => Self::McpStartupAfterTurn,
+            "mcp_startup_scoped" => Self::McpStartupScoped,
+            "mcp_startup_dotted" => Self::McpStartupDotted,
             "echo_extra_developer" => Self::EchoExtraDeveloper,
             "echo_functions_namespace" => Self::EchoFunctionsNamespace,
             "echo_changed" => Self::EchoChanged,

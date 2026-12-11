@@ -523,6 +523,70 @@ async fn an_mcp_server_starting_before_the_turn_is_turned_off_and_the_step_retri
     assert!(record["requests"].as_array().unwrap().is_empty());
 }
 
+/// A server whose name holds any character Codex allows but the dot, such
+/// as `@scope/docs`, is turned off by name like any other. One whose name
+/// has a dot can't be: Codex splits a config key on every dot, so
+/// `mcp_servers.my.server.enabled` would address another key. The step
+/// fails as impure without retrying, nothing is turned off, and the
+/// pipe's later threads start as before; a route that names such a server
+/// leaves it out of the thread's config.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_server_a_thread_config_cant_address_fails_the_step_without_poisoning_the_pipe() {
+    let mut fake = Fake::start("mcp_startup_scoped");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert_eq!(
+        provider.pipe().take_notices(),
+        [PipeNotice::McpServerDisabled {
+            name: "@scope/docs".into()
+        }]
+    );
+    drop(stream);
+    let record = fake.released(2).await;
+    no_violations(&record);
+    let starts = frames(&record, "thread/start");
+    assert_eq!(
+        starts[1]["params"]["config"]["mcp_servers.@scope/docs.enabled"],
+        false
+    );
+
+    let mut fake = Fake::start("mcp_startup_dotted");
+    let mut settings = fake.settings(PROVIDER);
+    settings.disabled_mcp_servers = vec!["other.server".into(), "docs".into()];
+    let provider = fake.provider(settings);
+    let error = provider.stream(hello()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Refused);
+    assert_eq!(error.provider_code.as_deref(), Some(PURITY));
+    assert!(
+        error.message.contains("can't turn off"),
+        "{}",
+        error.message
+    );
+    assert!(provider.pipe().take_notices().is_empty());
+    // The next step starts its thread as the first did, and runs.
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert_eq!(texts(&events), ["Hello", " from Codex."]);
+    drop(stream);
+    let record = fake.released(2).await;
+    no_violations(&record);
+    let starts = frames(&record, "thread/start");
+    assert_eq!(starts.len(), 2);
+    for start in &starts {
+        let disabled: Vec<&str> = start["params"]["config"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| key.starts_with("mcp_servers."))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(disabled, ["mcp_servers.docs.enabled"]);
+    }
+}
+
 /// The limit of the pre-flight check: a server whose status arrives only
 /// after `turn/start` fails the step as impure once the request has gone
 /// out.

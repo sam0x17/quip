@@ -977,8 +977,14 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
                 .map(str::to_owned)
         })
         .collect();
-    let starts_mcp = !mcp_disabled.contains("docs");
     state.next_thread += 1;
+    let starting = match state.scenario {
+        Scenario::McpStartupStatus if !mcp_disabled.contains("docs") => Some("docs"),
+        Scenario::McpStartupStubborn => Some("docs"),
+        Scenario::McpStartupScoped if !mcp_disabled.contains("@scope/docs") => Some("@scope/docs"),
+        Scenario::McpStartupDotted if state.next_thread == 1 => Some("my.server"),
+        _ => None,
+    };
     let thread_id = format!("thr-fake-{:04}", state.next_thread);
     state.threads.insert(
         thread_id.clone(),
@@ -1040,13 +1046,11 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
             "multiAgentMode": "explicitRequestOnly",
         }),
     );
-    if state.scenario == Scenario::McpStartupStatus && starts_mcp
-        || state.scenario == Scenario::McpStartupStubborn
-    {
+    if let Some(name) = starting {
         state.notify_thread(
             &thread_id,
             "mcpServer/startupStatus/updated",
-            json!({"name": "docs", "status": "starting"}),
+            json!({"name": name, "status": "starting"}),
         );
     }
 }
@@ -1089,6 +1093,10 @@ fn check_config(
                     | "model_verbosity"
             );
         let mcp = key.starts_with("mcp_servers.") && key.ends_with(".enabled");
+        if mcp && key.matches('.').count() != 2 {
+            // Codex splits the key on every dot: it addresses another server.
+            state.violation(format!("config key {key} addresses another key"));
+        }
         let retries = key.starts_with(&format!("model_providers.{provider}."))
             && (key.ends_with(".request_max_retries") || key.ends_with(".stream_max_retries"));
         if mcp && *value != json!(false) || retries && *value != json!(0) {

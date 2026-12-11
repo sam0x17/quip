@@ -267,9 +267,18 @@ impl CodexPipeProvider {
     }
 
     /// The MCP servers a thread turns off: the route's, and those the pipe
-    /// found starting although the route didn't name them (CP §12.1).
+    /// found starting although the route didn't name them (CP §12.1). A
+    /// name no thread's config can address ([`quip_codex_pipe::addressable`])
+    /// is left out: should that server start for a thread, the step fails
+    /// as impure.
     fn disabled_servers(&self) -> Vec<String> {
-        let mut servers = self.settings.disabled_mcp_servers.clone();
+        let mut servers: Vec<String> = self
+            .settings
+            .disabled_mcp_servers
+            .iter()
+            .filter(|name| quip_codex_pipe::addressable(name))
+            .cloned()
+            .collect();
         servers.extend(self.pipe.inner.extra_disabled());
         servers.sort();
         servers.dedup();
@@ -505,6 +514,11 @@ impl CodexPipeProvider {
                 Err(Opening::RawEventsRefused) => {
                     return Err(pipe::version_blocked(
                         "Codex refused a thread without raw events".into(),
+                    ));
+                }
+                Err(Opening::Mcp(name)) if !quip_codex_pipe::addressable(&name) => {
+                    return Err(stream::purity(
+                        "an MCP server starting for the thread that a thread's config can't turn off",
                     ));
                 }
                 Err(Opening::Mcp(name))

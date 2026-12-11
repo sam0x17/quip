@@ -58,7 +58,7 @@ pub use messages::{
 };
 pub use methods::{
     FixedValue, METHODS, OPTED_OUT_NOTIFICATIONS, PURITY_OVERRIDES, ServiceTier, ThreadConfig,
-    ThreadStart, ToolCallAnswer, ToolOutput,
+    ThreadStart, ToolCallAnswer, ToolOutput, addressable,
 };
 pub use rpc::{RequestId, ThreadId, TurnId};
 

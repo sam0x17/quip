@@ -346,14 +346,22 @@ impl Serialize for ThreadConfig {
     }
 }
 
-/// A name that is one segment of a dotted config key: a dot or an empty
-/// name would address another key.
+/// Whether `name` can be one segment of a dotted key in `thread/start`'s
+/// `config`. Codex splits each key on `.` alone
+/// (`config/src/overrides.rs`, `apply_toml_override`), so a dot or an
+/// empty name would address another key: an MCP server named `my.server`
+/// can't be turned off for a thread. Taken: the characters Codex allows in
+/// an MCP server name (`^[a-zA-Z0-9_:@/.-]+$`) but the dot.
+pub fn addressable(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':' | b'@' | b'/')
+        })
+}
+
+/// `name` as one segment of a dotted config key ([`addressable`]).
 fn config_key_segment(name: &str) -> Result<&str, &'static str> {
-    let valid = !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
-    valid
+    addressable(name)
         .then_some(name)
         .ok_or("an MCP server or provider name isn't a plain config key")
 }
@@ -520,12 +528,26 @@ mod tests {
 
     #[test]
     fn config_keys_take_plain_names_only() {
-        for name in ["a.b", "", "x y"] {
+        for name in ["a.b", "", "x y", "a\nb"] {
+            assert!(!addressable(name), "{name:?}");
             let mut params = start();
             params.config.disabled_mcp_servers = vec![name.into()];
             assert!(
                 Request::ThreadStart(Box::new(params)).frame(1).is_err(),
                 "{name:?}"
+            );
+        }
+        // Every other character Codex allows in an MCP server name.
+        for name in ["@scope/docs", "srv:1", "a_b-C9"] {
+            assert!(addressable(name), "{name:?}");
+            let mut params = start();
+            params.config.disabled_mcp_servers = vec![name.into()];
+            let frame: Value =
+                serde_json::from_str(&Request::ThreadStart(Box::new(params)).frame(1).unwrap())
+                    .unwrap();
+            assert_eq!(
+                frame["params"]["config"][format!("mcp_servers.{name}.enabled")],
+                false
             );
         }
         let mut relative = start();
