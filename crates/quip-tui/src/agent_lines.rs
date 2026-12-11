@@ -5,7 +5,7 @@
 
 use quip_types::*;
 
-/// The pending area's agent lines, drawn below Pi's queued-input lines and
+/// The pending area's agent lines, drawn below the upstream queued-input lines and
 /// their `Alt+Up` hint, in the same dim style.
 pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String> {
     let mut lines = Vec::new();

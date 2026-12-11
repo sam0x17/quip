@@ -1,4 +1,4 @@
-//! Pi-inspired terminal client. Execution always belongs to the daemon.
+//! Upstream-inspired terminal client. Execution always belongs to the daemon.
 
 mod agent_lines;
 mod agents;
@@ -88,8 +88,8 @@ pub enum TuiError {
     /// No daemon answered when the chat opened.
     #[error("{0}")]
     Unreachable(String),
-    /// Pi's error for a launch that cannot continue, with its own `Error: `
-    /// prefix. Pi prints it in red on stderr and exits 1.
+    /// The upstream error for a launch that cannot continue, with its own `Error: `
+    /// prefix. Upstream prints it in red on stderr and exits 1.
     #[error("{0}")]
     Failure(String),
 }

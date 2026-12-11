@@ -38,11 +38,11 @@ use std::{
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// The format of `applied-settings.json`, independent of the settings schema.
 pub const APPLIED_RECORD_VERSION: u32 = 1;
-/// qwen-pi's configuration limit: eight times its 1 MiB prompt limit, which
+/// The earlier install's configuration limit: eight times its 1 MiB prompt limit, which
 /// leaves room for TOML escaping of a long prompt.
 pub const MAX_SETTINGS_BYTES: usize = 8 * 1024 * 1024;
 /// Interim preview ceiling; larger custom prompts are rejected before saving.
-// Interim preview limit. TODO: restore qwen-pi's 1 MiB prompt capacity with
+// Interim preview limit. TODO: restore the earlier install's 1 MiB prompt capacity with
 // blob-backed system sections that preserve compaction and replay before
 // settings migration is complete. Oversized imports must fail, never truncate.
 pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;

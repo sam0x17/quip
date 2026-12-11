@@ -1,4 +1,4 @@
-//! Pi's theme tokens (`theme-tokens.js`), in the order theme files and Pi's schema use.
+//! The upstream theme tokens (`theme-tokens.js`), in the order theme files and the upstream schema use.
 
 use crate::palette;
 use Slot::{Background as Bg, Foreground as Fg};

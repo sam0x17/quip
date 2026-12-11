@@ -655,7 +655,7 @@ async fn load_entries(
                 .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?
                 .len();
             inline_bytes = inline_bytes.saturating_add(node_bytes);
-            // Pi fits the recent end of a divergent path when the entire branch
+            // The summary fits the recent end of a divergent path when the entire branch
             // cannot fit. Keep bounded records here and expand verified blobs
             // incrementally inside the summarizer.
             if inline_bytes > MAX_INLINE_HISTORY_BYTES || entries.len() >= MAX_SOURCE_NODES {

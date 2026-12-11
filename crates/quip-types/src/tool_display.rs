@@ -36,7 +36,7 @@ pub struct ToolDisplay {
     pub created: Option<bool>,
     /// Lines in an `edit`'s file after the edit, counted as [`str::lines`]
     /// counts them. With [`ToolDisplay::final_newline`] and the added and
-    /// removed lines, a client numbers the patch as Pi numbers its diff and
+    /// removed lines, a client numbers the patch as a diff of the file and
     /// knows whether lines follow the last hunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_lines: Option<u64>,

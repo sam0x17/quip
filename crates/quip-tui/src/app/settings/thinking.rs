@@ -3,7 +3,7 @@
 
 use super::{ListPage, Modal};
 use crate::app::models::level_description;
-use quip_types::PiThinkingLevel;
+use quip_types::ThinkingLevel;
 
 const TITLE: &str = "Default thinking level for new chats";
 const USE_BACKEND: &str = "Use backend default";
@@ -12,7 +12,7 @@ const NEAREST_LEVEL: &str = "Each model uses the nearest level it offers";
 
 /// The main page's row: the draft's level, else the backend's default and
 /// the level it gives when that is known, as a budget shows `auto (N)`.
-pub(super) fn row(level: Option<PiThinkingLevel>, backend: Option<PiThinkingLevel>) -> String {
+pub(super) fn row(level: Option<ThinkingLevel>, backend: Option<ThinkingLevel>) -> String {
     match (level, backend) {
         (Some(level), _) => format!("Default thinking: {}", level.as_str()),
         (None, Some(backend)) => {
@@ -27,7 +27,7 @@ impl Modal {
     /// the global default while no default is saved; a saved default takes
     /// its place there, so a draft that drops the saved one shows no level
     /// until it is saved.
-    pub(super) fn backend_thinking(&self) -> Option<PiThinkingLevel> {
+    pub(super) fn backend_thinking(&self) -> Option<ThinkingLevel> {
         self.live
             .thinking_default
             .filter(|_| self.original.thinking_default.is_none())
@@ -35,8 +35,8 @@ impl Modal {
 
     /// Quip's levels, with a saved level Quip's models do not offer in its
     /// place among the levels.
-    pub(super) fn thinking_choices(&self) -> Vec<PiThinkingLevel> {
-        PiThinkingLevel::ALL
+    pub(super) fn thinking_choices(&self) -> Vec<ThinkingLevel> {
+        ThinkingLevel::ALL
             .into_iter()
             .filter(|level| {
                 level.reasoning().is_some() || self.draft.thinking_default == Some(*level)

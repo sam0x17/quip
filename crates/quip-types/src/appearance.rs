@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 /// Presentation preferences shared by the settings host and terminal client.
 ///
 /// The defaults are the compact transcript: thinking hidden and every kind of
-/// successful tool call folded into one-line rows. [`Appearance::pi`] is Pi
-/// 1.8's transcript.
+/// successful tool call folded into one-line rows. [`Appearance::full`] is the
+/// full transcript.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
@@ -32,13 +32,13 @@ impl Default for Appearance {
 pub enum TranscriptPreset {
     /// Every switch on and thinking hidden.
     Compact,
-    /// Every switch off and thinking shown: Pi 1.8's transcript.
-    Pi,
+    /// Every switch off and thinking shown: the full transcript.
+    Full,
 }
 
 impl Appearance {
-    /// Pi 1.8's transcript: no folded rows, and thinking shown.
-    pub fn pi() -> Self {
+    /// The full transcript: no folded rows, and thinking shown.
+    pub fn full() -> Self {
         Self {
             hide_thinking: false,
             expand_tool_output: false,
@@ -52,7 +52,7 @@ impl Appearance {
         if self.collapse == Collapse::default() && self.hide_thinking {
             Some(TranscriptPreset::Compact)
         } else if self.collapse == Collapse::none() && !self.hide_thinking {
-            Some(TranscriptPreset::Pi)
+            Some(TranscriptPreset::Full)
         } else {
             None
         }
@@ -62,7 +62,7 @@ impl Appearance {
     pub fn apply(&mut self, preset: TranscriptPreset) {
         let (hide_thinking, collapse) = match preset {
             TranscriptPreset::Compact => (true, Collapse::default()),
-            TranscriptPreset::Pi => (false, Collapse::none()),
+            TranscriptPreset::Full => (false, Collapse::none()),
         };
         self.hide_thinking = hide_thinking;
         self.collapse = collapse;
@@ -71,7 +71,7 @@ impl Appearance {
 
 /// `[appearance.collapse]`: which kinds of successful tool call the
 /// transcript folds into one-line rows. A kind whose switch is off is drawn
-/// in Pi's tool box.
+/// in a full tool box.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Collapse {
@@ -122,21 +122,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_compact_and_the_pi_preset_is_pi() {
+    fn defaults_are_compact_and_the_full_preset_is_full() {
         let compact = Appearance::default();
         assert!(compact.hide_thinking && !compact.expand_tool_output);
         assert_eq!(compact.preset(), Some(TranscriptPreset::Compact));
-        assert_eq!(Appearance::pi().preset(), Some(TranscriptPreset::Pi));
+        assert_eq!(Appearance::full().preset(), Some(TranscriptPreset::Full));
         let mut custom = Appearance::default();
         custom.collapse.changes = false;
         assert_eq!(custom.preset(), None);
         custom.expand_tool_output = true;
-        custom.apply(TranscriptPreset::Pi);
+        custom.apply(TranscriptPreset::Full);
         assert_eq!(
             custom,
             Appearance {
                 expand_tool_output: true,
-                ..Appearance::pi()
+                ..Appearance::full()
             }
         );
         custom.apply(TranscriptPreset::Compact);
@@ -173,7 +173,7 @@ mod tests {
             written,
             serde_json::json!({"hide_thinking": false, "expand_tool_output": false})
         );
-        let written = serde_json::to_value(Appearance::pi()).unwrap();
+        let written = serde_json::to_value(Appearance::full()).unwrap();
         assert_eq!(written["collapse"]["reads"], false);
     }
 }

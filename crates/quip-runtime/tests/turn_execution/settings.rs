@@ -668,8 +668,8 @@ fn effort(request: &Value) -> &str {
 }
 
 /// A saved default or per-model level reaches the next turn without a
-/// restart, clamped to the levels the model offers, as Pi clamps a level it
-/// applies. A running turn keeps the levels it started with, and a chat's
+/// restart, clamped to the levels the model offers, as any applied level
+/// is. A running turn keeps the levels it started with, and a chat's
 /// own level comes first.
 #[tokio::test]
 async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
@@ -684,18 +684,18 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
     assert_eq!(initial.thinking_default.as_deref(), Some("high"));
     assert_eq!(display_profile(&mut client).await.thinking, "high");
 
-    // Pi's minimal is clamped up to the first level the model offers.
+    // Minimal is clamped up to the first level the model offers.
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Minimal),
+            default: Some(ThinkingLevel::Minimal),
             ..ThinkingPreferences::default()
         },
     );
     let minimal = state(&mut client, session.id).await;
     assert_eq!(minimal.display.thinking, "low");
     assert_eq!(minimal.default_thinking, Some(ReasoningLevel::Low));
-    // Pi marks the global default as saved, so no Quip level is marked.
+    // The global default is marked as saved, so no Quip level is marked.
     assert_eq!(minimal.thinking_default.as_deref(), Some("minimal"));
     assert_eq!(minimal.preferences.thinking, None, "nothing is written");
     assert_eq!(display_profile(&mut client).await.thinking, "low");
@@ -704,11 +704,11 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
     let (mut stream, body) = request(&listener).await;
     assert_eq!(effort(&body), "low");
     // A level saved for the chat's model while the turn runs waits for the
-    // next turn. Pi's max is clamped down to the highest level offered.
+    // next turn. Max is clamped down to the highest level offered.
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Minimal),
+            default: Some(ThinkingLevel::Minimal),
             models: [("primary".to_owned(), "max".to_owned())].into(),
         },
     );
@@ -761,7 +761,7 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
 }
 
 /// A model switch without a level takes the level saved for the new model,
-/// or the saved default, in place of the chat's own level, as Pi's model
+/// or the saved default, in place of the chat's own level, as a model
 /// switch does. A switch that sets a level keeps it, and once the chat
 /// follows the saved levels a later save reaches it.
 #[tokio::test]
@@ -840,7 +840,7 @@ async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Minimal),
+            default: Some(ThinkingLevel::Minimal),
             models: [("primary".to_owned(), "xhigh".to_owned())].into(),
         },
     );
@@ -858,7 +858,7 @@ async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Max),
+            default: Some(ThinkingLevel::Max),
             models: [("primary".to_owned(), "xhigh".to_owned())].into(),
         },
     );
@@ -871,8 +871,8 @@ async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
 }
 
 /// `--model` without a level on a chat with its own level keeps that level,
-/// clamped to the model, as Pi restores a resumed session's level when
-/// `pi -c --model X` gives none, even with saved levels that a model switch
+/// clamped to the model, as a resumed session keeps its level when
+/// `--continue --model X` gives none, even with saved levels that a model switch
 /// would apply. That holds when the flag names the model the chat already
 /// follows and when it names another one with a saved level of its own.
 #[tokio::test]
@@ -894,7 +894,7 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Low),
+            default: Some(ThinkingLevel::Low),
             models: [("alternate".to_owned(), "off".to_owned())].into(),
         },
     );
@@ -1025,7 +1025,7 @@ fn prompt_parts(request: &Value) -> Vec<String> {
 }
 
 /// `[images].block_images` applies at the next model request, even in a
-/// running turn. Each image is sent as Pi's placeholder text, consecutive
+/// running turn. Each image is sent as the placeholder text, consecutive
 /// copies merge, and the chat keeps its images, so a turn after the setting
 /// is turned off sends them again.
 #[tokio::test]

@@ -4,11 +4,11 @@
 mod chat_import;
 mod cutover;
 mod format;
+mod legacy;
 mod lifecycle;
 mod linger;
 mod manager;
 mod ownership;
-mod qwen_pi;
 mod registration;
 mod runner;
 mod setup;
@@ -347,7 +347,7 @@ impl ServiceManager {
             status.pending = Some("importing_chats".into());
         }
         if status.pending.is_none() && cutover::is_rolling_back(&layout)? {
-            status.pending = Some("rolling_back_qwen_pi".into());
+            status.pending = Some("rolling_back_previous_setup".into());
         }
         Ok(status)
     }

@@ -1,4 +1,4 @@
-//! Pi's automatic-retry screens: the dock's countdown while a failed model
+//! The upstream automatic-retry screens: the dock's countdown while a failed model
 //! request waits to be retried, and the error shown when retrying ends
 //! without an accepted response. The daemon owns the retry; this only reads
 //! the run's `model_retry` record.
@@ -9,14 +9,14 @@ use quip_types::{
     TimestampMs,
 };
 
-/// What Pi prints for its default `app.interrupt` binding. themes-keybindings
+/// What upstream prints for its default `app.interrupt` binding. themes-keybindings
 /// replaces this with the keymap's text for that action.
 pub(super) const INTERRUPT_KEY_LABEL: &str = "escape";
 
-/// Pi's reason for a retry ended by the user (`_finishCancelledRetry`).
+/// The upstream reason for a retry ended by the user (`_finishCancelledRetry`).
 const RETRY_CANCELLED: &str = "Retry cancelled";
 
-/// Pi's retry-end error until the next live History. The client reads the
+/// The upstream retry-end error until the next live History. The client reads the
 /// branch before the run, so the run's end can arrive before the History
 /// holding the attempt the run saved last.
 pub(super) struct RetryEnd {
@@ -47,14 +47,14 @@ pub(super) fn backing_off(run: &Run) -> bool {
     scheduled(run).is_some()
 }
 
-/// Pi's `CountdownTimer`: `ceil(delay / 1000)` seconds, one fewer for each
+/// The upstream `CountdownTimer`: `ceil(delay / 1000)` seconds, one fewer for each
 /// whole second elapsed. A clock that jumps cannot leave the delay's range.
 fn seconds_left(delay_ms: u64, scheduled_at: TimestampMs, now: TimestampMs) -> u64 {
     let elapsed = now.saturating_sub(scheduled_at).min(delay_ms);
     delay_ms.div_ceil(1000).saturating_sub(elapsed / 1000)
 }
 
-/// Pi's `auto_retry_end` with `success: false`: the attempt count and the
+/// The upstream `auto_retry_end` with `success: false`: the attempt count and the
 /// final error of a retry that ended when `next` left the running states.
 fn retry_end(previous: Option<&Run>, next: &Run) -> Option<String> {
     let previous = previous?;
@@ -81,7 +81,7 @@ fn retry_end(previous: Option<&Run>, next: &Run) -> Option<String> {
 }
 
 impl App {
-    /// Pi's `RetryStatusIndicator` text while the attached run backs off.
+    /// The upstream `RetryStatusIndicator` text while the attached run backs off.
     pub(super) fn retry_progress(&self) -> Option<String> {
         let (retry, delay_ms, scheduled_at) = scheduled(self.run.as_ref()?)?;
         // The countdown reads the wall clock. The daemon and the client share
@@ -93,9 +93,9 @@ impl App {
         ))
     }
 
-    /// Show Pi's error when the attached run's retries end without an
+    /// Show the upstream error when the attached run's retries end without an
     /// accepted response. Only a change this client watches counts: attaching
-    /// to a run that already failed shows nothing, as in Pi, whose notice is
+    /// to a run that already failed shows nothing, as upstream does, whose notice is
     /// never saved.
     pub(super) fn observe_retry_end(&mut self, next: Option<&Run>) {
         // Every History the client reads before a run update reaches the
@@ -114,7 +114,7 @@ impl App {
         }
     }
 
-    /// Pi prints the retry-end error after the failed reply. The first live
+    /// Upstream prints the retry-end error after the failed reply. The first live
     /// History after the error holds every node the run saved, so the error
     /// moves below the run's newest attempt when that arrived after it.
     pub(super) fn place_retry_end(&mut self, nodes: &[ConversationNode], older: bool) {
@@ -213,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn countdown_follows_pi_timer_arithmetic() {
+    fn countdown_follows_upstream_timer_arithmetic() {
         let mut app = attached();
         let run = running(&app);
         app.update(Update::Run(Some(backoff(&run, 1, 2000))));
@@ -244,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_row_uses_pi_warning_spinner_and_muted_text() {
+    fn retry_row_uses_upstream_warning_spinner_and_muted_text() {
         let mut app = attached();
         let run = running(&app);
         app.update(Update::Run(Some(backoff(&run, 1, 2000))));
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(errors(&mut app).len(), 1);
         assert!(progress_text(&mut app).is_none());
 
-        // Esc during a retried request: Pi's cancellation reason.
+        // Esc during a retried request: the upstream cancellation reason.
         let mut app = attached();
         let run = running(&app);
         app.update(Update::Run(Some(Run {

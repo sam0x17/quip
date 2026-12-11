@@ -462,7 +462,7 @@ fn the_ledger_is_append_only() {
     assert!(
         connection
             .execute(
-                "INSERT INTO foreign_import_sources VALUES ('s2', 'pi', 'x', 'y', 'z', 0, 1)",
+                "INSERT INTO foreign_import_sources VALUES ('s2', 'other', 'x', 'y', 'z', 0, 1)",
                 [],
             )
             .is_err()

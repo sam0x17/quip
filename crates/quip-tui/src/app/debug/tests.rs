@@ -428,7 +428,7 @@ fn the_debug_command_records_the_screen_and_adds_pis_notice() {
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(rx.try_recv().is_err(), "/debug stays in the client");
     assert_eq!(app.editor.text(), "");
-    // Pi leaves `/debug` out of the input history.
+    // Upstream leaves `/debug` out of the input history.
     app.editor.history_previous();
     assert_eq!(app.editor.text(), "");
 
@@ -469,7 +469,7 @@ fn the_debug_command_records_the_screen_and_adds_pis_notice() {
     )));
     assert!(log.ends_with("ephemeral: false\n"));
 
-    // Pi's `Spacer(1)`, then `Text` padded one column and one row.
+    // The upstream `Spacer(1)`, then `Text` padded one column and one row.
     let state_dir = &app.paths.as_ref().unwrap().state;
     let path = state_dir.join("logs").join(FILE_NAME);
     let path = path.to_string_lossy().into_owned();
@@ -513,7 +513,7 @@ fn debug_with_arguments_stays_with_a_template_named_debug() {
                 name: "debug".into(),
                 description: "Debug a failure".into(),
                 argument_hint: None,
-                path: "/project/.pi/prompts/debug.md".into(),
+                path: "/project/.quip/prompts/debug.md".into(),
             }],
             ..ResourceInventory::default()
         },
@@ -551,7 +551,7 @@ fn debug_works_while_a_command_is_pending_or_a_turn_runs() {
 }
 
 #[test]
-fn alt_enter_queues_debug_as_a_follow_up_during_a_turn_as_pi_does() {
+fn alt_enter_queues_debug_as_a_follow_up_during_a_turn_as_upstream_does() {
     let (mut app, state) = chat_with_state();
     app.run = Some(running(&app));
     let (tx, mut rx) = mpsc::channel(4);
@@ -563,7 +563,7 @@ fn alt_enter_queues_debug_as_a_follow_up_during_a_turn_as_pi_does() {
     ));
     assert!(!log_path(&state).exists());
     assert!(app.editor.is_empty());
-    // Pi's `handleFollowUp` keeps it in the input history.
+    // The upstream `handleFollowUp` keeps it in the input history.
     app.update(Update::Accepted);
     app.editor.history_previous();
     assert_eq!(app.editor.text(), "/debug");
@@ -581,7 +581,7 @@ fn alt_enter_queues_debug_as_a_follow_up_during_a_turn_as_pi_does() {
     assert!(rx.try_recv().is_err());
     fs::remove_file(log_path(&state)).unwrap();
 
-    // During compaction Pi queues the follow-up. Quip queues nothing then, so the draft waits.
+    // During compaction upstream queues the follow-up. Quip queues nothing then, so the draft waits.
     app.editor.set_text("/compact").unwrap();
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Action::Compact(_)));
@@ -641,7 +641,7 @@ fn shift_ctrl_d_writes_the_log_over_the_tree_settings_and_search() {
     app.restoring_inputs = false;
     fs::remove_file(log_path(&state)).unwrap();
 
-    // Without Shift, or with Alt as well, the key is not Pi's debug key.
+    // Without Shift, or with Alt as well, the key is not the upstream debug key.
     assert!(!app.key(debug_key('d', shift_ctrl | KeyModifiers::ALT), &tx));
     assert!(!log_path(&state).exists());
     assert!(app.editor.is_empty());
@@ -835,7 +835,7 @@ fn without_a_chat_neither_the_key_nor_debug_writes_the_log() {
     assert_eq!(app.editor.text(), "/debug");
     assert!(!log_path(&state).exists());
 
-    // The picker that follows stands alone, as `quip resume` opens it. Pi's `--resume` selector
+    // The picker that follows stands alone, as `quip resume` opens it. The upstream `--resume` selector
     // has no debug key, and the key does not reach the picker's Ctrl+D either.
     app.update(Update::Picker(vec![picker_row(
         other,
@@ -888,7 +888,7 @@ fn renaming_another_chat_in_the_picker_leaves_its_name_out_of_the_open_chat() {
     app.update(Update::Renamed(renamed));
     app.update(Update::Accepted);
     assert_eq!(app.rows[1].session.name, "Secret name");
-    // As in Pi, a rename from the picker adds nothing to the open chat.
+    // As upstream does, a rename from the picker adds nothing to the open chat.
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert!(app.screen == super::super::Screen::Chat);
     assert!(

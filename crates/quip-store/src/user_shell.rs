@@ -40,7 +40,7 @@ impl Store {
                 "the selected shell branch changed".into(),
             ));
         }
-        pi_import::require_executable(&tx, &session, &branch)?;
+        legacy_import::require_executable(&tx, &session, &branch)?;
         schema::activate_user_shell(&tx, self.path.as_deref())?;
         commands::unused(&tx, "nodes", &request.id.to_string())?;
         commands::unused(&tx, "queued_inputs", &request.id.to_string())?;

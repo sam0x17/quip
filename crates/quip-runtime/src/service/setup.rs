@@ -1,6 +1,6 @@
 //! Apply a prepared settings snapshot together with the owned service.
 
-use super::qwen_pi::{LegacySnapshot, PORT};
+use super::legacy::{LegacySnapshot, PORT};
 use super::*;
 use crate::settings::{
     ExecutionSettings, Settings, SettingsActivation, SettingsError, SettingsStamp, SettingsStore,
@@ -73,7 +73,7 @@ impl ServiceManager {
     }
 
     /// Activate managed oMLX on the legacy port after parking the verified
-    /// qwen-pi launch agent and recording its original state.
+    /// launch agent of the earlier install and recording its original state.
     pub async fn activate_setup_cutover(
         &self,
         expected: Option<&SettingsStamp>,
@@ -82,7 +82,7 @@ impl ServiceManager {
     ) -> ServiceResult<ServiceStatus> {
         let ExecutionSettings::ManagedOmlx(managed) = &mut desired.execution else {
             return Err(ServiceError::Invalid(
-                "qwen-pi cutover requires a managed oMLX setup".into(),
+                "taking over your previous setup requires a managed oMLX setup".into(),
             ));
         };
         managed.port = Some(PORT);
@@ -107,7 +107,7 @@ impl ServiceManager {
         if already_active {
             let ExecutionSettings::ManagedOmlx(managed) = &mut desired.execution else {
                 return Err(ServiceError::Invalid(
-                    "the current qwen-pi cutover requires managed oMLX".into(),
+                    "the current takeover of your previous setup requires managed oMLX".into(),
                 ));
             };
             managed.port = Some(PORT);

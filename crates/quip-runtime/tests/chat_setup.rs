@@ -101,7 +101,7 @@ fn off() -> PreparedSetup {
     PreparedSetup {
         models: ModelChoice {
             model: None,
-            thinking: Some(PiThinkingLevel::Off),
+            thinking: Some(ThinkingLevel::Off),
         },
         name: None,
     }
@@ -112,14 +112,14 @@ async fn a_thinking_flag_alone_needs_no_catalog() {
     let seen = scripted(Vec::new(), async |client| {
         let setup = ChatSetup {
             models: ModelRequest {
-                thinking: Some(PiThinkingLevel::High),
+                thinking: Some(ThinkingLevel::High),
                 ..ModelRequest::default()
             },
             name: None,
         };
         let (prepared, diagnostics) = chat_setup::prepare(client, &setup).await.unwrap();
         assert!(diagnostics.is_empty());
-        assert_eq!(prepared.models.thinking, Some(PiThinkingLevel::High));
+        assert_eq!(prepared.models.thinking, Some(ThinkingLevel::High));
     })
     .await;
     assert!(seen.is_empty());

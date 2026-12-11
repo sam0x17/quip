@@ -1,8 +1,8 @@
-//! An edit's patch drawn as Pi 1.8 draws an edit's diff: its
+//! An edit's patch drawn as upstream 1.8 draws an edit's diff: its
 //! `generateDiffString` lines (`-12 old`, `+12 new`, ` 13 same`, and `...`
 //! where lines are skipped) with `renderDiff`'s colors and word highlights.
-//! The daemon's patch is a unified diff with Pi's four lines of context, so
-//! its hunks become Pi's lines one for one. The edit's display facts say
+//! The daemon's patch is a unified diff with four lines of context, so
+//! its hunks become display lines one for one. The edit's display facts say
 //! what the patch does not: how many lines the file has, which sets the
 //! width of the line numbers and whether lines follow the last hunk.
 
@@ -10,7 +10,7 @@ use super::word_diff::{self, is_space};
 use quip_types::ToolDisplay;
 use std::ops::Range;
 
-/// Lines of context around each change, in Quip's patch and Pi's diff.
+/// Lines of context around each change, in Quip's patch and the drawn diff.
 const CONTEXT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub(crate) enum DiffRole {
     Context,
 }
 
-/// One line of the diff, with the byte ranges Pi shows in inverse video.
+/// One line of the diff, with the byte ranges shown in inverse video.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiffLine {
     pub(crate) role: DiffRole,
@@ -56,7 +56,7 @@ impl EditFile {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DiffView {
     pub(crate) lines: Vec<DiffLine>,
-    /// The end line Pi has no counterpart for: the edit displayed only the
+    /// The end line with no upstream counterpart: the edit displayed only the
     /// head of its patch.
     pub(crate) truncated: Option<String>,
 }
@@ -105,10 +105,10 @@ enum Mark {
     Skip,
 }
 
-/// A unified diff as Pi's display lines. Lines Pi has no form for (file
+/// A unified diff as display lines. Lines with no display form (file
 /// headers, `\ No newline at end of file`) are dropped, and a hunk header
 /// that cannot be read ends the diff. With `file`, line numbers and the
-/// final `...` are Pi's; without it, as for an edit recorded before the
+/// final `...` follow the file; without it, as for an edit recorded before the
 /// file facts, they are inferred from the patch.
 pub(crate) fn display_lines(patch: &str, file: Option<EditFile>) -> Vec<DiffLine> {
     let mut numbered: Vec<(Mark, usize, String)> = Vec::new();
@@ -175,7 +175,7 @@ pub(crate) fn display_lines(patch: &str, file: Option<EditFile>) -> Vec<DiffLine
             }
         }
     }
-    // Pi shows a final `...` when lines follow the last change's context.
+    // A final `...` shows when lines follow the last change's context.
     let follows = match file {
         Some(file) => (new_end as u64) < file.lines,
         // A hunk ends with fewer than four lines of context, or before a
@@ -196,8 +196,8 @@ pub(crate) fn display_lines(patch: &str, file: Option<EditFile>) -> Vec<DiffLine
                 new_unterminated || file.final_newline
             };
             let old_lines = (file.lines + file.removed).saturating_sub(file.added);
-            // Pi counts a file's lines as its line breaks plus one, and pads
-            // numbers to the longer file's count.
+            // A file's lines count as its line breaks plus one, and numbers
+            // pad to the longer file's count.
             let count = |lines: u64, final_newline: bool| {
                 if lines == 0 {
                     1
@@ -297,7 +297,7 @@ fn plain((mark, number, text): &(Mark, usize, String), width: usize) -> DiffLine
     }
 }
 
-/// Pi's `renderIntraLineDiff`: the indentation both lines share is kept out
+/// The upstream `renderIntraLineDiff`: the indentation both lines share is kept out
 /// of the word diff, and each side's first change keeps its leading
 /// whitespace uninverted.
 fn paired(
@@ -351,7 +351,7 @@ fn paired(
     Some((removed, added))
 }
 
-/// Tabs become three spaces, as in Pi. Terminal controls and escape
+/// Tabs become three spaces. Terminal controls and escape
 /// sequences from the file are removed.
 fn clean(text: &str) -> String {
     let text = text.replace('\t', "   ");

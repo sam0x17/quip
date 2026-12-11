@@ -4,7 +4,7 @@
 //!
 //! A refresh replaces the snapshot and can move the stored directory. A
 //! directory override keeps the stored directory as the chat's identity, as
-//! Pi's "Continue in" does, so clients can ask again on the next attach. Both
+//! the "Continue in" choice does, so clients can ask again on the next attach. Both
 //! can carry agent descendants along: those that still share the previous
 //! snapshot are rebound, and those that work in the chat's own directory
 //! (research and shared workspaces) move with it. Worktree children keep
@@ -513,11 +513,12 @@ pub(super) fn replace_snapshot(
     let previous_cwd = chat.cwd.clone();
     // An imported chat that was never bound cannot have run, so its first
     // binding needs no idle check.
-    let source = if previous_environment.is_none() && pi_import::is_imported_session(c, chat.id)? {
-        EnvironmentSource::Imported
-    } else {
-        EnvironmentSource::Refreshed
-    };
+    let source =
+        if previous_environment.is_none() && legacy_import::is_imported_session(c, chat.id)? {
+            EnvironmentSource::Imported
+        } else {
+            EnvironmentSource::Refreshed
+        };
     let current = current_binding(&chat);
     let binding = SessionBinding {
         environment_revision: increment(current.environment_revision)?,

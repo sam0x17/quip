@@ -450,7 +450,7 @@ async fn mail_reaches_the_request_after_the_current_tool_group() {
 }
 
 #[tokio::test]
-async fn steering_and_mail_share_a_request_in_pi_order() {
+async fn steering_and_mail_share_a_request_in_order() {
     const STEER: &str = "Steer: prefer the cached fixture.";
     const MAIL: &str = "Mail: the fixture value is 42.";
     let server = FakeServer::start(vec![
@@ -500,7 +500,7 @@ async fn steering_and_mail_share_a_request_in_pi_order() {
     let messages = requests[1]["messages"].as_array().unwrap();
     let steer = position(&requests[1], STEER).unwrap();
     let mail = position(&requests[1], MAIL).unwrap();
-    // Pi applies steering after the tool group; mail follows it in the same request.
+    // Steering applies after the tool group; mail follows it in the same request.
     assert_eq!(messages[steer]["role"], "user");
     assert_eq!(messages[mail]["role"], "tool");
     assert_eq!(messages[steer - 1]["role"], "tool");

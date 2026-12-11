@@ -30,7 +30,7 @@ pub struct Draft {
     pub context: quip_types::ContextPreferences,
     /// `[thinking].default`, the level new chats start at. `None` uses the
     /// backend's default.
-    pub thinking_default: Option<quip_types::PiThinkingLevel>,
+    pub thinking_default: Option<quip_types::ThinkingLevel>,
     /// `[goals]`: whether goals resume after a daemon restart.
     pub goals: quip_types::GoalPreferences,
 }

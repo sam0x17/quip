@@ -501,24 +501,24 @@ pub(crate) fn context_choices(policy: CompactionPolicy, fixed: FixedContextCosts
     choices
 }
 
-/// The saved level that applies to `model`, as Pi picks one on a model
-/// switch: its `[thinking.models]` entry when that names one of Pi's levels,
+/// The saved level that applies to `model`, as one is picked on a model
+/// switch: its `[thinking.models]` entry when that names one of the seven thinking levels,
 /// else `[thinking].default`, clamped to the levels the model offers. A
-/// value that is not one of Pi's levels, such as an external provider's
+/// value that is not one of those levels, such as an external provider's
 /// effort, is ignored here. `None` when neither is saved or the model offers
 /// no levels.
 fn saved_level(model: &ChatModel, thinking: &ThinkingPreferences) -> Option<ReasoningLevel> {
     thinking
         .models
         .get(&model.id)
-        .and_then(|value| PiThinkingLevel::parse(value))
+        .and_then(|value| ThinkingLevel::parse(value))
         .or(thinking.default)
         .and_then(|level| level.clamp(&model.thinking_levels))
 }
 
 /// The level a chat without its own level gets on `model`: the saved level
 /// for that model or the saved default, else `backend`, the backend's
-/// default, clamped to the model's levels as Pi clamps them; else the
+/// default, clamped to the model's levels; else the
 /// model's first level. `None` for a model without levels.
 fn default_level(
     model: &ChatModel,
@@ -527,7 +527,7 @@ fn default_level(
 ) -> Option<ReasoningLevel> {
     let levels = &model.thinking_levels;
     saved_level(model, thinking)
-        .or_else(|| backend.and_then(|level| PiThinkingLevel::from(level).clamp(levels)))
+        .or_else(|| backend.and_then(|level| ThinkingLevel::from(level).clamp(levels)))
         .or_else(|| levels.first().copied())
 }
 
@@ -549,7 +549,7 @@ pub(super) struct ChatInference {
 impl ChatInference {
     /// The chat's model and level. The chat's own level comes first, then
     /// the saved levels and the backend's default, each clamped to the
-    /// levels the model offers, as Pi clamps a level it applies.
+    /// levels the model offers, as an applied level is clamped.
     fn selection<'a>(
         &'a self,
         preferences: &ChatModelPreferences,
@@ -564,7 +564,7 @@ impl ChatInference {
 
     /// The level a chat whose own level is `own` gets on `model`.
     fn level_on(&self, model: &ChatModel, own: Option<ReasoningLevel>) -> Option<ReasoningLevel> {
-        own.and_then(|level| PiThinkingLevel::from(level).clamp(&model.thinking_levels))
+        own.and_then(|level| ThinkingLevel::from(level).clamp(&model.thinking_levels))
             .or_else(|| self.default_level(model))
     }
 
@@ -574,11 +574,11 @@ impl ChatInference {
     }
 
     /// The chat's own level after a switch to `model` that sets none, as
-    /// Pi's `_getThinkingLevelForModelSwitch` and `setThinkingLevel` give
+    /// the upstream `_getThinkingLevelForModelSwitch` and `setThinkingLevel` give
     /// it. A level saved for `model`, or a saved default, replaces `own`:
     /// the chat then has none and follows the saved levels, so a later save
-    /// reaches it, where Pi writes the level. Otherwise `own` is kept,
-    /// clamped to the model's levels and stored clamped, as Pi stores it, so
+    /// reaches it, where upstream writes the level. Otherwise `own` is kept,
+    /// clamped to the model's levels and stored clamped, so
     /// the next switch starts from the clamped level; a model without levels
     /// leaves `off`. A chat without its own level keeps following the saved
     /// levels and the backend's default.
@@ -591,18 +591,18 @@ impl ChatInference {
             return None;
         }
         own.map(|level| {
-            PiThinkingLevel::from(level)
+            ThinkingLevel::from(level)
                 .clamp(&model.thinking_levels)
                 .unwrap_or(ReasoningLevel::Off)
         })
     }
 
-    /// The global default as Pi marks it: the saved default as saved, else
+    /// The global default as the thinking selector marks it: the saved default as saved, else
     /// the backend's.
     fn thinking_default(&self) -> Option<String> {
         self.thinking
             .default
-            .map(PiThinkingLevel::as_str)
+            .map(ThinkingLevel::as_str)
             .or_else(|| self.default_reasoning.map(ReasoningLevel::as_str))
             .map(str::to_owned)
     }
@@ -661,10 +661,10 @@ impl ChatInference {
     /// Applies one change, or one batch, as a single revision. Scoped
     /// thinking levels are checked against the scope that results from the
     /// whole change; without a new map, the levels of models no longer in
-    /// scope are dropped. A scoped level is any of Pi's, kept as requested:
-    /// whoever applies it clamps it to its model, as Pi does when cycling.
+    /// scope are dropped. A scoped level is any of the seven, kept as requested:
+    /// whoever applies it clamps it to its model, as cycling does.
     /// A model change without a level in the same batch takes the level
-    /// saved for the new model, as Pi's model switch does.
+    /// saved for the new model, as a model switch does.
     fn apply(
         &self,
         preferences: &mut ChatModelPreferences,
@@ -1229,12 +1229,12 @@ mod tests {
             (chosen.model.as_deref(), chosen.thinking),
             (Some("plain"), Some(ReasoningLevel::Xhigh))
         );
-        // A scoped level is kept as Pi's requested level, even one its model
-        // lacks, because it is clamped where it applies, as in Pi.
+        // A scoped level is kept as the requested level, even one its model
+        // lacks, because it is clamped where it applies.
         let requested = BTreeMap::from([
-            ("off-only".into(), PiThinkingLevel::Max),
-            ("plain".into(), PiThinkingLevel::Medium),
-            ("qwen".into(), PiThinkingLevel::Minimal),
+            ("off-only".into(), ThinkingLevel::Max),
+            ("plain".into(), ThinkingLevel::Medium),
+            ("qwen".into(), ThinkingLevel::Minimal),
         ]);
         let every = apply(
             &initial,
@@ -1251,8 +1251,8 @@ mod tests {
             ChatModelChange::Batch(vec![
                 scope.clone(),
                 ChatModelChange::ScopedThinking(BTreeMap::from([
-                    ("off-only".into(), PiThinkingLevel::Off),
-                    ("qwen".into(), PiThinkingLevel::Low),
+                    ("off-only".into(), ThinkingLevel::Off),
+                    ("qwen".into(), ThinkingLevel::Low),
                 ])),
             ]),
         )
@@ -1269,7 +1269,7 @@ mod tests {
                 &stale,
                 ChatModelChange::ScopedThinking(BTreeMap::from([(
                     "retired".into(),
-                    PiThinkingLevel::High
+                    ThinkingLevel::High
                 )]))
             ),
             Err("scoped thinking levels must name models in the chat's model scope".into())
@@ -1289,9 +1289,9 @@ mod tests {
         );
     }
 
-    /// Pi's resolution: the chat's own level, then the level saved for the
+    /// The resolution: the chat's own level, then the level saved for the
     /// model, then the saved default, then the backend's, each clamped to
-    /// the model's levels as Pi clamps them.
+    /// the model's levels.
     #[test]
     fn levels_come_from_the_chat_then_the_saved_levels_then_the_backend_clamped() {
         let two = ChatModel {
@@ -1336,13 +1336,13 @@ mod tests {
 
         // A saved default replaces the backend's, clamped upward first.
         let medium = saved(ThinkingPreferences {
-            default: Some(PiThinkingLevel::Medium),
+            default: Some(ThinkingLevel::Medium),
             ..ThinkingPreferences::default()
         });
         assert_eq!(resolve(&medium, "qwen", None), shown("high", Some(High)));
         assert_eq!(resolve(&medium, "two", None), shown("low", Some(Low)));
         let minimal = saved(ThinkingPreferences {
-            default: Some(PiThinkingLevel::Minimal),
+            default: Some(ThinkingLevel::Minimal),
             ..ThinkingPreferences::default()
         });
         assert_eq!(resolve(&minimal, "qwen", None), shown("low", Some(Low)));
@@ -1353,9 +1353,9 @@ mod tests {
         );
 
         // A level saved for a model comes before the default, and a value
-        // that is not one of Pi's levels is ignored.
+        // that is not one of the seven levels is ignored.
         let per_model = saved(ThinkingPreferences {
-            default: Some(PiThinkingLevel::Max),
+            default: Some(ThinkingLevel::Max),
             models: BTreeMap::from([
                 ("two".into(), "off".into()),
                 ("qwen".into(), "turbo".into()),
@@ -1379,7 +1379,7 @@ mod tests {
         assert_eq!(resolve(&first, "qwen", None), shown("off", Some(Off)));
         assert_eq!(resolve(&first, "two", Some(Xhigh)), shown("low", Some(Off)));
 
-        // The global default Pi marks is the saved default as saved, else
+        // The marked global default is the saved default as saved, else
         // the backend's, whatever the chat's model offers.
         let marked = |inference: &ChatInference| {
             inference
@@ -1392,10 +1392,10 @@ mod tests {
         assert_eq!(marked(&first), None);
     }
 
-    /// Pi's `_getThinkingLevelForModelSwitch`: a level saved for the new
+    /// The upstream `_getThinkingLevelForModelSwitch`: a level saved for the new
     /// model, or a saved default, replaces the chat's own level, unless the
     /// same change sets one. Otherwise the chat keeps its level, stored
-    /// clamped as Pi's `setThinkingLevel` stores it.
+    /// clamped as the upstream `setThinkingLevel` stores it.
     #[test]
     fn a_model_switch_takes_the_saved_level_for_the_new_model() {
         let models = vec![
@@ -1432,8 +1432,8 @@ mod tests {
         };
 
         // Without saved levels the chat keeps its own, stored clamped, so
-        // the next switch starts from the clamped level as in Pi; a model
-        // without levels leaves `off`, as Pi stores it.
+        // the next switch starts from the clamped level; a model
+        // without levels leaves `off`.
         let backend = saved(ThinkingPreferences::default());
         assert_eq!(
             apply(&backend, switch("other")).thinking,
@@ -1455,7 +1455,7 @@ mod tests {
         assert_eq!(follows.thinking, None);
 
         // A level saved for the new model replaces it; a model without one
-        // keeps it, and so does a value that is not one of Pi's levels.
+        // keeps it, and so does a value that is not one of the seven levels.
         let per_model = saved(ThinkingPreferences {
             default: None,
             models: BTreeMap::from([
@@ -1477,12 +1477,12 @@ mod tests {
             Some(ReasoningLevel::Xhigh)
         );
 
-        // A saved default replaces it on every model with levels, as Pi
-        // applies the default on every model change. A model without levels
-        // leaves `off`, as Pi clamps the default there, and the next switch
+        // A saved default replaces it on every model with levels, as
+        // upstream applies the default on every model change. A model without levels
+        // leaves `off`, as the default is clamped there, and the next switch
         // takes the default again.
         let default = saved(ThinkingPreferences {
-            default: Some(PiThinkingLevel::Low),
+            default: Some(ThinkingLevel::Low),
             ..ThinkingPreferences::default()
         });
         assert_eq!(apply(&default, switch("qwen")).thinking, None);
@@ -1575,7 +1575,7 @@ mod tests {
             ])
         );
         let default = saved(ThinkingPreferences {
-            default: Some(PiThinkingLevel::Low),
+            default: Some(ThinkingLevel::Low),
             models: BTreeMap::from([("two".into(), "off".into())]),
         });
         assert_eq!(

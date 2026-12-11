@@ -1,5 +1,5 @@
-//! Rewrites Pi's spellings that clap cannot read into ones it can, before
-//! parsing. Pi's multi-character short flags become their long flags, since
+//! Rewrites the upstream spellings that clap cannot read into ones it can, before
+//! parsing. The upstream multi-character short flags become their long flags, since
 //! clap would read `-nt` as `-n t`, and `--list-models SEARCH` becomes
 //! `--list-models=SEARCH`, since clap cannot make an option's value optional
 //! and still take it from the next argument.
@@ -12,10 +12,10 @@
 use clap::{Arg, Command};
 use std::ffi::{OsStr, OsString};
 
-/// Pi's multi-character short flags and the long flags they stand for. Each
+/// The upstream multi-character short flags and the long flags they stand for. Each
 /// is rewritten only when its long flag exists, so the table can name flags
 /// that Quip does not define yet.
-const PI_SHORT_FLAGS: [(&str, &str); 8] = [
+const MULTI_CHAR_SHORT_FLAGS: [(&str, &str); 8] = [
     ("-nt", "no-tools"),
     ("-nbt", "no-builtin-tools"),
     ("-xt", "exclude-tools"),
@@ -55,7 +55,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
             };
             match find_long(scope, name) {
                 Some(_) if name == LIST_MODELS && !attached => {
-                    // Pi's rule: the next argument is the search unless it
+                    // The upstream rule: the next argument is the search unless it
                     // looks like a flag or a file attachment.
                     match args.next_if(|next| is_search(next)) {
                         Some(search) => {
@@ -75,7 +75,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
             continue;
         }
         if text.len() > 1 && text.starts_with('-') {
-            if let Some(flag) = PI_SHORT_FLAGS
+            if let Some(flag) = MULTI_CHAR_SHORT_FLAGS
                 .iter()
                 .find(|(short, _)| *short == text)
                 .and_then(|(_, long)| find_long(scope, long))
@@ -190,8 +190,8 @@ mod tests {
 
     /// Quip's command with the tool and name flags a later batch adds, so the
     /// short-flag table can be exercised before those flags exist. Their
-    /// values may start with a dash, as Pi takes the next argument.
-    fn with_pi_flags() -> Command {
+    /// values may start with a dash: the next argument is taken as it is.
+    fn with_short_flags() -> Command {
         let flag = |name: &'static str| Arg::new(name).long(name).action(ArgAction::SetTrue);
         let value = |name: &'static str| {
             Arg::new(name)
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn rewrites_the_chat_arguments_and_leaves_the_rest() {
         let table: &[(&[&str], &[&str])] = &[
-            // Pi's search argument, unless it looks like a flag or a file.
+            // The search argument, unless it looks like a flag or a file.
             (&["--list-models", "qwen"], &["--list-models=qwen"]),
             (&["--list-models"], &["--list-models"]),
             (&["--list-models", "-p"], &["--list-models", "-p"]),
@@ -262,7 +262,7 @@ mod tests {
                 &["setup", "--list-models", "x"],
                 &["setup", "--list-models", "x"],
             ),
-            // Without the flags that a later batch adds, Pi's short forms stay.
+            // Without the flags that a later batch adds, the short forms stay.
             (&["-nt", "hello"], &["-nt", "hello"]),
             (&["-x", "@file.md"], &["-x", "@file.md"]),
         ];
@@ -295,12 +295,12 @@ mod tests {
             ),
         ];
         for (argv, expected) in table {
-            assert_eq!(run(with_pi_flags(), argv), *expected, "{argv:?}");
+            assert_eq!(run(with_short_flags(), argv), *expected, "{argv:?}");
         }
     }
 
     #[test]
-    fn the_rewritten_arguments_parse_as_pi_reads_them() {
+    fn the_rewritten_arguments_parse_as_upstream_reads_them() {
         let parse = |argv: &[&str]| {
             use clap::FromArgMatches;
             let matches = crate::Arguments::command()

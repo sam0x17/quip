@@ -589,13 +589,13 @@ fn transcript_switches_round_trip_and_are_written_only_when_changed() {
     assert!(settings.appearance.hide_thinking);
     let compact = settings.to_toml().unwrap();
     assert!(!compact.contains("appearance"), "{compact}");
-    settings.appearance = quip_types::Appearance::pi();
-    let pi = settings.to_toml().unwrap();
-    assert!(pi.contains("[appearance.collapse]"), "{pi}");
-    assert!(pi.contains("hide_thinking = false"), "{pi}");
-    assert!(pi.contains("changes = false"), "{pi}");
-    let read = Settings::from_toml(&pi).unwrap();
-    assert_eq!(read.appearance, quip_types::Appearance::pi());
+    settings.appearance = quip_types::Appearance::full();
+    let full = settings.to_toml().unwrap();
+    assert!(full.contains("[appearance.collapse]"), "{full}");
+    assert!(full.contains("hide_thinking = false"), "{full}");
+    assert!(full.contains("changes = false"), "{full}");
+    let read = Settings::from_toml(&full).unwrap();
+    assert_eq!(read.appearance, quip_types::Appearance::full());
     // One switch left out keeps its default; a key no build knows is refused.
     let base = Settings::default().to_toml().unwrap();
     let read =

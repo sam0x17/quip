@@ -1,3 +1,4 @@
+use quip_runtime::migration::AGENT_DIR;
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
@@ -7,7 +8,7 @@ fn inventory_uses_only_the_source_and_reports_metadata() {
     let runtime = temp.path().join("existing runtime");
     let config = temp.path().join("existing config");
     let destination = temp.path().join("future quip state");
-    let sessions = runtime.join("pi/sessions/project");
+    let sessions = runtime.join(AGENT_DIR).join("sessions/project");
     fs::create_dir_all(&sessions).unwrap();
     fs::create_dir(&config).unwrap();
     let original = format!(
@@ -61,10 +62,10 @@ fn inventory_uses_only_the_source_and_reports_metadata() {
 }
 
 #[test]
-fn setup_preview_reads_qwen_pi_settings_without_a_runtime_or_destination() {
+fn setup_preview_reads_previous_settings_without_a_runtime_or_destination() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("no qwen-pi runtime");
-    let config = temp.path().join("qwen-pi config");
+    let runtime = temp.path().join("no previous runtime");
+    let config = temp.path().join("previous config");
     let state = temp.path().join("quip state");
     let quip_config = temp.path().join("quip config");
     fs::create_dir(&config).unwrap();
@@ -79,7 +80,7 @@ fn setup_preview_reads_qwen_pi_settings_without_a_runtime_or_destination() {
         .arg(&quip_config)
         .args([
             "setup",
-            "--import-qwen-pi",
+            "--import-legacy",
             "--review-import",
             "--source-runtime",
         ])
@@ -95,8 +96,8 @@ fn setup_preview_reads_qwen_pi_settings_without_a_runtime_or_destination() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     let review: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(review["mapped_fields"], json!(["qwen_pi.system_prompt"]));
-    assert_eq!(review["unmapped_fields"], json!(["qwen_pi.future"]));
+    assert_eq!(review["mapped_fields"], json!(["launcher.system_prompt"]));
+    assert_eq!(review["unmapped_fields"], json!(["launcher.future"]));
     assert_eq!(
         review["inventory"]["settings"][0]["snapshot"]["Ok"]["bytes"],
         original.len()
@@ -111,13 +112,13 @@ fn setup_preview_reads_qwen_pi_settings_without_a_runtime_or_destination() {
 }
 
 #[test]
-fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
+fn setup_preview_names_mapped_agent_preferences_and_the_values_quip_cannot_take() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("qwen-pi runtime");
-    let config = temp.path().join("qwen-pi config");
+    let runtime = temp.path().join("previous runtime");
+    let config = temp.path().join("previous config");
     let state = temp.path().join("quip state");
     let quip_config = temp.path().join("quip config");
-    fs::create_dir_all(runtime.join("pi")).unwrap();
+    fs::create_dir_all(runtime.join(AGENT_DIR)).unwrap();
     let original = json!({
         "externalEditor": "local private editor",
         "defaultThinkingLevel": "xhigh",
@@ -127,8 +128,8 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
         "theme": "local private theme",
     })
     .to_string();
-    let pi = runtime.join("pi/settings.json");
-    fs::write(&pi, &original).unwrap();
+    let agent = runtime.join(AGENT_DIR).join("settings.json");
+    fs::write(&agent, &original).unwrap();
     let review_import = || {
         Command::new(env!("CARGO_BIN_EXE_quip"))
             .env_remove("HOME")
@@ -138,7 +139,7 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
             .arg(&quip_config)
             .args([
                 "setup",
-                "--import-qwen-pi",
+                "--import-legacy",
                 "--review-import",
                 "--source-runtime",
             ])
@@ -159,23 +160,23 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
     assert_eq!(
         review["mapped_fields"],
         json!([
-            "pi.compaction.enabled",
-            "pi.defaultThinkingLevel",
-            "pi.externalEditor",
+            "agent.compaction.enabled",
+            "agent.defaultThinkingLevel",
+            "agent.externalEditor",
         ])
     );
     assert_eq!(
         review["unmapped_fields"],
         json!([
-            "pi.compaction.keepRecentTokens (out of range)",
-            "pi.compaction.reserveTokens (qwen-pi default)",
-            "pi.editorPaddingX (out of range)",
-            "pi.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
-            "pi.theme",
+            "agent.compaction.keepRecentTokens (out of range)",
+            "agent.compaction.reserveTokens (previous setup's default)",
+            "agent.editorPaddingX (out of range)",
+            "agent.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
+            "agent.theme",
         ])
     );
     assert!(!stdout.contains("local private"));
-    assert_eq!(fs::read_to_string(&pi).unwrap(), original);
+    assert_eq!(fs::read_to_string(&agent).unwrap(), original);
     for path in [&state, &quip_config, &config] {
         assert!(!path.exists());
     }
@@ -183,13 +184,13 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
     // A value of the wrong type stops the review and names its key.
     let mut wrong: Value = serde_json::from_str(&original).unwrap();
     wrong["tuiMode"] = json!(1);
-    fs::write(&pi, wrong.to_string()).unwrap();
+    fs::write(&agent, wrong.to_string()).unwrap();
     let output = review_import();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("quip: Pi settings.json: pi.tuiMode has the wrong JSON type"),
+        stderr.contains("quip: settings.json: agent.tuiMode has the wrong JSON type"),
         "{stderr}"
     );
     assert!(!stderr.contains("local private"));
@@ -201,11 +202,11 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
 #[test]
 fn cli_imports_binds_and_exports_a_reviewed_session() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("qwen-pi");
-    let config = temp.path().join("pi-config");
+    let runtime = temp.path().join("previous-runtime");
+    let config = temp.path().join("previous-config");
     let state = temp.path().join("quip-state");
     let destination_config = temp.path().join("quip-config");
-    let sessions = runtime.join("pi/sessions");
+    let sessions = runtime.join(AGENT_DIR).join("sessions");
     fs::create_dir_all(&sessions).unwrap();
     let original = format!(
         "{}\r\n{}\r\n",
@@ -285,7 +286,7 @@ fn cli_imports_binds_and_exports_a_reviewed_session() {
         serde_json::from_slice(&checked(cli().args(["branches", identity, "1"]))).unwrap();
     assert_eq!(branches[0]["branch_id"], imported["reopened_branch"]);
     assert_eq!(
-        checked(cli().args(["export-pi", identity, "1"])),
+        checked(cli().args(["export-original", identity, "1"])),
         original.as_bytes()
     );
     assert_eq!(fs::read(source_path).unwrap(), original.as_bytes());

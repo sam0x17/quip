@@ -2,7 +2,7 @@ use clap::{Args, Subcommand};
 use quip_runtime::{
     RuntimePaths,
     migration::{
-        ImportSessionRequest, InventoryLimits, QwenPiSource, bind_imported_session,
+        ImportSessionRequest, InventoryLimits, LegacySource, bind_imported_session,
         list_imported_branches, reconvert_imported_session, write_imported_jsonl,
     },
 };
@@ -14,13 +14,13 @@ use std::{io::Write, path::PathBuf};
 pub enum MigrationAction {
     /// List the chats, settings files, and model directories available for import.
     Inventory(SourceArgs),
-    /// Stop Quip and restore the qwen-pi service recorded during cutover.
+    /// Stop Quip and restore the service of your previous setup recorded during cutover.
     Rollback,
-    /// Import one reviewed Pi v3 session while the destination daemon is stopped.
+    /// Import one reviewed version 3 session while the destination daemon is stopped.
     ImportSession {
         #[command(flatten)]
         source: SourceArgs,
-        /// A path from the inventory, relative to pi/sessions in the source runtime.
+        /// A path from the inventory, relative to the sessions folder in the source runtime.
         path: PathBuf,
         /// The session SHA-256 from the inventory.
         #[arg(long)]
@@ -59,8 +59,8 @@ pub enum MigrationAction {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
-    /// Write an import revision's original Pi JSONL to standard output.
-    ExportPi {
+    /// Write an import revision's original session JSONL to standard output.
+    ExportOriginal {
         source_identity: String,
         revision: Revision,
     },
@@ -68,17 +68,17 @@ pub enum MigrationAction {
 
 #[derive(Args)]
 pub struct SourceArgs {
-    /// Override the source qwen-pi runtime directory.
+    /// Override the runtime directory of your previous setup.
     #[arg(long)]
     source_runtime: Option<PathBuf>,
-    /// Override the source qwen-pi configuration directory.
+    /// Override the configuration directory of your previous setup.
     #[arg(long)]
     source_config: Option<PathBuf>,
 }
 
 impl SourceArgs {
-    pub(crate) fn resolve(&self) -> std::io::Result<QwenPiSource> {
-        QwenPiSource::from_environment(
+    pub(crate) fn resolve(&self) -> std::io::Result<LegacySource> {
+        LegacySource::from_environment(
             self.source_runtime.as_deref(),
             self.source_config.as_deref(),
         )
@@ -99,7 +99,7 @@ pub async fn run(
         MigrationAction::Inventory(_) => unreachable!("inventory does not resolve a destination"),
         MigrationAction::Rollback => {
             let service = crate::setup_cli::user_service(paths, std::env::current_exe()?)?;
-            serde_json::to_value(service.rollback_qwen_pi_cutover().await?)?
+            serde_json::to_value(service.rollback_legacy_cutover().await?)?
         }
         MigrationAction::ImportSession {
             source,
@@ -138,7 +138,7 @@ pub async fn run(
             after,
             limit,
         )?)?,
-        MigrationAction::ExportPi {
+        MigrationAction::ExportOriginal {
             source_identity,
             revision,
         } => {

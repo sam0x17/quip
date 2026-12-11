@@ -44,7 +44,7 @@ impl RetryClock for TestClock {
 }
 
 pub(super) fn enable_retry(fixture: &mut Fixture, clock: Arc<TestClock>) {
-    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::QWEN_PI));
+    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::BASELINE));
     fixture.executor.retry_clock = Some(clock);
 }
 
@@ -402,7 +402,7 @@ async fn the_policy_is_sampled_again_at_each_failure() {
     let counted = samples.clone();
     fixture.executor.retry_policy = Some(Arc::new(move || {
         if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-            RetryPolicy::QWEN_PI
+            RetryPolicy::BASELINE
         } else {
             RetryPolicy::DISABLED
         }
@@ -783,7 +783,7 @@ async fn without_a_clock_the_backoff_sleeps_in_real_time() {
     let mut fixture = Fixture::new(server.endpoint.clone());
     fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy {
         base_delay_ms: 100,
-        ..RetryPolicy::QWEN_PI
+        ..RetryPolicy::BASELINE
     }));
     assert!(fixture.executor.retry_clock.is_none());
     let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));

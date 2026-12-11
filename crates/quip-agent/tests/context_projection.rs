@@ -1,6 +1,6 @@
 use quip_agent::context::{
     IssueKind, ProjectionBuilder, ProjectionError, SYSTEM_OVERRIDE_SECTION, SystemState,
-    pi::{PiImportLimits, PiLeaf, PiSession},
+    legacy::{LegacyImportLimits, LegacyLeaf, LegacySession},
     project_native,
 };
 use quip_types::*;
@@ -10,33 +10,33 @@ use std::collections::BTreeMap;
 const FIXTURES: &[(&str, &str, &str)] = &[
     (
         "branches-v3",
-        include_str!("../../../fixtures/pi/branches-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/branches-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/branches-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/branches-v3.expected.json"),
     ),
     (
         "compactions-v3",
-        include_str!("../../../fixtures/pi/compactions-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/compactions-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/compactions-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/compactions-v3.expected.json"),
     ),
     (
         "unknown-and-null-v3",
-        include_str!("../../../fixtures/pi/unknown-and-null-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/unknown-and-null-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/unknown-and-null-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/unknown-and-null-v3.expected.json"),
     ),
     (
         "fork-source-v3",
-        include_str!("../../../fixtures/pi/fork-source-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/fork-source-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/fork-source-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/fork-source-v3.expected.json"),
     ),
     (
         "fork-extracted-v3",
-        include_str!("../../../fixtures/pi/fork-extracted-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/fork-extracted-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/fork-extracted-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/fork-extracted-v3.expected.json"),
     ),
 ];
 
 #[test]
-fn all_sixteen_captured_pi_projections_match_without_changing_imported_records() {
+fn all_sixteen_captured_projections_match_without_changing_imported_records() {
     let mut case_count = 0;
     for (name, input, oracle) in FIXTURES {
         let expected: Value = serde_json::from_str(oracle).unwrap();
@@ -44,14 +44,14 @@ fn all_sixteen_captured_pi_projections_match_without_changing_imported_records()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        let imported = PiSession::parse(*name, input).unwrap();
+        let imported = LegacySession::parse(*name, input).unwrap();
         assert_global_metadata(&imported, &expected["global_metadata"]);
         for case in expected["cases"].as_array().unwrap() {
             let leaf = match case["leaf"]["mode"].as_str().unwrap() {
-                "last_serialized_entry" => PiLeaf::Last,
+                "last_serialized_entry" => LegacyLeaf::Last,
                 "explicit" => case["leaf"]["entry_id"]
                     .as_str()
-                    .map_or(PiLeaf::Empty, PiLeaf::Entry),
+                    .map_or(LegacyLeaf::Empty, LegacyLeaf::Entry),
                 other => panic!("unknown fixture leaf mode: {other}"),
             };
             let projected = imported.project(leaf).unwrap();
@@ -128,7 +128,7 @@ fn all_sixteen_captured_pi_projections_match_without_changing_imported_records()
     assert_eq!(case_count, 16);
 }
 
-fn assert_global_metadata(imported: &PiSession, expected: &Value) {
+fn assert_global_metadata(imported: &LegacySession, expected: &Value) {
     let metadata = imported.metadata();
     assert_eq!(metadata.header, expected["header"]);
     assert_eq!(
@@ -200,8 +200,8 @@ fn assert_global_metadata(imported: &PiSession, expected: &Value) {
 
 #[test]
 fn native_fork_fixture_preserves_rechaining_retention_remapping_and_parent_provenance() {
-    let source = PiSession::parse("source", FIXTURES[3].1).unwrap();
-    let extracted = PiSession::parse("extracted", FIXTURES[4].1).unwrap();
+    let source = LegacySession::parse("source", FIXTURES[3].1).unwrap();
+    let extracted = LegacySession::parse("extracted", FIXTURES[4].1).unwrap();
     let entry = |id: &str| {
         extracted
             .entries()
@@ -225,12 +225,12 @@ fn native_fork_fixture_preserves_rechaining_retention_remapping_and_parent_prove
     );
     assert_eq!(
         source
-            .project(PiLeaf::Last)
+            .project(LegacyLeaf::Last)
             .unwrap()
             .context
             .runtime_messages,
         extracted
-            .project(PiLeaf::Last)
+            .project(LegacyLeaf::Last)
             .unwrap()
             .context
             .runtime_messages
@@ -582,37 +582,37 @@ fn importer_rejects_ambiguous_graphs_and_limits_without_falling_back_to_another_
             make("b", json!("a"))
         ),
     ] {
-        assert!(PiSession::parse("bad", &input).is_err());
+        assert!(LegacySession::parse("bad", &input).is_err());
     }
     let input = format!("\n{header}\n\n{first}\n");
-    let parsed = PiSession::parse("explicit", &input).unwrap();
+    let parsed = LegacySession::parse("explicit", &input).unwrap();
     assert_eq!(parsed.original_text(), input);
     assert_eq!(parsed.entries()[0].source_line, 4);
-    assert!(parsed.project(PiLeaf::Entry("absent")).is_err());
+    assert!(parsed.project(LegacyLeaf::Entry("absent")).is_err());
     assert!(
         parsed
-            .project(PiLeaf::Empty)
+            .project(LegacyLeaf::Empty)
             .unwrap()
             .context
             .runtime_messages
             .is_empty()
     );
     assert!(matches!(
-        PiSession::parse_with_limits(
+        LegacySession::parse_with_limits(
             "limited",
             &input,
-            PiImportLimits {
+            LegacyImportLimits {
                 max_entries: 0,
-                ..PiImportLimits::default()
+                ..LegacyImportLimits::default()
             }
         ),
         Err(ProjectionError::LimitExceeded(_))
     ));
-    let empty = PiSession::parse("empty", &header).unwrap();
+    let empty = LegacySession::parse("empty", &header).unwrap();
     assert!(empty.entries().is_empty());
     assert!(
         empty
-            .project(PiLeaf::Last)
+            .project(LegacyLeaf::Last)
             .unwrap()
             .context
             .runtime_messages
@@ -620,7 +620,7 @@ fn importer_rejects_ambiguous_graphs_and_limits_without_falling_back_to_another_
     );
 }
 
-fn synthetic_pi(entries: Vec<Value>) -> PiSession {
+fn synthetic_legacy(entries: Vec<Value>) -> LegacySession {
     let mut lines = vec![
         json!({"type":"session", "version":3, "id":"semantic-check", "cwd":"/synthetic"})
             .to_string(),
@@ -635,17 +635,17 @@ fn synthetic_pi(entries: Vec<Value>) -> PiSession {
         entry["timestamp"] = json!("2026-01-01T00:00:00Z");
         lines.push(entry.to_string());
     }
-    PiSession::parse("synthetic-semantics", &lines.join("\n")).unwrap()
+    LegacySession::parse("synthetic-semantics", &lines.join("\n")).unwrap()
 }
 
 #[test]
 fn unsupported_edited_content_is_preserved_and_blocks_the_import_even_before_its_branch() {
     let future = json!({"type":"future_instruction", "preserve":{"meaning":"unknown"}});
-    let imported = synthetic_pi(vec![
+    let imported = synthetic_legacy(vec![
         json!({"type":"message", "message":{"role":"user", "content":"original", "timestamp":1}}),
         json!({"type":"context_edit", "targetId":"00000001", "replacement":{"content":[future.clone()]}}),
     ]);
-    let projected = imported.project(PiLeaf::Last).unwrap();
+    let projected = imported.project(LegacyLeaf::Last).unwrap();
     assert!(projected.is_read_only());
     assert!(
         projected
@@ -657,25 +657,25 @@ fn unsupported_edited_content_is_preserved_and_blocks_the_import_even_before_its
     assert_eq!(imported.entries()[0].raw["message"]["content"], "original");
     assert!(
         imported
-            .project(PiLeaf::Entry("00000001"))
+            .project(LegacyLeaf::Entry("00000001"))
             .unwrap()
             .is_read_only()
     );
 
-    let unknown_role = synthetic_pi(vec![
+    let unknown_role = synthetic_legacy(vec![
         json!({"type":"message", "message":{"role":"user", "content":"known"}}),
         json!({"type":"message", "message":{"role":"future_role", "content":"preserve"}}),
     ]);
     assert!(
         unknown_role
-            .project(PiLeaf::Entry("00000001"))
+            .project(LegacyLeaf::Entry("00000001"))
             .unwrap()
             .is_read_only()
     );
 }
 
 #[test]
-fn malformed_pi_content_and_summaries_never_look_ready_for_execution() {
+fn malformed_session_content_and_summaries_never_look_ready_for_execution() {
     for entry in [
         json!({"type":"message", "message":{"role":"user", "content":[{"type":"text"}]}}),
         json!({"type":"message", "message":{"role":"system", "content":"instructions with no timestamp"}}),
@@ -684,8 +684,8 @@ fn malformed_pi_content_and_summaries_never_look_ready_for_execution() {
         json!({"type":"branch_summary", "fromId":"external", "summary":17}),
         json!({"type":"compaction", "firstKeptEntryId":"00000001", "summary":"  ", "tokensBefore":10}),
     ] {
-        let imported = synthetic_pi(vec![entry]);
-        let projected = imported.project(PiLeaf::Last).unwrap();
+        let imported = synthetic_legacy(vec![entry]);
+        let projected = imported.project(LegacyLeaf::Last).unwrap();
         assert!(
             projected.is_read_only(),
             "malformed record looked runnable: {:?}",
@@ -698,11 +698,11 @@ fn malformed_pi_content_and_summaries_never_look_ready_for_execution() {
                 .any(|issue| issue.kind == IssueKind::InvalidContent)
         );
     }
-    let malformed_call = synthetic_pi(vec![
+    let malformed_call = synthetic_legacy(vec![
         json!({"type":"message", "message":{"role":"assistant", "provider":"fixture", "model":"fake", "content":[{"type":"toolCall", "id":"call"}]}}),
         json!({"type":"message", "message":{"role":"toolResult", "toolCallId":"call", "content":[{"type":"text", "text":"result"}]}}),
     ]);
-    let projected = malformed_call.project(PiLeaf::Last).unwrap();
+    let projected = malformed_call.project(LegacyLeaf::Last).unwrap();
     assert!(projected.is_read_only());
     assert!(
         projected

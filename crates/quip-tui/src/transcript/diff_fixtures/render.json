@@ -7,7 +7,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -133,7 +133,7 @@
    "added": 2,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -199,7 +199,7 @@
    "added": 5,
    "removed": 5
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -340,7 +340,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "-1 line 1 ­",
@@ -406,7 +406,7 @@
    "added": 5,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -537,7 +537,7 @@
    "added": 3,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -603,7 +603,7 @@
    "added": 0,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -669,7 +669,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -780,7 +780,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1 ->{foobazreturn",
@@ -846,7 +846,7 @@
    "added": 3,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -1042,7 +1042,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 42",
@@ -1107,7 +1107,7 @@
    "added": 0,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -1183,7 +1183,7 @@
    "added": 3,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -1384,7 +1384,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 let",
@@ -1495,7 +1495,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -1566,7 +1566,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -1637,7 +1637,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -1718,7 +1718,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -1794,7 +1794,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -1885,7 +1885,7 @@
    "added": 2,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -2005,7 +2005,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -2116,7 +2116,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -2212,7 +2212,7 @@
    "added": 0,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 bazreturn{",
@@ -2283,7 +2283,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -2409,7 +2409,7 @@
    "added": 3,
    "removed": 5
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -2510,7 +2510,7 @@
    "added": 4,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "      ...",
@@ -2711,7 +2711,7 @@
    "added": 1,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -2862,7 +2862,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -2933,7 +2933,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -3093,7 +3093,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -3204,7 +3204,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1Ωmega  \"",
@@ -3295,7 +3295,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -3371,7 +3371,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -3452,7 +3452,7 @@
    "added": 1,
    "removed": 7
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1    ",
@@ -3588,7 +3588,7 @@
    "added": 2,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 —🙂_tmp",
@@ -3674,7 +3674,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "-1 line 1 _tmpbar　",
@@ -3740,7 +3740,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 .",
@@ -3824,7 +3824,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -3909,7 +3909,7 @@
    "added": 6,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -4075,7 +4075,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -4216,7 +4216,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -4282,7 +4282,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -4348,7 +4348,7 @@
    "added": 2,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -4464,7 +4464,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -4540,7 +4540,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1 0世界   naïveself",
@@ -4626,7 +4626,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -4742,7 +4742,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -4853,7 +4853,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "-1 line 1 —bar_tmp",
@@ -4904,7 +4904,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -5015,7 +5015,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1 ->{foobazreturn",
@@ -5081,7 +5081,7 @@
    "added": 3,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -5277,7 +5277,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 42",
@@ -5342,7 +5342,7 @@
    "added": 0,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -5418,7 +5418,7 @@
    "added": 3,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -5619,7 +5619,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 let",
@@ -5730,7 +5730,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -5801,7 +5801,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -5872,7 +5872,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -5953,7 +5953,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -6029,7 +6029,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -6120,7 +6120,7 @@
    "added": 2,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -6240,7 +6240,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -6351,7 +6351,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -6447,7 +6447,7 @@
    "added": 0,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 bazreturn{",
@@ -6518,7 +6518,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -6644,7 +6644,7 @@
    "added": 3,
    "removed": 5
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -6745,7 +6745,7 @@
    "added": 4,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "      ...",
@@ -6946,7 +6946,7 @@
    "added": 1,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -7097,7 +7097,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -7168,7 +7168,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -7328,7 +7328,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -7439,7 +7439,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1Ωmega  \"",
@@ -7530,7 +7530,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -7606,7 +7606,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -7687,7 +7687,7 @@
    "added": 1,
    "removed": 7
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1    ",
@@ -7823,7 +7823,7 @@
    "added": 2,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 —🙂_tmp",
@@ -7909,7 +7909,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "-1 line 1 _tmpbar　",
@@ -7975,7 +7975,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 .",
@@ -8059,7 +8059,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -8144,7 +8144,7 @@
    "added": 6,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -8310,7 +8310,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -8451,7 +8451,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -8517,7 +8517,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -8583,7 +8583,7 @@
    "added": 2,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -8699,7 +8699,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -8775,7 +8775,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1 0世界   naïveself",
@@ -8861,7 +8861,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -8977,7 +8977,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -9088,7 +9088,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "-1 line 1 —bar_tmp",
@@ -9139,7 +9139,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -9250,7 +9250,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1 ->{foobazreturn",
@@ -9316,7 +9316,7 @@
    "added": 3,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -9512,7 +9512,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 42",
@@ -9577,7 +9577,7 @@
    "added": 0,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -9653,7 +9653,7 @@
    "added": 3,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -9854,7 +9854,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 let",
@@ -9965,7 +9965,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -10036,7 +10036,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10107,7 +10107,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10188,7 +10188,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10264,7 +10264,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10355,7 +10355,7 @@
    "added": 2,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10475,7 +10475,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10586,7 +10586,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10682,7 +10682,7 @@
    "added": 0,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 bazreturn{",
@@ -10753,7 +10753,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10879,7 +10879,7 @@
    "added": 3,
    "removed": 5
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -10980,7 +10980,7 @@
    "added": 4,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "      ...",
@@ -11181,7 +11181,7 @@
    "added": 1,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -11332,7 +11332,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -11403,7 +11403,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -11563,7 +11563,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -11674,7 +11674,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1Ωmega  \"",
@@ -11765,7 +11765,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -11841,7 +11841,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -11922,7 +11922,7 @@
    "added": 1,
    "removed": 7
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1    ",
@@ -12058,7 +12058,7 @@
    "added": 2,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 —🙂_tmp",
@@ -12144,7 +12144,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "-1 line 1 _tmpbar　",
@@ -12210,7 +12210,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 .",
@@ -12294,7 +12294,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -12379,7 +12379,7 @@
    "added": 6,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -12545,7 +12545,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -12686,7 +12686,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -12752,7 +12752,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -12818,7 +12818,7 @@
    "added": 2,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -12934,7 +12934,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -13010,7 +13010,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1 0世界   naïveself",
@@ -13096,7 +13096,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -13212,7 +13212,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -13323,7 +13323,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "-1 line 1 —bar_tmp",
@@ -13374,7 +13374,7 @@
    "added": 4,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -13485,7 +13485,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1 ->{foobazreturn",
@@ -13551,7 +13551,7 @@
    "added": 3,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -13747,7 +13747,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 42",
@@ -13812,7 +13812,7 @@
    "added": 0,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -13888,7 +13888,7 @@
    "added": 3,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -14089,7 +14089,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 let",
@@ -14200,7 +14200,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "     ...",
@@ -14271,7 +14271,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -14342,7 +14342,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -14423,7 +14423,7 @@
    "added": 1,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -14499,7 +14499,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -14590,7 +14590,7 @@
    "added": 2,
    "removed": 1
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -14710,7 +14710,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -14821,7 +14821,7 @@
    "added": 1,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -14917,7 +14917,7 @@
    "added": 0,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 bazreturn{",
@@ -14988,7 +14988,7 @@
    "added": 2,
    "removed": 4
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -15114,7 +15114,7 @@
    "added": 3,
    "removed": 5
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -15215,7 +15215,7 @@
    "added": 4,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "      ...",
@@ -15416,7 +15416,7 @@
    "added": 1,
    "removed": 6
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -15567,7 +15567,7 @@
    "added": 2,
    "removed": 0
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -15638,7 +15638,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -15798,7 +15798,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -15909,7 +15909,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1Ωmega  \"",
@@ -16000,7 +16000,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -16076,7 +16076,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "    ...",
@@ -16157,7 +16157,7 @@
    "added": 1,
    "removed": 7
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "- 1 line 1    ",
@@ -16293,7 +16293,7 @@
    "added": 2,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 —🙂_tmp",
@@ -16379,7 +16379,7 @@
    "added": 3,
    "removed": 3
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffRemoved",
     "text": "-1 line 1 _tmpbar　",
@@ -16445,7 +16445,7 @@
    "added": 2,
    "removed": 2
   },
-  "pi": [
+  "rendered": [
    {
     "role": "toolDiffContext",
     "text": "  1 line 1 .",

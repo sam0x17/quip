@@ -254,7 +254,7 @@ fn choices_unknown_sessions_and_refusals_have_their_exit_codes() {
 }
 
 #[test]
-fn files_are_sniffed_and_quip_and_pi_imports_are_unchanged() {
+fn files_are_sniffed_and_quip_and_legacy_imports_are_unchanged() {
     let fixture = Fixture::new();
     let work = fixture.work();
     let _daemon = fixture.daemon();
@@ -297,12 +297,15 @@ fn files_are_sniffed_and_quip_and_pi_imports_are_unchanged() {
     assert_eq!(imported["source"]["agent"], "codex");
     assert_eq!(imported["cwd"]["source"], "client");
 
-    // A Pi session still goes to the Pi importer.
-    let pi =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pi/branches-v3.input.jsonl");
-    std::fs::copy(&pi, work.join("branches.jsonl")).unwrap();
+    // A version 3 session still goes to the legacy importer.
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/baseline/branches-v3.input.jsonl");
+    std::fs::copy(&legacy, work.join("branches.jsonl")).unwrap();
     let imported = fixture.json(&["session", "import", "branches.jsonl"]);
-    assert_eq!(imported["format"], "pi_v3");
+    assert_eq!(
+        imported["format"],
+        serde_json::to_value(quip_types::SessionImportFormat::LegacyV3).unwrap()
+    );
     assert_eq!(imported["applied"], true);
     // ... and refuses options that only apply to Claude Code and Codex.
     let output = fixture.run(&["session", "import", "branches.jsonl", "--dry-run"]);

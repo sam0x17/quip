@@ -1,11 +1,11 @@
-//! Pi's key identifiers (`core/key-id-schema.js`), matched against crossterm key events with
-//! Pi's legacy terminal rules (pi-tui `keys.js`), and Pi's key text (`formatKeyText` in
+//! The upstream key identifiers (`core/key-id-schema.js`), matched against crossterm key events with
+//! the upstream legacy terminal rules (upstream TUI `keys.js`), and the upstream key text (`formatKeyText` in
 //! `keybinding-hints.js`).
 
 use super::Platform;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-/// Modifier bits, numbered as in Pi.
+/// Modifier bits, numbered as upstream numbers them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Mods(u8);
 
@@ -34,7 +34,7 @@ impl Mods {
 /// A key without modifiers. `esc` and `escape` are the same key, as are `return` and `enter`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum BaseKey {
-    /// A lowercase ASCII letter, a digit or one of Pi's symbol keys.
+    /// A lowercase ASCII letter, a digit or one of the upstream symbol keys.
     Char(char),
     Escape,
     Enter,
@@ -58,7 +58,7 @@ pub(crate) enum BaseKey {
 /// The number of [`BaseKey::index`] values.
 const BASE_KEYS: usize = 156;
 
-/// Pi's symbol keys (`SYMBOL_KEYS`).
+/// The upstream symbol keys (`SYMBOL_KEYS`).
 const SYMBOLS: &str = "`-=[]\\;',./!@#$%^&*()_+|~{}:<>?";
 /// The symbols a terminal produces with Shift (`SHIFTED_SYMBOL_KEYS`).
 const SHIFTED_SYMBOLS: &str = "~!@#$%^&*()_+|{}:<>?";
@@ -92,7 +92,7 @@ const MODIFIERS: [(&str, Mods); 4] = [
 ];
 
 impl BaseKey {
-    /// One base key as Pi's schema spells it. Spellings are case-sensitive.
+    /// One base key as the upstream schema spells it. Spellings are case-sensitive.
     fn parse(text: &str) -> Option<Self> {
         let mut chars = text.chars();
         if let (Some(ch), None) = (chars.next(), chars.clone().next()) {
@@ -133,7 +133,7 @@ impl BaseKey {
     }
 }
 
-/// A key identifier that failed Pi's schema.
+/// A key identifier that failed the upstream schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyError;
 
@@ -147,7 +147,7 @@ pub(crate) struct KeyId {
 }
 
 impl KeyId {
-    /// Parse a key with Pi's schema: up to four distinct modifiers from `ctrl`, `shift`, `alt`
+    /// Parse a key with the upstream schema: up to four distinct modifiers from `ctrl`, `shift`, `alt`
     /// and `super`, each followed by `+`, then one base key.
     pub(crate) fn parse(text: &str) -> Result<Self, KeyError> {
         let mut rest = text;
@@ -204,8 +204,8 @@ impl KeyId {
         )
     }
 
-    /// Whether a key event is this key. Pi's legacy rules also apply: a legacy terminal sends
-    /// some keys as bytes that crossterm reads as a different key, and Pi accepts both.
+    /// Whether a key event is this key. The upstream legacy rules also apply: a legacy terminal sends
+    /// some keys as bytes that crossterm reads as a different key, and upstream accepts both.
     pub(crate) fn matches(&self, event: &KeyEvent, platform: &Platform) -> bool {
         identity(event).is_some_and(|read| self.matches_press(read, platform))
     }
@@ -228,7 +228,7 @@ impl KeyId {
 }
 
 /// The modifiers and key of a crossterm key event, or `None` when no key identifier can name it:
-/// releases, Hyper or Meta, and characters outside Pi's key set.
+/// releases, Hyper or Meta, and characters outside the upstream key set.
 fn identity(event: &KeyEvent) -> Option<(Mods, BaseKey)> {
     if event.kind == KeyEventKind::Release
         || event
@@ -330,7 +330,7 @@ impl FromIterator<Press> for PressSet {
     }
 }
 
-/// The other keys Pi matches for the legacy bytes that crossterm reads as this key.
+/// The other keys upstream matches for the legacy bytes that crossterm reads as this key.
 fn legacy_aliases(mods: Mods, base: BaseKey, platform: &Platform) -> &'static [Press] {
     if (mods, base) == (Mods::CTRL, BaseKey::Char('h')) && platform.windows_terminal {
         return &[(Mods::CTRL, BaseKey::Backspace)];
@@ -341,17 +341,17 @@ fn legacy_aliases(mods: Mods, base: BaseKey, platform: &Platform) -> &'static [P
         .map_or(&[], |(_, aliases)| aliases)
 }
 
-/// Each key crossterm reads from legacy bytes, and the other keys Pi matches for those bytes.
+/// Each key crossterm reads from legacy bytes, and the other keys upstream matches for those bytes.
 ///
-/// - Control bytes: Pi's `rawCtrlChar` gives Ctrl+letter and Ctrl+`[ \ ] _ -` their control
+/// - Control bytes: the upstream `rawCtrlChar` gives Ctrl+letter and Ctrl+`[ \ ] _ -` their control
 ///   bytes, so Tab (0x09) is also Ctrl+I, Enter (0x0D) Ctrl+M, Esc (0x1B) Ctrl+[, and
 ///   crossterm's Ctrl+4, Ctrl+5 and Ctrl+7 (0x1C, 0x1D, 0x1F) are Ctrl+\, Ctrl+] and
 ///   Ctrl+_ or Ctrl+-. A legacy line feed (0x0A, crossterm's Ctrl+J) is also Enter.
 /// - Backspace: 0x08 (crossterm's Ctrl+H) is Backspace, or Ctrl+Backspace in Windows Terminal
 ///   ([`legacy_aliases`]), and ESC 0x08 (Ctrl+Alt+H) is Alt+Backspace.
 /// - Alt: an ESC prefix adds Alt to Tab, Enter and crossterm's Ctrl+4, Ctrl+5 and Ctrl+7. It
-///   adds none to the line feed, since Pi reads only ESC CR as Alt+Enter, or to Esc, since
-///   crossterm reads ESC ESC (Pi's Ctrl+Alt+[) as a plain Esc. ESC b, f, p and n are also
+///   adds none to the line feed, since upstream reads only ESC CR as Alt+Enter, or to Esc, since
+///   crossterm reads ESC ESC (the upstream Ctrl+Alt+[) as a plain Esc. ESC b, f, p and n are also
 ///   Alt+Left, Right, Up and Down, and ESC B and F Alt+Left and Right.
 ///
 /// crossterm cannot tell these bytes from the CSI-u reports of the keys it reads them as, so the
@@ -425,7 +425,7 @@ fn press(mods: Mods, base: BaseKey) -> KeyEvent {
     KeyEvent::new(code, modifiers)
 }
 
-/// Pi's `formatKeyText`: each `/`-separated key and each `+`-separated part of it is shown as
+/// The upstream `formatKeyText`: each `/`-separated key and each `+`-separated part of it is shown as
 /// written, except that `alt` reads `option` on macOS. `capitalize` upper-cases the first
 /// character of each part, as `keyDisplayText` does.
 pub(crate) fn format_key_text(text: &str, darwin: bool, capitalize: bool) -> String {
@@ -674,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_key_text_as_pi() {
+    fn formats_key_text_as_upstream() {
         assert_eq!(format_key_text("alt+enter", false, false), "alt+enter");
         assert_eq!(format_key_text("alt+enter", true, false), "option+enter");
         assert_eq!(

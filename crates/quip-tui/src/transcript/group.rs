@@ -3,7 +3,7 @@
 //! Folding makes an item depend on its neighbours, the collapse switches,
 //! display facts, patches and clicks, so rows are not cached per entry.
 //! Instead every change to those runs the grouping pass, which turns the
-//! window's entries into pieces: an entry's text, a call in Pi's box, an
+//! window's entries into pieces: an entry's text, a call in the full box, an
 //! activity row of consecutive calls, a change row, an agent row, a mail
 //! row, or the notices after an entry. It reads no Markdown and wraps nothing. Each piece holds what its
 //! rows depend on besides the width and theme, so a piece equal to the one
@@ -54,7 +54,7 @@ pub(super) enum Piece {
         absorb: bool,
         levels: Vec<bool>,
     },
-    /// One call in Pi's tool box.
+    /// One call in the full tool box.
     Box { call: Call, state: BoxState },
     /// Consecutive read, search, list, web, shell and other calls on one row.
     /// `spaced`: a blank row separates it from what is above. `open`: the
@@ -205,14 +205,14 @@ impl ToolKind {
         }
     }
 
-    /// Whether a settled call of this kind is an agent row: Pi has no agent
+    /// Whether a settled call of this kind is an agent row: upstream has no agent
     /// tools, so no switch governs them (design 3.2).
     pub(super) fn agent_row(self) -> bool {
         matches!(self, Self::Spawn | Self::Agent | Self::Plan)
     }
 
-    /// Whether Ctrl+O shows the kind's folded calls at Pi's expanded level.
-    /// Reads and fetched pages stay at Pi's collapsed header, as Claude
+    /// Whether Ctrl+O shows the kind's folded calls at the expanded level.
+    /// Reads and fetched pages stay at the collapsed header, as Claude
     /// Code's show-all view shows `Read 55 lines` and not the file (D9).
     fn expands_under_ctrl_o(self) -> bool {
         !matches!(self, Self::Read | Self::WebFetch)
@@ -238,7 +238,7 @@ impl ToolKind {
     }
 
     /// Whether a call of this kind that has not settled is a live row
-    /// rather than Pi's pending box, Ctrl+O aside.
+    /// rather than a pending box, Ctrl+O aside.
     fn live_row(self, collapse: Collapse) -> bool {
         self.agent_row() || self.switch(collapse) == Some(true)
     }
@@ -296,7 +296,7 @@ impl CallView<'_> {
         let kind = self.kind();
         if kind.agent_row() {
             // A plan the user was never shown has a row of its own even when
-            // it is reported as an error; other failures are Pi's error box.
+            // it is reported as an error; other failures are an error box.
             let settled = self.result.is_some() && !self.unknown();
             return if settled && (!self.failed() || self.plan_not_shown()) {
                 Shape::Agent
@@ -562,10 +562,10 @@ struct Grouping<'a> {
 
 impl Grouping<'_> {
     /// Draw the waiting group: its row, which a click or Ctrl+O opens into
-    /// Pi's boxes. A group of one call opens into its box alone; a larger
+    /// full boxes. A group of one call opens into its box alone; a larger
     /// one keeps its row as a header over the boxes, with the thinking it
-    /// absorbed between them as Pi draws it. Opened by a click, boxes start
-    /// at Pi's collapsed level; opened by Ctrl+O, at Ctrl+O's level (D9).
+    /// absorbed between them as upstream draws it. Opened by a click, boxes start
+    /// at the collapsed level; opened by Ctrl+O, at Ctrl+O's level (D9).
     fn flush(&mut self) {
         let Some(group) = self.group.take() else {
             return;
@@ -627,7 +627,7 @@ impl Grouping<'_> {
                         .and_then(|id| self.transcript.diffs.get(id))
                         .cloned();
                     // An opened box needs no facts but a failed command's
-                    // exit, which ends its box as in Pi.
+                    // exit, which ends its box.
                     let summary = call.summary.filter(|summary| {
                         kind == ToolKind::Shell
                             && !summary.uncertain
@@ -837,7 +837,7 @@ impl Transcript {
                                 node: entry.id,
                                 item,
                             });
-                        // A card is spaced as Pi's custom cards are.
+                        // A card is spaced as custom cards are.
                         grouping.push_spaced(|spaced| Piece::Mail {
                             node: entry.id,
                             item,
@@ -865,7 +865,7 @@ impl Transcript {
         grouping.pieces
     }
 
-    /// An assistant message: its text, then each call as Pi orders them.
+    /// An assistant message: its text, then each call in upstream order.
     /// Hidden thinking is absorbed when the message has no other text and
     /// every call it makes folds into a row; it shows again when that row
     /// opens. Calls from section `live` on are left to the live overlay and
@@ -902,10 +902,10 @@ impl Transcript {
             };
             let shape = view.shape(self.collapse);
             // A box shows facts only for an unknown outcome and for a command
-            // that exited with a non-zero status, whose box ends with Pi's
+            // that exited with a non-zero status, whose box ends with the
             // `Command exited with code N`; an agent row shows none. So a
             // fact arriving draws no other box or agent row again. With every
-            // switch off the box is Pi's, which has no unknown outcome.
+            // switch off the box is the full transcript's, which has no unknown outcome.
             let unknown = view.unknown() && self.collapse != Collapse::none();
             let summary = summary.filter(|_| {
                 matches!(shape, Shape::Activity | Shape::Change)
@@ -922,8 +922,8 @@ impl Transcript {
         }
         // Absorption follows Ctrl+T, not a click on one run, so a click on
         // the thinking of an open row keeps the row together. Only folded
-        // calls absorb: a box or an agent row keeps Pi's `Thinking...` above
-        // it, so with every switch off nothing is absorbed, as in Pi.
+        // calls absorb: a box or an agent row keeps its `Thinking...` above
+        // it, so with every switch off nothing is absorbed.
         let absorb = !display.thinking
             && !calls.is_empty()
             && !entry.has_text()
@@ -1223,7 +1223,7 @@ pub(crate) struct Live<'a> {
 
 impl Transcript {
     /// Draw a call that has not settled (design 3.6): a live row while its
-    /// kind folds and Ctrl+O is off, otherwise Pi's pending box. `row` is
+    /// kind folds and Ctrl+O is off, otherwise a pending box. `row` is
     /// the call's row in the window, which a click opens into the box;
     /// `elapsed`, how long the call has run. A spawn that settled while a
     /// later spawn of its message is pending is its launch block, or its

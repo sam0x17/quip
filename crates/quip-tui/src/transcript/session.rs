@@ -1,4 +1,4 @@
-//! Pi's /session report, and Quip's `/env` report drawn the same way. Their
+//! The /session report, and Quip's `/env` report drawn the same way. Their
 //! snapshots stay in this client's transcript.
 
 use super::{Line, Modifier, Rows, Span, Style, Transcript, safe_text};
@@ -7,7 +7,7 @@ use quip_types::{
     ChatModelState, EnvironmentProblem, EnvironmentSource, Session, SessionId, SessionStats,
 };
 
-/// A report drawn as Pi draws /session: bold headings over dim labels.
+/// A report drawn as /session draws it: bold headings over dim labels.
 pub(super) enum SessionInfo {
     /// `/session`.
     Stats(StatsReport),
@@ -188,7 +188,7 @@ impl StatsReport {
 const EPHEMERAL: &str =
     "Ephemeral chats keep their environment in daemon memory; it cannot be refreshed.";
 
-/// Quip's `/env` report. Pi has none: it runs in the environment of the
+/// Quip's `/env` report. Upstream has none: it runs in the environment of the
 /// process that opens a session, where Quip keeps a snapshot for each chat.
 /// It holds counts and paths, never a variable's name or value.
 pub(super) enum EnvironmentInfo {

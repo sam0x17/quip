@@ -18,7 +18,7 @@ include = [
     # they run in CI, not from the package.
     "!tests/context_projection.rs",
     "!tests/interchange.rs",
-    "!tests/pi_conversion.rs",
+    "!tests/legacy_conversion.rs",
     "Cargo.toml",
     "README.md",
     "LICENSE",

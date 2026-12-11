@@ -282,7 +282,7 @@ mod tests {
         let live = started(&store);
         assert_eq!(live.current().thinking, ThinkingPreferences::default());
         let mut settings = first.settings.clone();
-        settings.thinking.default = Some(quip_types::PiThinkingLevel::Medium);
+        settings.thinking.default = Some(quip_types::ThinkingLevel::Medium);
         let second = store.update(&first.stamp, settings.clone()).unwrap();
         let hot = live.current();
         assert_eq!(hot.generation, 1);

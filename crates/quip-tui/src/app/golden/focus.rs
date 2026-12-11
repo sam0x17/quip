@@ -75,7 +75,7 @@ fn cursor_shown(app: &mut App, width: u16, height: u16) -> bool {
 
 /// TX-11: Alt+O focuses the newest item, Up moves to older items, Enter
 /// opens the edit's row into its diff box and closes it again, Space opens
-/// the failed command's row into Pi's collapsed box, then its expanded box,
+/// the failed command's row into the collapsed box, then its expanded box,
 /// then its row, and Esc leaves the screen exactly as it was.
 #[test]
 fn item_focus_screens_match_their_goldens() {
@@ -112,7 +112,7 @@ fn item_focus_screens_match_their_goldens() {
             [" Edited src/calc.py (+6 -4)"]
         );
 
-        // Enter opens the edit's row into Pi's box with its diff, which
+        // Enter opens the edit's row into the full box with its diff, which
         // keeps focus.
         press(&mut app, &actions, KeyCode::Enter);
         serve_patches(&mut app, &actions, &mut asked);
@@ -130,7 +130,7 @@ fn item_focus_screens_match_their_goldens() {
         );
 
         // Space shows one more level as Enter does: the failed command's
-        // row becomes Pi's collapsed error box, then its expanded box, then
+        // row becomes the collapsed error box, then its expanded box, then
         // its row again.
         press(&mut app, &actions, KeyCode::Up);
         assert_eq!(
@@ -241,7 +241,7 @@ fn alt_o_keeps_a_following_view_on_an_item_it_shows_in_part() {
     assert!(!app.scroll.following());
 }
 
-/// A group's row opens into Pi's collapsed boxes and keeps focus; Down
+/// A group's row opens into collapsed boxes and keeps focus; Down
 /// moves into its boxes, Enter shows a read's file, and Up and Enter on the
 /// row close the group again.
 #[test]
@@ -296,7 +296,7 @@ fn item_focus_opens_a_group_and_moves_into_its_boxes() {
 }
 
 /// Esc leaves focus without pausing a running turn, and the next Esc is
-/// Pi's abort. A live row opens into Pi's pending box and returns.
+/// the abort. A live row opens into the pending box and returns.
 #[test]
 fn esc_leaves_item_focus_without_aborting_a_running_turn() {
     let _palette = distinct_selection();
@@ -327,7 +327,7 @@ fn esc_leaves_item_focus_without_aborting_a_running_turn() {
     press(&mut app, &actions, KeyCode::Esc);
     assert!(
         matches!(sent.try_recv(), Ok(Action::Pause(_))),
-        "the next Esc is Pi's abort"
+        "the next Esc is the abort"
     );
 }
 

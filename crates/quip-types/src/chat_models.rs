@@ -39,13 +39,13 @@ impl ReasoningLevel {
     }
 }
 
-/// Pi's seven thinking levels, from least to most effort. Quip offers a
+/// The seven thinking levels, from least to most effort. Quip offers a
 /// subset as [`ReasoningLevel`], and external models offer efforts;
-/// [`PiThinkingLevel::clamp`] and [`PiThinkingLevel::clamp_by`] map onto
-/// them. The wire form is Pi's spelling.
+/// [`ThinkingLevel::clamp`] and [`ThinkingLevel::clamp_by`] map onto
+/// them. The wire form is the lowercase name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PiThinkingLevel {
+pub enum ThinkingLevel {
     Off,
     Minimal,
     Low,
@@ -55,8 +55,8 @@ pub enum PiThinkingLevel {
     Max,
 }
 
-impl PiThinkingLevel {
-    /// Every level in Pi's order.
+impl ThinkingLevel {
+    /// Every level, from least to most effort.
     pub const ALL: [Self; 7] = [
         Self::Off,
         Self::Minimal,
@@ -79,7 +79,7 @@ impl PiThinkingLevel {
         }
     }
 
-    /// Pi's spelling only: names are lowercase and case-sensitive.
+    /// Exact names only: names are lowercase and case-sensitive.
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|level| level.as_str() == text)
     }
@@ -95,7 +95,7 @@ impl PiThinkingLevel {
         }
     }
 
-    /// The nearest level a model offers, as pi-ai's `clampThinkingLevel`:
+    /// The nearest level a model offers, as the upstream `clampThinkingLevel`:
     /// the requested level, else the first offered level above it, else the
     /// nearest below it. A model that offers no levels has no thinking
     /// setting, so the result is `None`.
@@ -104,8 +104,8 @@ impl PiThinkingLevel {
             .copied()
     }
 
-    /// [`PiThinkingLevel::clamp`] over any list of settings, such as an
-    /// external model's efforts: `level` names the Pi level each setting
+    /// [`ThinkingLevel::clamp`] over any list of settings, such as an
+    /// external model's efforts: `level` names the thinking level each setting
     /// stands for, and settings without one are never chosen. The first
     /// setting for the chosen level wins. `None` when no setting has a level.
     pub fn clamp_by<T>(self, offered: &[T], level: impl Fn(&T) -> Option<Self>) -> Option<&T> {
@@ -122,7 +122,7 @@ impl PiThinkingLevel {
     }
 }
 
-impl From<ReasoningLevel> for PiThinkingLevel {
+impl From<ReasoningLevel> for ThinkingLevel {
     fn from(level: ReasoningLevel) -> Self {
         match level {
             ReasoningLevel::Off => Self::Off,
@@ -133,20 +133,20 @@ impl From<ReasoningLevel> for PiThinkingLevel {
     }
 }
 
-impl std::fmt::Display for PiThinkingLevel {
+impl std::fmt::Display for ThinkingLevel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-/// Pi's diagnostic for a thinking level it does not know.
+/// The diagnostic for an unknown thinking level.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
     "Invalid thinking level \"{0}\". Valid values: off, minimal, low, medium, high, xhigh, max"
 )]
 pub struct InvalidThinkingLevel(pub String);
 
-impl std::str::FromStr for PiThinkingLevel {
+impl std::str::FromStr for ThinkingLevel {
     type Err = InvalidThinkingLevel;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
@@ -174,13 +174,13 @@ pub struct ChatModelPreferences {
     pub context_tokens: Option<u64>,
     pub scoped_models: Vec<String>,
     /// Thinking levels that model cycling applies with particular scoped
-    /// models, as Pi's `--models a:high`. Every key is in `scoped_models`.
+    /// models, as `--models a:high` gives them. Every key is in `scoped_models`.
     /// Each level is stored as requested and clamped to its model's levels
-    /// or efforts where it applies, as Pi clamps it when cycling. Omitted
+    /// or efforts where it applies, when cycling. Omitted
     /// when empty, so older binaries ignore it; one that rewrites the record
     /// drops it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub scoped_thinking: BTreeMap<String, PiThinkingLevel>,
+    pub scoped_thinking: BTreeMap<String, ThinkingLevel>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,14 +229,14 @@ pub struct ChatModelState {
     /// The level this chat gets on its current model without a level of its
     /// own: the level saved for that model in `[thinking.models]`, else the
     /// saved `[thinking].default`, else the daemon's default, clamped to the
-    /// model's levels as Pi clamps them, else the model's first level.
+    /// model's levels as [`ThinkingLevel::clamp`] clamps them, else the model's first level.
     /// `None` when the model offers no levels or the daemon is older than
     /// this field. Daemons from before saved thinking levels send their own
     /// default when the model offers it.
     #[serde(default)]
     pub default_thinking: Option<ReasoningLevel>,
-    /// The global default level, which Pi's thinking selector marks
-    /// ` · default`: the saved `[thinking].default` in Pi's spelling, as
+    /// The global default level, which the thinking selector marks
+    /// ` · default`: the saved `[thinking].default` as a [`ThinkingLevel`] name, as
     /// saved and unclamped, else the daemon's default. A level this chat's
     /// model lacks marks no level. `None` when the daemon has no default or
     /// is older than this field; omitted when `None`.
@@ -281,9 +281,9 @@ pub enum ChatModelChange {
     Scope(Vec<String>),
     /// Replaces the scoped thinking levels. Each model must be in the scope
     /// that results from the whole change, so a batch may set the scope
-    /// before or after this. Any Pi level is accepted for any model, as Pi
-    /// accepts `--models a:max`; it is clamped where it applies.
-    ScopedThinking(BTreeMap<String, PiThinkingLevel>),
+    /// before or after this. Any thinking level is accepted for any model, as
+    /// `--models a:max` is; it is clamped where it applies.
+    ScopedThinking(BTreeMap<String, ThinkingLevel>),
     /// Applies several non-batch changes in order as one revision. A thinking
     /// level is validated against the model selected earlier in the batch.
     Batch(Vec<ChatModelChange>),
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_level_fields_keep_pi_spelling_and_older_clients_ignore_them() {
+    fn saved_level_fields_keep_their_spelling_and_older_clients_ignore_them() {
         let state = ChatModelState {
             session_id: SessionId::new(),
             preferences: ChatModelPreferences {
@@ -420,11 +420,11 @@ mod tests {
                 .unwrap()
                 .contains("scoped_thinking")
         );
-        // Levels Quip's local models lack keep Pi's spelling.
+        // Levels Quip's local models lack keep their spelling.
         let scoped = ChatModelPreferences {
             scoped_thinking: BTreeMap::from([
-                ("a".into(), PiThinkingLevel::Medium),
-                ("b".into(), PiThinkingLevel::Max),
+                ("a".into(), ThinkingLevel::Medium),
+                ("b".into(), ThinkingLevel::Max),
             ]),
             ..older
         };
@@ -453,15 +453,15 @@ mod tests {
             serde_json::from_value::<ChatModelChange>(wire).unwrap(),
             change
         );
-        for level in PiThinkingLevel::ALL {
+        for level in ThinkingLevel::ALL {
             let wire = serde_json::to_value(level).unwrap();
             assert_eq!(wire, level.as_str());
             assert_eq!(
-                serde_json::from_value::<PiThinkingLevel>(wire).unwrap(),
+                serde_json::from_value::<ThinkingLevel>(wire).unwrap(),
                 level
             );
         }
-        assert!(serde_json::from_str::<PiThinkingLevel>(r#""High""#).is_err());
+        assert!(serde_json::from_str::<ThinkingLevel>(r#""High""#).is_err());
     }
 
     #[test]

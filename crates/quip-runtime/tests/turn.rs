@@ -355,7 +355,7 @@ async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
     let setup = PreparedSetup {
         models: ModelChoice {
             model: Some("local/model".into()),
-            thinking: Some(PiThinkingLevel::High),
+            thinking: Some(ThinkingLevel::High),
         },
         name: Some("Foo".into()),
     };
@@ -404,7 +404,7 @@ fn with_override(mut chat: Session, cwd_override: &Path) -> Session {
     chat
 }
 
-/// Pi refuses a chat whose stored directory is gone before the flags change
+/// A chat whose stored directory is gone is refused before the flags change
 /// it. A directory override that exists stands in for it, and an ephemeral
 /// chat has no stored directory to check.
 #[tokio::test]

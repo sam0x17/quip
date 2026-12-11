@@ -1,5 +1,5 @@
-//! Pi 1.8.0 command menu behavior and built-in command strings.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! Upstream 1.8.0 command menu behavior and built-in command strings.
+//! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 
 mod paths;
 
@@ -24,7 +24,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "export",
         "Export session (HTML default, or specify path: .html/.jsonl)",
     ),
-    ("import", "Import a Quip or Pi JSONL session as a new chat"),
+    (
+        "import",
+        "Import a Quip or version 3 JSONL session as a new chat",
+    ),
     (
         "share",
         "Explain how to share a chat without hosted sharing",
@@ -100,7 +103,7 @@ pub(super) struct Menu {
     paths: Option<paths::Search>,
 }
 
-/// Pi joins an argument hint and a description with an em dash.
+/// Upstream joins an argument hint and a description with an em dash.
 fn describe(description: &str, hint: Option<&str>) -> String {
     let description = crate::transcript::safe_text(description);
     let hint = hint.map(crate::transcript::safe_text);
@@ -130,8 +133,8 @@ impl Menu {
             .collect();
     }
 
-    /// Extension commands follow built-ins and templates, as in Pi. The caller
-    /// has already removed names that collide with built-ins. Pi tags commands
+    /// Extension commands follow built-ins and templates, as upstream does. The caller
+    /// has already removed names that collide with built-ins. Upstream tags commands
     /// from user-scope extensions `[u]` and shows no argument hint for them;
     /// every Quip extension comes from the user's global settings.
     pub(super) fn set_extension_commands(&mut self, commands: &[quip_types::ExtensionCommandInfo]) {
@@ -371,7 +374,7 @@ fn truncate(text: &str, width: usize) -> String {
         .collect()
 }
 
-// Pi ranks both the first subsequence and each contiguous match.
+// Upstream ranks both the first subsequence and each contiguous match.
 // Integer tenths avoid floating-point ties.
 pub(super) fn match_score(needle: &str, name: &str) -> Option<i64> {
     needle
@@ -505,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn extension_commands_follow_templates_with_pi_user_scope_tags() {
+    fn extension_commands_follow_templates_with_upstream_user_scope_tags() {
         let mut menu = Menu::default();
         menu.set_templates(&[quip_types::PromptTemplateInfo {
             name: "hello-template".into(),
@@ -519,7 +522,7 @@ mod tests {
             description: "Greet someone\nand show\u{1b}[31m a panel".into(),
             argument_hint: Some("[name]".into()),
         }]);
-        // An exact name ranks first, as in Pi.
+        // An exact name ranks first, as upstream does.
         menu.refresh("/hello");
         let rows: Vec<_> = menu
             .render(100, Style::default(), Style::default())
@@ -603,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn command_order_padding_and_selection_follow_the_pi_capture() {
+    fn command_order_padding_and_selection_follow_the_upstream_capture() {
         let mut menu = Menu::default();
         menu.refresh("/");
         let rows: Vec<_> = menu

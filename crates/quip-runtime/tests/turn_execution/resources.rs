@@ -48,7 +48,12 @@ async fn resource_queries_follow_the_bound_journal_and_its_captured_home() {
         (&persistent_home, "persistent"),
         (&temporary_home, "temporary"),
     ] {
-        write(&home.join(format!(".pi/agent/prompts/{name}.md")), name);
+        write(
+            &home
+                .join(compat::HOME_AGENT_DIR)
+                .join(format!("prompts/{name}.md")),
+            name,
+        );
     }
     let (daemon, mut client) = fixture.start_config(None).await;
     let persistent = fixture
@@ -98,15 +103,15 @@ async fn discovery_and_inference_use_the_session_worktree_and_refresh_instructio
     let mut f = Fixture::new();
     let project = f.cwd.clone();
     let fake_home = f.paths.config.parent().unwrap().join("fake home");
-    let pi = fake_home.join("π agent");
-    write(&pi.join("AGENTS.md"), "captured-pi-setting");
+    let agent = fake_home.join("π agent");
+    write(&agent.join("AGENTS.md"), "captured-agent-setting");
     write(&f.paths.config.join("CLAUDE.md"), "global-quip-rule");
     write(&project.join("AGENTS.md"), "repo-rule-original");
     write(&project.join("CLAUDE.md"), "shadowed-rule");
     f.cwd = project.join("子 project");
     write(&f.cwd.join("CLAUDE.md"), "nested-rule");
     write(
-        &f.cwd.join(".pi/prompts/review-π.md"),
+        &f.cwd.join(compat::PROJECT_DIR).join("prompts/review-π.md"),
         "---\ndescription: Inspect this change\nargument-hint: '<target>'\n---\nExamine $1 once, $2",
     );
     write(
@@ -142,7 +147,7 @@ async fn discovery_and_inference_use_the_session_worktree_and_refresh_instructio
             &mut client,
             vec![
                 ("HOME".into(), fake_home.into_os_string()),
-                ("PI_CODING_AGENT_DIR".into(), "~/π agent".into()),
+                (compat::AGENT_DIR_VAR.into(), "~/π agent".into()),
             ],
         )
         .await;
@@ -193,7 +198,7 @@ async fn discovery_and_inference_use_the_session_worktree_and_refresh_instructio
         for marker in [
             "product-policy",
             "custom-global-prompt",
-            "captured-pi-setting",
+            "captured-agent-setting",
             "global-quip-rule",
             expected_rule,
             "nested-rule",

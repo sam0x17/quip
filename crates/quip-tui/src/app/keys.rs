@@ -1,10 +1,10 @@
-//! The keys Pi 1.8.0's hints name, with Pi's default bindings
-//! (`dist/core/keybindings.js` and pi-tui's `keybindings.js`) and the
+//! The keys the upstream 1.8.0 hints name, with the upstream default bindings
+//! (`dist/core/keybindings.js` and the upstream TUI's `keybindings.js`) and the
 //! display form of `keyDisplayText` (`components/keybinding-hints.js`).
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
-//! Pi builds these hints from its keybinding registry. Quip has no
-//! configurable keys yet, so the defaults live here, one constant per Pi
+//! Upstream builds these hints from its keybinding registry. Quip has no
+//! configurable keys yet, so the defaults live here, one constant per upstream
 //! keybinding ID, until the themes-keybindings registry replaces the table.
 
 /// `app.thinking.cycle`: cycle the chat's thinking level.
@@ -16,8 +16,8 @@ pub(super) const SELECT_CONFIRM: &[&str] = &["enter"];
 /// `tui.select.cancel`
 pub(super) const SELECT_CANCEL: &[&str] = &["escape", "ctrl+c"];
 
-/// Pi's `keyDisplayText`: the keys joined with `/`, each `+`-separated part
-/// capitalized, with `alt` named `option` on macOS, as Pi names it on
+/// The upstream `keyDisplayText`: the keys joined with `/`, each `+`-separated part
+/// capitalized, with `alt` named `option` on macOS, as upstream names it on
 /// darwin.
 pub(super) fn display(keys: &[&str]) -> String {
     keys.iter()
@@ -46,12 +46,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_display_as_pi_capitalizes_them() {
+    fn keys_display_as_upstream_capitalizes_them() {
         assert_eq!(display(THINKING_CYCLE), "Shift+Tab");
         assert_eq!(display(THINKING_SAVE), "Ctrl+S");
         assert_eq!(display(SELECT_CONFIRM), "Enter");
         assert_eq!(display(SELECT_CANCEL), "Escape/Ctrl+C");
-        // Pi capitalizes only the first letter of each part.
+        // Upstream capitalizes only the first letter of each part.
         assert_eq!(display(&["pageUp"]), "PageUp");
         let option = if cfg!(target_os = "macos") {
             "Option+Enter"

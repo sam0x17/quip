@@ -1,9 +1,9 @@
-//! Pi 1.8's fuzzy matcher, ported from `pi-tui/dist/fuzzy.js`.
+//! The upstream 1.8 fuzzy matcher, ported from its `dist/fuzzy.js`.
 //!
 //! A query matches when its characters appear in the text in order. Lower
 //! scores are better. Text is compared in lowercase UTF-16 code units and
-//! scored in `f64` with Pi's operation order, so scores and orderings are the
-//! same as Pi's, ties included.
+//! scored in `f64` with the upstream operation order, so scores and orderings are the
+//! same as upstream, ties included.
 
 /// The outcome of [`fuzzy_match`]. `score` is meaningful only when `matches`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12,7 +12,7 @@ pub struct FuzzyMatch {
     pub score: f64,
 }
 
-/// Matches one query against one text, as Pi's `fuzzyMatch`.
+/// Matches one query against one text, as the upstream `fuzzyMatch`.
 ///
 /// A query of letters then digits, or digits then letters, that does not
 /// match is retried with the two parts swapped, at a five-point penalty, so
@@ -40,7 +40,7 @@ pub fn fuzzy_match(query: &str, text: &str) -> FuzzyMatch {
 }
 
 /// Keeps the items whose text matches every token of `query`, best first, as
-/// Pi's `fuzzyFilter`.
+/// the upstream `fuzzyFilter`.
 ///
 /// Tokens are separated by whitespace or `/`. A blank query keeps every item
 /// in its order, and items with equal scores keep their relative order.
@@ -124,7 +124,7 @@ fn match_query(query: &[u16], text: &[u16]) -> FuzzyMatch {
 
 fn score_positions(text: &[u16], positions: &[usize]) -> f64 {
     let mut score = 0.0;
-    // Pi starts at -1, so a match at index 0 counts as consecutive.
+    // Upstream starts at -1, so a match at index 0 counts as consecutive.
     let mut last: i64 = -1;
     let mut consecutive: i64 = 0;
     for &position in positions {

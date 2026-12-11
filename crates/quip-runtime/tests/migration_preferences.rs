@@ -3,22 +3,23 @@
 use quip_runtime::{
     RuntimePaths, SettingsStore,
     migration::{
-        InventoryError, InventoryLimits, QwenPiPreferences, QwenPiSource, SettingsImportError,
-        SettingsSourceKind, SourceProblem,
+        AGENT_DIR, InventoryError, InventoryLimits, LegacyPreferences, LegacySource,
+        SettingsImportError, SettingsSourceKind, SourceProblem,
     },
     settings::{MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings},
 };
 use quip_types::{
-    ContextPreferences, DoubleEscapeAction, ImagePreferences, PiThinkingLevel, QuietStartup,
+    ContextPreferences, DoubleEscapeAction, ImagePreferences, QuietStartup, ThinkingLevel,
     TreeFilterMode, TuiMode, UiPreferences,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
 
-/// qwen-pi's bundled Pi `settings.json` (`pi/settings.json` in qwen-pi),
+/// The earlier install's bundled agent `settings.json` (in its runtime's
+/// [`AGENT_DIR`]),
 /// which a stock installation copies into its runtime unchanged.
-const QWEN_PI_BUNDLED: &str = r#"{
-  "$schema": "https://pi.dev/schemas/settings.schema.json",
+const LEGACY_BUNDLED: &str = r#"{
+  "$schema": "https://example.com/settings.schema.json",
   "defaultProvider": "omlx",
   "defaultModel": "local-qwen4",
   "defaultThinkingLevel": "high",
@@ -43,8 +44,8 @@ const QWEN_PI_BUNDLED: &str = r#"{
   "extensions": ["./extensions/local-context.ts", "./extensions/global-settings.ts"]
 }"#;
 
-fn source(root: &Path, settings: &[u8]) -> QwenPiSource {
-    let source = QwenPiSource {
+fn source(root: &Path, settings: &[u8]) -> LegacySource {
+    let source = LegacySource {
         runtime: root.join("old runtime"),
         config: root.join("old config"),
     };
@@ -53,15 +54,15 @@ fn source(root: &Path, settings: &[u8]) -> QwenPiSource {
     source
 }
 
-/// Review a qwen-pi installation whose only settings file is Pi's
-/// `settings.json`, holding `pi`.
-fn review_pi(root: &Path, pi: &str) -> Result<QwenPiPreferences, SettingsImportError> {
-    let source = QwenPiSource {
-        runtime: root.join("pi runtime"),
-        config: root.join("pi config"),
+/// Review an earlier installation whose only settings file is the agent's
+/// `settings.json`, holding `agent`.
+fn review_agent(root: &Path, agent: &str) -> Result<LegacyPreferences, SettingsImportError> {
+    let source = LegacySource {
+        runtime: root.join("previous runtime"),
+        config: root.join("previous config"),
     };
-    fs::create_dir_all(source.runtime.join("pi")).unwrap();
-    fs::write(source.runtime.join("pi/settings.json"), pi).unwrap();
+    fs::create_dir_all(source.runtime.join(AGENT_DIR)).unwrap();
+    fs::write(source.runtime.join(AGENT_DIR).join("settings.json"), agent).unwrap();
     let inventory = source.inventory(InventoryLimits::default()).unwrap();
     source.review_preferences(inventory)
 }
@@ -88,9 +89,9 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
         future_skill = "private skill"
     "#;
     let source = source(root.path(), document);
-    fs::create_dir_all(source.runtime.join("pi")).unwrap();
-    let pi = br#"{"externalEditor":"private editor","theme":"private theme","extensions":["private command"]}"#;
-    fs::write(source.runtime.join("pi/settings.json"), pi).unwrap();
+    fs::create_dir_all(source.runtime.join(AGENT_DIR)).unwrap();
+    let agent = br#"{"externalEditor":"private editor","theme":"private theme","extensions":["private command"]}"#;
+    fs::write(source.runtime.join(AGENT_DIR).join("settings.json"), agent).unwrap();
     let inventory = source.inventory(InventoryLimits::default()).unwrap();
     let preferences = source.review_preferences(inventory).unwrap();
     assert_eq!(preferences.model(), Some("qwen4-standard"));
@@ -125,18 +126,18 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     assert_eq!(engine.instances.get(), 2);
     assert_eq!(engine.idle_timeout_seconds, 0);
     let report = serde_json::to_string(&preferences.review).unwrap();
-    assert!(report.contains("qwen_pi.future_setting"));
-    assert!(report.contains("qwen_pi.skills.future_skill"));
-    assert!(report.contains("pi.theme"));
-    assert!(report.contains("pi.extensions"));
+    assert!(report.contains("launcher.future_setting"));
+    assert!(report.contains("launcher.skills.future_skill"));
+    assert!(report.contains("agent.theme"));
+    assert!(report.contains("agent.extensions"));
     assert!(!report.contains("private "));
     assert_eq!(
         fs::read(source.config.join("settings.toml")).unwrap(),
         document
     );
     assert_eq!(
-        fs::read(source.runtime.join("pi/settings.json")).unwrap(),
-        pi
+        fs::read(source.runtime.join(AGENT_DIR).join("settings.json")).unwrap(),
+        agent
     );
 }
 
@@ -212,9 +213,9 @@ fn migration_keeps_destination_writes_out_of_the_source_tree_and_aliased_weights
 }
 
 #[test]
-fn pi_preferences_map_onto_quip_settings_by_the_import_table() {
+fn agent_preferences_map_onto_quip_settings_by_the_import_table() {
     let root = tempfile::tempdir().unwrap();
-    let pi = json!({
+    let agent = json!({
         "externalEditor": "private editor",
         "defaultThinkingLevel": "max",
         "modelThinkingLevels": {
@@ -232,29 +233,29 @@ fn pi_preferences_map_onto_quip_settings_by_the_import_table() {
         "images": { "autoResize": false, "blockImages": true },
         "theme": "private theme",
     });
-    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     assert_eq!(
         preferences.review.mapped_fields,
         names(&[
-            "pi.autocompleteMaxVisible",
-            "pi.compaction.enabled",
-            "pi.compaction.keepRecentTokens",
-            "pi.compaction.reserveTokens",
-            "pi.defaultThinkingLevel",
-            "pi.doubleEscapeAction",
-            "pi.editorPaddingX",
-            "pi.externalEditor",
-            "pi.hideThinkingBlock",
-            "pi.images.autoResize",
-            "pi.images.blockImages",
-            "pi.modelThinkingLevels.omlx/qwen4-standard",
-            "pi.modelThinkingLevels.openrouter/qwen4-abliterated",
-            "pi.quietStartup",
-            "pi.treeFilterMode",
-            "pi.tuiMode",
+            "agent.autocompleteMaxVisible",
+            "agent.compaction.enabled",
+            "agent.compaction.keepRecentTokens",
+            "agent.compaction.reserveTokens",
+            "agent.defaultThinkingLevel",
+            "agent.doubleEscapeAction",
+            "agent.editorPaddingX",
+            "agent.externalEditor",
+            "agent.hideThinkingBlock",
+            "agent.images.autoResize",
+            "agent.images.blockImages",
+            "agent.modelThinkingLevels.omlx/qwen4-standard",
+            "agent.modelThinkingLevels.openrouter/qwen4-abliterated",
+            "agent.quietStartup",
+            "agent.treeFilterMode",
+            "agent.tuiMode",
         ])
     );
-    assert_eq!(preferences.review.unmapped_fields, names(&["pi.theme"]));
+    assert_eq!(preferences.review.unmapped_fields, names(&["agent.theme"]));
     let report = serde_json::to_string(&preferences.review).unwrap();
     assert!(!report.contains("private "));
 
@@ -268,8 +269,8 @@ fn pi_preferences_map_onto_quip_settings_by_the_import_table() {
         .insert("remote-model".into(), "high".into());
     preferences.apply_global(&mut quip).unwrap();
     assert_eq!(quip.external_editor.as_deref(), Some("private editor"));
-    assert_eq!(quip.thinking.default, Some(PiThinkingLevel::Max));
-    // Pi's level for a model replaces Quip's; Quip's other models keep theirs.
+    assert_eq!(quip.thinking.default, Some(ThinkingLevel::Max));
+    // The agent's level for a model replaces Quip's; Quip's other models keep theirs.
     assert_eq!(
         quip.thinking.models,
         BTreeMap::from(
@@ -309,9 +310,9 @@ fn pi_preferences_map_onto_quip_settings_by_the_import_table() {
         }
     );
 
-    // Pi's other values for the same keys, including its defaults, replace
+    // The agent's other values for the same keys, including its defaults, replace
     // Quip's as well.
-    let pi = json!({
+    let agent = json!({
         "compaction": { "enabled": true },
         "hideThinkingBlock": false,
         "quietStartup": true,
@@ -323,7 +324,7 @@ fn pi_preferences_map_onto_quip_settings_by_the_import_table() {
         "images": { "autoResize": true, "blockImages": false },
     });
     let root = tempfile::tempdir().unwrap();
-    review_pi(root.path(), &pi.to_string())
+    review_agent(root.path(), &agent.to_string())
         .unwrap()
         .apply_global(&mut quip)
         .unwrap();
@@ -339,37 +340,37 @@ fn pi_preferences_map_onto_quip_settings_by_the_import_table() {
 }
 
 #[test]
-fn qwen_pi_bundled_compaction_budgets_keep_quip_automatic() {
+fn bundled_compaction_budgets_of_the_earlier_install_keep_quip_automatic() {
     let root = tempfile::tempdir().unwrap();
-    let preferences = review_pi(root.path(), QWEN_PI_BUNDLED).unwrap();
+    let preferences = review_agent(root.path(), LEGACY_BUNDLED).unwrap();
     // The review lists the bundled budgets as unmapped, since nothing is
     // written for them.
     assert_eq!(
         preferences.review.mapped_fields,
-        names(&["pi.compaction.enabled", "pi.defaultThinkingLevel"])
+        names(&["agent.compaction.enabled", "agent.defaultThinkingLevel"])
     );
     assert_eq!(
         preferences.review.unmapped_fields,
         names(&[
-            "pi.$schema",
-            "pi.branchSummary",
-            "pi.cacheWarming",
-            "pi.compaction.keepRecentTokens (qwen-pi default)",
-            "pi.compaction.reserveTokens (qwen-pi default)",
-            "pi.defaultModel",
-            "pi.defaultProvider",
-            "pi.defaultTools",
-            "pi.enableAnalytics",
-            "pi.enabledModels",
-            "pi.extensions",
-            "pi.httpIdleTimeoutMs",
-            "pi.retry",
+            "agent.$schema",
+            "agent.branchSummary",
+            "agent.cacheWarming",
+            "agent.compaction.keepRecentTokens (previous setup's default)",
+            "agent.compaction.reserveTokens (previous setup's default)",
+            "agent.defaultModel",
+            "agent.defaultProvider",
+            "agent.defaultTools",
+            "agent.enableAnalytics",
+            "agent.enabledModels",
+            "agent.extensions",
+            "agent.httpIdleTimeoutMs",
+            "agent.retry",
         ])
     );
     let mut quip = Settings::default();
     preferences.apply_global(&mut quip).unwrap();
     assert_eq!(quip.context, ContextPreferences::default());
-    assert_eq!(quip.thinking.default, Some(PiThinkingLevel::High));
+    assert_eq!(quip.thinking.default, Some(ThinkingLevel::High));
     let document = quip.to_toml().unwrap();
     assert!(!document.contains("[context]"), "{document}");
     assert!(
@@ -385,30 +386,30 @@ fn qwen_pi_bundled_compaction_budgets_keep_quip_automatic() {
     preferences.apply_global(&mut quip).unwrap();
     assert_eq!(quip.context.reserve_tokens, Some(8_192));
     assert_eq!(quip.context.keep_recent_tokens, Some(4_096));
-    let mut changed: Value = serde_json::from_str(QWEN_PI_BUNDLED).unwrap();
+    let mut changed: Value = serde_json::from_str(LEGACY_BUNDLED).unwrap();
     changed["compaction"]["reserveTokens"] = json!(32_768);
     let root = tempfile::tempdir().unwrap();
-    let preferences = review_pi(root.path(), &changed.to_string()).unwrap();
+    let preferences = review_agent(root.path(), &changed.to_string()).unwrap();
     assert!(
         preferences
             .review
             .mapped_fields
-            .contains(&"pi.compaction.reserveTokens".to_owned())
+            .contains(&"agent.compaction.reserveTokens".to_owned())
     );
     preferences.apply_global(&mut quip).unwrap();
     assert_eq!(quip.context.reserve_tokens, Some(32_768));
     assert_eq!(quip.context.keep_recent_tokens, Some(4_096));
 
     // JavaScript reads 65536.0 as 65536, so it is the bundled value too.
-    let pi = json!({ "compaction": { "reserveTokens": 65_536.0, "keepRecentTokens": 16_384 } });
+    let agent = json!({ "compaction": { "reserveTokens": 65_536.0, "keepRecentTokens": 16_384 } });
     let root = tempfile::tempdir().unwrap();
-    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     assert!(preferences.review.mapped_fields.is_empty());
     assert_eq!(
         preferences.review.unmapped_fields,
         names(&[
-            "pi.compaction.keepRecentTokens (qwen-pi default)",
-            "pi.compaction.reserveTokens (qwen-pi default)",
+            "agent.compaction.keepRecentTokens (previous setup's default)",
+            "agent.compaction.reserveTokens (previous setup's default)",
         ])
     );
     let mut quip = Settings::default();
@@ -417,9 +418,9 @@ fn qwen_pi_bundled_compaction_budgets_keep_quip_automatic() {
 }
 
 #[test]
-fn pi_values_quip_cannot_take_are_reported_with_the_reason_and_never_clamped() {
+fn agent_values_quip_cannot_take_are_reported_with_the_reason_and_never_clamped() {
     let root = tempfile::tempdir().unwrap();
-    let pi = json!({
+    let agent = json!({
         "defaultThinkingLevel": "extreme",
         "modelThinkingLevels": {
             "omlx/local-qwen4": "high",
@@ -442,29 +443,29 @@ fn pi_values_quip_cannot_take_are_reported_with_the_reason_and_never_clamped() {
         "tuiMode": "Fullscreen",
         "images": { "maxWidth": 2000 },
     });
-    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     assert_eq!(
         preferences.review.mapped_fields,
-        names(&["pi.modelThinkingLevels.omlx/qwen4-standard"])
+        names(&["agent.modelThinkingLevels.omlx/qwen4-standard"])
     );
     assert_eq!(
         preferences.review.unmapped_fields,
         names(&[
-            "pi.autocompleteMaxVisible (out of range)",
-            "pi.compaction.keepRecentTokens (out of range)",
-            "pi.compaction.modelOverrides",
-            "pi.compaction.reserveTokens (out of range)",
-            "pi.defaultThinkingLevel (out of range)",
-            "pi.doubleEscapeAction (out of range)",
-            "pi.editorPaddingX (out of range)",
-            "pi.images.maxWidth",
-            "pi.modelThinkingLevels.<model> (not a Quip model)",
-            "pi.modelThinkingLevels.llama/qwen4-standard (conflicting level)",
-            "pi.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
-            "pi.modelThinkingLevels.omlx/qwen4-abliterated (out of range)",
-            "pi.quietStartup (out of range)",
-            "pi.treeFilterMode (out of range)",
-            "pi.tuiMode (out of range)",
+            "agent.autocompleteMaxVisible (out of range)",
+            "agent.compaction.keepRecentTokens (out of range)",
+            "agent.compaction.modelOverrides",
+            "agent.compaction.reserveTokens (out of range)",
+            "agent.defaultThinkingLevel (out of range)",
+            "agent.doubleEscapeAction (out of range)",
+            "agent.editorPaddingX (out of range)",
+            "agent.images.maxWidth",
+            "agent.modelThinkingLevels.<model> (not a Quip model)",
+            "agent.modelThinkingLevels.llama/qwen4-standard (conflicting level)",
+            "agent.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
+            "agent.modelThinkingLevels.omlx/qwen4-abliterated (out of range)",
+            "agent.quietStartup (out of range)",
+            "agent.treeFilterMode (out of range)",
+            "agent.tuiMode (out of range)",
         ])
     );
     let mut quip = Settings::default();
@@ -479,56 +480,56 @@ fn pi_values_quip_cannot_take_are_reported_with_the_reason_and_never_clamped() {
     preferences.apply_global(&mut quip).unwrap();
     assert_eq!(quip.to_toml().unwrap(), expected.to_toml().unwrap());
 
-    for (pi, unmapped) in [
-        (json!({ "editorPaddingX": -1 }), "pi.editorPaddingX"),
-        (json!({ "editorPaddingX": 1.5 }), "pi.editorPaddingX"),
+    for (agent, unmapped) in [
+        (json!({ "editorPaddingX": -1 }), "agent.editorPaddingX"),
+        (json!({ "editorPaddingX": 1.5 }), "agent.editorPaddingX"),
         (
             json!({ "autocompleteMaxVisible": 2 }),
-            "pi.autocompleteMaxVisible",
+            "agent.autocompleteMaxVisible",
         ),
         (
             json!({ "autocompleteMaxVisible": 300 }),
-            "pi.autocompleteMaxVisible",
+            "agent.autocompleteMaxVisible",
         ),
         (
             json!({ "compaction": { "reserveTokens": 16_777_217 } }),
-            "pi.compaction.reserveTokens",
+            "agent.compaction.reserveTokens",
         ),
         (
             json!({ "compaction": { "keepRecentTokens": 0 } }),
-            "pi.compaction.keepRecentTokens",
+            "agent.compaction.keepRecentTokens",
         ),
         (
             json!({ "compaction": { "keepRecentTokens": -16_384 } }),
-            "pi.compaction.keepRecentTokens",
+            "agent.compaction.keepRecentTokens",
         ),
         (
             json!({ "compaction": { "reserveTokens": 65_536.5 } }),
-            "pi.compaction.reserveTokens",
+            "agent.compaction.reserveTokens",
         ),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
-        assert!(preferences.review.mapped_fields.is_empty(), "{pi}");
+        let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
+        assert!(preferences.review.mapped_fields.is_empty(), "{agent}");
         assert_eq!(
             preferences.review.unmapped_fields,
             [format!("{unmapped} (out of range)")],
-            "{pi}"
+            "{agent}"
         );
         let mut quip = Settings::default();
         preferences.apply_global(&mut quip).unwrap();
         assert_eq!(
             quip.to_toml().unwrap(),
             Settings::default().to_toml().unwrap(),
-            "{pi}"
+            "{agent}"
         );
     }
 }
 
 #[test]
-fn the_review_names_only_quip_models_among_pi_per_model_levels() {
+fn the_review_names_only_quip_models_among_agent_per_model_levels() {
     let root = tempfile::tempdir().unwrap();
-    let pi = json!({
+    let agent = json!({
         "modelThinkingLevels": {
             "https://alice:hunter2@proxy.example.com/qwen4-standard": "low",
             "corp.internal-host.example:8443/secret-project-model": "high",
@@ -539,21 +540,21 @@ fn the_review_names_only_quip_models_among_pi_per_model_levels() {
             "omlx/local-qwen4-2": "low",
         },
     });
-    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     // A catalog model keeps its name behind a provider that is not a plain
     // name.
     assert_eq!(
         preferences.review.mapped_fields,
-        names(&["pi.modelThinkingLevels.<provider>/qwen4-abliterated"])
+        names(&["agent.modelThinkingLevels.<provider>/qwen4-abliterated"])
     );
-    // qwen-pi's own aliases for Quip's model are public; other models are
+    // The earlier install's own aliases for Quip's model are public; other models are
     // not named.
     assert_eq!(
         preferences.review.unmapped_fields,
         names(&[
-            "pi.modelThinkingLevels.<model> (not a Quip model)",
-            "pi.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
-            "pi.modelThinkingLevels.omlx/local-qwen4-2 (not a Quip model)",
+            "agent.modelThinkingLevels.<model> (not a Quip model)",
+            "agent.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
+            "agent.modelThinkingLevels.omlx/local-qwen4-2 (not a Quip model)",
         ])
     );
     let report = serde_json::to_string(&preferences.review).unwrap();
@@ -578,11 +579,11 @@ fn the_review_names_only_quip_models_among_pi_per_model_levels() {
 }
 
 #[test]
-fn dotted_pi_keys_reach_no_row_inside_an_object_as_pi_never_reads_them() {
-    // Pi reads `settings.compaction?.enabled`, never a top-level
+fn dotted_agent_keys_reach_no_row_inside_an_object() {
+    // The agent reads `settings.compaction?.enabled`, never a top-level
     // "compaction.enabled", and no key named "*".
     let root = tempfile::tempdir().unwrap();
-    let pi = json!({
+    let agent = json!({
         "compaction.enabled": false,
         "images.blockImages": true,
         "modelThinkingLevels.*": "high",
@@ -590,14 +591,14 @@ fn dotted_pi_keys_reach_no_row_inside_an_object_as_pi_never_reads_them() {
         "compaction": { "images.blockImages": true },
         "modelThinkingLevels": { "*": "low" },
     });
-    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     assert!(preferences.review.mapped_fields.is_empty());
     assert_eq!(
         preferences.review.unmapped_fields,
         names(&[
-            "pi.<nonstandard field name>",
-            "pi.compaction.<nonstandard field name>",
-            "pi.modelThinkingLevels.<model> (not a Quip model)",
+            "agent.<nonstandard field name>",
+            "agent.compaction.<nonstandard field name>",
+            "agent.modelThinkingLevels.<model> (not a Quip model)",
         ])
     );
     let mut quip = Settings::default();
@@ -609,60 +610,60 @@ fn dotted_pi_keys_reach_no_row_inside_an_object_as_pi_never_reads_them() {
 }
 
 #[test]
-fn pi_values_of_the_wrong_type_stop_the_import_and_null_values_are_unset() {
-    for (pi, name) in [
-        (json!({ "externalEditor": ["vim"] }), "pi.externalEditor"),
+fn agent_values_of_the_wrong_type_stop_the_import_and_null_values_are_unset() {
+    for (agent, name) in [
+        (json!({ "externalEditor": ["vim"] }), "agent.externalEditor"),
         (
             json!({ "defaultThinkingLevel": 4 }),
-            "pi.defaultThinkingLevel",
+            "agent.defaultThinkingLevel",
         ),
         (
             json!({ "modelThinkingLevels": ["omlx/qwen4-standard"] }),
-            "pi.modelThinkingLevels",
+            "agent.modelThinkingLevels",
         ),
         (
             json!({ "modelThinkingLevels": { "omlx/local-qwen4": 3 } }),
-            "pi.modelThinkingLevels.omlx/local-qwen4",
+            "agent.modelThinkingLevels.omlx/local-qwen4",
         ),
         (
             json!({ "modelThinkingLevels": { "corp/secret-model": 3 } }),
-            "pi.modelThinkingLevels.<model>",
+            "agent.modelThinkingLevels.<model>",
         ),
-        (json!({ "compaction": true }), "pi.compaction"),
+        (json!({ "compaction": true }), "agent.compaction"),
         (
             json!({ "compaction": { "enabled": "yes" } }),
-            "pi.compaction.enabled",
+            "agent.compaction.enabled",
         ),
         (
             json!({ "compaction": { "reserveTokens": "65536" } }),
-            "pi.compaction.reserveTokens",
+            "agent.compaction.reserveTokens",
         ),
         (
             json!({ "hideThinkingBlock": "true" }),
-            "pi.hideThinkingBlock",
+            "agent.hideThinkingBlock",
         ),
-        (json!({ "quietStartup": 1 }), "pi.quietStartup"),
-        (json!({ "quietStartup": 0 }), "pi.quietStartup"),
+        (json!({ "quietStartup": 1 }), "agent.quietStartup"),
+        (json!({ "quietStartup": 0 }), "agent.quietStartup"),
         (
             json!({ "doubleEscapeAction": false }),
-            "pi.doubleEscapeAction",
+            "agent.doubleEscapeAction",
         ),
         (
             json!({ "treeFilterMode": ["default"] }),
-            "pi.treeFilterMode",
+            "agent.treeFilterMode",
         ),
-        (json!({ "editorPaddingX": "2" }), "pi.editorPaddingX"),
+        (json!({ "editorPaddingX": "2" }), "agent.editorPaddingX"),
         (
             json!({ "autocompleteMaxVisible": true }),
-            "pi.autocompleteMaxVisible",
+            "agent.autocompleteMaxVisible",
         ),
-        (json!({ "tuiMode": false }), "pi.tuiMode"),
-        (json!({ "tuiMode": 1 }), "pi.tuiMode"),
-        (json!({ "images": "blocked" }), "pi.images"),
-        (json!({ "images": [] }), "pi.images"),
+        (json!({ "tuiMode": false }), "agent.tuiMode"),
+        (json!({ "tuiMode": 1 }), "agent.tuiMode"),
+        (json!({ "images": "blocked" }), "agent.images"),
+        (json!({ "images": [] }), "agent.images"),
         (
             json!({ "images": { "blockImages": 1 } }),
-            "pi.images.blockImages",
+            "agent.images.blockImages",
         ),
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -670,45 +671,47 @@ fn pi_values_of_the_wrong_type_stop_the_import_and_null_values_are_unset() {
         let mut file = json!({ "theme": "dark", "editorPaddingX": 1, "tuiMode": "regular" });
         file.as_object_mut()
             .unwrap()
-            .extend(pi.as_object().unwrap().clone());
-        let Err(error) = review_pi(root.path(), &file.to_string()) else {
-            panic!("{pi} was accepted");
+            .extend(agent.as_object().unwrap().clone());
+        let Err(error) = review_agent(root.path(), &file.to_string()) else {
+            panic!("{agent} was accepted");
         };
         assert!(
-            matches!(&error, SettingsImportError::WrongPiType(found) if found == name),
-            "{pi}: {error:?}"
+            matches!(&error, SettingsImportError::WrongJsonType(found) if found == name),
+            "{agent}: {error:?}"
         );
         assert_eq!(
             error.to_string(),
-            format!("Pi settings.json: {name} has the wrong JSON type"),
+            format!("settings.json: {name} has the wrong JSON type"),
         );
     }
     // A file that is not a JSON object is still malformed as a whole.
-    for pi in ["{", "[]", "\"settings\""] {
+    for agent in ["{", "[]", "\"settings\""] {
         let root = tempfile::tempdir().unwrap();
         assert!(
             matches!(
-                review_pi(root.path(), pi),
-                Err(SettingsImportError::InvalidSettings(SettingsSourceKind::Pi))
+                review_agent(root.path(), agent),
+                Err(SettingsImportError::InvalidSettings(
+                    SettingsSourceKind::Agent
+                ))
             ),
-            "{pi}"
+            "{agent}"
         );
     }
 
     let root = tempfile::tempdir().unwrap();
-    let pi = json!({
+    let agent = json!({
         "editorPaddingX": null,
         "compaction": null,
         "images": { "blockImages": null },
         "modelThinkingLevels": { "omlx/qwen4-standard": null },
     });
-    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     assert!(preferences.review.mapped_fields.is_empty());
     assert!(preferences.review.unmapped_fields.is_empty());
 }
 
 #[test]
-fn imported_pi_preferences_change_leaves_of_a_saved_file_and_keep_its_comments() {
+fn imported_agent_preferences_change_leaves_of_a_saved_file_and_keep_its_comments() {
     let root = tempfile::tempdir().unwrap();
     let store = SettingsStore::open(root.path().join("quip config")).unwrap();
     let initial = store.initialize(Settings::default()).unwrap();
@@ -720,18 +723,18 @@ revision = 1
 [execution]
 mode = \"journal_only\" # No model yet.
 
-# Pi's editor padding.
+# The editor padding.
 [ui]
 editor_padding_x = 1 # One cell.
 ";
     let saved = store.update_document(&initial.stamp, document).unwrap();
-    let pi = json!({
+    let agent = json!({
         "editorPaddingX": 2,
         "tuiMode": "regular",
         "compaction": { "enabled": false },
         "modelThinkingLevels": { "omlx/qwen4-standard": "xhigh" },
     });
-    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     let mut settings = saved.settings.clone();
     preferences.apply_global(&mut settings).unwrap();
     // Setup saves the imported settings through the same merge.
@@ -739,7 +742,7 @@ editor_padding_x = 1 # One cell.
     for comment in [
         "# Quip settings kept by hand.",
         "mode = \"journal_only\" # No model yet.",
-        "# Pi's editor padding.\n[ui]",
+        "# The editor padding.\n[ui]",
         "editor_padding_x = 2 # One cell.",
     ] {
         assert!(updated.toml.contains(comment), "{}", updated.toml);

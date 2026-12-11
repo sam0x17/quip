@@ -16,7 +16,7 @@ use crate::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use immediate::{Setting, Shown};
 use quip_runtime::RuntimePaths;
-use quip_types::{ChatModelState, DisplayProfile, PiThinkingLevel, TranscriptPreset};
+use quip_types::{ChatModelState, DisplayProfile, ThinkingLevel, TranscriptPreset};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -132,7 +132,7 @@ struct Live {
     ceiling: Option<(u64, String, String)>,
     /// The global default thinking level, from the chat's model state: the
     /// saved `[thinking].default`, else the backend's default.
-    thinking_default: Option<PiThinkingLevel>,
+    thinking_default: Option<ThinkingLevel>,
     refresh: Option<oneshot::Receiver<Option<DisplayProfile>>>,
 }
 
@@ -318,7 +318,7 @@ impl Modal {
         });
         self.live.thinking_default = chat
             .and_then(|state| state.thinking_default.as_deref())
-            .and_then(PiThinkingLevel::parse);
+            .and_then(ThinkingLevel::parse);
     }
 
     /// The daemon's display profile has not arrived yet.
@@ -333,7 +333,7 @@ impl Modal {
 
     /// Opens the default thinking level list on `level`, for Ctrl+S in
     /// `/thinking`. Enter there chooses it for the draft.
-    pub(super) fn open_thinking(&mut self, level: PiThinkingLevel) {
+    pub(super) fn open_thinking(&mut self, level: ThinkingLevel) {
         self.selected = MainRow::Thinking.index();
         self.show(Mode::Thinking);
         if let Some(index) = self
@@ -642,8 +642,8 @@ impl Modal {
             Mode::Appearance if self.selected == 2 => {
                 let mut appearance = self.draft.appearance;
                 appearance.apply(match appearance.preset() {
-                    Some(TranscriptPreset::Compact) => TranscriptPreset::Pi,
-                    Some(TranscriptPreset::Pi) | None => TranscriptPreset::Compact,
+                    Some(TranscriptPreset::Compact) => TranscriptPreset::Full,
+                    Some(TranscriptPreset::Full) | None => TranscriptPreset::Compact,
                 });
                 self.draft.appearance.collapse = appearance.collapse;
                 if appearance.hide_thinking != self.shown.flag(Setting::HideThinking) {
@@ -1043,7 +1043,7 @@ impl Modal {
                 let collapse = appearance.collapse;
                 let preset = match appearance.preset() {
                     Some(TranscriptPreset::Compact) => "compact",
-                    Some(TranscriptPreset::Pi) => "full",
+                    Some(TranscriptPreset::Full) => "full",
                     None => "custom",
                 };
                 let mut page = page(
@@ -1581,7 +1581,7 @@ impl super::App {
 
     /// Ctrl+S in `/thinking`: opens `/settings` on the default thinking
     /// level list with `level` selected, which saves with the draft.
-    pub(super) fn open_default_thinking(&mut self, level: PiThinkingLevel) {
+    pub(super) fn open_default_thinking(&mut self, level: ThinkingLevel) {
         self.open_settings();
         if let Some(modal) = &mut self.settings {
             self.models.modal = None;
@@ -2015,7 +2015,7 @@ mod tests {
                 previous: "true".into(),
             }
         );
-        assert_eq!(modal.draft.appearance, Appearance::pi());
+        assert_eq!(modal.draft.appearance, Appearance::full());
         assert!(modal.original.appearance.collapse.reads);
         assert!(!modal.original.appearance.hide_thinking);
         assert!(
@@ -2654,11 +2654,11 @@ mod tests {
         select(&mut modal, 3);
         assert!(matches!(modal.mode, Mode::Main));
         assert_eq!(modal.selected, MainRow::Thinking.index());
-        assert_eq!(modal.draft.thinking_default, Some(PiThinkingLevel::Xhigh));
+        assert_eq!(modal.draft.thinking_default, Some(ThinkingLevel::Xhigh));
         assert_eq!(option(&modal, MainRow::Thinking), "Default thinking: xhigh");
 
-        // A level only Pi has, such as an imported one, shows in Pi's order.
-        modal.draft.thinking_default = Some(PiThinkingLevel::Medium);
+        // A level only upstream has, such as an imported one, shows in the upstream order.
+        modal.draft.thinking_default = Some(ThinkingLevel::Medium);
         select_row(&mut modal, MainRow::Thinking);
         assert_eq!(
             modal.thinking_page().options[2..4],
@@ -2705,7 +2705,7 @@ mod tests {
 
         // With a saved default the state reports that one, so a draft that
         // drops it does not know the backend's level.
-        modal.original.thinking_default = Some(PiThinkingLevel::Low);
+        modal.original.thinking_default = Some(ThinkingLevel::Low);
         state.thinking_default = Some("low".into());
         modal.follow_chat(Some(&state));
         modal.draft.thinking_default = None;

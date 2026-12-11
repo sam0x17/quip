@@ -129,7 +129,7 @@ pub enum RuntimeError {
     WorkerStopped,
     /// A persistent chat a client selected has no directory to run in: its
     /// stored working directory is gone and no directory override that
-    /// exists stands in for it. Each client words this as Pi does.
+    /// exists stands in for it. Each client words this for its user.
     #[error("stored session working directory does not exist: {cwd}")]
     MissingStoredDirectory {
         session_id: quip_types::SessionId,

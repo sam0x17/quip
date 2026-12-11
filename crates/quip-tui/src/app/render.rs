@@ -27,7 +27,7 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Pi 1.8.0 `scrollToEndIndicator`, centered on the last transcript row while
+/// Upstream 1.8.0 `scrollToEndIndicator`, centered on the last transcript row while
 /// a scrolled fullscreen view is not following new output.
 const JUMP_TO_LATEST: &str = " ↓ Jump to latest message · Ctrl+End ";
 
@@ -138,7 +138,7 @@ impl App {
         self.view.area = Rect::new(area.x, area.y, area.width, document_height);
         self.view.document = std::mem::take(&mut surface.document);
         render_rows(frame, area, 0, document);
-        // Pi highlights the scroll view before compositing overlays, and
+        // Upstream highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
         if let Some(search) = &self.search
             && document_height > 0
@@ -362,7 +362,7 @@ impl App {
             .as_ref()
             .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
         let mut dock = vec![Line::raw("")];
-        // Pi's status indicator: manual compaction, a retry's backoff, then
+        // The upstream status indicator: manual compaction, a retry's backoff, then
         // automatic compaction or plain work.
         let progress = self
             .compaction
@@ -611,7 +611,7 @@ impl App {
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
         // A logo that stops turning goes back to its front face while its
         // rows can still be rewritten. Otherwise a turned frame would freeze
-        // into scrollback, where only Pi's full reprint, which also clears
+        // into scrollback, where only the upstream full reprint, which also clears
         // the terminal's scrollback, could change it.
         if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
             self.logo_frame = 0;
@@ -630,7 +630,7 @@ impl App {
         compose(self.dock_only(), surface)
     }
 
-    /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
+    /// Every row at this size, as the upstream `render(width)` returns them: the document, then the
     /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
     /// mode writes these rows, and `/debug` records them.
     pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
@@ -670,7 +670,7 @@ impl App {
 
     /// The document the terminal is left with on exit, with the logo on its
     /// front face. Regular mode turns it back only while its rows are on the
-    /// screen: Pi does not draw on exit, and a logo row in scrollback could
+    /// screen: upstream does not draw on exit, and a logo row in scrollback could
     /// change only through a full reprint, which would also clear the
     /// terminal's scrollback. A logo that left the screen is already on its
     /// front face ([`App::inline_document`]).
@@ -836,10 +836,10 @@ impl App {
         (!call_id.is_empty()).then(|| call_id.clone())
     }
 
-    /// The streaming reply, and its prompt mark: like Pi's streaming
+    /// The streaming reply, and its prompt mark: like the upstream streaming
     /// assistant message, a reply without tool calls marks its first row.
     /// Its calls are drawn as the transcript draws calls that have not
-    /// settled: live rows, or Pi's pending boxes. Also returns the ID of
+    /// settled: live rows, or pending boxes. Also returns the ID of
     /// each call drawn, with the first of its rows.
     fn preview_rows(
         &self,
@@ -1002,7 +1002,7 @@ impl App {
         let deleting = self.picker_delete.as_ref().map(|(session, _)| session.id);
         let confirming = self.picker_delete.as_ref().filter(|_| !self.pending);
         let (first_hint, second_hint) = if let Some((session, ephemeral)) = confirming {
-            // Pi's confirmation header, with Quip's default-No keys.
+            // The upstream confirmation header, with Quip's default-No keys.
             let [question, keys] = self.picker_delete_hint(session, *ephemeral, usize::from(width));
             (question, clip_line(keys, usize::from(width)))
         } else if let Some(flash) = self.live_flash() {
@@ -1301,7 +1301,7 @@ fn paint_inline_cursor(line: &mut Line<'static>, column: usize) {
 }
 
 /// Draw the jump button on `row` between `area` and the scrollbar column at
-/// `right`, the way Pi composites it over the transcript.
+/// `right`, the way upstream composites it over the transcript.
 fn jump_button(
     buffer: &mut ratatui::buffer::Buffer,
     area: Rect,
@@ -1356,7 +1356,7 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-/// The startup header. Pi's `quietStartup` trims it: `header` keeps the
+/// The startup header. The upstream `quietStartup` trims it: `header` keeps the
 /// logo, version and key hints but lists no loaded resources, and `true`
 /// draws none. A quiet startup's diagnostics follow the header
 /// (`App::quiet_diagnostics`).
@@ -1439,7 +1439,7 @@ fn header(
         ]));
     }
     if expanded && quiet == quip_types::QuietStartup::Off {
-        // Pi draws its warning headings, such as "[Extension issues]", in the
+        // Upstream draws its warning headings, such as "[Extension issues]", in the
         // warning color.
         for (label, entries, style, heading) in [
             (
@@ -1814,7 +1814,7 @@ mod editor_padding_tests {
         assert!(rows[4].starts_with('─'));
 
         // A draft that fills the row keeps one row, with the cursor in the
-        // right padding, as in Pi.
+        // right padding, as upstream does.
         app.editor.set_text(&text[1..]).unwrap();
         let surface = app.surface(40, 30);
         let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();

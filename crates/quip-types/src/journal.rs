@@ -64,7 +64,7 @@ pub struct SessionBinding {
     pub environment_revision: u64,
     pub environment_bound_at: TimestampMs,
     pub environment_source: EnvironmentSource,
-    /// Pi's "Continue in" choice: execution runs here while `cwd` stays the
+    /// The "Continue in" choice: execution runs here while `cwd` stays the
     /// stored identity, so the next attach asks again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd_override: Option<String>,
@@ -444,7 +444,9 @@ pub enum Event {
         node: ConversationNode,
         context_revision: Revision,
     },
-    PiImportPublished {
+    // Journals keep the event's first name.
+    #[serde(rename = "pi_import_published")]
+    LegacyImportPublished {
         revision: Revision,
         source_sha256: String,
         format_version: u32,

@@ -17,7 +17,7 @@ use ratatui::text::{Line, Span};
 pub(super) struct Preferences {
     /// The saved `[ui]` table, as this terminal last read it.
     pub(super) ui: UiPreferences,
-    /// Pi reads `quietStartup` only when it starts, so the header keeps the
+    /// Upstream reads `quietStartup` only when it starts, so the header keeps the
     /// value read then.
     pub(super) quiet_startup: QuietStartup,
     /// Why the settings could not be read at startup. The status line shows
@@ -38,7 +38,7 @@ pub(super) fn startup_layout(
     })
 }
 
-/// The editor's columns at a terminal width, as Pi's `Editor.render` lays
+/// The editor's columns at a terminal width, as the upstream `Editor.render` lays
 /// them out: `[ui].editor_padding_x` blank columns on each side, at most
 /// half the width less one. Without padding, the last column is kept for
 /// the cursor; with padding, the cursor may stand in the right padding.
@@ -67,7 +67,7 @@ impl EditorColumns {
         }
     }
 
-    /// The draft's rows between the padding. As in Pi, a cursor at the end
+    /// The draft's rows between the padding. As upstream does, a cursor at the end
     /// of a full row stands in the right padding or the reserved column,
     /// unless the terminal is too narrow for either.
     pub(super) fn view(self, editor: &Editor, height: u16) -> EditorView {
@@ -96,7 +96,7 @@ impl EditorColumns {
 }
 
 /// How many completion rows show at once, `[ui].autocomplete_max_visible`,
-/// clamped to 3 to 20 as Pi's editor clamps `autocompleteMaxVisible`. Page
+/// clamped to 3 to 20 as the upstream editor clamps `autocompleteMaxVisible`. Page
 /// keys move by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MaxVisible(usize);
@@ -126,7 +126,7 @@ impl App {
         EditorColumns::new(width, self.preferences.ui.editor_padding_x)
     }
 
-    /// Pi's resource diagnostics under a quiet startup
+    /// The upstream resource diagnostics under a quiet startup
     /// (`showDiagnosticsWhenQuiet`): below the header, or alone when there
     /// is none, whether or not Ctrl+O is pressed, each block followed by a
     /// blank row. A full startup lists them with the loaded resources in
@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_columns_follow_pi_padding_rules() {
+    fn editor_columns_follow_upstream_padding_rules() {
         let columns = |width, padding| {
             let EditorColumns {
                 padding,
@@ -320,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_size_is_clamped_as_pi_clamps_it() {
+    fn the_menu_size_is_clamped_as_upstream_clamps_it() {
         assert_eq!(MaxVisible::default().rows(), 5);
         assert_eq!(MaxVisible::new(1).rows(), 3);
         assert_eq!(MaxVisible::new(3).rows(), 3);

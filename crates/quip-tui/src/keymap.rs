@@ -1,6 +1,6 @@
-//! Pi-compatible named key bindings: Pi 1.8's actions with their default keys, user overrides
-//! from `~/.quip/keybindings.toml` or `.json` (or Pi's own `keybindings.json`), conflict
-//! detection, and Pi's key text for hints (see the crate's PI-LICENSE).
+//! Upstream-compatible named key bindings: the upstream 1.8 actions with their default keys, user overrides
+//! from `~/.quip/keybindings.toml` or `.json` (or the compatible agent's `keybindings.json`), conflict
+//! detection, and the upstream key text for hints (see the crate's UPSTREAM-LICENSE).
 //!
 //! Key bindings belong to the client. Nothing here crosses IPC or reaches the daemon.
 
@@ -20,7 +20,7 @@ pub(crate) use key::KeyId;
 use crossterm::event::KeyEvent;
 use std::collections::HashSet;
 
-/// The keys of every action: Pi's defaults for the platform, replaced per action by the user's
+/// The keys of every action: the upstream defaults for the platform, replaced per action by the user's
 /// keybinding file.
 #[derive(Clone, Debug)]
 pub(crate) struct Keymap {
@@ -36,12 +36,12 @@ struct Binding {
 }
 
 impl Keymap {
-    /// Pi's default keys on this platform.
+    /// The upstream default keys on this platform.
     pub(crate) fn defaults(platform: Platform) -> Self {
         Self::new(platform, Vec::new())
     }
 
-    /// The defaults with each listed action's keys replaced, as Pi's `KeybindingsManager` does:
+    /// The defaults with each listed action's keys replaced, as the upstream `KeybindingsManager` does:
     /// an empty list unbinds the action, and a key listed twice counts once.
     pub(crate) fn new(platform: Platform, overrides: Vec<(Action, Vec<KeyId>)>) -> Self {
         let mut bindings: Vec<Binding> = Action::ALL
@@ -50,7 +50,7 @@ impl Keymap {
                 keys: action
                     .default_keys(platform)
                     .iter()
-                    .map(|text| KeyId::parse(text).expect("default keys follow Pi's grammar"))
+                    .map(|text| KeyId::parse(text).expect("default keys follow the key grammar"))
                     .collect(),
                 configured: false,
             })
@@ -99,13 +99,13 @@ impl Keymap {
             .find(|action| self.matches(*action, event))
     }
 
-    /// Pi's `keyText`: the action's keys joined with `/`, with `alt` shown as `option` on macOS.
+    /// The upstream `keyText`: the action's keys joined with `/`, with `alt` shown as `option` on macOS.
     /// An unbound action has no text.
     pub(crate) fn text(&self, action: Action) -> String {
         self.format(action, false)
     }
 
-    /// Pi's `keyDisplayText`: [`Keymap::text`] with each part capitalized.
+    /// The upstream `keyDisplayText`: [`Keymap::text`] with each part capitalized.
     pub(crate) fn display(&self, action: Action) -> String {
         self.format(action, true)
     }
@@ -149,7 +149,7 @@ mod tests {
         assert!(keymap.configured(Action::AppToolsExpand));
         assert_eq!(keys(&keymap, Action::TuiEditorCursorLineEnd), [""; 0]);
         assert_eq!(keymap.text(Action::TuiEditorCursorLineEnd), "");
-        // Pi removes repeated spellings only; `esc` stays next to `escape`.
+        // Only repeated spellings are removed; `esc` stays next to `escape`.
         assert_eq!(
             keys(&keymap, Action::AppInterrupt),
             ["escape", "alt+c", "esc"]

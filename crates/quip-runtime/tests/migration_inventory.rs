@@ -1,9 +1,9 @@
 #![cfg(feature = "server")]
 
-use quip_agent::context::{IssueKind, pi::PiImportLimits};
+use quip_agent::context::{IssueKind, legacy::LegacyImportLimits};
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::migration::{
-    InventoryError, InventoryLimits, QwenPiSource, SettingsSourceKind, SourceProblem,
+    AGENT_DIR, InventoryError, InventoryLimits, LegacySource, SettingsSourceKind, SourceProblem,
 };
 use serde_json::json;
 use std::{
@@ -17,12 +17,12 @@ const TRANSCRIPT: &str = "synthetic private transcript";
 const PRIVATE_SETTINGS: &str = "synthetic private settings";
 const PRIVATE_ENTRY_TYPE: &str = "synthetic-unknown-entry-payload";
 
-fn source(root: &Path) -> QwenPiSource {
-    let source = QwenPiSource {
+fn source(root: &Path) -> LegacySource {
+    let source = LegacySource {
         runtime: root.join("legacy runtime"),
         config: root.join("old config"),
     };
-    fs::create_dir_all(source.runtime.join("pi/sessions/project")).unwrap();
+    fs::create_dir_all(source.runtime.join(AGENT_DIR).join("sessions/project")).unwrap();
     fs::create_dir_all(&source.config).unwrap();
     source
 }
@@ -50,7 +50,7 @@ fn transcript(id: &str, cwd: &Path, text: &str) -> String {
 fn inventory_coalesces_exact_copies_and_reports_distinct_source_revisions() {
     let temp = tempfile::tempdir().unwrap();
     let source = source(temp.path());
-    let sessions = source.runtime.join("pi/sessions");
+    let sessions = source.runtime.join(AGENT_DIR).join("sessions");
     let original = transcript("source-id", temp.path(), TRANSCRIPT);
     fs::write(sessions.join("project/a.jsonl"), &original).unwrap();
     fs::write(sessions.join("project/alias.jsonl"), &original).unwrap();
@@ -65,9 +65,9 @@ fn inventory_coalesces_exact_copies_and_reports_distinct_source_revisions() {
     )
     .unwrap();
 
-    let alias = temp.path().join("qwen-pi");
+    let alias = temp.path().join("previous-runtime");
     symlink(&source.runtime, &alias).unwrap();
-    let alias = QwenPiSource {
+    let alias = LegacySource {
         runtime: alias,
         config: source.config.clone(),
     };
@@ -79,7 +79,7 @@ fn inventory_coalesces_exact_copies_and_reports_distinct_source_revisions() {
     let reviewed = &report.sessions[1];
     assert_eq!(reviewed.path, Path::new("project/a.jsonl"));
     assert_eq!(reviewed.aliases, [Path::new("project/alias.jsonl")]);
-    assert_eq!(reviewed.pi_session_id, "source-id");
+    assert_eq!(reviewed.original_session_id, "source-id");
     assert_eq!(reviewed.bytes, original.len());
     assert_eq!(reviewed.entries, 1);
     assert_eq!(reviewed.format_version, 3);
@@ -94,7 +94,7 @@ fn inventory_coalesces_exact_copies_and_reports_distinct_source_revisions() {
     );
 
     let captured = source
-        .capture_session(reviewed, PiImportLimits::default())
+        .capture_session(reviewed, LegacyImportLimits::default())
         .unwrap();
     assert_eq!(
         captured.provenance().source_identity,
@@ -118,13 +118,16 @@ fn inventory_coalesces_exact_copies_and_reports_distinct_source_revisions() {
 fn recapture_rejects_mutation_and_paths_outside_the_session_tree() {
     let temp = tempfile::tempdir().unwrap();
     let source = source(temp.path());
-    let path = source.runtime.join("pi/sessions/project/session.jsonl");
+    let path = source
+        .runtime
+        .join(AGENT_DIR)
+        .join("sessions/project/session.jsonl");
     fs::write(&path, transcript("same", temp.path(), "old")).unwrap();
     let inventory = source.inventory(InventoryLimits::default()).unwrap();
     let reviewed = &inventory.sessions[0];
     fs::write(&path, transcript("same", temp.path(), "new")).unwrap();
     assert!(matches!(
-        source.capture_session(reviewed, PiImportLimits::default()),
+        source.capture_session(reviewed, LegacyImportLimits::default()),
         Err(InventoryError::Source {
             problem: SourceProblem::Changed,
             ..
@@ -133,7 +136,7 @@ fn recapture_rejects_mutation_and_paths_outside_the_session_tree() {
     let mut invalid = reviewed.clone();
     invalid.path = "../session.jsonl".into();
     assert!(matches!(
-        source.capture_session(&invalid, PiImportLimits::default()),
+        source.capture_session(&invalid, LegacyImportLimits::default()),
         Err(InventoryError::InvalidSessionPath(_))
     ));
     fs::remove_file(&path).unwrap();
@@ -141,7 +144,7 @@ fn recapture_rejects_mutation_and_paths_outside_the_session_tree() {
     fs::write(&outside, transcript("same", temp.path(), "old")).unwrap();
     symlink(&outside, &path).unwrap();
     assert!(matches!(
-        source.capture_session(reviewed, PiImportLimits::default()),
+        source.capture_session(reviewed, LegacyImportLimits::default()),
         Err(InventoryError::Source {
             problem: SourceProblem::NotRegular,
             ..
@@ -153,7 +156,7 @@ fn recapture_rejects_mutation_and_paths_outside_the_session_tree() {
 fn inventory_ignores_external_trees_and_masks_parser_and_settings_contents() {
     let temp = tempfile::tempdir().unwrap();
     let source = source(temp.path());
-    let sessions = source.runtime.join("pi/sessions");
+    let sessions = source.runtime.join(AGENT_DIR).join("sessions");
     let outside = temp.path().join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(
@@ -188,7 +191,11 @@ fn inventory_ignores_external_trees_and_masks_parser_and_settings_contents() {
     )
     .unwrap();
     fs::write(source.config.join("settings.toml"), PRIVATE_SETTINGS).unwrap();
-    fs::write(source.runtime.join("pi/settings.json"), PRIVATE_SETTINGS).unwrap();
+    fs::write(
+        source.runtime.join(AGENT_DIR).join("settings.json"),
+        PRIVATE_SETTINGS,
+    )
+    .unwrap();
     let model = &MODEL_CATALOG[0];
     let model_path = source
         .runtime
@@ -213,16 +220,16 @@ fn inventory_ignores_external_trees_and_masks_parser_and_settings_contents() {
     assert_eq!(
         rejected,
         [
-            SourceProblem::InvalidPi { line: Some(1) },
+            SourceProblem::InvalidSession { line: Some(1) },
             SourceProblem::InvalidUtf8,
             SourceProblem::NotRegular,
         ]
     );
     assert_eq!(report.settings.len(), 2);
-    assert!(matches!(report.settings[0].kind, SettingsSourceKind::Pi));
+    assert!(matches!(report.settings[0].kind, SettingsSourceKind::Agent));
     assert!(matches!(
         report.settings[1].kind,
-        SettingsSourceKind::QwenPi
+        SettingsSourceKind::Launcher
     ));
     assert_eq!(
         report.settings[0].snapshot.as_ref().unwrap().bytes,
@@ -253,7 +260,7 @@ fn inventory_ignores_external_trees_and_masks_parser_and_settings_contents() {
 fn budgets_cover_rejected_sources_and_non_session_directory_entries() {
     let temp = tempfile::tempdir().unwrap();
     let source = source(temp.path());
-    let sessions = source.runtime.join("pi/sessions");
+    let sessions = source.runtime.join(AGENT_DIR).join("sessions");
     let session = header("session", temp.path());
     fs::write(sessions.join("a.jsonl"), b"bad").unwrap();
     fs::write(sessions.join("b.jsonl"), &session).unwrap();
@@ -279,9 +286,9 @@ fn budgets_cover_rejected_sources_and_non_session_directory_entries() {
         Err(InventoryError::Io { .. })
     ));
     let limits = InventoryLimits {
-        pi: PiImportLimits {
+        session: LegacyImportLimits {
             max_source_bytes: session.len() - 1,
-            ..PiImportLimits::default()
+            ..LegacyImportLimits::default()
         },
         ..InventoryLimits::default()
     };

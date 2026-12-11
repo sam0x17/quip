@@ -651,7 +651,7 @@ mod tests {
     }
 
     /// Rows above the rewind window are in scrollback, which the cursor
-    /// cannot reach. As in Pi, a change there clears the screen and
+    /// cannot reach. As upstream does, a change there clears the screen and
     /// scrollback and prints the whole document, shell rows included.
     #[test]
     fn a_change_above_the_rewind_window_reprints_the_whole_document() {
@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(replay.screen.row, 4);
     }
 
-    /// The bytes of a full render, in Pi's order.
+    /// The bytes of a full render, in the upstream order.
     #[test]
     fn a_full_render_is_one_synchronized_update_in_pis_order() {
         let mut inline = Inline::default();
@@ -764,7 +764,7 @@ mod tests {
     }
 
     /// A shrink whose new end is above the window would leave nothing of the
-    /// document on screen; as in Pi, it takes a full render.
+    /// document on screen; as upstream does, it takes a full render.
     #[test]
     fn a_shrink_past_the_window_reprints_the_whole_document() {
         let mut replay = Replay::new(30, 8);
@@ -950,7 +950,7 @@ mod tests {
         }
     }
 
-    /// As in Pi, a new width or height reprints the whole document; the
+    /// As upstream does, a new width or height reprints the whole document; the
     /// terminal may have reflowed or dropped rows.
     #[test]
     fn a_new_terminal_size_reprints_the_whole_document() {
