@@ -58,6 +58,10 @@ jobs:
       - name: Workspace check
         run: cargo check --workspace --all-targets --all-features --locked
       - name: Workspace tests
+        env:
+          # quip-perf's live test runs the workspace's quip, which this step
+          # builds; fail rather than skip if it is ever missing.
+          QUIP_PERF_REQUIRE_QUIP: "1"
         run: cargo test --workspace --all-targets --all-features --locked
       - name: Documentation tests
         run: cargo test --workspace --doc --all-features --locked

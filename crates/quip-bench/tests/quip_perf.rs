@@ -75,6 +75,10 @@ impl Sandbox {
     }
 }
 
+/// Set (to anything) to fail, rather than skip, the tests that need the
+/// workspace's `quip` binary when it is not built.
+const REQUIRE_QUIP: &str = "QUIP_PERF_REQUIRE_QUIP";
+
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data")
@@ -884,11 +888,18 @@ fn a_quip_binary_that_changes_during_a_run_is_refused() {
 /// daemon, the `active@N` sized from its ceiling, the proxy, the traced
 /// daemon and its turns, with the fake backend standing in for the engine.
 /// It needs the workspace's `quip` beside `quip-perf`, which
-/// `cargo test --workspace` builds; without it the test says so and passes.
+/// `cargo test --workspace` builds. Without it the test says so and passes,
+/// unless `QUIP_PERF_REQUIRE_QUIP` is set, as CI's test step sets it, so a
+/// build that leaves `quip` out cannot pass without running live mode.
 #[test]
 fn a_live_run_against_the_fake_engine_divides_each_turn() {
     let quip = Path::new(env!("CARGO_BIN_EXE_quip-perf")).with_file_name("quip");
     if !quip.is_file() {
+        assert!(
+            std::env::var_os(REQUIRE_QUIP).is_none(),
+            "{} is not built and {REQUIRE_QUIP} requires the live run; build quip-cli first",
+            quip.display()
+        );
         eprintln!(
             "skipped: {} is not built; run the workspace's tests",
             quip.display()

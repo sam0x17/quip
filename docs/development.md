@@ -2608,8 +2608,13 @@ directories and their environment overrides), anything with a
 a live daemon answers on. Run the harness's tests with:
 
 ```sh
-cargo test -p quip-bench --all-targets --locked
+cargo build -p quip-cli --locked
+QUIP_PERF_REQUIRE_QUIP=1 cargo test -p quip-bench --all-targets --locked
 ```
+
+The live-mode test runs the `quip` built beside `quip-perf`. Without it the
+test prints `skipped` and passes, unless `QUIP_PERF_REQUIRE_QUIP` is set, as
+CI's workspace test step sets it, which makes it fail instead.
 
 ### Performance reports
 
