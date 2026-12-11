@@ -65,6 +65,9 @@ pub enum Scenario {
     /// requests are refused with -32001, as a daemon whose ingress queue is
     /// full refuses a request without handling it.
     OverloadedInterrupt,
+    /// As `Stall`, but `turn/start` is never answered: the turn starts and
+    /// reports `turn/started` all the same.
+    TurnStartAnswerLost,
 }
 
 /// How many `turn/interrupt` requests [`Scenario::OverloadedInterrupt`]
@@ -95,6 +98,7 @@ impl Scenario {
             "silent" => Self::Silent,
             "slow_interrupt" => Self::SlowInterrupt,
             "overloaded_interrupt" => Self::OverloadedInterrupt,
+            "turn_start_answer_lost" => Self::TurnStartAnswerLost,
             _ => return None,
         })
     }
@@ -184,7 +188,13 @@ impl Scenario {
             (Self::FollowUp | Self::FollowUpRetry, _) => {
                 response.text(&format!("msg_fake_{tag}_{number}"), &["Unasked."]);
             }
-            (Self::Stall | Self::SlowInterrupt | Self::OverloadedInterrupt, _) => {
+            (
+                Self::Stall
+                | Self::SlowInterrupt
+                | Self::OverloadedInterrupt
+                | Self::TurnStartAnswerLost,
+                _,
+            ) => {
                 response.outputs.push(Output::AgentDelta {
                     item: format!("msg_fake_{tag}_{number}"),
                     delta: "Partial".into(),

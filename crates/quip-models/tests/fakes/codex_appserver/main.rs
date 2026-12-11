@@ -1045,7 +1045,9 @@ fn turn_start(state: &mut State, client: usize, id: &Value, params: &Value) {
         });
     }
     let turn = json!({"id": turn_id, "items": [], "status": "inProgress", "error": null});
-    state.reply(client, id, json!({ "turn": turn }));
+    if state.scenario != Scenario::TurnStartAnswerLost {
+        state.reply(client, id, json!({ "turn": turn }));
+    }
     state.notify_thread(&thread_id, "turn/started", json!({ "turn": turn }));
     if state.scenario == Scenario::McpStartupAfterTurn {
         state.notify_thread(

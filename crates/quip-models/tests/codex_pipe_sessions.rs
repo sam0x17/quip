@@ -579,6 +579,49 @@ async fn a_request_the_daemon_never_answers_closes_the_connection() {
     }
 }
 
+/// A turn that starts though `turn/start`'s answer never comes goes in the
+/// lease all the same, from the `turn/started` the thread reported (CP
+/// §8.1), so the sweep interrupts it instead of leaving it to run with
+/// nobody listening.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_start_goes_unanswered_is_interrupted_by_the_sweep() {
+    let mut fake = Fake::start("turn_start_answer_lost");
+    let options = PipeOptions {
+        rpc_watchdog: Duration::from_millis(300),
+        ..PipeOptions::default()
+    };
+    let pipe = fake.pipe_with(options);
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), chat(&fake, "chat-1"));
+    let error = provider.stream(hello()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Transport, "{error:?}");
+    assert_eq!(error.transient, Some(TransientCause::Timeout));
+    let record = fake.record_when(|record| record["disconnects"] == 1).await;
+    let thread = record["requests"][0]["thread"].as_str().unwrap().to_owned();
+    let turn = record["requests"][0]["turn"].as_str().unwrap().to_owned();
+    // The turn runs on without a subscriber, so the thread stays loaded.
+    assert_eq!(loaded(&record), [thread.as_str()]);
+    fake.until("the lease names the turn", || {
+        fake.leases()
+            .iter()
+            .any(|(_, lease)| lease.turn_id.as_deref() == Some(turn.as_str()))
+    })
+    .await;
+
+    let report = pipe.sweep().await.unwrap();
+    assert_eq!(
+        report,
+        SweepReport {
+            released: 1,
+            kept: 0
+        }
+    );
+    let record = fake.record();
+    no_violations(&record);
+    assert_eq!(interrupted(&record), [(thread.as_str(), turn.as_str())]);
+    assert!(loaded(&record).is_empty());
+    assert!(fake.leases().is_empty());
+}
+
 /// The stream's watchdog fails a step whose events stop for the idle
 /// budget, before any output or after some, and releases the thread.
 #[tokio::test(flavor = "multi_thread")]

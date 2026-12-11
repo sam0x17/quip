@@ -18,13 +18,18 @@
 //! turn and waits, at most [`PipeOptions::cancel_wait`], for the turn to
 //! end, then unsubscribes and deletes the lease. A turn that doesn't end in
 //! time, an interrupt or unsubscribe the daemon refuses, or a connection
-//! that fails meanwhile, keeps the lease for the sweep. Only Codex's
+//! that fails meanwhile, keeps the lease for the sweep. A turn the thread
+//! reported started goes in the lease first, even when `turn/start`'s
+//! answer never came (CP §8.1). Only Codex's
 //! refusals for a thread it doesn't have or a turn that isn't running mean
 //! there is nothing to release; one refused as overloaded is sent again, at
 //! most [`OVERLOAD_RETRIES`] more times (CP §11.1). Dropping a `LiveThread`
 //! releases it in the background.
 
-use super::{lease::Lease, stream::HeldCall};
+use super::{
+    lease::Lease,
+    stream::{HeldCall, is_echo_turn},
+};
 use quip_codex_pipe::{
     Connection, Error as PipeError, ThreadEvent, ThreadEvents, ThreadId, ThreadNotification,
     ToolCallAnswer, ToolOutput, TurnId,
@@ -309,10 +314,18 @@ async fn release(inner: Inner) -> bool {
         connection,
         mut route,
         turn,
-        lease,
+        mut lease,
         rpc,
         cancel_wait,
     } = inner;
+    // A turn whose start Quip never saw answered, its connection lost or
+    // its caller gone, can still have started; the lease names it for the
+    // sweep, which can't list an ephemeral thread's turns.
+    let open = open_turn(&mut route, turn.clone());
+    if open != turn {
+        let _ = lease.set_turn(open.as_ref());
+    }
+    let turn = open;
     if connection.closed().is_some() {
         return false;
     }
@@ -336,6 +349,29 @@ async fn release(inner: Inner) -> bool {
     }
     lease.remove();
     true
+}
+
+/// The thread's open turn: `known`, or by the events still unread on its
+/// route, a turn they report started, unless they report it ended. Reads
+/// every event that has arrived.
+fn open_turn(route: &mut ThreadEvents, known: Option<TurnId>) -> Option<TurnId> {
+    let mut open = known;
+    while let Some(event) = route.try_recv() {
+        match event {
+            ThreadEvent::Notification(ThreadNotification::TurnStarted { turn_id })
+                if !is_echo_turn(&turn_id) =>
+            {
+                open = Some(turn_id);
+            }
+            ThreadEvent::Notification(ThreadNotification::TurnCompleted { turn_id, .. })
+                if open.as_ref() == Some(&turn_id) =>
+            {
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    open
 }
 
 /// Whether `turn` ends on `route` within `wait`.
