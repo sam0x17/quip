@@ -36,7 +36,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
-rustix = { workspace = true, features = ["fs"] }
+# The performance trace's timestamps read the shared monotonic clock (time).
+rustix = { workspace = true, features = ["fs", "time"] }
 quip-store = { workspace = true, optional = true }
 fs2 = { workspace = true, optional = true }
 quip-agent = { workspace = true, optional = true }

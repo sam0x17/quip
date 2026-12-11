@@ -1,0 +1,178 @@
+//! The daemon's trace hooks: one `ipc` record per request a connection
+//! handles and one `journal` record per job a journal thread runs.
+//!
+//! While a traced connection handles a request, a task-local slot holds the
+//! request's action and counters. A journal job queued from that task is
+//! tagged with the action and adds the bytes of stored records it read
+//! (`quip_store::record_bytes_read` on the journal thread) to the
+//! request's count before it replies, so the request's record holds the
+//! reads it waited for. Jobs queued from any other task, such as the
+//! executor's, are tagged [`EXECUTOR`].
+
+use super::{EXECUTOR, Ipc, JournalJob, Record, Trace, action_of, get, micros, now_us};
+use std::{
+    cell::RefCell,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+tokio::task_local! {
+    pub(super) static REQUEST: RefCell<Option<Arc<Context>>>;
+}
+
+/// The request a connection is handling.
+#[derive(Debug)]
+pub(super) struct Context {
+    action: String,
+    record_bytes: AtomicU64,
+    jobs: AtomicU64,
+}
+
+/// Runs a connection with a slot for its current request, when tracing.
+pub(crate) async fn connection<T>(future: impl Future<Output = T>) -> T {
+    if get().is_some() {
+        REQUEST.scope(RefCell::new(None), future).await
+    } else {
+        future.await
+    }
+}
+
+/// A request from the read of its frame to the encoding of its response.
+pub(crate) struct Request {
+    trace: &'static Trace,
+    context: Arc<Context>,
+    t_us: u64,
+    read: Instant,
+    decoded: Option<Instant>,
+    handled: Option<Instant>,
+}
+
+impl Request {
+    /// Starts the record of a request whose frame was just read; `None`
+    /// when this process does not trace.
+    pub(crate) fn begin(frame: &[u8]) -> Option<Self> {
+        Some(Self::begin_with(get()?, frame))
+    }
+
+    pub(crate) fn begin_with(trace: &'static Trace, frame: &[u8]) -> Self {
+        let context = Arc::new(Context {
+            action: action_of(frame),
+            record_bytes: AtomicU64::new(0),
+            jobs: AtomicU64::new(0),
+        });
+        let _ = REQUEST.try_with(|slot| *slot.borrow_mut() = Some(context.clone()));
+        Self {
+            trace,
+            context,
+            t_us: now_us(),
+            read: Instant::now(),
+            decoded: None,
+            handled: None,
+        }
+    }
+
+    /// The request is decoded.
+    pub(crate) fn decoded(&mut self) {
+        self.decoded = Some(Instant::now());
+    }
+
+    /// The response is ready to encode.
+    pub(crate) fn handled(&mut self) {
+        self.handled = Some(Instant::now());
+    }
+
+    /// Records the request once its response is encoded into
+    /// `response_bytes`, newline excluded.
+    pub(crate) fn finish(self, response_bytes: usize) {
+        let now = Instant::now();
+        let decoded = self.decoded.unwrap_or(self.read);
+        let handled = self.handled.unwrap_or(now);
+        self.trace.record(Record::Ipc(Ipc {
+            t_us: self.t_us,
+            action: self.context.action.clone(),
+            decode_us: Some(micros(decoded.saturating_duration_since(self.read))),
+            handle_us: Some(micros(handled.saturating_duration_since(decoded))),
+            encode_us: Some(micros(now.saturating_duration_since(handled))),
+            resp_bytes: response_bytes as u64,
+            record_bytes: Some(self.context.record_bytes.load(Ordering::Acquire)),
+            jobs: Some(self.context.jobs.load(Ordering::Acquire)),
+            ..Ipc::default()
+        }));
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        let _ = REQUEST.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.context))
+            {
+                *slot = None;
+            }
+        });
+    }
+}
+
+/// A journal job from its queueing to its reply.
+pub(crate) struct Job {
+    trace: &'static Trace,
+    context: Option<Arc<Context>>,
+    queued: Instant,
+}
+
+impl Job {
+    /// Starts the record of a job about to be queued; `None` when this
+    /// process does not trace.
+    pub(crate) fn begin() -> Option<Self> {
+        Some(Self::begin_with(get()?))
+    }
+
+    pub(crate) fn begin_with(trace: &'static Trace) -> Self {
+        Self {
+            trace,
+            context: REQUEST
+                .try_with(|slot| slot.borrow().clone())
+                .ok()
+                .flatten(),
+            queued: Instant::now(),
+        }
+    }
+
+    /// Runs `work` on the journal thread, recording the job when `job` is
+    /// set. Call it before replying, so the request's count includes the
+    /// job when its caller wakes.
+    pub(crate) fn run<T>(job: Option<Self>, work: impl FnOnce() -> T) -> T {
+        let Some(job) = job else {
+            return work();
+        };
+        let t_us = now_us();
+        let started = Instant::now();
+        let before = quip_store::record_bytes_read();
+        let output = work();
+        let record_bytes = quip_store::record_bytes_read().wrapping_sub(before);
+        let run_us = micros(started.elapsed());
+        if let Some(context) = &job.context {
+            context
+                .record_bytes
+                .fetch_add(record_bytes, Ordering::AcqRel);
+            context.jobs.fetch_add(1, Ordering::AcqRel);
+        }
+        job.trace.record(Record::Journal(JournalJob {
+            t_us,
+            action: job
+                .context
+                .as_ref()
+                .map_or_else(|| EXECUTOR.into(), |context| context.action.clone()),
+            queue_us: micros(started.saturating_duration_since(job.queued)),
+            run_us,
+            record_bytes,
+        }));
+        output
+    }
+}
