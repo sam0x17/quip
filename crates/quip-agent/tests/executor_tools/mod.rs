@@ -317,6 +317,64 @@ async fn a_tool_deselected_after_the_request_is_refused_before_it_starts() {
     assert_eq!(tool_names(&requests[1]), names(&["read"]));
 }
 
+/// A call held because the settings stopped reading after it was prepared
+/// is decided again with the selection as it is once they read again: a
+/// selection narrowed during the hold refuses the call before it starts.
+#[tokio::test]
+async fn a_selection_narrowed_while_a_call_is_held_refuses_it_before_it_starts() {
+    let server = FakeServer::start(vec![
+        tool_reply("bash-1", "bash", json!({"command": "true"})),
+        answer("Noted."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    // 0: readable. 1: unreadable from the prepare on. 2: held; the next
+    // read finds the selection narrowed meanwhile and the file readable.
+    let phase = Arc::new(AtomicUsize::new(0));
+    let (journal, session, ceiling) = (
+        fixture.journal.clone(),
+        fixture.run.session_id,
+        phase.clone(),
+    );
+    fixture.executor.permission_ceiling =
+        Some(Arc::new(move || match ceiling.load(Ordering::SeqCst) {
+            1 => {
+                ceiling.store(2, Ordering::SeqCst);
+                Ceiling::Held {
+                    keys: "agents.permissions".into(),
+                }
+            }
+            2 => {
+                save_in(
+                    &mut journal.store.lock().unwrap(),
+                    session,
+                    cli(&["-xt", "bash"]),
+                );
+                ceiling.store(3, Ordering::SeqCst);
+                Ceiling::Ready(AgentPermissions::FULL)
+            }
+            _ => Ceiling::Ready(AgentPermissions::FULL),
+        }));
+    fixture.journal.after_command.lock().unwrap().push_back((
+        is_prepare,
+        Box::new(move |_| phase.store(1, Ordering::SeqCst)),
+    ));
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let requests = server.finish().await;
+    let [tool] = <[ToolInvocation; 1]>::try_from(fixture.tools()).unwrap();
+    assert_eq!(tool.state, ToolState::Settled);
+    assert_eq!(fixture.journal.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        refusal_text(&tool),
+        "bash is not in this chat's tool selection (--tools)."
+    );
+    assert_eq!(
+        tool.outcome.as_ref().unwrap().structured_content,
+        json!({"tool_selection_denied": {"tool": "bash", "source": "chat"}, "not_started": true})
+    );
+    assert_eq!(tool_names(&requests[1]), natives_except(&["bash"]));
+}
+
 /// Each refusal names what turned the tool off: the chat's selection
 /// whenever it does, since the settings never widen it, otherwise the
 /// settings key. A cap or workspace restriction ranks above the selection

@@ -75,6 +75,8 @@ struct MemoryJournal {
     /// Reading a tool flag chain fails while some tool invocation is
     /// prepared and not yet started.
     fail_chain_while_prepared: AtomicBool,
+    /// How many tool starts committed.
+    starts: AtomicUsize,
 }
 
 type StoreHook = Box<dyn FnOnce(&mut Store, RunLease) + Send>;
@@ -190,6 +192,9 @@ impl Journal for MemoryJournal {
                 )?;
             }
             let applied = store.execute_with_disposition(&request, 1_000)?;
+            if matches!(request.command, Command::StartTool { .. }) {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+            }
             let mut hooks = self.after_command.lock().unwrap();
             if hooks
                 .front()
@@ -494,6 +499,7 @@ impl Fixture {
             before_retry_schedule: Mutex::new(None),
             after_command: Mutex::new(Default::default()),
             fail_chain_while_prepared: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
         });
         let executor = Executor {
             journal: journal.clone(),
