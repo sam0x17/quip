@@ -581,8 +581,11 @@ commit shortened to 12 characters. A packager can set `QUIP_BUILD_COMMIT`
 when building; a build outside a Git checkout without it says `unknown`. The
 JSON report carries the same value in `commit`. A crates.io install's update
 check accepts a new build that prints this form or the bare `quip 0.1.0` of
-the first release, so the parenthesized detail must stay the line's only
-addition (see [the update check](update-check.md)). With a managed backend, the
+the first release, so the parenthesized detail must stay a release build's
+only addition (see [the update check](update-check.md)). In a test build with
+fault points, which no crates.io install builds, `quip --version` appends
+` (fault-injection)` and the doctor does not (see
+[Fault injection](#fault-injection)). With a managed backend, the
 `engine` check reads the `inference-engine` intent file with the parser the
 daemon uses when it starts, so the two cannot disagree: `inhibited-v1`, which
 `quip engine stop` writes, is a warning (`warn`) that names `quip engine
