@@ -36,16 +36,22 @@ const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
 // Names the earlier install wrote, and identities that journals keep. Inventory
 // and import read them as they are. Quip shows a source identity with another
 // prefix (`shown_source_identity`), and a path under the earlier install's
-// directories by that directory's label (`LegacySource::shown_path`).
+// directories by that directory's label (`LegacySource::shown_path`). The two
+// directories and the override variables are public only for the unpublished
+// harness's guard (`quip-bench`), and hidden from the documentation.
 /// The earlier install's runtime directory, under the home directory.
+#[doc(hidden)]
 pub const RUNTIME_DIR: &str = ".local/share/qwen-pi";
 /// The earlier install's configuration directory, under the home directory.
+#[doc(hidden)]
 pub const CONFIG_DIR: &str = ".qwen-pi";
 /// The variable the earlier launcher read first for its runtime directory.
 const RUNTIME_VAR: &str = "QWEN_PI_HOME";
 /// The variables the earlier launcher read for its runtime directory, in order.
+#[doc(hidden)]
 pub const RUNTIME_VARS: [&str; 3] = [RUNTIME_VAR, "QWEN4_HARNESS_HOME", "HARNESS_RUNTIME_DIR"];
 /// The variable the earlier launcher read for its configuration directory.
+#[doc(hidden)]
 pub const CONFIG_VAR: &str = "QWEN_PI_CONFIG_HOME";
 /// The runtime directory's agent folder, which holds `sessions` and
 /// `settings.json`.
