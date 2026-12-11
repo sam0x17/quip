@@ -300,6 +300,33 @@ pub const CODEX_SUBSCRIPTION_GATEWAY: Guidance = Guidance {
     text: "<host> appears to serve a subscription login upstream; Quip supports gateways that hold their own API credentials.",
 };
 
+/// The Codex pipe would serve the route, but the user's daemon isn't
+/// running for this `CODEX_HOME` (CP §3.3). Quip never starts it.
+pub const CODEX_PIPE_DAEMON_NOT_RUNNING: Guidance = Guidance {
+    code: "codex.pipe_daemon_not_running",
+    text: "Codex's app-server daemon isn't running for <CODEX_HOME>. Start it with `codex app-server daemon start`, then try again.",
+};
+
+/// The daemon's control socket failed the checks Codex's own clients make
+/// (CP §3.3, §16). `<reason>` is the failed check, a label.
+pub const CODEX_PIPE_SOCKET_UNTRUSTED: Guidance = Guidance {
+    code: "codex.pipe_socket_untrusted",
+    text: "Quip won't use the Codex daemon socket for <CODEX_HOME>: <reason>. Codex's own clients refuse such a socket too.",
+};
+
+/// The sentence after the guidance of a login the Codex pipe could serve
+/// while `[providers.codex.pipe] enabled = false` (CP §3.4).
+pub const CODEX_PIPE_AVAILABLE: Guidance = Guidance {
+    code: "codex.pipe_available",
+    text: "Quip can use your Codex login through the Codex pipe; set `[providers.codex.pipe] enabled = true` to allow it.",
+};
+
+/// `transport = "codex-pipe"` with the pipe turned off.
+pub const CODEX_PIPE_OFF: Guidance = Guidance {
+    code: "codex.pipe_off",
+    text: "[providers.codex] transport = \"codex-pipe\" asks for the Codex pipe, but [providers.codex.pipe] enabled = false turns it off.",
+};
+
 /// The sentence after an opt-in kind's guidance when the Claude-session
 /// transport could serve it but isn't turned on for it (CT §3.2).
 pub const CLAUDE_SESSION_AVAILABLE: Guidance = Guidance {

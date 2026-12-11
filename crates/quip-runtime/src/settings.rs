@@ -13,8 +13,9 @@ pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
 pub use mcp::{McpServerSettings, McpSettings};
 pub use providers::{
-    CacheTtlSetting, ClaudeProviderSettings, CodexProviderSettings, MINIMUM_CLAUDE_CONTEXT,
-    ProviderEnabled, ProvidersSettings, ReasoningSummarySetting, ThinkingDisplaySetting,
+    CacheTtlSetting, ClaudeProviderSettings, CodexPipeSettings, CodexProviderSettings,
+    CodexTransportSetting, MINIMUM_CLAUDE_CONTEXT, ProviderEnabled, ProvidersSettings,
+    ReasoningSummarySetting, ServiceTierSetting, ThinkingDisplaySetting,
 };
 pub use quip_types::Appearance;
 pub use store::SettingsStore;

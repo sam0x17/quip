@@ -8,7 +8,9 @@
 use super::{SettingsError, SettingsResult};
 use quip_agent::compaction::MINIMUM_CONTEXT_CEILING;
 use quip_external_config::claude::windows::AUTOCOMPACT_BUFFER;
+pub use quip_external_config::codex::transport::TransportSetting as CodexTransportSetting;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// The smallest Claude context ceiling: Claude Code compacts 33,000 tokens
 /// below the window, and this leaves Quip's smallest ceiling below that.
@@ -207,9 +209,16 @@ pub struct CodexProviderSettings {
     #[serde(skip_serializing_if = "is_default_concurrency")]
     pub max_concurrent_requests: u32,
     /// The variable whose value is the bearer for a provider that needs the
-    /// Codex login, which Quip can't use. TOML and command line only.
+    /// Codex login, which the direct path can't use. TOML and command line
+    /// only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_env: Option<String>,
+    /// Direct, through the Codex pipe, or chosen per login (CP §3.2).
+    #[serde(skip_serializing_if = "is_default")]
+    pub transport: CodexTransportSetting,
+    /// `[providers.codex.pipe]`.
+    #[serde(skip_serializing_if = "CodexPipeSettings::is_default")]
+    pub pipe: CodexPipeSettings,
 }
 
 impl Default for CodexProviderSettings {
@@ -222,8 +231,126 @@ impl Default for CodexProviderSettings {
             models: Vec::new(),
             max_concurrent_requests: DEFAULT_CONCURRENCY,
             credential_env: None,
+            transport: CodexTransportSetting::Auto,
+            pipe: CodexPipeSettings::default(),
         }
     }
+}
+
+/// The service tier a pipe thread asks for (CP §9.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceTierSetting {
+    /// Clears the user's configured tier, as the direct path sends none.
+    #[default]
+    Default,
+    /// The user's configured tier applies.
+    Inherit,
+    Fast,
+    Flex,
+}
+
+/// `[providers.codex.pipe]` (CP §3.2), from Quip's user settings only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodexPipeSettings {
+    /// `false` is the kill switch: Quip never attaches to the daemon.
+    #[serde(skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// Steps in flight through the pipe at once, across chats; 0 is 2 for a
+    /// ChatGPT login and 4 otherwise (CP §13).
+    #[serde(skip_serializing_if = "is_default")]
+    pub max_concurrent: u32,
+    /// Session threads held open in the daemon (CP §5.4).
+    #[serde(skip_serializing_if = "is_default_live_threads")]
+    pub max_live_threads: u32,
+    /// Releases a session thread unused for this long: a whole number of
+    /// seconds, minutes or hours, such as `10m`.
+    #[serde(skip_serializing_if = "is_default_idle_ttl")]
+    pub idle_ttl: String,
+    /// `false` runs each step on a fresh thread (CP §5.5).
+    #[serde(skip_serializing_if = "is_true")]
+    pub session_threads: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub service_tier: ServiceTierSetting,
+}
+
+const DEFAULT_LIVE_THREADS: u32 = 4;
+const DEFAULT_IDLE_TTL: &str = "10m";
+const MIN_IDLE_TTL: Duration = Duration::from_secs(10);
+const MAX_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+impl Default for CodexPipeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrent: 0,
+            max_live_threads: DEFAULT_LIVE_THREADS,
+            idle_ttl: DEFAULT_IDLE_TTL.into(),
+            session_threads: true,
+            service_tier: ServiceTierSetting::Default,
+        }
+    }
+}
+
+impl CodexPipeSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `idle_ttl` as a duration; the default for a value that doesn't
+    /// parse, which validation refuses.
+    pub fn idle_ttl(&self) -> Duration {
+        parse_duration(&self.idle_ttl).unwrap_or(Duration::from_secs(600))
+    }
+
+    fn validate(&self) -> SettingsResult<()> {
+        if self.max_concurrent > MAX_CONCURRENT_REQUESTS {
+            return Err(SettingsError::Invalid(
+                "providers.codex.pipe.max_concurrent must be between 0 and 64",
+            ));
+        }
+        if !(1..=64).contains(&self.max_live_threads) {
+            return Err(SettingsError::Invalid(
+                "providers.codex.pipe.max_live_threads must be between 1 and 64",
+            ));
+        }
+        if !parse_duration(&self.idle_ttl)
+            .is_some_and(|ttl| (MIN_IDLE_TTL..=MAX_IDLE_TTL).contains(&ttl))
+        {
+            return Err(SettingsError::Invalid(
+                "providers.codex.pipe.idle_ttl must be a duration such as \"10m\", between 10s \
+                 and 24h",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `90s`, `10m` or `2h`: a whole number and one unit.
+fn parse_duration(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let unit = text.chars().last()?;
+    let seconds = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 60 * 60,
+        _ => return None,
+    };
+    let number = &text[..text.len() - 1];
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: u64 = number.parse().ok()?;
+    value.checked_mul(seconds).map(Duration::from_secs)
+}
+
+fn is_default_live_threads(value: &u32) -> bool {
+    *value == DEFAULT_LIVE_THREADS
+}
+
+fn is_default_idle_ttl(value: &String) -> bool {
+    value == DEFAULT_IDLE_TTL
 }
 
 impl CodexProviderSettings {
@@ -258,7 +385,7 @@ impl CodexProviderSettings {
                 "providers.codex.models must be at most 64 bounded model ids",
             ));
         }
-        Ok(())
+        self.pipe.validate()
     }
 }
 
@@ -348,6 +475,7 @@ mod tests {
                 models: vec!["gpt-oss:20b".into()],
                 max_concurrent_requests: 2,
                 credential_env: Some("MY_GATEWAY_KEY".into()),
+                ..CodexProviderSettings::default()
             }
         );
         parsed.validate().unwrap();
@@ -391,5 +519,93 @@ mod tests {
         ] {
             assert!(invalid.validate().is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn codex_pipe_keys_parse_ship_on_and_write_only_what_differs() {
+        let defaults = CodexProviderSettings::default();
+        assert_eq!(defaults.transport, CodexTransportSetting::Auto);
+        assert!(defaults.pipe.enabled && defaults.pipe.session_threads);
+        assert_eq!(defaults.pipe.max_concurrent, 0);
+        assert_eq!(defaults.pipe.max_live_threads, 4);
+        assert_eq!(defaults.pipe.idle_ttl(), Duration::from_secs(600));
+        assert_eq!(defaults.pipe.service_tier, ServiceTierSetting::Default);
+        let parsed: ProvidersSettings = toml_edit::de::from_str(
+            "[codex]\ntransport = \"codex-pipe\"\n[codex.pipe]\nenabled = false\n\
+             max_concurrent = 3\nmax_live_threads = 2\nidle_ttl = \"90s\"\n\
+             session_threads = false\nservice_tier = \"flex\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.codex.transport, CodexTransportSetting::CodexPipe);
+        assert_eq!(
+            parsed.codex.pipe,
+            CodexPipeSettings {
+                enabled: false,
+                max_concurrent: 3,
+                max_live_threads: 2,
+                idle_ttl: "90s".into(),
+                session_threads: false,
+                service_tier: ServiceTierSetting::Flex,
+            }
+        );
+        assert_eq!(parsed.codex.pipe.idle_ttl(), Duration::from_secs(90));
+        parsed.validate().unwrap();
+        for transport in ["auto", "direct"] {
+            let parsed: ProvidersSettings =
+                toml_edit::de::from_str(&format!("[codex]\ntransport = \"{transport}\"\n"))
+                    .unwrap();
+            assert_eq!(parsed.codex.transport.as_str(), transport);
+        }
+        assert!(
+            toml_edit::de::from_str::<ProvidersSettings>("[codex]\ntransport = \"pipe\"\n")
+                .is_err()
+        );
+        assert!(toml_edit::de::from_str::<ProvidersSettings>("[codex.pipe]\nlive = 1\n").is_err());
+        // The kill switch alone is written alone.
+        let off = ProvidersSettings {
+            codex: CodexProviderSettings {
+                pipe: CodexPipeSettings {
+                    enabled: false,
+                    ..CodexPipeSettings::default()
+                },
+                ..CodexProviderSettings::default()
+            },
+            ..ProvidersSettings::default()
+        };
+        assert_eq!(
+            toml_edit::ser::to_string(&off).unwrap(),
+            "codex = { pipe = { enabled = false } }\n"
+        );
+        for invalid in [
+            CodexPipeSettings {
+                max_concurrent: 65,
+                ..CodexPipeSettings::default()
+            },
+            CodexPipeSettings {
+                max_live_threads: 0,
+                ..CodexPipeSettings::default()
+            },
+            CodexPipeSettings {
+                idle_ttl: "5s".into(),
+                ..CodexPipeSettings::default()
+            },
+            CodexPipeSettings {
+                idle_ttl: "25h".into(),
+                ..CodexPipeSettings::default()
+            },
+            CodexPipeSettings {
+                idle_ttl: "ten minutes".into(),
+                ..CodexPipeSettings::default()
+            },
+            CodexPipeSettings {
+                idle_ttl: "-1m".into(),
+                ..CodexPipeSettings::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
+        assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
+        assert_eq!(parse_duration("m"), None);
+        assert_eq!(parse_duration("99999999999999999999h"), None);
     }
 }
