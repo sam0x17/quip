@@ -571,6 +571,11 @@ impl App {
             if let Some(appearance) = appearance {
                 self.apply_appearance(appearance);
             }
+            // The daemon lists a chat's prompt paths and extensions from the
+            // saved settings, so the listing reads them again quietly.
+            if let Some(session) = &self.session {
+                let _ = actions.try_send(Action::ReadResources(session.id));
+            }
             self.notice(safe_text(&outcome.message));
         }
         true

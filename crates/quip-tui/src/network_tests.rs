@@ -1689,10 +1689,15 @@ async fn a_slow_inventory_arrives_on_its_own_connection_while_the_worker_keeps_a
         let active_run = ClientAction::GetActiveRun { session_id: id };
         assert!(matches!(worker.ask(active_run.clone()).await, Ok(ServerResult::ActiveRun(None))));
 
-        // A newer read replaces an older one.
+        // A newer read replaces an older one, also while a chat command
+        // waits for its receipt.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
         let started = Instant::now();
-        worker.read_resources(id).await;
-        worker.read_resources(id).await;
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        worker.handle(Action::ReadResources(id)).await.unwrap();
         // The worker keeps answering while the inventory is read.
         assert!(matches!(worker.ask(active_run.clone()).await, Ok(ServerResult::ActiveRun(None))));
         assert!(matches!(
@@ -1822,14 +1827,14 @@ async fn a_reload_runs_on_its_own_connection_and_replaces_a_read_while_the_worke
             Ok(ServerResult::ActiveRun(None))
         ));
 
-        // The reload does not wait for a chat command's receipt, and it
+        // Neither waits for a chat command's receipt, and the reload
         // replaces the read, since it brings the inventory too.
         worker.pending = Some(Pending {
             action: ClientAction::GetDisplayProfile,
             after: After::RunControl,
         });
         let started = Instant::now();
-        worker.read_resources(id).await;
+        worker.handle(Action::ReadResources(id)).await.unwrap();
         worker.handle(Action::Reload(id)).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(matches!(

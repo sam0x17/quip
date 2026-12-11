@@ -390,3 +390,32 @@ fn reload_warnings_follow_pis_order() {
         assert!(reload_warnings(None, &[], &mcp).is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
+    let (mut app, _root) = hosted();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    app.open_settings();
+    // "Apply saved settings / reload resources".
+    for _ in 0..12 {
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    }
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    for _ in 0..500 {
+        app.poll_settings(&tx);
+        if app.settings.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(app.settings.is_none());
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadResources(session_id)) if session_id == id));
+    assert!(rx.try_recv().is_err());
+    assert!(app.reload.is_none());
+    assert!(
+        !screen(&mut app)
+            .iter()
+            .any(|row| row.contains("Reloaded keybindings"))
+    );
+}

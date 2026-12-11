@@ -36,6 +36,9 @@ pub(crate) enum Action {
     Attach(SessionId),
     Picker,
     CheckEphemeral,
+    /// Reads the attached chat's inventory again, as after a `/settings`
+    /// save, without a status. It arrives as [`Update::Resources`].
+    ReadResources(SessionId),
     /// `/reload` for the attached chat: restarts its extensions and reloads
     /// its resources in the daemon. The answer arrives as
     /// [`Update::Reloaded`].
@@ -846,8 +849,12 @@ impl Worker {
             self.mcp_reconnect(request);
             return Ok(());
         }
-        // So does a chat's reload, except an ephemeral chat's, which uses
-        // the worker's connection.
+        // So do a chat's inventory reads and reloads, except an ephemeral
+        // chat's, which use the worker's connection.
+        if let Action::ReadResources(session_id) = action {
+            self.read_resources(session_id).await;
+            return Ok(());
+        }
         if let Action::Reload(session_id) = action {
             self.reload_resources(session_id).await;
             return Ok(());
@@ -1013,6 +1020,7 @@ impl Worker {
             | Action::McpSwitch(_)
             | Action::McpCommand { .. }
             | Action::McpReconnect(_)
+            | Action::ReadResources(_)
             | Action::Reload(_) => {
                 unreachable!("handled before action admission")
             }
