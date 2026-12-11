@@ -69,6 +69,11 @@ name = "claude_session_provider"
 path = "tests/claude_session_provider.rs"
 required-features = ["fake-claude"]
 
+[[test]]
+name = "claude_session_gate"
+path = "tests/claude_session_gate.rs"
+required-features = ["fake-claude"]
+
 [dependencies]
 quip-types.workspace = true
 # Fits images to Codex's limits before the pipe sends them (CP §6.4).
