@@ -1,13 +1,22 @@
 //! Pi's chat flags, accepted for a new chat and after `resume` and
 //! `continue`. A repeated flag's last value wins, as in Pi.
 
-use clap::{ArgAction, Args};
+use clap::{ArgAction, ArgMatches, Args, Command, FromArgMatches};
 use quip_runtime::chat_setup::{ChatSetup, Diagnostic, ModelRequest};
 use quip_types::PiThinkingLevel;
-use std::path::{Path, PathBuf};
+use std::{
+    iter,
+    path::{Path, PathBuf},
+};
 
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatFlags {
+    // Declared first: clap's derive reads the fields in declaration order and
+    // each field takes its values out of the matches, so this reads where
+    // --thinking and --use-theme stand before they take theirs. The order
+    // test fails if it moves.
+    #[command(flatten)]
+    order: DiagnosticOrder,
     /// Provider to search for --model (requires --model)
     #[arg(
         long,
@@ -96,6 +105,7 @@ impl ChatFlags {
     /// add up.
     pub fn then(self, later: Self) -> Self {
         Self {
+            order: DiagnosticOrder(self.order.0.into_iter().chain(later.order.0).collect()),
             provider: later.provider.or(self.provider),
             model: later.model.or(self.model),
             thinking: self.thinking.into_iter().chain(later.thinking).collect(),
@@ -110,24 +120,40 @@ impl ChatFlags {
         }
     }
 
-    /// The chat setup the flags ask for, with Pi's argument diagnostics: an
-    /// unknown thinking level is a warning, and that occurrence is ignored,
-    /// and each `--use-theme` without a theme name is an error.
+    /// The chat setup the flags ask for, with Pi's argument diagnostics in
+    /// command-line order, as Pi reports them while it reads the arguments:
+    /// an unknown thinking level is a warning, and that occurrence is
+    /// ignored, and each `--use-theme` without a theme name is an error.
     pub fn setup(&self) -> (ChatSetup, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
         let mut thinking = None;
-        for level in &self.thinking {
-            match level.parse::<PiThinkingLevel>() {
-                Ok(level) => thinking = Some(level),
-                Err(error) => diagnostics.push(Diagnostic::warning(error.to_string())),
+        let mut levels = self.thinking.iter();
+        let mut names = self.use_theme.iter();
+        // Values the order does not list, which only flags changed after
+        // parsing can have, follow it, each kind in turn.
+        let order = self.order.0.iter().copied().chain(
+            iter::repeat_n(Diagnosed::Thinking, self.thinking.len())
+                .chain(iter::repeat_n(Diagnosed::UseTheme, self.use_theme.len())),
+        );
+        for flag in order {
+            match flag {
+                Diagnosed::Thinking => match levels
+                    .next()
+                    .map(|level| level.parse::<PiThinkingLevel>())
+                {
+                    Some(Ok(level)) => thinking = Some(level),
+                    Some(Err(error)) => diagnostics.push(Diagnostic::warning(error.to_string())),
+                    None => {}
+                },
+                Diagnosed::UseTheme => {
+                    if let Some(Err(error)) =
+                        names.next().map(|name| quip_tui::parse_use_theme(name))
+                    {
+                        diagnostics.push(Diagnostic::error(error));
+                    }
+                }
             }
         }
-        diagnostics.extend(
-            self.use_theme
-                .iter()
-                .filter_map(|name| quip_tui::parse_use_theme(name).err())
-                .map(Diagnostic::error),
-        );
         let setup = ChatSetup {
             models: ModelRequest {
                 provider: self.provider.clone(),
@@ -164,6 +190,58 @@ impl ChatFlags {
                 .find_map(|name| quip_tui::parse_use_theme(name).ok()),
             no_themes: self.no_themes,
         }
+    }
+}
+
+/// Which of `--thinking` and `--use-theme` each of their values came from,
+/// in command-line order, so that their diagnostics print in that order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DiagnosticOrder(Vec<Diagnosed>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Diagnosed {
+    Thinking,
+    UseTheme,
+}
+
+impl FromArgMatches for DiagnosticOrder {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        // clap numbers each value in one command's arguments in order, a
+        // missing --use-theme name included.
+        let mut positions: Vec<(usize, Diagnosed)> = [
+            ("thinking", Diagnosed::Thinking),
+            ("use_theme", Diagnosed::UseTheme),
+        ]
+        .into_iter()
+        .flat_map(|(id, flag)| {
+            matches
+                .indices_of(id)
+                .into_iter()
+                .flatten()
+                .map(move |index| (index, flag))
+        })
+        .collect();
+        positions.sort_by_key(|(index, _)| *index);
+        Ok(Self(positions.into_iter().map(|(_, flag)| flag).collect()))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        let order = Self::from_arg_matches(matches)?;
+        if !order.0.is_empty() {
+            *self = order;
+        }
+        Ok(())
+    }
+}
+
+/// It adds no flags: it reads where [`ChatFlags`]' own flags stand.
+impl Args for DiagnosticOrder {
+    fn augment_args(command: Command) -> Command {
+        command
+    }
+
+    fn augment_args_for_update(command: Command) -> Command {
+        command
     }
 }
 
@@ -310,9 +388,18 @@ mod tests {
         );
     }
 
+    const NO_NAME: &str = "Error: --use-theme requires a theme name";
+
+    fn invalid_level(level: &str) -> String {
+        format!(
+            "Warning: Invalid thinking level \"{level}\". Valid values: off, minimal, low, medium, high, xhigh, max"
+        )
+    }
+
     #[test]
     fn each_use_theme_without_a_theme_name_is_pis_error() {
-        const ERROR: &str = "Error: --use-theme requires a theme name";
+        // Pi also reports `Unknown option: -` for `--use-theme -`, where
+        // clap takes the `-` as the name.
         for argv in [
             &["--use-theme"][..],
             &["--use-theme", ""],
@@ -320,27 +407,73 @@ mod tests {
             &["--use-theme=-x"],
             &["--use-theme", "dark", "--use-theme"],
         ] {
-            assert_eq!(errors(&parse(argv)), [ERROR], "{argv:?}");
+            assert_eq!(errors(&parse(argv)), [NO_NAME], "{argv:?}");
         }
         // A following flag is not the theme name, as in Pi, and still applies.
         let flags = parse(&["--use-theme", "--no-themes"]);
-        assert_eq!(errors(&flags), [ERROR]);
+        assert_eq!(errors(&flags), [NO_NAME]);
         assert!(flags.no_themes);
-        // Each occurrence is reported, after the thinking warnings.
+    }
+
+    #[test]
+    fn flag_diagnostics_keep_command_line_order_as_pi_reports_them() {
+        // Pi's parseArgs gives these, in this order, for the same arguments.
+        assert_eq!(
+            errors(&parse(&["--use-theme", "--thinking", "bogus"])),
+            [NO_NAME.to_owned(), invalid_level("bogus")]
+        );
         assert_eq!(
             errors(&parse(&[
+                "--thinking",
+                "bogus",
+                "--use-theme",
+                "--thinking",
+                "x",
                 "--use-theme",
                 "",
                 "--thinking",
-                "bogus",
-                "--use-theme"
+                "low",
             ])),
             [
-                "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max",
-                ERROR,
-                ERROR,
+                invalid_level("bogus"),
+                NO_NAME.to_owned(),
+                invalid_level("x"),
+                NO_NAME.to_owned(),
             ]
         );
+        // The flags after `resume` follow the top-level ones on the command
+        // line, so their diagnostics follow too.
+        let top = parse(&["--thinking", "a", "--use-theme"]);
+        let later = parse(&["--use-theme", "", "--thinking", "b"]);
+        assert_eq!(
+            errors(&top.clone().then(later.clone())),
+            [
+                invalid_level("a"),
+                NO_NAME.to_owned(),
+                NO_NAME.to_owned(),
+                invalid_level("b"),
+            ]
+        );
+        assert_eq!(
+            errors(&later.then(top)),
+            [
+                NO_NAME.to_owned(),
+                invalid_level("b"),
+                invalid_level("a"),
+                NO_NAME.to_owned(),
+            ]
+        );
+        // Values added after parsing still get their diagnostics.
+        let mut flags = parse(&["--use-theme"]);
+        flags.thinking.push("c".into());
+        flags.use_theme.push("-".into());
+        assert_eq!(
+            errors(&flags),
+            [NO_NAME.to_owned(), invalid_level("c"), NO_NAME.to_owned()]
+        );
+        let (setup, diagnostics) = parse(&["--thinking", "low", "--use-theme", "dark"]).setup();
+        assert!(diagnostics.is_empty());
+        assert_eq!(setup.models.thinking, Some(PiThinkingLevel::Low));
     }
 
     #[test]

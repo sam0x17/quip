@@ -21,10 +21,25 @@ fn a_use_theme_without_a_theme_name_stops_with_pi_text_without_a_daemon() {
             &["--use-theme", "dark", "resume", "--use-theme"],
             NO_NAME.to_owned(),
         ),
-        // A following flag is not the name, and the diagnostics keep Pi's form.
+        // A following flag is not the name, and the diagnostics keep Pi's
+        // form and command-line order, across `resume` too.
         (
             &["--thinking", "bogus", "--use-theme", "--no-themes"],
             format!("{thinking}{NO_NAME}"),
+        ),
+        (
+            &["--use-theme", "--thinking", "bogus"],
+            format!("{NO_NAME}{thinking}"),
+        ),
+        (
+            &[
+                "--use-theme",
+                "resume",
+                "--thinking",
+                "bogus",
+                "--use-theme",
+            ],
+            format!("{NO_NAME}{thinking}{NO_NAME}"),
         ),
     ] {
         let output = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"))
