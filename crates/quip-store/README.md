@@ -154,13 +154,14 @@ flag. On restart, `recover_interrupted` marks outstanding intents unknown.
 
 `RefreshSessionEnvironment` binds a chat to a new environment snapshot.
 `SetSessionCwdOverride` records a directory for execution to use while the
-stored one is missing; the runtime does not use it yet. Both refuse deleted
-chats and stale metadata revisions. With `descendants`, a refresh also rebinds
-the agent chats that still share the previous snapshot. With a new directory
-it moves the agent chats that work in the chat's own directory, and an
-override reaches the same chats. A research or shared agent spawned while its
-parent runs under an override gets the same override. Worktree children keep
-their directory.
+stored one is missing: turns, `!` commands, goals and extension processes run
+in the override, and clients clear it once the stored directory exists again.
+Both refuse deleted chats and stale metadata revisions. With `descendants`, a
+refresh also rebinds the agent chats that still share the previous snapshot.
+With a new directory it moves the agent chats that work in the chat's own
+directory, and an override reaches the same chats. A research or shared agent
+spawned while its parent runs under an override gets the same override.
+Worktree children keep their directory.
 
 The first such change takes the environment-binding schema step, 17, after a
 backup, with any earlier step the journal lacks, so older builds refuse the

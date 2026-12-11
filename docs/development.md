@@ -1366,7 +1366,8 @@ restarted daemon needs a new upload. Without a TTY an import needs `--yes`
 The first foreign import migrates the journal to version 12 (after a backup,
 as other migrations do), through any earlier versions it has not reached;
 journals that never import one keep their current schema, at most 11, unless
-their first agent or background job took them to schema 16, which includes
+their first agent or background job took them to schema 16, or their first
+environment refresh or directory override to schema 17, both of which include
 this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
