@@ -34,6 +34,9 @@ journal format or the library APIs.
   at their next tool call or model request, without a restart, and a table
   Quip cannot read holds turns until it is fixed. A settings import turns a
   `defaultTools` list that leaves out a built-in tool into `tools.default`.
+  Earlier builds refuse a file with a `[tools]` table, even an empty one, so
+  remove it before rolling back; unsetting its last key removes an empty
+  table unless a comment sits on its header.
   [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 - A refused tool call tells the model what was refused, why, and how the user
   can allow it. A call refused before it starts settles without starting.

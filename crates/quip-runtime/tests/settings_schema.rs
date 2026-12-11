@@ -377,6 +377,44 @@ fn the_tools_table_is_an_addition_set_by_leaf_and_checked_before_saving() {
     );
     assert!(!cleared.toml.contains("exclude"));
     assert!(cleared.toml.contains("# End of local settings."));
+
+    // Without a comment, unsetting the last key removes the header too, as
+    // a build before `[tools]` refuses even an empty one, and a later whole
+    // save does not bring it back.
+    let excluded = store
+        .set(&cleared.stamp, "tools.exclude", Some(r#"["bash"]"#))
+        .unwrap();
+    let bare = store
+        .update_document(
+            &excluded.stamp,
+            &excluded
+                .toml
+                .replace("# Tools every chat may use.\n[tools]\n", "[tools]\n"),
+        )
+        .unwrap();
+    assert!(bare.toml.contains("[tools]\nexclude"), "{}", bare.toml);
+    let unset = store.set(&bare.stamp, "tools.exclude", None).unwrap();
+    assert!(!unset.toml.contains("[tools]"), "{}", unset.toml);
+    assert!(unset.toml.contains("# End of local settings."));
+    let mut settings = unset.settings.clone();
+    settings.external_editor = Some("vi".into());
+    let saved = store.update(&unset.stamp, settings).unwrap();
+    assert!(!saved.toml.contains("[tools]"), "{}", saved.toml);
+    // A whole save that leaves an empty, uncommented `[tools]` drops it.
+    let empty = store
+        .update_document(
+            &saved.stamp,
+            &saved.toml.replace(
+                "# End of local settings.",
+                "[tools]\n\n# End of local settings.",
+            ),
+        )
+        .unwrap();
+    assert!(empty.toml.contains("[tools]"));
+    let mut settings = empty.settings.clone();
+    settings.external_editor = Some("nano".into());
+    let saved = store.update(&empty.stamp, settings).unwrap();
+    assert!(!saved.toml.contains("[tools]"), "{}", saved.toml);
 }
 
 #[test]

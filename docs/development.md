@@ -373,7 +373,11 @@ without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
 name the unknown table in the error. Likewise, before rolling back to a build
 without compact transcript rows, remove `[appearance.collapse]`; that build
-also shows thinking by default again. A settings document may be up to 8 MiB.
+also shows thinking by default again. Before rolling back to a build without
+[saved tool selections](#saved-tool-selections), remove `[tools]`, even an
+empty one; unsetting its last key with `quip settings set` removes the
+table unless a comment sits on its header. A settings document may be up to
+8 MiB.
 Builds before the preference tables refuse a document over 256 KiB, and their
 daemon will not start, so shrink the file below that before rolling back to
 one.
