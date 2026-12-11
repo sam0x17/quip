@@ -36,6 +36,7 @@
 //! The records hold digests and labels, and the blobs hold messages; none
 //! of it is logged, and the `Debug` of each type shows counts only.
 
+use super::Audit;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fmt, fmt::Write as _};
@@ -301,6 +302,8 @@ pub struct AuditReport {
     pub requests: usize,
     /// The route's credential labels, for `quip provider show claude`.
     pub credentials: Vec<String>,
+    /// What it read: Claude Code's request records or its debug log.
+    pub source: Audit,
 }
 
 impl AuditReport {
@@ -358,6 +361,7 @@ pub fn audit(records: &Records, expected: &Expectations) -> AuditReport {
             findings,
             requests,
             credentials: records.credentials.clone(),
+            source: Audit::Records,
         };
     };
     if requests > 1 {
@@ -417,6 +421,7 @@ pub fn audit(records: &Records, expected: &Expectations) -> AuditReport {
         findings,
         requests,
         credentials: records.credentials.clone(),
+        source: Audit::Records,
     }
 }
 
@@ -615,6 +620,7 @@ pub fn scan_debug_log(log: &[u8]) -> AuditReport {
         findings,
         requests,
         credentials: Vec::new(),
+        source: Audit::DebugLog,
     }
 }
 

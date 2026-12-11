@@ -97,7 +97,8 @@ pub use context::{
 pub use encode::{EMPTY_STDIN, Encoded, SealDrops, SessionPlan, encode};
 pub use errors::{RATE_LIMIT_FLOOR_MS, SIGNED_OUT};
 pub use gate::{
-    CALIBRATION_FAILED, ClaudeSessionGate, DRIFT_BLOCKED, GateNotice, Prepared, VERSION_BLOCKED,
+    CALIBRATION_FAILED, ClaudeSessionGate, DRIFT_BLOCKED, GateNotice, Prepared, RECORDS_RECHECK,
+    VERSION_BLOCKED,
 };
 pub use process::{
     BUSY_RETRY, EXIT_GRACE, IDLE_LIMIT, KillReason, Launch, LaunchError, Limits, MAX_LINE,

@@ -101,6 +101,7 @@
 //! | `digest_drift` | edits the first user message's text in the request |
 //! | `system_drift` | adds a system block after Quip's prompt |
 //! | `missing_records` | appends no request records |
+//! | `deferred_records` | keeps its request records until it ends by itself, as a buffered writer would, so a kill loses them |
 //!
 //! `FAKE_CLAUDE_GRANDCHILD=1` starts a long `sleep` in its process group
 //! first, as a child Claude Code might leave behind, and
@@ -825,6 +826,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
         requests: 0,
         first_id: String::new(),
         enabled: scenario != "missing_records",
+        deferred: (scenario == "deferred_records").then(Vec::new),
     };
     records.request(&built, 0, false);
     let body = built.body.clone();
@@ -1184,6 +1186,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
             protocol(json!({"event": "stdin_closed", "after_stop": turn.stopped}));
         }
     }
+    records.flush();
     finish(0)
 }
 
@@ -1540,10 +1543,27 @@ struct Records {
     requests: usize,
     first_id: String,
     enabled: bool,
+    /// `deferred_records`: the lines kept until [`Records::flush`].
+    deferred: Option<Vec<Value>>,
 }
 
 impl Records {
-    fn append(&self, lines: &[Value]) {
+    fn append(&mut self, lines: &[Value]) {
+        if let Some(deferred) = &mut self.deferred {
+            deferred.extend(lines.iter().cloned());
+            return;
+        }
+        self.write(lines);
+    }
+
+    /// Writes the deferred lines, as Claude Code ends by itself.
+    fn flush(&mut self) {
+        if let Some(lines) = self.deferred.take() {
+            self.write(&lines);
+        }
+    }
+
+    fn write(&self, lines: &[Value]) {
         let Some(path) = &self.session else { return };
         let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) else {
             return;

@@ -657,7 +657,10 @@ impl ClaudeSessionStream {
         }
     }
 
-    /// Reads Claude Code's records, or its debug log, and audits them.
+    /// Reads Claude Code's records, or its debug log, and audits them. A
+    /// step with nothing to audit gets no report: one that shows no request
+    /// went out, or, without request records, one that Claude Code didn't
+    /// answer and end by itself.
     fn audit(&mut self, exit: &StepExit) {
         let Some(setup) = &self.audit else {
             return;
@@ -669,16 +672,45 @@ impl ClaudeSessionStream {
                     return;
                 };
                 let records = Records::parse(&bytes, setup.written);
-                let report = audit(&records, &setup.expectations);
+                let report = (!records.requests.is_empty() || self.records_due(exit))
+                    .then(|| audit(&records, &setup.expectations));
                 self.report.records = Some(records);
                 report
             }
-            Audit::DebugLog => match std::fs::read(exit.step.debug_file()) {
-                Ok(log) => scan_debug_log(&log),
+            Audit::DebugLog if self.requested() => match std::fs::read(exit.step.debug_file()) {
+                Ok(log) => Some(scan_debug_log(&log)),
                 Err(_) => return,
             },
+            Audit::DebugLog => None,
         };
-        self.report.audit = Some(report);
+        self.report.audit = report;
+    }
+
+    /// Whether the step shows that a request went out: a response, an API
+    /// error with its status, or Claude Code's own retry. A startup
+    /// failure, Claude Code's own limits before the request, a turn it
+    /// couldn't set up and a login without a credential show none.
+    fn requested(&self) -> bool {
+        self.started()
+            || !self.assistant.is_empty()
+            || self
+                .api_error
+                .as_ref()
+                .is_some_and(|frame| frame.status.is_some())
+            || self
+                .outcome
+                .as_ref()
+                .is_some_and(|result| result.status.is_some())
+            || self.report.drift.contains(&Drift::ApiRetry)
+    }
+
+    /// Whether Claude Code should have left its request records (CT
+    /// §12.1): it answered with a response and exited by itself. A request
+    /// that failed may leave none, and a kill, such as a hard stop's at
+    /// `message_stop`, may cut off records still being written, so missing
+    /// records count as Claude Code no longer writing them only here.
+    fn records_due(&self, exit: &StepExit) -> bool {
+        (self.started() || !self.assistant.is_empty()) && exit.killed.is_none()
     }
 
     /// Hands the audit and the drift to the gate, once: `Some` fails the

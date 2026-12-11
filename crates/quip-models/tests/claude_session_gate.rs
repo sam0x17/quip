@@ -30,7 +30,7 @@ use quip_models::{
 };
 use quip_types::{ReasoningSeal, SealFamily, SealKind};
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 use support::fake_providers::{FakeAnthropic, anthropic};
 
 const MODEL: &str = "claude-opus-5-5";
@@ -573,6 +573,78 @@ async fn missing_records_fall_back_to_the_debug_log() {
         "{args}"
     );
     assert_eq!(step.report.audit.as_ref().unwrap().requests, 1);
+}
+
+/// The debug-log fallback lasts until the recheck: then a step reads its
+/// records again, and one that has them ends the fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_records_are_read_again_after_the_fallback() {
+    let rig = Rig::new().await;
+    let _ = rig.gate.clone().with_records_recheck(Duration::ZERO);
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    assert!(run(&rig.provider("missing_records")).await.result.is_ok());
+    for _ in 0..2 {
+        rig.fake.push(anthropic::text(MODEL, "Nine."));
+        let step = run(&rig.provider("text")).await;
+        assert!(step.result.is_ok(), "{:?}", step.result);
+        let audit = step.report.audit.unwrap();
+        assert_eq!(audit.source, Audit::Records);
+        assert_eq!(audit.findings, []);
+    }
+    assert!(rig.runs().iter().all(|run| {
+        !run["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--debug-file"))
+    }));
+}
+
+/// A step with nothing to audit leaves the binary on its records (CT
+/// §12.4): no request went out for a startup failure, Claude Code's
+/// blocking limit or a turn it couldn't set up, and a hard stop's kill may
+/// cut off records still being written. A changed system prompt after
+/// them still blocks at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_with_nothing_to_audit_keeps_the_records_audit() {
+    let rig = Rig::new().await;
+    for scenario in ["blocking_limit", "startup_failure", "turn_setup_failed"] {
+        let step = run(&rig.provider(scenario)).await;
+        assert!(step.result.is_err(), "{scenario}");
+        assert!(step.report.records.is_some(), "{scenario}");
+        assert_eq!(step.report.audit, None, "{scenario}: nothing to audit");
+    }
+    rig.fake
+        .push(anthropic::stopped(MODEL, "Partial answer", "max_tokens"));
+    let step = run(&rig.provider("deferred_records")).await;
+    assert_eq!(step.result.as_ref().unwrap_err().kind, ErrorKind::Truncated);
+    assert!(step.report.hard_stop);
+    assert!(
+        step.report.records.as_ref().unwrap().requests.is_empty(),
+        "the kill cut them off"
+    );
+    assert_eq!(step.report.audit, None);
+    assert!(
+        !rig.gate
+            .take_notices()
+            .iter()
+            .any(|notice| matches!(notice, GateNotice::RecordsMissing { .. }))
+    );
+
+    // Kept until Claude Code ends by itself, they are audited.
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let step = run(&rig.provider("deferred_records")).await;
+    assert!(step.result.is_ok(), "{:?}", step.result);
+    assert_eq!(step.report.audit.unwrap().findings, []);
+
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let step = run(&rig.provider("system_drift")).await;
+    refused(&step, DRIFT_BLOCKED);
+    assert!(rig.runs().iter().all(|run| {
+        !run["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--debug-file"))
+    }));
 }
 
 /// Claude Code's own failures (CT §11.1), row by row.

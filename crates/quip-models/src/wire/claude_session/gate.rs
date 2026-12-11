@@ -21,14 +21,18 @@
 //! (CT §12.4): a changed system prompt, tools or model blocks the binary at
 //! once; a changed conversation recalibrates the model and retries the
 //! step once, then blocks with "Claude Code changed the conversation it
-//! sent"; missing records switch the binary to the debug-log audit until
-//! it calibrates again; a hidden resend and the stream's drift give one
-//! notice per binary and kind. A block is kept in the record, so it holds
+//! sent"; a step that Claude Code answered and ended by itself without
+//! request records switches the binary to the debug-log audit for
+//! [`RECORDS_RECHECK`], after which a step reads its records again, and
+//! the first one that has them, or a calibration, ends the fallback; a
+//! step with nothing to audit (no request went out, or a kill may have cut
+//! the records off) leaves the binary as it was; a hidden resend and the
+//! stream's drift give one notice per binary and kind. A block is kept in the record, so it holds
 //! until Claude Code is updated. Blocks are `ErrorKind::Refused`, never
 //! retried, and never fall back to another transport.
 
 use super::{
-    ClaudeSessionHost, ClaudeSessionSettings, Drift,
+    Audit, ClaudeSessionHost, ClaudeSessionSettings, Drift,
     audit::{AuditReport, Finding, Verdict},
     calibrate::{
         BinaryIdentity, CalibrationRecord, CalibrationStore, CalibrationTarget, calibrate, tested,
@@ -42,7 +46,11 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 /// The code of a binary blocked by calibration.
@@ -54,6 +62,10 @@ pub const VERSION_BLOCKED: &str = "claude.session_version";
 /// The code of a binary blocked by a step's audit.
 pub const DRIFT_BLOCKED: &str = "claude.session_drift";
 
+/// How long a binary that left no request records stays on the debug-log
+/// audit before a step reads its records again (CT §12.4).
+pub const RECORDS_RECHECK: Duration = Duration::from_secs(600);
+
 /// Something the gate tells the user once per binary (CT §12.3, §12.4).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GateNotice {
@@ -62,8 +74,8 @@ pub enum GateNotice {
     /// Claude Code did something the transport doesn't expect; the step's
     /// own outcome stood.
     Drift { version: String, kind: String },
-    /// No request records: the debug-log audit stands in until Claude Code
-    /// calibrates again.
+    /// No request records: the debug-log audit stands in until a step
+    /// finds them again.
     RecordsMissing { version: String },
     /// The route's requests went out with another credential kind.
     CredentialLabel { label: String },
@@ -82,7 +94,7 @@ impl fmt::Display for GateNotice {
             ),
             Self::RecordsMissing { version } => write!(
                 f,
-                "Claude Code {version} didn't record its requests; Quip checks its debug log instead until it checks Claude Code again"
+                "Claude Code {version} didn't record its requests; Quip checks its debug log instead until they come back"
             ),
             Self::CredentialLabel { label } => write!(
                 f,
@@ -115,7 +127,9 @@ struct Binary {
     /// Models already recalibrated for a changed conversation: the next
     /// change blocks.
     retried: HashSet<String>,
-    debug_log: bool,
+    /// When a step last left no request records: steps until
+    /// [`RECORDS_RECHECK`] after it use the debug-log audit.
+    debug_log: Option<Instant>,
 }
 
 /// A binary's state, and the mutex its calibrations queue on.
@@ -140,6 +154,8 @@ struct Inner {
     notices: Mutex<Vec<GateNotice>>,
     /// `(identity, notice)` pairs already handed out.
     told: Mutex<HashSet<(String, GateNotice)>>,
+    /// [`RECORDS_RECHECK`], in milliseconds.
+    recheck_ms: AtomicU64,
 }
 
 impl fmt::Debug for ClaudeSessionGate {
@@ -173,8 +189,22 @@ impl ClaudeSessionGate {
                 binaries: Mutex::new(HashMap::new()),
                 notices: Mutex::new(Vec::new()),
                 told: Mutex::new(HashSet::new()),
+                recheck_ms: AtomicU64::new(millis(RECORDS_RECHECK)),
             }),
         }
+    }
+
+    /// Steps read a binary's records again `after` it last left none,
+    /// instead of [`RECORDS_RECHECK`]. Clones share it.
+    pub fn with_records_recheck(self, after: Duration) -> Self {
+        self.inner
+            .recheck_ms
+            .store(millis(after), Ordering::Relaxed);
+        self
+    }
+
+    fn recheck(&self) -> Duration {
+        Duration::from_millis(self.inner.recheck_ms.load(Ordering::Relaxed))
     }
 
     pub fn store(&self) -> &CalibrationStore {
@@ -295,7 +325,9 @@ impl ClaudeSessionGate {
             sdk_line: record.sdk_line.clone(),
             thinking_type: calibrated.thinking_type.clone(),
             context_management: calibrated.context_management.clone(),
-            debug_log: binary.debug_log,
+            debug_log: binary
+                .debug_log
+                .is_some_and(|since| since.elapsed() < self.recheck()),
         })
     }
 
@@ -370,7 +402,7 @@ impl ClaudeSessionGate {
         }
         record.models.insert(model.clone(), calibration.model);
         binary.recalibrate.remove(&model);
-        binary.debug_log = false;
+        binary.debug_log = None;
         // A record that can't be kept still holds for this daemon.
         let _ = self.inner.store.save(&record);
         binary.record = Some(record);
@@ -422,13 +454,16 @@ impl ClaudeSessionGate {
         }
         let shared = self.binary(identity);
         let mut binary = lock(&shared.state);
+        if audit.source == Audit::Records && !audit.findings.contains(&Finding::MissingRecords) {
+            binary.debug_log = None;
+        }
         match audit.verdict() {
             Verdict::Clean | Verdict::Notice => {
                 binary.retried.remove(model);
                 None
             }
             Verdict::DebugLog => {
-                binary.debug_log = true;
+                binary.debug_log = Some(Instant::now());
                 self.notice(identity, GateNotice::RecordsMissing { version });
                 None
             }
@@ -465,6 +500,10 @@ impl ClaudeSessionGate {
         }
         refused(DRIFT_BLOCKED, message)
     }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The first failure's name, or "unknown".
