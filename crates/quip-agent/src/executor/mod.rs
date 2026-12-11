@@ -16,6 +16,7 @@ mod refusal;
 mod retry;
 mod skills;
 mod tools;
+mod waits;
 
 pub use browser::{
     ExternalToolFuture, ExternalToolFuture as BrowserFuture, ExternalTools,
@@ -692,7 +693,11 @@ impl Executor {
                         return self.pause(lease, "turn cancelled while waiting for the engine").await;
                     }
                     _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
-                    route = router.route(run.session_id, Some(run.id), self.private) => {
+                    route = waits::named(
+                        progress,
+                        TurnWait::Engine,
+                        router.route(run.session_id, Some(run.id), self.private),
+                    ) => {
                         match route? {
                             Routing::Ready(route) => Some(route),
                             Routing::Blocked(reason) => return self.block(lease, reason).await,
@@ -744,7 +749,7 @@ impl Executor {
                 _ = wait_for_engine_revoke(revoked) => {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
-                permit = admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
+                permit = waits::queued(progress, admission) => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
             let mut permit = (slot, inference_lease);
             // Settings that broke while the request waited send it back to
@@ -770,7 +775,7 @@ impl Executor {
                     _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     _ = wait_for_engine_revoke(revoked) =>
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
-                    result = gate.check_dispatch() => result,
+                    result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
                 };
                 if let Err(reason) = dispatch {
                     return self.block(lease, reason).await;

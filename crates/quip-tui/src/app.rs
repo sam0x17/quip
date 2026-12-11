@@ -5895,6 +5895,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: Some("invalid TOML at line 3".into()),
+            wait: None,
         });
         redraw(&mut app, &mut terminal);
         assert!(
@@ -5941,6 +5942,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -6120,6 +6122,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         }));
         assert!(app.preview.is_none());
     }
@@ -6244,6 +6247,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         };
         let count = |app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str| {
             redraw(app, terminal);

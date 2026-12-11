@@ -218,6 +218,7 @@ impl Chat {
             text_offset: preview.text_offset,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         };
         records(self.translator.preview(&preview, self.seq))
     }

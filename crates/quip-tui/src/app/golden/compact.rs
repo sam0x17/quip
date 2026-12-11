@@ -553,6 +553,7 @@ pub(super) fn run_count(app: &mut App) {
         text_offset: 0,
         thinking_offset: 0,
         settings_keys: None,
+        wait: None,
     }));
 }
 
@@ -686,6 +687,7 @@ fn queued(reads: usize) -> App {
         text_offset: 0,
         thinking_offset: 0,
         settings_keys: None,
+        wait: None,
     }));
     app
 }
