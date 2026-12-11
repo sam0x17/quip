@@ -72,6 +72,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("agents", "next_use"),
         ("agents.permissions", "immediate"),
         ("lightpanda", "immediate"),
+        ("default_project_trust", "immediate"),
         ("pirate_face_fallback", "next_use"),
         ("appearance", "client"),
         ("ui", "unused"),

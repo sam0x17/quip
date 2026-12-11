@@ -56,6 +56,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("lightpanda", ApplyClass::Immediate),
     // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
+    // A project-trust read takes it from the file each time.
+    ("default_project_trust", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
@@ -65,8 +67,6 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("prompt_paths", ApplyClass::NextUse),
     // Every model download reads it when it starts.
     ("pirate_face_fallback", ApplyClass::NextUse),
-    // A project-trust read takes it from the file each time.
-    ("default_project_trust", ApplyClass::NextUse),
     ("system_prompt", ApplyClass::NextTurn),
     ("skills", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
@@ -469,12 +469,12 @@ command = "/bin/true"
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
         ("lightpanda", ApplyClass::Immediate),
+        ("default_project_trust", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
         ("prompt_paths", ApplyClass::NextUse),
         ("pirate_face_fallback", ApplyClass::NextUse),
-        ("default_project_trust", ApplyClass::NextUse),
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
         ("execution", ApplyClass::DaemonStart),
