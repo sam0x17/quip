@@ -311,11 +311,12 @@ async fn apply_trust(client: &mut Client, session_id: SessionId, trusted: bool) 
 }
 
 /// Whether the chat's own decision, trusted when `trusted`, can change what
-/// starts in the chat `view` shows. A persistent chat keeps its decision
-/// until the chat is deleted, and a `--no-approve` one is never evicted, so
-/// saving one that decides nothing, once per run of a command in a loop,
-/// would fill the store. Unless it replaces the chat's decision of the other
-/// kind, it is not saved when:
+/// starts in the chat `view` shows. A persistent chat keeps a trusted
+/// decision until the chat is deleted, and the store holds at most 512
+/// chat decisions, so saving one that decides
+/// nothing, once per run of a command in a loop, would fill the store or
+/// push out the untrusted decisions that do decide something. Unless it
+/// replaces the chat's decision of the other kind, it is not saved when:
 ///
 /// - the folder defines no valid resource and `default_project_trust` is
 ///   not `always`, so nothing starts with or without it; or

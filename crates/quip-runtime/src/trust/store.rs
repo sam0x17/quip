@@ -39,7 +39,8 @@ pub const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_EXPLICIT_RECORDS: usize = 2048;
 /// Most records that follow a trusted parent folder.
 pub const MAX_DERIVED_RECORDS: usize = 2048;
-/// Most chat grants.
+/// Most chat grants. Past it, the oldest grants that admit nothing are
+/// evicted; trusted grants never are.
 pub const MAX_GRANTS: usize = 512;
 /// Largest approved entry, as compact JSON.
 pub const MAX_ENTRY_BYTES: usize = 640;
@@ -154,7 +155,8 @@ pub struct Grant {
     /// grant, which is never written, the revision it was made at.
     pub revision: u64,
     pub decided_at_ms: u64,
-    /// When it was last set. Eviction removes the least recently used first.
+    /// When it was last set. Eviction removes the oldest untrusted grants
+    /// first.
     pub last_used_ms: u64,
     /// The resources a trusted grant approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -414,9 +416,9 @@ impl TrustStore {
     /// the next revision, unless nothing changed. Grants of chats that
     /// `chats` reports missing, or whose folder changed, are removed in the
     /// same write. Before the write would pass a limit it evicts, in order,
-    /// trusted grants of archived chats, trusted grants of live chats and
-    /// derived records, never what `change` wrote; when that is not enough
-    /// the write is refused.
+    /// the untrusted grants whose removal admits nothing ([`grant_victims`])
+    /// and derived records, each oldest first, never what `change` wrote;
+    /// when that is not enough the write is refused.
     pub fn update<T>(
         &self,
         chats: &dyn Fn(SessionId) -> ChatPresence,
@@ -458,7 +460,7 @@ impl TrustStore {
             return Ok(value);
         }
         file.revision = revision;
-        let bytes = fit(&mut file, &presence, &kept, MAX_STORE_BYTES)?;
+        let bytes = fit(&mut file, &kept, MAX_STORE_BYTES)?;
         // A file the readers would refuse is never written.
         validate(&file).map_err(TrustError::Unsavable)?;
         directory.write(FILE, &bytes, || Ok(())).map_err(io_error)?;
@@ -727,6 +729,26 @@ impl StoreFile {
             .filter_map(|ancestor| self.records.get(ancestor.to_str()?))
             .any(|record| record.is_explicit() && !record.trusted)
     }
+
+    /// Whether `grant`, an untrusted grant, keeps off in its chat what a
+    /// trusted decision saved for its own folder approves: that decision
+    /// applies and was made before the grant, which therefore governs (the
+    /// resolution's `supersedes`). A baseline carries the decision of the
+    /// folder it follows.
+    fn holds_off_trusted_folder(&self, grant: &Grant) -> bool {
+        let Some(record) = self.records.get(&grant.root) else {
+            return false;
+        };
+        if !record.trusted || !self.applies(&grant.root, record) {
+            return false;
+        }
+        let decided = if record.is_baseline() {
+            self.decision_revision(&grant.root, record)
+        } else {
+            record.revision
+        };
+        decided <= grant.revision
+    }
 }
 
 /// Removes grants that `stale` finds, except those this write set.
@@ -757,7 +779,6 @@ fn stale(grant: &Grant, presence: &ChatPresence) -> bool {
 /// returns its bytes.
 fn fit(
     file: &mut StoreFile,
-    presence: &BTreeMap<SessionId, ChatPresence>,
     kept: &BTreeSet<Key>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, TrustError> {
@@ -772,7 +793,7 @@ fn fit(
         file.records.remove(&victim);
     }
     while file.sessions.len() > MAX_GRANTS {
-        let victim = grant_victims(file, presence, kept)
+        let victim = grant_victims(file, kept)
             .next()
             .ok_or(TrustError::StoreFull)?;
         file.sessions.remove(&victim);
@@ -784,7 +805,7 @@ fn fit(
         }
         // Free at least the excess, item by item, then measure again.
         let mut excess = bytes.len() - max_bytes;
-        let grants: Vec<SessionId> = grant_victims(file, presence, kept).collect();
+        let grants: Vec<SessionId> = grant_victims(file, kept).collect();
         let records: Vec<String> = derived_victims(file, kept).collect();
         let mut freed_any = false;
         for victim in grants
@@ -832,29 +853,24 @@ fn derived_victims<'a>(
     victims.into_iter().map(|(_, path)| path.clone())
 }
 
-/// Grants that may be evicted, in order: trusted grants of archived chats,
-/// then trusted grants of live chats, each least recently used first. An
-/// untrusted grant is never evicted, archived or not: the record or folder
-/// decision under it could admit what it disables, and unarchiving the chat
-/// would start those resources.
+/// Grants that may be evicted, oldest first: untrusted grants ("Do not
+/// trust (this session only)" and `--no-approve`), which admit nothing, so
+/// losing one returns its chat to the decision below it, which starts
+/// nothing the grant kept off. The exception is a grant made after a trusted
+/// decision saved for its own folder, which it keeps off in that chat:
+/// removing it would start what that decision approved, so it stays. A
+/// trusted grant is never evicted, since its chat would lose resources it
+/// runs.
 fn grant_victims<'a>(
     file: &'a StoreFile,
-    presence: &'a BTreeMap<SessionId, ChatPresence>,
     kept: &'a BTreeSet<Key>,
 ) -> impl Iterator<Item = SessionId> + use<'a> {
-    let mut victims: Vec<(u8, u64, u64, SessionId)> = file
+    let mut victims: Vec<(u64, u64, SessionId)> = file
         .sessions
         .iter()
         .filter(|(id, _)| !kept.contains(&Key::Grant(**id)))
-        .filter(|(_, grant)| grant.trusted)
-        .map(|(id, grant)| {
-            let archived = matches!(
-                presence.get(id),
-                Some(ChatPresence::Present { archived: true, .. })
-            );
-            let class = if archived { 0 } else { 1 };
-            (class, grant.last_used_ms, grant.revision, *id)
-        })
+        .filter(|(_, grant)| !grant.trusted && !file.holds_off_trusted_folder(grant))
+        .map(|(id, grant)| (grant.last_used_ms, grant.revision, *id))
         .collect();
     victims.sort();
     victims.into_iter().map(|(.., id)| id)

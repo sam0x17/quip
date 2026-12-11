@@ -2227,15 +2227,17 @@ imported. The `trust` directory, which only its owner can open, also holds the
 file under the lock and replaces it whole. The store holds at most 2048 folder
 decisions that users saved, 2048 that follow a parent folder and 512 chat
 decisions, each approving at most 64 resources, in at most 8 MiB. A write that
-would pass a limit first removes trusted chat decisions, those of archived
-chats before the others and the least recently used first, and then folder
-decisions that follow a parent, the oldest first; each removal leaves a chat
-with its folder's decision or a question. Decisions that users saved for
-folders, and untrusted chat decisions, are never removed, since removing an
-untrusted chat decision could let a trusted folder decision start what it
-kept off. When they alone fill the store, a save is refused with
-`trust store is full; remove decisions with quip trust revoke (see quip trust
-list)`. A chat decision lasts until it is revoked or removed or its chat is
+would pass a limit first removes untrusted chat decisions, from Do not trust
+(this session only) and `--no-approve`, the oldest first, and then folder
+decisions that follow a parent, the oldest first. An untrusted chat decision
+starts nothing, so removing one leaves its chat with the decision below it,
+usually none: the terminal asks about the folder again, and nothing starts
+meanwhile unless `default_project_trust` is `"always"`. One made after a
+trusted decision saved for its own folder stays, since removing it would
+start what that decision approved in its chat. Trusted chat decisions and
+decisions that users saved for folders are never removed. When they alone
+fill the store, a save is refused with `trust store is full; remove decisions
+with quip trust revoke (see quip trust list)`. A chat decision lasts until it is revoked or removed or its chat is
 deleted, and archiving the chat keeps it. One made for a folder the chat no
 longer runs in, after its environment moved it, is ignored. The daemon drops
 the decisions of deleted chats and of chats whose folder changed when it
@@ -2337,8 +2339,9 @@ this only keeps a model from deciding by accident.
 the process opens with `quip`, `resume`, `continue`, `--session` or `--print`,
 as "this session only" does: `--approve` approves the folder's current
 resources for that chat alone, and `--no-approve` starts none of them there.
-Neither saves a decision for the folder. A chat keeps its own decision until
-the chat is deleted, so none is saved where it would change nothing: in a
+Neither saves a decision for the folder. A trusted chat decision lasts until
+the chat is deleted, and the store holds at most 512 chat decisions, so none
+is saved where it would change nothing: in a
 folder without valid resources while `default_project_trust` is not
 `always`, or, for `--no-approve`, in a folder that a saved decision or the
 chat's own already keeps untrusted. The later of the two wins, also
