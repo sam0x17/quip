@@ -2424,9 +2424,12 @@ Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
 result over the 64 MiB record limit fails `too_large` with a paging hint. The
 control connection holds an ephemeral chat for the process and sends `Status`
 whenever it has been idle for 30 s, whatever stdout is doing. Other
-connections bind to the chat by replaying its creation request; a chat the
-daemon made again that way, as after the control connection was lost, is
-behind what the process saw, so chat reads then fail `session_unavailable`.
+connections bind to the chat by replaying its creation request, which the
+daemon answers from the chat's stored receipt. A chat the daemon made again
+that way, as after the control connection was lost, has the replay's creation
+time, so chat reads then fail `session_unavailable`; so do they after a replay
+refused as a conflict, while one refused as `busy`, as while the daemon
+prepares a shutdown it may still refuse, fails only that read.
 One task writes stdout from bounded queues: responses wait within 128 MiB, so
 a host that stops reading in time stops the reading of stdin. The daemon's
 `ServeOptions::client_idle_limit` shortens its 60 s idle limit for tests of

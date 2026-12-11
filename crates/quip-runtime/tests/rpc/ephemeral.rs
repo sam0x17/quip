@@ -4,8 +4,7 @@ use quip_runtime::chat_setup::ModelChoice;
 /// The daemon's idle limit for these tests, instead of 60 seconds.
 const IDLE: Duration = Duration::from_secs(2);
 
-/// A thinking flag, so the chat's journal grows past its creation and a chat
-/// created again by a replay is behind the process's cursor.
+/// A thinking flag, which a chat created again by a replay would not have.
 fn setup() -> PreparedSetup {
     PreparedSetup {
         models: ModelChoice {
@@ -65,8 +64,8 @@ async fn the_keepalive_holds_an_ephemeral_chat_while_the_host_stops_reading() {
 
     // The general connections idled out; new ones bind by replay to the same
     // chat, which the control connection held. Had the daemon let it go, the
-    // replay would make it again without the thinking flag, and the process
-    // would report it unavailable, as in the next test.
+    // replay would make it again, and the process would report it
+    // unavailable, as in the next test.
     let state = host.call(json!({"id": "after", "type": "get_state"})).await;
     assert_eq!(data(&state)["sessionId"], id.to_string());
     assert_eq!(data(&state)["thinkingLevel"], "high");
@@ -83,10 +82,16 @@ async fn without_a_keepalive_the_chat_ends_and_chat_reads_report_it_unavailable(
     let fixture = Fixture::new();
     let (daemon, client) = fixture.start(&endpoint, Some(IDLE)).await;
     drop(client);
-    // A keepalive slower than the daemon's idle limit loses the anchor.
+    // A keepalive slower than the daemon's idle limit loses the anchor. The
+    // name goes into the creation, so the chat's journal holds only that, as
+    // a chat created again by a replay does.
+    let setup = PreparedSetup {
+        name: Some("rpc ephemeral".into()),
+        ..PreparedSetup::default()
+    };
     let options = fixture.options(
         RpcSelection::New { ephemeral: true },
-        setup(),
+        setup,
         tuning(Duration::from_secs(60)),
     );
     let (mut host, ready) = fixture.rpc(options, 1024 * 1024).await;
@@ -95,8 +100,8 @@ async fn without_a_keepalive_the_chat_ends_and_chat_reads_report_it_unavailable(
     assert_eq!(data(&state)["sessionId"], id.to_string());
 
     // Every connection idles out, so the daemon lets the chat go. Replaying
-    // its creation makes it again with a shorter journal, which the process
-    // recognises and lets go.
+    // its creation makes it again, with as long a journal but a later
+    // creation time, which the process recognises and lets go.
     sleep(IDLE + Duration::from_millis(1500)).await;
     let state = host.call(json!({"id": "after", "type": "get_state"})).await;
     failure(&state, "session_unavailable");

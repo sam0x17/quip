@@ -356,7 +356,8 @@ async fn start(
             let CommandResult::Session(session) = outcome.result else {
                 return Err(unexpected("chat creation").into());
             };
-            (session, ephemeral.then_some(open))
+            let created = session.clone();
+            (session, ephemeral.then_some((open, created)))
         }
         RpcSelection::Existing(session_id) => {
             let (session, ephemeral) = turn::bind_session(control, session_id)
@@ -400,7 +401,7 @@ async fn start(
     };
     let cursor = session_head(control, session_id).await?;
     let binding = match open {
-        Some(open) => Binding::ephemeral(session_id, open, daemon_pid, cursor),
+        Some((open, created)) => Binding::ephemeral(&created, open, daemon_pid, cursor),
         None => Binding::saved(session_id, daemon_pid, cursor),
     };
     Ok(Started {

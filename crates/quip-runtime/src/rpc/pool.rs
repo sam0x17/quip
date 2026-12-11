@@ -15,17 +15,19 @@
 //! unanswered, which is reported as `busy`. A connection to an ephemeral chat
 //! binds by replaying the exact `OpenEphemeral` that created it, which the
 //! daemon answers from the chat's stored receipt, after checking that the
-//! daemon is the one that holds the chat. A chat whose journal head is behind
-//! what the process already saw was created again, as after the anchor was
-//! lost, so the binding is lost and chat commands fail with
-//! `session_unavailable`; so is a replay the daemon refuses as a conflict. A
-//! refusal that may pass, such as `busy` while the daemon prepares a
-//! shutdown, fails only the read that opened the connection.
+//! daemon is the one that holds the chat. A replay answered with another
+//! creation time, or with a journal head behind what the process already
+//! saw, created the chat again, as after the anchor was lost, so the binding
+//! is lost and chat commands fail with `session_unavailable`; so is a replay
+//! the daemon refuses as a conflict. A refusal that may pass, such as `busy`
+//! while the daemon prepares a shutdown, fails only the read that opened the
+//! connection.
 
 use super::{RpcTuning, daemon_error, incompatible, session_unavailable};
 use crate::{Client, RuntimeError, RuntimePaths};
 use quip_types::{
-    ClientAction, CommandResult, ErrorCode, EventSequence, ServerResult, SessionId,
+    ClientAction, CommandResult, ErrorCode, EventSequence, ServerResult, Session, SessionId,
+    TimestampMs,
     rpc::{RPC_GENERAL_CONNECTIONS, RpcError, RpcErrorCode},
 };
 use std::{
@@ -74,13 +76,22 @@ fn seconds(duration: Duration) -> String {
     }
 }
 
+/// How more connections bind to an ephemeral chat.
+struct Replay {
+    /// The `OpenEphemeral` that created the chat. It holds the creating
+    /// environment, so it is never logged.
+    open: ClientAction,
+    /// When the chat was created. The daemon answers a replay from the
+    /// chat's stored receipt, which has this time; a chat the replay creates
+    /// again has the time of the replay.
+    created_at: TimestampMs,
+}
+
 /// The chat a pool's connections reach.
 pub(crate) struct Binding {
     pub session_id: SessionId,
-    /// The `OpenEphemeral` that created an ephemeral chat, replayed to bind
-    /// more connections. It holds the creating environment, so it is never
-    /// logged. `None` for a saved chat, which requests name explicitly.
-    open: Option<ClientAction>,
+    /// `None` for a saved chat, which requests name explicitly.
+    replay: Option<Replay>,
     /// The daemon that holds an ephemeral chat. Another daemon would create
     /// a fresh chat on replay.
     pub daemon_pid: u32,
@@ -93,25 +104,30 @@ impl Binding {
         Self::new(session_id, None, daemon_pid, cursor)
     }
 
+    /// An ephemeral chat, `created` by `open`.
     pub fn ephemeral(
-        session_id: SessionId,
+        created: &Session,
         open: ClientAction,
         daemon_pid: u32,
         cursor: EventSequence,
     ) -> Self {
         debug_assert!(matches!(open, ClientAction::OpenEphemeral { .. }));
-        Self::new(session_id, Some(open), daemon_pid, cursor)
+        let replay = Replay {
+            open,
+            created_at: created.created_at,
+        };
+        Self::new(created.id, Some(replay), daemon_pid, cursor)
     }
 
     fn new(
         session_id: SessionId,
-        open: Option<ClientAction>,
+        replay: Option<Replay>,
         daemon_pid: u32,
         cursor: EventSequence,
     ) -> Self {
         Self {
             session_id,
-            open,
+            replay,
             daemon_pid,
             cursor: AtomicU64::new(cursor),
             lost: AtomicBool::new(false),
@@ -119,7 +135,7 @@ impl Binding {
     }
 
     pub fn ephemeral_chat(&self) -> bool {
-        self.open.is_some()
+        self.replay.is_some()
     }
 
     /// The chat's journal head the process has seen.
@@ -309,7 +325,7 @@ impl Pool {
     async fn bind(&self, client: &mut Client, pid: u32) -> Result<(), RpcError> {
         // A lost binding leaves later connections unbound, for control
         // commands that name no chat.
-        let Some(open) = &self.binding.open else {
+        let Some(replay) = &self.binding.replay else {
             return Ok(());
         };
         if self.binding.check().is_err() {
@@ -319,12 +335,17 @@ impl Pool {
             return Err(self.binding.lose());
         }
         let session_id = self.binding.session_id;
-        match client.request(open.clone()).await {
-            Ok(ServerResult::Command(outcome)) if matches!(&outcome.result, CommandResult::Session(session) if session.id == session_id) =>
-                {}
-            // An answer for another chat, or a refusal of the replay itself,
-            // as when another chat took the ID, means the replay can never
-            // bind.
+        match client.request(replay.open.clone()).await {
+            Ok(ServerResult::Command(outcome))
+                if matches!(
+                    &outcome.result,
+                    CommandResult::Session(session)
+                        if session.id == session_id && session.created_at == replay.created_at
+                ) => {}
+            // A chat created again, an answer for another chat, or a refusal
+            // of the replay itself, as when another chat took the ID, means
+            // the replay can never bind. Dropping this connection releases a
+            // chat it created.
             Ok(_) => return Err(self.binding.lose()),
             Err(RuntimeError::Remote(error))
                 if matches!(error.code, ErrorCode::Conflict | ErrorCode::InvalidRequest) =>
@@ -420,7 +441,7 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::test_daemon::{Fixture, fixture};
+    use crate::rpc::test_daemon::{Fixture, fixture, session};
     use quip_types::{BranchId, Command, CommandRequest, InlineEnvironment};
 
     fn tuning() -> RpcTuning {
@@ -570,7 +591,7 @@ mod tests {
         let pool = Pool::new(
             fixture.paths.clone(),
             tuning(),
-            Binding::ephemeral(id, open_ephemeral(id), pid, 5),
+            Binding::ephemeral(&session(id, 0), open_ephemeral(id), pid, 5),
             control,
         );
         drop(pool.general().await.unwrap());
@@ -598,7 +619,7 @@ mod tests {
         let pool = Pool::new(
             fixture.paths.clone(),
             tuning(),
-            Binding::ephemeral(id, open_ephemeral(id), 77, 0),
+            Binding::ephemeral(&session(id, 0), open_ephemeral(id), 77, 0),
             control,
         );
         assert_eq!(
@@ -617,7 +638,7 @@ mod tests {
         let pool = Pool::new(
             fixture.paths.clone(),
             tuning(),
-            Binding::ephemeral(id, open_ephemeral(id), pid, 0),
+            Binding::ephemeral(&session(id, 0), open_ephemeral(id), pid, 0),
             control,
         );
         // As while a shutdown the daemon then refuses is being prepared.
@@ -637,6 +658,32 @@ mod tests {
         let lost = pool.general().await.err().unwrap();
         assert_eq!(lost.code, RpcErrorCode::SessionUnavailable);
         drop(held);
+        assert_eq!(
+            pool.general().await.err().unwrap().code,
+            RpcErrorCode::SessionUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_created_again_by_a_replay_is_told_by_its_creation_time() {
+        let fixture = fixture();
+        fixture.daemon.created_at.store(1_000, Ordering::SeqCst);
+        let id = SessionId::new();
+        let (control, pid) = handshake(&fixture.paths, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let pool = Pool::new(
+            fixture.paths.clone(),
+            tuning(),
+            Binding::ephemeral(&session(id, 1_000), open_ephemeral(id), pid, 1),
+            control,
+        );
+        fixture.daemon.head.store(1, Ordering::SeqCst);
+        drop(pool.general().await.unwrap());
+        // The chat is made again with a journal as long as the first, as
+        // when nothing but its creation was written.
+        fixture.daemon.created_at.store(2_000, Ordering::SeqCst);
+        tokio::time::sleep(tuning().general_idle + Duration::from_millis(50)).await;
         assert_eq!(
             pool.general().await.err().unwrap().code,
             RpcErrorCode::SessionUnavailable
