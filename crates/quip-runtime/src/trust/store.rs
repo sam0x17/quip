@@ -450,9 +450,10 @@ impl TrustStore {
     /// the next revision, unless nothing changed. Grants of chats that
     /// `chats` reports missing, or whose folder changed, are removed in the
     /// same write. Before the write would pass a limit it evicts, in order,
-    /// the untrusted grants whose removal admits nothing and derived
-    /// records, each oldest first, never what `change` wrote; when that is
-    /// not enough the write is refused.
+    /// the untrusted grants that keep off nothing a trusted decision for
+    /// their folder approved (see `grant_victims` for the `"always"` policy)
+    /// and derived records, each oldest first, never what `change` wrote;
+    /// when that is not enough the write is refused.
     pub fn update<T>(
         &self,
         chats: &dyn Fn(SessionId) -> ChatPresence,
@@ -881,13 +882,15 @@ fn derived_victims<'a>(
 }
 
 /// Grants that may be evicted, oldest first: untrusted grants ("Do not
-/// trust (this session only)" and `--no-approve`), which admit nothing, so
-/// losing one returns its chat to the decision below it, which starts
-/// nothing the grant kept off. The exception is a grant made after a trusted
-/// decision saved for its own folder, which it keeps off in that chat:
-/// removing it would start what that decision approved, so it stays. A
-/// trusted grant is never evicted, since its chat would lose resources it
-/// runs.
+/// trust (this session only)" and `--no-approve`), which admit nothing.
+/// Losing one returns its chat to the decision below it, usually none,
+/// which starts nothing the grant kept off unless `default_project_trust`
+/// is `"always"`: that policy then admits the chat's pending resources. The
+/// store does not read the policy, so it evicts such a grant under every
+/// policy. The exception is a grant made after a trusted decision saved for
+/// its own folder, which it keeps off in that chat: removing it would start
+/// what that decision approved, so it stays. A trusted grant is never
+/// evicted, since its chat would lose resources it runs.
 fn grant_victims<'a>(
     file: &'a StoreFile,
     kept: &'a BTreeSet<Key>,
