@@ -16,7 +16,7 @@
 //! | `httpConnectionFailed`, `responseStreamConnectionFailed` | `Transport`, or by the upstream status | Yes |
 //! | `contextWindowExceeded` | `ContextOverflow` | By compaction |
 //! | `unauthorized` | `Authentication`, `codex.pipe_login` | No |
-//! | `badRequest` | `InvalidRequest` | Once without seals, when it carried any (CP §6.3) |
+//! | `badRequest` | `InvalidRequest` | Once without seals, when it carried any and the message is about them (CP §6.3) |
 //! | `modelNotFound` | `InvalidRequest` | No |
 //! | The policy classes, `inferenceHookDenied`, `tooManyDenials` | `Refused` | No |
 //! | Anything else, or none | `Backend` | No |

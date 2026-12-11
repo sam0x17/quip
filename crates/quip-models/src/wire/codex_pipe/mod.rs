@@ -30,8 +30,22 @@
 //! in Quip's state directory, and the sweep releases the threads a crashed
 //! Quip or a lost connection left behind (CP §14.2).
 //!
-//! This is milestone C1. The projection profile, the error mapping, the echo
-//! audit and calibration are C2's; selection and the surfaces C3's.
+//! Before injecting, a step fits images to Codex's limits and refuses an
+//! unpaired call or output ([`fit_images`], [`check_pairs`]). Codex's echoes
+//! of a fresh thread's scaffold and of every injected item are audited
+//! before `turn/start` ([`audit()`], CP §12.1), and its records of answered
+//! calls after the fact. Turn errors map onto EP's classes ([`turn_error`]);
+//! Codex's first visible retry fails the step and interrupts the turn, and a
+//! bad request about replayed reasoning is retried once without seals. What
+//! Quip's replay of a response would change is kept as a replay record for
+//! this endpoint and model (CP §6.3). The version policy refuses a Codex
+//! older than [`MIN_CODEX_PIPE`], runs a tested one, and calibrates any other
+//! once against a private app-server with a [`Loopback`] upstream before it
+//! runs ([`calibrate()`], [`CalibrationStore`], CP §12.2-§12.3); a Codex that
+//! refuses raw events runs on the degrade path only on a version whose
+//! calibration allowed it (CP §12.4). Each notice is handed out once
+//! ([`CodexPipe::take_notices`]). Selection and the surfaces are milestone
+//! C3's.
 
 mod audit;
 mod calibrate;
