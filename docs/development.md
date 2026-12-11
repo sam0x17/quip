@@ -592,6 +592,15 @@ If a source setting falls outside Quip's supported range, setup reports the
 validation error before activation. The source installation stays available for
 chat import.
 
+Pi's `theme` setting, in the qwen-pi runtime's `pi/settings.json`, becomes
+`theme` under `[appearance]` when it names Pi's built-in `system`, `dark` or
+`light` theme, or a `light/dark` pair of them, read as Pi reads it. `system`
+clears the setting, as choosing it in `/settings` does. A custom theme is
+listed as unmapped and Quip keeps its own setting, because qwen-pi keeps
+custom themes under that `pi` directory, which Quip does not search. A theme
+that is not a string stops the review as malformed, and a JSON `null` counts
+as no theme.
+
 ### Hand over the qwen-pi service
 
 On Apple Silicon, close Pi and other clients using the legacy oMLX server,

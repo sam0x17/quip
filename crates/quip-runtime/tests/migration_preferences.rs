@@ -3,10 +3,12 @@
 use quip_runtime::{
     RuntimePaths,
     migration::{
-        InventoryError, InventoryLimits, QwenPiSource, SettingsImportError, SourceProblem,
+        InventoryError, InventoryLimits, QwenPiSource, SettingsImportError, SettingsImportReview,
+        SettingsSourceKind, SourceProblem,
     },
     settings::{MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings},
 };
+use serde_json::json;
 use std::{fs, os::unix::fs::symlink, path::Path};
 
 fn source(root: &Path, settings: &[u8]) -> QwenPiSource {
@@ -45,6 +47,7 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     assert_eq!(preferences.model(), Some("qwen4-standard"));
     let mut quip = Settings::default();
     quip.skills.claude_plugins = false;
+    quip.appearance.theme = Some("my Quip theme".into());
     quip.model_storage.directory = Some("/my Quip models".into());
     quip.model_storage
         .locations
@@ -52,6 +55,9 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     preferences.apply_global(&mut quip).unwrap();
     assert_eq!(quip.system_prompt, "private prompt");
     assert_eq!(quip.external_editor.as_deref(), Some("private editor"));
+    // qwen-pi's custom themes live where Quip does not look, so Quip's own
+    // theme stays.
+    assert_eq!(quip.appearance.theme.as_deref(), Some("my Quip theme"));
     assert!(!quip.lightpanda);
     assert!(!quip.skills.codex);
     assert!(quip.skills.claude);
@@ -73,10 +79,13 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     preferences.apply_engine(&mut engine);
     assert_eq!(engine.instances.get(), 2);
     assert_eq!(engine.idle_timeout_seconds, 0);
-    let report = serde_json::to_string(&preferences.review).unwrap();
+    let review = &preferences.review;
+    assert!(review.mapped_fields.contains(&"pi.externalEditor"));
+    assert!(!review.mapped_fields.contains(&"pi.theme"));
+    assert!(review.unmapped_fields.contains(&"pi.theme".to_owned()));
+    let report = serde_json::to_string(review).unwrap();
     assert!(report.contains("qwen_pi.future_setting"));
     assert!(report.contains("qwen_pi.skills.future_skill"));
-    assert!(report.contains("pi.theme"));
     assert!(report.contains("pi.extensions"));
     assert!(!report.contains("private "));
     assert_eq!(
@@ -87,6 +96,92 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
         fs::read(source.runtime.join("pi/settings.json")).unwrap(),
         pi
     );
+}
+
+/// Review a source whose Pi `settings.json` is `pi`, and lay its preferences
+/// over Quip settings that already choose a theme.
+fn import_pi(pi: &str) -> Result<(Settings, SettingsImportReview), SettingsImportError> {
+    let root = tempfile::tempdir().unwrap();
+    let source = source(root.path(), b"");
+    fs::create_dir_all(source.runtime.join("pi")).unwrap();
+    fs::write(source.runtime.join("pi/settings.json"), pi).unwrap();
+    let inventory = source.inventory(InventoryLimits::default()).unwrap();
+    let preferences = source.review_preferences(inventory)?;
+    let mut quip = Settings::default();
+    quip.appearance.theme = Some("my Quip theme".into());
+    preferences.apply_global(&mut quip).unwrap();
+    Ok((quip, preferences.review))
+}
+
+#[test]
+fn pi_theme_imports_only_pi_built_in_themes_and_pairs_of_them() {
+    let mapped = [
+        ("dark", Some("dark")),
+        ("light", Some("light")),
+        // `system` is Quip's default, which its settings leave out.
+        ("system", None),
+        ("light/dark", Some("light/dark")),
+        ("dark/system", Some("dark/system")),
+        // Pi trims each side of a pair as JavaScript does, which takes
+        // U+FEFF and U+00A0 as well as spaces and tabs.
+        (" light /\tdark ", Some("light/dark")),
+        ("\u{feff}light/dark\u{a0}", Some("light/dark")),
+    ];
+    for (theme, stored) in mapped {
+        let pi = json!({ "theme": theme }).to_string();
+        let (quip, review) = import_pi(&pi).unwrap();
+        assert_eq!(quip.appearance.theme.as_deref(), stored, "{theme}");
+        assert_eq!(review.mapped_fields, ["pi.theme"], "{theme}");
+        assert!(review.unmapped_fields.is_empty(), "{theme}");
+    }
+    let unmapped = [
+        "private theme",
+        "solarized/dark",
+        "light/private theme",
+        // Pi uses a single name as written, so these name no built-in theme.
+        " dark",
+        "dark ",
+        "Dark",
+        "",
+        // Pi reads no pair from these, and uses `system` for the last two
+        // without a word.
+        "light/",
+        "/dark",
+        "light/dark/system",
+        "light//dark",
+        // JavaScript's trim keeps U+0085, so Pi looks for a theme named
+        // `dark` followed by it.
+        "light/dark\u{85}",
+    ];
+    for theme in unmapped {
+        let pi = json!({ "theme": theme }).to_string();
+        let (quip, review) = import_pi(&pi).unwrap();
+        assert_eq!(
+            quip.appearance.theme.as_deref(),
+            Some("my Quip theme"),
+            "{theme}"
+        );
+        assert!(review.mapped_fields.is_empty(), "{theme}");
+        assert_eq!(review.unmapped_fields, ["pi.theme"], "{theme}");
+        let report = serde_json::to_string(&review).unwrap();
+        assert!(!report.contains("private theme"), "{theme}");
+    }
+    // A `null` theme is an unset one, as for `externalEditor`.
+    let (quip, review) = import_pi(r#"{"theme":null,"externalEditor":null}"#).unwrap();
+    assert_eq!(quip.appearance.theme.as_deref(), Some("my Quip theme"));
+    assert!(review.mapped_fields.is_empty());
+    assert!(review.unmapped_fields.is_empty());
+    // Pi writes its theme as a string, so another type is malformed.
+    for theme in ["1", "true", r#"["dark"]"#, r#"{"name":"dark"}"#] {
+        let pi = format!(r#"{{"theme":{theme}}}"#);
+        assert!(
+            matches!(
+                import_pi(&pi),
+                Err(SettingsImportError::InvalidSettings(SettingsSourceKind::Pi))
+            ),
+            "{theme}"
+        );
+    }
 }
 
 #[test]
