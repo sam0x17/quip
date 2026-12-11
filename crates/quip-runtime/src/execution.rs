@@ -1093,7 +1093,7 @@ impl Supervisor {
             return Err(environment::missing_directory(&session));
         }
         let session_id = session.id.to_string();
-        let cwd = PathBuf::from(&session.cwd);
+        // Providers resolve from where the chat runs, as its tools do.
         let chat_environment = match (&ephemeral, session.environment) {
             (Some(chat), _) => Some(external::ChatEnvironment::ephemeral(chat, cwd.clone())),
             (None, Some(id)) => Some(external::ChatEnvironment::stored(

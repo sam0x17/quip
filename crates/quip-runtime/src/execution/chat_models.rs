@@ -899,7 +899,9 @@ impl Supervisor {
             .call(move |store| store.get_session(session_id))
             .await
             .ok()?;
-        let cwd = PathBuf::from(&session.cwd);
+        // Where the chat runs: an override moves its turns and their
+        // providers' settings with them.
+        let cwd = PathBuf::from(session.effective_cwd());
         let environment = match ephemeral {
             Some(chat) => ChatEnvironment::ephemeral(chat, cwd),
             None => {
