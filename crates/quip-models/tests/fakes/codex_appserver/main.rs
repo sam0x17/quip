@@ -51,7 +51,12 @@
 //! `auto-compact-<n>`, numbered per thread from 0 for each
 //! `thread/inject_items`, builds each model request as scaffold plus
 //! history, records it in place of sending it upstream, and plays the
-//! scenario's response. Tool calls become `item/tool/call` requests that it
+//! scenario's response. Like real 0.175.0 (the spike's captures, and
+//! `tests/codex_pipe_real.rs`), it keeps its tools and system prompt in the
+//! thread's history, and echoes them, only for a model on the Responses
+//! Lite shape or a provider with incremental tools; for any other it sends
+//! the system prompt as the request's first item and the tools in its
+//! `tools`. Tool calls become `item/tool/call` requests that it
 //! holds until answered or interrupted, and records their outputs in the
 //! calls' order whatever order the answers come in; it counts the answers, and counts as
 //! executed by Codex every call that names no declared dynamic tool, which
@@ -106,6 +111,9 @@ use tokio_tungstenite::tungstenite::{
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FRAME_HEADER: &str = "x-codex-websocket-max-unfragmented-message-bytes";
 const ECHO_TURN_PREFIX: &str = "auto-compact-";
+/// The providers that keep a thread's tools in its history on any model
+/// (`core/src/session/step_context.rs`).
+const TOOLS_IN_HISTORY_PROVIDERS: [&str; 3] = ["amazon-bedrock", "amazon-bedrock-runtime", "gcp"];
 /// The version reported unless `--fake-version` says otherwise.
 const DEFAULT_VERSION: &str = "0.175.0";
 
@@ -517,6 +525,12 @@ struct Thread {
     tools: Vec<(String, String)>,
     /// Whether the catalog puts the model on the Responses Lite shape.
     lite: bool,
+    /// Whether the thread keeps its tools and system prompt in its history.
+    in_history: bool,
+    /// The dynamic tools as Codex declares them to the model.
+    declarations: Vec<Value>,
+    /// What Codex records before the history and echoes with the first
+    /// injected items.
     scaffold: Vec<Value>,
     scaffold_echoed: bool,
     /// `thread/inject_items` calls recorded so far: the next echo's number.
@@ -938,7 +952,9 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
         .get("model_catalog_json")
         .and_then(Value::as_str)
         .is_some_and(|path| catalog_lite(Path::new(path), &model));
-    let scaffold = scaffold(state, params, &tools, lite);
+    let in_history = lite || TOOLS_IN_HISTORY_PROVIDERS.contains(&provider);
+    let declarations = declarations(&tools);
+    let scaffold = scaffold(state, params, &declarations, in_history);
     let mcp_disabled: HashSet<String> = config
         .iter()
         .filter(|(_, value)| **value == json!(false))
@@ -967,6 +983,8 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
                 .map(|(namespace, name, _)| (namespace, name))
                 .collect(),
             lite,
+            in_history,
+            declarations,
             scaffold,
             scaffold_echoed: false,
             injects: 0,
@@ -1138,39 +1156,20 @@ fn catalog_lite(path: &Path, model: &str) -> bool {
         .any(|entry| entry["slug"] == model && entry["use_responses_lite"] == json!(true))
 }
 
-/// What Codex puts before the history: for a model on the Responses Lite
-/// shape, the dynamic tools, sorted by name (other models get them in the
-/// request's `tools`), the base instructions as a developer message, and
+/// What Codex records before the history: for a thread that keeps them
+/// there, the dynamic tools, sorted by name, and the base instructions as a
+/// developer message (other threads get them in each request instead), and
 /// the global AGENTS.md as a user message when there is one (CP §2.1,
 /// §9.3). The echo scenarios add what an impure thread would hold.
 fn scaffold(
     state: &mut State,
     params: &Value,
-    tools: &[(String, String, Value)],
-    lite: bool,
+    declarations: &[Value],
+    in_history: bool,
 ) -> Vec<Value> {
     let mut scaffold = Vec::new();
-    if lite && !tools.is_empty() {
-        let mut namespaces: Vec<(String, Vec<Value>)> = Vec::new();
-        let mut sorted: Vec<&(String, String, Value)> = tools.iter().collect();
-        sorted.sort_by(|a, b| a.1.cmp(&b.1));
-        for (namespace, name, tool) in sorted {
-            let function = json!({
-                "type": "function", "name": name, "description": tool["description"],
-                "strict": false, "parameters": tool["inputSchema"],
-            });
-            match namespaces.iter_mut().find(|(known, _)| known == namespace) {
-                Some((_, functions)) => functions.push(function),
-                None => namespaces.push((namespace.clone(), vec![function])),
-            }
-        }
-        let mut tools: Vec<Value> = namespaces
-            .into_iter()
-            .map(|(namespace, functions)| {
-                json!({"type": "namespace", "name": namespace, "description": "Quip tools",
-                       "tools": functions})
-            })
-            .collect();
+    if in_history && !declarations.is_empty() {
+        let mut tools = declarations.to_vec();
         if state.scenario == Scenario::EchoFunctionsNamespace {
             tools.insert(
                 0,
@@ -1184,11 +1183,13 @@ fn scaffold(
                              "tools": tools}),
         );
     }
-    let id = state.item_id("msg");
-    scaffold.push(json!({
-        "type": "message", "id": id, "role": "developer",
-        "content": [{"type": "input_text", "text": params["baseInstructions"]}],
-    }));
+    if in_history {
+        let id = state.item_id("msg");
+        scaffold.push(json!({
+            "type": "message", "id": id, "role": "developer",
+            "content": [{"type": "input_text", "text": params["baseInstructions"]}],
+        }));
+    }
     if state.scenario == Scenario::EchoExtraDeveloper {
         let id = state.item_id("msg");
         scaffold.push(json!({
@@ -1205,6 +1206,31 @@ fn scaffold(
         }));
     }
     scaffold
+}
+
+/// The dynamic tools as Codex declares them to the model: by namespace,
+/// sorted by name.
+fn declarations(tools: &[(String, String, Value)]) -> Vec<Value> {
+    let mut namespaces: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut sorted: Vec<&(String, String, Value)> = tools.iter().collect();
+    sorted.sort_by(|a, b| a.1.cmp(&b.1));
+    for (namespace, name, tool) in sorted {
+        let function = json!({
+            "type": "function", "name": name, "description": tool["description"],
+            "strict": false, "parameters": tool["inputSchema"],
+        });
+        match namespaces.iter_mut().find(|(known, _)| known == namespace) {
+            Some((_, functions)) => functions.push(function),
+            None => namespaces.push((namespace.clone(), vec![function])),
+        }
+    }
+    namespaces
+        .into_iter()
+        .map(|(namespace, functions)| {
+            json!({"type": "namespace", "name": namespace, "description": "Quip tools",
+                   "tools": functions})
+        })
+        .collect()
 }
 
 /// CP §6.2's normalizations of an injected item: an id where there is
@@ -1365,8 +1391,10 @@ fn turn_start(state: &mut State, client: usize, id: &Value, params: &Value) {
     sample(state, &thread_id);
 }
 
-/// The request Codex would send now: scaffold plus history, with orphan
-/// calls given an `aborted` output and orphan outputs dropped (CP §6.2).
+/// The request Codex would send now: the system prompt first unless the
+/// thread keeps it in its history (`client.rs`, `build_responses_request`),
+/// then scaffold plus history, with orphan calls given an `aborted` output
+/// and orphan outputs dropped (CP §6.2).
 fn request_input(thread: &Thread) -> Vec<Value> {
     let calls: HashSet<&str> = thread
         .history
@@ -1380,7 +1408,14 @@ fn request_input(thread: &Thread) -> Vec<Value> {
         .filter(|item| item["type"] == "function_call_output")
         .filter_map(|item| item["call_id"].as_str())
         .collect();
-    let mut input = thread.scaffold.clone();
+    let mut input = Vec::new();
+    if !thread.in_history {
+        input.push(
+            json!({"type": "message", "id": "msg_base_instructions", "role": "developer",
+                          "content": [{"type": "input_text", "text": thread.instructions}]}),
+        );
+    }
+    input.extend(thread.scaffold.iter().cloned());
     for item in &thread.history {
         let call_id = item["call_id"].as_str().unwrap_or_default();
         if item["type"] == "function_call_output" && !calls.contains(call_id) {
@@ -1441,26 +1476,38 @@ fn sample(state: &mut State, thread_id: &str) {
         .collect();
     let model = thread.model.clone();
     let lite = thread.lite;
+    let in_history = thread.in_history;
+    let declarations = thread.declarations.clone();
     let declared = thread.tools.clone();
     let provider = thread.provider.clone();
-    let mut instructions = thread.instructions.clone();
     state.push(
         "requests",
         json!({"thread": thread_id, "turn": turn_id, "model": model, "tools": tools,
                "input": input}),
     );
     if let Some(base_url) = state.config.base_urls.get(&provider).cloned() {
+        // As `build_responses_request` sends it: on the Responses Lite
+        // shape the tools are in the input and there is no `tools`; for any
+        // other model they are in `tools`, unless the history holds them.
+        let input = as_sent(input, lite);
+        let mut body = json!({"model": model, "input": input, "tool_choice": "auto",
+                              "parallel_tool_calls": !lite, "stream": true, "store": false});
+        if !lite {
+            body["tools"] = if in_history {
+                json!([])
+            } else {
+                json!(declarations)
+            };
+        }
         if state.scenario == Scenario::LeakDeveloperInstructions
             && let Some(text) = &state.config.developer_instructions
         {
-            // A Codex that ignores the thread's empty
-            // `developer_instructions` and sends the configured ones.
-            instructions = format!("{instructions}\n\n{text}");
+            // A drifted Codex that ignores the thread's empty
+            // `developer_instructions` and sends the configured ones, in a
+            // field the history comparisons don't cover: only the canary
+            // check sees them.
+            body["instructions"] = json!(text);
         }
-        let input = as_sent(input, lite);
-        let body = json!({"model": model, "instructions": instructions, "input": input,
-                          "tools": tools, "tool_choice": "auto", "parallel_tool_calls": true,
-                          "stream": true, "store": false});
         let state = state.me.clone();
         let thread_id = thread_id.to_owned();
         std::thread::spawn(move || forward(&state, &thread_id, &turn_id, number, &base_url, &body));

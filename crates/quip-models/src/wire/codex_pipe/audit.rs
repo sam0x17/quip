@@ -7,12 +7,16 @@
 //! `auto-compact-`, after the inject answer and before any request. On a
 //! fresh thread the echoes start with the scaffold:
 //!
-//! 1. for a model on the Responses Lite shape (the catalog's
-//!    `use_responses_lite`) with tools, an `additional_tools` item holding
-//!    one namespace, `quip`, with Quip's tools sorted by name; other models
-//!    get their tools in the request's `tools` field instead;
-//! 2. a developer message equal to Quip's system prompt;
-//! 3. at most one user message starting `# AGENTS.md instructions`, the
+//! 1. when Codex records the thread's tools and base instructions in its
+//!    history ([`tools_in_history`]: a model on the Responses Lite shape,
+//!    the catalog's `use_responses_lite`, in practice), an
+//!    `additional_tools` item, when there are tools, holding one namespace,
+//!    `quip`, with Quip's tools sorted by name, and a developer message
+//!    equal to Quip's system prompt. For any other model Codex echoes
+//!    neither: it puts the system prompt before the history in each request
+//!    and the tools in the request's `tools` field, which calibration
+//!    checks instead (CP §12.2);
+//! 2. at most one user message starting `# AGENTS.md instructions`, the
 //!    global `AGENTS.md`, which `thread/start`'s answer listed.
 //!
 //! The injected items follow, each equal to what Quip sent apart from ids,
@@ -34,6 +38,23 @@ use serde_json::Value;
 /// How the global `AGENTS.md` echo starts.
 pub const AGENTS_PREFIX: &str = "# AGENTS.md instructions";
 
+/// Codex 0.175's built-in providers whose threads record their tools and
+/// base instructions in history whatever the model
+/// (`StepContext::incremental_tools_feature`).
+const TOOLS_IN_HISTORY_PROVIDERS: [&str; 3] = ["amazon-bedrock", "amazon-bedrock-runtime", "gcp"];
+
+/// Whether Codex 0.175 records a thread's tools and base instructions in
+/// its history, its incremental-tools layout: for a model whose catalog
+/// entry sets `use_responses_lite` (`lite`), and on the Bedrock and GCP
+/// built-in providers, with the features at their defaults. Codex then
+/// echoes them on a fresh thread, as an `additional_tools` item and a
+/// developer message; otherwise it sends the base instructions as a
+/// developer message before the history in every request and the tools in
+/// the request's `tools` field, and echoes neither.
+pub fn tools_in_history(lite: bool, provider_id: &str) -> bool {
+    lite || TOOLS_IN_HISTORY_PROVIDERS.contains(&provider_id)
+}
+
 /// What a fresh thread's echoes start with.
 #[derive(Clone, Debug)]
 pub struct Scaffold<'a> {
@@ -41,8 +62,9 @@ pub struct Scaffold<'a> {
     pub base_instructions: &'a str,
     /// Quip's tool names as the thread declared them, sorted by name.
     pub tools: Vec<String>,
-    /// Whether the model takes its tools as an `additional_tools` item.
-    pub lite: bool,
+    /// Whether Codex records the tools and the system prompt in the
+    /// thread's history ([`tools_in_history`]), and so echoes them.
+    pub in_history: bool,
     /// Whether the thread loaded the global `AGENTS.md`.
     pub agents: bool,
 }
@@ -50,11 +72,16 @@ pub struct Scaffold<'a> {
 impl Scaffold<'_> {
     /// How many echoes the scaffold makes.
     pub fn len(&self) -> usize {
-        usize::from(self.lite && !self.tools.is_empty()) + 1 + usize::from(self.agents)
+        let recorded = if self.in_history {
+            usize::from(!self.tools.is_empty()) + 1
+        } else {
+            0
+        };
+        recorded + usize::from(self.agents)
     }
 
     pub fn is_empty(&self) -> bool {
-        false
+        self.len() == 0
     }
 }
 
@@ -102,26 +129,28 @@ fn check_scaffold<'e>(
         rest = tail;
         Ok(first)
     };
-    if scaffold.lite && !scaffold.tools.is_empty() {
-        let item = next()?;
-        if kind(item) != Some("additional_tools") {
-            return Err("a thread without Quip's tools");
+    if scaffold.in_history {
+        if !scaffold.tools.is_empty() {
+            let item = next()?;
+            if kind(item) != Some("additional_tools") {
+                return Err("a thread without Quip's tools");
+            }
+            check_tools(item, &scaffold.tools)?;
         }
-        check_tools(item, &scaffold.tools)?;
-    }
-    let developer = next()?;
-    if kind(developer) == Some("additional_tools") {
-        return Err(tools_kind(developer));
-    }
-    if !(kind(developer) == Some("message")
-        && role(developer) == Some("developer")
-        && texts(developer) == [scaffold.base_instructions])
-    {
-        return Err(if role(developer) == Some("developer") {
-            "a developer message other than Quip's system prompt"
-        } else {
-            "a thread without Quip's system prompt"
-        });
+        let developer = next()?;
+        if kind(developer) == Some("additional_tools") {
+            return Err(tools_kind(developer));
+        }
+        if !(kind(developer) == Some("message")
+            && role(developer) == Some("developer")
+            && texts(developer) == [scaffold.base_instructions])
+        {
+            return Err(if role(developer) == Some("developer") {
+                "a developer message other than Quip's system prompt"
+            } else {
+                "a thread without Quip's system prompt"
+            });
+        }
     }
     if scaffold.agents
         && let Some(first) = rest.first()
@@ -359,11 +388,11 @@ mod tests {
         json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
     }
 
-    fn scaffold(lite: bool) -> Scaffold<'static> {
+    fn scaffold(in_history: bool) -> Scaffold<'static> {
         Scaffold {
             base_instructions: "You are Quip.",
             tools: vec!["edit".into(), "read".into()],
-            lite,
+            in_history,
             agents: true,
         }
     }
@@ -401,7 +430,21 @@ mod tests {
             audit(&echoes, Some(&scaffold(true)), &injected, ImageDetail::High),
             Ok(())
         );
-        // A model that takes its tools in the request.
+        // A model that takes its tools in the request: Codex echoes neither
+        // them nor the system prompt, which go in each request instead.
+        assert!(tools_in_history(true, "openai"));
+        assert!(tools_in_history(false, "amazon-bedrock"));
+        assert!(!tools_in_history(false, "openai"));
+        assert_eq!(scaffold(false).len(), 1);
+        assert_eq!(
+            audit(
+                &echoes[2..],
+                Some(&scaffold(false)),
+                &injected,
+                ImageDetail::High
+            ),
+            Ok(())
+        );
         assert_eq!(
             audit(
                 &echoes[1..],
@@ -409,7 +452,7 @@ mod tests {
                 &injected,
                 ImageDetail::High
             ),
-            Ok(())
+            Err("an extra developer message")
         );
         // A continued thread: only the new items.
         assert_eq!(

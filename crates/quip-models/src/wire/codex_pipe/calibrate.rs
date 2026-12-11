@@ -94,6 +94,12 @@ const UNREACHABLE_LIMIT: Duration = Duration::from_secs(2);
 /// The tool calibration threads declare.
 const PROBE: &str = "probe";
 
+/// The base instructions calibration threads start with.
+const BASE_INSTRUCTIONS: &str = "You are Quip's calibration.";
+
+/// The provider calibration threads sample from.
+const LOOPBACK: &str = "quip-loopback";
+
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
 /// One calibration's outcome.
@@ -576,12 +582,20 @@ fn without_ids(items: &[Value]) -> Vec<Value> {
 }
 
 /// What Codex sends a provider other than OpenAI for the history items
-/// `echoes`, without ids: the items without its history metadata, and for a
-/// model on the Responses Lite shape without image `detail`
-/// (`client_common.rs`, `normalize_image_details`).
-fn as_requested(echoes: &[Value], lite: bool) -> Vec<Value> {
-    let mut items = without_ids(echoes);
-    if lite {
+/// `echoes`, without ids: the system prompt as a developer message first
+/// unless the thread keeps it in its history ([`audit::tools_in_history`]),
+/// then the items without its history metadata, and for a model on the
+/// Responses Lite shape without image `detail` (`client.rs`,
+/// `build_responses_request`; `client_common.rs`,
+/// `normalize_image_details`).
+fn as_requested(echoes: &[Value], target: &CalibrationTarget<'_>) -> Vec<Value> {
+    let mut items = Vec::new();
+    if !audit::tools_in_history(target.lite, LOOPBACK) {
+        items.push(json!({"type": "message", "role": "developer",
+                          "content": [{"type": "input_text", "text": BASE_INSTRUCTIONS}]}));
+    }
+    items.extend(without_ids(echoes));
+    if target.lite {
         for item in &mut items {
             for field in ["content", "output"] {
                 if let Some(Value::Array(parts)) = item.get_mut(field) {
@@ -599,6 +613,45 @@ fn as_requested(echoes: &[Value], lite: bool) -> Vec<Value> {
     items
 }
 
+/// The first request's `tools`: none for a thread that keeps its tools in
+/// its history, which the input then starts with; else exactly Quip's
+/// namespace with the probe.
+fn check_request_tools(request: &Value, in_history: bool) -> Check<()> {
+    let tools = request
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if in_history {
+        return if tools.is_empty() {
+            Ok(())
+        } else {
+            Err("the first request carries tools besides the thread's")
+        };
+    }
+    let names = |namespace: &Value| -> Vec<String> {
+        namespace["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    match tools {
+        [namespace]
+            if namespace["type"] == "namespace"
+                && namespace["name"] == quip_codex_pipe::tools::NAMESPACE
+                && names(namespace) == [history_name(PROBE)] =>
+        {
+            Ok(())
+        }
+        _ => Err("the first request's tools differ from the thread's"),
+    }
+}
+
 fn input(request: &Value) -> Vec<Value> {
     request
         .get("input")
@@ -613,7 +666,7 @@ impl Run<'_> {
             model: self.target.model.to_owned(),
             model_provider: provider.to_owned(),
             cwd: self.cwd.clone(),
-            base_instructions: "You are Quip's calibration.".into(),
+            base_instructions: BASE_INSTRUCTIONS.into(),
             service_tier: ServiceTier::Clear,
             tools: tools(),
             config: ThreadConfig {
@@ -657,7 +710,7 @@ impl Run<'_> {
 
     /// Scenarios 1-4 on one thread.
     async fn fresh_thread(&mut self) -> Check<()> {
-        let (started, mut events) = self.start("quip-loopback").await?;
+        let (started, mut events) = self.start(LOOPBACK).await?;
         if !started.ephemeral
             || started.model != self.target.model
             || started.approval_policy.as_deref() != Some("never")
@@ -674,10 +727,11 @@ impl Run<'_> {
             .inject_items(&thread, history.clone())
             .await
             .map_err(|_| "thread/inject_items failed")?;
+        let in_history = audit::tools_in_history(self.target.lite, LOOPBACK);
         let scaffold = Scaffold {
-            base_instructions: "You are Quip's calibration.",
+            base_instructions: BASE_INSTRUCTIONS,
             tools: vec![history_name(PROBE)],
-            lite: self.target.lite,
+            in_history,
             agents: false,
         };
         let echoes = self.echoes(&mut events, history.len()).await?;
@@ -713,13 +767,25 @@ impl Run<'_> {
         if !self.upstream.wait_for(1, STEP).await {
             return Err("no first request");
         }
-        let first = input(&self.upstream.requests()[0]);
-        if self.raw_events && without_ids(&first) != as_requested(&echoes, self.target.lite) {
+        let request = self.upstream.requests()[0].clone();
+        check_request_tools(&request, in_history)?;
+        let first = input(&request);
+        if self.raw_events && without_ids(&first) != as_requested(&echoes, &self.target) {
             return Err("the first request differs from the echoes");
         }
         // Without raw events, the request itself is audited as the echoes
-        // would be.
-        if !self.raw_events && audit::audit(&first, Some(&scaffold), &history, detail).is_err() {
+        // would be. It always starts with the system prompt, and with the
+        // tools only when the thread keeps them in its history.
+        let requested = Scaffold {
+            tools: if in_history {
+                scaffold.tools.clone()
+            } else {
+                Vec::new()
+            },
+            in_history: true,
+            ..scaffold.clone()
+        };
+        if !self.raw_events && audit::audit(&first, Some(&requested), &history, detail).is_err() {
             return Err("the first request differs from the history");
         }
         tokio::time::sleep(QUIET).await;
@@ -833,7 +899,7 @@ impl Run<'_> {
 
     /// Scenario 5: a 429 with retries off makes one request.
     async fn rate_limited(&mut self) -> Check<()> {
-        let (started, mut events) = self.start("quip-loopback").await?;
+        let (started, mut events) = self.start(LOOPBACK).await?;
         let thread = started.thread_id.clone();
         let item = json!({"type": "message", "role": "user",
                           "content": [{"type": "input_text", "text": "Rate limit?"}]});

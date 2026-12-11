@@ -319,7 +319,10 @@ impl CodexPipeProvider {
         Scaffold {
             base_instructions: &projected.base_instructions,
             tools,
-            lite: self.settings.catalog.lite(&self.settings.model),
+            in_history: audit::tools_in_history(
+                self.settings.catalog.lite(&self.settings.model),
+                &self.settings.provider_id,
+            ),
             agents: !started.instruction_sources.is_empty(),
         }
     }

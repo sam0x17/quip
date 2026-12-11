@@ -426,3 +426,35 @@ async fn calibration_checks_what_codex_does_with_what_the_pipe_sends() {
     .unwrap();
     assert_eq!(found, faithful);
 }
+
+/// A model off the Responses Lite shape keeps neither its tools nor its
+/// system prompt in its history, as real Codex 0.175 does for gpt-5.5:
+/// calibration expects no scaffold echoes and a first request that starts
+/// with the system prompt and carries the tools in `tools`, with raw events
+/// and without.
+#[tokio::test(flavor = "multi_thread")]
+async fn calibration_follows_a_model_that_keeps_its_tools_out_of_its_history() {
+    let fake = Fake::start("text");
+    let source = json!({"models": [{"slug": MODEL}]});
+    let catalog =
+        quip_models::wire::codex_pipe::PureCatalog::build(source.to_string().as_bytes(), &[MODEL])
+            .unwrap()
+            .write(&fake.state().join("catalog"))
+            .unwrap();
+    assert!(!catalog.lite(MODEL));
+    let scratch = fake.state().join("scratch");
+    let full = CalibrationTarget {
+        lite: false,
+        ..target(catalog.path(), VERSION)
+    };
+    for scenario in ["text", "raw_events_refused"] {
+        let codex = binary(&fake, UNTESTED, scenario).await;
+        let record = calibrate(&codex, full, &scratch).await;
+        assert!(record.passed, "{scenario}: {:?}", record.failures);
+        assert_eq!(record.raw_events, scenario == "text");
+    }
+    // Calibrated as if it were on the Lite shape, the same model fails.
+    let codex = binary(&fake, UNTESTED, "text").await;
+    let record = calibrate(&codex, target(catalog.path(), VERSION), &scratch).await;
+    assert!(!record.passed);
+}

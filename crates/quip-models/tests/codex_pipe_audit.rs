@@ -189,10 +189,12 @@ async fn a_mismatched_echo_refuses_the_turn_before_any_request() {
     }
 }
 
-/// A model that takes its tools in the request's `tools` field has no
-/// `additional_tools` echo; its scaffold is the system prompt alone.
+/// A model that takes its tools in the request's `tools` field keeps
+/// neither them nor the system prompt in its history, as real Codex 0.175
+/// does for gpt-5.5: the only echo is the injected item's, and the request
+/// starts with the system prompt, then the history.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_without_the_lite_shape_has_no_tools_echo() {
+async fn a_model_without_the_lite_shape_has_no_scaffold_echoes() {
     let mut fake = Fake::start("text");
     let source = serde_json::json!({"models": [{"slug": MODEL}]});
     let catalog = PureCatalog::build(source.to_string().as_bytes(), &[MODEL])
@@ -204,9 +206,21 @@ async fn a_model_without_the_lite_shape_has_no_tools_echo() {
     let mut stream = provider.stream(hello()).await.unwrap();
     let (_, error) = drain(&mut stream).await;
     assert_eq!(error, None);
-    assert_eq!(stream.echoes(), 2);
+    assert_eq!(stream.echoes(), 1);
     drop(stream);
-    no_violations(&fake.released(1).await);
+    let record = fake.released(1).await;
+    no_violations(&record);
+    let input = record["requests"][0]["input"].as_array().unwrap();
+    let texts: Vec<(&str, &str)> = input
+        .iter()
+        .map(|item| {
+            (
+                item["role"].as_str().unwrap(),
+                item["content"][0]["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(texts, [("developer", "You are Quip."), ("user", "hi")]);
 }
 
 /// Answered calls have no pre-flight point: Codex sends the request as soon
@@ -560,7 +574,7 @@ async fn the_projection_and_codex_records_of_it_match_the_goldens() {
     let scaffold = Scaffold {
         base_instructions: &projected.base_instructions,
         tools: vec![history_name("read"), history_name("write")],
-        lite: true,
+        in_history: true,
         agents: false,
     };
     // The scaffold as Codex records it, its tools sorted by name.
