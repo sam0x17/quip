@@ -57,23 +57,24 @@ const MAX_HOMES: usize = 16;
 /// The status line's transport name.
 pub(crate) const PIPE_LABEL: &str = "Codex pipe";
 
-/// What a pipe is built with: its options from `[providers.codex.pipe]`
-/// and the `PATH` calibration looks for `codex` on.
+/// What a pipe is built with: its options from `[providers.codex.pipe]`.
+/// The `PATH` calibration looks for `codex` on is each route's
+/// (`CodexPipeSettings::codex_path`), not the pipe's, so chats whose
+/// `PATH`s differ share their home's pipe, its session threads and its
+/// thread cap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PipeKey {
     session_threads: bool,
     max_live_threads: usize,
     idle_ttl: Duration,
-    codex_path: Option<OsString>,
 }
 
 impl PipeKey {
-    fn new(settings: &CodexPipeSettings, codex_path: Option<&std::ffi::OsStr>) -> Self {
+    fn new(settings: &CodexPipeSettings) -> Self {
         Self {
             session_threads: settings.session_threads,
             max_live_threads: settings.max_live_threads as usize,
             idle_ttl: settings.idle_ttl(),
-            codex_path: codex_path.map(ToOwned::to_owned),
         }
     }
 
@@ -82,7 +83,6 @@ impl PipeKey {
             session_threads: self.session_threads,
             max_live_threads: self.max_live_threads,
             idle_ttl: self.idle_ttl,
-            codex_path: self.codex_path.clone(),
             ..PipeOptions::default()
         }
     }
@@ -165,14 +165,9 @@ impl Pipes {
 
     /// The pipe to `home`'s daemon under `settings`, built on first use and
     /// again when its options change; `None` without Quip state.
-    pub(crate) fn pipe(
-        &self,
-        home: &Path,
-        settings: &CodexPipeSettings,
-        codex_path: Option<&std::ffi::OsStr>,
-    ) -> Option<Arc<CodexPipe>> {
+    pub(crate) fn pipe(&self, home: &Path, settings: &CodexPipeSettings) -> Option<Arc<CodexPipe>> {
         let state = self.state.as_ref()?;
-        let key = PipeKey::new(settings, codex_path);
+        let key = PipeKey::new(settings);
         let mut pipes = lock(&self.pipes);
         if let Some((built, pipe)) = pipes.get(home)
             && *built == key
@@ -474,30 +469,26 @@ mod tests {
         let pipes = Pipes::new(state.path(), "1.0.0");
         let home = state.path().join("codex");
         let mut settings = CodexPipeSettings::default();
-        let pipe = pipes.pipe(&home, &settings, None).unwrap();
+        let pipe = pipes.pipe(&home, &settings).unwrap();
         assert_eq!(pipe.options().max_live_threads, 4);
         assert_eq!(pipe.options().idle_ttl, Duration::from_secs(600));
         assert!(pipe.options().session_threads);
-        assert!(Arc::ptr_eq(
-            &pipe,
-            &pipes.pipe(&home, &settings, None).unwrap()
-        ));
+        assert!(Arc::ptr_eq(&pipe, &pipes.pipe(&home, &settings).unwrap()));
         settings.max_live_threads = 2;
         settings.idle_ttl = "90s".into();
         settings.session_threads = false;
-        let rebuilt = pipes
-            .pipe(&home, &settings, Some("/opt/bin".as_ref()))
-            .unwrap();
+        let rebuilt = pipes.pipe(&home, &settings).unwrap();
         assert!(!Arc::ptr_eq(&pipe, &rebuilt));
         let options = rebuilt.options();
         assert_eq!(options.max_live_threads, 2);
         assert_eq!(options.idle_ttl, Duration::from_secs(90));
         assert!(!options.session_threads);
-        assert_eq!(options.codex_path.as_deref(), Some("/opt/bin".as_ref()));
+        // The calibration search path is each route's, never the pipe's.
+        assert_eq!(options.codex_path, None);
         // Nothing connected, so nothing was read.
         assert_eq!(pipes.login(&rebuilt), Login::Pending);
         // A daemon without state builds none.
-        assert!(Pipes::default().pipe(&home, &settings, None).is_none());
+        assert!(Pipes::default().pipe(&home, &settings).is_none());
     }
 
     #[test]
@@ -532,9 +523,7 @@ mod tests {
         let home = state.path().join("codex");
         std::fs::create_dir_all(&home).unwrap();
         let pipes = Pipes::new(state.path(), "1.0.0");
-        let pipe = pipes
-            .pipe(&home, &CodexPipeSettings::default(), None)
-            .unwrap();
+        let pipe = pipes.pipe(&home, &CodexPipeSettings::default()).unwrap();
         // No socket under the temporary home: the read fails before any
         // connect.
         pipes.read_login(&pipe, "/tmp/home").await;

@@ -96,8 +96,9 @@ pub struct PipeOptions {
     /// The `codex` binary calibration runs (CP §12.2), when the caller
     /// knows it; it must report the daemon's version.
     pub codex_binary: Option<std::path::PathBuf>,
-    /// The `PATH` calibration looks for `codex` on: the snapshot of the
-    /// daemon environment's `PATH`. `None` looks nowhere.
+    /// The `PATH` calibration looks for `codex` on when a step's route
+    /// names none ([`super::CodexPipeSettings::codex_path`]). `None` looks
+    /// nowhere.
     pub codex_path: Option<std::ffi::OsString>,
     /// How long after a calibration that failed for its surroundings the
     /// next one may run, doubling for each such failure in a row up to

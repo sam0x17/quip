@@ -574,6 +574,7 @@ impl PipeInner {
         &self,
         live: &Live,
         target: CalibrationTarget<'_>,
+        codex_path: Option<&std::ffi::OsStr>,
     ) -> Result<GateRun, ModelError> {
         let Some(version) = live.connection.info().codex_version() else {
             return Err(version_blocked(
@@ -596,7 +597,10 @@ impl PipeInner {
         {
             return gate.verdict.clone();
         }
-        let (verdict, unfinished, retry) = match self.decide(&version, target, force).await {
+        let (verdict, unfinished, retry) = match self
+            .decide(&version, target, codex_path, force)
+            .await
+        {
             Decision::Verdict(verdict) => (verdict, 0, None),
             Decision::Unfinished(failure) => {
                 let unfinished = unfinished.saturating_add(1);
@@ -624,10 +628,13 @@ impl PipeInner {
         verdict
     }
 
+    /// `codex_path` is the step's `PATH` for the binary search, or
+    /// [`PipeOptions::codex_path`] when it has none.
     async fn decide(
         &self,
         version: &CodexVersion,
         target: CalibrationTarget<'_>,
+        codex_path: Option<&std::ffi::OsStr>,
         force: bool,
     ) -> Decision {
         if too_old(version) {
@@ -643,7 +650,7 @@ impl PipeInner {
         let scratch = store.directory().join("scratch");
         let binary = match search_binary(
             self.options.codex_binary.as_deref(),
-            self.options.codex_path.as_deref(),
+            codex_path.or(self.options.codex_path.as_deref()),
             version,
             &scratch,
             VERSION_LIMIT,

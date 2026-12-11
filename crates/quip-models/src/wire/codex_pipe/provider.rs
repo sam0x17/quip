@@ -107,6 +107,11 @@ pub struct CodexPipeSettings {
     /// first events ([`crate::ModelEvent::Notice`]), handing each out once;
     /// off, they wait for [`super::CodexPipe::take_notices`].
     pub report_notices: bool,
+    /// The `PATH` this route's steps look for `codex` on when they
+    /// calibrate (CP §12.2): the chat's snapshot of it. `None` takes
+    /// [`super::PipeOptions::codex_path`]. It is the route's, not the
+    /// pipe's, so chats with different `PATH`s share one pipe.
+    pub codex_path: Option<std::ffi::OsString>,
 }
 
 impl CodexPipeSettings {
@@ -136,6 +141,7 @@ impl CodexPipeSettings {
             session: None,
             stream_idle: IDLE_READ_TIMEOUT,
             report_notices: false,
+            codex_path: None,
         }
     }
 }
@@ -439,7 +445,9 @@ impl CodexPipeProvider {
         let inner = &self.pipe.inner;
         let guard = inner.begin_step();
         let (live, _) = inner.connection().await.map_err(pipe_error)?;
-        let run = inner.check_version(&live, self.target()).await?;
+        let run = inner
+            .check_version(&live, self.target(), self.settings.codex_path.as_deref())
+            .await?;
         let degraded = run.raw_events == Some(false);
         let controls = self.controls(&projected, &live.connection);
         let step = Step {
@@ -507,7 +515,11 @@ impl CodexPipeProvider {
                     let run = self
                         .pipe
                         .inner
-                        .check_version(&step.live, self.target())
+                        .check_version(
+                            &step.live,
+                            self.target(),
+                            self.settings.codex_path.as_deref(),
+                        )
                         .await?;
                     if run.raw_events != Some(false) {
                         return Err(pipe::version_blocked(

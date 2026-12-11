@@ -259,6 +259,28 @@ async fn an_untested_version_without_its_binary_runs_with_the_notice() {
     no_violations(&fake.released(1).await);
 }
 
+/// A route's `PATH` is where calibration looks for `codex`, before the
+/// pipe's own: one pipe serves chats whose `PATH`s differ.
+#[tokio::test(flavor = "multi_thread")]
+async fn calibration_looks_for_codex_on_the_routes_path_first() {
+    let mut fake = Fake::start_versioned("text", UNTESTED);
+    let other = fake.codex("0.177.0", "text");
+    let codex = fake.codex(UNTESTED, "text");
+    let pipe = fake.pipe_with(PipeOptions {
+        codex_path: Some(other.parent().unwrap().as_os_str().to_owned()),
+        ..PipeOptions::default()
+    });
+    let mut settings = fake.settings(PROVIDER);
+    settings.codex_path = Some(codex.parent().unwrap().as_os_str().to_owned());
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), settings);
+    assert_eq!(answered(&provider).await, ["Hello", " from Codex."]);
+    assert_eq!(fake.codex_runs(), ["--version", "app-server"]);
+    let kept = records(&fake);
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].passed, "{:?}", kept[0].failures);
+    no_violations(&fake.released(1).await);
+}
+
 fn look_up() -> Vec<RequestMessage> {
     vec![
         RequestMessage::system("You are Quip."),

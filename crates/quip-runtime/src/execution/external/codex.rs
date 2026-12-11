@@ -143,6 +143,8 @@ struct PipeRoute {
     disabled_mcp_servers: Vec<String>,
     /// `CODEX_HOME`'s label, for the notice.
     home_label: String,
+    /// The chat's `PATH`, which calibration looks for `codex` on.
+    codex_path: Option<std::ffi::OsString>,
 }
 
 /// A usable Codex provider and the models it lists for one chat.
@@ -761,7 +763,7 @@ impl ExternalProviders {
         let presence = || self.pipes.presence(home);
         let mut selection = Selection::new(resolved, settings, presence);
         if selection.choice == TransportChoice::Refine {
-            let Some(pipe) = self.pipes.pipe(home, &settings.pipe, view.get_os("PATH")) else {
+            let Some(pipe) = self.pipes.pipe(home, &settings.pipe) else {
                 return verdict_state(settings, &selection.resolved.verdict, None);
             };
             match self.pipes.login(&pipe) {
@@ -885,10 +887,8 @@ impl ExternalProviders {
         kind: PipeKind,
         facts: &mut PipeFacts,
     ) -> CodexState {
-        let (Some(pipe), Some(state)) = (
-            self.pipes.pipe(home, &settings.pipe, view.get_os("PATH")),
-            self.pipes.state(),
-        ) else {
+        let (Some(pipe), Some(state)) = (self.pipes.pipe(home, &settings.pipe), self.pipes.state())
+        else {
             return CodexState::Unavailable {
                 code: "codex.pipe_unavailable",
                 text: "This Quip daemon has no state directory for the Codex pipe.".into(),
@@ -947,6 +947,7 @@ impl ExternalProviders {
                 catalog,
                 disabled_mcp_servers: config.view.mcp_server_names(),
                 home_label: facts.home_label.clone(),
+                codex_path: view.get_os("PATH").map(ToOwned::to_owned),
             }),
             commands: Vec::new(),
             models,
@@ -1040,6 +1041,7 @@ impl ExternalProviders {
                     seals: Some(Arc::clone(state.seals())),
                     session: pipe_settings.session_threads.then(|| session.to_string()),
                     report_notices: true,
+                    codex_path: route.codex_path.clone(),
                     ..PipeRouteSettings::new(wire, &route.provider_id, route.catalog.clone())
                 };
                 if self
@@ -1093,10 +1095,7 @@ impl ExternalProviders {
         let Ok(home) = codex_config::home(&view, &RealFs) else {
             return;
         };
-        let Some(pipe) = self
-            .pipes
-            .pipe(&home.path, &codex.pipe, view.get_os("PATH"))
-        else {
+        let Some(pipe) = self.pipes.pipe(&home.path, &codex.pipe) else {
             return;
         };
         if !pipe.has_leftovers() {
@@ -1215,6 +1214,16 @@ mod tests {
 
     /// A chat environment whose CODEX_HOME holds `config` and a catalog.
     fn configured(root: &Path, config: &str, catalog: &[CatalogEntry]) -> ChatEnvironment {
+        configured_on(root, config, catalog, "/nonexistent")
+    }
+
+    /// [`configured`] with `path` as the chat's `PATH`.
+    fn configured_on(
+        root: &Path,
+        config: &str,
+        catalog: &[CatalogEntry],
+        path: &str,
+    ) -> ChatEnvironment {
         let home = root.join("codex");
         std::fs::create_dir_all(&home).unwrap();
         let catalog_path = root.join("catalog.json");
@@ -1236,7 +1245,7 @@ mod tests {
             root.to_owned(),
             [
                 ("CODEX_HOME", home.to_str().unwrap()),
-                ("PATH", "/nonexistent"),
+                ("PATH", path),
                 ("GATEWAY_KEY", BEARER),
             ]
             .into_iter()
@@ -1504,6 +1513,41 @@ mod tests {
                 .notices
                 .is_empty()
         );
+    }
+
+    /// Chats whose `PATH`s differ share their home's pipe, so its session
+    /// threads and its thread cap, however often they resolve again; each
+    /// route carries its own chat's `PATH` for calibration.
+    #[test]
+    fn chats_with_different_paths_share_one_pipe_and_calibrate_on_their_own_path() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let config = "model = \"gpt-5.5\"\n";
+        let one = configured_on(root.path(), config, &chatgpt_catalog(), "/nonexistent");
+        let two = configured_on(root.path(), config, &chatgpt_catalog(), "/other/bin");
+        let providers = piped(&state, Some(DaemonPresence::Running), Some(chatgpt("plus")));
+        let settings = enabled(ProviderEnabled::Auto);
+        let pipe_of = |environment: &ChatEnvironment, generation| {
+            let resolution = providers.codex(environment, &settings, generation);
+            let route = route(&providers, environment, &resolution, "codex/gpt-5.5");
+            let ModelProvider::CodexPipe(provider) = &route.provider else {
+                panic!("not the pipe");
+            };
+            (
+                Arc::clone(provider.pipe()),
+                provider.settings().codex_path.clone(),
+            )
+        };
+        let (first, path) = pipe_of(&one, 0);
+        assert_eq!(path.as_deref(), Some("/nonexistent".as_ref()));
+        let (other, path) = pipe_of(&two, 0);
+        assert_eq!(path.as_deref(), Some("/other/bin".as_ref()));
+        assert!(Arc::ptr_eq(&first, &other));
+        // A new resolution of the first chat, as after the cache's TTL,
+        // still finds the same pipe.
+        let (again, _) = pipe_of(&one, 1);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(first.options().codex_path, None);
     }
 
     #[test]
