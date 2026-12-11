@@ -217,7 +217,10 @@ for example because it does not answer within two seconds, a prompt or skill
 change is saved and the panel reports that its application is pending.
 **Appearance** (also available as `/appearance`) chooses the theme and sets the
 defaults for showing thinking blocks and expanding tool output. Ctrl-T and
-Ctrl-O toggle those views in the current client.
+Ctrl-O toggle those views in the current client. Its read-only **Keybindings**
+row names the keybinding file the terminal read at startup, or `defaults`, and
+how many issues it has, for example
+`Keybindings: ~/.quip/keybindings.toml (2 issues)`.
 
 **Theme** opens Pi's theme submenu: `system`, then **automatic**, then every
 other theme the terminal found, with the current one checked. Moving the
@@ -2769,8 +2772,9 @@ ignore, and each key that two actions on the same screen both claim when the
 file set one of them. A file that cannot be read or parsed leaves Pi's
 defaults in place, and a parse error gives the parser's line and column. The
 notes leave out the file's path, which is kept beside them to head the list, as
-Pi lists a theme file's diagnostics under its path. Key handling does not read
-this keymap yet, so the file has no effect.
+Pi lists a theme file's diagnostics under its path. The Keybindings row of
+`/settings` → Appearance names the file and counts its notes. Key handling does
+not read this keymap yet, so the file has no effect.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.

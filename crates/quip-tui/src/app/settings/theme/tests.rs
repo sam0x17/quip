@@ -395,7 +395,7 @@ fn the_panel_previews_the_highlight_and_restores_the_theme_when_it_closes() {
     assert!(
         appearance_rows(&mut app)
             .iter()
-            .any(|row| row == " ▸ Theme   dark")
+            .any(|row| row == " ▸ Theme         dark")
     );
     press(&mut app, KeyCode::Enter);
     // Opening the submenu previews nothing.
@@ -424,7 +424,7 @@ fn the_panel_previews_the_highlight_and_restores_the_theme_when_it_closes() {
     assert!(
         appearance_rows(&mut app)
             .iter()
-            .any(|row| row == " ▸ Theme   mint")
+            .any(|row| row == " ▸ Theme         mint")
     );
     // Discarding the draft ends the preview.
     press(&mut app, KeyCode::Esc);
@@ -441,7 +441,7 @@ fn choosing_system_clears_the_setting_and_the_run_theme_is_noted() {
     assert!(
         appearance_rows(&mut app)
             .iter()
-            .any(|row| row == " ▸ Theme   dark (this run: light)"),
+            .any(|row| row == " ▸ Theme         dark (this run: light)"),
         "{:?}",
         appearance_rows(&mut app)
     );
@@ -454,14 +454,14 @@ fn choosing_system_clears_the_setting_and_the_run_theme_is_noted() {
     assert!(
         appearance_rows(&mut app)
             .iter()
-            .any(|row| row == " ▸ Theme   system (this run: light)")
+            .any(|row| row == " ▸ Theme         system (this run: light)")
     );
     // The same theme as this run's shows no note.
     let (_root, mut app) = chat(Some("light"), Some("light"), false);
     assert!(
         appearance_rows(&mut app)
             .iter()
-            .any(|row| row == " ▸ Theme   light")
+            .any(|row| row == " ▸ Theme         light")
     );
 }
 

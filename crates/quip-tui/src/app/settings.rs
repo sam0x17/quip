@@ -60,6 +60,10 @@ pub(super) struct Context {
     /// This run's `--use-theme`, which the terminal shows over the saved theme until a theme is
     /// saved.
     pub(super) run_theme: Option<String>,
+    /// The keybinding file in use, or `None` for Pi's defaults.
+    pub(super) keybindings: Option<PathBuf>,
+    /// How many notes the keybinding file raised.
+    pub(super) keybinding_issues: usize,
 }
 
 impl Default for Context {
@@ -72,6 +76,8 @@ impl Default for Context {
                 .collect(),
             terminal: Appearance::Dark,
             run_theme: None,
+            keybindings: None,
+            keybinding_issues: 0,
         }
     }
 }
@@ -82,13 +88,16 @@ enum AppearanceRow {
     Theme,
     ShowThinking,
     ExpandTools,
+    /// Read only: the keybinding file is edited by hand.
+    Keybindings,
     Back,
 }
 
-const APPEARANCE_ROWS: [AppearanceRow; 4] = [
+const APPEARANCE_ROWS: [AppearanceRow; 5] = [
     AppearanceRow::Theme,
     AppearanceRow::ShowThinking,
     AppearanceRow::ExpandTools,
+    AppearanceRow::Keybindings,
     AppearanceRow::Back,
 ];
 
@@ -208,7 +217,8 @@ impl Modal {
         })
     }
 
-    /// Show the app's themes, terminal appearance and `--use-theme` on the Appearance page.
+    /// Show the app's themes, terminal appearance, `--use-theme` and keybinding file on the
+    /// Appearance page.
     pub(super) fn set_context(&mut self, context: Context) {
         self.context = context;
     }
@@ -262,6 +272,19 @@ impl Modal {
             label.push_str(&format!(" (this run: {})", safe_line(run)));
         }
         label
+    }
+
+    /// `Keybindings: <file>` with ` (<n> issues)` when it has any, or `Keybindings: defaults`.
+    fn keybindings_label(&self) -> String {
+        let file = self.context.keybindings.as_deref().map_or_else(
+            || "defaults".into(),
+            |path| safe_line(&super::theme_conflicts::display(path)),
+        );
+        match self.context.keybinding_issues {
+            0 => format!("Keybindings: {file}"),
+            1 => format!("Keybindings: {file} (1 issue)"),
+            issues => format!("Keybindings: {file} ({issues} issues)"),
+        }
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -462,6 +485,7 @@ impl Modal {
                     );
                     self.show(Mode::Theme(Box::new(menu)));
                 }
+                AppearanceRow::Keybindings => {}
                 AppearanceRow::Back => self.show(Mode::Main),
                 AppearanceRow::ShowThinking | AppearanceRow::ExpandTools => unreachable!(),
             },
@@ -906,6 +930,7 @@ impl Modal {
                                         "Expand tool output",
                                         self.draft.appearance.expand_tool_output,
                                     ),
+                                    AppearanceRow::Keybindings => self.keybindings_label(),
                                     AppearanceRow::Back => "Back to settings".into(),
                                 })
                                 .collect()
@@ -1494,6 +1519,79 @@ mod tests {
         assert_eq!(modal.selected, 11);
         assert!(!modal.draft.auto_update);
         assert!(modal.original.auto_update);
+    }
+
+    #[test]
+    fn appearance_lists_the_theme_toggles_and_the_keybinding_file_by_name() {
+        let (_, mut modal) = fixture(false);
+        modal.open_appearance();
+        let shown = |modal: &mut Modal| -> Vec<String> {
+            modal
+                .rows(100, 32, Style::default(), Style::default())
+                .0
+                .iter()
+                .map(|line| line.to_string().trim_end().to_owned())
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        assert_eq!(
+            shown(&mut modal),
+            [
+                " Appearance",
+                " ▸ Theme         system",
+                "   [✔]  Show thinking",
+                "   [ ]  Expand tool output",
+                "   Keybindings   defaults",
+                "   Back to settings",
+                " ↑↓ navigate  enter select  escape/ctrl+c cancel",
+            ]
+        );
+        for (file, issues, label) in [
+            (
+                Some("/quip-test-config/keybindings.toml"),
+                2,
+                "/quip-test-config/keybindings.toml (2 issues)",
+            ),
+            (
+                Some("/quip-test-config/keybindings.json"),
+                1,
+                "/quip-test-config/keybindings.json (1 issue)",
+            ),
+            (
+                Some("/pi/agent/keybindings\u{1b}[2J.json"),
+                0,
+                "/pi/agent/keybindings.json",
+            ),
+            (None, 3, "defaults (3 issues)"),
+        ] {
+            modal.set_context(Context {
+                keybindings: file.map(PathBuf::from),
+                keybinding_issues: issues,
+                ..Context::default()
+            });
+            let rows = shown(&mut modal);
+            assert_eq!(rows[4], format!("   Keybindings   {label}"), "{rows:?}");
+        }
+        // The keybinding row is read only, and the toggles keep their rows.
+        select(&mut modal, 3);
+        assert!(matches!(modal.mode, Mode::Appearance));
+        assert_eq!(modal.selected, 3);
+        select(&mut modal, 1);
+        assert!(modal.draft.appearance.hide_thinking);
+        select(&mut modal, 2);
+        assert!(modal.draft.appearance.expand_tool_output);
+        select(&mut modal, 4);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(modal.selected, 9);
+
+        // The app hands over the file its keymap came from and the notes it raised.
+        let mut app = crate::app::tests::attached();
+        let file = PathBuf::from("/quip-test-config/keybindings.toml");
+        app.keybinding_file = Some(file.clone());
+        app.keybinding_issues = vec!["\"app.sesion.new\": unknown keybinding action".into()];
+        let context = app.settings_context();
+        assert_eq!(context.keybindings, Some(file));
+        assert_eq!(context.keybinding_issues, 1);
     }
 
     #[test]
