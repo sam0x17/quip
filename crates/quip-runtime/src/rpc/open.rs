@@ -13,7 +13,7 @@ use quip_types::{
     ClientAction, CommandResult, EventSequence, ServerResult, Session, SessionId,
     rpc::{RpcError, RpcErrorCode},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The chat [`open`] binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +23,8 @@ pub(crate) enum Target {
     New { ephemeral: bool, cwd: PathBuf },
     /// A saved chat by ID.
     Existing(SessionId),
-    /// The most recently updated saved chat in `cwd`.
+    /// The most recently updated saved chat in `cwd`, or a new saved chat
+    /// there when it has none.
     Continue { cwd: PathBuf },
 }
 
@@ -47,30 +48,7 @@ pub(crate) async fn open(
 ) -> Result<Opened, RpcError> {
     let (session, open) = match target {
         Target::New { ephemeral, cwd } => {
-            let open = EnvironmentStore::create_session_with(
-                &paths.state,
-                &cwd,
-                ephemeral,
-                SessionCreation {
-                    id: None,
-                    name: if first {
-                        setup.name.clone().unwrap_or_default()
-                    } else {
-                        String::new()
-                    },
-                },
-            )
-            .map_err(|error| RpcError::new(RpcErrorCode::Internal, error.to_string()))?;
-            let ServerResult::Command(outcome) =
-                control.request(open.clone()).await.map_err(daemon_error)?
-            else {
-                return Err(unexpected("chat creation"));
-            };
-            let CommandResult::Session(session) = outcome.result else {
-                return Err(unexpected("chat creation"));
-            };
-            let created = session.clone();
-            (session, ephemeral.then_some((open, created)))
+            create(control, paths, ephemeral, &cwd, setup, first).await?
         }
         Target::Existing(session_id) => {
             let (session, ephemeral) = turn::bind_session(control, session_id)
@@ -86,20 +64,15 @@ pub(crate) async fn open(
             }
             (session, None)
         }
-        // Continuing where there is no chat fails, as print mode's
-        // `--continue` does, rather than starting a new one.
-        Target::Continue { cwd } => {
-            let session = turn::newest_chat(control, &cwd)
-                .await
-                .map_err(daemon_error)?
-                .ok_or_else(|| {
-                    RpcError::new(
-                        RpcErrorCode::NotFound,
-                        "no previous chat exists for this working directory",
-                    )
-                })?;
-            (session, None)
-        }
+        // Continuing where there is no saved chat starts a new saved one
+        // there, as upstream's `--continue` does.
+        Target::Continue { cwd } => match turn::newest_chat(control, &cwd)
+            .await
+            .map_err(daemon_error)?
+        {
+            Some(session) => (session, None),
+            None => create(control, paths, false, &cwd, setup, first).await?,
+        },
     };
     let session_id = session.id;
     chat_setup::apply(control, session_id, setup, first)
@@ -121,6 +94,43 @@ pub(crate) async fn open(
         session,
         binding: binding.at_generation(generation),
     })
+}
+
+/// Creates a chat working in `cwd`, named by the setup when `first`, and
+/// returns it with, for an ephemeral one, the command that created it and
+/// the chat as created.
+async fn create(
+    control: &mut Client,
+    paths: &RuntimePaths,
+    ephemeral: bool,
+    cwd: &Path,
+    setup: &PreparedSetup,
+    first: bool,
+) -> Result<(Session, Option<(ClientAction, Session)>), RpcError> {
+    let open = EnvironmentStore::create_session_with(
+        &paths.state,
+        cwd,
+        ephemeral,
+        SessionCreation {
+            id: None,
+            name: if first {
+                setup.name.clone().unwrap_or_default()
+            } else {
+                String::new()
+            },
+        },
+    )
+    .map_err(|error| RpcError::new(RpcErrorCode::Internal, error.to_string()))?;
+    let ServerResult::Command(outcome) =
+        control.request(open.clone()).await.map_err(daemon_error)?
+    else {
+        return Err(unexpected("chat creation"));
+    };
+    let CommandResult::Session(session) = outcome.result else {
+        return Err(unexpected("chat creation"));
+    };
+    let created = session.clone();
+    Ok((session, ephemeral.then_some((open, created))))
 }
 
 /// The chat's journal head.
