@@ -306,3 +306,138 @@ async fn a_stopping_daemon_refuses_reloads() {
         daemon.stop().await;
     }
 }
+
+/// A connection other than the one that opened an ephemeral chat can bind it
+/// only while the chat runs a turn. So until the daemon lets a terminal's side
+/// connection bind an idle ephemeral chat, the terminal reads such a chat's
+/// inventory, and reloads it, on the connection that holds the chat.
+#[tokio::test]
+async fn a_side_connection_reaches_an_ephemeral_chat_only_while_it_runs_a_turn() {
+    let fixture = Fixture::new();
+    // A turn holds the chat's MCP connections only when a server is enabled.
+    mcp::initialize(&fixture);
+    let (provider, endpoint) = listener().await;
+    let (asked, model_asked) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, first) = request(&provider).await;
+        asked.send(()).unwrap();
+        bounded(released).await.unwrap();
+        reply(
+            &mut stream,
+            &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        vec![first]
+    })));
+    let (daemon, mut side) = fixture.start(&endpoint).await;
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let CommandResult::Session(ephemeral) =
+        command(ask(&mut owner, fixture.ephemeral_create()).await).result
+    else {
+        panic!("expected the ephemeral chat");
+    };
+    let bind = ClientAction::BindSession {
+        session_id: ephemeral.id,
+    };
+    let unknown = format!("session {} was not found", ephemeral.id);
+
+    // An idle chat: a side connection can neither bind it, nor reload it,
+    // nor read its inventory.
+    refused(
+        bounded(side.request(bind.clone())).await,
+        ErrorCode::NotFound,
+        Some(&unknown),
+    );
+    refused(
+        bounded(side.request(reload_action(ephemeral.id))).await,
+        ErrorCode::InvalidRequest,
+        Some("bind the ephemeral session before sending commands"),
+    );
+    refused(
+        bounded(side.request(ClientAction::GetSessionResources {
+            session_id: ephemeral.id,
+        }))
+        .await,
+        ErrorCode::NotFound,
+        Some(&unknown),
+    );
+    // The connection that holds it can.
+    assert_eq!(
+        reload(&mut owner, ephemeral.id).await.mcp,
+        McpReload::Restarted
+    );
+    assert!(matches!(
+        ask(
+            &mut owner,
+            ClientAction::GetSessionResources {
+                session_id: ephemeral.id
+            }
+        )
+        .await,
+        ServerResult::SessionResources(_)
+    ));
+
+    // While a turn runs, a side connection binds it and reloads it.
+    let run = start_turn(&mut owner, &ephemeral).await;
+    bounded(model_asked).await.unwrap();
+    let mut watcher = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    assert!(matches!(
+        ask(&mut watcher, bind.clone()).await,
+        ServerResult::BoundSession { session, ephemeral: true } if session.id == ephemeral.id
+    ));
+    assert_eq!(
+        reload(&mut watcher, ephemeral.id).await.mcp,
+        McpReload::NotRestarted {
+            reason: TURN_RUNNING.into()
+        }
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        finished_run(&mut owner, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(provider.finish().await.len(), 1);
+
+    // Once the turn ends, a connection that bound it meanwhile keeps it, and
+    // a new one cannot bind it.
+    assert_eq!(
+        reload(&mut watcher, ephemeral.id).await.mcp,
+        McpReload::Restarted
+    );
+    refused(
+        bounded(side.request(bind)).await,
+        ErrorCode::NotFound,
+        Some(&unknown),
+    );
+    drop((owner, watcher));
+    daemon.stop().await;
+
+    // A daemon without inference binds it the same way.
+    let (daemon, mut side) = fixture.start_config(None).await;
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let CommandResult::Session(ephemeral) =
+        command(ask(&mut owner, fixture.ephemeral_create()).await).result
+    else {
+        panic!("expected the ephemeral chat");
+    };
+    refused(
+        bounded(side.request(ClientAction::BindSession {
+            session_id: ephemeral.id,
+        }))
+        .await,
+        ErrorCode::NotFound,
+        Some(&format!("session {} was not found", ephemeral.id)),
+    );
+    refused(
+        bounded(side.request(reload_action(ephemeral.id))).await,
+        ErrorCode::InvalidRequest,
+        Some("bind the ephemeral session before sending commands"),
+    );
+    assert_eq!(
+        reload(&mut owner, ephemeral.id).await.mcp,
+        McpReload::Unavailable
+    );
+    drop(owner);
+    daemon.stop().await;
+}
