@@ -3544,8 +3544,11 @@ the current directory. A chat and the sub-agents it starts within about a
 minute share the start of their IDs, so the start of your own chat's ID never
 opens a newer sub-agent chat; the start that only a sub-agent's ID has, or its
 whole ID, still does.
-Ephemeral chats are never found; `quip resume ID` attaches to one while it
-runs. A value that matches no chat prints `No
+A whole ID can also be written in another form UUIDs take, such as without
+hyphens. The journal never holds an ephemeral chat, but `--session` with its
+whole ID attaches to one while it is answering, as `quip resume ID` does;
+`--fork` cannot copy one, and the start of its ID names nothing. A value that
+matches no chat prints `No
 session found matching 'VALUE'` in red and exits 1 before the model flags
 resolve, piped input is read or a prompt is needed. Without a daemon the
 lookup waits until the chat opens, so the flags' own errors come first and

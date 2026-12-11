@@ -967,7 +967,7 @@ async fn run_chat(
     let fork = matches!(target, ChatTarget::Fork(_));
     let named = match &target {
         ChatTarget::Session(value) | ChatTarget::Fork(value) => {
-            Some(session_flags::find(&paths, value, &process_cwd()?).await?)
+            Some(session_flags::find(&paths, value, &process_cwd()?, fork).await?)
         }
         _ => None,
     };

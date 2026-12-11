@@ -198,3 +198,90 @@ fn no_session_opens_a_chat_only_the_daemon_memory_keeps() {
     assert_eq!(output.stdout, b"done\n");
     assert!(output.stderr.is_empty(), "{output:?}");
 }
+
+/// `--session` with the whole ID of an ephemeral chat that is answering,
+/// which the journal does not name, attaches to it as `quip resume ID`
+/// does: the client asks the daemon for its running ephemeral chats, then
+/// binds that one and runs the turn there.
+#[test]
+fn a_whole_id_the_journal_does_not_name_opens_a_running_ephemeral_chat() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(&request.action, ClientAction::ResolveSession { .. }),
+            "{:?}",
+            request.action
+        );
+        reply(&mut stream, &request, ServerResult::SessionMatch(None));
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::ListEphemeral),
+            "{:?}",
+            request.action
+        );
+        let mut other = fixture.session.clone();
+        other.id = SessionId::new();
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Sessions(vec![other, fixture.session.clone()]),
+        );
+        drop(stream);
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::BindSession { session_id } if session_id == fixture.session.id),
+            "{:?}",
+            request.action
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::BoundSession {
+                session: fixture.session.clone(),
+                ephemeral: true,
+            },
+        );
+        fixture.tools(&mut stream);
+        complete_turn(&fixture, stream);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+/// `--fork` with a whole ID the journal does not name stops with the
+/// reference CLI's words without asking for the running ephemeral chats,
+/// since an ephemeral chat cannot be copied.
+#[test]
+fn a_fork_never_looks_for_an_ephemeral_chat() {
+    let fixture = Fixture::new();
+    let id = fixture.session.id.to_string();
+    let mut command = fixture.base_command();
+    command.args(["--print", "--fork", &id, "test input"]);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(&request.action, ClientAction::ResolveSession { .. }),
+            "{:?}",
+            request.action
+        );
+        reply(&mut stream, &request, ServerResult::SessionMatch(None));
+        let mut line = String::new();
+        assert_eq!(stream.read_line(&mut line).unwrap(), 0, "{line}");
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("No session found matching '{id}'\n")
+    );
+}

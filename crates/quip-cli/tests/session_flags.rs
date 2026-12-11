@@ -343,6 +343,66 @@ fn a_value_that_names_no_chat_stops_before_any_turn() {
     assert!(model.idle());
 }
 
+/// A whole ID in another form, here without hyphens and in capitals, opens
+/// the chat it names. The journal never names an ephemeral chat, and one
+/// that is not answering cannot be attached from another process, so its ID
+/// names no chat.
+#[test]
+fn a_whole_id_in_another_form_opens_its_chat_but_never_an_idle_ephemeral_one() {
+    use base64::Engine as _;
+    let fixture = Fixture::new();
+    let (_daemon, model) = start(&fixture);
+    let persistent = fixture.print("work", &["--print"]);
+    model.next();
+    let simple = persistent.0.simple().to_string().to_uppercase();
+    assert_eq!(fixture.print("other", &["--session", &simple]), persistent);
+    assert_eq!(texts(&model.next()).len(), 3);
+
+    // A connection that keeps an idle ephemeral chat open.
+    let mut owner = UnixStream::connect(fixture.root.path().join("state/daemon.sock")).unwrap();
+    let id = SessionId::new();
+    let request = ClientRequest {
+        version: PROTOCOL_VERSION,
+        request_id: CommandId::new(),
+        action: ClientAction::OpenEphemeral {
+            request: Box::new(CommandRequest::new(quip_types::Command::CreateSession {
+                id,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: fixture.path("work").to_str().unwrap().into(),
+                name: String::new(),
+                environment: None,
+                tools: None,
+            })),
+            environment: InlineEnvironment(
+                base64::engine::general_purpose::STANDARD
+                    .encode(b"SHELL=/bin/sh\0PATH=/usr/bin:/bin\0"),
+            ),
+        },
+    };
+    let mut line = serde_json::to_vec(&request).unwrap();
+    line.push(b'\n');
+    owner.write_all(&line).unwrap();
+    let mut reply = String::new();
+    BufReader::new(&owner).read_line(&mut reply).unwrap();
+    let reply: ServerResponse = serde_json::from_str(&reply).unwrap();
+    assert!(reply.result.is_ok(), "{reply:?}");
+    for (flag, value) in [("--session", id.to_string()), ("--fork", id.to_string())] {
+        let output = fixture
+            .command("work")
+            .args(["--print", flag, &value, "Say done."])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("No session found matching '{value}'\n")
+        );
+    }
+    assert!(model.idle());
+    drop(owner);
+}
+
 /// `--session FILE` imports a Quip export into a new chat, and the same
 /// file opens that chat again.
 #[test]

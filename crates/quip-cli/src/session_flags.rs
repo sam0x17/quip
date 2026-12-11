@@ -14,7 +14,7 @@ use quip_runtime::{
     chat_setup::Diagnostic,
     session_reference::{self, Reference},
 };
-use quip_types::{Session, SessionId};
+use quip_types::{ClientAction, ServerResult, Session, SessionId};
 use std::{
     error::Error,
     path::{Path, PathBuf},
@@ -86,33 +86,66 @@ impl Named {
     }
 }
 
-/// Finds the chat `value` names, working in `cwd`. A file is only named
-/// here; it is read when the chat opens.
-pub async fn find(paths: &RuntimePaths, value: &str, cwd: &Path) -> Result<Named, Box<dyn Error>> {
+/// Finds the chat `value` names, working in `cwd`, for `--fork` when `fork`
+/// is set. A file is only named here; it is read when the chat opens.
+pub async fn find(
+    paths: &RuntimePaths,
+    value: &str,
+    cwd: &Path,
+    fork: bool,
+) -> Result<Named, Box<dyn Error>> {
     let reference = match Reference::parse(value, cwd) {
         Reference::File(path) => return Ok(Named::File(path)),
         Reference::Chat(reference) => reference,
     };
     match Client::connect(paths).await {
         Ok(mut client) => Ok(Named::Chat(Box::new(
-            lookup(&mut client, &reference, cwd).await?,
+            lookup(&mut client, &reference, cwd, fork).await?,
         ))),
         Err(_) => Ok(Named::Later(reference)),
     }
 }
 
 /// The chat `reference` names, or the reference CLI's error when none does.
+/// A whole ID written in another form, such as without hyphens, is looked
+/// up as written with them. The journal never names an ephemeral chat, but
+/// `--session` with a whole ID attaches to one while it runs, as `quip
+/// resume ID` does, of which it is the alias; `--fork` cannot copy one.
 async fn lookup(
     client: &mut Client,
     reference: &str,
     cwd: &Path,
+    fork: bool,
 ) -> Result<Session, Box<dyn Error>> {
-    match session_reference::resolve(client, reference, cwd).await {
-        Ok(Some(session)) => Ok(session),
-        Ok(None) => Err(Box::new(Failure::new(format!(
-            "No session found matching '{reference}'"
-        )))),
-        Err(error) => Err(failure(error)),
+    let id = reference.parse::<SessionId>().ok();
+    let canonical = id.map_or_else(|| reference.to_owned(), |id| id.to_string());
+    match session_reference::resolve(client, &canonical, cwd).await {
+        Ok(Some(session)) => return Ok(session),
+        Ok(None) => {}
+        Err(error) => return Err(failure(error)),
+    }
+    if let Some(id) = id.filter(|_| !fork)
+        && let Some(chat) = active_ephemeral(client, id).await.map_err(failure)?
+    {
+        return Ok(chat);
+    }
+    Err(Box::new(Failure::new(format!(
+        "No session found matching '{reference}'"
+    ))))
+}
+
+/// The ephemeral chat with this ID, while it runs.
+async fn active_ephemeral(
+    client: &mut Client,
+    id: SessionId,
+) -> quip_runtime::Result<Option<Session>> {
+    match client.request(ClientAction::ListEphemeral).await? {
+        ServerResult::Sessions(chats) => Ok(chats
+            .into_iter()
+            .find(|chat| chat.id == id && !chat.archived)),
+        _ => Err(RuntimeError::State(
+            "daemon returned the wrong ephemeral chats".into(),
+        )),
     }
 }
 
@@ -136,7 +169,7 @@ pub async fn open(
     let mut client = exit::connect(paths).await?;
     let source = match named {
         Named::Chat(session) => *session,
-        Named::Later(reference) => lookup(&mut client, &reference, cwd).await?,
+        Named::Later(reference) => lookup(&mut client, &reference, cwd, fork).await?,
         Named::File(path) => {
             let imported =
                 session_reference::import(&mut client, paths, &path, fork.then_some(cwd))
