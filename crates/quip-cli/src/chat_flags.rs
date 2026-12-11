@@ -63,7 +63,9 @@ pub struct ChatFlags {
     /// under the config directory and Pi's agent directory, so a theme whose
     /// name one of those already defines keeps that definition, as in Pi. A
     /// relative path starts at the working directory.
-    // Pi takes the next argument as the path, whatever it is.
+    // Pi takes the next argument as the path, whatever it is. Here a value
+    // may start with a dash, but a subcommand name is read as the
+    // subcommand, as after the model flags.
     #[arg(
         long = "theme",
         value_name = "PATH",
@@ -493,8 +495,8 @@ mod tests {
 
     #[test]
     fn theme_flags_repeat_as_pi_reads_them() {
-        // Pi takes any next argument as --theme's path, and --no-themes may
-        // be given more than once.
+        // Pi takes the next argument as --theme's path even when it is a
+        // flag, and --no-themes may be given more than once.
         let flags = parse(&[
             "--theme",
             "a.json",

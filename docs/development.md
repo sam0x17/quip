@@ -2304,10 +2304,11 @@ and saving a theme in `/settings` ends it. `--no-themes` loads neither the
 still load, and a name can still be found in a `themes` directory, as Pi
 finds one in its own. A `--use-theme` without a theme name, or followed by an
 argument that starts with `-`, prints Pi's `Error: --use-theme requires a
-theme name` and exits 1 before anything starts. Print mode accepts the flags
-and ignores them, as Pi applies them only to its terminal. Like the model
-flags, they may also follow `resume` or `continue`, the last `--use-theme`
-wins, `--theme` paths add up, and other subcommands refuse them.
+theme name`, in command-line order with any `--thinking` warnings, and exits 1
+before anything starts. Print mode accepts the flags and ignores them, as Pi
+applies them only to its terminal. Like the model flags, they may also follow
+`resume` or `continue`, the last `--use-theme` wins, `--theme` paths add up,
+and other subcommands refuse them.
 
 A directory loads its `.json` files in name order. It follows symlinks to
 files and skips subdirectories and names that start with a dot. A `themes`
@@ -2804,9 +2805,15 @@ It differs in these ways:
   starts instead, tries to load a theme named `""` and falls back to `system`
   with its notice.
 - The theme flags also take clap's `--theme=PATH` and `--use-theme=NAME`
-  forms, which Pi reads as unknown flags. `--use-theme resume` and
-  `--use-theme continue` read the word as Quip's subcommand, so the flag has
-  no name.
+  forms, which Pi reads as unknown flags.
+- A Quip subcommand name after `--theme` or `--use-theme`, such as `resume`,
+  `stop` or `doctor`, is read as the subcommand, as it is after the model
+  flags. `--theme stop` stops with clap's `a value is required` error and exit
+  status 2, where Pi loads a theme path named `stop`, and `--use-theme doctor`
+  gets Pi's `--use-theme requires a theme name` error.
+- `--use-theme -` takes the `-` as the theme name and prints the
+  `--use-theme requires a theme name` error once. Pi prints it and then
+  `Unknown option: -`.
 
 The terminal's key bindings follow Pi 1.8.0's keybinding code, recorded in
 `crates/quip-tui/tests/fixtures/pi-keys.json` by the `pi-keys.mjs` script next
