@@ -538,3 +538,72 @@ async fn a_new_chat_under_a_trusted_parent_admits_what_its_folder_had() {
     assert_eq!(names, [NOTE_TOOL]);
     daemon.stop().await;
 }
+
+/// Starts a turn on a chat no turn has run in yet, without reading anything
+/// first.
+async fn first_turn(client: &mut Client, session: &Session) -> Run {
+    receipt_run(&command(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(prompt(session, 0))),
+        )
+        .await,
+    ))
+}
+
+#[tokio::test]
+async fn a_first_turn_sent_at_once_offers_what_the_new_chats_folder_had() {
+    let fixture = Fixture::new();
+    let first = fixture.cwd.join("first");
+    write_project(&first);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &first).await;
+    let view = trust_view(&mut client, session.id).await;
+    choose(&mut client, &view, ProjectTrustChoice::TrustParent).await;
+
+    // A client that starts the first turn as soon as the chat exists, as
+    // print mode does, gets the folder's tools in that turn's first request.
+    let second = fixture.cwd.join("second");
+    write_project(&second);
+    let chat = project_chat(&fixture, &mut client, &second).await;
+    let run = first_turn(&mut client, &chat).await;
+    let (mut stream, first_request) = request(&listener).await;
+    assert!(has_tool(&first_request));
+    reply(&mut stream, &done()).await;
+    completed(&mut client, &run).await;
+
+    // So does an ephemeral chat.
+    let third = fixture.cwd.join("third");
+    write_project(&third);
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let open = ClientAction::OpenEphemeral {
+        request: Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: third.to_str().unwrap().into(),
+            name: String::new(),
+            environment: None,
+        })),
+        environment: InlineEnvironment(String::new()),
+    };
+    let CommandResult::Session(ephemeral) = command(ask(&mut owner, open).await).result else {
+        panic!("expected the ephemeral chat");
+    };
+    let run = first_turn(&mut owner, &ephemeral).await;
+    let (mut stream, first_request) = request(&listener).await;
+    assert!(has_tool(&first_request));
+    reply(&mut stream, &done()).await;
+    completed(&mut owner, &run).await;
+
+    let snapshot = TrustStore::new(&fixture.paths.state).snapshot();
+    for folder in [&second, &third] {
+        assert_eq!(
+            snapshot.file.records[folder.to_str().unwrap()].decided_by,
+            DecidedBy::Baseline(fixture.cwd.to_str().unwrap().into())
+        );
+    }
+    drop(owner);
+    daemon.stop().await;
+}

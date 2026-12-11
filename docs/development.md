@@ -1174,10 +1174,12 @@ and project extensions never start yet.
 When a root chat is created in a folder whose nearest saved decision trusts a
 parent folder, the daemon records the folder's current resources as approved
 for it, after answering the request that created the chat. They start in that
-chat at once, while a server added to the folder later waits for a decision.
-A trust read or model request of the chat waits up to 10 seconds for that
-record; if it cannot be written, the chat's trust view says why and the
-resources stay pending. Forks, imports and reloads never record one. At start
+chat at once, also in a first turn the client starts as soon as the chat
+exists, while a server added to the folder later waits for a decision. A trust
+read or model request of the chat waits up to 10 seconds for that record, and
+none is written once the chat's agent has prepared a tool call, which could
+have changed the folder; if it cannot be written, the chat's trust view says
+why and the resources stay pending. Forks, imports and reloads never record one. At start
 the daemon removes saved grants of chats that no longer exist or whose folder
 changed.
 

@@ -1491,8 +1491,8 @@ fn a_new_chat_under_a_trusted_parent_records_its_baseline() {
     fixture.record(&fixture.top, true, None);
     let session = SessionId::new();
     let scan = fixture.scan();
-    let baseline = |chat: BaselineChat<'_>, runs: &dyn Fn() -> bool| {
-        baseline_new_chat(&fixture.store, &chat, runs, &unknown).unwrap()
+    let baseline = |chat: BaselineChat<'_>, acted: &dyn Fn() -> bool| {
+        baseline_new_chat(&fixture.store, &chat, acted, &unknown).unwrap()
     };
     let chat = BaselineChat {
         session_id: session,
@@ -1537,8 +1537,8 @@ fn a_new_chat_under_a_trusted_parent_records_its_baseline() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Skip {
     Child,
-    Runs,
-    RunStartedBeforeTheLock,
+    Acted,
+    ActedBeforeTheLock,
     TooMany,
     OwnRecord,
     UntrustedParent,
@@ -1552,8 +1552,8 @@ enum Skip {
 fn a_baseline_is_skipped_unless_every_condition_holds() {
     for case in [
         Skip::Child,
-        Skip::Runs,
-        Skip::RunStartedBeforeTheLock,
+        Skip::Acted,
+        Skip::ActedBeforeTheLock,
         Skip::TooMany,
         Skip::OwnRecord,
         Skip::UntrustedParent,
@@ -1594,25 +1594,25 @@ fn a_baseline_is_skipped_unless_every_condition_holds() {
             scan: &scan,
             ephemeral_grant: (case == Skip::EphemeralGrant).then_some(&ephemeral),
         };
-        // The second check, under the lock, sees a run that started after
-        // the first.
+        // The second check, under the lock, sees a tool call the chat's
+        // agent prepared after the first.
         let checks = Cell::new(0);
-        let has_runs = || {
+        let has_acted = || {
             checks.set(checks.get() + 1);
             match case {
-                Skip::Runs => true,
-                Skip::RunStartedBeforeTheLock => checks.get() > 1,
+                Skip::Acted => true,
+                Skip::ActedBeforeTheLock => checks.get() > 1,
                 _ => false,
             }
         };
         let before = fixture.store_bytes();
         assert_eq!(
-            baseline_new_chat(&fixture.store, &chat, &has_runs, &unknown).unwrap(),
+            baseline_new_chat(&fixture.store, &chat, &has_acted, &unknown).unwrap(),
             BaselineOutcome::Skipped,
             "{case:?}"
         );
         assert_eq!(fixture.store_bytes(), before, "{case:?}");
-        if case == Skip::RunStartedBeforeTheLock {
+        if case == Skip::ActedBeforeTheLock {
             assert_eq!(checks.get(), 2);
         }
     }

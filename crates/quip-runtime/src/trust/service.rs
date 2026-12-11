@@ -43,6 +43,8 @@ use tokio::sync::{Semaphore, oneshot, watch};
 const BASELINE_WAIT: Duration = Duration::from_secs(10);
 /// Most failed baselines whose diagnostic the service keeps for views.
 const MAX_BASELINE_FAILURES: usize = 128;
+/// Most runs of a new chat a baseline looks through for a tool call.
+const MAX_BASELINE_RUNS: u32 = 16;
 /// Scans and store writes that may run at once.
 const WORKERS: usize = 4;
 
@@ -352,11 +354,12 @@ impl ProjectTrust {
             .as_ref()
             .and_then(|cell| lock(cell).clone());
         let id = chat.session.id;
-        // A run that cannot be looked up counts, so nothing is written.
-        let has_runs = || {
-            call_blocking(journal, move |store| store.list_runs(Some(id), None, 1))
-                .is_none_or(|runs| !runs.is_empty())
-        };
+        // The journal records a tool call before it starts, so a tool that
+        // could have written the folder before the scan is found here. A
+        // chat that cannot be looked up counts as having acted, so nothing
+        // is written.
+        let has_acted =
+            || call_blocking(journal, move |store| agent_acted(store, id)).unwrap_or(true);
         let presence = self.presence(durable);
         baseline_new_chat(
             &self.store,
@@ -366,7 +369,7 @@ impl ProjectTrust {
                 scan: &scan,
                 ephemeral_grant: grant.as_ref(),
             },
-            &has_runs,
+            &has_acted,
             &presence,
         )
         .map(drop)
@@ -574,6 +577,32 @@ impl ChatSource {
     }
 }
 
+/// Whether the chat's agent has prepared a tool call in any of its runs. A
+/// run alone writes nothing: a chat's first turn may start before its
+/// baseline is recorded, and waits for it before the model is asked. A
+/// chat with [`MAX_BASELINE_RUNS`] runs or more is no new chat and counts
+/// as having acted.
+fn agent_acted(store: &Store, id: SessionId) -> quip_store::Result<bool> {
+    let mut after = None;
+    let mut seen = 0;
+    loop {
+        let runs = store.list_runs(Some(id), after, MAX_BASELINE_RUNS)?;
+        let Some(last) = runs.last() else {
+            return Ok(false);
+        };
+        for run in &runs {
+            if !store.list_run_tools(run.id, None, 1)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        seen += runs.len();
+        if seen >= MAX_BASELINE_RUNS as usize {
+            return Ok(true);
+        }
+        after = Some(last.id);
+    }
+}
+
 /// What the journal holds for a chat with a grant.
 enum Lookup {
     Present { archived: bool, cwd: String },
@@ -617,3 +646,6 @@ fn scan_error(error: ScanError) -> ProtocolError {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests;

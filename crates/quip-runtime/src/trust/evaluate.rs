@@ -717,15 +717,17 @@ pub enum BaselineOutcome {
 /// Records the resources of a new chat's folder as approved, in a baseline
 /// record, when an explicitly trusted parent folder governs it, so that
 /// resources an agent writes later stay pending. It writes only for a root
-/// chat with no runs, no grant for the folder and no applicable record of
-/// the folder's own, whose nearest explicit record above is trusted, and
-/// whose manifest is neither empty nor truncated. The conditions are checked
-/// again under the store lock, `has_runs` included. It never runs for a
-/// fork, clone, transfer, import, attach, reload or model request.
+/// chat whose agent has prepared no tool call, which `has_acted` reports,
+/// with no grant for the folder and no applicable record of the folder's
+/// own, whose nearest explicit record above is trusted, and whose manifest
+/// is neither empty nor truncated. A run alone does not count, so a first
+/// turn that waits for the baseline does not prevent it. The conditions are
+/// checked again under the store lock, `has_acted` included. It never runs
+/// for a fork, clone, transfer, import, attach, reload or model request.
 pub fn baseline_new_chat(
     store: &TrustStore,
     chat: &BaselineChat<'_>,
-    has_runs: &dyn Fn() -> bool,
+    has_acted: &dyn Fn() -> bool,
     chats: &dyn Fn(SessionId) -> ChatPresence,
 ) -> Result<BaselineOutcome, TrustError> {
     let root = root_text(chat.scan);
@@ -734,7 +736,7 @@ pub fn baseline_new_chat(
         || chat.ephemeral_grant.is_some_and(applies)
         || chat.scan.truncated
         || chat.scan.manifest().next().is_none()
-        || has_runs()
+        || has_acted()
     {
         return Ok(BaselineOutcome::Skipped);
     }
@@ -754,7 +756,7 @@ pub fn baseline_new_chat(
         let Some(parent) = eligible(change.file()) else {
             return Ok(BaselineOutcome::Skipped);
         };
-        if has_runs() {
+        if has_acted() {
             return Ok(BaselineOutcome::Skipped);
         }
         change.set_record(
