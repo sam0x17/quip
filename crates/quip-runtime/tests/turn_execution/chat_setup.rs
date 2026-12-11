@@ -502,3 +502,85 @@ async fn a_model_scope_starts_a_new_chat_and_leaves_a_used_chat_on_its_model() {
     drop(client);
     daemon.stop().await;
 }
+
+/// `--models primary:high,alternate` and then the requests Ctrl+P sends:
+/// the chat starts on `primary` at `high`, `alternate`, which the scope
+/// gives no level, keeps the chat's level, and returning to `primary`
+/// restores `high` after the level changed on `alternate`.
+#[tokio::test]
+async fn ctrl_p_requests_keep_the_chat_level_and_restore_a_scoped_one() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start_config(Some(config(endpoint))).await;
+    let setup = ChatSetup {
+        models: ModelRequest {
+            scope: Some(vec!["primary:high".into(), "alternate".into()]),
+            ..ModelRequest::default()
+        },
+        ..ChatSetup::default()
+    };
+    let (prepared, diagnostics) = bounded(chat_setup::prepare(&mut client, &setup))
+        .await
+        .unwrap();
+    assert!(diagnostics.is_empty());
+    let chat = fixture.session(&mut client).await;
+    bounded(apply(
+        &mut client,
+        chat.id,
+        &prepared,
+        true,
+        ChatOrigin::Created,
+    ))
+    .await
+    .unwrap();
+    let started = models(&mut client, chat.id).await;
+    let shown =
+        |state: &ChatModelState| (state.display.model.clone(), state.display.thinking.clone());
+    assert_eq!(shown(&started), ("primary".into(), "high".into()));
+
+    let mut state = started;
+    for (change, expected) in [
+        (
+            ChatModelChange::Model("alternate".into()),
+            ("alternate", "high"),
+        ),
+        (
+            ChatModelChange::Thinking(ReasoningLevel::Low),
+            ("alternate", "low"),
+        ),
+        (
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Model("primary".into()),
+                ChatModelChange::Thinking(ReasoningLevel::High),
+            ]),
+            ("primary", "high"),
+        ),
+    ] {
+        let ServerResult::ChatModels(next) = ask(
+            &mut client,
+            ClientAction::SetChatModels(ChatModelUpdate {
+                session_id: chat.id,
+                expected_revision: state.preferences.revision,
+                change,
+            }),
+        )
+        .await
+        else {
+            panic!("expected updated chat model settings");
+        };
+        assert_eq!(next.preferences.revision, state.preferences.revision + 1);
+        assert_eq!(shown(&next), (expected.0.into(), expected.1.into()));
+        // The scope and its level stay as `--models` saved them.
+        assert_eq!(
+            next.preferences.scoped_models,
+            ["primary".to_owned(), "alternate".to_owned()]
+        );
+        assert_eq!(
+            next.preferences.scoped_thinking,
+            [("primary".to_owned(), ReasoningLevel::High.into())].into()
+        );
+        state = next;
+    }
+    drop(client);
+    daemon.stop().await;
+}
