@@ -14,6 +14,8 @@ pub(super) struct OutputTail {
     text: String,
     /// Decoded bytes dropped from the front of `text`.
     dropped: u64,
+    /// Raw bytes read.
+    read: u64,
     /// The start of a character whose remaining bytes have not arrived: at
     /// most 3 bytes.
     incomplete: Vec<u8>,
@@ -21,6 +23,7 @@ pub(super) struct OutputTail {
 
 impl OutputTail {
     pub(super) fn push(&mut self, bytes: &[u8]) {
+        self.read += bytes.len() as u64;
         let joined;
         let input = if self.incomplete.is_empty() {
             bytes
@@ -54,6 +57,13 @@ impl OutputTail {
     /// The kept text and the decoded bytes dropped before it.
     pub(super) fn snapshot(&self) -> (String, u64) {
         (self.text.clone(), self.dropped)
+    }
+
+    /// The raw bytes the decoded text came from: every byte read but the
+    /// start of a character still arriving. A client continuing from the
+    /// raw output starts there, wherever invalid bytes were replaced.
+    pub(super) fn raw_end(&self) -> u64 {
+        self.read - self.incomplete.len() as u64
     }
 
     fn append(&mut self, text: &str) {
@@ -164,6 +174,25 @@ mod tests {
             tail.snapshot().0,
             String::from_utf8_lossy(b"a\xffb\xe2\x82c\xc0\x80\xed\xa0\x80d")
         );
+    }
+
+    #[test]
+    fn the_raw_end_counts_the_bytes_decoded_so_far() {
+        let mut tail = OutputTail::default();
+        // A U+FFFD the command printed is three raw bytes, as decoded.
+        tail.push("a\u{fffd}b".as_bytes());
+        assert_eq!((tail.snapshot().0.len(), tail.raw_end()), (5, 5));
+        // A replaced byte is one raw byte and three decoded; the start of a
+        // character still arriving is neither yet.
+        tail.push(b"\xff\xe2\x82");
+        assert_eq!((tail.snapshot().0.len(), tail.raw_end()), (8, 6));
+        tail.push(b"\xac");
+        assert_eq!((tail.snapshot().0.len(), tail.raw_end()), (11, 9));
+        // Dropping the front changes neither end.
+        tail.push(&[b'x'; TAIL_BYTES]);
+        let (text, dropped) = tail.snapshot();
+        assert_eq!(dropped as usize + text.len(), 11 + TAIL_BYTES);
+        assert_eq!(tail.raw_end(), 9 + TAIL_BYTES as u64);
     }
 
     #[test]

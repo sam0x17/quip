@@ -387,6 +387,12 @@ pub struct UserShellRecord {
     /// Running commands and older daemons omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printed_bytes: Option<u64>,
+    /// While the command runs, the bytes of its raw output that its decoded
+    /// output up to the end of `output` came from. It differs from
+    /// `output_offset + output.len()` only where invalid bytes became
+    /// U+FFFD. Finished commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_raw_end: Option<u64>,
 }
 
 fn is_zero(value: &u64) -> bool {

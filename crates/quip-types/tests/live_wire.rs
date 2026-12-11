@@ -145,6 +145,7 @@ fn shell(output_offset: u64) -> UserShellRecord {
         artifact: None,
         output_offset,
         printed_bytes: None,
+        output_raw_end: None,
     }
 }
 
@@ -183,4 +184,22 @@ fn a_finished_shell_record_says_where_its_notes_start_and_older_ones_do_not() {
     );
     let read: UserShellRecord = serde_json::from_value(running).unwrap();
     assert_eq!(read.printed_bytes, None);
+}
+
+#[test]
+fn a_running_shell_record_says_which_raw_bytes_its_output_came_from() {
+    let older = serde_json::to_value(shell(0)).unwrap();
+    assert!(older.get("output_raw_end").is_none(), "{older}");
+    let newer = UserShellRecord {
+        output_raw_end: Some(4),
+        ..shell(0)
+    };
+    let written = serde_json::to_value(&newer).unwrap();
+    assert_eq!(written["output_raw_end"], 4);
+    assert_eq!(
+        serde_json::from_value::<UserShellRecord>(written).unwrap(),
+        newer
+    );
+    let read: UserShellRecord = serde_json::from_value(older).unwrap();
+    assert_eq!(read.output_raw_end, None);
 }

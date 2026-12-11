@@ -217,6 +217,7 @@ mod tests {
             artifact: None,
             output_offset: 0,
             printed_bytes: None,
+            output_raw_end: None,
         }
     }
 

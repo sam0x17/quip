@@ -20,8 +20,9 @@
 //! that fell between two polls is skipped, and the next record says
 //! `"gap": true`. When the command ends, the records finish its output:
 //! from the final output up to the notes Quip adds about how the command
-//! ended, or from the full captured output when the final one is shortened,
-//! or with a last `gap` record when neither can continue them exactly.
+//! ended, or, when the final one is shortened, from the full captured output
+//! at the raw byte the daemon says the last poll's output ended on, or with
+//! a last `gap` record when neither can continue them exactly.
 
 use super::{Answer, Data, Outcome, Request, fields};
 use crate::rpc::{
@@ -614,9 +615,8 @@ impl Updates<'_> {
 struct Streamed {
     /// The byte of the decoded output the records reached.
     end: u64,
-    /// The records skipped nothing and replaced nothing, so `end` is also
-    /// the byte of the raw output they reached.
-    exact: bool,
+    /// The byte of the raw output that `end` was decoded from, when known.
+    raw: Option<u64>,
 }
 
 /// What finishes the records once the command ended.
@@ -634,18 +634,30 @@ impl Streamed {
     fn new() -> Self {
         Self {
             end: 0,
-            exact: true,
+            raw: Some(0),
         }
     }
 
     /// The record a running command's output adds, if any. The output is
     /// the newest part of the decoded output, from `output_offset`.
     fn running(&mut self, shell: &UserShellRecord) -> Option<Update> {
+        let before = self.end;
         let Delta { text, lost } = delta(&mut self.end, shell.output_offset, &shell.output);
-        // A replaced invalid byte decodes to more bytes than it was.
-        if lost > 0 || text.contains(char::REPLACEMENT_CHARACTER) {
-            self.exact = false;
-        }
+        let stop = shell
+            .output_offset
+            .saturating_add(shell.output.len() as u64);
+        self.raw = match shell.output_raw_end {
+            Some(raw) => (self.end == stop).then_some(raw),
+            // An older daemon does not say. Its raw and decoded offsets
+            // agree while the records skip nothing and show no U+FFFD,
+            // which may stand for one to three invalid bytes.
+            None => self
+                .raw
+                .filter(|raw| {
+                    *raw == before && lost == 0 && !text.contains(char::REPLACEMENT_CHARACTER)
+                })
+                .map(|_| self.end),
+        };
         (lost > 0 || !text.is_empty()).then(|| Update {
             delta: text.to_owned(),
             gap: lost > 0,
@@ -674,11 +686,11 @@ impl Streamed {
                 gap: false,
             }));
         }
-        match &shell.artifact {
-            Some(artifact) if self.exact && artifact.byte_length == self.end => Rest::Text(None),
-            Some(artifact) if self.exact && artifact.byte_length > self.end => Rest::Captured {
+        match (&shell.artifact, self.raw) {
+            (Some(artifact), Some(raw)) if artifact.byte_length == raw => Rest::Text(None),
+            (Some(artifact), Some(raw)) if artifact.byte_length > raw => Rest::Captured {
                 artifact: artifact.clone(),
-                from: self.end,
+                from: raw,
             },
             _ => Rest::Lost,
         }
@@ -846,6 +858,7 @@ mod tests {
             artifact: None,
             output_offset,
             printed_bytes: None,
+            output_raw_end: None,
         }
     }
 
@@ -879,10 +892,10 @@ mod tests {
         assert_eq!(streamed.running(&running("one\n", 0)), None);
         // A tail that dropped its start continues where the records ended.
         assert_eq!(streamed.running(&running("e\ntwo\n", 2)), text("two\n"));
+        assert_eq!(streamed.raw, Some(8));
         assert_eq!(streamed.finished(&finished("one\ntwo\nend\n", None)), {
             Rest::Text(text("end\n"))
         });
-        assert!(streamed.exact);
     }
 
     #[test]
@@ -927,14 +940,15 @@ mod tests {
             }),
             "bytes 4 to 8 were never seen"
         );
-        assert!(!streamed.exact);
+        assert_eq!(streamed.raw, None, "an older daemon's raw offset is lost");
         // A final output that is not shortened is the whole output, so the
         // records still finish exactly.
         assert_eq!(
             streamed.finished(&finished("0123456789ab", None)),
             Rest::Text(text("ab"))
         );
-        // A shortened one after a gap cannot be continued.
+        // A shortened one after a gap cannot be continued from an older
+        // daemon's records.
         let mut gapped = Streamed::new();
         gapped.running(&running("01", 0));
         gapped.running(&running("89", 8));
@@ -960,7 +974,8 @@ mod tests {
             complete.finished(&finished("6789", Some(10))),
             Rest::Text(None)
         );
-        // A replacement character means the decoded and raw offsets differ.
+        // An older daemon's replacement character may have been fewer raw
+        // bytes.
         let mut replaced = Streamed::new();
         replaced.running(&running("a\u{FFFD}b", 0));
         assert_eq!(replaced.finished(&finished("b", Some(9))), Rest::Lost);
@@ -972,6 +987,47 @@ mod tests {
             ..finished("c", Some(9))
         };
         assert_eq!(missing.finished(&shell), Rest::Lost);
+    }
+
+    /// A running record from a daemon that says where its decoded output's
+    /// end came from in the raw output.
+    fn decoded(output: &str, output_offset: u64, raw_end: u64) -> UserShellRecord {
+        UserShellRecord {
+            output_raw_end: Some(raw_end),
+            ..running(output, output_offset)
+        }
+    }
+
+    #[test]
+    fn the_daemon_s_raw_offset_continues_a_shortened_output_exactly() {
+        let captured = |shell: &UserShellRecord, from| Rest::Captured {
+            artifact: shell.artifact.clone().unwrap(),
+            from,
+        };
+        // A U+FFFD the command printed is three raw bytes, as decoded.
+        let mut printed = Streamed::new();
+        printed.running(&decoded("a\u{FFFD}b", 0, 5));
+        let shell = finished("b", Some(9));
+        assert_eq!(printed.finished(&shell), captured(&shell, 5));
+        // A replaced invalid byte is one.
+        let mut replaced = Streamed::new();
+        replaced.running(&decoded("a\u{FFFD}b", 0, 3));
+        assert_eq!(replaced.finished(&shell), captured(&shell, 3));
+        // After a gap the records go on from where the last poll ended.
+        let mut gapped = Streamed::new();
+        gapped.running(&decoded("01", 0, 2));
+        assert!(gapped.running(&decoded("89", 8, 10)).unwrap().gap);
+        let shell = finished("9ab", Some(12));
+        assert_eq!(gapped.finished(&shell), captured(&shell, 10));
+        // Raw output past what was captured cannot be continued.
+        let mut beyond = Streamed::new();
+        beyond.running(&decoded("abc", 0, 3));
+        assert_eq!(beyond.finished(&finished("c", Some(2))), Rest::Lost);
+        // An older daemon's record after a replaced byte loses the offset.
+        let mut mixed = Streamed::new();
+        mixed.running(&decoded("a\u{FFFD}", 0, 2));
+        mixed.running(&running("a\u{FFFD}b", 0));
+        assert_eq!(mixed.raw, None);
     }
 
     #[test]

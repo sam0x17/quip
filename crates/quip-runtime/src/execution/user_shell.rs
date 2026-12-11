@@ -70,12 +70,8 @@ impl ProcessObserver for ShellObserver {
 
 impl ActiveShell {
     fn snapshot(&self) -> UserShellRecord {
-        let (output, output_offset) = self
-            .observer
-            .preview
-            .lock()
-            .expect("shell output preview")
-            .snapshot();
+        let preview = self.observer.preview.lock().expect("shell output preview");
+        let (output, output_offset) = preview.snapshot();
         UserShellRecord {
             request: self.request.clone(),
             status: UserShellStatus::Running,
@@ -84,6 +80,7 @@ impl ActiveShell {
             artifact: None,
             output_offset,
             printed_bytes: None,
+            output_raw_end: Some(preview.raw_end()),
         }
     }
 }
@@ -290,6 +287,7 @@ impl Supervisor {
                     artifact: None,
                     output_offset: 0,
                     printed_bytes: Some(0),
+                    output_raw_end: None,
                 };
                 let terminal = record.clone();
                 journal
@@ -381,6 +379,7 @@ impl Supervisor {
             artifact: outcome.artifact,
             output_offset: 0,
             printed_bytes: Some(outcome.printed_bytes),
+            output_raw_end: None,
         };
         let journal = shell
             .ephemeral

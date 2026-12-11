@@ -358,6 +358,7 @@ fn shell(status: UserShellStatus, output: &str, output_offset: u64) -> UserShell
         artifact: None,
         output_offset,
         printed_bytes: None,
+        output_raw_end: None,
     }
 }
 
@@ -508,6 +509,51 @@ async fn a_shortened_final_output_is_finished_from_the_full_captured_output() {
         answer["fullOutput"],
         serde_json::to_value(quip_types::rpc::RpcBlobRef::from(artifact)).unwrap()
     );
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_shortened_output_after_a_replaced_byte_goes_on_from_the_raw_byte_the_daemon_names() {
+    let fixture = fixture();
+    // One invalid byte decodes to three; the running output ends after it
+    // at raw byte 3 and decoded byte 5.
+    let mut full = b"a\xffb".to_vec();
+    full.extend_from_slice(&[b'x'; 64]);
+    full.extend_from_slice("\u{FFFD}yz".as_bytes());
+    let artifact = BlobRef {
+        sha256: "e".repeat(64),
+        byte_length: full.len() as u64,
+        media_type: "application/octet-stream".into(),
+    };
+    fixture
+        .daemon
+        .blobs
+        .lock()
+        .unwrap()
+        .insert(artifact.sha256.clone(), full.clone());
+    fixture.daemon.shells.lock().unwrap().extend([
+        UserShellRecord {
+            output_raw_end: Some(3),
+            ..shell(UserShellStatus::Running, "a\u{FFFD}b", 0)
+        },
+        UserShellRecord {
+            truncated: true,
+            artifact: Some(artifact),
+            printed_bytes: Some(5),
+            ..shell(UserShellStatus::Completed { exit_code: 0 }, "\u{FFFD}yz", 0)
+        },
+    ]);
+    let (mut stdin, mut lines, serving) = serving(&fixture).await;
+    send(
+        &mut stdin,
+        &[json!({"id": "b", "type": "bash", "command": "binary"})],
+    )
+    .await;
+    let records = until_answer(&mut lines, "b").await;
+    let written = updates(&records);
+    assert!(written.iter().all(|(_, gap)| !gap), "{written:?}");
+    let text: String = written.iter().map(|(delta, _)| delta.as_str()).collect();
+    assert_eq!(text, String::from_utf8_lossy(&full));
     serving.abort();
 }
 
