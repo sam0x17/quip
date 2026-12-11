@@ -11,8 +11,9 @@
 use crate::{Client, Result, RuntimeError, model_select};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, ClientAction, Command,
-    CommandRequest, ErrorCode, ProjectTrustChoice, ProjectTrustUpdate, ProjectTrustView,
-    ProtocolError, ResourceTrustState, ServerResult, SessionId, ThinkingLevel,
+    CommandRequest, DecisionSource, DefaultProjectTrust, ErrorCode, ProjectTrustChoice,
+    ProjectTrustUpdate, ProjectTrustView, ProtocolError, ResourceTrustState, ServerResult,
+    SessionId, ThinkingLevel,
 };
 
 /// `--provider`, `--model` and `--thinking` as given.
@@ -253,12 +254,13 @@ pub async fn apply(
 /// current MCP servers and extensions start in this chat alone, or "do not
 /// trust (this session only)" with `--no-approve`. It is sent again for each
 /// chat the process opens, so a resumed chat approves what its folder holds
-/// now. A child chat follows its root chat and is left as it is.
+/// now. A child chat follows its root chat and is left as it is, and a
+/// decision that would change nothing is not sent ([`grant_decides`]).
 async fn apply_trust(client: &mut Client, session_id: SessionId, trusted: bool) -> Result<()> {
     let mut retried = false;
     loop {
         let view = read_trust(client, session_id).await?;
-        if view.child_of.is_some() {
+        if view.child_of.is_some() || !grant_decides(&view, trusted) {
             return Ok(());
         }
         let update = ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
@@ -277,6 +279,43 @@ async fn apply_trust(client: &mut Client, session_id: SessionId, trusted: bool) 
             result => return result.map(drop),
         }
     }
+}
+
+/// Whether the chat's own decision, trusted when `trusted`, can change what
+/// starts in the chat `view` shows. A persistent chat keeps its decision
+/// until the chat is deleted, and a `--no-approve` one is never evicted, so
+/// saving one that decides nothing, once per run of a command in a loop,
+/// would fill the store. Unless it replaces the chat's decision of the other
+/// kind, it is not saved when:
+///
+/// - the folder defines no valid resource and `default_project_trust` is
+///   not `always`, so nothing starts with or without it; or
+/// - with `--no-approve`, a saved decision or the chat's own already keeps
+///   the folder untrusted. A later decision replaces either alike; only
+///   removing that decision would leave the folder to be decided again.
+///
+/// A resource added to the folder later then follows the folder's decision
+/// and the policy, as in a chat opened without the flag: it starts only if a
+/// saved decision approved exactly that resource, or the policy becomes
+/// `always`.
+fn grant_decides(view: &ProjectTrustView, trusted: bool) -> bool {
+    if view.session_grant == Some(!trusted) {
+        return true;
+    }
+    let none_valid = view.omitted_resources == 0
+        && view
+            .resources
+            .iter()
+            .all(|resource| matches!(resource.state, ResourceTrustState::Invalid { .. }));
+    if none_valid && view.policy != DefaultProjectTrust::Always {
+        return false;
+    }
+    let kept_untrusted = !view.folder.trusted
+        && !matches!(
+            view.folder.source,
+            DecisionSource::Policy | DecisionSource::Undecided
+        );
+    trusted || !kept_untrusted
 }
 
 async fn read_trust(client: &mut Client, session_id: SessionId) -> Result<ProjectTrustView> {
@@ -397,8 +436,8 @@ fn unexpected(what: &str) -> RuntimeError {
 mod tests {
     use super::*;
     use quip_types::{
-        ChangedPart, ChatModelPreferences, DecisionSource, DefaultProjectTrust, DisplayProfile,
-        FolderDecision, ProjectResourceInfo, ProjectResourceKind, ReasoningLevel,
+        ChangedPart, ChatModelPreferences, DisplayProfile, FolderDecision, ProjectResourceInfo,
+        ProjectResourceKind, ReasoningLevel,
     };
 
     #[test]
@@ -481,6 +520,122 @@ mod tests {
             )),
             Some(CHANGED_NOTICE)
         );
+    }
+
+    #[test]
+    fn a_chat_decision_that_changes_nothing_is_not_saved() {
+        let resource = |state| ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "./server.sh".into(),
+            state,
+            admitted: false,
+        };
+        let invalid = || {
+            resource(ResourceTrustState::Invalid {
+                reason: "no such file".into(),
+            })
+        };
+        let view = |source, trusted, resources| ProjectTrustView {
+            session_id: SessionId::new(),
+            root: "/work".into(),
+            parent: Some("/".into()),
+            saved: None,
+            session_grant: None,
+            folder: FolderDecision { trusted, source },
+            effective_trusted: trusted,
+            child_of: None,
+            policy: DefaultProjectTrust::Ask,
+            prompt: None,
+            manifest_digest: "sha256:0".into(),
+            resources,
+            omitted_resources: 0,
+            diagnostics: Vec::new(),
+            store_problem: None,
+        };
+        let undecided = |resources| view(DecisionSource::Undecided, false, resources);
+        let denied = |resources| {
+            view(
+                DecisionSource::Record {
+                    path: "/work".into(),
+                },
+                false,
+                resources,
+            )
+        };
+        let decides =
+            |view: &ProjectTrustView| (grant_decides(view, true), grant_decides(view, false));
+
+        // No valid resource: nothing starts either way.
+        assert_eq!(decides(&undecided(Vec::new())), (false, false));
+        assert_eq!(decides(&undecided(vec![invalid()])), (false, false));
+        assert_eq!(decides(&denied(vec![invalid()])), (false, false));
+        let trusted_above = view(
+            DecisionSource::Inherited { path: "/".into() },
+            true,
+            Vec::new(),
+        );
+        assert_eq!(decides(&trusted_above), (false, false));
+        // Valid resources past the 64 the view lists may start.
+        let omitted = ProjectTrustView {
+            omitted_resources: 1,
+            ..undecided(vec![invalid()])
+        };
+        assert_eq!(decides(&omitted), (true, true));
+        // `always` starts resources the folder gains later.
+        let always = ProjectTrustView {
+            policy: DefaultProjectTrust::Always,
+            ..undecided(Vec::new())
+        };
+        assert_eq!(decides(&always), (true, true));
+        // The chat's decision of the other kind is replaced.
+        let approved = ProjectTrustView {
+            session_grant: Some(true),
+            ..undecided(Vec::new())
+        };
+        assert_eq!(decides(&approved), (false, true));
+        let refused = ProjectTrustView {
+            session_grant: Some(false),
+            ..undecided(Vec::new())
+        };
+        assert_eq!(decides(&refused), (true, false));
+
+        // Valid resources: --approve always decides, and --no-approve
+        // unless a saved decision or the chat's own keeps the folder
+        // untrusted.
+        let new = || vec![resource(ResourceTrustState::New)];
+        assert_eq!(decides(&undecided(new())), (true, true));
+        let never = ProjectTrustView {
+            policy: DefaultProjectTrust::Never,
+            ..view(DecisionSource::Policy, false, new())
+        };
+        assert_eq!(decides(&never), (true, true));
+        assert_eq!(
+            decides(&view(DecisionSource::Policy, true, new())),
+            (true, true)
+        );
+        let ancestor = DecisionSource::Inherited { path: "/".into() };
+        assert_eq!(decides(&view(ancestor.clone(), true, new())), (true, true));
+        assert_eq!(decides(&view(ancestor, false, new())), (true, false));
+        assert_eq!(
+            decides(&denied(vec![resource(ResourceTrustState::Disabled)])),
+            (true, false)
+        );
+        let own = ProjectTrustView {
+            session_grant: Some(false),
+            ..view(DecisionSource::Grant, false, new())
+        };
+        assert_eq!(decides(&own), (true, false));
+        // A trusted grant that a newer untrusted record replaced is
+        // replaced in turn, so that removing the record cannot bring it
+        // back.
+        let replaced = ProjectTrustView {
+            session_grant: Some(true),
+            ..denied(new())
+        };
+        assert_eq!(decides(&replaced), (true, true));
     }
 
     fn model(provider: &str, id: &str, levels: &[ReasoningLevel]) -> ChatModel {

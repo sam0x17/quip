@@ -184,7 +184,8 @@ async fn a_second_conflict_is_reported() {
     assert_eq!(seen.len(), 4);
 }
 
-/// A root chat's trust view of `/work` whose resources have `digest`.
+/// A root chat's trust view of `/work`, undecided, whose one new MCP server
+/// gives the folder `digest`.
 fn trust_view(session_id: SessionId, digest: &str) -> ProjectTrustView {
     ProjectTrustView {
         session_id,
@@ -201,7 +202,15 @@ fn trust_view(session_id: SessionId, digest: &str) -> ProjectTrustView {
         policy: DefaultProjectTrust::Ask,
         prompt: Some(TrustPromptReason::FirstSeen),
         manifest_digest: digest.into(),
-        resources: Vec::new(),
+        resources: vec![ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "./server.sh".into(),
+            state: ResourceTrustState::New,
+            admitted: false,
+        }],
         omitted_resources: 0,
         diagnostics: Vec::new(),
         store_problem: None,
@@ -296,6 +305,60 @@ async fn no_approve_refuses_the_folder_for_the_chat_and_leaves_a_child_to_its_ro
     })
     .await;
     assert_eq!(trust_requests(&seen), ["read"]);
+}
+
+#[tokio::test]
+async fn a_folder_with_nothing_to_start_or_already_untrusted_gets_no_chat_decision() {
+    let id = SessionId::new();
+    let empty = ProjectTrustView {
+        resources: Vec::new(),
+        prompt: None,
+        effective_trusted: true,
+        ..trust_view(id, "sha256:0")
+    };
+    for trusted in [true, false] {
+        let seen = scripted(vec![trust(empty.clone())], async |client| {
+            chat_setup::apply(client, id, &approve(trusted), true)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(trust_requests(&seen), ["read"], "approve {trusted}");
+    }
+
+    let denied = ProjectTrustView {
+        saved: Some(SavedTrustDecision {
+            path: "/work".into(),
+            trusted: false,
+            inherited: false,
+        }),
+        folder: FolderDecision {
+            trusted: false,
+            source: DecisionSource::Record {
+                path: "/work".into(),
+            },
+        },
+        prompt: None,
+        ..trust_view(id, "sha256:1")
+    };
+    let seen = scripted(vec![trust(denied.clone())], async |client| {
+        chat_setup::apply(client, id, &approve(false), true)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(trust_requests(&seen), ["read"]);
+    // --approve overrides the folder's decision for the chat.
+    let seen = scripted(vec![trust(denied.clone()), trust(denied)], async |client| {
+        chat_setup::apply(client, id, &approve(true), true)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(
+        trust_requests(&seen),
+        ["read", "TrustSession /work sha256:1"]
+    );
 }
 
 #[tokio::test]

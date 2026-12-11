@@ -1242,7 +1242,11 @@ from deciding by accident.
 the process opens with `quip`, `resume`, `continue`, `--session` or `--print`,
 as "this session only" does: `--approve` approves the folder's current
 resources for that chat alone, and `--no-approve` starts none of them there.
-Neither saves a decision for the folder. The later of the two wins, also
+Neither saves a decision for the folder. A chat keeps its own decision until
+the chat is deleted, so none is saved where it would change nothing: in a
+folder without valid resources while `default_project_trust` is not
+`always`, or, for `--no-approve`, in a folder that a saved decision or the
+chat's own already keeps untrusted. The later of the two wins, also
 after `resume` or `continue`, and a child agent's chat keeps following its
 root chat. The terminal client applies them to the first chat it opens. In
 print mode without either flag, a folder whose valid resources will not start

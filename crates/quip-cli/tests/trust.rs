@@ -731,6 +731,42 @@ fn print_mode_starts_project_resources_with_approve_and_says_why_it_does_not_wit
 }
 
 #[test]
+fn print_mode_saves_no_chat_decision_that_would_change_nothing() {
+    let fixture = Fixture::new();
+    let (endpoint, requests) = model();
+    let _daemon = fixture.daemon(&["--endpoint", &endpoint]);
+    let print = |flags: &[&str]| {
+        let output = fixture
+            .command()
+            .args(flags)
+            .args(["-p", "Take a note."])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flags:?}: {output:?}");
+        assert_eq!(output.stdout, b"Noted.\n", "{flags:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{flags:?}: {output:?}");
+        requests.recv_timeout(Duration::from_secs(30)).unwrap();
+    };
+    let store = fixture.state().join("trust/projects.json");
+
+    // A folder without project resources: each run opens a chat, and no
+    // flag saves a decision for it, however often it runs.
+    for flags in [&["-na"][..], &["--no-approve"], &["-a"], &["-na"]] {
+        print(flags);
+    }
+    assert!(!store.exists());
+    assert_eq!(fixture.json(&["trust", "list"])["grants"], json!([]));
+
+    // A folder saved as not trusted: --no-approve adds nothing to it.
+    write_project(&fixture.path("work"));
+    fixture.json(&["trust", "deny"]);
+    let saved = std::fs::read(&store).unwrap();
+    print(&["-na"]);
+    print(&["-na"]);
+    assert_eq!(std::fs::read(&store).unwrap(), saved);
+}
+
+#[test]
 fn an_unusable_store_stops_list_and_every_save_with_the_advice_to_move_it_aside() {
     let fixture = Fixture::new();
     write_project(&fixture.path("work"));
