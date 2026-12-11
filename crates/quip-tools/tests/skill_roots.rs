@@ -336,6 +336,65 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
     );
 }
 
+/// Two project roots' copies of one skill, and a user skill with a copy in
+/// the project. In a folder no trust decision trusts, neither project copy
+/// counts as a copy: each one a skill found before it keeps out is reported,
+/// even when it is the same skill. In a trusted folder the same copies pass
+/// over without a warning. Either way the first copy found loads, and the
+/// built-in skills keep their place.
+#[test]
+fn an_untrusted_folders_project_copies_are_reported_even_when_they_are_the_same() {
+    let roots = Roots::new();
+    let builtin = roots.base.join("builtin");
+    roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
+    let near = roots.skill(roots.cwd.join(".agents/skills/fmt/SKILL.md"), "fmt");
+    let far = roots.skill(roots.repo.join(".agents/skills/fmt/SKILL.md"), "fmt");
+    let user = roots.skill(roots.home.join(".agents/skills/notes/SKILL.md"), "notes");
+    let project = roots.skill(roots.cwd.join(".quip/skills/notes/SKILL.md"), "notes");
+    let catalog = |paths: SkillPaths| {
+        discover(
+            &paths.with_builtin(&builtin),
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+        )
+        .unwrap()
+    };
+    let origin = |catalog: &SkillCatalog, name: &str| {
+        let skill = catalog.skills.iter().find(|skill| skill.name == name);
+        skill.map(|skill| skill.origin().to_owned())
+    };
+
+    let untrusted = catalog(roots.paths());
+    assert_eq!(
+        listed(&untrusted),
+        [
+            ("notes", "user"),
+            ("fmt", "project"),
+            ("shipped", "builtin")
+        ]
+    );
+    assert_eq!(
+        collisions(&untrusted),
+        [(project.clone(), user.clone()), (far, near.clone())]
+    );
+    assert_eq!(origin(&untrusted, "notes"), Some(user));
+
+    let trusted = catalog(roots.paths().with_project_first(true));
+    assert_eq!(
+        listed(&trusted),
+        [
+            ("notes", "project"),
+            ("fmt", "project"),
+            ("shipped", "builtin")
+        ]
+    );
+    assert!(collisions(&trusted).is_empty(), "{:?}", trusted.diagnostics);
+    assert_eq!(origin(&trusted, "notes"), Some(project));
+    for catalog in [&untrusted, &trusted] {
+        assert_eq!(origin(catalog, "fmt"), Some(near.clone()));
+    }
+}
+
 #[test]
 fn the_ancestor_walk_stops_at_the_git_root_and_otherwise_reaches_the_filesystem_root() {
     let roots = Roots::new();

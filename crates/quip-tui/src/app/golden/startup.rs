@@ -418,3 +418,162 @@ fn every_section_reporting_fits_below_the_header() {
         );
     }
 }
+
+/// A project folder that no trust decision trusts, holding two MCP servers
+/// and an extension that do not start and a server that never can, as the
+/// daemon reads it once the chat is shown.
+fn untrusted(session_id: SessionId) -> quip_types::ProjectTrustView {
+    use quip_types::{
+        DecisionSource, DefaultProjectTrust, FolderDecision, ProjectResourceInfo,
+        ProjectResourceKind, ResourceTrustState,
+    };
+    let resource = |kind, name: &str, source: &str, summary: &str, state| ProjectResourceInfo {
+        id: match kind {
+            ProjectResourceKind::Extension => format!("extension/{name}"),
+            _ => format!("mcp/{name}"),
+        },
+        kind,
+        name: name.into(),
+        source: source.into(),
+        summary: summary.into(),
+        state,
+        admitted: false,
+    };
+    quip_types::ProjectTrustView {
+        session_id,
+        root: PROJECT.into(),
+        parent: Some("/work/fixture".into()),
+        saved: None,
+        session_grant: None,
+        folder: FolderDecision {
+            trusted: false,
+            source: DecisionSource::Undecided,
+        },
+        effective_trusted: false,
+        child_of: None,
+        policy: DefaultProjectTrust::Ask,
+        prompt: None,
+        manifest_digest: "sha256:fixture".into(),
+        resources: vec![
+            resource(
+                ProjectResourceKind::Extension,
+                "fmt",
+                ".quip/extensions/fmt",
+                ".quip/extensions/fmt",
+                ResourceTrustState::New,
+            ),
+            resource(
+                ProjectResourceKind::McpHttp,
+                "docs",
+                ".quip/mcp.json",
+                "https://host/mcp",
+                ResourceTrustState::Invalid {
+                    reason: "define authenticated servers in ~/.quip/settings.toml".into(),
+                },
+            ),
+            resource(
+                ProjectResourceKind::McpStdio,
+                "issues",
+                ".quip/mcp.json",
+                "./issues.sh --stdio",
+                ResourceTrustState::New,
+            ),
+            resource(
+                ProjectResourceKind::McpStdio,
+                "notes",
+                ".quip/mcp.json",
+                "./server.sh --stdio",
+                ResourceTrustState::New,
+            ),
+        ],
+        omitted_resources: 0,
+        diagnostics: Vec::new(),
+        store_problem: None,
+    }
+}
+
+/// The project resources waiting for trust take one row after the others,
+/// and the warning line follows the listing, while the header stays on
+/// screen. Ctrl+O names each resource under `[Resource diagnostics]`, and
+/// the view still starts at the header, which the warning line, a notice
+/// rather than a message, does not change.
+#[test]
+fn project_resources_waiting_for_trust_take_one_row_below_the_header() {
+    let _palette = TestPalette::Dark.install();
+    let mut goldens = Goldens::new();
+    let shown = |width, height| {
+        let mut app = attached(inventory(&DIFFERENT));
+        let session_id = app.session.as_ref().unwrap().id;
+        app.update(Update::Trust {
+            view: Box::new(untrusted(session_id)),
+            read: crate::network::trust::Read::Attached,
+        });
+        assert!(app.transcript.is_empty());
+        let rows = screen(&mut app, width, height);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("This project is not trusted.")),
+            "{rows:#?}"
+        );
+        app
+    };
+    for (width, height) in SIZES {
+        let mut app = shown(width, height);
+        goldens.check("startup-trust-01-collapsed", &mut app, width, height);
+        assert!(
+            header_on_screen(&mut app, width, height),
+            "{width}x{height}"
+        );
+        let rows = screen(&mut app, width, height);
+        let row = rows
+            .iter()
+            .position(|row| row.starts_with(" Project resources ignored until trusted"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(
+            rows[row - 1],
+            " 2 skills have differing copies; first copies used"
+        );
+        // A row breaks between its counts, and the hint, which does not fit
+        // after them at either width, starts the next row.
+        let expected: &[&str] = if width == 80 {
+            &[
+                " Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust)",
+                " 1 project trust problem · ctrl+o for details",
+            ]
+        } else {
+            &[
+                " Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust) · \
+                 1 project trust problem",
+                " ctrl+o for details",
+            ]
+        };
+        assert_eq!(rows[row..row + expected.len()], *expected, "{rows:#?}");
+        assert_eq!(rows[row + expected.len()], "");
+    }
+    let mut app = shown(120, 40);
+    let (actions, _received) = mpsc::channel(4);
+    app.key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        &actions,
+    );
+    goldens.check("startup-trust-02-expanded", &mut app, 120, 40);
+    let rows: Vec<String> = app
+        .inline_document(120, 100)
+        .iter()
+        .map(|row| row.to_string().trim_end().to_owned())
+        .collect();
+    let heading = rows
+        .iter()
+        .position(|row| row == "[Resource diagnostics]")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(
+        rows[heading + 1..heading + 5],
+        [
+            "  .quip/extensions/fmt fmt: ignored until trusted (/trust)",
+            "  .quip/mcp.json docs: define authenticated servers in ~/.quip/settings.toml",
+            "  .quip/mcp.json issues: ignored until trusted (/trust)",
+            "  .quip/mcp.json notes: ignored until trusted (/trust)",
+        ]
+    );
+    goldens.finish("startup-trust-");
+}

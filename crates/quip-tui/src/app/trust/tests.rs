@@ -921,13 +921,32 @@ fn the_listing_names_project_resources_that_do_not_start() {
             "saved trust decisions cannot be read: fixture",
         ]
     );
+    // The collapsed listing counts the server that waits for review, by
+    // kind, and the invalid server, the scan diagnostic and the store
+    // problem as trust problems; `lint` starts.
+    let listing = app.trust_listing();
+    assert_eq!(listing.lines, app.trust_lines());
+    assert_eq!(listing.ignored, [("MCP server", 1)]);
+    assert_eq!(listing.problems, 3);
+    let rows = text(&app.inline_document(100, 60));
+    assert!(
+        rows.iter().any(|row| row
+            == " Project resources ignored until trusted: 1 MCP server (/trust) · 3 project trust \
+                problems"),
+        "{rows:#?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("[Resource diagnostics]"))
+    );
     // A saved decision's read adds no warning line.
     assert!(
         !transcript(&mut app)
             .iter()
             .any(|row| row.contains("Project resources changed"))
     );
-    // The listing shows them under its diagnostics.
+    // Ctrl+O shows them under its diagnostics.
     app.toggle_tool_output();
     let rows = text(&app.inline_document(100, 60));
     let heading = rows
