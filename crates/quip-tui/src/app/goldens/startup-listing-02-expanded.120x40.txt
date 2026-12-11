@@ -1,0 +1,40 @@
+    /work/fixture/home/.codex/skills/json-schema/SKILL.md
+    /work/fixture/home/.codex/skills/kubernetes/SKILL.md
+    /work/fixture/home/.codex/skills/migrations/SKILL.md
+    /work/fixture/home/.codex/skills/perf-audit/SKILL.md
+    /work/fixture/home/.codex/skills/postgres/SKILL.md
+    /work/fixture/home/.codex/skills/python-tests/SKILL.md
+    /work/fixture/home/.codex/skills/release/SKILL.md
+    /work/fixture/home/.codex/skills/rust-async/SKILL.md
+    /work/fixture/home/.codex/skills/sandbox/SKILL.md
+    /work/fixture/home/.codex/skills/security-review/SKILL.md
+
+[Prompts]
+  project
+    /fix
+    /review
+  user
+    /standup
+    /summarize
+
+[Extensions]
+  user
+    /work/fixture/home/bin/lint-extension
+    /work/fixture/home/bin/notes-extension
+
+[Skill warnings]
+  "docs-style" collision:
+    ✓ user /work/fixture/home/.codex/skills/docs-style/SKILL.md
+    ✗ /work/fixture/home/.claude/skills/docs-style/SKILL.md (skipped)
+  "release" collision:
+    ✓ user /work/fixture/home/.codex/skills/release/SKILL.md
+    ✗ /work/fixture/home/.claude/skills/release/SKILL.md (skipped)
+
+
+ Tool output: expanded
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                                      local-qwen4 • high
