@@ -11,9 +11,10 @@ published (see the [index](#reports-index)). It is unqualified: the host
 read as on battery at the start, 1.5 to 18 cores outside the measured
 processes were busy during the cases, against a limit of 0.5, and memory
 pressure stayed at `warn`. Nothing has been measured on a qualified host, on Linux
-or against a real engine, so no baseline is accepted, and the calibration
-table and hardware requirements below hold that run's figures as
-provisional evidence. `quip-perf` has
+or against a real engine, so no baseline is accepted, no calibration
+constant is chosen and there is no hardware requirement; the calibration
+table and the hardware requirements below hold that run's figures apart,
+as provisional evidence. `quip-perf` has
 the `smoke` and `run` commands, which run the terminal scenarios (B1-B3),
 the `live` command, which times turns against a real engine, the
 `report`, `baseline` and `fixtures` commands and the internal `__daemon`,
@@ -23,8 +24,8 @@ microbenchmarks and the allocation gates B4 and B4a, which every test run
 checks, and a traced pass that measures B2f, B4i, the idle-frame gate and
 a turn's timing breakdown. CI's `perf-smoke` job runs
 `quip-perf smoke` on macOS and Linux.
-The first qualified baselines will replace the provisional figures in the
-calibration table and the hardware requirements below.
+The first qualified baselines will fill the calibration table's "Chosen by"
+column and the hardware requirements below.
 
 ## Budgets
 
@@ -738,31 +739,38 @@ other than a validation its unit, statistic, value and MAD. Criterion's own save
 ## Calibration
 
 Each constant below changes only with a report that shows its bounding
-metric before and after. The last column names the report that chose its
-current value. No report has chosen one yet: every value is the design's.
-Until a qualified run does, the column names the
-[unqualified 2026-12-11 Mac run](reports/2026-12-11-mac-m5max-128g-63e3211.md) that measured the bounding metrics at
-the current values, with its figures, as provisional evidence.
+metric before and after. "Chosen by" names the qualified report that chose
+its current value. No report has chosen one yet: every value is the
+design's, and the column is empty. "Provisional evidence" names the
+[unqualified 2026-12-11 Mac run](reports/2026-12-11-mac-m5max-128g-63e3211.md),
+which measured the bounding metrics at the current values; it chooses
+nothing.
 
-| Constant | Location | Bounding metrics | Chosen by |
-| --- | --- | --- | --- |
-| `MAX_NODES` 200, `MAX_WINDOW_BYTES` 2 MiB, `MAX_ROWS` 4096, `MAX_NODE_BYTES` 16 KiB | `crates/quip-tui/src/transcript.rs` | B2 `streaming_tools`, B2f `update`, B3 TUI share, B4 | Provisional, [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `streaming_tools` p95 32.6 ms, `update` p95 35.1 ms, TUI 7.5 MiB of 14.4 MiB, attach peak 1.82 MB on `medium`, `long` and `xl` alike |
-| `ReadBranch` page limit 100, `MAX_PAGE_BYTES` 2 MiB | `crates/quip-tui/src/network.rs`; `crates/quip-store/src/lib.rs` | B1, B4i bytes | Provisional, [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): attach p95 62.0 ms; 9 requests and 76,852 response bytes before `attach_done` |
-| Draw interval 33 ms | `crates/quip-tui/src/app.rs` | B2, B2f, B3c | Provisional, [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle keys p95 1.3 ms, keys during a stream p95 32.6 to 41.0 ms, `frame.build` p95 28.2 ms, idle CPU 0.92% |
-| Poll 250 ms, goal refresh 2 s | `crates/quip-tui/src/network.rs` | B2s, B3c, `ipc.poll_load` | Provisional, [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle CPU 0.92% (daemon 0.80%, TUI 0.12%), `poll_load` rounds 0.58 ms for 1 TUI and 4.6 ms for 16; B2s not measured yet |
-| Preview publish 100 ms, 16 KiB tails | `crates/quip-agent/src/executor/preview.rs` | B2s, B2f `tick` | Provisional, [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `tick` p95 0.78 ms; B2s not measured yet |
-| Journal channel depth 64 | `crates/quip-runtime/src/server.rs` | `ipc.poll_load` p95, B1 under load | Not measured: the microbenchmarks report medians, and no attach runs beside polling TUIs |
-| `SESSION_LIMIT` 4096 | `crates/quip-tui/src/network/picker.rs` | B1c, B1d | Provisional, [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): B1c p95 2,914 ms on `host-heavy`, over its budget; B1d p95 34.7 ms |
-| `MAX_FRAME_BYTES` 8 MiB | `crates/quip-types/src/protocol.rs` | `ipc.read_branch_page_2mib` | Not measured: the case reads `long`'s newest page, 74 KB, not a page near 2 MiB |
-| `RequestOptions` text, message and image bounds | `crates/quip-agent/src/bridge.rs` | harness time on `long-active` | Provisional, [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): 220 ms loading context, 15 ms preparing and 28 ms sending requests in a 16.8 s turn |
+| Constant | Location | Bounding metrics | Chosen by | Provisional evidence |
+| --- | --- | --- | --- | --- |
+| `MAX_NODES` 200, `MAX_WINDOW_BYTES` 2 MiB, `MAX_ROWS` 4096, `MAX_NODE_BYTES` 16 KiB | `crates/quip-tui/src/transcript.rs` | B2 `streaming_tools`, B2f `update`, B3 TUI share, B4 |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `streaming_tools` p95 32.6 ms, `update` p95 35.1 ms, TUI 7.5 MiB of 14.4 MiB, attach peak 1.82 MB on `medium`, `long` and `xl` alike |
+| `ReadBranch` page limit 100, `MAX_PAGE_BYTES` 2 MiB | `crates/quip-tui/src/network.rs`; `crates/quip-store/src/lib.rs` | B1, B4i bytes |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): attach p95 62.0 ms; 9 requests and 76,852 response bytes before `attach_done` |
+| Draw interval 33 ms | `crates/quip-tui/src/app.rs` | B2, B2f, B3c |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle keys p95 1.3 ms, keys during a stream p95 32.6 to 41.0 ms, `frame.build` p95 28.2 ms, idle CPU 0.92% |
+| Poll 250 ms, goal refresh 2 s | `crates/quip-tui/src/network.rs` | B2s, B3c, `ipc.poll_load` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle CPU 0.92% (daemon 0.80%, TUI 0.12%), `poll_load` rounds 0.58 ms for 1 TUI and 4.6 ms for 16; B2s not measured yet |
+| Preview publish 100 ms, 16 KiB tails | `crates/quip-agent/src/executor/preview.rs` | B2s, B2f `tick` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `tick` p95 0.78 ms; B2s not measured yet |
+| Journal channel depth 64 | `crates/quip-runtime/src/server.rs` | `ipc.poll_load` p95, B1 under load |  | Not measured: the microbenchmarks report medians, and no attach runs beside polling TUIs |
+| `SESSION_LIMIT` 4096 | `crates/quip-tui/src/network/picker.rs` | B1c, B1d |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): B1c p95 2,914 ms on `host-heavy`, over its budget; B1d p95 34.7 ms |
+| `MAX_FRAME_BYTES` 8 MiB | `crates/quip-types/src/protocol.rs` | `ipc.read_branch_page_2mib` |  | Not measured: the case reads `long`'s newest page, 74 KB, not a page near 2 MiB |
+| `RequestOptions` text, message and image bounds | `crates/quip-agent/src/bridge.rs` | harness time on `long-active` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): 220 ms loading context, 15 ms preparing and 28 ms sending requests in a 16.8 s turn |
 
 ## Hardware requirements
 
 For each qualified hardware profile: the daemon and TUI footprint, idle CPU
 and attach latency, and whether it met B1-B3. The smallest profile that met
 every budget is the harness's hardware requirement. No profile has
-qualified yet, so there is no requirement; the row below is the unqualified
-run's, as provisional evidence.
+qualified yet, so the table is empty and there is no requirement.
+
+| Profile | Idle footprint (daemon + TUI) | Idle CPU | Attach p95 | B1-B3 |
+| --- | --- | --- | --- | --- |
+
+### Provisional evidence
+
+The unqualified run's figures, which set no requirement:
 
 | Profile | Idle footprint (daemon + TUI) | Idle CPU | Attach p95 | B1-B3 |
 | --- | --- | --- | --- | --- |

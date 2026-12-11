@@ -2658,9 +2658,9 @@ Milestone 0 needs a qualified full run on each hardware profile, a Linux
 harness-only run and live runs, each published, with the full runs accepted
 as baselines. The first publication, an unqualified full run on the M5 Max
 Mac, is in the [reports index](performance/README.md#reports-index); its
-figures stand in the calibration table and hardware requirements until a
-qualified run replaces them. On a quiet host on AC power, with nothing else
-building:
+figures are kept apart as provisional evidence beside the calibration table
+and hardware requirements, which stay empty until a qualified run fills
+them. On a quiet host on AC power, with nothing else building:
 
 ```sh
 cargo build --release --locked -p quip-cli
