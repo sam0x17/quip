@@ -256,6 +256,23 @@ fn status_phrase(status: &ProviderStatus) -> String {
     }
 }
 
+/// What Enter runs for a provider that is off, which Quip doesn't check
+/// until asked: off hides a provider everywhere (EP §4.1.5).
+fn off_notice(provider: ExternalProviderId) -> &'static str {
+    match provider {
+        ExternalProviderId::Claude => {
+            "Claude is off, so Quip has checked nothing. Enter checks it anyway: it runs \
+             `claude auth status` and any apiKeyHelper or ant command, and sends one free \
+             request to the endpoint."
+        }
+        ExternalProviderId::Codex => {
+            "Codex is off, so Quip has checked nothing. Enter checks it anyway: it runs \
+             `codex login status` and any auth command, and sends one free request to the \
+             endpoint."
+        }
+    }
+}
+
 /// Where the provider's configuration lives, in Pi's ambient wording.
 fn outside(provider: ExternalProviderId) -> &'static str {
     match provider {
@@ -436,9 +453,17 @@ fn panel_rows(
         rows.push(Line::raw(""));
         rows.extend(text_rows(&status.guidance, width, role("warning")));
     }
+    let off = status.is_some_and(ProviderStatus::off_in_settings);
+    if off && check.is_none() {
+        rows.push(Line::raw(""));
+        rows.extend(text_rows(off_notice(provider), width, role("muted")));
+    }
     rows.push(Line::raw(""));
     let mut hint = vec![Span::raw("(")];
-    hint.extend(key_hint("enter", "to recheck"));
+    hint.extend(key_hint(
+        "enter",
+        if off { "to check anyway" } else { "to recheck" },
+    ));
     hint.push(Span::raw(", "));
     hint.extend(key_hint("escape/ctrl+c", "to close"));
     hint.push(Span::raw(")"));
@@ -506,9 +531,17 @@ impl App {
     }
 
     /// The panel runs the checks the first time it opens in a chat; later
-    /// it shows the last result until Recheck.
+    /// it shows the last result until Recheck. A provider that is off in
+    /// settings is checked only when the user presses Enter: the check runs
+    /// its credential command and sends a request.
     fn first_check(&mut self, provider: ExternalProviderId, actions: &mpsc::Sender<Action>) {
-        if !self.login.checks.contains_key(&provider) {
+        let off = self.models.state().is_some_and(|state| {
+            state
+                .providers
+                .iter()
+                .any(|status| status.provider_id == provider && status.off_in_settings())
+        });
+        if !off && !self.login.checks.contains_key(&provider) {
             self.recheck(provider, actions);
         }
     }

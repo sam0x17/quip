@@ -1976,7 +1976,9 @@ the provider's panel, Pi's dialog for a provider configured outside it: the
 status, then, once its first check finishes, `quip provider show`'s fields
 and `quip provider check`'s lines, and the full reason for an unusable
 provider. Opening a panel for the first time in a chat checks the provider;
-Enter rechecks. The daemon drops the chat's cached resolution, resolves the
+Enter rechecks. A provider that is off in settings is not checked until
+Enter, which its panel offers as "check anyway", since the check runs its
+credential command and sends a request. The daemon drops the chat's cached resolution, resolves the
 provider again from the chat's environment snapshot and directory, and runs
 `claude --version` and `claude auth status --json`, or `codex --version`,
 `codex debug models --bundled` and `codex login status`, plus the free

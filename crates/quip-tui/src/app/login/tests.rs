@@ -481,6 +481,68 @@ fn enter_opens_the_panel_which_checks_once_and_recheck_runs_again() {
 }
 
 #[test]
+fn an_off_providers_panel_checks_nothing_until_enter() {
+    let (actions, mut messages) = mpsc::channel(8);
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    let claude_off = status(
+        ExternalProviderId::Claude,
+        ProviderState::Disabled,
+        "claude.disabled",
+        "Claude models are off in Quip's settings ([providers.claude] enabled = \"off\").",
+        Vec::new(),
+    );
+    with_providers(&mut app, vec![claude_off, codex_chatgpt()]);
+    app.command("/login", &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(
+        messages.try_recv().is_err(),
+        "opening an off provider's panel runs nothing"
+    );
+    let rows = dialog(&app);
+    assert_eq!(
+        rows[5..],
+        [
+            " status      off in settings ([providers.claude] enabled)",
+            "",
+            " Claude models are off in Quip's settings ([providers.claude] enabled = \"off\").",
+            "",
+            " Claude is off, so Quip has checked nothing. Enter checks it anyway: it runs `claude auth status`",
+            " and any apiKeyHelper or ant command, and sends one free request to the endpoint.",
+            "",
+            " (enter to check anyway, escape/ctrl+c to close)",
+            rule().as_str(),
+        ]
+    );
+    // Reopening, or naming it, still runs nothing.
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    app.command("/login claude", &actions);
+    assert_eq!(dialog(&app)[1], " Claude setup");
+    assert!(messages.try_recv().is_err());
+
+    // Enter is the request to check it.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(
+        check_action(&mut messages),
+        (session_id, ExternalProviderId::Claude)
+    );
+    let rows = dialog(&app);
+    assert!(rows.contains(&" Checking...".to_owned()), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.contains("checked nothing")));
+    app.update(Update::ProviderCheck {
+        session_id,
+        provider: ExternalProviderId::Claude,
+        result: Ok(Box::new(report(session_id))),
+    });
+    let rows = dialog(&app);
+    assert!(rows.contains(&" [ok] providers.claude.cli  Claude Code 2.1.340 on PATH".to_owned()));
+    assert!(rows.contains(&" (enter to check anyway, escape/ctrl+c to close)".to_owned()));
+}
+
+#[test]
 fn closing_the_panel_returns_to_the_selector_and_reopening_reuses_the_last_check() {
     let (actions, mut messages) = mpsc::channel(8);
     let mut app = attached();

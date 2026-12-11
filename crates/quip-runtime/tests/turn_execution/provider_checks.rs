@@ -4,7 +4,7 @@
 //! allowlist (EP §4.1.4).
 
 use super::claude::fake_providers::{FakeAnthropic, FakeResponses, Scripted, anthropic};
-use super::claude::{change, environment, local_config, state, turn};
+use super::claude::{change, local_config, state, turn};
 use super::*;
 use quip_runtime::settings::ProviderEnabled;
 
@@ -363,17 +363,23 @@ async fn recheck_runs_the_codex_queries_with_the_chats_codex_home() {
     daemon.stop().await;
 }
 
+/// Listing a chat whose providers are off runs nothing, not even a
+/// configured helper. Only an explicit check of an off provider runs its
+/// checks, as `quip provider check claude` does; `/login` sends one only
+/// when the user presses Enter in that provider's panel (the TUI's tests).
 #[tokio::test]
-async fn recheck_reports_a_provider_that_is_off_and_refuses_unknown_chats() {
+async fn an_off_provider_runs_nothing_until_a_check_is_asked_for() {
     let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = ProviderEnabled::Off;
     config.providers.codex.enabled = ProviderEnabled::Off;
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let home = home_with_clis(&fixture, "off home");
+    helper_settings(&home, &claude.base_url());
     let session = fixture
-        .session_with_environment(&mut client, environment(&home, &[]))
+        .session_with_environment(&mut client, variables(&home, &[]))
         .await;
 
     let listed = state(&mut client, session.id).await;
@@ -385,22 +391,44 @@ async fn recheck_reports_a_provider_that_is_off_and_refuses_unknown_chats() {
         );
         assert!(status.off_in_settings());
     }
-
-    // Off still reports what the chat would use, without probing anything.
-    let report = recheck(&mut client, session.id, ExternalProviderId::Claude).await;
-    let credential = report
-        .checks
-        .iter()
-        .find(|line| line.name == "providers.claude.credential")
-        .expect("a credential line");
-    assert_eq!(credential.level, CheckLevel::Failed);
+    assert_eq!(helper_runs(&home), 0, "listing runs no helper");
     assert!(
-        report
-            .checks
-            .iter()
-            .all(|line| line.name != "providers.claude.reachable"),
+        runs(&home, "claude").is_empty(),
+        "{:?}",
+        runs(&home, "claude")
+    );
+    assert!(
+        runs(&home, "codex").is_empty(),
+        "{:?}",
+        runs(&home, "codex")
+    );
+    assert!(claude.requests().is_empty());
+
+    // Asked for, the check resolves what the chat would use and probes it.
+    claude.push(Scripted::json(
+        200,
+        json!({ "data": [], "has_more": false }),
+    ));
+    let report = recheck(&mut client, session.id, ExternalProviderId::Claude).await;
+    assert_eq!(
+        line(&report, "providers.claude.credential").level,
+        CheckLevel::Ok,
         "{report:#?}"
     );
+    assert_eq!(
+        line(&report, "providers.claude.reachable").level,
+        CheckLevel::Ok
+    );
+    assert_eq!(helper_runs(&home), 1);
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, "/v1/models?limit=1");
+    assert_eq!(requests[0].header("x-api-key"), Some(HELPER_TOKEN));
+    let wire = serde_json::to_string(&report).unwrap();
+    assert!(!wire.contains(HELPER_TOKEN), "{wire}");
+    // The chat still has Claude off.
+    let after = state(&mut client, session.id).await.providers[0].clone();
+    assert!(after.off_in_settings(), "{after:?}");
 
     let unknown = client
         .request(ClientAction::CheckProvider {
