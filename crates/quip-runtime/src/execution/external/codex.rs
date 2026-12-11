@@ -226,13 +226,14 @@ impl CodexResolution {
             return None;
         }
         Some(match &self.state {
-            CodexState::Unavailable { code, text } => {
-                format!("provider_unavailable: {code}. {text}")
-            }
-            CodexState::Disabled { .. } => {
+            CodexState::Disabled { code, .. } if *code == CODEX_OFF => {
                 "provider_unavailable: codex.disabled. Codex models are off \
                  ([providers.codex] enabled); choose another model in /model."
                     .into()
+            }
+            // `auto` found nothing usable: say what, not that it is off.
+            CodexState::Unavailable { code, text } | CodexState::Disabled { code, text } => {
+                format!("provider_unavailable: {code}. {text}")
             }
             CodexState::Ready(_) => "provider_unavailable: codex.model_not_listed. The chat's \
                  Codex model is not listed by this Codex configuration; choose another model in \
@@ -730,10 +731,13 @@ impl ExternalProviders {
     }
 }
 
+/// The code of a Codex provider that is off in settings.
+const CODEX_OFF: &str = "codex.disabled";
+
 /// Codex while `[providers.codex] enabled` is `off`.
 fn codex_off() -> CodexState {
     CodexState::Disabled {
-        code: "codex.disabled",
+        code: CODEX_OFF,
         text: "Codex models are off in Quip's settings ([providers.codex] enabled = \"off\")."
             .into(),
     }
@@ -912,6 +916,14 @@ mod tests {
         let bare = configured(root.path(), "", &[gpt("gpt-5.5", 272_000)]);
         let auto = providers.codex(&bare, &enabled(ProviderEnabled::Auto), 0);
         assert!(auto.is_disabled());
+        // A chat still on a Codex model says what auto found missing, not
+        // that Codex is off.
+        let reason = auto.unavailable("codex/gpt-5.5").unwrap();
+        assert!(
+            reason.starts_with("provider_unavailable: codex.needs_codex_login. The Codex provider"),
+            "{reason}"
+        );
+        assert!(!reason.contains("off"), "{reason}");
         let on = providers.codex(&bare, &enabled(ProviderEnabled::On), 1);
         let status = on.status();
         assert_eq!(status.state, ProviderState::Unavailable);

@@ -359,13 +359,14 @@ impl ClaudeResolution {
             return None;
         }
         Some(match &self.state {
-            ClaudeState::Unavailable { code, text } => {
-                format!("provider_unavailable: {code}. {text}")
-            }
-            ClaudeState::Disabled { .. } => {
+            ClaudeState::Disabled { code, .. } if *code == CLAUDE_OFF => {
                 "provider_unavailable: claude.disabled. Claude models are \
                  off ([providers.claude] enabled); choose another model in /model."
                     .into()
+            }
+            // `auto` found nothing usable: say what, not that it is off.
+            ClaudeState::Unavailable { code, text } | ClaudeState::Disabled { code, text } => {
+                format!("provider_unavailable: {code}. {text}")
             }
             ClaudeState::Ready(_) => "provider_unavailable: claude.model_not_listed. The chat's \
                  Claude model is not listed by this Claude configuration; choose another model \
@@ -795,10 +796,13 @@ pub(crate) fn credential_slots(endpoint: &credentials::ClaudeEndpoint) -> Vec<Cr
     .collect()
 }
 
+/// The code of a Claude provider that is off in settings.
+const CLAUDE_OFF: &str = "claude.disabled";
+
 /// Claude while `[providers.claude] enabled` is `off`.
 fn claude_off() -> ClaudeState {
     ClaudeState::Disabled {
-        code: "claude.disabled",
+        code: CLAUDE_OFF,
         text: "Claude models are off in Quip's settings ([providers.claude] enabled = \"off\")."
             .into(),
     }
@@ -1204,6 +1208,39 @@ mod tests {
             off.credentials().names().collect::<Vec<_>>(),
             ["CLAUDE_CODE_OAUTH_TOKEN"]
         );
+    }
+
+    #[test]
+    fn a_blocked_claude_chat_says_off_only_when_claude_is_off() {
+        let home = tempfile::tempdir().unwrap();
+        let providers = ExternalProviders::default();
+        let chat = ChatEnvironment::stored(
+            EnvironmentId::new(),
+            PathBuf::from("/project"),
+            vec![(OsString::from("HOME"), home.path().as_os_str().to_owned())],
+        );
+        let mut settings = ProvidersSettings::default();
+        settings.claude.enabled = ProviderEnabled::Off;
+        let off = providers.claude(&chat, &settings, 0);
+        let reason = off.unavailable("claude/claude-opus-5-5").unwrap();
+        assert!(
+            reason.starts_with("provider_unavailable: claude.disabled. Claude models are off"),
+            "{reason}"
+        );
+        // Under auto with nothing usable, the chat's turn names what is
+        // missing, as /login and `quip provider show --session` do.
+        settings.claude.enabled = ProviderEnabled::Auto;
+        let auto = providers.claude(&chat, &settings, 1);
+        assert!(auto.is_disabled());
+        let status = auto.status();
+        let reason = auto.unavailable("claude/claude-opus-5-5").unwrap();
+        assert_eq!(
+            reason,
+            format!("provider_unavailable: {}. {}", status.code, status.guidance)
+        );
+        assert_eq!(status.code, "claude.no_usable_credential");
+        assert!(!reason.contains("are off"), "{reason}");
+        assert_eq!(auto.unavailable("codex/gpt-5.5"), None);
     }
 
     #[test]
