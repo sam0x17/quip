@@ -273,6 +273,8 @@ pub(crate) struct Control {
     pub reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
     pub ephemeral: Option<Arc<EphemeralChat>>,
     pub _activity: Option<crate::lifecycle::Activity>,
+    /// The traced request this answers (performance trace).
+    pub caller: crate::perf_trace::daemon::Caller,
 }
 
 struct ActiveRun {

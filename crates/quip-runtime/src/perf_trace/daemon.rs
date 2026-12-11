@@ -6,8 +6,10 @@
 //! tagged with the action and adds the bytes of stored records it read
 //! (`quip_store::record_bytes_read` on the journal thread) to the
 //! request's count before it replies, so the request's record holds the
-//! reads it waited for. Jobs queued from any other task, such as the
-//! executor's, are tagged [`EXECUTOR`].
+//! reads it waited for. A request that another task answers, such as an
+//! execution control the supervisor handles, carries its slot there as a
+//! [`Caller`]. Jobs queued from any other task, such as a turn's, are tagged
+//! [`EXECUTOR`].
 
 use super::{EXECUTOR, Ipc, JournalJob, Record, Trace, action_of, get, micros, now_us};
 use std::{
@@ -38,6 +40,39 @@ pub(crate) async fn connection<T>(future: impl Future<Output = T>) -> T {
         REQUEST.scope(RefCell::new(None), future).await
     } else {
         future.await
+    }
+}
+
+/// The request the current task handles, if any.
+fn handling() -> Option<Arc<Context>> {
+    REQUEST
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+/// The request a connection is handling, carried to the task that answers
+/// it, so the journal jobs that task queues for it count toward the
+/// request. Empty when the process does not trace or the task handles no
+/// request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Caller(Option<Arc<Context>>);
+
+impl Caller {
+    /// The request the current task's connection is handling.
+    pub(crate) fn current() -> Self {
+        if get().is_none() {
+            return Self::default();
+        }
+        Self(handling())
+    }
+
+    /// Runs `future` as the caller's work.
+    pub(crate) async fn scope<T>(self, future: impl Future<Output = T>) -> T {
+        match self.0 {
+            Some(context) => REQUEST.scope(RefCell::new(Some(context)), future).await,
+            None => future.await,
+        }
     }
 }
 
@@ -136,10 +171,7 @@ impl Job {
     pub(crate) fn begin_with(trace: &'static Trace) -> Self {
         Self {
             trace,
-            context: REQUEST
-                .try_with(|slot| slot.borrow().clone())
-                .ok()
-                .flatten(),
+            context: handling(),
             queued: Instant::now(),
         }
     }

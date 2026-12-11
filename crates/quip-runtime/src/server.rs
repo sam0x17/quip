@@ -369,7 +369,7 @@ async fn serve_inner(
                             if !matches!(action.as_ref(), CompactionAction::Start(_)));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
-                    } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
+                    } else if let Some(supervisor) = &mut supervisor { control.caller.clone().scope(supervisor.handle(control)).await; }
                 },
                 Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
@@ -804,6 +804,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         ephemeral: bound.clone(),
                         reply,
                         _activity: activity.as_mut().expect("admitted control").take(),
+                        caller: crate::perf_trace::daemon::Caller::current(),
                     }) {
                         Ok(()) if cancel_on_hangup => tokio::select! {
                             response = response => response.map_err(|_| RuntimeError::WorkerStopped)?,

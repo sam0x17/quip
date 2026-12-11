@@ -481,3 +481,207 @@ async fn daemon_requests_count_the_record_bytes_of_the_jobs_they_wait_for() {
     assert_eq!(ipc.rtt_us, None);
     assert_eq!(written.last(), Some(&Record::End { dropped: 0 }));
 }
+
+/// Names the directory of [`served_attach_helper`]'s daemon.
+#[cfg(feature = "server")]
+const SERVED_ROOT: &str = "QUIP_PERF_TRACE_TEST_ROOT";
+
+/// The hooks a traced daemon's connections run through (`serve`'s
+/// connection scope, the connection's own journal jobs, `JournalHandle::call`
+/// and the supervisor's handling of a control request) attribute the record
+/// bytes each request waited for to that request. The process-wide trace
+/// starts only from the environment, so the daemon runs in a child process.
+#[cfg(feature = "server")]
+#[test]
+fn a_served_attach_counts_the_record_bytes_each_request_waited_for() {
+    // A short root keeps the socket path within macOS's limit.
+    let root = tempfile::Builder::new()
+        .prefix("quip-trace-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let traces = root.path().join("trace");
+    for directory in ["state", "config", "trace"] {
+        fs::create_dir(root.path().join(directory)).unwrap();
+        fs::set_permissions(
+            root.path().join(directory),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let helper = format!("{module}::served_attach_helper");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &helper, "--ignored", "--nocapture"])
+        .env(VARIABLE, &traces)
+        .env(SERVED_ROOT, root.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let files: Vec<PathBuf> = fs::read_dir(&traces)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [path] = files.as_slice() else {
+        panic!("one trace was expected: {files:?}");
+    };
+    let text = fs::read_to_string(path).unwrap();
+    assert!(!text.contains(MARKER), "{text}");
+    let written = records(path);
+    assert!(
+        matches!(written.first(), Some(Record::Start { role, .. }) if role == "daemon"),
+        "{written:?}"
+    );
+    assert_eq!(written.last(), Some(&Record::End { dropped: 0 }));
+    // The helper's client shares the process, so its round trips are here
+    // too; the daemon's records are the ones with decode times.
+    let served: Vec<&Ipc> = written
+        .iter()
+        .filter_map(|record| match record {
+            Record::Ipc(ipc) if ipc.decode_us.is_some() => Some(ipc),
+            _ => None,
+        })
+        .collect();
+    let jobs: Vec<&JournalJob> = written
+        .iter()
+        .filter_map(|record| match record {
+            Record::Journal(job) => Some(job),
+            _ => None,
+        })
+        .collect();
+    // `bind_session` reads through `JournalHandle::call`, `read_branch`
+    // through the connection's own job and `get_chat_models` through the
+    // supervisor.
+    for action in ["bind_session", "read_branch", "get_chat_models"] {
+        let [ipc] = served
+            .iter()
+            .filter(|ipc| ipc.action == action)
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one {action} request was expected: {served:?}");
+        };
+        let bytes = ipc.record_bytes.unwrap();
+        assert!(bytes > 0, "{ipc:?}");
+        assert!(ipc.jobs.unwrap() >= 1, "{ipc:?}");
+        let tagged: u64 = jobs
+            .iter()
+            .filter(|job| job.action == action)
+            .map(|job| job.record_bytes)
+            .sum();
+        assert_eq!(tagged, bytes, "{action}: {jobs:?}");
+    }
+    let read_branch = served
+        .iter()
+        .find(|ipc| ipc.action == "read_branch")
+        .unwrap();
+    // The page is the stored nodes, so its records are most of it.
+    assert!(
+        read_branch.record_bytes.unwrap() * 2 >= read_branch.resp_bytes,
+        "{read_branch:?}"
+    );
+    assert!(read_branch.resp_bytes > 40 * MARKER.len() as u64);
+    // No job ran for a request without its tag.
+    for ipc in &served {
+        let from = ipc.t_us + ipc.decode_us.unwrap();
+        let to = from + ipc.handle_us.unwrap();
+        for job in jobs.iter().filter(|job| job.action == EXECUTOR) {
+            let queued = job.t_us.saturating_sub(job.queue_us);
+            assert!(
+                !(from <= queued && job.t_us + job.run_us <= to),
+                "{} waited for an untagged job: {job:?}",
+                ipc.action
+            );
+        }
+    }
+}
+
+/// The daemon and client of
+/// [`a_served_attach_counts_the_record_bytes_each_request_waited_for`]:
+/// a chat of 40 messages, then the reads of an attach. Any other run passes
+/// over it.
+#[cfg(feature = "server")]
+#[tokio::test]
+#[ignore = "subprocess helper for a_served_attach_counts_the_record_bytes_each_request_waited_for"]
+async fn served_attach_helper() {
+    use crate::{Client, RuntimePaths};
+    use std::time::Duration;
+
+    let Some(root) = std::env::var_os(SERVED_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    assert!(
+        std::env::var_os(VARIABLE).is_some(),
+        "the parent test sets the trace directory"
+    );
+    let paths = RuntimePaths::new(root.join("state"), root.join("config")).unwrap();
+    // Never contacted: the requests below read the journal only.
+    let config = crate::ExecutionConfig::qwen(
+        "http://127.0.0.1:9/v1",
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(crate::serve_with_executor(paths.clone(), config, async {
+        let _ = stopped.await;
+    }));
+    let mut client = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(client) = Client::connect(&paths).await {
+                break client;
+            }
+            assert!(!daemon.is_finished(), "the daemon stopped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the daemon accepts clients");
+    let session_id = SessionId::new();
+    let branch_id = BranchId::new();
+    let mut commands = vec![Command::CreateSession {
+        id: session_id,
+        branch_id,
+        parent_id: None,
+        cwd: format!("/home/someone/{MARKER}"),
+        name: MARKER.into(),
+        environment: None,
+    }];
+    // Each append raises the branch's context revision by one.
+    commands.extend((0..40).map(|index| Command::AppendNode {
+        session_id,
+        branch_id,
+        expected_revision: index,
+        id: NodeId::new(),
+        payload: NodePayload::Message(quip_types::Message::text(
+            Role::User,
+            format!("{MARKER} message {index}"),
+        )),
+        lease: None,
+        consume_mail: None,
+    }));
+    for command in commands {
+        let request = ClientAction::Execute(Box::new(CommandRequest::new(command)));
+        let result = client.request(request).await.unwrap();
+        assert!(matches!(result, ServerResult::Command(_)), "{result:?}");
+    }
+    for action in [
+        ClientAction::BindSession { session_id },
+        ClientAction::ReadBranch {
+            branch_id,
+            before: None,
+            limit: 100,
+        },
+        ClientAction::GetChatModels { session_id },
+    ] {
+        client.request(action).await.unwrap();
+    }
+    drop(client);
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .expect("the daemon stops")
+        .unwrap()
+        .unwrap();
+}
