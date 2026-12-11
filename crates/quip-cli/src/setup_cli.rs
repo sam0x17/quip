@@ -1062,8 +1062,9 @@ mod linux_tests {
         assert_eq!(
             capacity_notice(&execution).unwrap(),
             "The saved RTX 4090 profile uses 8,192 context tokens, the previous default. Quip's \
-             system prompt and tools need about 10,000 tokens, so agent turns cannot fit; \
-             without the pin the context is 32,768 tokens or a capacity measurement. It also \
+             system prompt and tools need about 7,300 tokens with the browser tools, so agent \
+             turns cannot fit; without the pin the context is 32,768 tokens or a capacity \
+             measurement. It also \
              pins output at 1,024 tokens, the previous default. Every reply, reasoning \
              included, stops there; without the pin a request can use an eighth of the chat's \
              context ceiling, up to 32,768 tokens. Setup keeps saved values because it cannot \
