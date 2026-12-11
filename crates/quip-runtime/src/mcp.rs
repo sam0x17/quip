@@ -79,12 +79,6 @@ impl Clock {
 
 /// What `/reload` did with a chat's MCP connections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// Rust 1.89 does not report this type while `reload_chat` is unused, so an
-// expectation here would go unfulfilled there.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the daemon reload (mcp-reload MR9) reports it")
-)]
 pub(crate) enum ChatReload {
     /// The chat's sessions are closing; its next use connects again.
     Restarted,
@@ -997,10 +991,6 @@ impl McpServers {
     /// task closes the sessions after any call they are answering. A connect
     /// still running closes what it opens and records nothing. Lightpanda
     /// is left alone.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the daemon reload (mcp-reload MR9) calls it")
-    )]
     pub(crate) fn reload_chat(&mut self, session: SessionId) -> ChatReload {
         let Some(chat) = self.chats.get(&session).cloned() else {
             return ChatReload::Restarted;

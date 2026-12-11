@@ -179,3 +179,82 @@ fn an_inventory_at_the_budget_fits_one_frame() {
     // A reload's settings status and MCP outcome fit in the remainder.
     assert!(MAX_FRAME_BYTES - bytes >= 1024 * 1024, "{bytes}");
 }
+
+#[test]
+fn reload_requests_and_outcomes_keep_their_wire_tags() {
+    let session_id = SessionId::new();
+    let request =
+        serde_json::to_value(ClientAction::ReloadSessionResources { session_id }).unwrap();
+    assert_eq!(
+        request,
+        json!({"type": "reload_session_resources", "data": {"session_id": session_id}})
+    );
+    assert!(matches!(
+        serde_json::from_value(request).unwrap(),
+        ClientAction::ReloadSessionResources { session_id: read } if read == session_id
+    ));
+    let reason = "MCP servers were not restarted because a turn is running. Run /reload again after it finishes.";
+    for (outcome, expected) in [
+        (McpReload::Restarted, json!({"outcome": "restarted"})),
+        (
+            McpReload::NotRestarted {
+                reason: reason.into(),
+            },
+            json!({"outcome": "not_restarted", "detail": {"reason": reason}}),
+        ),
+        (McpReload::Unavailable, json!({"outcome": "unavailable"})),
+    ] {
+        assert_eq!(round_trip(&outcome), expected);
+    }
+
+    let reload = ResourceReload {
+        inventory: ResourceInventory {
+            instructions: vec!["/work/AGENTS.md".into()],
+            ..ResourceInventory::default()
+        },
+        mcp: McpReload::Restarted,
+    };
+    let wire =
+        serde_json::to_value(ServerResult::ResourcesReloaded(Box::new(reload.clone()))).unwrap();
+    assert_eq!(
+        wire,
+        json!({"type": "resources_reloaded", "data": {
+            "inventory": {
+                "instructions": ["/work/AGENTS.md"],
+                "templates": [],
+                "diagnostics": [],
+            },
+            "mcp": {"outcome": "restarted"},
+        }})
+    );
+    let ServerResult::ResourcesReloaded(read) = serde_json::from_value(wire).unwrap() else {
+        panic!("expected reloaded resources");
+    };
+    assert_eq!(*read, reload);
+}
+
+#[test]
+fn a_reload_at_the_inventory_budget_fits_one_frame() {
+    let mut inventory = ResourceInventory {
+        instructions: vec![
+            escaped(4096);
+            MAX_RESOURCE_INVENTORY_BYTES / wire_bytes(&escaped(4096))
+        ],
+        ..ResourceInventory::default()
+    };
+    inventory.instructions.pop();
+    assert!(wire_bytes(&inventory) <= MAX_RESOURCE_INVENTORY_BYTES);
+    let response = ServerResponse {
+        version: PROTOCOL_VERSION,
+        request_id: CommandId::new(),
+        result: Ok(ServerResult::ResourcesReloaded(Box::new(ResourceReload {
+            inventory,
+            mcp: McpReload::NotRestarted {
+                reason: escaped(4096),
+            },
+        }))),
+    };
+    // The frame limit includes the terminating newline.
+    let bytes = wire_bytes(&response) + 1;
+    assert!(bytes <= MAX_FRAME_BYTES, "{bytes}");
+}

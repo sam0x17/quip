@@ -29,7 +29,7 @@ while IFS= read -r line; do
 done
 "#;
 
-fn initialize(fixture: &Fixture) -> (SettingsStore, quip_runtime::SettingsSnapshot) {
+pub(super) fn initialize(fixture: &Fixture) -> (SettingsStore, quip_runtime::SettingsSnapshot) {
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let mut settings = Settings::default();
     settings.mcp.servers.insert(
@@ -46,7 +46,7 @@ fn initialize(fixture: &Fixture) -> (SettingsStore, quip_runtime::SettingsSnapsh
     (store, snapshot)
 }
 
-async fn chat(fixture: &Fixture, client: &mut Client, label: &str) -> Session {
+pub(super) async fn chat(fixture: &Fixture, client: &mut Client, label: &str) -> Session {
     fixture
         .session_with_environment(
             client,
@@ -60,7 +60,7 @@ async fn chat(fixture: &Fixture, client: &mut Client, label: &str) -> Session {
         .await
 }
 
-async fn start_turn(client: &mut Client, session: &Session) -> Run {
+pub(super) async fn start_turn(client: &mut Client, session: &Session) -> Run {
     let accepted = command(
         ask(
             client,
@@ -503,11 +503,11 @@ async fn either_daemon_refuses_mcp_requests_for_unknown_or_deleted_chats() {
     }
 }
 
-const LOOK: McpSessionAction = McpSessionAction::View {
+pub(super) const LOOK: McpSessionAction = McpSessionAction::View {
     connect: false,
     keepalive: false,
 };
-const CONNECT: McpSessionAction = McpSessionAction::View {
+pub(super) const CONNECT: McpSessionAction = McpSessionAction::View {
     connect: true,
     keepalive: true,
 };
@@ -544,7 +544,7 @@ fn mcp(session_id: SessionId, action: McpSessionAction) -> ClientAction {
     ClientAction::Mcp(Box::new(McpSessionRequest { session_id, action }))
 }
 
-async fn view(
+pub(super) async fn view(
     client: &mut Client,
     session_id: SessionId,
     action: McpSessionAction,
@@ -556,7 +556,7 @@ async fn view(
 }
 
 /// Polls the chat's view until no row is connecting.
-async fn settled(client: &mut Client, session_id: SessionId) -> McpSessionView {
+pub(super) async fn settled(client: &mut Client, session_id: SessionId) -> McpSessionView {
     bounded(async {
         loop {
             let view = view(client, session_id, LOOK).await;
@@ -573,7 +573,7 @@ async fn settled(client: &mut Client, session_id: SessionId) -> McpSessionView {
     .await
 }
 
-fn row<'a>(view: &'a McpSessionView, name: &str) -> &'a McpServerView {
+pub(super) fn row<'a>(view: &'a McpSessionView, name: &str) -> &'a McpServerView {
     view.servers
         .iter()
         .find(|row| row.name == name)
@@ -610,7 +610,7 @@ fn add(store: &SettingsStore, name: &str, server: McpServerSettings) {
 }
 
 /// The process IDs the notes server wrote, oldest first.
-fn pids(fixture: &Fixture) -> Vec<String> {
+pub(super) fn pids(fixture: &Fixture) -> Vec<String> {
     fs::read_to_string(fixture.cwd.join("process-ids"))
         .unwrap_or_default()
         .lines()
@@ -618,7 +618,7 @@ fn pids(fixture: &Fixture) -> Vec<String> {
         .collect()
 }
 
-fn alive(pid: &str) -> bool {
+pub(super) fn alive(pid: &str) -> bool {
     std::process::Command::new("/bin/sh")
         .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
         .status()
@@ -626,7 +626,7 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
-async fn exited(pid: &str) {
+pub(super) async fn exited(pid: &str) {
     bounded(async {
         while alive(pid) {
             sleep(Duration::from_millis(10)).await;

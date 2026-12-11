@@ -6,6 +6,7 @@ mod chat_models;
 mod extension_commands;
 pub(crate) mod goals;
 mod mcp_controls;
+pub(crate) mod reload;
 mod user_shell;
 pub(crate) use branch_summary::SummaryHistory;
 
@@ -498,6 +499,9 @@ impl Supervisor {
             }
             ClientAction::UserShell(action) => self.user_shell(*action, control.ephemeral).await,
             ClientAction::Compact(action) => self.compaction(*action, control.ephemeral).await,
+            ClientAction::ReloadSessionResources { session_id } => {
+                self.reload_resources(session_id, control.ephemeral).await
+            }
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",

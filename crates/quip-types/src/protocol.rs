@@ -581,6 +581,13 @@ pub enum ClientAction {
     },
     /// Save a trust choice for a chat's folder, or for the chat alone.
     SetProjectTrust(Box<ProjectTrustUpdate>),
+    // mcp-reload
+    /// Reload a chat's resources for `/reload`: restart its MCP connections
+    /// unless a turn runs in it, then read its inventory. Busy while the
+    /// daemon stops.
+    ReloadSessionResources {
+        session_id: SessionId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -663,6 +670,9 @@ pub enum ServerResult {
     // project-trust
     /// A chat folder's trust, also after a choice was saved.
     ProjectTrust(Box<ProjectTrustView>),
+    // mcp-reload
+    /// A chat's resources after a reload.
+    ResourcesReloaded(Box<ResourceReload>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

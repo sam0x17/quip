@@ -36,6 +36,8 @@ mod goals;
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/reload.rs"]
+mod reload;
 #[path = "turn_execution/resources.rs"]
 mod resources;
 

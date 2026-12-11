@@ -117,6 +117,29 @@ impl SessionResources {
         id: SessionId,
         input: Option<String>,
     ) -> Result<ServerResult, ProtocolError> {
+        let request = input.map_or(Request::Inventory, Request::Expand);
+        self.run(journal, chat, id, request).await
+    }
+
+    /// The chat's inventory after a reload, with what the reload did with
+    /// the chat's MCP connections.
+    pub async fn reload(
+        &self,
+        journal: &JournalHandle,
+        chat: Option<&Arc<EphemeralChat>>,
+        id: SessionId,
+        mcp: McpReload,
+    ) -> Result<ServerResult, ProtocolError> {
+        self.run(journal, chat, id, Request::Reload(mcp)).await
+    }
+
+    async fn run(
+        &self,
+        journal: &JournalHandle,
+        chat: Option<&Arc<EphemeralChat>>,
+        id: SessionId,
+        request: Request,
+    ) -> Result<ServerResult, ProtocolError> {
         let session = journal
             .call(move |store| store.get_session(id))
             .await
@@ -143,19 +166,8 @@ impl SessionResources {
                         Err(SettingsError::Missing) => Ok(None),
                         Err(error) => Err(error.to_string()),
                     };
-                match input {
-                    // Without its `prompt_paths` a template from them would go
-                    // to the model as plain text, so expansion still needs
-                    // valid settings.
-                    Some(input) => {
-                        let settings = settings?;
-                        let resources = load(cwd, &paths, &environment, settings.as_ref())?;
-                        resources
-                            .expand(&input)
-                            .map(ServerResult::ExpandedPrompt)
-                            .map_err(|e| e.to_string())
-                    }
-                    None => Inventory {
+                let inventory = |settings| {
+                    Inventory {
                         cwd,
                         paths: &paths,
                         environment: &environment,
@@ -165,7 +177,23 @@ impl SessionResources {
                         cancelled,
                     }
                     .build()
-                    .map(ServerResult::SessionResources),
+                };
+                match request {
+                    // Without its `prompt_paths` a template from them would go
+                    // to the model as plain text, so expansion still needs
+                    // valid settings.
+                    Request::Expand(input) => {
+                        let settings = settings?;
+                        let resources = load(cwd, &paths, &environment, settings.as_ref())?;
+                        resources
+                            .expand(&input)
+                            .map(ServerResult::ExpandedPrompt)
+                            .map_err(|e| e.to_string())
+                    }
+                    Request::Inventory => inventory(settings).map(ServerResult::SessionResources),
+                    Request::Reload(mcp) => inventory(settings).map(|inventory| {
+                        ServerResult::ResourcesReloaded(Box::new(ResourceReload { inventory, mcp }))
+                    }),
                 }
             },
         )
@@ -173,6 +201,15 @@ impl SessionResources {
         .map_err(|reason| protocol(ErrorCode::InvalidRequest, reason))?
         .ok_or_else(|| protocol(ErrorCode::Busy, "resource lookup cancelled"))
     }
+}
+
+/// What a resource worker answers.
+enum Request {
+    Inventory,
+    /// The expansion of this input as a prompt template.
+    Expand(String),
+    /// The inventory, sent with what a reload did with MCP connections.
+    Reload(McpReload),
 }
 
 /// Context files and prompt templates, with the global `prompt_paths` from

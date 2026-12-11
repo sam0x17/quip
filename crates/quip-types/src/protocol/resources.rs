@@ -112,3 +112,27 @@ pub struct ExtensionInfo {
     pub path: String,
     pub scope: ResourceScope,
 }
+
+/// A chat's resources after `/reload`: its inventory, read after the
+/// reload, and what the reload did with the chat's MCP connections.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceReload {
+    pub inventory: ResourceInventory,
+    pub mcp: McpReload,
+}
+
+/// What a reload did with one chat's MCP connections. Lightpanda is never
+/// restarted by a reload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", content = "detail", rename_all = "snake_case")]
+pub enum McpReload {
+    /// The chat's connections are closing, and its next connect starts a
+    /// fresh one.
+    Restarted,
+    /// A turn runs in the chat, so its connections stay; `reason` says so in
+    /// a form the client shows as written.
+    NotRestarted { reason: String },
+    /// The chat runs no MCP servers: a child chat, or any chat of a daemon
+    /// without inference.
+    Unavailable,
+}

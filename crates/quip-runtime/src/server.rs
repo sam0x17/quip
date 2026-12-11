@@ -597,6 +597,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             resources
                 .query(journal, bound.as_ref(), session_id, Some(input))
                 .await
+        } else if let ClientAction::ReloadSessionResources { session_id } = request.action {
+            crate::execution::reload::reload(
+                control.as_ref(),
+                &admission,
+                &resources,
+                journal,
+                bound.as_ref(),
+                session_id,
+            )
+            .await?
         } else if matches!(
             request.action,
             ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_)
@@ -909,6 +919,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         ClientAction::SetChatModels(request) => Some(request.session_id),
         ClientAction::RunExtensionCommand(request) => Some(request.session_id),
         ClientAction::Mcp(request) => Some(request.session_id),
+        ClientAction::ReloadSessionResources { session_id } => Some(*session_id),
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
@@ -1123,7 +1134,9 @@ fn dispatch(
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
         }
-        ClientAction::GetSessionResources { .. } | ClientAction::ExpandPromptTemplate { .. } => {
+        ClientAction::GetSessionResources { .. }
+        | ClientAction::ExpandPromptTemplate { .. }
+        | ClientAction::ReloadSessionResources { .. } => {
             return Err(quip_store::StoreError::Invalid(
                 "text resources are supplied by the runtime".into(),
             ));
