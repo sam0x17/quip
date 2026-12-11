@@ -1,6 +1,6 @@
 use quip_agent::{
     compaction::*,
-    context::{NativeProjection, project_native},
+    context::{LocalEstimator, NativeProjection, project_native},
 };
 use quip_store::BlobStore;
 use quip_types::*;
@@ -48,6 +48,7 @@ fn projection(contents: Vec<Vec<ContentBlock>>) -> NativeProjection {
                         call_id: id.clone(),
                         name: "load_skill".into(),
                         arguments: serde_json::json!({}),
+                        item: None,
                     }],
                     tool_call_id: None,
                     model: None,
@@ -89,6 +90,8 @@ fn text_blob(source: BlobRef, kind: TextBlobKind) -> ContentBlock {
         source,
         kind,
         preview: "Display-only preview must not enter the summary".into(),
+        seal: None,
+        item: None,
     }
 }
 
@@ -98,6 +101,7 @@ fn plan<'a>(history: &'a NativeProjection, policy: CompactionPolicy) -> Compacti
         71,
         policy,
         FixedContextCosts::default(),
+        LocalEstimator::for_policy(policy),
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -294,6 +298,7 @@ async fn invalid_missing_corrupt_and_oversized_deferred_bodies_never_create_chec
                     71,
                     CompactionPolicy::mac_qwen(),
                     FixedContextCosts::default(),
+                    &LocalEstimator::REPLAY,
                     CompactionReason::CapacityRecovery
                 ),
                 Err(CompactionError::InvalidProjection(_))
@@ -370,6 +375,7 @@ async fn retained_deferred_body_is_counted_without_opening_it() {
         71,
         CompactionPolicy::mac_qwen(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::Manual,
     )
     .unwrap()
@@ -394,9 +400,7 @@ async fn excluded_reasoning_is_neither_opened_counted_nor_summarized() {
     let source = fixture.put(b"Hidden thinking body", "text/plain");
     fs::remove_file(fixture.path(&source)).unwrap();
     let history = projection(vec![vec![
-        ContentBlock::Thinking {
-            text: "Hidden inline thinking".into(),
-        },
+        ContentBlock::thinking("Hidden inline thinking"),
         text_blob(source, TextBlobKind::Thinking),
         ContentBlock::text("Visible text"),
     ]]);

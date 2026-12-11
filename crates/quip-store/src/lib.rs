@@ -11,17 +11,20 @@ mod branch_summary;
 mod chat_models;
 mod commands;
 mod compact;
+mod environment_binding;
 mod ephemeral;
 mod error;
 mod foreign_import;
 mod goals;
 mod input_queue;
+mod legacy_import;
 mod migration;
 mod model_retry;
-mod pi_import;
 mod schema;
 mod session_stats;
 mod session_tree;
+mod tool_patch;
+mod tool_summaries;
 mod transfer;
 mod user_shell;
 
@@ -34,6 +37,10 @@ pub use agents::{
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
 pub use compact::checkpoint_payload;
+pub use environment_binding::{
+    AgentWorktree, DirectoryRewrite, DirectoryUse, EnvironmentReferences, read_environment_holders,
+    read_environment_references, read_environment_roots, sessions_under, worktrees_under,
+};
 pub use error::{Result, StoreError};
 pub use foreign_import::{
     ForeignCheckpoint, ForeignEntryRole, ForeignImportDetails, ForeignImportMetadata,
@@ -46,12 +53,13 @@ pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };
 pub use input_queue::{InputAdvance, InputBoundary};
-pub use pi_import::{
-    PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
-    PreparedImport, PreparedImportEntry,
+pub use legacy_import::{
+    LegacyImportBranch, LegacyImportEntryMapping, LegacyImportOutcome, LegacyImportRequest,
+    LegacyImportRevision, PreparedImport, PreparedImportEntry,
 };
 pub use quip_types::AgentTurnTrigger;
 pub use schema::SCHEMA_VERSION;
+pub use tool_patch::{PatchSource, ToolPatchRecord, ToolPatchText};
 pub use transfer::{
     HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, MAX_EXPORT_BLOBS,
     MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES, SessionExportSummary, SessionImportRequest,
@@ -69,6 +77,8 @@ use std::{
 
 /// Larger content needs references to bytes stored in [`BlobStore`].
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+// An assistant message may use half a record, so one seal always can.
+const _: () = assert!(MAX_SEAL_PAYLOAD_BYTES <= MAX_RECORD_BYTES / 2);
 /// Queries may return fewer rows than the requested item count. Continue from
 /// the last returned cursor; no row is skipped when a byte boundary is reached.
 pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -194,17 +204,13 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match request.command {
-            Command::QueueInput { .. } => {
-                schema::activate_input_queue(&tx, self.path.as_deref())?;
-            }
-            // A refused deletion rolls the step back with the rest.
-            Command::ArchiveSession { .. } | Command::UnarchiveSession { .. } => {
-                schema::activate_archive(&tx, self.path.as_deref())?;
-            }
-            _ => {}
+        // Queued input needs its tables before the command runs. A step that
+        // only makes older builds refuse the journal is taken by its command,
+        // once the command's checks pass.
+        if matches!(request.command, Command::QueueInput { .. }) {
+            schema::activate_input_queue(&tx, self.path.as_deref())?;
         }
-        let execution = execute_command(&tx, request, &hash, now)?;
+        let execution = execute_command(&tx, self.path.as_deref(), request, &hash, now)?;
         tx.commit()?;
         Ok(execution)
     }
@@ -248,7 +254,7 @@ impl Store {
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
                         ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
                         _ => None,
                     })
@@ -732,7 +738,8 @@ pub(crate) fn validate_record_size_within<T: Serialize + ?Sized>(
 }
 
 fn execute_command(
-    connection: &Connection,
+    connection: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
     request: &CommandRequest,
     hash: &str,
     now: TimestampMs,
@@ -745,7 +752,7 @@ fn execute_command(
     }
     sql_integer(now)?;
     let before = last_sequence(connection)?;
-    let result = commands::apply(connection, &request.command, now)?;
+    let result = commands::apply_request(connection, path, &request.command, now)?;
     let after = last_sequence(connection)?;
     if after < before
         || (after == before

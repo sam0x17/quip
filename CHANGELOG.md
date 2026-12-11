@@ -16,10 +16,10 @@ journal format or the library APIs.
   daemon once no turn is active, then reopens the chat on the new version.
   `QUIP_NO_UPDATE_CHECK=1` or **Automatic Quip updates** in `/settings` turns
   it off.
-- Images in tool results show Pi's `[Image: [type] WxH]` line, sized from the
+- Images in tool results show an `[Image: [type] WxH]` line, sized from the
   stored image.
-- `/debug` and Shift+Ctrl+D write Pi's debug log, including the terminal
-  client's state.
+- `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
+  messages, including the terminal client's state.
 - In fullscreen, dragging the mouse selects transcript text (double-click for a
   word, triple-click for a line) and copies it when the button is released.
   Ctrl+X flashes `Copied!`.
@@ -33,6 +33,165 @@ journal format or the library APIs.
 - A goal whose work needs a permission that the settings turned off blocks on
   it instead of using up its attempts, and resumes by itself once the
   permission is turned on.
+- When Hugging Face cannot be reached or refuses a model download,
+  `quip model download`, `quip setup` and `/settings` continue from the
+  Pirate Face BitTorrent swarm, after a privacy notice and, on a terminal, a
+  five-second countdown that Ctrl-C ends before any swarm contact. Files are
+  matched to Quip's own pinned SHA-256 values and verified before they are
+  installed, nothing is seeded afterwards, and no Hugging Face token or user
+  identifier is sent to Pirate Face. The new `pirate_face_fallback` setting
+  (default `true`) turns it off. A model Pirate Face does not mirror exits 7,
+  a licence-gated listing 3, and no reachable source or no peers 8.
+  [Model downloads and the Pirate Face fallback](https://github.com/sam0x17/quip/blob/main/docs/development.md#model-downloads-and-the-pirate-face-fallback)
+- `/env` shows the chat's environment snapshot and how many variables this
+  terminal would add, remove or change, by count only. `/env refresh` and
+  `quip session refresh-env CHAT_ID` bind the chat, and the agent chats that
+  share its snapshot, to this terminal's environment; `--cwd` also moves the
+  chat for good. A refresh applies from the chat's next turn, `!` command or
+  goal step, and a running turn keeps its own snapshot and directory until it
+  ends, extension processes included.
+  [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
+- When a chat's stored directory is gone, the terminal client shows
+  `Session cwd does not exist` and offers to continue in another
+  directory, fork into it or cancel. Continue runs the chat in a directory
+  override and keeps its stored directory, so the next client asks again;
+  the override is cleared once the stored directory exists again. Print mode
+  stops with an error, or runs in an override that exists and says so on
+  stderr.
+- `quip env purge` deletes the snapshots that no chat names, and
+  `quip env list` lists the snapshots with the chats that name each. Both work
+  offline with `--offline`.
+- `quip doctor` names the chats whose snapshot is gone, with the command that
+  binds them again, counts the snapshots `quip env purge` would delete, and
+  names the enabled MCP servers whose credential variable root chats'
+  snapshots lack.
+- `quip daemon rebind --offline` moves or copies a state directory, or gives it
+  another config home. It can remove the previous binding's user service and
+  move finished agents' worktrees. A daemon, print mode, a terminal chat and
+  `quip doctor` on a moved directory print the rebind command.
+  [Move a state or config directory](https://github.com/sam0x17/quip/blob/main/docs/development.md#move-a-state-or-config-directory)
+- `/mcp` manages the chat's MCP servers, also during a turn: it lists them
+  with their state and scope, shows a connected server's tools, reconnects a
+  server, and saves Enable or Disable to the global settings file.
+  `/mcp reconnect [server]` reconnects from the editor, with Tab completing
+  the subcommands and server names. Opening a chat connects its enabled
+  servers in the background and warns once about any that failed, and a
+  server whose credential variable the chat's environment snapshot lacks
+  names the variable and `/env refresh`.
+  [Configured MCP servers](https://github.com/sam0x17/quip/blob/main/docs/development.md#configured-mcp-servers)
+- Below the startup header, the terminal lists the chat's context files,
+  skills, prompt templates and extensions. Ctrl+O expands the listing to
+  paths grouped by `project` and `user`, and unreadable skills, template
+  name conflicts and settings problems show without it.
+- `/skill:name args` sends a skill's instructions, from the terminal, print
+  mode or `quip session prompt`. The slash menu lists each skill as such a
+  command, tagged `[p]` for a project skill and `[u]` for a user skill, and
+  the transcript and the HTML export show the sent skill as a collapsed
+  `[skill]` card. When no skill has the name, a prompt template named
+  `skill:name` still expands.
+- Skills are also found in `~/.quip/skills`, `~/.agents/skills` and the
+  compatible agent directory's `skills`, and in the chat's project: its
+  `.quip/skills`, the legacy project directory's `skills`, and
+  `.agents/skills` up to the repository root. The new `[skills]` keys `user`
+  and `project`, both on by default and switchable in `/settings`, turn each
+  group off; the settings schema stays at version 1. The built-in
+  `conversation-transfer` skill now appears in the startup listing.
+  [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
+- The `default_project_trust` setting (`"ask"`, the default, `"always"` or
+  `"never"`) and the private `<state>/trust/projects.json` store, at format
+  version 1, prepare per-folder trust for the MCP servers and extensions a
+  project defines. The daemon does not start project resources yet: it
+  refuses the new trust requests and reads neither.
+- Typing `/env ` offers `refresh`, and Tab completes it.
+- Claude and Codex models in chats, both off by default. With
+  `[providers.claude] enabled`, a chat lists the Claude models that Claude
+  Code's configuration in its folder selects, as `claude/<id>`, and sends
+  them over the Anthropic Messages API to the endpoint, with the
+  credentials, that Claude Code would use, including an `apiKeyHelper` and an
+  Anthropic profile's `ant` token. `[providers.codex] enabled` lists the
+  models of the provider Codex's configuration selects, as `codex/<slug>`,
+  over the OpenAI Responses API, with its `[auth]` command. Quip never signs
+  in, refuses claude.ai and ChatGPT logins and the ChatGPT backend, and
+  removes the providers' credential values from tool output. A chat reads
+  `[providers]` at each model request, so turning a provider off stops a
+  running turn at its next request.
+  [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats),
+  [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats)
+- `/model` shows Claude and Codex rows with their efforts and context
+  choices, and the footer names the provider.
+- `/login` lists Claude and Codex with each one's state, credential source
+  and auth type. A provider's panel shows where its settings come from and
+  rechecks it in the daemon. `/logout` points to `claude auth logout` and
+  `codex logout`, and `quip setup` asks whether to show Claude and Codex
+  models.
+- `quip provider list`, `quip provider show claude|codex` and
+  `quip provider check [claude|codex]` report where a provider's endpoint,
+  credential and models come from, by label only, and check the endpoint
+  with one free models request. They exit 3 when the provider is off or
+  unusable, 7 for a missing directory or chat, 8 for an unreachable endpoint
+  and 9 for a rejected credential.
+  [Provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
+- `quip doctor` reports Claude and Codex.
+- `--model`, `--provider`, `--thinking` and `--list-models` cover enabled
+  Claude and Codex models: `claude/<id>`, a label, Claude Code's aliases
+  with `--provider claude`, `codex/<slug>` or a slug. `--thinking` and
+  `:<level>` choose among a model's efforts. A print-mode turn that an
+  unusable provider blocks exits 3 with a typed `provider_unavailable` error.
+- `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
+  global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the
+  global configuration directory of the coding agent whose v3 sessions Quip
+  imports, replaces Quip's built-in instructions, a global
+  `APPEND_SYSTEM.md` follows the custom prompt, and a project
+  `APPEND_SYSTEM.md` comes first among the project instructions. A project
+  `SYSTEM.md` only produces a diagnostic.
+  [Project instructions and prompt templates](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-instructions-and-prompt-templates)
+- The preference tables apply without a restart. A turn reads `[context]`
+  (automatic compaction, the reserve and the recent tail) and `[thinking]`
+  (the default level and a level per model) when it starts. The `[context]`
+  settings apply to Claude and Codex models too, where a reserve can only
+  make compaction earlier than the provider CLI's own threshold, and with
+  automatic compaction off such a chat blocks instead of compacting.
+  `[images] block_images` sends `Image reading is disabled.` in place of
+  images from the next model request, `[goals] resume_after_restart = false`
+  pauses running and waiting goals when the daemon next starts, and terminals
+  read `[ui]` when they start. Save receipts and `quip settings show --json`
+  report these as the apply classes `next_turn`, `next_use` and `client`.
+  [Saved settings and user services](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
+- Some `/settings` rows save at once instead of with the draft: Automatic
+  compaction and Block images under Context policy, Show thinking under
+  Appearance, the levels under the new Thinking per model row, and the new
+  Terminal interface page with Editor padding, Autocomplete rows, Quiet
+  startup, Double Escape, Tree filter and TUI mode. Each change applies at
+  once and is saved at once. These saves and Ctrl+T's run one at a time in
+  the order they were made, change only their own key, keep the file's
+  comments and never create a settings file. A change to a key that another
+  client changed meanwhile is not saved, and the row goes back. A draft saved
+  afterwards keeps them.
+  [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
+- A chat without a thinking level of its own takes the level saved for its
+  model in `[thinking.models]`, else `[thinking].default`, else the backend's
+  `high`, clamped to the levels the model offers, and `[thinking].default`
+  takes any of seven levels, from `off` to `max`. Ctrl+S in `/thinking` sets
+  the chat's level, as Enter does, and opens the default thinking level in
+  `/settings` on that level, and `/thinking` marks the default level. A
+  Claude or Codex model takes its effort the same way: the chat's own, else
+  the one `[thinking.models]` saves under the model's full ID, else the
+  model's default. Thinking per model lists those models by their `/model`
+  labels with their efforts, and Ctrl+S on an effort in `/thinking` opens
+  the model's own page. Each chat's model state reports the default level it
+  would take and the context policy at its own ceiling: whether compaction
+  is automatic, the trigger, and the reserve and recent tail in effect and
+  as configured. `GetDisplayProfile` reports the daemon's, and the footer's
+  ` (auto)` follows a saved change at once.
+- `/settings` shows the inference backend, the context policy and its
+  budgets, the default thinking level, the thinking level per model, goal
+  recovery, MCP servers and extensions.
+- `quip setup --import-legacy` imports the legacy harness's thinking,
+  compaction, terminal and image preferences.
+- A failed model request shows as a failed reply, with a red `Error:`
+  line, and a scheduled retry counts down in the dock.
+- With automatic compaction off, a run that outgrows the model's context
+  blocks instead of compacting, and `/compact` still works.
 - Prompt-injection defenses, which ask for no approval and block no tool.
   Tool results, user-shell output, imported messages and agent mail bodies
   reach the model inside `<untrusted-ID>` delimiters, whose IDs derive from a
@@ -60,6 +219,32 @@ journal format or the library APIs.
 
 ### Changed
 
+- `/reload` asks the daemon to reload the chat: it restarts the chat's MCP
+  connections, unless a turn runs, and its extension processes, then lists
+  its context files, templates, skills and extensions again and rebuilds the
+  transcript. It refuses while a response streams or compaction runs, and
+  reports a settings file the daemon cannot read and saved settings that wait
+  for a daemon restart.
+- `quip setup --import-legacy` is the new name of the setup flag that imports
+  the legacy Qwen harness, and `quip migration export-original` the new name
+  of the command that writes an imported session's original JSONL. Their JSON
+  output renames the fields that named the harness's agent: `quip migration
+  inventory` gives a session's own ID as `original_session_id`, a settings
+  file's kind as `launcher` or `agent`, and an unreadable session as
+  `invalid_session`; the import review names preferences `launcher.KEY` and
+  `agent.KEY`; `quip migration rollback` reports `restored_previous_setup`;
+  and `quip daemon status` shows a rollback in progress as
+  `rolling_back_previous_setup`. `quip session import` names a version 3
+  session file's format `v3_session`, and `quip migration` and
+  `quip setup --import-legacy --review-import` show a source identity as
+  `legacy:DIGEST`, or `file:DIGEST` for a file a client sent, which
+  `quip migration branches` and `export-original` take as they take the
+  stored form. Journals, export files and the daemon protocol are
+  unchanged.
+- Verified downloads (models, Lightpanda and backend files) retry DNS
+  failures once and connection failures, timeouts, cut transfers and HTTP 5xx
+  up to three times, and a transport error names its cause and host. Download
+  progress shows sizes in decimal units (GB, MB/s).
 - A change to the agent permissions, from `/permissions`,
   `quip settings permissions`, `/settings` or an editor, reaches running
   chats, goals and sub-agents without a restart: the next tool call is checked
@@ -67,9 +252,22 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 6, for turns that wait while `settings.toml`
-  cannot be read. Run `quip restart` after updating; until then the client
-  reports a version mismatch with the running daemon.
+- The local protocol is now 9, for turns that wait while `settings.toml`
+  cannot be read, for environment bindings, for the per-chat MCP view,
+  `/reload`, project trust, skill commands and the resource listing, and for
+  the Claude and Codex effort choice and `/login`'s Recheck. Run
+  `quip restart` after updating; until then the client reports a version
+  mismatch with the running daemon.
+- The first environment refresh or directory override moves the journal to
+  schema 17 and saves a backup of the previous schema. Earlier builds refuse
+  the journal after that; roll back by restoring the backup.
+- A turn, `!` command or goal step whose directory or environment snapshot is
+  gone, or whose snapshot cannot be read, is refused before anything is
+  committed, never run with the daemon's own environment. The message names
+  the fix, and a typed detail lets clients act on it. A goal refused this way
+  waits, and runs again once a refresh or directory override fixes its chat.
+- `/env` is a built-in command, so a prompt template or extension command
+  named `env` no longer runs from the terminal client.
 - A `settings.toml` that is removed while the daemon runs now means the
   defaults, full access, as a file missing at startup already did. Before,
   once the daemon had read a settings file, removing it left agents no tools.
@@ -77,8 +275,34 @@ journal format or the library APIs.
   taking their tools away, and a key this build does not know never widens
   the permissions.
   [Problems in settings.toml](https://github.com/sam0x17/quip/blob/main/docs/development.md#problems-in-settingstoml)
-- Your own `!` and `!!` commands no longer check the agent permissions, as in
-  Pi: you are the one running them.
+- Your own `!` and `!!` commands no longer check the agent permissions: you
+  are the one running them.
+- The transcript is decluttered. A successful tool call is one collapsed row,
+  such as `Edited src/x.py (+3 -1)` or `Ran <cmd> (13 lines) · exit 1`, and
+  consecutive calls share a row that counts them, such as `Read 3 files, ran
+  2 commands`. Agent tools and agent mail have rows in words instead of JSON.
+  Ctrl+O shows or hides every call's box, and in fullscreen a click shows or
+  hides one item; Alt+O does the same from the keyboard. Thinking is hidden by
+  default, and Ctrl+T shows or hides it. The `full` transcript preset in
+  `/settings` and the `[appearance.collapse]` switches bring back the tool
+  boxes.
+- Without `--tui-mode`, a terminal chat starts in `[ui] tui_mode`, fullscreen
+  unless the settings say `regular`. The flag never changes the setting.
+- Earlier builds refuse a settings file whose `[thinking].default` is
+  `minimal`, `medium` or `max`, and ignore
+  `[goals] resume_after_restart = false` and `[images] block_images = true`.
+  Before rolling back, set another default level, pause the goals that
+  should stay stopped, and continue only chats whose images may reach the
+  model.
+- Text Quip shows names a file in the compatible agent directory, the legacy
+  project directory or the legacy harness's directories by that directory's
+  label and the path inside it, such as
+  `legacy project directory/prompts/review.md` or
+  `earlier install/settings.json`: the startup listing and its diagnostics,
+  the trust scan's notes, `quip migration inventory` and the setup import
+  review. The inventory's JSON gives each model's `directory` in place of
+  `canonical_directory`, and its `runtime` is the label.
+  [Directory labels](https://github.com/sam0x17/quip/blob/main/docs/development.md#directory-labels)
 - Model requests differ from 0.1.0 by default, since
   `untrusted_content = "mark"` is the default: the system prompt gains the
   `untrusted_data` section, data arrives inside delimiters, chat-template
@@ -91,6 +315,58 @@ journal format or the library APIs.
   `[security]` restores the 0.1.0 requests.
   [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 
+### Removed
+
+- The `/qwen-settings` alias of `/settings`, and the other `-settings` alias,
+  which opened `/appearance` in 0.1.0. Both now say `Unknown command`. Use
+  `/settings`, which also holds the rows that save at once, or `/appearance`.
+
+### Fixed
+
+- At the shipped 32,768-token context with the Lightpanda browser on, a long
+  turn compacts instead of blocking with "fixed prompt, tool and image costs
+  leave no room for a summary". Quip charged the system prompt and tool
+  schemas 1.125 tokens per byte, about 30,800 tokens, above the 24,576-token
+  compaction trigger, where the Qwen4 tokenizer counts about 7,300. They are
+  now estimated at two tokens per five bytes. With a `tokenizer_endpoint`,
+  the backend's tokenizer counts them before a turn's first request when the
+  estimate is above 32,768 tokens or leaves the chat's context ceiling no
+  room, and before a turn or `/compact` compacts. The daemon keeps up to 32
+  counts in memory until it stops, each for one prompt and tool set, model,
+  request protocol, reasoning setting and output limit, and does not retry a
+  failed count for a minute. A context too small for them stops the turn
+  before calling the model and names the context that fits, the browser's
+  share and the tokenizer setting.
+  [Development chats](https://github.com/sam0x17/quip/blob/main/docs/development.md#development-chats)
+- `quip session import` into a 32,768-token chat now has about 12,500 usable
+  tokens. It had about 5,300, below the 8,192 an import needs, so every import
+  was refused.
+- `quip setup` no longer refuses a change between two large settings
+  documents: the record it keeps until the change finishes may now be four
+  times the settings document limit plus 512 KiB. Earlier builds refuse a
+  record over 512 KiB, so finish or undo an interrupted setup before rolling
+  back.
+- A settings save, or a step of a Quip update, could keep its lock for a
+  moment after it finished if Quip was starting another process at the time.
+  A `quip setup` or update right after it could then fail, saying that another
+  operation held the settings lock or that another process was staging or
+  applying a Quip update. Quip now unlocks these files before closing them.
+- Agent mail names messages by the last eight characters of their IDs, as the
+  terminal does, in the mail the model reads and in Quip's refusals and
+  notices, such as "Not waiting: answer question 3c4d5e6f from Builder first".
+  It used the first eight, which are the time an ID was made, so two
+  questions, or a question and the asking agent's chat, made within about a
+  minute of each other showed the same eight characters. Mail staged by
+  earlier builds keeps its text. In the terminal, a chat or agent without a
+  name is also shown by the last eight characters of its ID.
+  [Agent mail](https://github.com/sam0x17/quip/blob/main/docs/development.md#coordinated-agents-and-agent-mail)
+- Creating a chat, or importing one, saves the environment with one write.
+  It made a system call for every few bytes of it, and on a busy machine a
+  few kilobytes of environment took seconds to save.
+- An `edit` with a long patch writes the patch's spill file through a buffer.
+  A patch of a few thousand lines made tens of thousands of system calls, and
+  on a busy machine the edit took several seconds.
+
 ## [0.1.0] - 2026-12-10
 
 The first release on crates.io, published to reserve the crate names. It is a
@@ -100,15 +376,15 @@ records what has been verified and which release gates remain open.
 
 ### Added
 
-- The `quip` command, installed by `quip-cli`: a terminal chat that follows
-  Pi 1.8.0's layout, `quip resume` and `quip continue`, ephemeral chats, and
+- The `quip` command, installed by `quip-cli`: a terminal chat,
+  `quip resume` and `quip continue`, ephemeral chats, and
   `--print` and `--json` for scripts.
 - A daemon that owns every session in a SQLite journal. Accepted work
   continues after the client disconnects and survives a restart. `quip daemon`
   installs and controls a launchd or systemd user service.
 - Managed local inference. On Apple Silicon, `quip setup` installs oMLX and the
   8-bit abliterated Qwen4 model with verified, resumable downloads, and can
-  reuse qwen-pi weights. On Linux, `quip setup --linux-candidate` installs the
+  reuse the legacy Qwen harness's weights. On Linux, `quip setup --linux-candidate` installs the
   llama.cpp CUDA candidate for an RTX 4090. Models load on demand and unload
   after an idle timeout. `quip engine` and `quip doctor` report on both.
 - Native `read`, `write`, `edit`, `bash`, `grep`, `find` and `ls` tools, a
@@ -124,10 +400,10 @@ records what has been verified and which release gates remain open.
   Long shell commands move to background jobs when mail needs a reply.
 - Chat history controls: `/tree`, `/fork`, `/clone`, `/rename`, and `/delete`
   with archive and restore.
-- Export to HTML and JSONL, and import of Quip exports and Pi v3 sessions.
+- Export to HTML and JSONL, and import of Quip exports and v3 session files.
 - Import from and export to Claude Code sessions and Codex threads, with
   credential redaction.
-- Migration from qwen-pi: reviewed settings and chat import, and launchd
+- Migration from the legacy Qwen harness: reviewed settings and chat import, and launchd
   service cutover with rollback.
 - A Git install that follows `main` and updates itself with `quip update`.
 

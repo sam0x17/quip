@@ -559,6 +559,89 @@ fn parsing_errors_do_not_disclose_the_input_document() {
     }
 }
 
+/// `default_project_trust` as a top-level key: `ask`, the default, is left
+/// out of the file, so a file that never sets it stays readable by older
+/// builds.
+#[test]
+fn default_project_trust_round_trips_and_is_omitted_at_ask() {
+    use quip_types::DefaultProjectTrust::{Always, Ask, Never};
+    let base = Settings::default().to_toml().unwrap();
+    assert!(!base.contains("default_project_trust"));
+    assert_eq!(
+        Settings::from_toml(&base).unwrap().default_project_trust,
+        Ask
+    );
+    for (text, value) in [("ask", Ask), ("always", Always), ("never", Never)] {
+        let settings =
+            Settings::from_toml(&format!("default_project_trust = \"{text}\"\n{base}")).unwrap();
+        assert_eq!(settings.default_project_trust, value);
+        let written = settings.to_toml().unwrap();
+        assert_eq!(
+            written.contains(&format!("default_project_trust = \"{text}\"")),
+            value != Ask,
+            "{written}"
+        );
+        assert_eq!(Settings::from_toml(&written).unwrap(), settings);
+    }
+    for invalid in ["\"sometimes\"", "\"Always\"", "true"] {
+        assert!(matches!(
+            Settings::from_toml(&format!("default_project_trust = {invalid}\n{base}")),
+            Err(SettingsError::Invalid(_))
+        ));
+    }
+
+    // A typed save writes the key and keeps the file's comments; saving the
+    // default again removes it.
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let commented = store
+        .update_document(
+            &initial.stamp,
+            &format!("# Local policy.\n{}", initial.toml),
+        )
+        .unwrap();
+    let mut settings = commented.settings.clone();
+    settings.default_project_trust = Always;
+    let always = store.update(&commented.stamp, settings.clone()).unwrap();
+    assert!(always.toml.contains("default_project_trust = \"always\""));
+    assert!(always.toml.starts_with("# Local policy.\n"));
+    assert_eq!(store.load().unwrap().settings.default_project_trust, Always);
+    settings.default_project_trust = Ask;
+    let ask = store.update(&always.stamp, settings).unwrap();
+    assert!(!ask.toml.contains("default_project_trust"), "{}", ask.toml);
+    assert_eq!(ask.settings.default_project_trust, Ask);
+}
+
+/// `[skills]` `user` and `project`, which turn the user and project skill
+/// roots off, are written only when off, so a file that leaves both on stays
+/// readable by older builds, and a file without them, as older builds write
+/// it, searches both.
+#[test]
+fn user_and_project_skill_roots_are_on_by_default_and_written_only_when_off() {
+    let base = Settings::default().to_toml().unwrap();
+    assert!(
+        !base.contains("user =") && !base.contains("project ="),
+        "{base}"
+    );
+    let old = Settings::from_toml(&base).unwrap();
+    assert!(old.skills.user && old.skills.project);
+    for (user, project) in [(false, true), (true, false), (false, false)] {
+        let mut settings = Settings::default();
+        settings.skills.user = user;
+        settings.skills.project = project;
+        let written = settings.to_toml().unwrap();
+        assert_eq!(written.contains("user = false"), !user, "{written}");
+        assert_eq!(written.contains("project = false"), !project, "{written}");
+        assert!(!written.contains("user = true") && !written.contains("project = true"));
+        assert_eq!(Settings::from_toml(&written).unwrap(), settings);
+    }
+    let explicit = base.replace("[skills]\n", "[skills]\nuser = true\nproject = false\n");
+    assert_ne!(explicit, base);
+    let settings = Settings::from_toml(&explicit).unwrap();
+    assert!(settings.skills.user && !settings.skills.project);
+}
+
 /// A table written by a newer build is named, so a rollback says what to remove.
 /// Key names that could be anything else stay unnamed.
 #[test]
@@ -577,6 +660,37 @@ fn unknown_settings_are_named_only_by_a_plain_key() {
     let error = Settings::from_toml(&format!("{base}\n\"{secret} token\" = 1\n")).unwrap_err();
     assert!(matches!(error, SettingsError::Invalid(_)), "{error}");
     assert!(!error.to_string().contains(secret));
+}
+
+/// `[appearance.collapse]` is additive on schema 1. It is written only when a
+/// switch differs from its default, so a file whose switches all keep their
+/// defaults still reads in an older build. A file that sets one does not:
+/// that build refuses the unknown `collapse` key until the table is removed.
+#[test]
+fn transcript_switches_round_trip_and_are_written_only_when_changed() {
+    let mut settings = Settings::default();
+    assert!(settings.appearance.hide_thinking);
+    let compact = settings.to_toml().unwrap();
+    assert!(!compact.contains("appearance"), "{compact}");
+    settings.appearance = quip_types::Appearance::full();
+    let full = settings.to_toml().unwrap();
+    assert!(full.contains("[appearance.collapse]"), "{full}");
+    assert!(full.contains("hide_thinking = false"), "{full}");
+    assert!(full.contains("changes = false"), "{full}");
+    let read = Settings::from_toml(&full).unwrap();
+    assert_eq!(read.appearance, quip_types::Appearance::full());
+    // One switch left out keeps its default; a key no build knows is refused.
+    let base = Settings::default().to_toml().unwrap();
+    let read =
+        Settings::from_toml(&format!("{base}\n[appearance.collapse]\nshell = false\n")).unwrap();
+    assert!(!read.appearance.collapse.shell && read.appearance.collapse.reads);
+    assert!(read.appearance.hide_thinking);
+    let error = Settings::from_toml(&format!("{base}\n[appearance.collapse]\ndiffs = false\n"))
+        .unwrap_err();
+    assert!(
+        matches!(&error, SettingsError::UnknownSetting(name) if name == "diffs"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -709,6 +823,8 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     settings.skills.codex = false;
     settings.skills.claude = false;
     settings.skills.claude_plugins = false;
+    settings.skills.user = false;
+    settings.skills.project = false;
     settings.skills.builtin = false;
     settings.skills.additional_dirs = vec![PathBuf::from("~/custom skills")];
     settings.skills.disabled_skills = vec!["disabled-skill".into()];
@@ -736,6 +852,8 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     assert!(!execution.skill_settings.codex);
     assert!(!execution.skill_settings.claude);
     assert!(!execution.skill_settings.claude_plugins);
+    assert!(!execution.skill_settings.user);
+    assert!(!execution.skill_settings.project);
     assert!(!execution.skill_settings.builtin);
     assert_eq!(
         execution.skill_settings.additional_dirs,
@@ -745,6 +863,24 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
         execution.skill_settings.disabled_skills,
         settings.skills.disabled_skills
     );
+}
+
+/// Live settings replace it before each model request; a daemon or embedder
+/// started without them blocks images as the settings it started from say.
+#[test]
+fn execution_blocks_images_as_its_startup_settings_say() {
+    let blocks = |settings: &Settings| {
+        settings
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
+            .unwrap()
+            .unwrap()
+            .request_options
+            .block_images
+    };
+    let mut settings = external(None);
+    assert!(!blocks(&settings));
+    settings.images.block_images = true;
+    assert!(blocks(&settings));
 }
 
 #[test]

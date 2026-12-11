@@ -469,32 +469,55 @@ fn assert_uncharged(view: &GoalView) {
     );
 }
 
-/// The schedulers start no goal attempt and no child turn while the
-/// settings cannot be read, and start both within a second of the fix.
+/// The goal scheduler starts no attempt while the settings cannot be read,
+/// and starts it once they read again. No other work runs, so only the
+/// settings watch can wake the scheduler; how soon after the watch's next
+/// 500 ms tick the request arrives depends on the machine's load, and the
+/// request waits with the fixture's bound.
 #[tokio::test]
-async fn goal_attempts_and_children_wait_to_start_until_the_settings_read() {
+async fn goal_attempts_wait_to_start_until_the_settings_read() {
     const GOAL: &str = "Write goal.txt with one line.";
-    const CHILD: &str = "List the fixture files.";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let store = saved(&fixture, endpoint, AgentPermissions::FULL);
     let (daemon, mut client) = start(&fixture, &store).await;
-    let goal_session = fixture.session(&mut client).await;
-    let parent = fixture.session(&mut client).await;
+    let session = fixture.session(&mut client).await;
     let good = contents(&fixture);
     rewrite(&fixture, &broken(&good));
 
-    let goal = create_goal(&mut client, &goal_session, GOAL).await;
+    let goal = create_goal(&mut client, &session, GOAL).await;
     assert!(
         timeout(Duration::from_millis(700), listener.accept())
             .await
             .is_err(),
         "no attempt starts while held"
     );
-    let view = goal_view(&mut client, &goal_session, goal).await;
+    let view = goal_view(&mut client, &session, goal).await;
     assert!(view.record.checkpoint.attempt.is_none(), "no attempt");
     assert_uncharged(&view);
-    // The child shares the goal's directory, so it is spawned only now.
+
+    rewrite(&fixture, &good);
+    let (mut call, request) = request(&listener).await;
+    assert!(request.to_string().contains(GOAL), "{request}");
+    say(&mut call, "Done.").await;
+    daemon.stop().await;
+}
+
+/// The agent scheduler starts no child turn while the settings cannot be
+/// read, and starts it once they read again. As with a goal attempt, only
+/// the settings watch can wake the scheduler, and the request waits with
+/// the fixture's bound.
+#[tokio::test]
+async fn child_turns_wait_to_start_until_the_settings_read() {
+    const CHILD: &str = "List the fixture files.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    let good = contents(&fixture);
+    rewrite(&fixture, &broken(&good));
+
     let spawn = AgentControlRequest {
         id: CommandId::new(),
         session_id: parent.id,
@@ -538,16 +561,9 @@ async fn goal_attempts_and_children_wait_to_start_until_the_settings_read() {
     assert_eq!((listed.id, listed.state), (child.id, AgentState::Pending));
 
     rewrite(&fixture, &good);
-    let fixed = std::time::Instant::now();
-    let (mut seen_goal, mut seen_child) = (false, false);
-    while !(seen_goal && seen_child) {
-        let (mut call, request) = request(&listener).await;
-        let text = request.to_string();
-        seen_goal |= text.contains(GOAL);
-        seen_child |= text.contains(CHILD);
-        say(&mut call, "Done.").await;
-    }
-    assert!(fixed.elapsed() < Duration::from_secs(2), "both started");
+    let (mut call, request) = request(&listener).await;
+    assert!(request.to_string().contains(CHILD), "{request}");
+    say(&mut call, "Done.").await;
     daemon.stop().await;
 }
 

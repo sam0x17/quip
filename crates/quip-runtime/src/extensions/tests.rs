@@ -21,6 +21,33 @@ while IFS= read -r line; do
 done
 "#;
 
+/// A shell extension whose tool and command report the label in its
+/// environment and its process ID. It appends a line to `starts` when it
+/// starts and to `calls` for each tool call.
+const REPORTER: &str = r#"
+report() { printf 'label=%s pid=%s' "$QUIP_LABEL" "$$"; }
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"type":"hello"'*)
+        printf '%s\n' "$$" >> starts
+        printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands"]}';;
+      *'"type":"describe"'*)
+        printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"report","description":"Report","parameters":{"type":"object"}}],"commands":[{"name":"report","description":"Report"}]}}\n' "$id";;
+      *'"type":"invoke_tool"'*)
+        printf '%s\n' "$id" >> calls
+        printf '{"type":"tool_result","id":%s,"output":"%s"}\n' "$id" "$(report)";;
+      *'"type":"run_command"'*)
+        printf '{"type":"command_result","id":%s,"output":"%s"}\n' "$id" "$(report)";;
+      *'"type":"shutdown"'*)
+        exit 0;;
+    esac
+done
+"#;
+
+const REPORT: &str = "ext__fake__report";
+
 struct Fixture {
     directory: tempfile::TempDir,
     extensions: Extensions,
@@ -71,6 +98,18 @@ impl Fixture {
             .unwrap()
     }
 
+    /// A scope whose processes see `label` as `QUIP_LABEL`.
+    fn labelled(&mut self, session: SessionId, label: &str) -> ChatScope {
+        let cwd = self.directory.path().canonicalize().unwrap();
+        let environment = [
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("QUIP_LABEL"), OsString::from(label)),
+        ];
+        self.extensions
+            .scope(session, &cwd, &environment, false)
+            .unwrap()
+    }
+
     fn running(&self) -> u32 {
         self.extensions.status().unwrap()[0].running_sessions
     }
@@ -99,7 +138,7 @@ fn text(result: &ToolResult) -> String {
         .content
         .iter()
         .filter_map(|block| match block {
-            quip_types::ContentBlock::Text { text } => Some(text.as_str()),
+            quip_types::ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()
@@ -368,4 +407,232 @@ async fn the_tool_revision_changes_only_with_what_the_tools_depend_on() {
     assert_eq!(turn.revision(), None);
     assert_eq!(fixture.running(), 0);
     assert!(fixture.extensions.status().unwrap()[0].last_error.is_none());
+}
+
+/// The process ID in a report.
+fn pid(report: &str) -> &str {
+    report.split_once(" pid=").unwrap().1
+}
+
+#[tokio::test]
+async fn requests_outside_a_turn_use_its_process_until_the_turn_ends() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+    let session = SessionId::new();
+    let cancellation = Cancellation::new();
+    let arguments = serde_json::json!({});
+    let lease = lease();
+    let turn = TurnExtensions::new(fixture.labelled(session, "before"), lease);
+    assert_eq!(turn.scope.definitions(lease, &cancellation).await.len(), 1);
+    let first = text(
+        &turn
+            .scope
+            .call(lease, REPORT, &arguments, &cancellation)
+            .await
+            .unwrap(),
+    );
+    assert!(first.starts_with("label=before pid="), "{first}");
+
+    // A command and a listing from a chat whose binding changed during the
+    // turn reach the turn's process instead of replacing it.
+    let refreshed = fixture.labelled(session, "after");
+    let during = refreshed
+        .run_command("fake", "report", "", &cancellation)
+        .await;
+    assert_eq!(during.failure, None);
+    assert_eq!(during.output, first);
+    let listed = refreshed.list_commands(false, &cancellation).await;
+    assert_eq!(listed.commands.len(), 1);
+    let again = turn
+        .scope
+        .call(lease, REPORT, &arguments, &cancellation)
+        .await
+        .unwrap();
+    assert!(!again.is_error, "{}", text(&again));
+    assert_eq!(text(&again), first);
+
+    // The first request after the turn starts the process again with the
+    // new binding.
+    drop(turn);
+    let after = refreshed
+        .run_command("fake", "report", "", &cancellation)
+        .await;
+    assert!(after.output.starts_with("label=after pid="), "{after:?}");
+    assert_ne!(pid(&after.output), pid(&first));
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_turn_restarts_a_process_another_binding_started_before_calling_it() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+    let session = SessionId::new();
+    let cancellation = Cancellation::new();
+    let before = fixture.labelled(session, "before");
+    let first = before
+        .run_command("fake", "report", "", &cancellation)
+        .await
+        .output;
+    assert!(first.starts_with("label=before pid="), "{first}");
+
+    // A command still holds that process when a turn with a refreshed
+    // binding lists its tools, so the turn gets its last manifest.
+    let slot = before.existing_slot("fake").unwrap();
+    let busy = slot.open.lock().await;
+    let lease = lease();
+    let turn = TurnExtensions::new(fixture.labelled(session, "after"), lease);
+    assert_eq!(turn.scope.definitions(lease, &cancellation).await.len(), 1);
+    drop(busy);
+
+    // The call starts the process again with the turn's binding first.
+    let answered = turn
+        .scope
+        .call(lease, REPORT, &serde_json::json!({}), &cancellation)
+        .await
+        .unwrap();
+    assert!(!answered.is_error, "{}", text(&answered));
+    let answered = text(&answered);
+    assert!(answered.starts_with("label=after pid="), "{answered}");
+    assert_ne!(pid(&answered), pid(&first));
+    // Later requests reach that process.
+    let command = before
+        .run_command("fake", "report", "", &cancellation)
+        .await;
+    assert_eq!(command.output, answered);
+    drop(turn);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_call_rechecks_access_before_starting_the_turns_process_again() {
+    type Revoke = fn(&mut Settings);
+    let revocations: [(&str, Revoke); 3] = [
+        ("disabled", |settings| {
+            settings.extensions.get_mut("fake").unwrap().enabled = false;
+        }),
+        ("restricted", |settings| {
+            settings.agents.permissions = AgentPermissions::RESEARCH;
+        }),
+        ("redefined", |settings| {
+            settings.extensions.get_mut("fake").unwrap().timeout_seconds += 1;
+        }),
+    ];
+    for (case, revoke) in revocations {
+        let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+        let session = SessionId::new();
+        let cancellation = Cancellation::new();
+        let before = fixture.labelled(session, "before");
+        let first = before
+            .run_command("fake", "report", "", &cancellation)
+            .await;
+        assert_eq!(first.failure, None, "{case}");
+        assert_eq!(fixture.lines("starts"), 1, "{case}");
+
+        // A command holds that process while a turn with another binding
+        // lists its tools and calls one, so the call waits to restart it.
+        let slot = before.existing_slot("fake").unwrap();
+        let busy = slot.open.lock().await;
+        let lease = lease();
+        let turn = TurnExtensions::new(fixture.labelled(session, "after"), lease);
+        assert_eq!(
+            turn.scope.definitions(lease, &cancellation).await.len(),
+            1,
+            "{case}"
+        );
+        let waiting = tokio::spawn({
+            let (scope, cancellation) = (turn.scope.clone(), cancellation.clone());
+            async move {
+                scope
+                    .call(lease, REPORT, &serde_json::json!({}), &cancellation)
+                    .await
+            }
+        });
+        // The test runtime has one thread: these yields run the call up to
+        // the process lock, past its first access check.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiting.is_finished(), "{case}");
+        fixture.update(revoke);
+        drop(busy);
+
+        // The call is refused without starting a process.
+        let refused = waiting.await.unwrap().unwrap();
+        assert!(refused.is_error, "{case}");
+        assert_eq!(
+            text(&refused),
+            "Extension configuration changed or access was disabled.",
+            "{case}"
+        );
+        assert_eq!(fixture.lines("starts"), 1, "{case}");
+        assert_eq!(fixture.lines("calls"), 0, "{case}");
+        drop(turn);
+        fixture.extensions.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_turn_keeps_a_process_another_scope_started_with_the_same_launch() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+    let session = SessionId::new();
+    let cancellation = Cancellation::new();
+    let first = fixture
+        .labelled(session, "same")
+        .run_command("fake", "report", "", &cancellation)
+        .await
+        .output;
+    assert!(first.starts_with("label=same pid="), "{first}");
+
+    // A turn whose binding has the same values, apart from a stale `PWD`
+    // that every launch replaces, lists and calls the tool in that process.
+    let cwd = fixture.directory.path().canonicalize().unwrap();
+    let environment = [
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (OsString::from("PWD"), OsString::from("/elsewhere")),
+        (OsString::from("QUIP_LABEL"), OsString::from("same")),
+    ];
+    let lease = lease();
+    let scope = fixture
+        .extensions
+        .scope(session, &cwd, &environment, false)
+        .unwrap();
+    let turn = TurnExtensions::new(scope, lease);
+    assert_eq!(turn.scope.definitions(lease, &cancellation).await.len(), 1);
+    let answered = turn
+        .scope
+        .call(lease, REPORT, &serde_json::json!({}), &cancellation)
+        .await
+        .unwrap();
+    assert!(!answered.is_error, "{}", text(&answered));
+    assert_eq!(text(&answered), first);
+    assert_eq!(fixture.lines("starts"), 1);
+    drop(turn);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[test]
+fn a_chat_uses_its_newest_running_turns_placement_until_its_last_turn_ends() {
+    let pins = Pins::default();
+    let (session, other) = (SessionId::new(), SessionId::new());
+    let placement = |cwd: &str| {
+        Arc::new(Placement {
+            cwd: PathBuf::from(cwd),
+            environment: Vec::new(),
+        })
+    };
+    let (older, newer) = (placement("/older"), placement("/newer"));
+    pins.pin(session, older.clone());
+    pins.pin(session, newer.clone());
+    assert!(Arc::ptr_eq(&pins.newest(session).unwrap(), &newer));
+    assert!(pins.newest(other).is_none());
+
+    pins.unpin(session, &newer);
+    assert!(Arc::ptr_eq(&pins.newest(session).unwrap(), &older));
+    // Another chat's turn, or a placement this chat never pinned, changes
+    // nothing.
+    pins.unpin(other, &older);
+    pins.unpin(session, &newer);
+    assert!(Arc::ptr_eq(&pins.newest(session).unwrap(), &older));
+
+    pins.unpin(session, &older);
+    assert!(pins.newest(session).is_none());
+    assert!(pins.lock().is_empty());
 }

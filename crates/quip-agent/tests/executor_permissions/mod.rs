@@ -366,6 +366,7 @@ async fn a_widening_during_threshold_compaction_reaches_the_request_after_it() {
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
+        estimator: None,
     }));
     let ceiling = Ceiling::install(&mut fixture, AgentPermissions::RESEARCH);
     let script = async {
@@ -706,7 +707,7 @@ async fn widening_to_full_access_with_no_mcp_server_enabled_keeps_the_permit() {
 /// Routes requests through the executor's own admission slot with a 64K
 /// context ceiling, so a long chat compacts at its lower trigger.
 struct SmallContext {
-    provider: OpenAiProvider,
+    provider: ModelProvider,
     permit: Arc<Semaphore>,
 }
 
@@ -715,13 +716,18 @@ impl InferenceRouter for SmallContext {
         Box::pin(async move {
             Ok(Some(InferenceRoute {
                 provider: self.provider.clone(),
+                estimator: None,
                 permit: self.permit.clone(),
                 gate: None,
                 reasoning: None,
                 context_tokens: Some(65_536),
+                model: None,
+                policy: None,
+                larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
-            }))
+            })
+            .into())
         })
     }
 }

@@ -27,7 +27,7 @@ pub enum SessionExportFormat {
 }
 
 impl SessionExportFormat {
-    /// Pi selects JSONL only for a destination ending in `.jsonl` (exact case);
+    /// Selects JSONL only for a destination ending in `.jsonl` (exact case);
     /// anything else is HTML.
     pub fn for_path(path: &std::path::Path) -> Self {
         if path
@@ -53,8 +53,10 @@ impl SessionExportFormat {
 pub enum SessionImportFormat {
     /// A native Quip export envelope.
     Quip,
-    /// A Pi v3 session file, converted by the reviewed Pi importer.
-    PiV3,
+    /// A version 3 session file, converted by the reviewed legacy importer.
+    /// The wire keeps the format's first name.
+    #[serde(rename = "pi_v3")]
+    LegacyV3,
     /// A Claude Code session, uploaded as an external bundle.
     ClaudeCode,
     /// A Codex rollout, uploaded as an external bundle.
@@ -66,6 +68,18 @@ impl SessionImportFormat {
     /// `CommitForeign`.
     pub fn is_foreign(self) -> bool {
         matches!(self, Self::ClaudeCode | Self::Codex)
+    }
+
+    /// The name clients show for the format, such as in `quip session
+    /// import`'s receipt. It is the wire name except for version 3 session
+    /// files, whose wire name clients never show.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Quip => "quip",
+            Self::LegacyV3 => "v3_session",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+        }
     }
 }
 
@@ -168,5 +182,26 @@ mod tests {
         ] {
             assert_eq!(SessionExportFormat::for_path(Path::new(path)), format);
         }
+    }
+
+    /// Clients show each import format by its wire name, except version 3
+    /// session files, which keep their first name on the wire only.
+    #[test]
+    fn clients_name_import_formats_by_the_wire_name_except_version_3() {
+        for format in [
+            SessionImportFormat::Quip,
+            SessionImportFormat::ClaudeCode,
+            SessionImportFormat::Codex,
+        ] {
+            assert_eq!(serde_json::to_value(format).unwrap(), format.name());
+        }
+        let legacy = SessionImportFormat::LegacyV3;
+        assert_eq!(legacy.name(), "v3_session");
+        assert_ne!(serde_json::to_value(legacy).unwrap(), legacy.name());
+        assert_eq!(
+            serde_json::from_value::<SessionImportFormat>(serde_json::to_value(legacy).unwrap())
+                .unwrap(),
+            legacy
+        );
     }
 }

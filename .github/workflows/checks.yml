@@ -15,6 +15,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # The external providers' HTTP layer refuses non-loopback destinations.
+  QUIP_TEST_DENY_EGRESS: "1"
 
 jobs:
   foundation:
@@ -181,7 +183,41 @@ jobs:
           check_tree("quip-runtime", "client", server, {"quip-external-config": "credentials"})
           native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
           check_tree("quip-tools", "sdk", server | native | {"quip-runtime", "rmcp"})
+
+          # The mirror's loopback fixtures are for quip-cli's tests only; the
+          # command itself reaches only pirateface.co and the public swarm.
+          output = subprocess.check_output([
+              "cargo", "tree", "-p", "quip-cli", "--edges", "normal", "--prefix", "none",
+              "--format", "{p} features=[{f}]", "--locked", "--color", "never",
+          ], text=True)
+          rows = [row for row in output.splitlines() if row.split()[0] == "quip-models"]
+          assert rows, "quip-cli: missing dependency quip-models"
+          for row in rows:
+              features = row.removesuffix(" (*)").rpartition(" features=[")[2]
+              enabled = features.removesuffix("]").split(",")
+              assert "mirror" in enabled, f"quip-cli: quip-models without mirror: {row}"
+              assert "test-fixtures" not in enabled, f"quip-cli: quip-models enables test-fixtures: {row}"
+          print("quip-cli: mirror fixtures stay out of the command")
+
+          # The daemon is the same binary, so feature unification builds
+          # `mirror` into it too. It cannot show the privacy notice yet, so
+          # its code must not reach the fallback; model-install MIA2's jobs
+          # pass `Fallback::Off` until its protocol can carry the notice.
+          import re
+          from pathlib import Path
+          reach = re.compile(r"\bmirror::|::mirror\b|\bfetch_model\b|\bFallback::On\b")
+          daemon = sorted(Path("crates/quip-cli/src").glob("daemon_cli.rs"))
+          daemon += sorted(Path("crates/quip-cli/src").glob("daemon_cli/**/*.rs"))
+          for crate in ("quip-runtime", "quip-agent", "quip-store"):
+              daemon += sorted(Path("crates", crate, "src").rglob("*.rs"))
+          assert len(daemon) > 3, "daemon sources are missing"
+          for path in daemon:
+              for number, line in enumerate(path.read_text().splitlines(), 1):
+                  assert not reach.search(line), f"{path}:{number}: daemon code reaches the Pirate Face fallback: {line.strip()}"
+          print(f"daemon: {len(daemon)} source files never reach the Pirate Face fallback")
           PY
+      - name: Check the reference name
+        run: python3 scripts/check-reference-name.py
       - name: Check package manifests and contents
         if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
         run: |

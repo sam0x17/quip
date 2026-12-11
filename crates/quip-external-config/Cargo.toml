@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Resolves what the user's Claude Code and Codex configuration selects, without reading credentials"
+description = "Resolves what the user's Claude Code and Codex configuration selects; credentials only with the credentials feature"
 documentation = "https://docs.rs/quip-external-config"
 keywords = ["claude-code", "codex", "config", "llm", "quip"]
 categories = ["config", "development-tools", "artificial-intelligence"]
@@ -16,6 +16,10 @@ include = [
     "tests/**",
     # Tests that read the repository's shared fixtures/ need the workspace;
     # they run in CI, not from the package.
+    "!tests/claude.rs",
+    "!tests/codex_credentials.rs",
+    "!tests/credential_commands.rs",
+    "!tests/credentials.rs",
     "!tests/spawn.rs",
     "Cargo.toml",
     "README.md",
@@ -30,13 +34,21 @@ quip-types = { path = "../quip-types", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
+# The liveness check that sweeps a dead process's temporary homes.
+rustix.workspace = true
 zeroize = { workspace = true, optional = true }
+quip-secrets = { workspace = true, optional = true }
+# The Codex destination guards: a JWT payload's claim and IDNA host mapping.
+base64 = { version = "0.22.1", optional = true }
+idna = { version = "1.1.0", optional = true }
 
 [features]
 default = []
-# Credential selection for the external providers. It adds no code yet; the
-# non-credential views never deserialize credential keys either way.
-credentials = ["dep:zeroize"]
+# Credential selection for the external providers: `Secret`,
+# `claude::credentials` and the credential settings pass. The non-credential
+# views never deserialize credential keys either way, and client builds never
+# enable it.
+credentials = ["dep:zeroize", "dep:quip-secrets", "dep:base64", "dep:idna"]
 
 [dev-dependencies]
 tempfile.workspace = true

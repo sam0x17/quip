@@ -1,0 +1,24 @@
+ Yes: the fixtures cover the backfill.
+
+
+
+ Agent activity
+
+ Agent result from Tester · b629f054
+
+ All 212 store tests pass.
+
+
+
+ Agent activity
+
+ Legacy update from agent 799e5cbd · 35746c69
+
+ Mail from before agent-comms.
+
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                              local-qwen4 • high

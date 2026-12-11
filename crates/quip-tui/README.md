@@ -4,9 +4,9 @@
 > `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
 > its API may change in any 0.x release.
 
-The terminal interface follows Pi 1.8.0. The pinned upstream license is retained in [src/PI-LICENSE](src/PI-LICENSE).
+Parts of the terminal interface derive from MIT-licensed code by Earendil Inc., pinned at version 1.8.0. The upstream license is retained in [src/UPSTREAM-LICENSE](src/UPSTREAM-LICENSE).
 
-Pi-inspired terminal client for Quip. Model and tool execution stays in the
+Terminal client for Quip. Model and tool execution stays in the
 daemon; closing this interface detaches without stopping an accepted turn.
 
 `run(paths, LaunchMode)` opens a new chat, attaches a specific session, opens the
@@ -37,10 +37,13 @@ initial layout.
 | Empty Ctrl-D, `/quit` | Detach |
 
 Commands include `/goal`, `/rename`, `/new`, `/resume [session]`, `/pause`,
-`/run-resume`, `/session`, `/older`, `/latest`, `/help`, and `/quit`. `/resume`
-without an ID opens a searchable picker; selecting a paused chat leaves it paused.
-`/session` shows message and tool counts across all branches, recorded token usage,
-and the share of prompt tokens served from cache.
+`/run-resume`, `/session`, `/env`, `/older`, `/latest`, `/help`, and `/quit`.
+`/resume` without an ID opens a searchable picker; selecting a paused chat leaves
+it paused. `/session` shows message and tool counts across all branches, recorded
+token usage, and the share of prompt tokens served from cache. `/env` shows the
+chat's environment revision and how many variables this terminal changes, by
+count only; `/env refresh` binds the chat to this terminal's environment from its
+next turn.
 Use `/run-resume` for a paused turn and `/goal resume` for a paused goal. Normal
 prompts wait for the current turn to finish. Steering and follow-up queues remain
 part of the later interface milestone.

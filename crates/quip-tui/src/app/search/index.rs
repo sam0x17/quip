@@ -1,6 +1,6 @@
 //! Literal, case-insensitive matching over rendered transcript rows.
 //!
-//! This follows Pi 1.8.0's `alt-screen-search.js`: every run of whitespace,
+//! This follows the upstream 1.8.0 `alt-screen-search.js`: every run of whitespace,
 //! including the break between rows, becomes one space in the searched text,
 //! so a phrase still matches after the transcript wraps it. Each match keeps
 //! the terminal cells it covers on every row.
@@ -19,7 +19,7 @@ pub(crate) struct Segment {
     pub end: usize,
 }
 
-/// Pi's `row:startCol:row:endCol` key, which survives unrelated re-renders.
+/// The upstream `row:startCol:row:endCol` key, which survives unrelated re-renders.
 pub(crate) type Key = (usize, usize, usize, usize);
 
 /// One occurrence of the query. It always has at least one segment.
@@ -66,7 +66,7 @@ pub(crate) struct Index {
     matches: Vec<Match>,
 }
 
-/// Collapse whitespace runs and trim, as Pi does before matching.
+/// Collapse whitespace runs and trim, as upstream does before matching.
 pub(crate) fn normalize_query(query: &str) -> String {
     query.split_whitespace().collect::<Vec<_>>().join(" ")
 }

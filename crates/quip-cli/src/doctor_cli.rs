@@ -1,17 +1,22 @@
+use crate::provider_cli;
 use quip_runtime::{
     AppliedSettings, AppliedState, Client, CredentialMode, ExecutionSettings, RuntimeError,
     RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
     applied_state,
     capacity::{CapacityTarget, grouped},
     engine::omlx::{OmlxError, provision},
-    lifecycle_status,
+    goals_paused_notice, lifecycle_status,
     service::{
         CommandRunner, ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus,
         SystemCommandRunner,
     },
     settings::AgentsRead,
 };
-use quip_types::{ClientAction, ErrorCode, LifecycleStatus, ServerResult};
+use quip_runtime::{
+    providers::ProcessSpawner,
+    settings::{ProviderEnabled, ProvidersSettings},
+};
+use quip_types::{ClientAction, ErrorCode, LifecycleStatus, ProviderState, ServerResult};
 use serde::Serialize;
 use std::{
     env,
@@ -20,6 +25,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+mod environments;
 
 #[derive(Debug)]
 pub(crate) struct ChecksFailed;
@@ -84,13 +91,14 @@ impl Report {
                 "Quip {} on {} {}",
                 self.version, self.os, self.architecture
             )?;
+            // A detail can name a path or carry an error's text.
             for item in &self.checks {
                 writeln!(
                     output,
                     "[{}] {}  {}",
                     item.status.label(),
                     item.name,
-                    item.detail
+                    crate::terminal_safe(&item.detail)
                 )?;
             }
         }
@@ -143,6 +151,9 @@ pub(crate) async fn run(
         credential_mode,
         live_context,
     );
+    check_goals(&mut report, status.as_ref());
+    check_providers(&mut report, paths).await;
+    environments::check(&mut report, paths).await;
 
     report.write(json, io::stdout().lock())?;
     if report
@@ -321,17 +332,44 @@ fn report_daemon(
 async fn inspect_service(
     paths: &RuntimePaths,
     executable: PathBuf,
-) -> Result<ServiceStatus, (Status, &'static str)> {
-    match paths.state.join("binding.json").try_exists() {
-        Ok(true) => {}
-        Ok(false) => {
+) -> Result<ServiceStatus, (Status, String)> {
+    use quip_runtime::binding::{self, BindingCheck};
+    match binding::check(paths) {
+        BindingCheck::Bound => {}
+        BindingCheck::Absent => {
             return Err((
                 Status::Notice,
-                "No daemon state binding at the selected state directory.",
+                "No daemon state binding at the selected state directory.".into(),
             ));
         }
-        Err(_) => return Err((Status::Failed, "Could not read the daemon state binding.")),
+        // A daemon would refuse these directories; say how to rebind them.
+        BindingCheck::Mismatch(mismatch) => {
+            return Err((Status::Failed, sentence(&mismatch.to_string())));
+        }
+        BindingCheck::Unusable(problem) => {
+            return Err((
+                Status::Failed,
+                format!("Could not use the daemon state binding: {problem}."),
+            ));
+        }
     }
+    inspect_bound_service(paths, executable)
+        .await
+        .map_err(|(status, detail)| (status, detail.into()))
+}
+
+/// Capitalize the first letter of a lower-case error for a report line.
+fn sentence(text: &str) -> String {
+    let mut characters = text.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(characters).collect()
+    })
+}
+
+async fn inspect_bound_service(
+    paths: &RuntimePaths,
+    executable: PathBuf,
+) -> Result<ServiceStatus, (Status, &'static str)> {
     let home = env::var_os("HOME").map(PathBuf::from).ok_or((
         Status::Notice,
         "HOME is unset. The user service could not be inspected.",
@@ -371,10 +409,7 @@ async fn inspect_service(
         })
 }
 
-fn report_service(
-    report: &mut Report,
-    service: Result<ServiceStatus, (Status, &'static str)>,
-) -> bool {
+fn report_service(report: &mut Report, service: Result<ServiceStatus, (Status, String)>) -> bool {
     let service = match service {
         Ok(service) => service,
         Err((status, detail)) => {
@@ -427,6 +462,127 @@ async fn check_linger(report: &mut Report, runner: &dyn CommandRunner, uid: u32,
             "User lingering is on. systemd keeps the Quip daemon running after logout.",
         ),
         Some(notice) => report.record("service_linger", Status::Notice, notice),
+    }
+}
+
+/// The external providers' lines (EP §8.2), resolved in this process with
+/// the shell's environment and working directory. They are notices, not
+/// failures, unless the provider is `enabled = "on"`.
+async fn check_providers(report: &mut Report, paths: &RuntimePaths) {
+    // An unreadable settings file already failed `desired_settings`.
+    let Ok(settings) = provider_cli::saved_providers(paths) else {
+        return;
+    };
+    let spawner = ProcessSpawner::new(env::temp_dir()).allow_explicit_queries();
+    check_claude(report, paths, &settings, &spawner).await;
+    check_codex(report, paths, &settings, &spawner).await;
+}
+
+fn record_checks(report: &mut Report, checks: Vec<provider_cli::ProviderCheck>, on: bool) {
+    for check in checks {
+        let status = match check.level {
+            provider_cli::Level::Ok => Status::Ok,
+            provider_cli::Level::Failed if on => Status::Failed,
+            provider_cli::Level::Notice | provider_cli::Level::Failed => Status::Notice,
+        };
+        report.record(check.name, status, check.detail);
+    }
+}
+
+/// Local ids under a provider's reserved prefix are hidden while it is
+/// enabled (EP §6.1, §15 Q11).
+fn reserved_ids(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    check: &'static str,
+    prefix: &str,
+    name: &str,
+) {
+    let Ok(catalog) = SettingsStore::open(&paths.config)
+        .and_then(|store| store.load())
+        .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state))
+    else {
+        return;
+    };
+    for model in catalog
+        .models
+        .iter()
+        .filter(|model| model.id.starts_with(prefix))
+    {
+        report.record(
+            check,
+            Status::Notice,
+            format!(
+                "The local model {} is hidden while {name} models are enabled: {prefix} ids are reserved for them.",
+                model.id
+            ),
+        );
+    }
+}
+
+async fn check_claude(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    settings: &ProvidersSettings,
+    spawner: &ProcessSpawner,
+) {
+    if settings.claude.enabled == ProviderEnabled::Off {
+        report.record(
+            "providers.claude",
+            Status::Notice,
+            "Claude models are disabled in settings ([providers.claude] enabled = \"off\").",
+        );
+        return;
+    }
+    let mut claude = match provider_cli::resolve(settings, None) {
+        Ok(claude) => claude,
+        Err(error) => {
+            report.record("providers.claude", Status::Notice, error.to_string());
+            return;
+        }
+    };
+    let (checks, _) =
+        provider_cli::claude_checks(&mut claude, spawner, provider_cli::Mode::Doctor).await;
+    record_checks(
+        report,
+        checks,
+        settings.claude.enabled == ProviderEnabled::On,
+    );
+    if claude.state() != ProviderState::Disabled {
+        reserved_ids(report, paths, "providers.claude.ids", "claude/", "Claude");
+    }
+}
+
+async fn check_codex(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    settings: &ProvidersSettings,
+    spawner: &ProcessSpawner,
+) {
+    if settings.codex.enabled == ProviderEnabled::Off {
+        report.record(
+            "providers.codex",
+            Status::Notice,
+            "Codex models are disabled in settings ([providers.codex] enabled = \"off\").",
+        );
+        return;
+    }
+    let mut codex = match provider_cli::resolve_codex(settings, None, spawner) {
+        Ok(codex) => codex,
+        Err(error) => {
+            report.record("providers.codex", Status::Notice, error.to_string());
+            return;
+        }
+    };
+    let (checks, _) =
+        provider_cli::codex_checks(&mut codex, spawner, provider_cli::Mode::Doctor).await;
+    record_checks(
+        report,
+        checks,
+        settings.codex.enabled == ProviderEnabled::On,
+    );
+    if codex.state() != ProviderState::Disabled {
+        reserved_ids(report, paths, "providers.codex.ids", "codex/", "Codex");
     }
 }
 
@@ -663,6 +819,26 @@ fn check_applied(
     report.record("applied_settings", status, detail);
 }
 
+/// Goals the running daemon paused when it started, because the settings it
+/// started from do not resume goals after a restart. The count stays for the
+/// daemon's life, so the hint covers only goals that are still paused.
+fn check_goals(report: &mut Report, daemon: Option<&LifecycleStatus>) {
+    let Some(paused) = daemon
+        .map(|daemon| daemon.goals_paused_at_startup)
+        .filter(|paused| *paused > 0)
+    else {
+        return;
+    };
+    report.record(
+        "goals",
+        Status::Notice,
+        format!(
+            "{}. Resume any goal still paused with /goal resume in its chat or quip goal SESSION_ID resume.",
+            goals_paused_notice(paused)
+        ),
+    );
+}
+
 /// Up to four paths, then a count of the rest.
 fn summarize(paths: &[String]) -> String {
     let mut shown = paths.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
@@ -868,5 +1044,63 @@ mod tests {
             assert_eq!(seen.len(), 1);
             assert_eq!(seen[0][0], "show-user");
         }
+    }
+
+    fn goal_report(paused: u64) -> Vec<(Status, String)> {
+        let daemon = LifecycleStatus {
+            identity: quip_types::DaemonIdentity {
+                instance_id: quip_types::CommandId::new(),
+                pid: 42,
+                state_dir: "/state".into(),
+                config_dir: "/config".into(),
+                executable: "/bin/quip".into(),
+                service_id: None,
+            },
+            generation: 0,
+            admission_open: true,
+            operation: None,
+            settings: None,
+            goals_paused_at_startup: paused,
+        };
+        let mut report = Report {
+            version: "test",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        check_goals(&mut report, Some(&daemon));
+        check_goals(&mut report, None);
+        report
+            .checks
+            .into_iter()
+            .inspect(|check| assert_eq!(check.name, "goals"))
+            .map(|check| (check.status, check.detail))
+            .collect()
+    }
+
+    #[test]
+    fn doctor_names_the_goals_the_daemon_paused_at_startup() {
+        let resume = " Resume any goal still paused with /goal resume in its chat or quip goal SESSION_ID resume.";
+        let reports = [1, 3].map(goal_report);
+        assert!(
+            reports[0]
+                == [(
+                    Status::Notice,
+                    format!(
+                        "1 goal paused at startup because goals.resume_after_restart is false.{resume}"
+                    )
+                )]
+        );
+        assert!(
+            reports[1]
+                == [(
+                    Status::Notice,
+                    format!(
+                        "3 goals paused at startup because goals.resume_after_restart is false.{resume}"
+                    )
+                )]
+        );
+        // A daemon that paused nothing, or none at all, adds no check.
+        assert!(goal_report(0).is_empty());
     }
 }

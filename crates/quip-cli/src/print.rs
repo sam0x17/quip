@@ -1,5 +1,6 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
+use crate::diagnostics::Failure;
 use crate::exit::ExitCode;
 use quip_runtime::chat_setup::PreparedSetup;
 use quip_runtime::prompt::UserPrompt;
@@ -72,6 +73,16 @@ impl PrintExitError {
 
 impl fmt::Display for PrintExitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An unusable provider names its code and guidance (EP §6.11).
+        if !self.detached
+            && let Some(unavailable) = self.reason.as_deref().and_then(ProviderUnavailable::parse)
+        {
+            write!(f, "provider unavailable ({})", unavailable.code)?;
+            if !unavailable.guidance.is_empty() {
+                write!(f, ": {}", unavailable.guidance)?;
+            }
+            return Ok(());
+        }
         if self.detached {
             f.write_str("print client detached after interruption; the daemon retains the run and any pending cleanup")?;
         } else if let Some(state) = self.state {
@@ -99,10 +110,21 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     // Print mode opens one chat, so it is the first and takes `--name`.
+    // Selecting it refuses a chat whose stored directory is missing, and
+    // clears an override the stored directory no longer needs, before the
+    // flags change the chat.
     let (session, ephemeral) = tokio::select! {
-        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result?,
+        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result.map_err(|error| selection_error(&paths, error))?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
+    // The upstream session format cannot record such a choice, so this case
+    // has no upstream text.
+    if !ephemeral && let turn::Directory::Override(cwd_override) = turn::directory(&session) {
+        eprintln!(
+            "Using working directory {} (stored directory is missing)",
+            crate::terminal_safe(cwd_override)
+        );
+    }
     let private_scope = ephemeral.then_some(session.id);
     let run_id = RunId::new();
     let command = tokio::select! {
@@ -205,6 +227,45 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     }
 }
 
+/// The upstream error for a chat whose stored directory `cwd` no longer exists. The
+/// session file line names the journal, as `/session` does.
+fn missing_directory(paths: &RuntimePaths, cwd: &str) -> Box<dyn Error> {
+    match crate::process_cwd() {
+        Ok(current) => Box::new(Failure::new(format!(
+            "Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}",
+            cwd,
+            paths.database().display(),
+            current.display()
+        ))),
+        Err(error) => error,
+    }
+}
+
+/// A selection's error, with the upstream text for a missing stored directory.
+fn selection_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> {
+    match error {
+        RuntimeError::MissingStoredDirectory { cwd, .. } => missing_directory(paths, &cwd),
+        error => error.into(),
+    }
+}
+
+/// The stored directory of a resumed chat is checked before
+/// the model flags resolve. When those fail, print mode looks the chat up and
+/// reports a missing stored directory with no usable override in their
+/// place. A chat that cannot be looked up, or that could run, leaves the
+/// flags' error to be reported.
+pub async fn check_stored_directory(paths: &RuntimePaths, session_id: SessionId) -> Result<()> {
+    let Ok(mut client) = Client::connect(paths).await else {
+        return Ok(());
+    };
+    match bind(&mut client, session_id).await {
+        Ok((session, false)) if turn::directory(&session) == turn::Directory::Missing => {
+            Err(missing_directory(paths, &session.cwd))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn before_turn_interrupt() -> Box<dyn Error> {
     Box::new(PrintExitError {
         state: None,
@@ -232,7 +293,9 @@ async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResu
 }
 
 /// Builds the turn as the terminal client would: a prompt naming one of its
-/// built-in commands is sent as written, not expanded as a template.
+/// built-in commands is sent as written, not expanded as a template. A
+/// `/skill:` command whose skill cannot be read writes the daemon's message
+/// to stderr.
 pub(super) async fn prepare_turn(
     client: &mut Client,
     session: &Session,
@@ -245,6 +308,7 @@ pub(super) async fn prepare_turn(
         run_id,
         prompt,
         quip_tui::prompt_template_name,
+        |message| eprintln!("{message}"),
     )
     .await?)
 }
@@ -466,13 +530,33 @@ async fn finish(
     user_interrupt: bool,
 ) -> Result<()> {
     if json {
+        // A typed error before the end of a run that an unusable provider
+        // blocked (EP §6.11).
+        if progress.run.state == RunState::Blocked
+            && let Some(unavailable) = progress
+                .run
+                .reason
+                .as_deref()
+                .and_then(ProviderUnavailable::parse)
+        {
+            output
+                .json(serde_json::json!({
+                    "version": 1,
+                    "type": "error",
+                    "run_id": progress.run.id,
+                    "error": "provider_unavailable",
+                    "code": unavailable.code,
+                    "guidance": unavailable.guidance,
+                }))
+                .await?;
+        }
         return output.json(serde_json::json!({"version":1,"type":"run_end","run_id":progress.run.id,"run":progress.run,"user_interrupt":user_interrupt})).await;
     }
     let mut wrote = false;
     let mut newline = false;
     for block in &progress.output {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text, .. } => {
                 if !text.is_empty() {
                     output.bytes(text.as_bytes().to_vec()).await?;
                     wrote = true;

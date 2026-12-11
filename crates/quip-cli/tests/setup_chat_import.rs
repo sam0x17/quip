@@ -1,3 +1,4 @@
+use quip_runtime::migration::AGENT_DIR;
 use serde_json::{Value, json};
 use std::{ffi::OsString, fs, os::unix::ffi::OsStringExt, path::PathBuf, process::Command};
 
@@ -13,10 +14,10 @@ impl Sources {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let runtime = root.join("qwen-pi runtime");
-        fs::create_dir_all(runtime.join("pi/sessions/project")).unwrap();
+        let runtime = root.join("previous runtime");
+        fs::create_dir_all(runtime.join(AGENT_DIR).join("sessions/project")).unwrap();
         Self {
-            config: root.join("qwen-pi config"),
+            config: root.join("previous config"),
             destination_state: root.join("quip state"),
             destination_config: root.join("quip config"),
             runtime,
@@ -40,7 +41,7 @@ impl Sources {
         command
             .args([
                 "setup",
-                "--import-qwen-pi",
+                "--import-legacy",
                 "--review-import",
                 "--source-runtime",
             ])
@@ -51,7 +52,7 @@ impl Sources {
     }
 
     fn session(&self, path: &str, id: &str) -> PathBuf {
-        let source = self.runtime.join("pi/sessions").join(path);
+        let source = self.runtime.join(AGENT_DIR).join("sessions").join(path);
         let original = format!(
             "{}\n{}\n",
             json!({
@@ -139,7 +140,7 @@ fn preview_rejects_an_unreviewed_digest_before_creating_the_destination() {
     assert!(output.stdout.is_empty());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(
-        message.contains(path) && message.contains("reviewed qwen-pi session"),
+        message.contains(path) && message.contains("reviewed session from your previous setup"),
         "{message}"
     );
     sources.assert_no_destination();
@@ -160,7 +161,7 @@ fn cutover_preview_reports_the_requested_handover_without_installing() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--import-qwen-pi"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--import-legacy"));
     sources.assert_no_destination();
 }
 
@@ -204,6 +205,6 @@ fn setup_rejects_invalid_chat_arguments_at_parsing() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--import-qwen-pi"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--import-legacy"));
     sources.assert_no_destination();
 }

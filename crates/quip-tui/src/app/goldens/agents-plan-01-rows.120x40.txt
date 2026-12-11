@@ -1,0 +1,40 @@
+  ⣠⣤⣤⣤⣤⣄⡀
+ ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
+ ⣿⣿  ⢤⣤⣌⠻⡇   escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ ⠻⢿⣷⣶⣶⣿⣿⣷⡀    Press ctrl+o to show full startup help and loaded resources.
+   ⠉⠉⠉⠉⠉⠛⠛⠂
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
+
+
+
+ Plan the migration, take 1.
+
+
+ ⏺ Plan approved 14:03: 3 steps · 2 sub-agents on other models (plan 7f3a91c2)
+
+
+ Plan the migration, take 2.
+
+
+ ⏺ Plan not approved: keep planning
+
+
+ Plan the migration, take 3.
+
+
+ ⏺ Plan declined
+
+
+ Plan the migration, take 4.
+
+
+ ⏺ Plan not shown: no client was attached to approve it.
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                                      local-qwen4 • high

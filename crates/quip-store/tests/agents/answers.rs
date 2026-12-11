@@ -863,11 +863,11 @@ fn settle_unrun_call_is_idempotent() {
                 id: NodeId::new(),
                 payload: NodePayload::Message(Message {
                     role: Role::Assistant,
-                    content: vec![ContentBlock::ToolCall {
-                        call_id: call_id.clone(),
-                        name: "read".into(),
-                        arguments: arguments.clone(),
-                    }],
+                    content: vec![ContentBlock::tool_call(
+                        call_id.clone(),
+                        "read",
+                        arguments.clone(),
+                    )],
                     tool_call_id: None,
                     model: None,
                     usage: None,

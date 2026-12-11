@@ -28,3 +28,7 @@ thiserror.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 uuid.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+# The thread CPU clock that the maximum import test reads.
+rustix = { workspace = true, features = ["time"] }

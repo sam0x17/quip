@@ -571,7 +571,7 @@ fn reply_to_routes_without_a_recipient() {
             .unwrap(),
         child.id
     );
-    let short: String = question.context.id.to_string().chars().take(8).collect();
+    let short = short_id(question.context.id);
     assert!(matches!(
         fixture.store.reply_recipient(other.id, question.context.id),
         Err(StoreError::Invalid(text)) if text.starts_with(&format!("Not sent: {short} is not a message to or from you."))

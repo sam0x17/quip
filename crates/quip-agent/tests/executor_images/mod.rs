@@ -1,7 +1,8 @@
 use super::*;
 use quip_agent::{
     compaction::{self, CompactionReason},
-    executor::{ImageSizes, context_costs},
+    context::LocalEstimator,
+    executor::{ImageSizes, blocked_image_costs, context_costs},
 };
 use quip_models::vision::ImageTokenProfile;
 
@@ -129,8 +130,9 @@ fn offline() -> EndpointConfig {
 fn with_images(fixture: &mut Fixture, endpoint: EndpointConfig, images: ImageTokenProfile) {
     let mut profile = ProviderProfile::qwen_omlx("fixture-qwen");
     profile.image_tokens = images;
-    fixture.executor.provider =
-        OpenAiProvider::new(endpoint, profile, StreamLimits::default()).unwrap();
+    fixture.executor.provider = OpenAiProvider::new(endpoint, profile, StreamLimits::default())
+        .unwrap()
+        .into();
 }
 
 fn sent_images(request: &Value) -> Vec<usize> {
@@ -334,7 +336,13 @@ fn context_costs_charge_vision_tokens_to_prompt_tool_and_queued_image_messages()
             images_at(&[(1, 2_042), (3, 11_752 + 16_386), (5, 2_042), (6, 16_386)]),
         ),
     ] {
-        let costs = context_costs(&projection, blobs, images, &mut sizes);
+        let costs = context_costs(
+            &projection,
+            blobs,
+            images,
+            &LocalEstimator::REPLAY,
+            &mut sizes,
+        );
         assert_eq!(costs.message_images, expected, "{images:?}");
         assert_eq!(costs.fixed.images, 0, "images belong to their messages");
         assert_eq!(
@@ -345,19 +353,211 @@ fn context_costs_charge_vision_tokens_to_prompt_tool_and_queued_image_messages()
     // Each size is read once per run: later requests reuse it even if the
     // blob became unreadable, while a fresh run falls back to the bound.
     std::fs::remove_file(fixture.root.path().join("blobs").join(&screen.sha256)).unwrap();
-    let cached = context_costs(&projection, blobs, ImageTokenProfile::Qwen4Omlx, &mut sizes);
+    let cached = context_costs(
+        &projection,
+        blobs,
+        ImageTokenProfile::Qwen4Omlx,
+        &LocalEstimator::REPLAY,
+        &mut sizes,
+    );
     assert_eq!(cached.message_images[1], 2_042);
     let fresh = context_costs(
         &projection,
         blobs,
         ImageTokenProfile::Qwen4Omlx,
+        &LocalEstimator::REPLAY,
         &mut ImageSizes::default(),
     );
     assert_eq!(fresh.message_images[1], 4_098);
     let text = project_native(&fixture.history()[..2]).unwrap();
     assert_eq!(
-        context_costs(&text, blobs, ImageTokenProfile::Qwen4Omlx, &mut sizes).message_images,
+        context_costs(
+            &text,
+            blobs,
+            ImageTokenProfile::Qwen4Omlx,
+            &LocalEstimator::REPLAY,
+            &mut sizes
+        )
+        .message_images,
         [0]
+    );
+}
+
+#[test]
+fn blocked_image_costs_charge_each_placeholder_as_its_text() {
+    let fixture = Fixture::new(offline());
+    let screen = store(&fixture, &png(1920, 1080), "image/png");
+    // Never stored: blocked costs read no image.
+    let missing = BlobRef {
+        sha256: "ab".repeat(32),
+        byte_length: IMAGE_BYTES as u64,
+        media_type: "image/webp".into(),
+    };
+    let mut prompt = Message::text(Role::User, "Compare these.");
+    prompt.content.extend([
+        ContentBlock::Image {
+            source: screen.clone(),
+        },
+        ContentBlock::Image {
+            source: missing.clone(),
+        },
+        ContentBlock::text("And this one:"),
+        ContentBlock::Image {
+            source: missing.clone(),
+        },
+    ]);
+    fixture.append(NodePayload::Message(prompt));
+    fixture.append(NodePayload::Message(call_message(
+        "shot-1",
+        "read",
+        json!({"path":"photo.png"}),
+    )));
+    let mut result = tool_image("shot-1", screen.clone());
+    result.content.push(ContentBlock::Image { source: missing });
+    fixture.append(NodePayload::Message(result));
+    let projection = project_native(&fixture.history()).unwrap();
+    // The fixture prompt, the image prompt, the call and its result.
+    assert_eq!(projection.messages.len(), 4);
+
+    let placeholder = compaction::estimate_text(quip_agent::bridge::BLOCKED_IMAGE_TEXT).tokens;
+    assert_eq!(placeholder, 30);
+    let blocked = blocked_image_costs(&projection, &LocalEstimator::REPLAY);
+    // Two runs of images in the prompt, one in the tool result.
+    assert_eq!(blocked.message_images, [0, 2 * placeholder, 0, placeholder]);
+    let shown = context_costs(
+        &projection,
+        &fixture.executor.blobs,
+        ImageTokenProfile::Qwen4Omlx,
+        &LocalEstimator::REPLAY,
+        &mut ImageSizes::default(),
+    );
+    assert_eq!(blocked.fixed, shown.fixed);
+    assert_eq!(
+        shown.message_images,
+        [0, 2_042 + 2 * 4_098, 0, 2_042 + 4_098]
+    );
+}
+
+/// Twelve screenshots on a 32K context block a turn when they are sent. With
+/// images blocked, the request carries one placeholder for them, is charged
+/// that text, and runs without compaction. History keeps every image.
+#[tokio::test]
+async fn blocked_images_reach_the_model_as_one_placeholder_and_stay_in_history() {
+    let server = ScriptedServer::start(None).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    fixture.executor.image_policy = Some(Arc::new(|| true));
+    let attachments = (0..12)
+        .map(|seed| (format!("shot-{seed}.png"), screenshot(&fixture, seed)))
+        .collect();
+    queue_turn(&fixture, "Compare", attachments);
+    let outcome = run(&fixture).await;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(compactions(&fixture), 0);
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| sent_images(request).is_empty())
+    );
+    let newest = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    let parts = newest["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{newest}");
+    assert!(
+        parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Compare shot-0.png")
+    );
+    assert_eq!(parts[1]["text"], quip_agent::bridge::BLOCKED_IMAGE_TEXT);
+    let history = fixture.history();
+    let NodePayload::Message(prompt) = &history[history.len() - 2].payload else {
+        panic!("the queued prompt must stay in history");
+    };
+    assert_eq!(
+        prompt
+            .content
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .count(),
+        12
+    );
+}
+
+/// The executor reads the setting before each request, so a change made
+/// while a turn runs applies to its next request.
+#[tokio::test]
+async fn a_changed_image_setting_applies_to_the_next_request_of_a_turn() {
+    let server = FakeServer::start(vec![
+        tool_reply("read-1", "read", json!({"path":"absent.txt"})),
+        answer("The screenshot shows a terminal."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    // Blocked from the first answer on.
+    let answered = server.sent_count.clone();
+    fixture.executor.image_policy = Some(Arc::new(move || answered.load(Ordering::SeqCst) > 0));
+    let source = screenshot(&fixture, 0);
+    fixture.append(user_image(
+        "What does this screenshot show?",
+        source.clone(),
+    ));
+    let outcome = run(&fixture).await;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(sent_images(&requests[0]).len(), 1);
+    assert!(sent_images(&requests[1]).is_empty());
+    let prompt = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message_text(message).starts_with("What does this"))
+        .unwrap();
+    assert_eq!(
+        message_text(prompt),
+        format!(
+            "What does this screenshot show?{}",
+            quip_agent::bridge::BLOCKED_IMAGE_TEXT
+        )
+    );
+    assert!(fixture.history().iter().any(|node| matches!(
+        &node.payload,
+        NodePayload::Message(message)
+            if message.content.contains(&ContentBlock::Image { source: source.clone() })
+    )));
+}
+
+/// Without an image policy, the request options decide, as for an embedder
+/// or a daemon started without live settings.
+#[tokio::test]
+async fn request_options_block_images_without_an_image_policy() {
+    let server = FakeServer::start(vec![answer("It shows a terminal.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    assert!(fixture.executor.image_policy.is_none());
+    fixture.executor.request_options.block_images = true;
+    let source = screenshot(&fixture, 0);
+    fixture.append(user_image("What does this show?", source));
+    let outcome = run(&fixture).await;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests = server.finish().await;
+    let [request] = &requests[..] else {
+        panic!("one request: {requests:?}");
+    };
+    assert!(sent_images(request).is_empty());
+    let prompt = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message_text(message).starts_with("What does this"))
+        .unwrap();
+    assert_eq!(
+        message_text(prompt),
+        format!(
+            "What does this show?{}",
+            quip_agent::bridge::BLOCKED_IMAGE_TEXT
+        )
     );
 }
 
@@ -395,6 +595,7 @@ fn a_multi_mebibyte_image_fits_both_one_million_and_32k_token_contexts() {
                 &projection,
                 &fixture.executor.blobs,
                 images,
+                &LocalEstimator::REPLAY,
                 &mut ImageSizes::default(),
             );
             let image_tokens = costs.message_images.iter().sum::<u64>();
@@ -418,6 +619,7 @@ fn a_multi_mebibyte_image_fits_both_one_million_and_32k_token_contexts() {
                         revision,
                         policy,
                         costs.clone(),
+                        LocalEstimator::for_policy(policy),
                         CompactionReason::Threshold,
                     )
                     .unwrap()
@@ -550,10 +752,11 @@ async fn repeated_image_turns_on_a_32k_context_keep_every_newest_image() {
         let server = ScriptedServer::start(None).await;
         let mut fixture = Fixture::new(server.endpoint.clone());
         fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
-        // The fixture's prompt and native tools cost about 3,900 tokens. Grow
-        // them to the roughly 10,000 a daemon's full tool set costs, so four
-        // screenshots no longer fit the default summary budget's leftover.
-        fixture.executor.custom_system_prompt = "Keep answers short. ".repeat(275);
+        // The fixture's prompt and native tools are estimated at about 1,400
+        // tokens. Grow them to about 10,000, near the 11,000 a daemon's full
+        // tool set with the browser is estimated at, so four screenshots no
+        // longer fit the default summary budget's leftover.
+        fixture.executor.custom_system_prompt = "Keep answers short. ".repeat(1_075);
         for turn in 0..TURNS {
             let attachments = (0..per_turn)
                 .map(|index| {

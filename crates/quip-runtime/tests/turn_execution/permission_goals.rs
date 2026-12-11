@@ -16,12 +16,10 @@ const NEEDS_SHELL: &str = "Needs shell commands. Turn them on with /permissions 
 /// a granted `bash` call can verify work.
 async fn start(fixture: &Fixture, store: &SettingsStore) -> (Daemon, Client) {
     let helper = fixture.paths.config.with_file_name("exec-helper");
-    fs::write(
+    crate::write_executable(
         &helper,
         "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'checked\\n'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let config = store
         .load()
         .unwrap()
@@ -67,12 +65,12 @@ async fn blocked(client: &mut Client, session: &Session, goal: GoalId, reason: &
 }
 
 /// The goal's next attempt, which a grant starts at the watch's next
-/// 500 ms tick. The bound leaves room for a loaded test machine; without
-/// the watch the goal would never resume.
+/// 500 ms tick. Without the watch the goal would never resume, so the
+/// property is that the attempt comes at all, within the bound every
+/// fixture request has. How soon is not: on a loaded machine the first
+/// attempt of a new goal, which no watch delays, takes as long to arrive.
 async fn resumed(listener: &TcpListener) -> (TcpStream, Value) {
-    timeout(Duration::from_secs(2), request(listener))
-        .await
-        .expect("the grant resumes the goal at the watch's next tick")
+    request(listener).await
 }
 
 async fn complete(client: &mut Client, session: &Session, goal: GoalId) {

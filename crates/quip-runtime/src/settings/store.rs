@@ -3,13 +3,12 @@ use super::{
     SettingsResult, SettingsSnapshot, SettingsStamp,
     apply::{SettingsChange, changes},
     digest,
-    filesystem::{Directory, FileKey},
+    filesystem::{Directory, FileKey, Lock},
     valid_digest,
 };
 use quip_types::DaemonIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -20,14 +19,6 @@ pub(super) const SETTINGS_FILE: &str = "settings.toml";
 pub(super) const SETTINGS_LOCK: &str = "settings.lock";
 const APPLIED_FILE: &str = "applied-settings.json";
 const APPLIED_LOCK: &str = "applied-settings.lock";
-
-struct SettingsLock(File);
-
-impl Drop for SettingsLock {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
-    }
-}
 
 /// A private configuration directory, pinned once it exists. Opening and
 /// reading a store never create files or directories.
@@ -195,19 +186,16 @@ impl SettingsStore {
         }
         self.directory(true)?
             .try_lock(&format!("model-{model}.lock"))
-            .map(SettingsLock)
     }
 
     /// Serialize setup commands while they prepare model and backend assets.
     pub fn lock_setup(&self) -> SettingsResult<impl Drop> {
-        self.directory(true)?
-            .try_lock("setup.lock")
-            .map(SettingsLock)
+        self.directory(true)?.try_lock("setup.lock")
     }
 
     pub(crate) fn lock_activation(&self) -> SettingsResult<SettingsActivation> {
         let directory = self.directory(false)?;
-        let lock = SettingsLock(directory.try_lock(SETTINGS_LOCK)?);
+        let lock = directory.try_lock(SETTINGS_LOCK)?;
         Ok(SettingsActivation {
             directory,
             _lock: lock,
@@ -273,10 +261,11 @@ impl SettingsStore {
     /// `value` is `None`. `path` is a dotted TOML key, such as `ui.tui_mode`
     /// or `thinking.models."qwen3.5"`. `value` is read as a TOML literal when
     /// the settings accept it that way, and otherwise as text. A default the
-    /// serializer leaves out removes the key instead, as `None` does, and a
-    /// removal also removes the tables above the key that it leaves empty
-    /// and that a whole-document save would not write. An unchanged document
-    /// keeps its revision.
+    /// serializer leaves out removes the key instead, as `None` does. A
+    /// removal also removes the tables on the path it leaves empty, unless a
+    /// table carries a comment, and the tables above the key that it leaves
+    /// empty and that a whole-document save would not write. An unchanged
+    /// document keeps its revision.
     pub fn set(
         &self,
         expected: &SettingsStamp,
@@ -421,7 +410,7 @@ impl SettingsStore {
 
 pub(crate) struct SettingsActivation {
     directory: Arc<Directory>,
-    _lock: SettingsLock,
+    _lock: Lock,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -734,6 +723,7 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
                     "a settings path continues past a value",
                 ))?;
         }
+        let unset = item.is_none();
         match (item, table.get_mut(leaf.get())) {
             (None, Some(existing)) if !existing.is_value() => {
                 return Err(SettingsError::Invalid(
@@ -753,6 +743,9 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
                 table.insert(leaf.get(), item);
             }
         }
+        if unset {
+            remove_emptied_tables(&mut document, parents);
+        }
         let document = document.to_string();
         Settings::from_toml(&document)?;
         Ok(document)
@@ -760,8 +753,9 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
     let Some(value) = value else {
         let removed = edit(None)?;
         // An absent key is at its default already, unless no setting has
-        // this path: a typo must not report success.
-        if removed == document
+        // this path: a typo must not report success, even when the removal
+        // changed the document by removing an empty table on the path.
+        if omitted(document, &keys)?
             && let Err(SettingsError::UnknownSetting(_)) = edit(Some(toml_edit::value(false)))
         {
             return Err(SettingsError::Invalid(
@@ -791,6 +785,58 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
         }
     }
     Ok(set)
+}
+
+/// Removes each table on `path` that an unset left empty, deepest first, so
+/// clearing the last per-model level leaves no empty `[thinking.models]`
+/// that a build from before the table refuses. A table that carries a
+/// comment stays, since the comment is the user's.
+fn remove_emptied_tables(document: &mut DocumentMut, path: &[toml_edit::Key]) {
+    for depth in (1..=path.len()).rev() {
+        let Some((name, parents)) = path[..depth].split_last() else {
+            return;
+        };
+        let mut table: &mut dyn TableLike = document.as_table_mut();
+        for key in parents {
+            match table.get_mut(key.get()).and_then(Item::as_table_like_mut) {
+                Some(child) => table = child,
+                None => return,
+            }
+        }
+        let emptied = table.get(name.get()).is_some_and(|item| {
+            item.as_table_like().is_some_and(TableLike::is_empty) && !commented(item)
+        });
+        if !emptied {
+            return;
+        }
+        table.remove(name.get());
+    }
+}
+
+/// Whether a table carries a comment before its header or after it.
+fn commented(item: &Item) -> bool {
+    let decor = match item {
+        Item::Table(table) => table.decor(),
+        Item::Value(value) => value.decor(),
+        _ => return false,
+    };
+    [decor.prefix(), decor.suffix()]
+        .into_iter()
+        .flatten()
+        .any(|raw| raw.as_str().is_some_and(|text| text.contains('#')))
+}
+
+impl SettingsSnapshot {
+    /// Whether the saved setting at `path` already holds `value`, read as
+    /// [`SettingsStore::set`] reads it: setting `value` would change no
+    /// setting. `None` asks whether removing the key would change none, so a
+    /// key at its default holds `None` too. A client that last saw `value`
+    /// checks this before it saves over the key, to find a change made
+    /// elsewhere since.
+    pub fn holds(&self, path: &str, value: Option<&str>) -> SettingsResult<bool> {
+        let probe = set_leaf(&self.toml, path, value)?;
+        Ok(Settings::from_toml(&probe)? == self.settings)
+    }
 }
 
 /// Whether the serialized `document` leaves out the key at `path`.
@@ -1116,7 +1162,7 @@ mod setup_tests {
             store.update(&current.stamp, settings).unwrap();
         };
         elsewhere(|settings| {
-            settings.appearance.hide_thinking = true;
+            settings.appearance.hide_thinking = false;
             settings.system_prompt = "Saved elsewhere.".into();
         });
 
@@ -1124,7 +1170,7 @@ mod setup_tests {
         edited.agents.permissions.files = AgentFileAccess::ReadWrite;
         let saved = store.update_live(&opened, &edited).unwrap().settings;
         assert_eq!(saved.agents.permissions.files, AgentFileAccess::ReadWrite);
-        assert!(saved.appearance.hide_thinking);
+        assert!(!saved.appearance.hide_thinking);
         assert_eq!(saved.system_prompt, "Saved elsewhere.");
 
         // `[agents]`, changed elsewhere since the edit began.
@@ -1230,6 +1276,7 @@ mod setup_tests {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+    use std::fs::File;
 
     fn key(ino: u64, size: u64, mtime: i64) -> FileKey {
         FileKey {
@@ -1594,6 +1641,106 @@ mod cache_tests {
                 "{path}"
             );
         }
+    }
+
+    /// Clearing the last per-model level leaves no empty table that a build
+    /// from before `[thinking]` would refuse, and a commented table stays.
+    #[test]
+    fn unset_removes_the_tables_it_leaves_empty_unless_they_carry_a_comment() {
+        let base = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n";
+        let dotted = set_leaf(base, "thinking.models.\"qwen3.5\"", Some("low")).unwrap();
+        let cleared = set_leaf(&dotted, "thinking.models.\"qwen3.5\"", None).unwrap();
+        assert_eq!(cleared.trim_end(), base.trim_end(), "{cleared}");
+
+        // A sibling key keeps its table; only the emptied map goes.
+        let both = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n\n[thinking]\ndefault = \"high\"\n\n[thinking.models]\n\"qwen3.5\" = \"low\"\n";
+        let kept = set_leaf(both, "thinking.models.\"qwen3.5\"", None).unwrap();
+        assert!(kept.contains("[thinking]\ndefault = \"high\""), "{kept}");
+        assert!(!kept.contains("models"), "{kept}");
+
+        // A default the serializer leaves out empties its table too.
+        let ui = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n\n[ui]\neditor_padding_x = 2\n";
+        let padded = set_leaf(ui, "ui.editor_padding_x", Some("0")).unwrap();
+        assert_eq!(padded.trim_end(), base.trim_end(), "{padded}");
+
+        // The user's comment keeps an emptied table and its comment.
+        let commented = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n\n# Agent levels\n[thinking.models]\n\"qwen3.5\" = \"low\"\n";
+        let kept = set_leaf(commented, "thinking.models.\"qwen3.5\"", None).unwrap();
+        assert!(
+            kept.ends_with("# Agent levels\n[thinking.models]\n"),
+            "{kept}"
+        );
+    }
+
+    /// A misspelled key is refused even when its path runs through an empty
+    /// table, which removing a known key there would also remove.
+    #[test]
+    fn unset_refuses_a_misspelled_key_under_an_empty_table() {
+        let base = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n";
+        let empty = format!("{base}\n[ui]\n");
+        assert!(matches!(
+            set_leaf(&empty, "ui.tui_mdoe", None),
+            Err(SettingsError::Invalid(message)) if message.contains("no setting")
+        ));
+        assert_eq!(
+            set_leaf(&empty, "ui.tui_mode", None).unwrap().trim_end(),
+            base.trim_end()
+        );
+
+        // The store keeps the file and its revision, and a snapshot gives
+        // an error rather than an answer.
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let created = store.initialize(Settings::default()).unwrap();
+        let saved = store
+            .update_document(&created.stamp, &format!("{}\n[ui]\n", created.toml))
+            .unwrap();
+        assert!(saved.toml.ends_with("[ui]\n"), "{}", saved.toml);
+        assert!(matches!(
+            store.set(&saved.stamp, "ui.tui_mdoe", None),
+            Err(SettingsError::Invalid(message)) if message.contains("no setting")
+        ));
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
+        assert!(saved.holds("ui.tui_mdoe", None).is_err());
+        assert!(saved.holds("ui.tui_mode", None).unwrap());
+    }
+
+    #[test]
+    fn a_snapshot_says_whether_a_setting_holds_a_value() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let created = store.initialize(Settings::default()).unwrap();
+        // A default holds whether the file names it or not.
+        assert!(created.holds("ui.editor_padding_x", Some("0")).unwrap());
+        assert!(created.holds("ui.editor_padding_x", None).unwrap());
+        assert!(!created.holds("ui.editor_padding_x", Some("2")).unwrap());
+        assert!(
+            created
+                .holds("context.auto_compaction", Some("true"))
+                .unwrap()
+        );
+        assert!(created.holds("thinking.models.\"qwen3.5\"", None).unwrap());
+        let saved = store
+            .set(&created.stamp, "thinking.models.\"qwen3.5\"", Some("low"))
+            .unwrap();
+        assert!(
+            saved
+                .holds("thinking.models.\"qwen3.5\"", Some("low"))
+                .unwrap()
+        );
+        assert!(!saved.holds("thinking.models.\"qwen3.5\"", None).unwrap());
+        assert!(
+            !saved
+                .holds("thinking.models.\"qwen3.5\"", Some("high"))
+                .unwrap()
+        );
+        let quiet = store
+            .set(&saved.stamp, "ui.quiet_startup", Some("header"))
+            .unwrap();
+        assert!(quiet.holds("ui.quiet_startup", Some("header")).unwrap());
+        assert!(!quiet.holds("ui.quiet_startup", Some("true")).unwrap());
+        // A path no setting has is an error, never an answer.
+        assert!(quiet.holds("ui.tui_mdoe", None).is_err());
     }
 
     #[test]

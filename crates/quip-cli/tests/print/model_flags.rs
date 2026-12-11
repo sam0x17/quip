@@ -1,6 +1,6 @@
 //! `--provider`, `--model` and `--thinking` against a scripted daemon: the
 //! flags resolve once before a chat opens, the selected chat gets one model
-//! change before its turn, and a bad flag stops with Pi's text and exit 1.
+//! change before its turn, and a bad flag stops with the upstream text and exit 1.
 
 use super::*;
 use crate::pty::{drain, terminal};
@@ -22,7 +22,7 @@ fn model(provider: &str, id: &str, levels: &[ReasoningLevel]) -> ChatModel {
     }
 }
 
-fn catalog() -> Vec<ChatModel> {
+pub(super) fn catalog() -> Vec<ChatModel> {
     vec![
         model("oMLX", "qwen4-abliterated", &QWEN),
         model("oMLX", "qwen4-standard", &QWEN),
@@ -30,7 +30,10 @@ fn catalog() -> Vec<ChatModel> {
     ]
 }
 
-fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
+pub(super) fn chat_models(
+    session_id: SessionId,
+    preferences: ChatModelPreferences,
+) -> ChatModelState {
     ChatModelState {
         session_id,
         display: DisplayProfile {
@@ -41,6 +44,7 @@ fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> Chat
             thinking: "high".into(),
             context_tokens: 65_536,
             automatic_compaction: true,
+            context_policy: None,
         },
         preferences,
         models: catalog(),
@@ -49,12 +53,15 @@ fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> Chat
         context_reason: String::new(),
         context_hint: String::new(),
         default_thinking: Some(ReasoningLevel::High),
+        thinking_default: Some("high".into()),
+        switch_thinking: Default::default(),
+        providers: Vec::new(),
     }
 }
 
 /// Answers the catalog request, which comes on its own connection before
 /// any chat is selected.
-fn serve_catalog(listener: &UnixListener) {
+pub(super) fn serve_catalog(listener: &UnixListener) {
     let mut stream = accept(listener);
     let request = read(&mut stream);
     assert!(matches!(request.action, ClientAction::ListChatModels));
@@ -105,7 +112,7 @@ fn expect_change(fixture: &Fixture, stream: &mut BufReader<UnixStream>, expected
 }
 
 /// Starts the turn and completes it with `done`.
-fn complete_turn(fixture: &Fixture, mut stream: BufReader<UnixStream>) {
+pub(super) fn complete_turn(fixture: &Fixture, mut stream: BufReader<UnixStream>) {
     fixture.branch(&mut stream);
     let (mut stream, run, request) = fixture.turn(stream, Message::text(Role::User, "test input"));
     let ClientAction::StartTurn(command) = &request.action else {
@@ -202,7 +209,7 @@ fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
 }
 
 #[test]
-fn an_unknown_model_stops_with_pi_text_before_a_prompt_is_needed_or_a_chat_opens() {
+fn an_unknown_model_stops_with_upstream_text_before_a_prompt_is_needed_or_a_chat_opens() {
     let fixture = Fixture::new();
     let mut command = fixture.base_command();
     command.args(["--print", "--thinking", "bogus", "--model", "nosuch"]);
@@ -231,6 +238,7 @@ fn a_provider_without_a_model_is_refused_without_a_daemon() {
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path().join("missing-state");
     let config = directory.path().join("missing-config");
+    let session = SessionId::new().to_string();
     for (flags, expected) in [
         (
             &["--provider", "oMLX"][..],
@@ -239,6 +247,18 @@ fn a_provider_without_a_model_is_refused_without_a_daemon() {
         (
             &["--provider", "oMLX", "resume", "--provider", "llama.cpp"][..],
             "Error: --provider requires --model (for example: --provider llama.cpp --model <pattern>)\n",
+        ),
+        // Without a daemon the chat's directory cannot be checked first.
+        (
+            &[
+                "--print",
+                "--provider",
+                "oMLX",
+                "--session",
+                &session,
+                "hello",
+            ][..],
+            "Error: --provider requires --model (for example: --provider oMLX --model <pattern>)\n",
         ),
     ] {
         let output = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"))
@@ -256,6 +276,74 @@ fn a_provider_without_a_model_is_refused_without_a_daemon() {
         assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
     }
     assert!(!state.exists() && !config.exists());
+}
+
+/// A resumed chat's stored directory is checked before the model flags
+/// resolve, so a missing one is reported in place of a bad flag. A chat that
+/// could run leaves the flag's error, even through an override.
+#[test]
+fn a_missing_stored_directory_is_reported_before_a_bad_model_flag() {
+    for (flags, stored_exists, with_override) in [
+        (&["--provider", "oMLX"][..], false, false),
+        (&["--model", "nosuch"][..], false, false),
+        (&["--model", "nosuch"][..], true, false),
+        (&["--model", "nosuch"][..], false, true),
+    ] {
+        let mut fixture = Fixture::new();
+        let state = state(&fixture);
+        let work = state.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let stored = state.join("stored");
+        if stored_exists {
+            std::fs::create_dir(&stored).unwrap();
+        }
+        fixture.session.cwd = stored.to_str().unwrap().into();
+        if with_override {
+            fixture.session.binding = Some(override_binding(&work));
+        }
+        let expected = if stored_exists || with_override {
+            "Error: Model \"nosuch\" not found. Use --list-models to see available models.\n"
+                .to_owned()
+        } else {
+            format!(
+                "Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}\n",
+                stored.display(),
+                state.join("journal.sqlite3").display(),
+                work.display()
+            )
+        };
+        let mut command = fixture.base_command();
+        command.current_dir(&work).arg("--print").args(flags).args([
+            "--session",
+            &fixture.session.id.to_string(),
+            "hello",
+        ]);
+        let needs_catalog = flags.contains(&"--model");
+        let server = std::thread::spawn(move || {
+            if needs_catalog {
+                serve_catalog(&fixture.listener);
+            }
+            // The chat is looked up, and nothing follows.
+            let mut stream = accept(&fixture.listener);
+            fixture.bind(&mut stream);
+            let mut rest = String::new();
+            assert_eq!(stream.read_line(&mut rest).unwrap(), 0, "{rest}");
+            fixture
+        });
+        let output = command.output().unwrap();
+        let fixture = server.join().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{flags:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            expected,
+            "{flags:?}"
+        );
+        assert_eq!(
+            fixture.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]

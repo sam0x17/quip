@@ -1,4 +1,4 @@
-//! System theme contrast rules from Pi 1.8.0 (see crate's PI-LICENSE).
+//! System theme contrast rules from upstream 1.8.0 (see crate's UPSTREAM-LICENSE).
 
 use super::{Reports, Rgb, display_color, oklab};
 use crate::theme::Appearance;
@@ -596,7 +596,7 @@ impl TerminalTheme {
 
 const MIN_CONTRAST: f64 = 4.5;
 
-/// Pi's `terminalAppearance`: whether the reported background is a dark or light terminal's.
+/// The upstream `terminalAppearance`: whether the reported background is a dark or light terminal's.
 /// `None` until the terminal reports its background.
 pub(super) fn terminal_appearance(reports: &Reports) -> Option<Appearance> {
     let background = reports.background?;

@@ -31,6 +31,7 @@ fn session(cwd: &Path, args: &[&str], timeout: Duration) -> ExtensionSession {
             cwd: cwd.to_path_buf(),
             environment: vec![("PWD".into(), cwd.into())],
             call_timeout: timeout,
+            verify: Vec::new(),
         },
     )
     .unwrap()
@@ -38,7 +39,7 @@ fn session(cwd: &Path, args: &[&str], timeout: Duration) -> ExtensionSession {
 
 fn text(result: &quip_tools::ToolResult) -> &str {
     match &result.content[..] {
-        [ContentBlock::Text { text }] => text,
+        [ContentBlock::Text { text, .. }] => text,
         other => panic!("unexpected content {other:?}"),
     }
 }

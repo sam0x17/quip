@@ -151,7 +151,7 @@ async fn user_answer_as_middle_agent_is_copied_to_it_quietly() {
     assert!(
         text.contains(&format!(
             "answer {} from the user, acting as you, to Inspector (your child agent) (copy for your information)",
-            &answer.to_string()[..8]
+            &answer.to_string()[28..]
         )),
         "{text}"
     );
@@ -669,9 +669,9 @@ async fn reply_capture_answers_with_the_final_text() {
     assert!(
         text.contains(&format!(
             "answer {} from {}, replying to {}, captured from {}'s final message",
-            &answer.item.mail.id.to_string()[..8],
+            &answer.item.mail.id.to_string()[28..],
             "Agent (your child agent)",
-            &question.to_string()[..8],
+            &question.to_string()[28..],
             "Agent"
         )),
         "{text}"

@@ -32,6 +32,12 @@ mod chat_models;
 mod chat_setup;
 #[path = "turn_execution/child_permissions.rs"]
 mod child_permissions;
+#[path = "turn_execution/claude.rs"]
+mod claude;
+#[path = "turn_execution/codex.rs"]
+mod codex;
+#[path = "turn_execution/environment.rs"]
+mod environment;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
 #[path = "turn_execution/goals.rs"]
@@ -42,16 +48,22 @@ mod imports;
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/measured.rs"]
+mod measured;
 #[path = "turn_execution/permission_goals.rs"]
 mod permission_goals;
 #[path = "turn_execution/permission_notes.rs"]
 mod permission_notes;
 #[path = "turn_execution/permissions_live.rs"]
 mod permissions_live;
+#[path = "turn_execution/provider_checks.rs"]
+mod provider_checks;
 #[path = "turn_execution/quip_paths.rs"]
 mod quip_paths;
 #[path = "turn_execution/refusals.rs"]
 mod refusals;
+#[path = "turn_execution/reload.rs"]
+mod reload;
 #[path = "turn_execution/resources.rs"]
 mod resources;
 #[path = "turn_execution/retry.rs"]
@@ -60,6 +72,12 @@ mod retry;
 mod settings;
 #[path = "turn_execution/settings_reads.rs"]
 mod settings_reads;
+#[path = "turn_execution/system_files.rs"]
+mod system_files;
+#[path = "turn_execution/tool_patch.rs"]
+mod tool_patch;
+#[path = "turn_execution/tool_summaries.rs"]
+mod tool_summaries;
 
 /// What a tool result's model-visible `text` holds without the
 /// `<untrusted-ID …>` and `</untrusted-ID>` delimiters that enclose every
@@ -83,6 +101,28 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)
         .await
         .expect("fixture operation must complete without an unbounded wait")
+}
+
+/// Writes an executable script through a child `sh`, so this process never
+/// holds it open for writing. A descriptor opened here would be copied into
+/// any process another test thread is starting at that moment, and Linux
+/// refuses to execute a file that is open for writing anywhere ("Text file
+/// busy").
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 struct Fixture {
@@ -300,6 +340,7 @@ fn prompt(session: &Session, revision: Revision) -> CommandRequest {
             Role::User,
             "Write output.txt, read it, and report the result.",
         ),
+        supersede: None,
     })
 }
 
@@ -666,7 +707,7 @@ async fn detached_turn_executes_once_and_survives_daemon_restart() {
     assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool)).count(), 2);
     assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message)
         if message.role == Role::Assistant && message.content.iter().any(|block|
-            matches!(block, ContentBlock::Text { text } if text == "The saved file contains written once.")))).count(), 1);
+            matches!(block, ContentBlock::Text { text, .. } if text == "The saved file contains written once.")))).count(), 1);
 
     // Environment/path checks must not invalidate an already durable receipt.
     fs::rename(&fixture.cwd, fixture.cwd.with_file_name("moved project")).unwrap();
@@ -913,7 +954,7 @@ async fn truncated_response_preserves_partial_text_and_never_dispatches_tool() {
         })
         .collect();
     assert_eq!(interrupted.len(), 1);
-    assert!(interrupted[0].0.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Visible interrupted progress.")));
+    assert!(interrupted[0].0.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text == "Visible interrupted progress.")));
     assert!(
         !interrupted[0]
             .0
@@ -955,7 +996,7 @@ fn busy(result: Result<ServerResult, RuntimeError>, expected: &str) {
     assert!(
         matches!(
             &result,
-            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message }))
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. }))
                 if message.contains(expected)
         ),
         "{result:?}"
@@ -1109,7 +1150,7 @@ async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() 
     assert!(
         matches!(
             &error,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. })
                 if message.contains("still working")
         ),
         "{error:?}"
@@ -1162,7 +1203,7 @@ async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() 
     assert!(
         matches!(
             &error,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. })
                 if message.contains("bind the ephemeral session")
         ),
         "{error:?}"

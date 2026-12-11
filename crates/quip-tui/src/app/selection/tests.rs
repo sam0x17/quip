@@ -35,7 +35,7 @@ fn clicked(rows: &Rows<'_>, at: DocPoint, count: usize) -> Selection {
 }
 
 #[test]
-fn rows_read_as_drawn_and_padded_like_pi_lines() {
+fn rows_read_as_drawn_and_padded_like_upstream_lines() {
     let document = vec![
         Line::from(vec![Span::raw("ab"), Span::raw("漢字")]),
         Line::raw(""),
@@ -48,7 +48,7 @@ fn rows_read_as_drawn_and_padded_like_pi_lines() {
     assert_eq!(rows.text(2), "abcde");
     assert_eq!(rows.text(3), "abcd ");
     assert_eq!(rows.text(9), "");
-    // On screen, the scrollbar takes the last column of every row, as Pi paints it.
+    // On screen, the scrollbar takes the last column of every row, as upstream paints it.
     // A wide character the scrollbar cuts leaves a blank cell.
     assert_eq!(rows.screen_text(0, false), "ab漢 ");
     assert_eq!(rows.screen_text(0, true), "ab漢│");
@@ -126,7 +126,7 @@ fn double_and_triple_clicks_select_a_word_then_a_line() {
     assert_eq!(selection.text(&rows).as_deref(), Some("a/b-c.d"));
     let selection = clicked(&rows, point(0, 7), 3);
     assert_eq!(selection.text(&rows).as_deref(), Some("open a/b-c.d now"));
-    // The line runs to the row's padded end, as Pi's padded lines do.
+    // The line runs to the row's padded end, as the upstream padded lines do.
     assert_eq!(selection.bounds().unwrap().1.col, 20);
     // A fourth click starts over.
     let selection = clicked(&rows, point(0, 7), 4);
@@ -306,7 +306,7 @@ fn a_fullscreen_drag_reverses_its_cells_and_stays_on_its_text_while_scrolling() 
     redraw(&mut app, &mut terminal);
     let moved = find_row(&terminal, "Reply 10 line two");
     assert_eq!(moved, row + 3);
-    // As in Pi, the highlight runs through the scrollbar's cell, which now shows, and covers
+    // As upstream does, the highlight runs through the scrollbar's cell, which now shows, and covers
     // the whole of the blank row between, up to the scrollbar.
     let shown = screen(&terminal);
     assert!(app.view.scrollbar);
@@ -352,7 +352,7 @@ fn a_fullscreen_drag_reverses_its_cells_and_stays_on_its_text_while_scrolling() 
 }
 
 #[test]
-fn a_selection_covers_a_blank_row_behind_the_search_panel_as_pi_pads_it() {
+fn a_selection_covers_a_blank_row_behind_the_search_panel_as_upstream_pads_it() {
     // Find a height at which the header's blank row sits behind the panel while the view
     // follows output, so no scrollbar pads the row.
     let (mut app, mut terminal, blank) = (8..30)
@@ -382,7 +382,7 @@ fn a_selection_covers_a_blank_row_behind_the_search_panel_as_pi_pads_it() {
     app.event(mouse(UP, 3, blank + 1), &tx);
     redraw(&mut app, &mut terminal);
     assert_eq!(reversed(&terminal, blank).chars().count(), 100);
-    // Without the panel, Pi's blank row stays empty and nothing on it is reversed.
+    // Without the panel, the upstream blank row stays empty and nothing on it is reversed.
     app.search = None;
     redraw(&mut app, &mut terminal);
     assert_eq!(reversed(&terminal, blank), "");
@@ -446,7 +446,7 @@ fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
         assert!(app.selection.bounds().is_some());
     };
     select(&mut app);
-    // Pi keeps the selection's rows and columns through any resize, even one that wraps the
+    // Upstream keeps the selection's rows and columns through any resize, even one that wraps the
     // transcript again and so moves its text out from under them.
     let selected = app.selection.bounds();
     let mut shorter = Terminal::new(TestBackend::new(60, 18)).unwrap();
@@ -470,6 +470,8 @@ fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
         branch: branch.clone(),
         nodes: nodes.clone(),
         older: false,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert!(app.selection.bounds().is_some());
     branch.id = BranchId::new();
@@ -477,6 +479,8 @@ fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
         branch,
         nodes,
         older: false,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert_eq!(app.selection.bounds(), None);
 }
@@ -535,7 +539,7 @@ fn copy_results_flash_at_the_top_right_and_stack_downward() {
     let rows = screen(&terminal);
     assert!(rows[0].ends_with(" Copied! "));
     assert_eq!(rows[0].chars().count(), 40);
-    // Pi cuts a flash to the width without an ellipsis.
+    // Upstream cuts a flash to the width without an ellipsis.
     assert_eq!(rows[1], " pbcopy exited with exit status: 1 after");
     assert!(rows[2].ends_with(" Copy failed "));
     assert_eq!(
@@ -629,7 +633,7 @@ fn ctrl_x_flashes_copied_in_fullscreen_while_copy_and_regular_mode_add_a_notice(
     app.update(clipboard(NOTICE, true));
     assert_eq!(flash_texts(&app), ["Copied!"]);
     assert!(!transcript_text(&mut app).contains(NOTICE));
-    // Failures and an empty chat keep Pi's error lines.
+    // Failures and an empty chat keep the upstream error lines.
     app.key(ctrl_x, &tx);
     app.update(clipboard("Clipboard write failed: denied", false));
     app.key(ctrl_x, &tx);
@@ -638,7 +642,7 @@ fn ctrl_x_flashes_copied_in_fullscreen_while_copy_and_regular_mode_add_a_notice(
     let text = transcript_text(&mut app);
     assert!(text.contains("Clipboard write failed: denied"));
     assert!(text.contains("No agent messages to copy yet."));
-    // `/copy` reports in the transcript even in fullscreen, as Pi's command does.
+    // `/copy` reports in the transcript even in fullscreen, as the upstream command does.
     while rx.try_recv().is_ok() {}
     app.editor.set_text("/copy").unwrap();
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);

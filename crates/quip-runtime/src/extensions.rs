@@ -10,9 +10,16 @@
 //! extension; model requests reuse its last handshake instead of waiting.
 //! Tool calls use the executor's prepared/started/settled journal; a call whose
 //! response is lost after dispatch becomes `outcome_unknown`.
+//!
+//! A process starts in a directory with an environment, its placement. A turn
+//! starts processes with the placement it prepared, and while a turn of the
+//! chat runs, every other request (a command or a listing) uses that turn's
+//! placement too, so it never replaces the process the turn is using. A
+//! refresh or directory override therefore reaches the chat's processes at the
+//! first request after the turn ends.
 
 use crate::{
-    Result, RuntimeError, SettingsError, SettingsStore,
+    Result, RuntimeError, Settings, SettingsError, SettingsStore,
     settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
 };
 use quip_agent::executor::{
@@ -28,7 +35,7 @@ use quip_tools::{
 };
 use quip_types::{
     AgentCapability, ExtensionCommandInfo, ExtensionCommandList, ExtensionCommandOutcome,
-    ExtensionPanel, ExtensionStatus, RunLease, SessionId, ToolDefinition,
+    ExtensionPanel, ExtensionStatus, ResourceSource, RunLease, SessionId, ToolDefinition,
 };
 use serde_json::Value;
 use std::{
@@ -90,6 +97,13 @@ pub(crate) fn may_launch(extension: &DiscoveredExtension) -> bool {
     }
 }
 
+/// Whether the agent permissions in `settings` keep every extension from
+/// running. They decide only for a daemon that reads its agent settings from
+/// the file, and are read at each check, so a change applies at the next one.
+pub(crate) fn restricted(settings: &Settings, agents_from_settings: bool) -> bool {
+    agents_from_settings && settings.agents.permissions != quip_types::AgentPermissions::FULL
+}
+
 /// Reads only `[extensions]`, so a problem elsewhere in the file leaves
 /// them as they are. While `[extensions]` cannot be read, those last read
 /// stay in force.
@@ -132,6 +146,7 @@ pub(crate) struct Extensions {
     chats: Chats,
     /// Notified when a turn adds a chat, so the daemon starts its reap tick.
     added: Arc<Notify>,
+    pins: Pins,
     admission: Arc<Semaphore>,
     cleanup: Option<JoinHandle<()>>,
     commands: JoinSet<()>,
@@ -147,6 +162,86 @@ struct Chat {
     health: SyncMutex<BTreeMap<String, Health>>,
     /// Turns holding this chat's tool adapter. Their processes stay open.
     turns: AtomicUsize,
+}
+
+/// The placements of each chat's running turns, oldest first. Requests from
+/// outside a turn use the newest one's, so they never replace the process a
+/// turn is using. A turn pins its placement whether or not its chat has an
+/// entry in the chat table yet.
+#[derive(Clone, Default)]
+struct Pins(Arc<SyncMutex<HashMap<SessionId, Vec<Arc<Placement>>>>>);
+
+impl Pins {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Vec<Arc<Placement>>>> {
+        self.0.lock().expect("extension pins lock")
+    }
+
+    fn pin(&self, session: SessionId, placement: Arc<Placement>) {
+        self.lock().entry(session).or_default().push(placement);
+    }
+
+    fn unpin(&self, session: SessionId, placement: &Arc<Placement>) {
+        let mut pins = self.lock();
+        let Some(turns) = pins.get_mut(&session) else {
+            return;
+        };
+        if let Some(index) = turns.iter().position(|pin| Arc::ptr_eq(pin, placement)) {
+            turns.remove(index);
+        }
+        if turns.is_empty() {
+            pins.remove(&session);
+        }
+    }
+
+    /// The placement of the chat's newest running turn.
+    fn newest(&self, session: SessionId) -> Option<Arc<Placement>> {
+        self.lock().get(&session)?.last().cloned()
+    }
+}
+
+/// The directory and environment a chat's extension processes start with.
+struct Placement {
+    cwd: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl Placement {
+    fn new(cwd: &Path, environment: &[(OsString, OsString)]) -> Arc<Self> {
+        Arc::new(Self {
+            cwd: cwd.to_path_buf(),
+            environment: environment.to_vec(),
+        })
+    }
+
+    /// A process's launch with this placement; `PWD` names the directory.
+    fn launch(&self, settings: &ExtensionSettings) -> ExtensionLaunch {
+        let mut environment: Vec<_> = without_pwd(&self.environment).cloned().collect();
+        environment.push((OsString::from("PWD"), self.cwd.clone().into_os_string()));
+        ExtensionLaunch {
+            executable: settings.command.clone(),
+            args: settings.args.iter().map(OsString::from).collect(),
+            cwd: self.cwd.clone(),
+            environment,
+            call_timeout: settings.timeout(),
+            // Enabling a global definition approves it, whatever the
+            // executable holds.
+            verify: Vec::new(),
+        }
+    }
+
+    /// Whether both placements give a process the same launch. Neither
+    /// environment is copied, so this is cheap enough for every request.
+    fn launches_like(self: &Arc<Self>, other: &Arc<Self>) -> bool {
+        Arc::ptr_eq(self, other)
+            || (self.cwd == other.cwd
+                && without_pwd(&self.environment).eq(without_pwd(&other.environment)))
+    }
+}
+
+fn without_pwd(
+    environment: &[(OsString, OsString)],
+) -> impl Iterator<Item = &(OsString, OsString)> {
+    environment.iter().filter(|(key, _)| key != "PWD")
 }
 
 #[derive(Default)]
@@ -219,6 +314,8 @@ impl Slot {
 
 struct Open {
     extension: DiscoveredExtension,
+    /// The placement the session's launch was built from.
+    placement: Arc<Placement>,
     session: ExtensionSession,
     last_used: Instant,
     _admission: OwnedSemaphorePermit,
@@ -280,8 +377,11 @@ pub(crate) struct ChatScope {
     /// This chat's entry, added the first time it needs a process.
     chat: Arc<OnceLock<Arc<Chat>>>,
     added: Arc<Notify>,
-    cwd: PathBuf,
-    environment: Vec<(OsString, OsString)>,
+    pins: Pins,
+    placement: Arc<Placement>,
+    /// A turn's own scope starts processes with its own placement. Any other
+    /// scope uses the placement of the chat's running turn while one runs.
+    own_placement: bool,
     admission: Arc<Semaphore>,
 }
 
@@ -297,6 +397,7 @@ enum Access {
 
 const RESTRICTED: &str = "extensions require full agent permissions in settings";
 const NOT_ADVERTISED: &str = "Extension tool was not advertised for this run.";
+const ACCESS_CHANGED: &str = "Extension configuration changed or access was disabled.";
 
 struct TurnExtensions {
     scope: ChatScope,
@@ -306,7 +407,11 @@ struct TurnExtensions {
 }
 
 impl TurnExtensions {
-    fn new(scope: ChatScope, lease: RunLease) -> Self {
+    /// Pins the chat's processes to this turn's placement until it drops,
+    /// whether or not the chat has an entry in the chat table yet.
+    fn new(mut scope: ChatScope, lease: RunLease) -> Self {
+        scope.own_placement = true;
+        scope.pins.pin(scope.session, scope.placement.clone());
         let turn = Self {
             scope,
             lease,
@@ -333,6 +438,9 @@ impl Drop for TurnExtensions {
         if let Some(chat) = self.turn.get() {
             chat.turns.fetch_sub(1, Ordering::AcqRel);
         }
+        self.scope
+            .pins
+            .unpin(self.scope.session, &self.scope.placement);
     }
 }
 
@@ -349,6 +457,7 @@ impl Extensions {
             agents_from_settings,
             chats: Chats::default(),
             added,
+            pins: Pins::default(),
             admission: Arc::new(Semaphore::new(MAX_OPEN_PROCESSES)),
             cleanup: None,
             commands: JoinSet::new(),
@@ -363,12 +472,35 @@ impl Extensions {
 
     /// A scope for the chat's commands, with its entry in the chat table.
     /// Returns `None` when no extension may launch or the chat table is full.
-    /// Processes start in `cwd` with `environment`, the chat's snapshot.
+    /// Processes start in `cwd` with `environment`, the chat's snapshot,
+    /// unless a turn of the chat is running when they start: then they start
+    /// with that turn's.
     pub(crate) fn scope(
         &mut self,
         session: SessionId,
         cwd: &Path,
         environment: &[(OsString, OsString)],
+        ephemeral: bool,
+    ) -> Option<ChatScope> {
+        self.scope_at(session, Placement::new(cwd, environment), ephemeral)
+    }
+
+    /// A scope with the placement of the chat's newest running turn, which
+    /// needs no read of the chat's current binding. `None` when no turn of
+    /// the chat is running, no extension may launch or the chat table is full.
+    pub(crate) fn running_turn_scope(
+        &mut self,
+        session: SessionId,
+        ephemeral: bool,
+    ) -> Option<ChatScope> {
+        let placement = self.pins.newest(session)?;
+        self.scope_at(session, placement, ephemeral)
+    }
+
+    fn scope_at(
+        &mut self,
+        session: SessionId,
+        placement: Arc<Placement>,
         ephemeral: bool,
     ) -> Option<ChatScope> {
         if !self.any_launchable() {
@@ -383,7 +515,7 @@ impl Extensions {
                 return None;
             }
         }
-        let scope = self.chat_scope(session, cwd, environment, ephemeral);
+        let scope = self.chat_scope(session, placement, ephemeral);
         scope.chat()?;
         Some(scope)
     }
@@ -398,15 +530,14 @@ impl Extensions {
         environment: &[(OsString, OsString)],
         ephemeral: bool,
     ) -> Arc<dyn ExternalTools> {
-        let scope = self.chat_scope(session, cwd, environment, ephemeral);
+        let scope = self.chat_scope(session, Placement::new(cwd, environment), ephemeral);
         Arc::new(TurnExtensions::new(scope, lease))
     }
 
     fn chat_scope(
         &self,
         session: SessionId,
-        cwd: &Path,
-        environment: &[(OsString, OsString)],
+        placement: Arc<Placement>,
         ephemeral: bool,
     ) -> ChatScope {
         ChatScope {
@@ -417,8 +548,9 @@ impl Extensions {
             session,
             chat: Arc::default(),
             added: self.added.clone(),
-            cwd: cwd.to_path_buf(),
-            environment: environment.to_vec(),
+            pins: self.pins.clone(),
+            placement,
+            own_placement: false,
             admission: self.admission.clone(),
         }
     }
@@ -487,6 +619,8 @@ impl Extensions {
                 commands: Vec::new(),
                 panels: Vec::new(),
                 last_error: None,
+                source: ResourceSource::Global,
+                project_root: None,
             };
             let mut latest: Option<(Instant, Health)> = None;
             for chat in self.chats().values() {
@@ -719,21 +853,15 @@ impl ChatScope {
             .cloned()
     }
 
-    fn launch(&self, settings: &ExtensionSettings) -> ExtensionLaunch {
-        let mut environment: Vec<_> = self
-            .environment
-            .iter()
-            .filter(|(key, _)| key != "PWD")
-            .cloned()
-            .collect();
-        environment.push((OsString::from("PWD"), self.cwd.clone().into_os_string()));
-        ExtensionLaunch {
-            executable: settings.command.clone(),
-            args: settings.args.iter().map(OsString::from).collect(),
-            cwd: self.cwd.clone(),
-            environment,
-            call_timeout: settings.timeout(),
+    /// The placement a process started now gets: a turn's own, or else the
+    /// running turn's, so no request outside a turn replaces its process.
+    fn placement(&self) -> Arc<Placement> {
+        if self.own_placement {
+            return self.placement.clone();
         }
+        self.pins
+            .newest(self.session)
+            .unwrap_or_else(|| self.placement.clone())
     }
 
     fn record(
@@ -813,9 +941,9 @@ impl ChatScope {
         extension: &DiscoveredExtension,
         cancellation: &Cancellation,
     ) -> std::result::Result<Guard<'a>, String> {
-        let launch = self.launch(&extension.settings);
+        let placement = self.placement();
         let replace = open.as_ref().is_some_and(|entry| {
-            entry.extension != *extension || entry.session.launch() != &launch
+            entry.extension != *extension || !entry.placement.launches_like(&placement)
         });
         if replace && let Some(mut previous) = open.take() {
             slot.clear();
@@ -827,11 +955,13 @@ impl ChatScope {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| "extension process limit reached".to_owned())?;
+            let launch = placement.launch(&extension.settings);
             let session = ExtensionSession::new(extension.name.clone(), launch)
                 .map_err(|error| error.to_string())?;
             slot.clear();
             *open = Some(Open {
                 extension: extension.clone(),
+                placement,
                 session,
                 last_used: Instant::now(),
                 _admission: admission,
@@ -927,11 +1057,33 @@ impl ChatScope {
             open = slot.open.lock() => open,
         };
         let Some(entry) = open
-            .as_mut()
+            .as_ref()
             .filter(|entry| entry.extension == extension && slot.advertised_to(lease, &extension))
         else {
             return refusal(NOT_ADVERTISED);
         };
+        // A process started with another placement, such as one a command
+        // held while this turn listed its tools, starts again with this
+        // turn's before the call reaches it. The settings may have changed
+        // while the call waited for the slot, so access is checked again
+        // before anything starts.
+        if !entry.placement.launches_like(&self.placement()) {
+            if !self.permitted(&extension) {
+                return refusal(ACCESS_CHANGED);
+            }
+            open = match self.start(&slot, open, &extension, cancellation).await {
+                Ok(open) => open,
+                Err(error) => return refusal(error),
+            };
+            if !slot
+                .advertise(&extension, lease)
+                .iter()
+                .any(|tool| tool.name == name)
+            {
+                return refusal(NOT_ADVERTISED);
+            }
+        }
+        let entry = open.as_mut().expect("advertised extension session");
         entry.last_used = Instant::now();
         let result = entry
             .session
@@ -946,9 +1098,7 @@ impl ChatScope {
         match result {
             Ok(result) => Ok(result),
             Err(error) if error.effect_uncertain() => Err(ToolError::Uncertain(error.to_string())),
-            Err(ExtensionHostError::Disabled) => {
-                refusal("Extension configuration changed or access was disabled.")
-            }
+            Err(ExtensionHostError::Disabled) => refusal(ACCESS_CHANGED),
             Err(error) => refusal(error.to_string()),
         }
     }

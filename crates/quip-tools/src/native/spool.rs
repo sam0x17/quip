@@ -77,19 +77,22 @@ pub(crate) fn start(
     helper: &Path,
     limit: u64,
 ) -> io::Result<(Spool, Option<Child>)> {
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut lock = SharedLock {
+        file: OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?,
+        handed_over: false,
+    };
     // The lock belongs to this open file, which the spooler's output shares.
-    flock(&file, FlockOperation::LockShared)?;
-    prefix(&mut file)?;
+    flock(&lock.file, FlockOperation::LockShared)?;
+    prefix(&mut lock.file)?;
     let spool = Spool::open(path)?;
     let Some(reader) = reader else {
         return Ok((spool, None));
     };
-    let output = file.try_clone()?;
+    let output = lock.file.try_clone()?;
     rustix::io::ioctl_fionbio(&reader, false)?;
     let spooler = Command::new(helper)
         .arg(JOB_SPOOL_COMMAND)
@@ -102,7 +105,30 @@ pub(crate) fn start(
         // Its own group: stopping the daemon's group leaves it running.
         .process_group(0)
         .spawn()?;
+    lock.handed_over = true;
     Ok((spool, Some(spooler)))
+}
+
+/// The shared lock that [`start`] takes on a new spool, through its own
+/// descriptor of the file.
+struct SharedLock {
+    file: File,
+    /// A spooler shares the open file and holds the lock until it exits.
+    handed_over: bool,
+}
+
+impl Drop for SharedLock {
+    fn drop(&mut self) {
+        // Once a spooler shares the open file, an unlock here would end its
+        // lock too, so the spool would look complete while it still writes.
+        // Without one, unlock before closing: a process another thread is
+        // starting holds a copy of this descriptor until its exec,
+        // close-on-exec or not, so a close alone could leave the spool
+        // incomplete for a moment.
+        if !self.handed_over {
+            let _ = flock(&self.file, FlockOperation::Unlock);
+        }
+    }
 }
 
 /// A job's output spool, as the daemon watching the job reads it.
@@ -282,5 +308,53 @@ mod tests {
         // At its limit the spool is marked so.
         let limited = spool.output(&kept, 12, 64);
         assert!(limited.limited && limited.output.is_some());
+    }
+
+    /// A process that another thread starts while a spool is set up holds a
+    /// copy of the spool file's open file description until the process
+    /// execs. A duplicate descriptor stands in for that child's copy: a spool
+    /// with no spooler is complete anyway.
+    #[test]
+    fn a_spool_without_a_spooler_is_complete_while_a_starting_process_shares_its_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("job.out");
+        let mut shared = None;
+        let (spool, spooler) = start(
+            &path,
+            |file| {
+                shared = Some(file.try_clone()?);
+                file.write_all(b"done")
+            },
+            None,
+            Path::new("/nonexistent"),
+            1024,
+        )
+        .unwrap();
+        assert!(spooler.is_none());
+        assert!(spool.complete().unwrap());
+        drop(shared);
+    }
+
+    /// The same when the spooler cannot start: no spooler holds the lock, so
+    /// nothing else should.
+    #[test]
+    fn a_spooler_that_cannot_start_leaves_the_spool_unlocked_while_a_starting_process_shares_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("job.out");
+        let (reader, _writer) = io::pipe().unwrap();
+        let mut shared = None;
+        let started = start(
+            &path,
+            |file| {
+                shared = Some(file.try_clone()?);
+                Ok(())
+            },
+            Some(reader.into()),
+            Path::new("/nonexistent"),
+            1024,
+        );
+        assert!(started.is_err());
+        assert!(Spool::open(&path).unwrap().complete().unwrap());
+        drop(shared);
     }
 }

@@ -34,6 +34,7 @@
 | `Ctrl+C` | Clear editor (first) / exit (second) |
 | `Ctrl+D` | Exit (when editor is empty) |
 | `Ctrl+O` | Toggle tool output expansion |
+| `Alt+O` | Inspect items: Up/Down select one, Enter/Space show more of it, Escape leaves |
 | `Ctrl+T` | Toggle thinking block visibility |
 | `Ctrl+G` | Edit message in external editor |
 | `Ctrl+X` | Copy last assistant message |

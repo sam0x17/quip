@@ -41,6 +41,27 @@ impl FileKey {
     }
 }
 
+/// An exclusive `flock` on a lock file in a [`Directory`], released when
+/// dropped.
+pub(crate) struct Lock(File);
+
+impl Lock {
+    #[cfg(test)]
+    pub(crate) fn file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Unlock before closing. While another thread starts a process
+        // (posix_spawn, or fork until exec), the child holds a copy of every
+        // open file description, close-on-exec ones included, so a close
+        // alone could leave the lock held for a moment.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 /// All children are accessed relative to this descriptor, including renames.
 pub(crate) struct Directory {
     file: File,
@@ -200,12 +221,16 @@ impl Directory {
         Err(SettingsError::Conflict)
     }
 
-    /// The returned descriptor owns the advisory lock until it is dropped.
-    pub(super) fn lock(&self, name: &str) -> SettingsResult<File> {
+    /// Take the lock file `name` exclusively, waiting while another holds
+    /// it. The lock lasts until the returned [`Lock`] is dropped. It blocks
+    /// until the lock is free, so the daemon takes it on a blocking thread.
+    pub(crate) fn lock(&self, name: &str) -> SettingsResult<Lock> {
         self.lock_with(name, fs2::FileExt::lock_exclusive)
     }
 
-    pub(crate) fn try_lock(&self, name: &str) -> SettingsResult<File> {
+    /// Take the lock file `name` exclusively, or fail with
+    /// [`io::ErrorKind::WouldBlock`] while another holds it.
+    pub(crate) fn try_lock(&self, name: &str) -> SettingsResult<Lock> {
         self.lock_with(name, fs2::FileExt::try_lock_exclusive)
     }
 
@@ -213,10 +238,10 @@ impl Directory {
         &self,
         name: &str,
         acquire: impl FnOnce(&File) -> io::Result<()>,
-    ) -> SettingsResult<File> {
+    ) -> SettingsResult<Lock> {
         self.check()?;
         check_name(name)?;
-        let mut file = File::from(
+        let file = File::from(
             rustix::fs::openat(
                 &self.file,
                 name,
@@ -231,6 +256,9 @@ impl Directory {
         );
         check_private(&file.metadata()?, false)?;
         acquire(&file)?;
+        // Every return from here on, an error too, unlocks the file.
+        let mut lock = Lock(file);
+        let file = &mut lock.0;
         self.check()?;
         let current = File::from(
             rustix::fs::openat(&self.file, name, READ_FLAGS, Mode::empty())
@@ -253,7 +281,7 @@ impl Directory {
         // Retry both barriers after an interrupted partial or complete write.
         file.sync_all()?;
         self.file.sync_all()?;
-        Ok(file)
+        Ok(lock)
     }
 
     pub(crate) fn write(
@@ -511,5 +539,49 @@ mod tests {
             directory.read("settings.lock", 64).unwrap().unwrap(),
             b"unrelated bytes"
         );
+    }
+
+    /// A process that another thread starts while a lock is held holds a copy
+    /// of its open file description until the process execs. A duplicate
+    /// descriptor stands in for that child's copy: dropping the lock frees
+    /// the file anyway, whether it was waited for or tried.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_starting_process_shares_it() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Directory::create(&root.path().join("private")).unwrap();
+        let take: [fn(&Directory, &str) -> SettingsResult<Lock>; 2] =
+            [Directory::lock, Directory::try_lock];
+        for take in take {
+            let lock = take(&directory, "settings.lock").unwrap();
+            assert!(matches!(
+                directory.try_lock("settings.lock"),
+                Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+            ));
+            let shared = lock.file().try_clone().unwrap();
+            drop(lock);
+            assert!(directory.try_lock("settings.lock").is_ok());
+            drop(shared);
+        }
+    }
+
+    /// The same when taking the lock fails after the flock, here because the
+    /// file holds someone else's bytes: the error leaves it unlocked.
+    #[test]
+    fn a_lock_that_fails_after_its_flock_is_free_while_a_starting_process_shares_it() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Directory::create(&root.path().join("private")).unwrap();
+        directory
+            .write("other.lock", b"unrelated bytes", || Ok(()))
+            .unwrap();
+        let mut shared = None;
+        let taken = directory.lock_with("other.lock", |file| {
+            fs2::FileExt::try_lock_exclusive(file)?;
+            shared = Some(file.try_clone()?);
+            Ok(())
+        });
+        assert!(matches!(taken, Err(SettingsError::Invalid(_))));
+        let file = File::open(directory.path().join("other.lock")).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&file).is_ok());
+        drop(shared);
     }
 }

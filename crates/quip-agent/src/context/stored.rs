@@ -32,7 +32,7 @@ pub(crate) fn text_or_blob(
     if text.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES {
         return Ok(match kind {
             TextBlobKind::Text => ContentBlock::text(text),
-            TextBlobKind::Thinking => ContentBlock::Thinking { text: text.into() },
+            TextBlobKind::Thinking => ContentBlock::thinking(text),
         });
     }
     let mut end = MAX_TEXT_BLOB_PREVIEW_BYTES;
@@ -44,6 +44,8 @@ pub(crate) fn text_or_blob(
         source,
         preview: text[..end].into(),
         kind,
+        seal: None,
+        item: None,
     })
 }
 

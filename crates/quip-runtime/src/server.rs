@@ -4,8 +4,9 @@ use crate::{
     engine::{
         EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
     },
+    environment_purge,
     ephemeral::{EphemeralChat, EphemeralChats},
-    execution::{Control, Supervisor, goals, protocol, store_error},
+    execution::{Control, Supervisor, environment, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::{LivePreviews, WaitEvents, wait_events},
@@ -22,7 +23,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -42,6 +43,35 @@ type EngineChange = Pin<
             > + Send,
     >,
 >;
+
+/// Tool summary requests one connection may make in a second, on average
+/// and at once. More are answered `Busy`, and the client asks again on a
+/// later refresh.
+const TOOL_SUMMARY_REQUESTS_PER_SECOND: u32 = 4;
+
+/// Paces a connection's requests of one kind with a token bucket that holds
+/// `rate` requests and refills at `rate` a second. A client that asks once
+/// per tick of a `rate` Hz timer is always admitted, however late in each
+/// tick it asks. A count of the last second refused such a client whenever
+/// one request came sooner after its tick than the request four before it.
+#[derive(Default)]
+struct RequestPace {
+    /// When the bucket is next full, if it is not now.
+    full_at: Option<Instant>,
+}
+
+impl RequestPace {
+    /// Admit a request unless the bucket is empty at `now`.
+    fn admit(&mut self, now: Instant, rate: u32) -> bool {
+        let interval = Duration::from_secs(1) / rate;
+        let full_at = self.full_at.map_or(now, |at| at.max(now));
+        if full_at.saturating_duration_since(now) > interval * (rate - 1) {
+            return false;
+        }
+        self.full_at = Some(full_at + interval);
+        true
+    }
+}
 
 struct SocketFile {
     path: PathBuf,
@@ -225,19 +255,14 @@ async fn serve_inner(
         }
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
-        let display_profile = execution.as_ref().map(|config| {
-            Arc::new(DisplayProfile {
-                model: config.provider.profile().model.clone(),
-                thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
-                context_tokens: config.policy.context_window,
-                automatic_compaction: true,
-            })
-        });
+        let display_profile = execution.as_ref().map(|config| Arc::new(config.daemon_display(live_settings.clone())));
         let foreign_imports = crate::interchange::ForeignServices::new(
             execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
             crate::EnvironmentStore::open(&paths.state).ok(),
         );
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings)).transpose()?;
+        // Inventories list what the supervisor's turns offer.
+        let turns = supervisor.as_ref().map(Supervisor::turn_resources);
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
             supervisor.recover_jobs().await?;
@@ -262,7 +287,7 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
-        let resources = crate::resources::SessionResources::new(&paths);
+        let resources = crate::resources::SessionResources::new(&paths, turns);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -365,7 +390,10 @@ async fn serve_inner(
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
                         || matches!(&control.action, ClientAction::Compact(action)
-                            if !matches!(action.as_ref(), CompactionAction::Start(_)));
+                            if !matches!(action.as_ref(), CompactionAction::Start(_)))
+                        // A view that starts no connect still answers while the daemon stops.
+                        || matches!(&control.action, ClientAction::Mcp(request)
+                            if matches!(request.action, McpSessionAction::View { connect: false, .. }));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                     } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
@@ -408,6 +436,7 @@ async fn serve_inner(
                         engine: engine_sender.clone(),
                         transfer: TransferServices {
                             database: paths.database(),
+                            state: paths.state.clone(),
                             staging: staging.clone(),
                             journal: journal.clone(),
                             blobs: blobs.clone(),
@@ -415,6 +444,7 @@ async fn serve_inner(
                             permits: blob_admission.clone(),
                             foreign: foreign_imports.clone(),
                         },
+                        state: paths.state.clone(),
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
                 }
@@ -457,7 +487,7 @@ struct ConnectionServices {
     resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
-    display_profile: Option<Arc<DisplayProfile>>,
+    display_profile: Option<Arc<crate::execution::DaemonDisplay>>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
     settings_hold: Option<goals::SettingsHold>,
@@ -468,6 +498,8 @@ struct ConnectionServices {
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
     transfer: TransferServices,
+    /// The canonical state directory, whose snapshot files commands name.
+    state: PathBuf,
 }
 
 /// Resolves when the client closes its end of the connection. Bytes from a
@@ -495,12 +527,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         lifecycle,
         engine,
         transfer: transfer_services,
+        state,
     } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
     let mut bound: Option<Arc<EphemeralChat>> = None;
     let mut transfer = Transfer::default();
+    let mut tool_summaries = RequestPace::default();
     let mut stream = BufReader::new(stream);
     loop {
         let frame = tokio::time::timeout(transfer.idle_timeout(), framing::read_frame(&mut stream))
@@ -545,6 +579,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
                 | ClientAction::RunExtensionCommand(_)
+                | ClientAction::SessionEnvironment(_)
+                | ClientAction::Environments(EnvironmentAction::Purge { dry_run: false, .. })
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -565,11 +601,23 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if matches!(request.action, ClientAction::GetToolSummaries { .. })
+            && !tool_summaries.admit(Instant::now(), TOOL_SUMMARY_REQUESTS_PER_SECOND)
+        {
+            Err(protocol(
+                ErrorCode::Busy,
+                "tool summaries are limited to 4 requests a second on one connection",
+            ))
         } else if let ClientAction::SessionTransfer(action) = request.action {
             // Transfers always address the persistent journal, even from a
             // connection bound to an ephemeral chat.
             let activity = activity.as_mut().ok().and_then(Option::take);
             transfer.handle(&transfer_services, *action, activity).await
+        } else if let ClientAction::Environments(action) = request.action {
+            // Snapshot files belong to the persistent store, even on a
+            // connection bound to an ephemeral chat.
+            let activity = activity.as_mut().ok().and_then(Option::take);
+            environment_purge::serve(&durable, &state, action, activity).await
         } else if let ClientAction::OpenEphemeral {
             request,
             environment,
@@ -636,17 +684,47 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "this operation requires a persistent chat",
             ))
+        } else if let Err(error) =
+            environment::check_command(journal, &state, &request.action).await
+        {
+            Err(error)
         } else if let ClientAction::GetSessionResources { session_id } = request.action {
             resources
                 .query(journal, bound.as_ref(), session_id, None)
                 .await
-        } else if let ClientAction::ExpandPromptTemplate { session_id, input } = request.action {
-            resources
-                .query(journal, bound.as_ref(), session_id, Some(input))
-                .await
+        } else if let ClientAction::ExpandPromptTemplate {
+            session_id,
+            input,
+            templates_only,
+        } = request.action
+        {
+            if templates_only {
+                resources
+                    .expand_template(journal, bound.as_ref(), session_id, input)
+                    .await
+            } else {
+                resources
+                    .query(journal, bound.as_ref(), session_id, Some(input))
+                    .await
+            }
+        } else if let ClientAction::ReloadSessionResources { session_id } = request.action {
+            crate::execution::reload::reload(
+                control.as_ref(),
+                &admission,
+                &resources,
+                journal,
+                bound.as_ref(),
+                session_id,
+            )
+            .await?
+        } else if matches!(
+            request.action,
+            ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_)
+        ) {
+            Err(crate::trust::not_available())
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
-                display_profile.as_deref().cloned(),
+                crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
             ))
         } else if let ClientAction::Engine(command) = request.action {
             let (reply, response) = oneshot::channel();
@@ -750,6 +828,45 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .await
                 .map_err(|_| RuntimeError::WorkerStopped)?
             }
+        } else if let ClientAction::GetToolPatch { tool_id, max_bytes } = &request.action {
+            if *max_bytes == 0 || *max_bytes > MAX_TOOL_PATCH_BYTES {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "tool patches require max_bytes between 1 and 1048576",
+                ))
+            } else {
+                let (tool_id, max_bytes) = (*tool_id, *max_bytes as usize);
+                match journal.call(move |store| store.tool_patch(tool_id)).await {
+                    Err(error) => Err(store_error(error)),
+                    Ok(record) => {
+                        let blobs = blobs.clone();
+                        let owner = journal.clone();
+                        // Only a moved patch reads a blob, off the connection task.
+                        let permit = match record.source {
+                            quip_store::PatchSource::Moved(_) => Some(
+                                blob_admission
+                                    .clone()
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| RuntimeError::WorkerStopped)?,
+                            ),
+                            _ => None,
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            let (_permit, _owner) = (permit, owner);
+                            let text = record.read(&blobs, max_bytes).map_err(patch_error)?;
+                            Ok(ServerResult::ToolPatch {
+                                patch: text.patch,
+                                truncated: text.truncated,
+                                blob: text.blob,
+                                display: text.display,
+                            })
+                        })
+                        .await
+                        .map_err(|_| RuntimeError::WorkerStopped)?
+                    }
+                }
+            }
         } else if let ClientAction::StoreTextBlob { base64 }
         | ClientAction::StoreImageBlob { base64 } = &request.action
         {
@@ -832,14 +949,17 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
                     | ClientAction::ListChatModels
+                    | ClientAction::CheckProvider { .. }
                     | ClientAction::AgentCommand(_)
                     | ClientAction::KillJob { .. }
+                    | ClientAction::Mcp(_)
             ) || (control.is_some()
                 && (matches!(
                     &request.action,
                     ClientAction::BranchSummary(_)
                         | ClientAction::Compact(_)
                         | ClientAction::UserShell(_)
+                        | ClientAction::SessionEnvironment(_)
                 ) || matches!(&request.action, ClientAction::Execute(request)
                     if matches!(request.command, Command::ArchiveSession { .. }))))
             {
@@ -871,6 +991,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 } else if matches!(request.action, ClientAction::ListChatModels) {
                     // A journal-only daemon routes no models.
                     Ok(ServerResult::ChatModelCatalog(ChatModelCatalog::default()))
+                } else if let ClientAction::Mcp(mcp) = &request.action {
+                    crate::mcp::view::journal_only(
+                        journal,
+                        bound.is_some(),
+                        resources.paths(),
+                        mcp.session_id,
+                    )
+                    .await
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -936,13 +1064,25 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     }
 }
 
+/// A patch the daemon cannot read, such as one in a blob file that lost its
+/// private permissions, is the daemon's failure, never the request's: a
+/// client takes `InvalidRequest` to mean the daemon is too old to send
+/// patches at all.
+fn patch_error(error: quip_store::StoreError) -> ProtocolError {
+    let code = match error.code() {
+        ErrorCode::Busy => ErrorCode::Busy,
+        _ => ErrorCode::Internal,
+    };
+    protocol(code, format!("the edit's patch could not be read: {error}"))
+}
+
 fn version_mismatch(version: u32) -> ProtocolError {
-    ProtocolError {
-        code: ErrorCode::VersionMismatch,
-        message: format!(
+    ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        format!(
             "protocol {version} is unsupported; daemon uses {PROTOCOL_VERSION}; upgrade client/daemon together"
         ),
-    }
+    )
 }
 
 /// The reply to a request whose envelope this daemon can read but whose action
@@ -994,12 +1134,20 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             _ => None,
         },
         ClientAction::GetChatModels { session_id }
+        | ClientAction::CheckProvider { session_id, .. }
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
         ClientAction::RunExtensionCommand(request) => Some(request.session_id),
+        ClientAction::Mcp(request) => Some(request.session_id),
+        ClientAction::ReloadSessionResources { session_id } => Some(*session_id),
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
+        ClientAction::SessionEnvironment(request) => match &request.command {
+            Command::RefreshSessionEnvironment { session_id, .. }
+            | Command::SetSessionCwdOverride { session_id, .. } => Some(*session_id),
+            _ => None,
+        },
         ClientAction::BranchSummary(action) => match action.as_ref() {
             BranchSummaryAction::Inspect(request)
             | BranchSummaryAction::Start(request)
@@ -1020,7 +1168,8 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::AgentCommand(_)
         | ClientAction::KillJob { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
-        | ClientAction::ListUncertainEphemeralEffects { .. } => true,
+        | ClientAction::ListUncertainEphemeralEffects { .. }
+        | ClientAction::SessionEnvironment(_) => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
@@ -1113,11 +1262,26 @@ fn dispatch(
                     "goal continuation requires the goal scheduler".into(),
                 ));
             }
+            // The snapshot file and directory must be checked before these
+            // commit, which a plain journal command cannot do.
+            if matches!(
+                command.command,
+                Command::RefreshSessionEnvironment { .. } | Command::SetSessionCwdOverride { .. }
+            ) {
+                return Err(quip_store::StoreError::Invalid(
+                    "environment refreshes and directory overrides use the session environment request, which checks the snapshot and directory first".into(),
+                ));
+            }
             if matches!(command.command, Command::ArchiveSession { .. }) {
                 return Ok(ServerResult::Command(Box::new(
                     crate::execution::goals::archive_session(store, blobs, &command)?,
                 )));
             }
+            ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
+        }
+        // Reached on a daemon without execution, after the connection
+        // checked the snapshot and directory.
+        ClientAction::SessionEnvironment(command) => {
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
         ClientAction::OpenEphemeral { .. }
@@ -1135,9 +1299,11 @@ fn dispatch(
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
         | ClientAction::ListChatModels
+        | ClientAction::CheckProvider { .. }
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
-        | ClientAction::KillJob { .. } => {
+        | ClientAction::KillJob { .. }
+        | ClientAction::Mcp(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
@@ -1248,9 +1414,16 @@ fn dispatch(
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
         }
-        ClientAction::GetSessionResources { .. } | ClientAction::ExpandPromptTemplate { .. } => {
+        ClientAction::GetSessionResources { .. }
+        | ClientAction::ExpandPromptTemplate { .. }
+        | ClientAction::ReloadSessionResources { .. } => {
             return Err(quip_store::StoreError::Invalid(
                 "text resources are supplied by the runtime".into(),
+            ));
+        }
+        ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "project trust is supplied by the runtime".into(),
             ));
         }
         ClientAction::GetDisplayProfile => {
@@ -1261,6 +1434,11 @@ fn dispatch(
         ClientAction::SessionTransfer(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "session transfers belong to a connection".into(),
+            ));
+        }
+        ClientAction::Environments(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "environment snapshot requests belong to a connection".into(),
             ));
         }
         ClientAction::ListRuns {
@@ -1274,6 +1452,13 @@ fn dispatch(
             after,
             limit,
         } => ServerResult::Tools(store.list_run_tools(run_id, after, limit)?),
+        ClientAction::GetToolSummaries {
+            session_id,
+            call_ids,
+        } => {
+            let (summaries, more) = store.tool_summaries(session_id, &call_ids)?;
+            ServerResult::ToolSummaries { summaries, more }
+        }
         ClientAction::ListSessions { limit } => ServerResult::Sessions(store.list_sessions(limit)?),
         ClientAction::ListSessionPage { before, limit } => {
             ServerResult::Sessions(store.list_sessions_page(before, limit)?)
@@ -1285,6 +1470,7 @@ fn dispatch(
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }
         | ClientAction::ReadBlob { .. }
+        | ClientAction::GetToolPatch { .. }
         | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {
             return Err(quip_store::StoreError::Invalid(

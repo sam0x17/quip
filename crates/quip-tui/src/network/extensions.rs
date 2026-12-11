@@ -118,6 +118,7 @@ impl Worker {
                 let updates = self.updates.clone();
                 self.extensions.running = Some((session_id, command.clone()));
                 self.extensions.runs.spawn(async move {
+                    let refused = Refused::Extension(request.clone());
                     let result = match self::request(
                         &paths,
                         session_id,
@@ -128,6 +129,18 @@ impl Worker {
                     {
                         Ok(ServerResult::ExtensionCommand(outcome)) => Ok(*outcome),
                         Ok(_) => Err("unexpected extension command response".to_owned()),
+                        Err(TuiError::Runtime(RuntimeError::Remote(error))) => {
+                            match super::directory::refused_question(&error, private, refused) {
+                                Some(question) => {
+                                    let _ = updates
+                                        .send(Update::DirectoryMissing(Box::new(question)))
+                                        .await;
+                                    return;
+                                }
+                                None => Err(super::environment::unavailable(&error)
+                                    .unwrap_or_else(|| error.to_string())),
+                            }
+                        }
                         Err(error) => Err(error.to_string()),
                     };
                     let _ = updates
@@ -187,12 +200,13 @@ impl Worker {
     }
 }
 
-async fn request(
+/// A new connection for one of a chat's own requests. An ephemeral chat's
+/// content is reachable only on a connection bound to it.
+pub(super) async fn side_connection(
     paths: &RuntimePaths,
     session_id: SessionId,
     private: bool,
-    action: ClientAction,
-) -> Result<ServerResult, TuiError> {
+) -> Result<Client, TuiError> {
     let mut client = connect(paths).await?;
     if private {
         let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
@@ -201,8 +215,39 @@ async fn request(
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
         }
     }
-    tokio::time::timeout(REPLY_TIMEOUT, client.request(action))
+    Ok(client)
+}
+
+async fn request(
+    paths: &RuntimePaths,
+    session_id: SessionId,
+    private: bool,
+    action: ClientAction,
+) -> Result<ServerResult, TuiError> {
+    own_connection(
+        paths,
+        session_id,
+        private,
+        action,
+        REPLY_TIMEOUT,
+        "the daemon did not answer the extension command",
+    )
+    .await
+}
+
+/// Sends `action` for `session_id` on a new connection, bound to the chat
+/// when it is private, and waits up to `limit` for the reply.
+pub(super) async fn own_connection(
+    paths: &RuntimePaths,
+    session_id: SessionId,
+    private: bool,
+    action: ClientAction,
+    limit: Duration,
+    late: &'static str,
+) -> Result<ServerResult, TuiError> {
+    let mut client = side_connection(paths, session_id, private).await?;
+    tokio::time::timeout(limit, client.request(action))
         .await
-        .map_err(|_| TuiError::Message("the daemon did not answer the extension command".into()))?
+        .map_err(|_| TuiError::Message(late.into()))?
         .map_err(Into::into)
 }

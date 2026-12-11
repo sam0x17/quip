@@ -488,6 +488,7 @@ fn resolve_codex(
         home: &home,
         cwd,
         platform: Platform::current(),
+        profile: None,
     });
     if let Err(error) = view.check_profiles(None) {
         return Err(refused(view.legacy_profile_text(
@@ -940,6 +941,7 @@ mod tests {
             home: &home,
             cwd: Path::new("/work"),
             platform: Platform::Linux,
+            profile: None,
         });
         (root, view)
     }

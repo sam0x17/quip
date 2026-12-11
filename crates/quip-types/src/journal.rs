@@ -18,6 +18,73 @@ pub struct Session {
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
     pub archived: bool,
+    /// Written by the first environment refresh or directory override. A
+    /// chat without one is at revision 1 with a source derived from its
+    /// parent; see [`Session::environment_source`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SessionBinding>,
+}
+
+impl Session {
+    /// 1 until the chat's environment is first refreshed.
+    pub fn environment_revision(&self) -> u64 {
+        self.binding
+            .as_ref()
+            .map_or(1, |binding| binding.environment_revision)
+    }
+
+    /// The stored source, or the one implied by how the chat was created: an
+    /// agent child inherits its parent's snapshot, any other chat captured its own.
+    pub fn environment_source(&self) -> EnvironmentSource {
+        match (&self.binding, self.parent_id) {
+            (Some(binding), _) => binding.environment_source.clone(),
+            (None, Some(from)) => EnvironmentSource::Inherited { from },
+            (None, None) => EnvironmentSource::Created,
+        }
+    }
+
+    /// Where execution runs: the override chosen when the stored directory
+    /// was missing, else the stored `cwd`. The stored `cwd` stays the chat's
+    /// identity for listings, `continue` matching and exports.
+    pub fn effective_cwd(&self) -> &str {
+        self.binding
+            .as_ref()
+            .and_then(|binding| binding.cwd_override.as_deref())
+            .unwrap_or(&self.cwd)
+    }
+}
+
+/// The revision, time and source of a chat's environment snapshot, and the
+/// directory that execution uses in place of a missing stored one. Holds no
+/// environment names or values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBinding {
+    /// 1 at capture; each refresh that rebinds this chat, its own or an
+    /// ancestor's, adds 1.
+    pub environment_revision: u64,
+    pub environment_bound_at: TimestampMs,
+    pub environment_source: EnvironmentSource,
+    /// The "Continue in" choice: execution runs here while `cwd` stays the
+    /// stored identity, so the next attach asks again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_override: Option<String>,
+}
+
+/// How a chat's current environment snapshot was bound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EnvironmentSource {
+    /// Captured from the client that created the chat.
+    Created,
+    /// The first binding of an imported chat that had none.
+    Imported,
+    /// Replaced by an explicit refresh of this chat.
+    Refreshed,
+    /// Rebound by a refresh of an ancestor whose snapshot this chat shared.
+    Inherited { from: SessionId },
+    /// A source written by a newer build.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +375,8 @@ impl InputAttachment {
                 source: self.source.clone(),
                 preview: self.label.clone(),
                 kind: TextBlobKind::Text,
+                seal: None,
+                item: None,
             }
         } else {
             ContentBlock::Image {
@@ -356,6 +425,17 @@ pub enum Event {
         environment: EnvironmentId,
         cwd: String,
         metadata_revision: Revision,
+        /// Absent when an imported chat is bound offline, as before bindings
+        /// had revisions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<SessionBinding>,
+    },
+    /// The stored directory or its override changed without a new snapshot.
+    SessionDirectoryChanged {
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd_override: Option<String>,
+        metadata_revision: Revision,
     },
     BranchCreated(Branch),
     BranchSelected {
@@ -366,7 +446,9 @@ pub enum Event {
         node: ConversationNode,
         context_revision: Revision,
     },
-    PiImportPublished {
+    // Journals keep the event's first name.
+    #[serde(rename = "pi_import_published")]
+    LegacyImportPublished {
         revision: Revision,
         source_sha256: String,
         format_version: u32,
@@ -406,4 +488,83 @@ pub enum Event {
     MailConsumed {
         through: MailSequence,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(parent_id: Option<SessionId>) -> Session {
+        let id = SessionId::new();
+        Session {
+            id,
+            root_id: parent_id.unwrap_or(id),
+            parent_id,
+            copied_from: None,
+            cwd: "/project".into(),
+            name: String::new(),
+            environment: Some(EnvironmentId::new()),
+            active_branch: BranchId::new(),
+            metadata_revision: 0,
+            created_at: 1,
+            updated_at: 1,
+            archived: false,
+            binding: None,
+        }
+    }
+
+    #[test]
+    fn records_without_a_binding_keep_their_shape_and_derive_one() {
+        let root = chat(None);
+        let value = serde_json::to_value(&root).unwrap();
+        assert!(value.get("binding").is_none());
+        assert_eq!(serde_json::from_value::<Session>(value).unwrap(), root);
+        assert_eq!(root.environment_revision(), 1);
+        assert_eq!(root.environment_source(), EnvironmentSource::Created);
+        assert_eq!(root.effective_cwd(), "/project");
+        let child = chat(Some(root.id));
+        assert_eq!(
+            child.environment_source(),
+            EnvironmentSource::Inherited { from: root.id }
+        );
+    }
+
+    #[test]
+    fn a_stored_binding_wins_and_an_override_moves_execution_only() {
+        let mut child = chat(Some(SessionId::new()));
+        child.binding = Some(SessionBinding {
+            environment_revision: 4,
+            environment_bound_at: 9,
+            environment_source: EnvironmentSource::Refreshed,
+            cwd_override: Some("/elsewhere".into()),
+        });
+        assert_eq!(child.environment_revision(), 4);
+        assert_eq!(child.environment_source(), EnvironmentSource::Refreshed);
+        assert_eq!(child.effective_cwd(), "/elsewhere");
+        assert_eq!(child.cwd, "/project");
+        let value = serde_json::to_value(&child).unwrap();
+        assert_eq!(
+            value["binding"],
+            serde_json::json!({
+                "environment_revision": 4,
+                "environment_bound_at": 9,
+                "environment_source": {"kind": "refreshed"},
+                "cwd_override": "/elsewhere",
+            })
+        );
+        assert_eq!(serde_json::from_value::<Session>(value).unwrap(), child);
+    }
+
+    #[test]
+    fn a_source_from_a_newer_build_reads_as_unknown() {
+        let source: EnvironmentSource =
+            serde_json::from_value(serde_json::json!({"kind": "rebound", "from": "x"})).unwrap();
+        assert_eq!(source, EnvironmentSource::Unknown);
+        let from = SessionId::new();
+        let inherited = EnvironmentSource::Inherited { from };
+        assert_eq!(
+            serde_json::to_value(&inherited).unwrap(),
+            serde_json::json!({"kind": "inherited", "from": from})
+        );
+    }
 }

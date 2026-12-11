@@ -16,19 +16,19 @@ impl Drop for Worker {
     }
 }
 
-struct Fixture {
-    supervisor: Supervisor,
-    journal: JournalHandle,
+pub(super) struct Fixture {
+    pub(super) supervisor: Supervisor,
+    pub(super) journal: JournalHandle,
     drop_job_after: Arc<AtomicUsize>,
     completed_jobs: Arc<AtomicUsize>,
     _worker: Worker,
     // Even a regression that accidentally starts an executor cannot contact a model.
     _model_admission: OwnedSemaphorePermit,
-    directory: tempfile::TempDir,
+    pub(super) directory: tempfile::TempDir,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::with(|_, _| {}).await
     }
 
@@ -99,7 +99,7 @@ impl Fixture {
         }
     }
 
-    async fn command(&self, command: Command) -> CommandResult {
+    pub(super) async fn command(&self, command: Command) -> CommandResult {
         self.journal
             .execute_with_disposition(CommandRequest::new(command))
             .await
@@ -1331,7 +1331,7 @@ async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<String>();
@@ -1356,7 +1356,7 @@ async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
                 text,
                 format!(
                     "Not read: {} is not a message you sent or received. Nothing was read.",
-                    &stranger.to_string()[..8]
+                    &stranger.to_string()[28..]
                 )
             ),
             other => panic!("expected a refusal, got {other:?}"),

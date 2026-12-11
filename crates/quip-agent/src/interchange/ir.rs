@@ -219,7 +219,7 @@ impl Conversation {
                     Role::Assistant => {
                         for block in &message.content {
                             match block {
-                                ContentBlock::Thinking { text }
+                                ContentBlock::Thinking { text, .. }
                                 | ContentBlock::TextBlob {
                                     preview: text,
                                     kind: TextBlobKind::Thinking,
@@ -229,6 +229,7 @@ impl Conversation {
                                     call_id,
                                     name,
                                     arguments,
+                                    ..
                                 } => turn.items.push(Item::Tool {
                                     call: ToolCallIr {
                                         id: call_id.clone(),
@@ -280,7 +281,7 @@ impl Conversation {
                 NodePayload::BranchSummary { summary, .. } => turn.items.push(Item::Note {
                     text: summary.clone(),
                 }),
-                // An answer run's framing and a format 2 envelope are
+                // An answer run's framing and a mail envelope are
                 // Quip's own wording around the messages, not part of them.
                 NodePayload::AgentMail { items, .. } => {
                     for item in items {
@@ -374,7 +375,7 @@ pub fn full_size(content: &[ContentBlock]) -> (u64, bool) {
     let mut truncated = false;
     for block in content {
         let length = match block {
-            ContentBlock::Text { text } => text.len() as u64,
+            ContentBlock::Text { text, .. } => text.len() as u64,
             ContentBlock::TextBlob {
                 source, preview, ..
             } => {
@@ -400,7 +401,7 @@ fn output_text(content: &[ContentBlock]) -> (String, u64, bool, Vec<usize>) {
     let mut cuts = Vec::new();
     for block in content {
         let (part, length, cut) = match block {
-            ContentBlock::Text { text: body } => (body, body.len() as u64, false),
+            ContentBlock::Text { text: body, .. } => (body, body.len() as u64, false),
             ContentBlock::TextBlob {
                 source, preview, ..
             } => (
@@ -430,7 +431,7 @@ pub fn text_of(content: &[ContentBlock]) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for block in content {
         match block {
-            ContentBlock::Text { text } => parts.push(text),
+            ContentBlock::Text { text, .. } => parts.push(text),
             ContentBlock::TextBlob { preview, .. } => parts.push(preview),
             ContentBlock::Resource { description, .. } => parts.push(description),
             _ => {}
@@ -471,6 +472,8 @@ mod tests {
                     source: blob(34_000),
                     preview: "Private reasoning".into(),
                     kind: TextBlobKind::Thinking,
+                    seal: None,
+                    item: None,
                 },
                 ContentBlock::text("The reply."),
             ],
@@ -486,6 +489,8 @@ mod tests {
                     source: blob(30_004),
                     preview: "head of the paste".into(),
                     kind: TextBlobKind::Text,
+                    seal: None,
+                    item: None,
                 },
             ],
             tool_call_id: None,

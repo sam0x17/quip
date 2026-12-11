@@ -31,6 +31,8 @@ pub enum ProviderSource {
     /// `managed_config.toml`, which overrides every other layer and Codex's
     /// command-line overrides, so it pins the provider too.
     ManagedConfig,
+    /// The profile Quip's `[providers.codex] profile` selects.
+    ProfileConfig,
     UserConfig,
     SystemConfig,
     /// Codex's default, `openai`.
@@ -68,6 +70,7 @@ pub fn effective_provider(view: &CodexConfigView) -> ProviderChoice {
     {
         let source = match layer.kind {
             LayerKind::Managed => ProviderSource::ManagedConfig,
+            LayerKind::Profile => ProviderSource::ProfileConfig,
             LayerKind::User => ProviderSource::UserConfig,
             LayerKind::System | LayerKind::Project => ProviderSource::SystemConfig,
         };
@@ -164,7 +167,7 @@ fn choice(
 }
 
 /// Provider ids are labels, but they come from files: print only plain ids.
-fn printable(id: &str) -> &str {
+pub fn printable(id: &str) -> &str {
     let plain = (1..=128).contains(&id.len())
         && id
             .bytes()

@@ -4,11 +4,12 @@
 mod chat_import;
 mod cutover;
 mod format;
+mod legacy;
 mod lifecycle;
 mod linger;
 mod manager;
 mod ownership;
-mod qwen_pi;
+mod registration;
 mod runner;
 mod setup;
 #[cfg(test)]
@@ -24,8 +25,13 @@ pub use runner::{
 };
 
 use crate::RuntimePaths;
+#[cfg(test)]
+pub(crate) use format::fixture as registration_fixture;
+pub(crate) use manager::remove_stale_registration;
 use ownership::{Layout, Manifest, Registration, RegistrationFile};
+pub(crate) use ownership::{manifest_binding, registration_name, service_id, unit_directory};
 use quip_types::*;
+pub(crate) use registration::{directory_binding, registered_service};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -73,6 +79,17 @@ pub enum ServicePlatform {
     Systemd,
 }
 
+impl ServicePlatform {
+    /// launchd on macOS, the systemd user manager elsewhere.
+    pub(crate) fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Launchd
+        } else {
+            Self::Systemd
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ServiceSpec {
     pub platform: ServicePlatform,
@@ -88,12 +105,8 @@ impl ServiceSpec {
         executable: PathBuf,
         home: PathBuf,
     ) -> ServiceResult<Self> {
-        #[cfg(target_os = "macos")]
-        let platform = ServicePlatform::Launchd;
-        #[cfg(not(target_os = "macos"))]
-        let platform = ServicePlatform::Systemd;
         Ok(Self {
-            platform,
+            platform: ServicePlatform::current(),
             executable: ownership::executable(&executable)?,
             home,
             paths,
@@ -327,14 +340,14 @@ impl ServiceManager {
         if status.pending.is_none() && ownership::read_update(&layout)?.is_some() {
             status.pending = Some("updating".into());
         }
-        if status.pending.is_none() && ownership::read_setup(&layout)?.is_some() {
+        if status.pending.is_none() && ownership::setup_pending(&layout)? {
             status.pending = Some("setting_up".into());
         }
         if status.pending.is_none() && ownership::read_chat_import(&layout)?.is_some() {
             status.pending = Some("importing_chats".into());
         }
         if status.pending.is_none() && cutover::is_rolling_back(&layout)? {
-            status.pending = Some("rolling_back_qwen_pi".into());
+            status.pending = Some("rolling_back_previous_setup".into());
         }
         Ok(status)
     }

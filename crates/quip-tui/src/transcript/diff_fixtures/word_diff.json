@@ -1,0 +1,6412 @@
+[
+ {
+  "old": "foo bar baz",
+  "new": "foo qux baz",
+  "changes": [
+   {
+    "value": "foo ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "bar",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "qux",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": " baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "foo bar baz",
+  "new": "foo baz",
+  "changes": [
+   {
+    "value": "foo ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "bar ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "foo baz",
+  "new": "foo bar baz",
+  "changes": [
+   {
+    "value": "foo ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "bar ",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "foo\nbar baz",
+  "new": "foo baz",
+  "changes": [
+   {
+    "value": "foo",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "\nbar",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "foo   bar baz",
+  "new": "foo  baz",
+  "changes": [
+   {
+    "value": "foo  ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": " bar ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  let x = 1;",
+  "new": "  let y = 2;",
+  "changes": [
+   {
+    "value": "  let ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "x",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "y",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": " = ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "1",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "2",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": ";",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "return a+b;",
+  "new": "return a + b;",
+  "changes": [
+   {
+    "value": "return a + b;",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "",
+  "new": "added",
+  "changes": [
+   {
+    "value": "added",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "removed",
+  "new": "",
+  "changes": [
+   {
+    "value": "removed",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "same",
+  "new": "same",
+  "changes": [
+   {
+    "value": "same",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   ",
+  "new": "  ",
+  "changes": [
+   {
+    "value": "  ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "a b c d e",
+  "new": "e d c b a",
+  "changes": [
+   {
+    "value": "a b c d ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "e ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "d c b a",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "fn main() {",
+  "new": "pub fn main() -> Result<()> {",
+  "changes": [
+   {
+    "value": "pub ",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "fn main() ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "-> Result<()> ",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "{",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "naïve café",
+  "new": "naive cafe",
+  "changes": [
+   {
+    "value": "naïve café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "naive cafe",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界 hello",
+  "new": "世界  hello world",
+  "changes": [
+   {
+    "value": "世界  hello ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "world",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "x　y",
+  "new": "x y",
+  "changes": [
+   {
+    "value": "x y",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "tab\there",
+  "new": "tab here",
+  "changes": [
+   {
+    "value": "tab here",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "trailing ",
+  "new": "trailing",
+  "changes": [
+   {
+    "value": "trailing",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " leading",
+  "new": "leading",
+  "changes": [
+   {
+    "value": "leading",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "a.b.c",
+  "new": "a.c.b",
+  "changes": [
+   {
+    "value": "a.",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "b.",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "c",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ".b",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\t=)let🙂x1self",
+  "new": "",
+  "changes": [
+   {
+    "value": "\t=)let🙂x1self",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "} self'世界foo'bar\t+->0 ",
+  "new": "\t+->0 ",
+  "changes": [
+   {
+    "value": "} self'世界foo'bar",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t+->0 ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\"",
+  "new": "🙂->->bar+{—",
+  "changes": [
+   {
+    "value": "\"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "🙂->->bar+{—",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "café42  naïvereturn­barcafé0   ",
+  "new": "café42  naïvereturn­barcafé0",
+  "changes": [
+   {
+    "value": "café42  naïvereturn­barcafé0",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "x1fn'=世界;—42 {café",
+  "new": " {café",
+  "changes": [
+   {
+    "value": "x1fn'=世界;—42",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " {café",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   )  bar\t--_tmp}}\t\"",
+  "new": "  \t--_tmp}}\t\"",
+  "changes": [
+   {
+    "value": "   )  bar\t",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  \t--_tmp}}\t\"",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ";,-　foo",
+  "new": "　foo",
+  "changes": [
+   {
+    "value": ";,-",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　foo",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'—café\"foo",
+  "new": "  bar  (   fn.  }\"x1bar",
+  "changes": [
+   {
+    "value": "'—café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  bar  (   fn.  }",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "\"",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "foo",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "x1bar",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  ­; x1",
+  "new": "­;x1",
+  "changes": [
+   {
+    "value": "­;x1",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "fn\"42bar42\"Ωmegacaféfoo\t'",
+  "new": "\t'",
+  "changes": [
+   {
+    "value": "fn\"42bar42\"Ωmegacaféfoo",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t'",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ";",
+  "new": "",
+  "changes": [
+   {
+    "value": ";",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "baz(-\"+ .",
+  "new": " ",
+  "changes": [
+   {
+    "value": "baz(-\"+ .",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "     ,{  (世界",
+  "new": ".Ωmegafoo+->return=x1{' ",
+  "changes": [
+   {
+    "value": "     ,",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ".Ωmegafoo+->return=x1",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "{",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "  (世界",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "' ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "foo　_tmplet.",
+  "new": "café} 0->( =->\t(",
+  "changes": [
+   {
+    "value": "foo　_tmplet.",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "café} 0->( =->\t(",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "—　->",
+  "new": "­🙂returnfn{",
+  "changes": [
+   {
+    "value": "—　->",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "­🙂returnfn{",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  })",
+  "new": "+",
+  "changes": [
+   {
+    "value": "  })",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "+",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "café(0 42)self_tmp  .世界",
+  "new": "   ",
+  "changes": [
+   {
+    "value": "café(0 42)self_tmp  .世界",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界naïve}\t­selfreturnfn}🙂= café",
+  "new": ";'42 ;",
+  "changes": [
+   {
+    "value": "世界naïve}\t­selfreturnfn}🙂= café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ";'42 ;",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " ;returnbaz}　naïve",
+  "new": "naïve",
+  "changes": [
+   {
+    "value": " ;returnbaz}　",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "naïve",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界",
+  "new": "Ωmega{bar,— =(_tmp",
+  "changes": [
+   {
+    "value": "世界",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "Ωmega{bar,— =(_tmp",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "-self_tmp).",
+  "new": "",
+  "changes": [
+   {
+    "value": "-self_tmp).",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "  0  café",
+  "new": "'return=selfΩmega     ->}",
+  "changes": [
+   {
+    "value": "  0  café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "'return=selfΩmega     ->}",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ")",
+  "new": "",
+  "changes": [
+   {
+    "value": ")",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "barnaïve +—bar+fnlet=42",
+  "new": " +—bar+fnlet=42",
+  "changes": [
+   {
+    "value": "barnaïve",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " +—bar+fnlet=42",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "return\"🙂",
+  "new": "",
+  "changes": [
+   {
+    "value": "return\"🙂",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "'\t(letx1;barx1)",
+  "new": "{\" 　bar,  café->—+   ",
+  "changes": [
+   {
+    "value": "'\t(letx1;barx1)",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "{\" 　bar,  café->—+   ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'\"      \"42=42世界🙂bar+  ",
+  "new": "-bar　{{",
+  "changes": [
+   {
+    "value": "'\"      \"42=42世界🙂",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "-",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "bar",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "+  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　{{",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "　-(🙂x1 foo",
+  "new": "　-(🙂x1 ",
+  "changes": [
+   {
+    "value": "　-(🙂x1 ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "foo",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "selfreturn;—世界",
+  "new": "",
+  "changes": [
+   {
+    "value": "selfreturn;—世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " selfx1世界-   café+caféreturn",
+  "new": " selfx1世界-café+caféreturn",
+  "changes": [
+   {
+    "value": " selfx1世界-café+caféreturn",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'let 　Ωmegabar_tmpbaz🙂\t'",
+  "new": "'let 　\t'",
+  "changes": [
+   {
+    "value": "'let 　",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "Ωmegabar_tmpbaz🙂",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t'",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "caféΩmegabaz\"　—.foo+)x1",
+  "new": "　",
+  "changes": [
+   {
+    "value": "caféΩmegabaz\"　—.foo+)x1",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "fnx1baz'=",
+  "new": "",
+  "changes": [
+   {
+    "value": "fnx1baz'=",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "🙂Ωmegafn",
+  "new": "self­—selfself-\"世界naïve世界+42let",
+  "changes": [
+   {
+    "value": "🙂Ωmegafn",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "self­—selfself-\"世界naïve世界+42let",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "(.'return(",
+  "new": "",
+  "changes": [
+   {
+    "value": "(.'return(",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "baz\tfoo🙂.foo_tmp",
+  "new": "\tfoo🙂.foo_tmp",
+  "changes": [
+   {
+    "value": "baz",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\tfoo🙂.foo_tmp",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "     café)",
+  "new": "",
+  "changes": [
+   {
+    "value": "     café)",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " ",
+  "new": "",
+  "changes": [
+   {
+    "value": " ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "let; foo　{Ωmega foo—bar",
+  "new": " bazΩmega",
+  "changes": [
+   {
+    "value": "let; foo　{",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " baz",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "Ωmega",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": " foo—bar",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "+selffn->,",
+  "new": "->. ->x1\"'x1}",
+  "changes": [
+   {
+    "value": "+selffn",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "->",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ",",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ". ->x1\"'x1}",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "=)bar­ ",
+  "new": "",
+  "changes": [
+   {
+    "value": "=)bar­ ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "—,—\";baz)",
+  "new": "",
+  "changes": [
+   {
+    "value": "—,—\";baz)",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " ",
+  "new": "",
+  "changes": [
+   {
+    "value": " ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "bazbar'世界Ωmegabar   ",
+  "new": ")",
+  "changes": [
+   {
+    "value": "bazbar'世界Ωmegabar   ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ")",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\tfnbarΩmega世界",
+  "new": "",
+  "changes": [
+   {
+    "value": "\tfnbarΩmega世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ";\t-'世界cafénaïve)selfΩmega{",
+  "new": "caféletbaz",
+  "changes": [
+   {
+    "value": ";\t-'世界cafénaïve)selfΩmega{",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "caféletbaz",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'. +. (fn   　",
+  "new": "'.     　",
+  "changes": [
+   {
+    "value": "'.     　",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": " +. (fn   　",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "},Ωmega",
+  "new": "",
+  "changes": [
+   {
+    "value": "},Ωmega",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "42",
+  "new": "0return fn='}bazself",
+  "changes": [
+   {
+    "value": "42",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "0return fn='}bazself",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",",
+  "new": "",
+  "changes": [
+   {
+    "value": ",",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "café-­x1\"",
+  "new": "",
+  "changes": [
+   {
+    "value": "café-­x1\"",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "­let 'self",
+  "new": " 'self",
+  "changes": [
+   {
+    "value": "­let",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " 'self",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界42café0;_tmpreturnfn0　Ωmega",
+  "new": "Ωmega",
+  "changes": [
+   {
+    "value": "世界42café0;_tmpreturnfn0　",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "Ωmega",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "fn🙂bazfn🙂let{_tmp  42baz",
+  "new": "  42baz",
+  "changes": [
+   {
+    "value": "fn🙂bazfn🙂let{_tmp",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  42baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   ",
+  "new": "",
+  "changes": [
+   {
+    "value": "   ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "   foobaz",
+  "new": "foobaz",
+  "changes": [
+   {
+    "value": "foobaz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "    let{let",
+  "new": "    ",
+  "changes": [
+   {
+    "value": "    let{let",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "    ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "; baz}=",
+  "new": "+ self  🙂",
+  "changes": [
+   {
+    "value": "; baz}=",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "+ self  🙂",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->   returnself　42\t",
+  "new": "->returnself　42\t",
+  "changes": [
+   {
+    "value": "->returnself　42\t",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "0;世界　'    barbarnaïvenaïve",
+  "new": "0;世界　barbarnaïvenaïve",
+  "changes": [
+   {
+    "value": "0;世界　",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "'    ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "barbarnaïvenaïve",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "­  🙂_tmp",
+  "new": "  🙂_tmp",
+  "changes": [
+   {
+    "value": "­",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  🙂_tmp",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "_tmp0caféself0 ->\",世界42caféΩmega",
+  "new": " ",
+  "changes": [
+   {
+    "value": "_tmp0caféself0 ->\",世界42caféΩmega",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'_tmpselfreturn+🙂;　  0　+.",
+  "new": "　  0+.",
+  "changes": [
+   {
+    "value": "'_tmpselfreturn+🙂;",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　  0+.",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " 0x1🙂letfn   \t     ",
+  "new": " ",
+  "changes": [
+   {
+    "value": " 0x1🙂letfn   \t     ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\t\". bar",
+  "new": "\t42-\t_tmp, x1'",
+  "changes": [
+   {
+    "value": "\t\". bar",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t42-\t_tmp, x1'",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界",
+  "new": "",
+  "changes": [
+   {
+    "value": "世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "  self(}_tmp",
+  "new": "  ",
+  "changes": [
+   {
+    "value": "  self(}_tmp",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  letreturnself+",
+  "new": "letreturnself+",
+  "changes": [
+   {
+    "value": "letreturnself+",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " 0baz.=fnreturn",
+  "new": "\t",
+  "changes": [
+   {
+    "value": " 0baz.=fnreturn",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ")",
+  "new": "",
+  "changes": [
+   {
+    "value": ")",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "—",
+  "new": "",
+  "changes": [
+   {
+    "value": "—",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "-return　",
+  "new": "-return　",
+  "changes": [
+   {
+    "value": "-return　",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "—世界;selfcafé)baz",
+  "new": "世界",
+  "changes": [
+   {
+    "value": "—",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "世界",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ";selfcafé)baz",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "'} fn -returnbar->}­+foo",
+  "new": "'} -returnbar->}­+foo",
+  "changes": [
+   {
+    "value": "'} ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "fn ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "-returnbar->}­+foo",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "🙂    ",
+  "new": "}= ",
+  "changes": [
+   {
+    "value": "🙂    ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "}= ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\t-Ωmegafn-",
+  "new": "",
+  "changes": [
+   {
+    "value": "\t-Ωmegafn-",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "-42={bazbar.",
+  "new": "",
+  "changes": [
+   {
+    "value": "-42={bazbar.",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "x1Ωmega0  '42   0,\t-foo",
+  "new": "'42   0,\t",
+  "changes": [
+   {
+    "value": "x1Ωmega0  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "'42   0,\t",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "-foo",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "—café 0'",
+  "new": " 0'",
+  "changes": [
+   {
+    "value": "—café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " 0'",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ".{—🙂baz {  =",
+  "new": ".{—🙂baz {  ",
+  "changes": [
+   {
+    "value": ".{—🙂baz {  ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "=",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "letnaïve   ;;Ωmega0'\"",
+  "new": "   ;;Ωmega0'\"",
+  "changes": [
+   {
+    "value": "letnaïve",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ;;Ωmega0'\"",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "(baz0return.{);­self,",
+  "new": "",
+  "changes": [
+   {
+    "value": "(baz0return.{);­self,",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ") ,   ==bazfoo_tmp",
+  "new": "    ==bazfoo_tmp",
+  "changes": [
+   {
+    "value": ") ,",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "    ==bazfoo_tmp",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'let.",
+  "new": "",
+  "changes": [
+   {
+    "value": "'let.",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "selfselfletbar}",
+  "new": "",
+  "changes": [
+   {
+    "value": "selfselfletbar}",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "'🙂,\t\t0\t",
+  "new": "\t\t\t",
+  "changes": [
+   {
+    "value": "'🙂,\t\t0\t",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t\t\t",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "_tmp baz ,",
+  "new": "(­café",
+  "changes": [
+   {
+    "value": "_tmp baz ,",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "(­café",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "Ωmegafn🙂\t)",
+  "new": "",
+  "changes": [
+   {
+    "value": "Ωmegafn🙂\t)",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "caféself0baz->",
+  "new": "fn=­; ;　\" let(café ",
+  "changes": [
+   {
+    "value": "caféself0baz->",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "fn=­; ;　\" let(café ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",世界_tmp_tmp ",
+  "new": ",世界_tmp_tmp ",
+  "changes": [
+   {
+    "value": ",世界_tmp_tmp ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "ΩmegaΩmega  }42fn42 self'   selffn",
+  "new": "  }42fn42 self'   selffn",
+  "changes": [
+   {
+    "value": "ΩmegaΩmega",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  }42fn42 self'   selffn",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "café   \"->+let42",
+  "new": "   \"->+let42",
+  "changes": [
+   {
+    "value": "café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   \"->+let42",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "　self42—=",
+  "new": "　self42—=",
+  "changes": [
+   {
+    "value": "　self42—=",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界café­\t _tmp 　42=naïve",
+  "new": "\t _tmp 　42=naïve",
+  "changes": [
+   {
+    "value": "世界café­",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t _tmp 　42=naïve",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\")Ωmega_tmp{ barreturnreturn,-",
+  "new": " barreturnreturn,-",
+  "changes": [
+   {
+    "value": "\")Ωmega_tmp{",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " barreturnreturn,-",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",Ωmega世界=+->  \t",
+  "new": "",
+  "changes": [
+   {
+    "value": ",Ωmega世界=+->  \t",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "' _tmp世界\"Ωmegabazletx1",
+  "new": "_tmp世界\"Ωmegabazletx1",
+  "changes": [
+   {
+    "value": "' ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "_tmp世界\"Ωmegabazletx1",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->self\t -x1=->=",
+  "new": "\t -x1=->=",
+  "changes": [
+   {
+    "value": "\t -",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ">self\t -",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "x1=->=",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   \t)",
+  "new": "   \t)",
+  "changes": [
+   {
+    "value": "   \t)",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "    x1+return.   Ωmega_tmp",
+  "new": "   ",
+  "changes": [
+   {
+    "value": "    x1+return.   Ωmega_tmp",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "—",
+  "new": "",
+  "changes": [
+   {
+    "value": "—",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "letreturn=",
+  "new": "",
+  "changes": [
+   {
+    "value": "letreturn=",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ",\"barΩmegaself",
+  "new": "",
+  "changes": [
+   {
+    "value": ",\"barΩmegaself",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "🙂­+ 0",
+  "new": "return,café café",
+  "changes": [
+   {
+    "value": "🙂­+ 0",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "return,café café",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\"",
+  "new": "self;=_tmpreturn",
+  "changes": [
+   {
+    "value": "\"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "self;=_tmpreturn",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   ",
+  "new": "",
+  "changes": [
+   {
+    "value": "   ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "   🙂)bar\t=",
+  "new": "🙂)bar\t=",
+  "changes": [
+   {
+    "value": "🙂)bar\t=",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "naïve",
+  "new": "",
+  "changes": [
+   {
+    "value": "naïve",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "foo",
+  "new": "",
+  "changes": [
+   {
+    "value": "foo",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "-naïvenaïveΩmega+—(Ωmega{",
+  "new": "",
+  "changes": [
+   {
+    "value": "-naïvenaïveΩmega+—(Ωmega{",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "bar",
+  "new": "",
+  "changes": [
+   {
+    "value": "bar",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "bar",
+  "new": "bar bar='=🙂",
+  "changes": [
+   {
+    "value": "bar ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "bar='=🙂",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "=42self,—",
+  "new": "=\"0{ = x1naïve ;世界 ",
+  "changes": [
+   {
+    "value": "=",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "42self,—",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\"0{ = x1naïve ;世界 ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",baz(世界{0　0+",
+  "new": "",
+  "changes": [
+   {
+    "value": ",baz(世界{0　0+",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "baz self=->",
+  "new": "self=->",
+  "changes": [
+   {
+    "value": "baz ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "self=->",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  \"\"",
+  "new": " } fnfoo",
+  "changes": [
+   {
+    "value": "  \"\"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " } fnfoo",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\"(,\"+let}=\"",
+  "new": "",
+  "changes": [
+   {
+    "value": "\"(,\"+let}=\"",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "},_tmp   Ωmegabar returnbarnaïve(self—",
+  "new": "Ωmegabar returnbarnaïve(self—",
+  "changes": [
+   {
+    "value": "},_tmp   ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "Ωmegabar returnbarnaïve(self—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " \t ''   }",
+  "new": "''",
+  "changes": [
+   {
+    "value": "''",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "   }",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "}naïve);fn({naïve->bar ",
+  "new": " ",
+  "changes": [
+   {
+    "value": "}naïve);fn({naïve->bar ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "　fn ->baz{baz ; {--",
+  "new": "fn ->baz{baz ;{--",
+  "changes": [
+   {
+    "value": "fn ->baz{baz ;{--",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "_tmp''+　    =0'selfbar",
+  "new": "　    =0'selfbar",
+  "changes": [
+   {
+    "value": "_tmp''+",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　    =0'selfbar",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "self",
+  "new": "",
+  "changes": [
+   {
+    "value": "self",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "foo🙂世界selfcafébar=\".",
+  "new": "",
+  "changes": [
+   {
+    "value": "foo🙂世界selfcafébar=\".",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "naïve",
+  "new": "",
+  "changes": [
+   {
+    "value": "naïve",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "return­bar00}  baz_tmp ",
+  "new": "  baz_tmp ",
+  "changes": [
+   {
+    "value": "return­bar00}",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  baz_tmp ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",=.  ;",
+  "new": "  ;",
+  "changes": [
+   {
+    "value": ",=.",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  ;",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",naïvefn",
+  "new": "",
+  "changes": [
+   {
+    "value": ",naïvefn",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "  '   foo)­",
+  "new": "   foo)­",
+  "changes": [
+   {
+    "value": "  '",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   foo)­",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "}- 　x1🙂;",
+  "new": ".let ",
+  "changes": [
+   {
+    "value": "}- 　x1🙂;",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ".let ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->self0-0)\t世界=",
+  "new": ")->return",
+  "changes": [
+   {
+    "value": ")",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "->",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "self0-0)\t世界=",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "return",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  returnfn—( _tmp­foo",
+  "new": "  returnfn—( _tmp­foo",
+  "changes": [
+   {
+    "value": "  returnfn—( _tmp­foo",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "bar 　 🙂= 420 Ωmega",
+  "new": " 　 🙂= 420 Ωmega",
+  "changes": [
+   {
+    "value": "bar",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " 　 🙂= 420 Ωmega",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "} = bar.42return-",
+  "new": "}  bar.42return-",
+  "changes": [
+   {
+    "value": "} ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "=",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " bar.42return-",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "Ωmega_tmp+\t0",
+  "new": "\t",
+  "changes": [
+   {
+    "value": "Ωmega_tmp+\t0",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ")barcafé,0_tmp­-x1}(naïveΩmega",
+  "new": "",
+  "changes": [
+   {
+    "value": ")barcafé,0_tmp­-x1}(naïveΩmega",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "self　 =+baz.\"-baz,",
+  "new": "=+baz.\"-baz,",
+  "changes": [
+   {
+    "value": "self　 ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "=+baz.\"-baz,",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " x10",
+  "new": " x10",
+  "changes": [
+   {
+    "value": " x10",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "=return.fn世界",
+  "new": "",
+  "changes": [
+   {
+    "value": "=return.fn世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "}\" let,",
+  "new": "let,",
+  "changes": [
+   {
+    "value": "}\" ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "let,",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "let;\"0return   x1caféfoocafé.let",
+  "new": "   x1caféfoocafé.let",
+  "changes": [
+   {
+    "value": "let;\"0return",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   x1caféfoocafé.let",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "(42foofn世界    ",
+  "new": "(42foofn世界    ",
+  "changes": [
+   {
+    "value": "(42foofn世界    ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   x1 ) ­.—  let+—naïve",
+  "new": "   ­x1 ) ­.—  let+—naïve",
+  "changes": [
+   {
+    "value": "   x1",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ­x1",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": " ) ­.—  let+—naïve",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  　->+   '.",
+  "new": "->+   '.",
+  "changes": [
+   {
+    "value": "->+   '.",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " {   \"letreturn}　foo— 🙂->",
+  "new": "   \"letreturn}　foo— ",
+  "changes": [
+   {
+    "value": " {",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   \"letreturn}　foo— ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "🙂->",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "世界   \t  -🙂-",
+  "new": "   \t  -🙂-",
+  "changes": [
+   {
+    "value": "世界",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   \t  -🙂-",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->{let42Ωmegafn{_tmp=->caféfoolet",
+  "new": "",
+  "changes": [
+   {
+    "value": "->{let42Ωmegafn{_tmp=->caféfoolet",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "bazfoo)-foo🙂->",
+  "new": "",
+  "changes": [
+   {
+    "value": "bazfoo)-foo🙂->",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "self'caféfnself　bar",
+  "new": "(;,42returnself,",
+  "changes": [
+   {
+    "value": "self'caféfnself　bar",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "(;,42returnself,",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "(letfoo",
+  "new": "",
+  "changes": [
+   {
+    "value": "(letfoo",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ".baz{+　",
+  "new": ".baz{+　",
+  "changes": [
+   {
+    "value": ".baz{+　",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "self-'Ωmega;-,",
+  "new": "",
+  "changes": [
+   {
+    "value": "self-'Ωmega;-,",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " Ωmega_tmp —(bar",
+  "new": " Ωmega_tmp—(bar",
+  "changes": [
+   {
+    "value": " Ωmega_tmp—(bar",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",",
+  "new": "",
+  "changes": [
+   {
+    "value": ",",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " 世界  naïvenaïveself　fn42",
+  "new": "🙂 'barbar",
+  "changes": [
+   {
+    "value": " 世界  naïvenaïveself　fn42",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "🙂 'barbar",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "= x1",
+  "new": " x1",
+  "changes": [
+   {
+    "value": "=",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " x1",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " ",
+  "new": "",
+  "changes": [
+   {
+    "value": " ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "baz0fn->café",
+  "new": "",
+  "changes": [
+   {
+    "value": "baz0fn->café",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "—{naïve   , foo",
+  "new": "    ",
+  "changes": [
+   {
+    "value": "—{naïve   , foo",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "    ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "+42 )(",
+  "new": " )(",
+  "changes": [
+   {
+    "value": "+42",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " )(",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "­bar  naïve  ",
+  "new": "naïve",
+  "changes": [
+   {
+    "value": "­bar  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "naïve",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ";self\t",
+  "new": "\t",
+  "changes": [
+   {
+    "value": ";self\t",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "_tmp,selfcafé🙂x1   .}",
+  "new": ")baz;    barx1_tmp­=+x1",
+  "changes": [
+   {
+    "value": "_tmp,selfcafé🙂",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ")baz;    barx1_tmp­=+",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "x1",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "   .}",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "café)bar—0 -",
+  "new": "-",
+  "changes": [
+   {
+    "value": "café)bar—0 ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "-",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ";}\"",
+  "new": "",
+  "changes": [
+   {
+    "value": ";}\"",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "世界bar,return\"\t\"",
+  "new": "　",
+  "changes": [
+   {
+    "value": "世界bar,return\"\t\"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'   世界 Ωmega  =世界_tmp'",
+  "new": " Ωmega  =世界_tmp'",
+  "changes": [
+   {
+    "value": "'   世界",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " Ωmega  =世界_tmp'",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "+🙂café=  }->\tnaïve",
+  "new": ";  \tcafé­",
+  "changes": [
+   {
+    "value": "+🙂café=  }->\tnaïve",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ";  \tcafé­",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\"foo\"　naïve0=",
+  "new": "　naïve0=",
+  "changes": [
+   {
+    "value": "\"foo\"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　naïve0=",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "Ωmega",
+  "new": "",
+  "changes": [
+   {
+    "value": "Ωmega",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ",_tmpfoo",
+  "new": "",
+  "changes": [
+   {
+    "value": ",_tmpfoo",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "  　( 　",
+  "new": "( 　",
+  "changes": [
+   {
+    "value": "( 　",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->baznaïve_tmp42—   ",
+  "new": " ++(cafécafé+_tmpnaïve世界bar",
+  "changes": [
+   {
+    "value": "->baznaïve_tmp42—   ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ++(cafécafé+_tmpnaïve世界bar",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "{;　42foo->_tmp,bar let",
+  "new": "\t->世界",
+  "changes": [
+   {
+    "value": "{;　42foo",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t->",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "_tmp,bar let",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "世界",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "letself—}Ωmegacaféself",
+  "new": "",
+  "changes": [
+   {
+    "value": "letself—}Ωmegacaféself",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "\t",
+  "new": "　'let->   0 ­ ->self",
+  "changes": [
+   {
+    "value": "\t",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　'let->   0 ­ ->self",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   　=._tmp42bar",
+  "new": "=._tmp42bar",
+  "changes": [
+   {
+    "value": "=._tmp42bar",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " ",
+  "new": "",
+  "changes": [
+   {
+    "value": " ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ",=foonaïve=}let{🙂naïve ",
+  "new": "",
+  "changes": [
+   {
+    "value": ",=foonaïve=}let{🙂naïve ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "->foo—",
+  "new": "Ωmega\")foo   café +self",
+  "changes": [
+   {
+    "value": "->",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "Ωmega\")",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "foo",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "—",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   café +self",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界00  x1+=_tmpfoo",
+  "new": "  x1+=_tmpfoo",
+  "changes": [
+   {
+    "value": "世界00",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  x1+=_tmpfoo",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "naïve世界->\t..->fn0café-0baz",
+  "new": "",
+  "changes": [
+   {
+    "value": "naïve世界->\t..->fn0café-0baz",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "bar\t;=''  \tfn",
+  "new": "bar\t;=''  \t",
+  "changes": [
+   {
+    "value": "bar\t;=''  \t",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "fn",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "　   ",
+  "new": "",
+  "changes": [
+   {
+    "value": "　   ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "42fn=foo{ ,' \tlet",
+  "new": "  x1🙂(;",
+  "changes": [
+   {
+    "value": "42fn=foo{ ,' \tlet",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  x1🙂(;",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " }{self.foo=　 {🙂",
+  "new": " ..-+_tmpself_tmp42",
+  "changes": [
+   {
+    "value": " }{self",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " .",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "foo=　 {🙂",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ".-+_tmpself_tmp42",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "0",
+  "new": "",
+  "changes": [
+   {
+    "value": "0",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ".x1naïve=­->42",
+  "new": " =+->self+-'  世界  (",
+  "changes": [
+   {
+    "value": ".x1naïve",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " =",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "­",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "+",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "->",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "42",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "self+-'  世界  (",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "-",
+  "new": "",
+  "changes": [
+   {
+    "value": "-",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "    naïvebar.,,",
+  "new": " 世界baz'{)+x1,\"'fn🙂",
+  "changes": [
+   {
+    "value": "    naïvebar.",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " 世界baz'{)+x1",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": ",",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ",",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\"'fn🙂",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界 let0naïve   ,café;)_tmplet=",
+  "new": "   ,café;)_tmplet=",
+  "changes": [
+   {
+    "value": "世界 let0naïve",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ,café;)_tmplet=",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   +   ) ",
+  "new": "+    ",
+  "changes": [
+   {
+    "value": "+    ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ") ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "return-　})—let42x1baz)",
+  "new": "　",
+  "changes": [
+   {
+    "value": "return-　})—let42x1baz)",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  {{",
+  "new": "let ->. ->{naïvefnnaïve0x1🙂",
+  "changes": [
+   {
+    "value": "let ->. ->",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "{",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "{",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "naïvefnnaïve0x1🙂",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\t;=+café 0  x1",
+  "new": " ",
+  "changes": [
+   {
+    "value": "\t;=+café 0  x1",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "bar;bar}  let\tbaz+let",
+  "new": "self    ,—",
+  "changes": [
+   {
+    "value": "bar;bar}  let\tbaz+let",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "self    ,—",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "42selfnaïvefooΩmegareturnfn世界—",
+  "new": "",
+  "changes": [
+   {
+    "value": "42selfnaïvefooΩmegareturnfn世界—",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ".  　—- ",
+  "new": " \tfnbazfoo\"_tmpself\t",
+  "changes": [
+   {
+    "value": ".  　—- ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " \tfnbazfoo\"_tmpself\t",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "🙂42self'self",
+  "new": "",
+  "changes": [
+   {
+    "value": "🙂42self'self",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " ; baz　return foo_tmp foo",
+  "new": "x1x1+return(._tmp',",
+  "changes": [
+   {
+    "value": " ; baz　",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "x1x1+",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "return",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": " foo_tmp foo",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "(._tmp',",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "}\"42",
+  "new": "",
+  "changes": [
+   {
+    "value": "}\"42",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "let—fnnaïve+'foolet} x1",
+  "new": "世界  世界->naïve->baz",
+  "changes": [
+   {
+    "value": "let—fnnaïve+'foolet} x1",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "世界  世界->naïve->baz",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",){let　  Ωmega =",
+  "new": ",){letΩmega ",
+  "changes": [
+   {
+    "value": ",){letΩmega ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "=",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "naïve=\t­x1}fn",
+  "new": "\t­x1}fn",
+  "changes": [
+   {
+    "value": "naïve=",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t­x1}fn",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "let=baz ,=世界let ",
+  "new": "Ωmegafn+",
+  "changes": [
+   {
+    "value": "let=baz ,=世界let ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "Ωmegafn+",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " 🙂;self🙂",
+  "new": " ",
+  "changes": [
+   {
+    "value": " 🙂;self🙂",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "=     ;",
+  "new": "   ..x1)let_tmp\"+returnlet",
+  "changes": [
+   {
+    "value": "=     ;",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ..x1)let_tmp\"+returnlet",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\tx1\"+—caféfoo+self世界42",
+  "new": "x1\"+—caféfoo+self世界42",
+  "changes": [
+   {
+    "value": "x1\"+—caféfoo+self世界42",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->",
+  "new": "",
+  "changes": [
+   {
+    "value": "->",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "-,self()x1.　  foocafé",
+  "new": "　  foocafé",
+  "changes": [
+   {
+    "value": "-,self()x1.",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　  foocafé",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "42",
+  "new": "",
+  "changes": [
+   {
+    "value": "42",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "(世界 \tselfΩmega\"   ,foo­",
+  "new": "(世界 \t   ,foo­",
+  "changes": [
+   {
+    "value": "(世界 \t",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "selfΩmega\"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ,foo­",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "🙂",
+  "new": "foo=.}  )\t(  ",
+  "changes": [
+   {
+    "value": "🙂",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "foo=.}  )\t(  ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "foo—letx1­",
+  "new": "",
+  "changes": [
+   {
+    "value": "foo—letx1­",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " =Ωmega foo}0 —) ",
+  "new": "=Ωmega foo}0  ",
+  "changes": [
+   {
+    "value": "=Ωmega foo}0  ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "—) ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " ",
+  "new": "",
+  "changes": [
+   {
+    "value": " ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "　",
+  "new": "",
+  "changes": [
+   {
+    "value": "　",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "café   selfreturn_tmp)self",
+  "new": ",",
+  "changes": [
+   {
+    "value": "café   selfreturn_tmp)self",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ",",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ")",
+  "new": "",
+  "changes": [
+   {
+    "value": ")",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " let—café42{🙂",
+  "new": "{café,bar{ }fn {Ωmega",
+  "changes": [
+   {
+    "value": " let—café42",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "{",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "🙂",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "café,bar{ }fn {Ωmega",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "{naïvefoo)'",
+  "new": "",
+  "changes": [
+   {
+    "value": "{naïvefoo)'",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "let..\t   selffnbaz->barbarbar­",
+  "new": "   let{fn;barfnletself",
+  "changes": [
+   {
+    "value": "   let",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "..\t   selffnbaz->barbarbar­",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "{fn;barfnletself",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "cafélet­ {baz ",
+  "new": "cafélet­  ",
+  "changes": [
+   {
+    "value": "cafélet­  ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "{baz ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "0bar ",
+  "new": "",
+  "changes": [
+   {
+    "value": "0bar ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ")  self",
+  "new": "'letΩmegafoo(.self,naïve,　naïve—",
+  "changes": [
+   {
+    "value": ")  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "'letΩmegafoo(.",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "self",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ",naïve,　naïve—",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "let+bazselflet  ",
+  "new": "_tmpcafé'naïve ->­ ­",
+  "changes": [
+   {
+    "value": "let+bazselflet  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "_tmpcafé'naïve ->­ ­",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\"­)­(letΩmega{}",
+  "new": "",
+  "changes": [
+   {
+    "value": "\"­)­(letΩmega{}",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "+selfnaïve,bar->­=.",
+  "new": "",
+  "changes": [
+   {
+    "value": "+selfnaïve,bar->­=.",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "café0.­;'naïve0­ 世界0;",
+  "new": " 世界0;",
+  "changes": [
+   {
+    "value": "café0.­;'naïve0­",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " 世界0;",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ";Ωmega🙂..",
+  "new": "",
+  "changes": [
+   {
+    "value": ";Ωmega🙂..",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "letbarcafé  -—bar世界  　naïveselfbaz",
+  "new": " +naïve ; ->café'   fn\"",
+  "changes": [
+   {
+    "value": "letbarcafé ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " +naïve ;",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": " -",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "—bar世界  　naïveselfbaz",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ">café'   fn\"",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界  ­->42 世界—bar =",
+  "new": "  ­->42 世界—bar =",
+  "changes": [
+   {
+    "value": "世界",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  ­->42 世界—bar =",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "x1x1self0{4242­=　+",
+  "new": " ­世界foofoo{'}—",
+  "changes": [
+   {
+    "value": "x1x1self0",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ­世界foofoo",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "{",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "4242­=　+",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "'}—",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "　x1_tmp",
+  "new": "",
+  "changes": [
+   {
+    "value": "　x1_tmp",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "x1 self;letlet(,世界",
+  "new": " self;letlet(,世界",
+  "changes": [
+   {
+    "value": "x1",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " self;letlet(,世界",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " ",
+  "new": "+\t=+café fn->-_tmpΩmega)\"",
+  "changes": [
+   {
+    "value": " ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "+\t=+café fn->-_tmpΩmega)\"",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "naïve-café4242    \t;",
+  "new": "    \t;",
+  "changes": [
+   {
+    "value": "naïve-café4242",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "    \t;",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\t",
+  "new": "",
+  "changes": [
+   {
+    "value": "\t",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "ΩmegaΩmega0Ωmega—0 ",
+  "new": " ",
+  "changes": [
+   {
+    "value": "ΩmegaΩmega0Ωmega—0 ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "= foo = {—Ωmega",
+  "new": "foo  {—Ωmega",
+  "changes": [
+   {
+    "value": "= ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "foo ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "=",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " {—Ωmega",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\t= 世界  ",
+  "new": ".",
+  "changes": [
+   {
+    "value": "\t= 世界  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ".",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "let.->Ωmegacafé",
+  "new": "",
+  "changes": [
+   {
+    "value": "let.->Ωmegacafé",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "foo­foofoolet",
+  "new": "fnfn _tmp\t",
+  "changes": [
+   {
+    "value": "foo­foofoolet",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "fnfn _tmp\t",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "self",
+  "new": "",
+  "changes": [
+   {
+    "value": "self",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "self\tx1=\tfn—\tbaz",
+  "new": "\tx1=fn—baz",
+  "changes": [
+   {
+    "value": "self",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\tx1=fn—baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "­\"­  baz",
+  "new": "baz",
+  "changes": [
+   {
+    "value": "­\"­  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "return",
+  "new": "",
+  "changes": [
+   {
+    "value": "return",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "­.x1.—'let",
+  "new": "",
+  "changes": [
+   {
+    "value": "­.x1.—'let",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ".->}    ",
+  "new": ".->}    ",
+  "changes": [
+   {
+    "value": ".->}    ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->　{Ωmega世界self=42let",
+  "new": "　{Ωmega世界self=42let",
+  "changes": [
+   {
+    "value": "->",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　{Ωmega世界self=42let",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "bar",
+  "new": "",
+  "changes": [
+   {
+    "value": "bar",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "　­ let- ,baz\t\t';'",
+  "new": "­ let- ,baz\t\t",
+  "changes": [
+   {
+    "value": "­ let- ,baz\t\t",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "';'",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "—",
+  "new": "",
+  "changes": [
+   {
+    "value": "—",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " 世界returnselfΩmega->-­let\"   ",
+  "new": "世界returnselfΩmega->-­let\"   ",
+  "changes": [
+   {
+    "value": "世界returnselfΩmega->-­let\"   ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "returncafé.bar)",
+  "new": "",
+  "changes": [
+   {
+    "value": "returncafé.bar)",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "_tmp世界　",
+  "new": "_tmp世界",
+  "changes": [
+   {
+    "value": "_tmp世界",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "(bar{(+世界->",
+  "new": "",
+  "changes": [
+   {
+    "value": "(bar{(+世界->",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "(café­🙂Ωmega-bar foo\tbar",
+  "new": "naïve",
+  "changes": [
+   {
+    "value": "(café­🙂Ωmega-bar foo\tbar",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "naïve",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ";=­",
+  "new": "",
+  "changes": [
+   {
+    "value": ";=­",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " )  {x1café    　let=bar}",
+  "new": "\"",
+  "changes": [
+   {
+    "value": " )  {x1café    　let=bar}",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\"",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'_tmp🙂café  fn-{",
+  "new": "  fn-{",
+  "changes": [
+   {
+    "value": "'_tmp🙂café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  fn-{",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "{)->42x1\"café",
+  "new": "",
+  "changes": [
+   {
+    "value": "{)->42x1\"café",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "return)baz return,->　,",
+  "new": " return,->　,",
+  "changes": [
+   {
+    "value": " return",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ")baz return",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ",->　,",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " {fn\";=_tmp}let  café",
+  "new": "{fn\";=_tmp}letcafé",
+  "changes": [
+   {
+    "value": "{fn\";=_tmp}",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "let  café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "letcafé",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " x142世界\"+　\t0",
+  "new": " x142世界\"+　\t",
+  "changes": [
+   {
+    "value": " x142世界\"+　\t",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "0",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "{,x1\"世界",
+  "new": "",
+  "changes": [
+   {
+    "value": "{,x1\"世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "fn\t, fn0 ",
+  "new": "fn, ",
+  "changes": [
+   {
+    "value": "fn, ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "fn0 ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "=42;café　\tfn\"café'42",
+  "new": "",
+  "changes": [
+   {
+    "value": "=42;café　\tfn\"café'42",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "_tmp baz🙂     naïve,",
+  "new": "_tmpbaz🙂     ",
+  "changes": [
+   {
+    "value": "_tmp baz",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "_tmpbaz",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "🙂     ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "naïve,",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "­_tmp'0—,let——",
+  "new": "",
+  "changes": [
+   {
+    "value": "­_tmp'0—,let——",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ")",
+  "new": "",
+  "changes": [
+   {
+    "value": ")",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "0baz)\"-",
+  "new": "",
+  "changes": [
+   {
+    "value": "0baz)\"-",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "barbazΩmega",
+  "new": "",
+  "changes": [
+   {
+    "value": "barbazΩmega",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "+\"+;;=naïve",
+  "new": "",
+  "changes": [
+   {
+    "value": "+\"+;;=naïve",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "}",
+  "new": "00　x1Ωmega{+",
+  "changes": [
+   {
+    "value": "}",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "00　x1Ωmega{+",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ")    }\t —fn'🙂\"42 ",
+  "new": ")}\t —fn'🙂\"42 ",
+  "changes": [
+   {
+    "value": ")}\t —fn'🙂\"42 ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "returnself  fnfoo   .-}",
+  "new": " \t_tmp",
+  "changes": [
+   {
+    "value": "returnself  fnfoo   .-}",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " \t_tmp",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " x1fn-foo",
+  "new": " ",
+  "changes": [
+   {
+    "value": " x1fn-foo",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "foo  return   0— },baz,{",
+  "new": "\t{   —baz0　.let",
+  "changes": [
+   {
+    "value": "foo  return   0— },baz,",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t{   ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "—baz0　.let",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "    let-fncaféfn_tmp　  {\t—",
+  "new": "    let-fncaféfn_tmp{\t—",
+  "changes": [
+   {
+    "value": "    let-fncaféfn_tmp{\t—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "foobar\"foonaïve(. }  —",
+  "new": " }—",
+  "changes": [
+   {
+    "value": "foobar\"foonaïve(.",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " }—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "-{(🙂let　  ,",
+  "new": "+­(return}\"café x1",
+  "changes": [
+   {
+    "value": "-{",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "+­",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "(",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "🙂let　  ,",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "return}\"café x1",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ".return->",
+  "new": "",
+  "changes": [
+   {
+    "value": ".return->",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "naïve",
+  "new": "",
+  "changes": [
+   {
+    "value": "naïve",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "00—'return ,Ωmegax1- fn,",
+  "new": "00—'return ,Ωmegax1- ",
+  "changes": [
+   {
+    "value": "00—'return ,Ωmegax1- ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "fn,",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "return).)}\"->bar return->\"self",
+  "new": " return->\"self",
+  "changes": [
+   {
+    "value": " return",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ").)}\"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "->",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "bar return->",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\"self",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "{.let ­->Ωmega",
+  "new": " ­->Ωmega",
+  "changes": [
+   {
+    "value": "{.let",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ­->Ωmega",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  naïve,— ",
+  "new": "naïve,— ",
+  "changes": [
+   {
+    "value": "naïve,— ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "42 self",
+  "new": "- \"}   fn",
+  "changes": [
+   {
+    "value": "42 self",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "- \"}   fn",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "0_tmp)",
+  "new": "",
+  "changes": [
+   {
+    "value": "0_tmp)",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "Ωmegax1 )— naïve",
+  "new": "\" \t)selfbar+let{-x1",
+  "changes": [
+   {
+    "value": "Ωmegax1 ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\" \t",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": ")",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "— naïve",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "selfbar+let{-x1",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "{42   ",
+  "new": "foox1fnfoo\t",
+  "changes": [
+   {
+    "value": "{42   ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "foox1fnfoo\t",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "x1->\tbar0",
+  "new": ")🙂-bar,",
+  "changes": [
+   {
+    "value": "x1",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ")🙂",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "-",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ">\tbar0",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "bar,",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "­({-bar",
+  "new": "",
+  "changes": [
+   {
+    "value": "­({-bar",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "\t+世界self}",
+  "new": "",
+  "changes": [
+   {
+    "value": "\t+世界self}",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "  baz-0(+—",
+  "new": "  baz-0(+—",
+  "changes": [
+   {
+    "value": "  baz-0(+—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ";­Ωmega,barreturn ",
+  "new": " ",
+  "changes": [
+   {
+    "value": ";­Ωmega,barreturn ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "x1+fnx1　,　\";  +",
+  "new": "　,　\";  +",
+  "changes": [
+   {
+    "value": "x1+fnx1",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　,　\";  +",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "+­naïvebar🙂",
+  "new": "",
+  "changes": [
+   {
+    "value": "+­naïvebar🙂",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "x1-) .)fn",
+  "new": ".)fn",
+  "changes": [
+   {
+    "value": "x1-) ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ".)fn",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "+42　世界x1letbaz",
+  "new": "　世界x1letbaz",
+  "changes": [
+   {
+    "value": "+42",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　世界x1letbaz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "  self　042café+\"　naïvebaz",
+  "new": "　042café+\"naïvebaz",
+  "changes": [
+   {
+    "value": "  self",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　042café+\"naïvebaz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "}",
+  "new": "",
+  "changes": [
+   {
+    "value": "}",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "世界",
+  "new": "",
+  "changes": [
+   {
+    "value": "世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "self=­{'\t🙂->fn(   世界Ωmega",
+  "new": "   世界Ωmega",
+  "changes": [
+   {
+    "value": "self=­{'\t🙂->fn(",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   世界Ωmega",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "x1=}(bar\tfoo世界)—->",
+  "new": " ,0    let ",
+  "changes": [
+   {
+    "value": "x1=}(bar\tfoo世界)—->",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ,0    let ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "42}42",
+  "new": "",
+  "changes": [
+   {
+    "value": "42}42",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ",baz+->42'\"\t,",
+  "new": "\t,",
+  "changes": [
+   {
+    "value": "\t,",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "baz+->42'\"\t,",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "　0-=\t世界\t+ 世界.return ",
+  "new": " 世界世界",
+  "changes": [
+   {
+    "value": "　0-=\t",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " 世界",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "\t+ ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "世界",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ".return ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "(=\"barcafé baz\t=(—",
+  "new": "—",
+  "changes": [
+   {
+    "value": "(=\"barcafé baz\t=(",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "Ωmega­->->->returnfoo{ 42;",
+  "new": " '+baz=\"_tmp _tmp",
+  "changes": [
+   {
+    "value": "Ωmega­->->->returnfoo{ 42;",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " '+baz=\"_tmp _tmp",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "🙂",
+  "new": "",
+  "changes": [
+   {
+    "value": "🙂",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "—->baz)_tmp=bazbar\t,.",
+  "new": "",
+  "changes": [
+   {
+    "value": "—->baz)_tmp=bazbar\t,.",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "　naïve42{-baz世界return)( ",
+  "new": " ",
+  "changes": [
+   {
+    "value": "　naïve42{-baz世界return)( ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->}世界+,(foobar{self ­;",
+  "new": " ­;",
+  "changes": [
+   {
+    "value": "->}世界+,(foobar{self",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ­;",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\t\t—",
+  "new": "",
+  "changes": [
+   {
+    "value": "\t\t—",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "—   ­returnfn0let(baz　return=(",
+  "new": "   ­returnfn0let(baz　return=(",
+  "changes": [
+   {
+    "value": "—",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ­returnfn0let(baz　return=(",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "}}   ­ _tmp\"-",
+  "new": "   ­",
+  "changes": [
+   {
+    "value": "}}",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ­",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": " _tmp\"-",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "\"->_tmp­baz {self( ->,+",
+  "new": "\"->_tmp­baz  ->,+",
+  "changes": [
+   {
+    "value": "\"->_tmp­baz ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "{self(",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ->,+",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "café '",
+  "new": " '",
+  "changes": [
+   {
+    "value": "café",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " '",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "bar",
+  "new": "(x1 Ωmega,{­— ",
+  "changes": [
+   {
+    "value": "bar",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "(x1 Ωmega,{­— ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->foo   x142　— 世界",
+  "new": "   　— ",
+  "changes": [
+   {
+    "value": "->foo   x142　",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   　— ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " -x1caféself'self—->{fnbar—",
+  "new": " -x1caféself'self—->{fnbar—",
+  "changes": [
+   {
+    "value": " -x1caféself'self—->{fnbar—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " —-  foo naïvenaïve   café      ",
+  "new": "self_tmp. 　",
+  "changes": [
+   {
+    "value": " —-  foo naïvenaïve   café      ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "self_tmp. 　",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ")",
+  "new": "",
+  "changes": [
+   {
+    "value": ")",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "x1'-",
+  "new": "",
+  "changes": [
+   {
+    "value": "x1'-",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "x1->baz\t\tnaïve+(世界",
+  "new": "naïve+(世界",
+  "changes": [
+   {
+    "value": "x1->baz\t\t",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "naïve+(世界",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\t+  \t0{ ",
+  "new": "+  \t0{ ",
+  "changes": [
+   {
+    "value": "+  \t0{ ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "-42café42Ωmega­}",
+  "new": "",
+  "changes": [
+   {
+    "value": "-42café42Ωmega­}",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "Ωmega=.}-{\"return🙂",
+  "new": "",
+  "changes": [
+   {
+    "value": "Ωmega=.}-{\"return🙂",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "   ->= \tΩmega  )->",
+  "new": "—",
+  "changes": [
+   {
+    "value": "   ->= \tΩmega  )->",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "—",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "=",
+  "new": "",
+  "changes": [
+   {
+    "value": "=",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "_tmplet_tmp\t0 .",
+  "new": " .",
+  "changes": [
+   {
+    "value": "_tmplet_tmp\t0",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " .",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "naïve'  \"",
+  "new": " fn+🙂0-x10　",
+  "changes": [
+   {
+    "value": "naïve'  \"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " fn+🙂0-x10　",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ".",
+  "new": "",
+  "changes": [
+   {
+    "value": ".",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "­café 'bazΩmega42",
+  "new": "caféΩmega.naïveletnaïve)=baz42   42",
+  "changes": [
+   {
+    "value": "­café 'baz",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "café",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "Ω",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "mega42",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "mega.naïveletnaïve)=baz42   42",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "return🙂.世界self\"return",
+  "new": "",
+  "changes": [
+   {
+    "value": "return🙂.世界self\"return",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " let (0,=letself ,",
+  "new": "let (0,=letself,",
+  "changes": [
+   {
+    "value": "let (0,=letself,",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "letfn🙂bar  fn\t;🙂",
+  "new": "fn\t",
+  "changes": [
+   {
+    "value": "letfn🙂bar  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "fn\t",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ";🙂",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "­",
+  "new": "",
+  "changes": [
+   {
+    "value": "­",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "return—}=café( ",
+  "new": "­ }",
+  "changes": [
+   {
+    "value": "return—",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "­ ",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "}",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "=café( ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "let",
+  "new": "..;naïve->.　",
+  "changes": [
+   {
+    "value": "let",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "..;naïve->.　",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'世界 returnselfx142­=   _tmp.   ",
+  "new": " returnselfx142­=_tmp.   ",
+  "changes": [
+   {
+    "value": "'世界",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " returnselfx142­=_tmp.   ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "_tmp( ->+ )('naïve(",
+  "new": "_tmp( ->+ ",
+  "changes": [
+   {
+    "value": "_tmp( ->+ ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ")('naïve(",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "barfoo'\tΩmegacafé世界   ",
+  "new": "barfoo'Ωmegacafé世界   ",
+  "changes": [
+   {
+    "value": "barfoo'Ωmegacafé世界   ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ".-世界",
+  "new": "",
+  "changes": [
+   {
+    "value": ".-世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": ",.   \t42let =世界",
+  "new": ",.   \t ",
+  "changes": [
+   {
+    "value": ",.   \t ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "  \t42let =世界",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " +世界;\t 0\t-",
+  "new": "+世界;\t 0\t-",
+  "changes": [
+   {
+    "value": "+世界;\t 0\t-",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "->baz   42  -x1let世界  ",
+  "new": "->baz     ",
+  "changes": [
+   {
+    "value": "->baz     ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "42  -x1let世界  ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "foo   )",
+  "new": ";;Ωmega) ,🙂",
+  "changes": [
+   {
+    "value": "foo   ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ";;Ωmega",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": ") ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": ",🙂",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "­--fooself=Ωmega  \"",
+  "new": "  \"",
+  "changes": [
+   {
+    "value": "­--fooself=Ωmega",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  \"",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "   baz{x1;->🙂bar",
+  "new": "baz{x1;->🙂bar",
+  "changes": [
+   {
+    "value": "baz{x1;->🙂bar",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "fn\"Ωmega",
+  "new": "baz—.\tfn",
+  "changes": [
+   {
+    "value": "baz—.\t",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "fn",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "\"Ωmega",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "  +",
+  "new": "",
+  "changes": [
+   {
+    "value": "  +",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "Ωmega42(let ,'  let   ",
+  "new": "世界baz->\t-—foo",
+  "changes": [
+   {
+    "value": "Ωmega42(let ,'  let   ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "世界baz->\t-—foo",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": " {foocafé bazbaz",
+  "new": " {foocafébazbaz",
+  "changes": [
+   {
+    "value": " {",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "foocafé bazbaz",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "foocafébazbaz",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ".世界\t 42",
+  "new": "42",
+  "changes": [
+   {
+    "value": ".世界\t ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "42",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "(bazx1= baz\t_tmp   ",
+  "new": " baz_tmp   ",
+  "changes": [
+   {
+    "value": "(bazx1= baz\t_tmp   ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " baz_tmp   ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "­)self\"\tletreturn  '.fooΩmega—",
+  "new": "\tletreturn'.fooΩmega—",
+  "changes": [
+   {
+    "value": "­)self\"",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\tletreturn'.fooΩmega—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "Ωmega",
+  "new": "",
+  "changes": [
+   {
+    "value": "Ωmega",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "  -   ",
+  "new": "   ",
+  "changes": [
+   {
+    "value": "  -   ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "   ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "　bar'Ωmega\tletx1=return self ­",
+  "new": "　bar'Ωmega\tletx1=return  ­",
+  "changes": [
+   {
+    "value": "　bar'Ωmega\tletx1=return ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "self",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ­",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "(",
+  "new": "",
+  "changes": [
+   {
+    "value": "(",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "\t{42",
+  "new": "",
+  "changes": [
+   {
+    "value": "\t{42",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "barbaz　",
+  "new": ",naïve-let ",
+  "changes": [
+   {
+    "value": "barbaz　",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": ",naïve-let ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\"{ 'Ωmega",
+  "new": "",
+  "changes": [
+   {
+    "value": "\"{ 'Ωmega",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "' _tmp.;",
+  "new": "🙂return   }-(->",
+  "changes": [
+   {
+    "value": "' _tmp.;",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "🙂return   }-(->",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "世界",
+  "new": "x1🙂=042'let;        =.",
+  "changes": [
+   {
+    "value": "世界",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "x1🙂=042'let;        =.",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ".",
+  "new": "",
+  "changes": [
+   {
+    "value": ".",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "{",
+  "new": "",
+  "changes": [
+   {
+    "value": "{",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "\"x1.(—",
+  "new": "",
+  "changes": [
+   {
+    "value": "\"x1.(—",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " ",
+  "new": "",
+  "changes": [
+   {
+    "value": " ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "  ' —self(x1fn)\"",
+  "new": "—self(x1fn)\"",
+  "changes": [
+   {
+    "value": "  ' ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "—self(x1fn)\"",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "café\" ",
+  "new": "café\"",
+  "changes": [
+   {
+    "value": "café\"",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "naïve}­--0let42\t_tmp+fn.",
+  "new": "",
+  "changes": [
+   {
+    "value": "naïve}­--0let42\t_tmp+fn.",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "'­ \"42  世界barnaïvex1. ",
+  "new": " \"42  世界barnaïvex1. ",
+  "changes": [
+   {
+    "value": "'­",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " \"42  世界barnaïvex1. ",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "42🙂 let.+=",
+  "new": "naïvecafé  ",
+  "changes": [
+   {
+    "value": "42🙂 let.+=",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "naïvecafé  ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "🙂Ωmega\"",
+  "new": "",
+  "changes": [
+   {
+    "value": "🙂Ωmega\"",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": " x1—",
+  "new": " ",
+  "changes": [
+   {
+    "value": " x1—",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " ",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "\"x1( -  —0->Ωmega}",
+  "new": "\"x1(   ",
+  "changes": [
+   {
+    "value": "\"x1(   ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "-  —0->Ωmega}",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "　café)\"={ ——",
+  "new": "　 ——",
+  "changes": [
+   {
+    "value": "　café)\"={ ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "　 ——",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "{bar　 　",
+  "new": "{bar　 　",
+  "changes": [
+   {
+    "value": "{bar　 　",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "-> foo世界let—naïve';42­'(",
+  "new": " foo世界let—naïve';42­'(",
+  "changes": [
+   {
+    "value": "->",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " foo世界let—naïve';42­'(",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "42{selfreturn—,self",
+  "new": "",
+  "changes": [
+   {
+    "value": "42{selfreturn—,self",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "self",
+  "new": "",
+  "changes": [
+   {
+    "value": "self",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "bar世界­let-0return",
+  "new": "",
+  "changes": [
+   {
+    "value": "bar世界­let-0return",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "fn",
+  "new": "",
+  "changes": [
+   {
+    "value": "fn",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "0-x10(.\t",
+  "new": "\t",
+  "changes": [
+   {
+    "value": "0-x10(.\t",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "\t",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "let(';fnself\"= letself",
+  "new": " letself",
+  "changes": [
+   {
+    "value": "let(';fnself\"=",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " letself",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "'—x1­+  _tmpx1(🙂",
+  "new": "  _tmpx1(🙂",
+  "changes": [
+   {
+    "value": "'—x1­+",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  _tmpx1(🙂",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "café­=",
+  "new": "",
+  "changes": [
+   {
+    "value": "café­=",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "café­baz+       }letfnreturn",
+  "new": "       }letfnreturn",
+  "changes": [
+   {
+    "value": "café­baz+",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "       }letfnreturn",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "},🙂世界caféfnΩmega_tmp­",
+  "new": "",
+  "changes": [
+   {
+    "value": "},🙂世界caféfnΩmega_tmp­",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "-=->->-->naïve  )foo.— ",
+  "new": "世界\t+}café-  ",
+  "changes": [
+   {
+    "value": "世界\t+}café",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "-  ",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "=->->-->naïve  )foo.— ",
+    "added": false,
+    "removed": true
+   }
+  ]
+ },
+ {
+  "old": "'return   ) 0   ",
+  "new": "fn}0",
+  "changes": [
+   {
+    "value": "'return   ) ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "fn}",
+    "added": true,
+    "removed": false
+   },
+   {
+    "value": "0",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "bar}bar+letself    —",
+  "new": "—",
+  "changes": [
+   {
+    "value": "bar}bar+letself    ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "­Ωmega  (—42baz   ",
+  "new": "(—42baz",
+  "changes": [
+   {
+    "value": "­Ωmega  ",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "(—42baz",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "-42　.x1 naïve  42\"self",
+  "new": "42  )",
+  "changes": [
+   {
+    "value": "-",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "42",
+    "added": false,
+    "removed": false
+   },
+   {
+    "value": "　.x1 naïve  42\"self",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "  )",
+    "added": true,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": ",foo\"baz世界returnreturnbar\") 　—",
+  "new": " 　—",
+  "changes": [
+   {
+    "value": ",foo\"baz世界returnreturnbar\")",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": " 　—",
+    "added": false,
+    "removed": false
+   }
+  ]
+ },
+ {
+  "old": "naïve;x142　",
+  "new": "self{42ΩmegaΩmega( '+caféfoo",
+  "changes": [
+   {
+    "value": "naïve;x142　",
+    "added": false,
+    "removed": true
+   },
+   {
+    "value": "self{42ΩmegaΩmega( '+caféfoo",
+    "added": true,
+    "removed": false
+   }
+  ]
+ }
+]

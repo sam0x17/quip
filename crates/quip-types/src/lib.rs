@@ -7,6 +7,7 @@ mod agent;
 mod appearance;
 mod chat_models;
 mod command;
+pub mod compat;
 pub mod fuzzy;
 mod goal;
 mod ids;
@@ -18,14 +19,20 @@ mod message;
 mod preferences;
 mod protocol;
 mod retry;
+mod tool_display;
+mod tool_selection;
+mod tool_target;
 mod transfer;
+mod trust;
 pub mod untrusted;
+
+pub mod skill_block;
 
 pub mod image;
 pub mod rpc;
 
 pub use agent::*;
-pub use appearance::Appearance;
+pub use appearance::{Appearance, Collapse, TranscriptPreset};
 pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
@@ -38,7 +45,11 @@ pub use message::*;
 pub use preferences::*;
 pub use protocol::*;
 pub use retry::*;
+pub use tool_display::*;
+pub use tool_selection::*;
+pub use tool_target::*;
 pub use transfer::*;
+pub use trust::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
 /// Version 3 added chat deletion, transfer, and extension requests and the
@@ -53,7 +64,21 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// `MailEvent::JobExited` and `MailEvent::JobLost`. Version 6 added the
 /// `WaitingForSettings` turn phase of a turn held while `settings.toml`
 /// cannot be read, which earlier clients cannot decode in a preview.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// Version 7 added environment bindings: the `SessionDirectoryChanged`
+/// journal event, which an offline rebind writes when it moves chats
+/// (env-robustness ER11), the `SessionEnvironment` refresh and override
+/// action with typed error details (ER2), and the `Environments` snapshot
+/// purge (ER8) and listing (ER9). Version 8 adds per-chat MCP views and
+/// controls (`Mcp`, `McpSession` and the inventory's server, skill and
+/// extension fields), project trust (`GetProjectTrust`, `SetProjectTrust`,
+/// `ProjectTrust` and the `source` and `project_root` of MCP servers and
+/// extensions) and the daemon's half of `/reload`
+/// (`ReloadSessionResources`, `ResourcesReloaded`); a client relies on the
+/// handshake to know its daemon serves them. Version 9 adds the Claude and
+/// Codex models' effort choice, `ChatModelChange::Effort`, a new variant of
+/// a change that the existing `SetChatModels` request carries, along with
+/// `/login`'s Recheck (`CheckProvider`, `ProviderCheck`).
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

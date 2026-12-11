@@ -587,7 +587,7 @@ fn report(blobs: &BlobStore, node: &ConversationNode) -> StoreResult<Option<Repo
         .iter()
         .rev()
         .find_map(|block| match block {
-            ContentBlock::Text { text } => Some(Ok(text.clone())),
+            ContentBlock::Text { text, .. } => Some(Ok(text.clone())),
             ContentBlock::TextBlob {
                 source,
                 kind: TextBlobKind::Text,

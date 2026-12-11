@@ -1,0 +1,24 @@
+--- a/src/calc.py
++++ b/src/calc.py
+@@ -19,15 +19,17 @@
+     return a / b
+ 
+ 
+ def mean(values):
+-    # BUG: integer division truncates the mean
+-    return sum(values) // len(values)
++    if not values:
++        raise ValueError("mean of empty sequence")
++    return sum(values) / len(values)
+ 
+ 
+ def round_money(x):
+-    # BUG: rounds half down
+-    return int(x * 100) / 100
++    from decimal import Decimal, ROUND_HALF_UP
++
++    return float(Decimal(str(x)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+ 
+ 
+ def percent(part, whole):
+     return 100 * part / whole

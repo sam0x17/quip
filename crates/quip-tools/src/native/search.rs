@@ -2,9 +2,12 @@
 mod walk;
 use walk::collect_entries;
 
-use super::{Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled, resolve_path};
+use super::{
+    Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled, display, resolve_path,
+};
 use crate::{FindArgs, GrepArgs, LsArgs, ToolError, ToolResult};
 use globset::{GlobBuilder, GlobMatcher};
+use quip_types::ToolDisplay;
 
 use regex::bytes::{Regex, RegexBuilder};
 use serde_json::json;
@@ -140,6 +143,15 @@ impl Rows {
     }
 }
 
+/// A search's display lines are its results: matches or entries, without
+/// context lines and notices.
+fn rows(results: usize) -> serde_json::Value {
+    display(ToolDisplay {
+        lines: Some(results as u64),
+        ..ToolDisplay::default()
+    })
+}
+
 struct Entry {
     path: PathBuf,
     directory: bool,
@@ -237,7 +249,7 @@ pub(crate) fn find(
     }
     output.finish(
         &budget,
-        json!({"matches": matches, "result_limit_reached": limited, "limit": effective_limit}),
+        json!({"matches": matches, "result_limit_reached": limited, "limit": effective_limit, "display": rows(matches)}),
         "No files found matching pattern",
         limited.then(|| {
             format!("{effective_limit} results limit reached. Increase limit or refine pattern.")
@@ -264,7 +276,7 @@ pub(crate) fn ls(
         }
         let entry = entry?;
         let Ok(metadata) = fs::metadata(entry.path()) else {
-            // Pi's ls omits dangling links and entries which cannot be statted.
+            // The listing omits dangling links and entries which cannot be statted.
             continue;
         };
         let mut name = entry.file_name().as_bytes().to_vec();
@@ -290,7 +302,7 @@ pub(crate) fn ls(
     }
     output.finish(
         &budget,
-        json!({"entries": returned, "entry_limit_reached": limited, "limit": effective_limit}),
+        json!({"entries": returned, "entry_limit_reached": limited, "limit": effective_limit, "display": rows(returned)}),
         "(empty directory)",
         limited
             .then(|| format!("{effective_limit} entries limit reached. Increase limit for more.")),
@@ -403,7 +415,7 @@ fn grep_row(
     let separator = if matched { ':' } else { '-' };
     let mut prefix = name.to_vec();
     prefix.extend_from_slice(format!("{separator}{number}{separator} ").as_bytes());
-    // Match Pi's display normalization of a trailing CR without changing the
+    // Match the upstream display normalization of a trailing CR without changing the
     // bytes against which the expression was matched.
     let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
     prefix.extend_from_slice(bytes);
@@ -565,7 +577,7 @@ pub(crate) fn grep(
     }
     output.finish(
         &budget,
-        json!({"matches": matches, "match_limit_reached": limited, "limit": effective_limit}),
+        json!({"matches": matches, "match_limit_reached": limited, "limit": effective_limit, "display": rows(matches)}),
         "No matches found",
         limited.then(|| {
             format!("{effective_limit} matches limit reached. Increase limit or refine pattern.")

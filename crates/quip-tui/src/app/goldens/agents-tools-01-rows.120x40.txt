@@ -1,0 +1,40 @@
+  ⣠⣤⣤⣤⣤⣄⡀
+ ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
+ ⣿⣿  ⢤⣤⣌⠻⡇   escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ ⠻⢿⣷⣶⣶⣿⣿⣷⡀    Press ctrl+o to show full startup help and loaded resources.
+   ⠉⠉⠉⠉⠉⠛⠛⠂
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
+
+
+
+ Coordinate the reviewer and the tester.
+
+
+ Coordinating them.
+
+ ⏺ Sent Tester an update: The schema changed in crates/quip-store.
+ ⏺ Asked Reviewer: Is dropping the old column reversible?
+ ⏺ Answered Tester: Yes, keep the fixtures.
+ ⏺ Redirected Tester: Stop and test the migrations only.
+ ⏺ Wait for Tester
+ ⏺ Wait for an answer (question fe94f82a)
+ ⏺ Paused Reviewer
+ ⏺ Reopened Reviewer: Now review the rollback script.
+ ⏺ Resumed Tester
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                                      local-qwen4 • high

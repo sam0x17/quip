@@ -124,7 +124,9 @@ async fn an_imported_unanswered_call_is_never_run_by_the_next_turn() {
 /// A Claude Code import is fitted to the custom prompt the next turn would
 /// use, so a saved prompt changes the fit without a restart: a prompt that
 /// leaves no room refuses the import, and clearing it lets the same import
-/// fit. A commit after a save fits again rather than reusing its inspection.
+/// fit. A saved reserve moves the trigger it is fitted below. A commit after
+/// a save fits again rather than reusing its inspection. The chat has the
+/// shipped 32,768-token context.
 #[tokio::test]
 async fn an_import_is_fitted_to_the_saved_custom_prompt() {
     use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsStore};
@@ -147,7 +149,7 @@ async fn an_import_is_fitted_to_the_saved_custom_prompt() {
         "http://127.0.0.1:9/v1/chat/completions",
         "fixture-qwen",
         std::env::current_exe().unwrap(),
-        65_536,
+        32_768,
         4096,
     )
     .unwrap();
@@ -202,10 +204,28 @@ async fn an_import_is_fitted_to_the_saved_custom_prompt() {
     .await
     .unwrap();
     let fit = preview.fit.as_ref().expect("an automatic fit");
-    assert!(fit.budget_tokens > 8_192, "{fit:?}");
+    // Half of the usable tokens, which an import needs at least 8,192 of.
+    assert!(fit.budget_tokens >= 4_096, "{fit:?}");
 
+    // A 4,096-token reserve raises the trigger from 24,576 to 28,672 tokens,
+    // and half the extra room goes to the budget.
+    settings.context.reserve_tokens = Some(4_096);
+    let reserved = store.update(&cleared.stamp, settings.clone()).unwrap();
+    let wider = bounded(stage_foreign_import(
+        &mut client,
+        &upload,
+        Some(environment),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        wider.fit.as_ref().expect("an automatic fit").budget_tokens,
+        fit.budget_tokens + 2_048
+    );
+
+    settings.context.reserve_tokens = None;
     settings.system_prompt = large;
-    store.update(&cleared.stamp, settings).unwrap();
+    store.update(&reserved.stamp, settings).unwrap();
     let error = bounded(commit_foreign_import(
         &mut client,
         &preview,

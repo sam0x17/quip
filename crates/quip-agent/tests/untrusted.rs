@@ -37,6 +37,7 @@ fn call(id: &str, name: &str, arguments: Value) -> NodePayload {
         call_id: id.into(),
         name: name.into(),
         arguments,
+        item: None,
     }];
     NodePayload::Message(message)
 }
@@ -200,7 +201,7 @@ fn imported_messages_are_data_and_quip_notices_are_not() {
     );
     let notice = |text: String| NodePayload::CustomMessage {
         kind: IMPORT_BOUNDARY_KIND.into(),
-        content: vec![ContentBlock::Text { text }],
+        content: vec![ContentBlock::text(text)],
         display: true,
     };
     let projection = project_native(&nodes(vec![
@@ -277,9 +278,7 @@ fn a_context_edit_supplies_the_id_of_the_content_it_replaced() {
     let before = tool_text(&prepare(&projection, &marking()), "c1");
     payloads.push(NodePayload::ContextEdit {
         target: base[2].id,
-        replacement: Some(vec![ContentBlock::Text {
-            text: "replaced".into(),
-        }]),
+        replacement: Some(vec![ContentBlock::text("replaced")]),
     });
     // Rebuild with the same node IDs plus the edit.
     let mut edited = base.clone();
@@ -385,14 +384,14 @@ fn a_codex_goal_continuation_inside_an_import_is_data() {
     );
     let notice = |text: String| NodePayload::CustomMessage {
         kind: IMPORT_BOUNDARY_KIND.into(),
-        content: vec![ContentBlock::Text { text }],
+        content: vec![ContentBlock::text(text)],
         display: true,
     };
     let continued = |text: &str| NodePayload::CustomMessage {
         kind: quip_agent::interchange::import::GOAL_CONTINUE_KIND.into(),
-        content: vec![ContentBlock::Text {
-            text: format!("[Codex continued toward its goal automatically] {text}"),
-        }],
+        content: vec![ContentBlock::text(format!(
+            "[Codex continued toward its goal automatically] {text}"
+        ))],
         display: true,
     };
     let projection = project_native(&nodes(vec![
@@ -434,7 +433,7 @@ fn with_edit(
 fn agent_permission_notes_stay_outside_the_wrappers() {
     const NOTE: &str = "[Quip] Agent permissions changed. Now allowed: file writes, shell \
                         commands. No longer allowed: browser tools.";
-    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    let text = |text: &str| ContentBlock::text(text);
     let base = nodes(vec![
         NodePayload::Message(Message::text(Role::User, "Go.")),
         call("c1", "ls", json!({"path": "."})),

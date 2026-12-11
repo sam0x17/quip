@@ -39,7 +39,7 @@ const NOTE_START: &str = "[Quip] Agent permissions changed.";
 
 /// Whether `content`, a tool result's, ends with a note.
 fn ends_with_note(content: &[ContentBlock]) -> bool {
-    matches!(content.last(), Some(ContentBlock::Text { text }) if text.starts_with(NOTE_START))
+    matches!(content.last(), Some(ContentBlock::Text { text, .. }) if text.starts_with(NOTE_START))
 }
 
 /// Whether `edited`, a context edit's replacement for a tool result whose
@@ -49,7 +49,7 @@ fn ends_with_note(content: &[ContentBlock]) -> bool {
 pub(crate) fn appends_note(original: &[ContentBlock], edited: &[ContentBlock]) -> bool {
     edited.len() == original.len() + 1
         && edited.starts_with(original)
-        && matches!(edited.last(), Some(ContentBlock::Text { text }) if is_note(text))
+        && matches!(edited.last(), Some(ContentBlock::Text { text, .. }) if is_note(text))
 }
 
 /// Whether `text` is exactly a note `Change::note` could write: what it

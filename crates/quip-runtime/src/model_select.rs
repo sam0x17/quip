@@ -1,20 +1,22 @@
-//! Pi 1.8's model resolution for `--model` and `--provider`, ported from
+//! The upstream 1.8 model resolution for `--model` and `--provider`, ported from
 //! `model-resolver.js` over a daemon's [`ChatModel`] catalog.
 //!
-//! A reference resolves in Pi's order: an exact id (case-insensitive), then a
+//! A reference resolves in this order: an exact id (case-insensitive), then a
 //! `provider/id` hint for a known provider, longest first, then a substring of
 //! an id or name, preferring aliases and then the greatest id. A trailing
-//! `:<level>` names a thinking level. Every configured model counts as usable,
+//! `:<level>` names a thinking level. An external model also matches its
+//! label exactly, alone or after its provider: `claude-opus-5-5` and
+//! `Claude/claude-opus-5-5` name `claude/claude-opus-5-5` (EP §6.1). Every configured model counts as usable,
 //! so the daemon's catalog never needs credentials to choose between
 //! providers.
 //!
-//! Quip differs from Pi in three messages. A reference that matches no model
+//! Quip differs from upstream in three messages. A reference that matches no model
 //! is an error even for a known provider, because the daemon routes only the
-//! models it configured; Pi would build a custom model with that id. An
-//! ambiguity names the candidates without Pi's sentence about which providers
+//! models it configured; upstream would build a custom model with that id. An
+//! ambiguity names the candidates without the upstream sentence about which providers
 //! are authenticated. An empty catalog points to `quip setup`.
 
-use quip_types::{ChatModel, PiThinkingLevel, fuzzy::is_js_whitespace};
+use quip_types::{ChatModel, ThinkingLevel, fuzzy::is_js_whitespace};
 use std::cmp::Ordering;
 
 /// How a trailing `:<suffix>` is read when the whole text is not a model.
@@ -29,7 +31,7 @@ pub enum Suffix {
     Strict,
 }
 
-/// One lookup, as Pi's `resolveModelReference` request.
+/// One lookup, as the upstream `resolveModelReference` request.
 #[derive(Clone, Copy, Debug)]
 pub struct Reference<'a> {
     pub text: &'a str,
@@ -51,7 +53,7 @@ pub enum Status<'m> {
 pub struct Resolution<'m> {
     pub status: Status<'m>,
     /// The level from a valid `:<level>` suffix.
-    pub thinking: Option<PiThinkingLevel>,
+    pub thinking: Option<ThinkingLevel>,
     /// Set when a lenient suffix was not a level.
     pub warning: Option<String>,
 }
@@ -72,15 +74,15 @@ pub struct CliModel<'m> {
     pub model: &'m ChatModel,
     /// The level from a `--model <pattern>:<level>` suffix, which an explicit
     /// `--thinking` overrides.
-    pub thinking: Option<PiThinkingLevel>,
+    pub thinking: Option<ThinkingLevel>,
     pub warning: Option<String>,
 }
 
-/// Quip's replacement for Pi's empty-catalog guidance.
+/// Quip's replacement for the upstream empty-catalog guidance.
 pub const NO_MODELS: &str = "No models available. Run quip setup to configure a model.";
 
-/// Resolves `--provider` and `--model`, as Pi's `resolveCliModel`. Without a
-/// model, or with an empty one, nothing is chosen. Errors are Pi's
+/// Resolves `--provider` and `--model`, as the upstream `resolveCliModel`. Without a
+/// model, or with an empty one, nothing is chosen. Errors are the upstream
 /// diagnostics without the `Error: ` prefix.
 pub fn resolve_cli_model<'m>(
     provider: Option<&str>,
@@ -126,7 +128,7 @@ pub fn resolve_cli_model<'m>(
         Status::Ambiguous(candidates) => {
             let mut names: Vec<String> = candidates
                 .iter()
-                .map(|model| format!("{}/{}", model.provider, model.id))
+                .map(|model| format!("{}/{}", model.provider, model.label()))
                 .collect();
             names.sort_by(|a, b| locale_compare(a, b));
             Err(format!(
@@ -140,7 +142,7 @@ pub fn resolve_cli_model<'m>(
     }
 }
 
-/// Resolves one reference, as Pi's `resolveModelReference` without its
+/// Resolves one reference, as the upstream `resolveModelReference` without its
 /// custom-model target.
 pub fn resolve_model_reference<'m>(
     reference: Reference<'_>,
@@ -213,15 +215,15 @@ fn resolve_text<'m>(text: &str, request: Reference<'_>, pool: &[&'m ChatModel]) 
     }
 }
 
-fn split_thinking_suffix(text: &str) -> Option<(&str, PiThinkingLevel)> {
+fn split_thinking_suffix(text: &str) -> Option<(&str, ThinkingLevel)> {
     let colon = text.rfind(':')?;
-    let level = PiThinkingLevel::parse(&text[colon + 1..])?;
+    let level = ThinkingLevel::parse(&text[colon + 1..])?;
     Some((&text[..colon], level))
 }
 
 /// The longest known provider that prefixes `text` before a `/`, with the
 /// trimmed rest. Provider names may contain `/` themselves. Offsets are
-/// UTF-16 code units, as in Pi.
+/// UTF-16 code units.
 fn split_provider_prefix<'m>(text: &str, pool: &[&'m ChatModel]) -> Option<(&'m str, String)> {
     let lower: Vec<u16> = text.to_lowercase().encode_utf16().collect();
     let original: Vec<u16> = text.encode_utf16().collect();
@@ -273,15 +275,24 @@ fn js_trim_units(units: &[u16]) -> &[u16] {
     &units[start..end]
 }
 
-/// An exact id, or a `provider/rest` hint. The rest may also be a whole id
-/// on another provider, such as a gateway's `zai/glm-5`; with every provider
-/// usable, the named provider wins.
+/// Whether `lower`, in lower case, is the model's id or its label.
+fn names_exactly(model: &ChatModel, lower: &str) -> bool {
+    model.id.to_lowercase() == lower
+        || model
+            .display_id
+            .as_deref()
+            .is_some_and(|label| label.to_lowercase() == lower)
+}
+
+/// An exact id or label, or a `provider/rest` hint. The rest may also be a
+/// whole id on another provider, such as a gateway's `zai/glm-5`; with every
+/// provider usable, the named provider wins.
 fn select_reference<'m>(text: &str, pool: &[&'m ChatModel], fuzzy: bool) -> Option<Status<'m>> {
     let lower = text.to_lowercase();
     let raw: Vec<&'m ChatModel> = pool
         .iter()
         .copied()
-        .filter(|model| model.id.to_lowercase() == lower)
+        .filter(|model| names_exactly(model, &lower))
         .collect();
     let named = split_provider_prefix(text, pool).and_then(|(provider, model_text)| {
         let provider_models: Vec<&'m ChatModel> = pool
@@ -294,7 +305,7 @@ fn select_reference<'m>(text: &str, pool: &[&'m ChatModel], fuzzy: bool) -> Opti
         provider_models
             .iter()
             .copied()
-            .find(|model| model.id.to_lowercase() == lower_model_text)
+            .find(|model| names_exactly(model, &lower_model_text))
             .or_else(|| raw.iter().copied().find(|model| model.provider == provider))
             .or_else(|| {
                 fuzzy
@@ -369,7 +380,7 @@ fn best_fuzzy_match<'m>(matches: &[&'m ChatModel]) -> Option<&'m ChatModel> {
     })
 }
 
-/// Pi's `id.endsWith("-latest") || !/-\d{8}$/.test(id)`.
+/// The upstream `id.endsWith("-latest") || !/-\d{8}$/.test(id)`.
 fn is_alias(id: &str) -> bool {
     if id.ends_with("-latest") {
         return true;
@@ -386,7 +397,7 @@ fn single_provider(models: &[&ChatModel]) -> bool {
         .all(|pair| pair[0].provider == pair[1].provider)
 }
 
-/// JavaScript's `a.localeCompare(b)` under the root collation, which Pi uses
+/// JavaScript's `a.localeCompare(b)` under the root collation, which upstream uses
 /// to order ids and providers. It is exact for ASCII and the C1 controls:
 /// letters compare without case first, and whitespace and punctuation sort
 /// before digits in ICU's order (tab, line feed, vertical tab, form feed,
@@ -436,6 +447,47 @@ mod tests {
             provider: provider.into(),
             ..ChatModel::default()
         }
+    }
+
+    #[test]
+    fn external_models_match_their_label_alone_or_after_their_provider() {
+        let claude = ChatModel {
+            display_id: Some("claude-opus-5-5".into()),
+            ..model("Claude", "claude/claude-opus-5-5")
+        };
+        let models = [model("oMLX", "qwen4"), claude];
+        for text in [
+            "claude/claude-opus-5-5",
+            "claude-opus-5-5",
+            "Claude/claude-opus-5-5",
+            "CLAUDE-OPUS-5-5",
+            "opus",
+        ] {
+            let found = resolve_cli_model(None, Some(text), &models)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.model.id, "claude/claude-opus-5-5", "{text}");
+        }
+        let found = resolve_cli_model(Some("claude"), Some("claude-opus-5-5:high"), &models)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.model.id, "claude/claude-opus-5-5");
+        assert_eq!(found.thinking, Some(ThinkingLevel::High));
+        assert_eq!(
+            resolve_cli_model(Some("claude"), Some("qwen4"), &models).unwrap_err(),
+            "Model \"qwen4\" not found. Use --list-models to see available models."
+        );
+        // The same label on two providers names both by label.
+        let twin = ChatModel {
+            display_id: Some("claude-opus-5-5".into()),
+            ..model("Gateway", "gateway/claude-opus-5-5")
+        };
+        let models = [models[1].clone(), twin];
+        assert_eq!(
+            resolve_cli_model(None, Some("claude-opus-5-5"), &models).unwrap_err(),
+            "Model \"claude-opus-5-5\" is ambiguous across providers: Claude/claude-opus-5-5, \
+             Gateway/claude-opus-5-5. Use --provider or provider/model."
+        );
     }
 
     #[test]

@@ -37,7 +37,7 @@ async fn session(client: &mut Client, session_id: SessionId) -> Session {
     session
 }
 
-fn setup(model: Option<&str>, thinking: Option<PiThinkingLevel>, name: Option<&str>) -> ChatSetup {
+fn setup(model: Option<&str>, thinking: Option<ThinkingLevel>, name: Option<&str>) -> ChatSetup {
     ChatSetup {
         models: ModelRequest {
             provider: None,
@@ -64,7 +64,7 @@ async fn a_prepared_setup_reaches_each_chat_once_and_names_only_the_first() {
         prepared.models,
         ModelChoice {
             model: Some("alternate".into()),
-            thinking: Some(PiThinkingLevel::Minimal),
+            thinking: Some(ThinkingLevel::Minimal),
         }
     );
 
@@ -131,7 +131,7 @@ async fn a_prepared_setup_reaches_each_chat_once_and_names_only_the_first() {
     // A bad model fails before any chat exists, and nothing is written.
     let (failed, diagnostics) = bounded(chat_setup::prepare(
         &mut client,
-        &setup(Some("nosuch"), Some(PiThinkingLevel::High), None),
+        &setup(Some("nosuch"), Some(ThinkingLevel::High), None),
     ))
     .await
     .unwrap();
@@ -188,7 +188,7 @@ async fn a_new_chat_takes_its_reserved_id_and_name_in_the_creating_command() {
     // the bound connection applies the level to the default model.
     let (prepared, _) = bounded(chat_setup::prepare(
         &mut client,
-        &setup(None, Some(PiThinkingLevel::Max), Some("Reserved chat")),
+        &setup(None, Some(ThinkingLevel::Max), Some("Reserved chat")),
     ))
     .await
     .unwrap();

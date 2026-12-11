@@ -484,7 +484,7 @@ fn request_parts(
     let mut room = limit;
     for block in &message.content {
         let part = match block {
-            ContentBlock::Text { text } => redactor.redact(text),
+            ContentBlock::Text { text, .. } => redactor.redact(text),
             ContentBlock::TextBlob {
                 source, preview, ..
             } => {

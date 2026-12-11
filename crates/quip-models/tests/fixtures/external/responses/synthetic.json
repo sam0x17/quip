@@ -1,0 +1,113 @@
+{
+  "method": "POST",
+  "path": "/v1/responses",
+  "query": null,
+  "headers": {
+    "content-type": "application/json",
+    "accept": "text/event-stream"
+  },
+  "body": {
+    "model": "gpt-5.5",
+    "instructions": "You are Quip, a coding agent...",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "What does src/lib.rs export?"
+          }
+        ]
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_synth",
+        "summary": [
+          {
+            "type": "summary_text",
+            "text": "Reading the file."
+          }
+        ],
+        "encrypted_content": "ENCRYPTED-SYNTHETIC-1"
+      },
+      {
+        "type": "message",
+        "id": "msg_synth",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "I'll read it."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
+        "type": "function_call",
+        "id": "fc_synth",
+        "status": "completed",
+        "call_id": "call_0193a5d2-7c1e-7f00-8000-000000000001",
+        "name": "read",
+        "arguments": "{\"path\":\"src/lib.rs\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_0193a5d2-7c1e-7f00-8000-000000000001",
+        "output": [
+          {
+            "type": "input_text",
+            "text": "pub mod parser;\npub use parser::parse;"
+          },
+          {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAAAAAAAA",
+            "detail": "auto"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "The user switched to the main branch."
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "read",
+        "description": "Read a file.",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "reasoning": {
+      "effort": "medium",
+      "summary": "auto"
+    },
+    "store": false,
+    "stream": true,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "prompt_cache_key": "0193a5d2-0000-7000-8000-00000000c0de"
+  }
+}

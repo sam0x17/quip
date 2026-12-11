@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use quip_tools::{Cancellation, ToolError, real_path, write_target};
-use quip_types::ContentBlock;
+use quip_types::{ContentBlock, DiffStat};
 use serde_json::json;
 use std::{
     fs,
@@ -516,6 +516,130 @@ async fn legacy_and_string_encoded_edit_arguments_preserve_baseline_workflows() 
         fixture.call("edit", arguments).await.unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "after");
     }
+}
+
+#[tokio::test]
+async fn edit_display_counts_the_whole_patch_when_its_text_is_cut() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_lines = 5;
+    let original = (1..=200)
+        .map(|line| format!("line {line:03}\n"))
+        .collect::<String>();
+    fs::write(fixture.root.path().join("long.txt"), &original).unwrap();
+    let result = fixture
+        .call(
+            "edit",
+            json!({"path":"long.txt","edits":[
+                {"oldText":"line 010\n","newText":"changed 010\n"},
+                {"oldText":"line 100\nline 101\n","newText":"a\nb\nc\nd\ne\n"},
+                {"oldText":"line 190\n","newText":""}
+            ]}),
+        )
+        .await
+        .unwrap();
+    let details = &result.structured_content;
+    assert_eq!(details["display_truncated"], true);
+    // 200 lines, one removed and three more added; still ending in a break.
+    assert_eq!(
+        details["display"],
+        json!({"added": 6, "removed": 4, "hunks": 3, "file_lines": 202, "final_newline": true})
+    );
+    let full = fixture
+        .artifacts
+        .bytes(result.full_output.as_ref().unwrap());
+    let full = String::from_utf8(full).unwrap();
+    assert_eq!(
+        DiffStat::of_patch(&full),
+        DiffStat {
+            added: 6,
+            removed: 4,
+            hunks: 3
+        }
+    );
+    let shown = DiffStat::of_patch(details["patch"].as_str().unwrap());
+    assert!(shown.added + shown.removed < 10, "{shown:?}");
+}
+
+/// The file facts count lines as `str::lines` does, after the edit and its
+/// line-ending normalization, so a client can number the patch.
+#[tokio::test]
+async fn edit_display_records_the_files_lines_and_final_break() {
+    let fixture = Fixture::new();
+    for (original, edit, lines, final_newline) in [
+        ("a\nb\nc\n", ("b\n", "x\ny\n"), 4, true),
+        ("a\r\nb\r\nc", ("c", "d"), 3, false),
+        ("a\nb", ("b", "b\n"), 2, true),
+        ("only\n", ("only\n", ""), 0, false),
+    ] {
+        fs::write(fixture.root.path().join("facts.txt"), original).unwrap();
+        let result = fixture
+            .call(
+                "edit",
+                json!({"path":"facts.txt","edits":[{"oldText":edit.0,"newText":edit.1}]}),
+            )
+            .await
+            .unwrap();
+        let display = &result.structured_content["display"];
+        assert_eq!(display["file_lines"], lines, "{original:?}");
+        assert_eq!(display["final_newline"], final_newline, "{original:?}");
+    }
+}
+
+#[tokio::test]
+async fn write_display_records_whether_it_created_the_file_and_its_lines() {
+    let fixture = Fixture::new();
+    let display = |result: &quip_tools::ToolResult| result.structured_content["display"].clone();
+    let created = fixture
+        .call(
+            "write",
+            json!({"path":"nested/new.txt","content":"one\ntwo\nthree\n"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(display(&created), json!({"lines": 3, "created": true}));
+    let replaced = fixture
+        .call(
+            "write",
+            json!({"path":"nested/new.txt","content":"one\ntwo"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(display(&replaced), json!({"lines": 2, "created": false}));
+    symlink("nested/new.txt", fixture.root.path().join("link.txt")).unwrap();
+    let linked = fixture
+        .call("write", json!({"path":"link.txt","content":""}))
+        .await
+        .unwrap();
+    assert_eq!(display(&linked), json!({"lines": 0, "created": false}));
+}
+
+#[tokio::test]
+async fn read_display_counts_the_lines_the_model_received() {
+    let mut fixture = Fixture::new();
+    let original = (1..=100)
+        .map(|line| format!("line {line:03}\n"))
+        .collect::<String>();
+    fs::write(fixture.root.path().join("long"), &original).unwrap();
+    let range = fixture
+        .call("read", json!({"path":"long","offset":11,"limit":30}))
+        .await
+        .unwrap();
+    assert_eq!(range.structured_content["display"], json!({"lines": 30}));
+    fs::write(fixture.root.path().join("short"), "a\nb").unwrap();
+    let unterminated = fixture.call("read", json!({"path":"short"})).await.unwrap();
+    assert_eq!(
+        unterminated.structured_content["display"],
+        json!({"lines": 2})
+    );
+    fixture.context.limits.max_inline_lines = 2;
+    let cut = fixture.call("read", json!({"path":"long"})).await.unwrap();
+    assert_eq!(cut.structured_content["display"], json!({"lines": 2}));
+    assert_eq!(cut.structured_content["next_offset"], 3);
+    let bytes = fixture
+        .call("read", json!({"path":"long","byte_limit":4}))
+        .await
+        .unwrap();
+    assert!(bytes.structured_content.get("display").is_none());
 }
 
 /// A write's target is the file it changes, with every symlink followed,

@@ -72,8 +72,14 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("agents", "next_use"),
         ("agents.permissions", "immediate"),
         ("lightpanda", "immediate"),
+        ("default_project_trust", "immediate"),
+        ("pirate_face_fallback", "next_use"),
         ("appearance", "client"),
-        ("ui", "unused"),
+        ("context", "next_turn"),
+        ("thinking", "next_turn"),
+        ("ui", "client"),
+        ("images", "next_use"),
+        ("images.auto_resize", "unused"),
     ] {
         assert!(
             classes.contains(&serde_json::json!({"path": path, "class": class})),
@@ -271,19 +277,31 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     ));
 
     let set = receipt(&cli(root.path(), &["set", "ui.tui_mode", "regular"], None));
-    assert_eq!(set["activation"], "unused");
+    assert_eq!(set["activation"], "client");
     assert_eq!(
         set["changes"],
-        serde_json::json!([{"path": "ui.tui_mode", "class": "unused"}])
+        serde_json::json!([{"path": "ui.tui_mode", "class": "client"}])
     );
     let dotted = receipt(&cli(
         root.path(),
         &["set", "thinking.models.\"qwen3.5\"", "low"],
         None,
     ));
-    assert_eq!(dotted["changes"][0]["path"], "thinking.models.\"qwen3.5\"");
+    assert_eq!(
+        dotted["changes"],
+        serde_json::json!([{"path": "thinking.models.\"qwen3.5\"", "class": "next_turn"}])
+    );
     let prompt = receipt(&cli(root.path(), &["set", "system_prompt", "true"], None));
     assert_eq!(prompt["activation"], "next_turn");
+    let context = receipt(&cli(
+        root.path(),
+        &["set", "context.auto_compaction", "false"],
+        None,
+    ));
+    assert_eq!(
+        context["changes"],
+        serde_json::json!([{"path": "context.auto_compaction", "class": "next_turn"}])
+    );
     let switch = receipt(&cli(
         root.path(),
         &["set", "lightpanda_idle_timeout_seconds", "90"],
@@ -296,11 +314,42 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
         browser["changes"],
         serde_json::json!([{"path": "lightpanda", "class": "immediate"}])
     );
+    // The command the Pirate Face notice gives turns the fallback off for
+    // the next model download, and setting it on again removes the key.
+    let fallback = receipt(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "false"],
+        None,
+    ));
+    assert_eq!(fallback["activation"], "next_use");
+    assert_eq!(
+        fallback["changes"],
+        serde_json::json!([{"path": "pirate_face_fallback", "class": "next_use"}])
+    );
+    let off = store.load().unwrap();
+    assert!(!off.settings.pirate_face_fallback);
+    assert!(off.toml.contains("pirate_face_fallback = false\n"));
+    success(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "true"],
+        None,
+    ));
+    let on = store.load().unwrap();
+    assert!(on.settings.pirate_face_fallback);
+    assert!(!on.toml.contains("pirate_face_fallback"));
+    success(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "false"],
+        None,
+    ));
+
     let saved = store.load().unwrap();
     assert!(saved.toml.starts_with("# keep this note\n"));
+    assert!(!saved.settings.pirate_face_fallback);
     assert_eq!(saved.settings.ui.tui_mode, quip_types::TuiMode::Regular);
     assert_eq!(saved.settings.thinking.models["qwen3.5"], "low");
     assert_eq!(saved.settings.system_prompt, "true");
+    assert!(!saved.settings.context.auto_compaction);
     assert_eq!(saved.settings.lightpanda_idle_timeout_seconds, 90);
     assert!(!saved.settings.lightpanda);
 
