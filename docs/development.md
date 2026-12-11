@@ -2420,10 +2420,14 @@ audit = "records"             # records | debug-log
   block. `claude.no_usable_credential` is refined first: the chat's next
   model listing or request runs `claude auth status --json` (labels only)
   through `profile::ProfileChecks`, cached ten minutes per binary, config
-  dir and environment digest, then chooses again. A step that fails as
+  dir and environment digest, then chooses again. A step of Claude Code's
+  own login (subscription, credential-store key) refused as
   `claude.session_not_signed_in` marks the config dir (`Sessions::observer`),
   bumps the session epoch so the cached resolution is rebuilt, and the next
-  route forgets that dir's answer and asks again. A failed `auth status`
+  route forgets that dir's answer and asks again. A refused setup token
+  (`claude.session_token_refused`) or forced credential
+  (`claude.session_credential_refused`) says how to fix that instead and
+  marks nothing, since `auth status` can't tell (`ClaudeSessionSettings::login_kind`). A failed `auth status`
   leaves the verdict and its guidance. `off` never spawns anything for a
   chat; direct kinds never spawn `claude -p`. The CLI's reports apply the
   same rule and refinement (`report.rs`), and, as the daemon, neither while

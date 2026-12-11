@@ -11,7 +11,7 @@
 //! | 429 with a rejected `rate_limit_event`, or text naming a usage limit | `QuotaExhausted`, `resets_at` from the event |
 //! | 429 otherwise | `RateLimited`, retried after at least 5 s |
 //! | 529, `overloaded_error` | `Backend`, transient `Overloaded` (the executor's 5 s floor) |
-//! | 401, 403, `authentication_failed`, `oauth_org_not_allowed`, `account_on_hold`, `verification_required` | `Authentication`, with what to do |
+//! | 401, 403, `authentication_failed`, `oauth_org_not_allowed`, `account_on_hold`, `verification_required` | `Authentication`, with what to do for the route's login ([`refused_login`]) |
 //! | 402, `billing_error` | `QuotaExhausted` |
 //! | 404, `model_not_found` | `InvalidRequest`: the model isn't available to the login |
 //! | `prompt_too_long`, `blocking_limit`, "prompt is too long" | `ContextOverflow` |
@@ -29,6 +29,7 @@ use crate::{
     external::http::provider_code,
     wire::anthropic::error::{ApiError, ProviderScrub},
 };
+use quip_external_config::{claude::transport::LoginKind, guidance};
 use serde_json::json;
 
 /// The shortest wait before a rate-limited request is sent again: Claude
@@ -42,6 +43,31 @@ pub const SIGNED_OUT: &str = "Claude Code isn't signed in for this chat's config
 /// (CT §11.1): the daemon runs `claude auth status` again before the next
 /// route (CT §3.1).
 pub const NOT_SIGNED_IN: &str = "claude.session_not_signed_in";
+
+/// Words a step refused for its login for the route's login kind (CT
+/// §11.1): a refused `CLAUDE_CODE_OAUTH_TOKEN` or forced credential, which
+/// signing in to Claude Code doesn't fix, gets its own guidance and code.
+/// Returns whether `claude auth status` can tell the login changed, so the
+/// daemon asks it again: only for Claude Code's own login in its config dir
+/// (a subscription or a key in its credential store), and for an unnamed
+/// kind.
+pub(crate) fn refused_login(error: &mut ModelError, kind: Option<LoginKind>) -> bool {
+    let guidance = match kind {
+        Some(LoginKind::SetupToken) => guidance::CLAUDE_SESSION_TOKEN_REFUSED,
+        Some(LoginKind::Direct) => guidance::CLAUDE_SESSION_CREDENTIAL_REFUSED,
+        _ => return true,
+    };
+    error.message = guidance.text.into();
+    // Claude Code's generic category says no more than the status; a
+    // narrower one (an organization, a hold, a verification) stays.
+    if matches!(
+        error.provider_code.as_deref(),
+        Some(NOT_SIGNED_IN | "authentication_failed")
+    ) {
+        error.provider_code = Some(guidance.code.into());
+    }
+    false
+}
 
 /// The authentication categories of Claude Code's error frames.
 const SIGNED_OUT_CATEGORIES: [&str; 4] = [
@@ -478,6 +504,51 @@ mod tests {
             false,
         );
         assert_eq!(error.provider_code.as_deref(), Some(NOT_SIGNED_IN));
+
+        // A setup token or a forced credential: signing in doesn't help,
+        // and `claude auth status` can't tell, so the daemon doesn't ask.
+        for (kind, code, words) in [
+            (
+                LoginKind::SetupToken,
+                "claude.session_token_refused",
+                "claude setup-token",
+            ),
+            (
+                LoginKind::Direct,
+                "claude.session_credential_refused",
+                "transport = \"claude-session\"",
+            ),
+        ] {
+            let mut refused = error.clone();
+            assert!(!refused_login(&mut refused, Some(kind)));
+            assert_eq!(refused.provider_code.as_deref(), Some(code));
+            assert!(refused.message.contains(words), "{}", refused.message);
+            assert_eq!(refused.kind, ErrorKind::Authentication);
+        }
+        // So does Claude Code's generic category; a narrower one stays.
+        let (mut generic, _) = map(
+            None,
+            Some(&assistant("authentication_failed", None, "")),
+            false,
+        );
+        assert!(!refused_login(&mut generic, Some(LoginKind::Direct)));
+        assert_eq!(
+            generic.provider_code.as_deref(),
+            Some("claude.session_credential_refused")
+        );
+        let (mut held, _) = map(None, Some(&assistant("account_on_hold", None, "")), false);
+        assert!(!refused_login(&mut held, Some(LoginKind::SetupToken)));
+        assert_eq!(held.provider_code.as_deref(), Some("account_on_hold"));
+        // Claude Code's own login keeps the sign-in guidance.
+        for kind in [
+            None,
+            Some(LoginKind::Subscription),
+            Some(LoginKind::KeychainKey),
+        ] {
+            let mut own = error.clone();
+            assert!(refused_login(&mut own, kind));
+            assert_eq!(own, error);
+        }
     }
 
     #[test]

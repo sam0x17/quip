@@ -47,7 +47,7 @@ use quip_external_config::{
     EnvView,
     claude::{
         knobs::{EffortKnob, request_max_tokens},
-        transport::SettingSources,
+        transport::{LoginKind, SettingSources},
     },
 };
 use quip_external_session::claude::write::AttachmentLine;
@@ -137,6 +137,11 @@ pub struct ClaudeSessionSettings {
     /// Hears each step's `rate_limit_event` and a step that failed because
     /// Claude Code isn't signed in (CT §3.1, §11.3).
     pub observer: Option<Arc<dyn StepObserver>>,
+    /// The kind of login the route serves (CT §3.1): a step refused for a
+    /// setup token or a forced credential says so instead of asking to sign
+    /// in, and the observer hears it as signed out only for Claude Code's
+    /// own login (and when `None`).
+    pub login_kind: Option<LoginKind>,
 }
 
 /// What a route hears from its steps besides their events: the daemon
@@ -151,7 +156,9 @@ pub trait StepObserver: Send + Sync {
     /// shows it.
     fn rate_limit(&self, info: &RateLimitInfo, notify: bool) -> Option<String>;
     /// The step failed as `Authentication`: Claude Code isn't signed in for
-    /// the profile's config dir, or its login was refused.
+    /// the profile's config dir, or its login was refused. Not heard for a
+    /// setup token or a forced credential ([`ClaudeSessionSettings::login_kind`]),
+    /// which `claude auth status` can't tell changed.
     fn signed_out(&self);
 }
 
@@ -196,6 +203,7 @@ impl ClaudeSessionSettings {
             id: None,
             seals: None,
             observer: None,
+            login_kind: None,
         }
     }
 }
@@ -219,6 +227,7 @@ impl fmt::Debug for ClaudeSessionSettings {
             .field("step_limits", &self.step_limits)
             .field("id", &self.id)
             .field("observer", &self.observer.is_some())
+            .field("login_kind", &self.login_kind)
             .finish_non_exhaustive()
     }
 }
@@ -506,7 +515,8 @@ impl ClaudeSessionProvider {
         )
         .with_audit(&settings.model, Some(audit))
         .with_notices(notices)
-        .with_observer(settings.observer.clone(), settings.report_notices))
+        .with_observer(settings.observer.clone(), settings.report_notices)
+        .with_login(settings.login_kind))
     }
 
     /// What the step should send (CT §12.1).

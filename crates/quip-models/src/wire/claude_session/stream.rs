@@ -59,7 +59,7 @@ use crate::{
         sse::{EventMapper, StopReason},
     },
 };
-use quip_external_config::{EnvView, scrub::Scrubber};
+use quip_external_config::{EnvView, claude::transport::LoginKind, scrub::Scrubber};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -198,6 +198,8 @@ pub struct ClaudeSessionStream {
     /// Whether the step's events reach a user, so a rate-limit warning may
     /// be shown.
     notify: bool,
+    /// The route's login kind, which words a refusal of its login.
+    login: Option<LoginKind>,
 }
 
 impl fmt::Debug for ClaudeSessionStream {
@@ -265,6 +267,7 @@ impl ClaudeSessionStream {
             audit: None,
             observer: None,
             notify: true,
+            login: None,
         }
     }
 
@@ -291,6 +294,13 @@ impl ClaudeSessionStream {
     ) -> Self {
         self.observer = observer;
         self.notify = notify;
+        self
+    }
+
+    /// The route's login kind, which words a step refused for its login
+    /// and says whether the observer hears it as signed out.
+    pub(crate) fn with_login(mut self, login: Option<LoginKind>) -> Self {
+        self.login = login;
         self
     }
 
@@ -422,6 +432,7 @@ impl ClaudeSessionStream {
         self.events.clear();
         self.held_asks.clear();
         if error.kind == ErrorKind::Authentication
+            && super::errors::refused_login(&mut error, self.login)
             && let Some(observer) = &self.observer
         {
             observer.signed_out();

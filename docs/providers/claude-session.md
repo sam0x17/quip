@@ -150,6 +150,8 @@ weekly limit; resets in 2 h 5 min."
 | `claude.session_off` | The transport is off (`[providers.claude.session] enabled = "off"`). |
 | `claude.cli_missing` | The transport would serve the login, but `claude` isn't on the chat's `PATH`. Install Claude Code, or start Quip from a shell whose `PATH` finds it. |
 | `claude.session_not_signed_in` | Claude Code refused the request for its login. Run `claude` and sign in; Quip asks `claude auth status` again before the next request. |
+| `claude.session_token_refused` | Claude refused `CLAUDE_CODE_OAUTH_TOKEN`, which may have expired or been revoked. Run `claude setup-token` for a new one and set it, or unset it so Claude Code uses its own login. |
+| `claude.session_credential_refused` | With `transport = "claude-session"` forcing the transport, the endpoint refused the credential Claude Code sent. Check it with `quip provider check claude`. |
 | `claude.session_calibration_failed` | Calibration of this `claude` binary failed, for example a version that changes the conversation Quip sends; its requests are blocked. An updated Claude Code calibrates again. |
 | `claude.session_version` | Claude Code is older than 2.1.299, the oldest the transport runs. Update Claude Code. A version newer than those Quip was tested with runs once it passes calibration, with a one-time notice. |
 | `claude.session_drift` | Claude Code changed the conversation it sent even after a fresh calibration, or sent a system prompt or tools other than Quip's. The binary is blocked until it changes. |

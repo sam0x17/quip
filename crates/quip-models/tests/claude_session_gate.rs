@@ -13,7 +13,10 @@ mod support;
 
 use quip_external_config::{
     EnvView,
-    claude::models::{ModelSource, ResolvedClaudeModel},
+    claude::{
+        models::{ModelSource, ResolvedClaudeModel},
+        transport::LoginKind,
+    },
 };
 use quip_models::{
     AssistantPart, CompletionRequest, ErrorKind, ImageSource, ModelError, ModelEvent,
@@ -1087,6 +1090,36 @@ async fn the_observer_hears_rate_limits_and_a_signed_out_step() {
     ));
     let error = run(&observed("text")).await.result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Authentication);
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("authentication_failed")
+    );
+    assert_eq!(
+        recorder
+            .signed_out
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // A refused setup token says to replace it, and `claude auth status`
+    // couldn't tell, so the observer doesn't hear it as signed out.
+    rig.fake.push(anthropic::error(
+        401,
+        "authentication_error",
+        "invalid bearer token",
+    ));
+    let observer: Arc<dyn StepObserver> = recorder.clone();
+    let token = rig.provider_with("text", |settings| {
+        settings.observer = Some(observer);
+        settings.login_kind = Some(LoginKind::SetupToken);
+    });
+    let error = run(&token).await.result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Authentication);
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("claude.session_token_refused")
+    );
+    assert!(error.message.contains("claude setup-token"), "{error:?}");
     assert_eq!(
         recorder
             .signed_out

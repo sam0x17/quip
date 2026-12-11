@@ -386,6 +386,21 @@ pub const CLAUDE_SESSION_NOT_SIGNED_IN: Guidance = Guidance {
     text: "Claude Code isn't signed in for this chat's config dir. Run `claude` in a terminal and sign in, then retry. Quip doesn't sign in for you.",
 };
 
+/// A Claude-session step with `CLAUDE_CODE_OAUTH_TOKEN` was refused for its
+/// login (CT §11.1): signing in to Claude Code doesn't help, since the token
+/// comes first.
+pub const CLAUDE_SESSION_TOKEN_REFUSED: Guidance = Guidance {
+    code: "claude.session_token_refused",
+    text: "Claude refused CLAUDE_CODE_OAUTH_TOKEN, which may have expired or been revoked. Run `claude setup-token` for a new token and set it, or unset CLAUDE_CODE_OAUTH_TOKEN so Claude Code uses its own login, then retry.",
+};
+
+/// A step of a usable credential the Claude-session transport serves only
+/// because `transport = "claude-session"` forces it was refused (CT §11.1).
+pub const CLAUDE_SESSION_CREDENTIAL_REFUSED: Guidance = Guidance {
+    code: "claude.session_credential_refused",
+    text: "The endpoint refused the credential Claude Code sent for this chat, through the Claude-session transport that [providers.claude] transport = \"claude-session\" forces. Check that credential with `quip provider check claude`, then retry.",
+};
+
 /// The Claude-session transport would serve the login, but `claude` isn't
 /// on the chat's `PATH`.
 pub const CLAUDE_CLI_MISSING: Guidance = Guidance {

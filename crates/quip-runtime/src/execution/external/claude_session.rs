@@ -494,6 +494,7 @@ impl ExternalProviders {
             id: Some(model.row.id.clone()),
             seals: Some(Arc::clone(state.seals())),
             observer: Some(self.sessions.observer(&route.config_dir)),
+            login_kind: Some(route.kind),
             ..ClaudeSessionSettings::new(
                 external.wire_model.clone(),
                 model.traits.clone(),
@@ -984,6 +985,7 @@ mod tests {
         assert_eq!(step.started, started(session));
         assert!(step.started.as_deref().is_some_and(|date| date.len() == 10));
         assert!(step.report_notices && step.observer.is_some() && step.scrub.is_some());
+        assert_eq!(step.login_kind, Some(LoginKind::Subscription));
         assert_eq!(step.version.as_deref(), Some("2.1.340"));
         assert_eq!(routed.permit.available_permits(), 2);
 
