@@ -130,15 +130,25 @@ impl App {
         true
     }
 
-    /// Pi's refusal while compaction runs, manual or automatic, or while a
-    /// response streams.
+    /// `/reload` while a command's receipt is pending. Pi's refusals need no
+    /// receipt, so they answer at once and clear the editor; any other
+    /// `/reload` waits for the receipt with the draft kept, as other input
+    /// does, which `None` says.
+    pub(super) fn reload_while_pending(&mut self, actions: &mpsc::Sender<Action>) -> Option<bool> {
+        (self.editor.text().trim() == "/reload" && self.reload_refusal().is_some())
+            .then(|| self.command("/reload", actions))
+    }
+
+    /// Pi's refusal while compaction runs, manual or automatic, or a branch
+    /// summary, which Pi's `isCompacting` includes, or while a response
+    /// streams.
     fn reload_refusal(&self) -> Option<&'static str> {
         let compacting = self.is_working()
             && self
                 .preview
                 .as_ref()
                 .is_some_and(|preview| preview.phase == TurnPhase::Compacting);
-        if self.compaction.is_some() || compacting {
+        if self.compaction.is_some() || self.branch_summary_working() || compacting {
             Some(WAIT_FOR_COMPACTION)
         } else if self.is_working() {
             Some(WAIT_FOR_RESPONSE)

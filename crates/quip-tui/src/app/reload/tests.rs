@@ -137,6 +137,54 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
     assert!(app.editor.is_empty());
 }
 
+/// The transcript's warning rows.
+fn warnings(app: &mut App) -> Vec<String> {
+    screen(app)
+        .into_iter()
+        .filter(|row| row.starts_with(" Warning: "))
+        .collect()
+}
+
+#[test]
+fn reload_refuses_at_once_while_a_receipt_is_pending_but_otherwise_waits_for_it() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    // A branch summary waits for its receipt; Pi's `isCompacting` covers
+    // it.
+    app.tree = Some(crate::app::tree::Picker::summarizing(id));
+    app.pending = true;
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert!(app.editor.is_empty());
+    assert_eq!(
+        warnings(&mut app),
+        [" Warning: Wait for compaction to finish before reloading."]
+    );
+    app.tree = None;
+    // So does a running turn's pause after Escape.
+    app.run = Some(running(&app));
+    assert!(!enter(&mut app, " /reload ", &tx));
+    assert!(app.editor.is_empty());
+    assert_eq!(
+        warnings(&mut app)[1..],
+        [" Warning: Wait for the current response to finish before reloading."]
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(app.reload.is_none());
+    // With nothing to refuse, `/reload` waits for the receipt like other
+    // input, and the draft stays.
+    app.run = None;
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert_eq!(app.editor.text(), "/reload");
+    assert_eq!(
+        app.status,
+        "Waiting for the command receipt; your draft is preserved."
+    );
+    assert_eq!(warnings(&mut app).len(), 2);
+    assert!(rx.try_recv().is_err());
+    assert!(app.reload.is_none());
+}
+
 #[test]
 fn the_reload_box_takes_the_editors_place_and_every_key_but_a_double_ctrl_c() {
     let mut app = attached();

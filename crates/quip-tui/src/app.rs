@@ -1517,9 +1517,8 @@ impl App {
             if self.compaction.is_some() && self.editor.text().trim() == "/quit" {
                 return true;
             }
-            // Pi answers `/reload` during compaction with its warning.
-            if self.compaction.is_some() && self.editor.text().trim() == "/reload" {
-                return self.command("/reload", actions);
+            if let Some(quit) = self.reload_while_pending(actions) {
+                return quit;
             }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
