@@ -85,6 +85,15 @@ provider and its source, the endpoint, credential slot, header and query
 names, billing, the catalog source, models and the ones not yet drivable,
 plus `codex --version`, the explicit `codex login status` cross-check, which
 can narrow `codex.needs_codex_login`, and a `GET <base_url>/models` probe.
+`providers::claude_checks` and `codex_checks` turn either report into
+`quip provider check`'s lines, and `provenance` gives `quip provider show`'s
+fields. `CheckProvider` runs them in the daemon for `/login`'s Recheck: the
+daemon drops the chat's cached resolutions and Claude Code login answers,
+resolves the provider again from the chat's snapshot and working directory,
+runs the explicit cross-check and the probe on a blocking thread, two checks
+at a time, and returns a `ProviderCheckReport` of labels. A disabled
+provider's status code says whether it is off in settings
+(`claude.disabled`, `codex.disabled`) or what `auto` found missing.
 
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,

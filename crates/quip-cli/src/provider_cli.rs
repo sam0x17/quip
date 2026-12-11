@@ -14,20 +14,24 @@ use quip_runtime::{
     RuntimeError, RuntimePaths,
     chat_setup::ModelRequest,
     providers::{
-        ClaudeReport, ClaudeVerdict, CodexLoginCheck, CodexReport, CodexVerdict, EnvView,
-        LoginCheck, ProcessSpawner, Reachability, Spawner,
+        ClaudeReport, ClaudeVerdict, CodexReport, CodexVerdict, EnvView, ProcessSpawner, Spawner,
+        codex_credential, credential_label, wire_label,
     },
     settings::{ProviderEnabled, ProvidersSettings, SettingsError, SettingsStore},
 };
 use quip_types::{
-    Billing, ChatModel, ClientAction, CredentialSlot, ErrorCode, ExternalProviderId,
-    PiThinkingLevel, ProviderState, ProviderStatus, ServerResult, SessionId,
+    ChatModel, ClientAction, CredentialSlot, ErrorCode, ExternalProviderId, PiThinkingLevel,
+    ProviderState, ProviderStatus, ServerResult, SessionId,
 };
 use serde_json::{Value, json};
 use std::{
     error::Error,
     io::{self, Write},
     path::PathBuf,
+};
+
+pub use quip_runtime::providers::{
+    Level, Mode, Outcome, ProviderCheck, claude_checks, codex_checks,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -314,14 +318,6 @@ fn credential_kind(slots: &[CredentialSlot]) -> Option<&'static str> {
     }
 }
 
-fn credential_label(slots: &[CredentialSlot]) -> String {
-    slots
-        .iter()
-        .map(CredentialSlot::label)
-        .collect::<Vec<_>>()
-        .join(" and ")
-}
-
 /// What a chat started here shows, in one phrase.
 fn status_phrase(report: &ClaudeReport) -> String {
     phrase("claude", report.state(), report.enabled, report.code)
@@ -340,16 +336,6 @@ fn phrase(key: &str, state: ProviderState, enabled: ProviderEnabled, code: Optio
         }
         ProviderState::Disabled => format!("not configured ({code})"),
         ProviderState::Unavailable | ProviderState::Unknown => format!("unavailable ({code})"),
-    }
-}
-
-/// `Bearer token (experimental_bearer_token, ~/.codex/config.toml)`, or
-/// `no credential` for a provider that needs none.
-fn codex_credential(report: &CodexReport) -> String {
-    if report.credentials.is_empty() {
-        "no credential".into()
-    } else {
-        credential_label(&report.credentials)
     }
 }
 
@@ -460,12 +446,6 @@ fn short(tokens: u64) -> String {
     } else {
         tokens.to_string()
     }
-}
-
-fn wire_label(id: &str) -> &str {
-    id.strip_prefix(CLAUDE_PREFIX)
-        .or_else(|| id.strip_prefix(CODEX_PREFIX))
-        .unwrap_or(id)
 }
 
 /// One model in `quip provider show` and its `--json`.
@@ -651,39 +631,8 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
         if report.enabled != ProviderEnabled::Off {
             text.push_str(&field("enabled", enabled_label(report.enabled)));
         }
-        if let Some(dir) = &report.config_dir {
-            text.push_str(&field("config", dir));
-        }
-        if let Some(endpoint) = &report.endpoint {
-            let source = endpoint.source.as_ref().map_or_else(
-                || "default".to_owned(),
-                |(variable, layer)| format!("{variable}, {layer}"),
-            );
-            text.push_str(&field("endpoint", format!("{}  ({source})", endpoint.url)));
-        }
-        for (index, slot) in report.credentials.iter().enumerate() {
-            let name = if index == 0 { "credential" } else { "" };
-            text.push_str(&field(
-                name,
-                format!("{}  ({}, {})", slot.kind(), slot.source, slot.layer),
-            ));
-        }
-        if !report.headers.is_empty() {
-            text.push_str(&field(
-                "headers",
-                format!("{}  (ANTHROPIC_CUSTOM_HEADERS)", report.headers.join(", ")),
-            ));
-        }
-        for notice in &report.notices {
-            if notice.code == "claude.project_settings_ignored" {
-                text.push_str(&field("project", &notice.text));
-            }
-        }
-        if let Some((id, source)) = &report.default_model {
-            text.push_str(&field("default", format!("{}  ({source})", wire_label(id))));
-        }
-        if let Some(billing) = report.billing {
-            text.push_str(&field("billing", billing_label(billing)));
+        for line in report.provenance() {
+            text.push_str(&field(&line.name, &line.value));
         }
         if report.verdict == ClaudeVerdict::Ready {
             text.push_str(&model_lines(&models));
@@ -700,14 +649,6 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
         Ok(())
     } else {
         Err(CliExit::new(ExitCode::Blocked, status_phrase(&report)).into())
-    }
-}
-
-fn billing_label(billing: Billing) -> &'static str {
-    match billing {
-        Billing::Metered => "metered (Anthropic API)",
-        Billing::Unknown => "unknown (custom endpoint)",
-        Billing::Free => "free",
     }
 }
 
@@ -832,24 +773,6 @@ fn codex_heading(cli: Option<&quip_runtime::providers::CodexCli>) -> String {
     }
 }
 
-fn catalog_label(source: quip_runtime::providers::CatalogSource) -> &'static str {
-    use quip_runtime::providers::CatalogSource;
-    match source {
-        CatalogSource::ModelCatalogJson => "model_catalog_json",
-        CatalogSource::ModelsCache => "models_cache.json",
-        CatalogSource::Bundled => "codex debug models --bundled",
-        CatalogSource::Unavailable => "none (no catalog file and no codex on PATH)",
-    }
-}
-
-fn codex_billing_label(billing: Billing) -> &'static str {
-    match billing {
-        Billing::Metered => "metered (OpenAI API)",
-        Billing::Unknown => "unknown (custom endpoint)",
-        Billing::Free => "free (local provider)",
-    }
-}
-
 /// `quip provider show codex`: provenance, models and guidance (EP §6.8).
 fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
     let settings = saved_providers(paths)?;
@@ -905,45 +828,8 @@ fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<
         if report.enabled != ProviderEnabled::Off {
             text.push_str(&field("enabled", enabled_label(report.enabled)));
         }
-        if let Some(home) = &report.codex_home {
-            text.push_str(&field("home", home));
-        }
-        if let Some(profile) = &report.profile {
-            text.push_str(&field("profile", profile));
-        }
-        if let Some(provider) = &report.provider {
-            text.push_str(&field(
-                "provider",
-                format!("{}  ({})", provider.id, provider.source),
-            ));
-        }
-        if let Some(endpoint) = &report.endpoint {
-            text.push_str(&field(
-                "endpoint",
-                format!("{}  ({})", endpoint.url, endpoint.source),
-            ));
-        }
-        if report.verdict == CodexVerdict::Ready {
-            let credential = match &report.credential {
-                Some(source) => format!("Bearer token  ({source})"),
-                None => "none  (requires_openai_auth = false)".into(),
-            };
-            text.push_str(&field("credential", credential));
-        }
-        if !report.headers.is_empty() {
-            text.push_str(&field("headers", report.headers.join(", ")));
-        }
-        if !report.query.is_empty() {
-            text.push_str(&field("query", report.query.join(", ")));
-        }
-        if let Some((id, source)) = &report.default_model {
-            text.push_str(&field("default", format!("{}  ({source})", wire_label(id))));
-        }
-        if let Some(billing) = report.billing {
-            text.push_str(&field("billing", codex_billing_label(billing)));
-        }
-        if let Some(catalog) = report.catalog {
-            text.push_str(&field("catalog", catalog_label(catalog)));
+        for line in report.provenance() {
+            text.push_str(&field(&line.name, &line.value));
         }
         if report.verdict == CodexVerdict::Ready {
             text.push_str(&model_lines(&models));
@@ -967,345 +853,6 @@ fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<
     } else {
         Err(CliExit::new(ExitCode::Blocked, codex_phrase(&report)).into())
     }
-}
-
-/// How bad a check line is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Ok,
-    Notice,
-    Failed,
-}
-
-/// One `[status] name  detail` line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderCheck {
-    pub name: &'static str,
-    pub level: Level,
-    pub detail: String,
-}
-
-/// What `quip provider check` exits with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Ok,
-    /// Not configured, unsupported or refused: 3.
-    Unusable,
-    /// The endpoint did not answer: 8.
-    Unreachable,
-    /// The endpoint rejected the credential: 9.
-    Rejected,
-}
-
-/// Which command the checks are for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// `quip provider check`: every line.
-    Check,
-    /// `quip doctor`: the login cross-check only when it disagrees.
-    Doctor,
-}
-
-/// The provider checks of EP §8.2, in order: `cli`, `version`,
-/// `credential` (or `guard` for a refused destination), `login`,
-/// `reachable` (only with a usable credential), then the notices: `project`,
-/// `managed`, `tls`, `guard` for a gateway that answered with subscription
-/// headers (EP §4.1.7), and `config`.
-pub async fn claude_checks(
-    report: &mut ClaudeReport,
-    spawner: &dyn Spawner,
-    mode: Mode,
-) -> (Vec<ProviderCheck>, Outcome) {
-    let mut checks = Vec::new();
-    let mut push = |name, level, detail: String| {
-        checks.push(ProviderCheck {
-            name,
-            level,
-            detail,
-        });
-    };
-    let cli = report.cli(spawner);
-    match &cli {
-        Some(cli) => match &cli.version {
-            Some(version) => push(
-                "providers.claude.cli",
-                Level::Ok,
-                format!("Claude Code {version} on PATH"),
-            ),
-            None => push(
-                "providers.claude.cli",
-                Level::Notice,
-                "claude is on PATH, but `claude --version` failed".into(),
-            ),
-        },
-        None => push(
-            "providers.claude.cli",
-            Level::Notice,
-            "Claude Code is not on PATH; Quip reads its configuration without it".into(),
-        ),
-    }
-    if let Some(drift) = cli.as_ref().and_then(|cli| cli.drift()) {
-        push("providers.claude.version", Level::Notice, drift);
-    }
-    // The cross-check runs first: it can refine the credential verdict.
-    let login = report.check_login(spawner);
-    let credential_name = if report.verdict == ClaudeVerdict::Refused {
-        "providers.claude.guard"
-    } else {
-        "providers.claude.credential"
-    };
-    let ready = report.verdict == ClaudeVerdict::Ready;
-    match (&report.endpoint, ready) {
-        (Some(endpoint), true) => push(
-            credential_name,
-            Level::Ok,
-            format!(
-                "{} -> {}",
-                credential_label(&report.credentials),
-                endpoint.host
-            ),
-        ),
-        _ => push(
-            credential_name,
-            Level::Failed,
-            report.guidance.clone().unwrap_or_default(),
-        ),
-    }
-    let login_line = match login {
-        LoginCheck::Agrees(label) => (mode == Mode::Check)
-            .then(|| (Level::Ok, format!("claude auth status agrees: {label}"))),
-        LoginCheck::Differs { reported, quip } => Some((
-            Level::Notice,
-            format!("claude auth status reports {reported}; Quip uses {quip}"),
-        )),
-        LoginCheck::Refined(code) => Some((
-            Level::Notice,
-            format!("claude auth status narrows the reason to {code}"),
-        )),
-        LoginCheck::Reported(label) => (mode == Mode::Check)
-            .then(|| (Level::Ok, format!("claude auth status reports {label}"))),
-        LoginCheck::UsesProfile { reported, profile } => Some((
-            Level::Notice,
-            format!(
-                "claude auth status reports {reported}, no claude.ai login, so Quip uses \
-                 {profile}"
-            ),
-        )),
-        LoginCheck::NoCli => None,
-        LoginCheck::Failed(text) => Some((Level::Notice, text)),
-    };
-    if let Some((level, detail)) = login_line {
-        push("providers.claude.login", level, detail);
-    }
-    let mut outcome = if ready {
-        Outcome::Ok
-    } else {
-        Outcome::Unusable
-    };
-    if let Some(probe) = report.probe().await {
-        let host = report
-            .endpoint
-            .as_ref()
-            .map_or("the endpoint", |endpoint| endpoint.host.as_str());
-        match probe {
-            Ok(Reachability::Listed(status)) => push(
-                "providers.claude.reachable",
-                Level::Ok,
-                format!("GET /v1/models {status}"),
-            ),
-            Ok(Reachability::NoModelsApi) => push(
-                "providers.claude.reachable",
-                Level::Ok,
-                "GET /v1/models 404 (reachable, without a Models API)".into(),
-            ),
-            Ok(Reachability::Rejected(status)) => {
-                outcome = Outcome::Rejected;
-                push(
-                    "providers.claude.reachable",
-                    Level::Failed,
-                    format!(
-                        "GET /v1/models {status}: {host} rejected the {}",
-                        credential_label(&report.credentials)
-                    ),
-                );
-            }
-            Ok(Reachability::Status(status)) => push(
-                "providers.claude.reachable",
-                Level::Notice,
-                format!("GET /v1/models {status}"),
-            ),
-            Err(message) => {
-                outcome = Outcome::Unreachable;
-                push(
-                    "providers.claude.reachable",
-                    Level::Failed,
-                    format!("{host} did not answer GET /v1/models: {message}"),
-                );
-            }
-        }
-    }
-    for notice in &report.notices {
-        let name = match notice.code {
-            "claude.project_settings_ignored" => "providers.claude.project",
-            "claude.managed_may_apply"
-            | "claude.managed_by_host"
-            | "claude.force_login_method"
-            | "claude.allowed_providers"
-            | "claude.model_not_available" => "providers.claude.managed",
-            "claude.plain_http" => "providers.claude.tls",
-            "claude.subscription_gateway" => "providers.claude.guard",
-            _ => "providers.claude.config",
-        };
-        push(name, Level::Notice, notice.text.clone());
-    }
-    (checks, outcome)
-}
-
-/// The Codex checks of EP §8.2, in order: `cli`, `version`, `credential`
-/// (or `guard` for a refused destination), `login`, `reachable` (only with
-/// a usable provider), then the notices: `project`, `managed`, `tls`,
-/// `guard` for a gateway that answered with subscription headers, and
-/// `config`.
-pub async fn codex_checks(
-    report: &mut CodexReport,
-    spawner: &dyn Spawner,
-    mode: Mode,
-) -> (Vec<ProviderCheck>, Outcome) {
-    let mut checks = Vec::new();
-    let mut push = |name, level, detail: String| {
-        checks.push(ProviderCheck {
-            name,
-            level,
-            detail,
-        });
-    };
-    let cli = report.cli(spawner);
-    match &cli {
-        Some(cli) => match &cli.version {
-            Some(version) => push(
-                "providers.codex.cli",
-                Level::Ok,
-                format!("Codex {version} on PATH"),
-            ),
-            None => push(
-                "providers.codex.cli",
-                Level::Notice,
-                "codex is on PATH, but `codex --version` failed".into(),
-            ),
-        },
-        None => push(
-            "providers.codex.cli",
-            Level::Notice,
-            "Codex is not on PATH; Quip reads its configuration without it".into(),
-        ),
-    }
-    if let Some(drift) = cli.as_ref().and_then(|cli| cli.drift()) {
-        push("providers.codex.version", Level::Notice, drift);
-    }
-    // The cross-check runs first: it can refine the credential verdict.
-    let login = report.check_login(spawner);
-    let credential_name = if report.verdict == CodexVerdict::Refused {
-        "providers.codex.guard"
-    } else {
-        "providers.codex.credential"
-    };
-    let ready = report.verdict == CodexVerdict::Ready;
-    match (&report.endpoint, ready) {
-        (Some(endpoint), true) => push(
-            credential_name,
-            Level::Ok,
-            format!(
-                "{} -> {}",
-                report
-                    .credential
-                    .clone()
-                    .unwrap_or_else(|| "no credential (requires_openai_auth = false)".into()),
-                endpoint.host
-            ),
-        ),
-        _ => push(
-            credential_name,
-            Level::Failed,
-            report.guidance.clone().unwrap_or_default(),
-        ),
-    }
-    let login_line = match login {
-        CodexLoginCheck::Refined(code) => Some((
-            Level::Notice,
-            format!("codex login status narrows the reason to {code}"),
-        )),
-        CodexLoginCheck::Reported(phrase) => (mode == Mode::Check).then(|| {
-            let said = if phrase.is_empty() {
-                "names no login Quip knows".to_owned()
-            } else {
-                format!("reports {phrase}")
-            };
-            (Level::Ok, format!("codex login status {said}"))
-        }),
-        CodexLoginCheck::NoCli => None,
-        CodexLoginCheck::Failed(text) => Some((Level::Notice, text)),
-    };
-    if let Some((level, detail)) = login_line {
-        push("providers.codex.login", level, detail);
-    }
-    let mut outcome = if ready {
-        Outcome::Ok
-    } else {
-        Outcome::Unusable
-    };
-    if let Some(probe) = report.probe().await {
-        let host = report
-            .endpoint
-            .as_ref()
-            .map_or("the endpoint", |endpoint| endpoint.host.as_str());
-        match probe {
-            Ok(Reachability::Listed(status)) => push(
-                "providers.codex.reachable",
-                Level::Ok,
-                format!("GET /models {status}"),
-            ),
-            Ok(Reachability::NoModelsApi) => push(
-                "providers.codex.reachable",
-                Level::Ok,
-                "GET /models 404 (reachable, without a models list)".into(),
-            ),
-            Ok(Reachability::Rejected(status)) => {
-                outcome = Outcome::Rejected;
-                push(
-                    "providers.codex.reachable",
-                    Level::Failed,
-                    format!(
-                        "GET /models {status}: {host} rejected the {}",
-                        codex_credential(report)
-                    ),
-                );
-            }
-            Ok(Reachability::Status(status)) => push(
-                "providers.codex.reachable",
-                Level::Notice,
-                format!("GET /models {status}"),
-            ),
-            Err(message) => {
-                outcome = Outcome::Unreachable;
-                push(
-                    "providers.codex.reachable",
-                    Level::Failed,
-                    format!("{host} did not answer GET /models: {message}"),
-                );
-            }
-        }
-    }
-    for notice in &report.notices {
-        let name = match notice.code {
-            "codex.project_untrusted" => "providers.codex.project",
-            "codex.managed_may_apply" => "providers.codex.managed",
-            "codex.plain_http" => "providers.codex.tls",
-            "codex.subscription_gateway" => "providers.codex.guard",
-            _ => "providers.codex.config",
-        };
-        push(name, Level::Notice, notice.text.clone());
-    }
-    (checks, outcome)
 }
 
 /// One provider's lines and what it makes `quip provider check` exit with.

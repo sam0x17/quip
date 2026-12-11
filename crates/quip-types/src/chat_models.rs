@@ -1,4 +1,4 @@
-use crate::{DisplayProfile, Revision, SessionId};
+use crate::{DisplayProfile, Revision, SessionId, TimestampMs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -411,7 +411,10 @@ pub struct ProviderStatus {
     pub provider_id: ExternalProviderId,
     pub state: ProviderState,
     /// The reason code when unavailable, such as
-    /// `claude.no_usable_credential`.
+    /// `claude.no_usable_credential`. A disabled provider says why it is
+    /// hidden: `claude.disabled` (or `codex.disabled`) when it is off in
+    /// settings, else what `auto` found missing. Older daemons leave it
+    /// empty for a disabled provider.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub code: String,
     /// The guidance for `code` (EP §4.5).
@@ -435,6 +438,136 @@ impl ProviderStatus {
             .collect::<Vec<_>>()
             .join(" and ")
     }
+
+    /// Whether the provider is off in Quip's settings, as opposed to hidden
+    /// by `auto` because nothing is configured.
+    pub fn off_in_settings(&self) -> bool {
+        self.state == ProviderState::Disabled
+            && self.code == format!("{}.disabled", self.provider_id.key())
+    }
+
+    /// How the provider authenticates, for `/login`'s tag (EP §6.5): from
+    /// the slots a ready provider fills, or from the reason an unusable one
+    /// names. `None` when there is no credential to describe: a provider
+    /// that needs none, nothing configured, or a reason about something
+    /// else.
+    pub fn auth(&self) -> Option<ProviderAuth> {
+        if self.state == ProviderState::Ready {
+            if self.credentials.is_empty() {
+                return None;
+            }
+            // A ready provider never sends a subscription credential: the
+            // resolver refuses those.
+            let command = self
+                .credentials
+                .iter()
+                .any(|slot| COMMAND_SOURCES.contains(&slot.source.as_str()));
+            return Some(if command {
+                ProviderAuth::Account
+            } else {
+                ProviderAuth::ApiKey
+            });
+        }
+        let (_, reason) = self.code.split_once('.')?;
+        Some(match reason {
+            "subscription"
+            | "subscription_gateway"
+            | "setup_token"
+            | "oauth_shaped_token"
+            | "chatgpt"
+            | "chatgpt_token"
+            | "chatgpt_backend"
+            | "token_login" => ProviderAuth::Subscription,
+            "keychain_key" | "api_key_login" | "missing_env_key" => ProviderAuth::ApiKey,
+            "helper_relative"
+            | "helper_failed"
+            | "helper_not_yet"
+            | "profile_not_yet"
+            | "auth_command_not_yet"
+            | "ant_missing"
+            | "ant_failed"
+            | "profile_unreadable"
+            | "profile_unconfirmed"
+            | "federation_incomplete"
+            | "command_no_home"
+            | "auth_command_failed" => ProviderAuth::Account,
+            _ => return None,
+        })
+    }
+}
+
+/// The slot sources whose value a command prints: `apiKeyHelper`, the `ant`
+/// CLI's token, and a Codex provider's `[auth]` command.
+const COMMAND_SOURCES: [&str; 3] = ["apiKeyHelper", "ant", "auth.command"];
+
+/// How a provider authenticates, as Pi 1.8's `/login` tags it (EP §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderAuth {
+    /// An API key or a bearer token, from the environment or settings.
+    ApiKey,
+    /// A credential a command prints: `apiKeyHelper`, an Anthropic profile's
+    /// `ant` token, or a Codex `[auth]` command.
+    Account,
+    /// A Claude subscription or a ChatGPT login.
+    Subscription,
+}
+
+impl ProviderAuth {
+    /// Pi's tag text: `API key`, `account` or `subscription`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ApiKey => "API key",
+            Self::Account => "account",
+            Self::Subscription => "subscription",
+        }
+    }
+}
+
+/// One provider's explicit checks for a chat (EP §6.5, §8.2), as `/login`'s
+/// detail panel shows them: labels only, never a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCheckReport {
+    pub session_id: SessionId,
+    pub provider: ExternalProviderId,
+    /// Where the endpoint, credential and default model come from, as
+    /// `quip provider show` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<ProviderField>,
+    /// `quip provider check`'s lines, in its order: the CLI and its version,
+    /// the credential, the CLI's own cross-check, reachability, then
+    /// notices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<ProviderCheckLine>,
+    pub checked_at: TimestampMs,
+}
+
+/// One `name  value` line of a provider's provenance. A continuation line,
+/// such as a second credential slot, has an empty name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderField {
+    pub name: String,
+    pub value: String,
+}
+
+/// One check, as `quip provider check` prints it: `[level] name  detail`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCheckLine {
+    /// Such as `providers.claude.reachable`.
+    pub name: String,
+    pub level: CheckLevel,
+    pub detail: String,
+}
+
+/// How a check went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckLevel {
+    Ok,
+    Notice,
+    Failed,
+    /// A level a newer daemon reports.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why a run stopped before its first model request: the provider of the
@@ -919,6 +1052,153 @@ mod tests {
             layer: "environment".into(),
         };
         assert_eq!(key.label(), "API key (ANTHROPIC_API_KEY, environment)");
+    }
+
+    #[test]
+    fn provider_statuses_name_their_auth_type_and_whether_they_are_off() {
+        let status = |provider_id, state, code: &str, sources: &[&str]| ProviderStatus {
+            provider_id,
+            state,
+            code: code.into(),
+            guidance: String::new(),
+            credentials: sources
+                .iter()
+                .map(|source| CredentialSlot {
+                    header: "authorization".into(),
+                    source: (*source).into(),
+                    layer: "environment".into(),
+                })
+                .collect(),
+            endpoint: String::new(),
+        };
+        use ExternalProviderId::{Claude, Codex};
+        use ProviderState::{Disabled, Ready, Unavailable};
+        let cases = [
+            (
+                status(Claude, Ready, "", &["ANTHROPIC_AUTH_TOKEN"]),
+                Some(ProviderAuth::ApiKey),
+            ),
+            (
+                status(Claude, Ready, "", &["apiKeyHelper"]),
+                Some(ProviderAuth::Account),
+            ),
+            (
+                status(Claude, Ready, "", &["ant"]),
+                Some(ProviderAuth::Account),
+            ),
+            (
+                status(Codex, Ready, "", &["auth.command"]),
+                Some(ProviderAuth::Account),
+            ),
+            (status(Codex, Ready, "", &[]), None),
+            (
+                status(Claude, Unavailable, "claude.subscription", &[]),
+                Some(ProviderAuth::Subscription),
+            ),
+            (
+                status(Codex, Disabled, "codex.chatgpt", &[]),
+                Some(ProviderAuth::Subscription),
+            ),
+            (
+                status(Claude, Unavailable, "claude.keychain_key", &[]),
+                Some(ProviderAuth::ApiKey),
+            ),
+            (
+                status(Claude, Unavailable, "claude.ant_failed", &[]),
+                Some(ProviderAuth::Account),
+            ),
+            (status(Claude, Disabled, "claude.disabled", &[]), None),
+            (
+                status(Claude, Disabled, "claude.no_usable_credential", &[]),
+                None,
+            ),
+            (status(Codex, Disabled, "", &[]), None),
+        ];
+        for (status, auth) in cases {
+            assert_eq!(status.auth(), auth, "{status:?}");
+        }
+        assert_eq!(ProviderAuth::ApiKey.label(), "API key");
+        assert_eq!(ProviderAuth::Account.label(), "account");
+        assert_eq!(ProviderAuth::Subscription.label(), "subscription");
+
+        assert!(status(Claude, Disabled, "claude.disabled", &[]).off_in_settings());
+        assert!(status(Codex, Disabled, "codex.disabled", &[]).off_in_settings());
+        assert!(!status(Codex, Disabled, "claude.disabled", &[]).off_in_settings());
+        assert!(!status(Claude, Disabled, "claude.no_home", &[]).off_in_settings());
+        // An older daemon leaves a disabled provider's code empty.
+        assert!(!status(Claude, Disabled, "", &[]).off_in_settings());
+    }
+
+    #[test]
+    fn provider_check_reports_have_a_stable_wire_form() {
+        let report = ProviderCheckReport {
+            session_id: SessionId::new(),
+            provider: ExternalProviderId::Codex,
+            provenance: vec![ProviderField {
+                name: "endpoint".into(),
+                value: "https://api.openai.com/v1  (built-in openai)".into(),
+            }],
+            checks: vec![ProviderCheckLine {
+                name: "providers.codex.reachable".into(),
+                level: CheckLevel::Ok,
+                detail: "GET /models 200".into(),
+            }],
+            checked_at: 7,
+        };
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "session_id": report.session_id,
+                "provider": "codex",
+                "provenance": [{
+                    "name": "endpoint",
+                    "value": "https://api.openai.com/v1  (built-in openai)",
+                }],
+                "checks": [{
+                    "name": "providers.codex.reachable",
+                    "level": "ok",
+                    "detail": "GET /models 200",
+                }],
+                "checked_at": 7,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ProviderCheckReport>(wire).unwrap(),
+            report
+        );
+        let newer: ProviderCheckReport = serde_json::from_value(serde_json::json!({
+            "session_id": report.session_id,
+            "provider": "claude",
+            "checks": [{"name": "providers.claude.x", "level": "skipped", "detail": ""}],
+            "checked_at": 1,
+            "extra": true,
+        }))
+        .unwrap();
+        assert!(newer.provenance.is_empty());
+        assert_eq!(newer.checks[0].level, CheckLevel::Unknown);
+
+        let request = serde_json::to_value(crate::ClientAction::CheckProvider {
+            session_id: report.session_id,
+            provider: ExternalProviderId::Claude,
+        })
+        .unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({
+                "type": "check_provider",
+                "data": {"session_id": report.session_id, "provider": "claude"},
+            })
+        );
+        let reply =
+            serde_json::to_value(crate::ServerResult::ProviderCheck(Box::new(report.clone())))
+                .unwrap();
+        assert_eq!(reply["type"], "provider_check");
+        let crate::ServerResult::ProviderCheck(decoded) = serde_json::from_value(reply).unwrap()
+        else {
+            panic!("expected a provider check");
+        };
+        assert_eq!(*decoded, report);
     }
 
     #[test]

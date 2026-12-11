@@ -577,6 +577,24 @@ impl Supervisor {
             ClientAction::ListChatModels => Ok(ServerResult::ChatModelCatalog(
                 self.config.chat_model_catalog(),
             )),
+            ClientAction::CheckProvider {
+                session_id,
+                provider,
+            } => match self
+                .provider_check(session_id, provider, control.ephemeral)
+                .await
+            {
+                Ok(check) => {
+                    // The checks spawn CLIs and wait on the network, so they
+                    // run beside the supervisor's loop, not in it.
+                    let reply = control.reply;
+                    tokio::spawn(async move {
+                        let _ = reply.send(Ok(check.await));
+                    });
+                    return;
+                }
+                Err(error) => Err(error),
+            },
             ClientAction::SetChatModels(update) => {
                 self.chat_models(update.session_id, Some(update), control.ephemeral)
                     .await

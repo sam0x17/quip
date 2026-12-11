@@ -1,0 +1,608 @@
+//! The provider checks of EP §8.2 and the provenance of EP §6.8, shared by
+//! `quip provider check`, `quip doctor`, `quip provider show` and `/login`'s
+//! Recheck (EP §6.5), which the daemon runs with a chat's environment
+//! snapshot and working directory.
+//!
+//! Everything here is a label: variable and header names, settings layers,
+//! paths and hosts. The explicit `claude auth status --json` and `codex
+//! login status` cross-checks run only through a spawner that allows
+//! explicit queries, and only from these explicit actions (EP §4.1.4).
+
+use super::ChatEnvironment;
+use super::codex_report::{CodexLoginCheck, CodexReport, CodexVerdict};
+use super::report::{ClaudeReport, ClaudeVerdict, LoginCheck};
+use crate::settings::ProvidersSettings;
+use quip_external_config::{ProcessSpawner, Spawner};
+use quip_models::wire::anthropic::Reachability;
+use quip_types::{
+    Billing, CheckLevel, CredentialSlot, ExternalProviderId, ProviderCheckLine,
+    ProviderCheckReport, ProviderField, SessionId,
+};
+
+/// How bad a check line is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    Notice,
+    Failed,
+}
+
+/// One `[status] name  detail` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderCheck {
+    pub name: &'static str,
+    pub level: Level,
+    pub detail: String,
+}
+
+impl From<&ProviderCheck> for ProviderCheckLine {
+    fn from(check: &ProviderCheck) -> Self {
+        Self {
+            name: check.name.to_owned(),
+            level: match check.level {
+                Level::Ok => CheckLevel::Ok,
+                Level::Notice => CheckLevel::Notice,
+                Level::Failed => CheckLevel::Failed,
+            },
+            detail: check.detail.clone(),
+        }
+    }
+}
+
+/// What `quip provider check` exits with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    /// Not configured, unsupported or refused: 3.
+    Unusable,
+    /// The endpoint did not answer: 8.
+    Unreachable,
+    /// The endpoint rejected the credential: 9.
+    Rejected,
+}
+
+/// Which command the checks are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// `quip provider check` and `/login`'s Recheck: every line.
+    Check,
+    /// `quip doctor`: the login cross-check only when it disagrees.
+    Doctor,
+}
+
+pub fn credential_label(slots: &[CredentialSlot]) -> String {
+    slots
+        .iter()
+        .map(CredentialSlot::label)
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// `Bearer token (experimental_bearer_token, ~/.codex/config.toml)`, or
+/// `no credential` for a provider that needs none.
+pub fn codex_credential(report: &CodexReport) -> String {
+    if report.credentials.is_empty() {
+        "no credential".into()
+    } else {
+        credential_label(&report.credentials)
+    }
+}
+
+/// The provider checks of EP §8.2, in order: `cli`, `version`,
+/// `credential` (or `guard` for a refused destination), `login`,
+/// `reachable` (only with a usable credential), then the notices: `project`,
+/// `managed`, `tls`, `guard` for a gateway that answered with subscription
+/// headers (EP §4.1.7), and `config`.
+pub async fn claude_checks(
+    report: &mut ClaudeReport,
+    spawner: &dyn Spawner,
+    mode: Mode,
+) -> (Vec<ProviderCheck>, Outcome) {
+    let mut checks = Vec::new();
+    let mut push = |name, level, detail: String| {
+        checks.push(ProviderCheck {
+            name,
+            level,
+            detail,
+        });
+    };
+    let cli = report.cli(spawner);
+    match &cli {
+        Some(cli) => match &cli.version {
+            Some(version) => push(
+                "providers.claude.cli",
+                Level::Ok,
+                format!("Claude Code {version} on PATH"),
+            ),
+            None => push(
+                "providers.claude.cli",
+                Level::Notice,
+                "claude is on PATH, but `claude --version` failed".into(),
+            ),
+        },
+        None => push(
+            "providers.claude.cli",
+            Level::Notice,
+            "Claude Code is not on PATH; Quip reads its configuration without it".into(),
+        ),
+    }
+    if let Some(drift) = cli.as_ref().and_then(|cli| cli.drift()) {
+        push("providers.claude.version", Level::Notice, drift);
+    }
+    // The cross-check runs first: it can refine the credential verdict.
+    let login = report.check_login(spawner);
+    let credential_name = if report.verdict == ClaudeVerdict::Refused {
+        "providers.claude.guard"
+    } else {
+        "providers.claude.credential"
+    };
+    let ready = report.verdict == ClaudeVerdict::Ready;
+    match (&report.endpoint, ready) {
+        (Some(endpoint), true) => push(
+            credential_name,
+            Level::Ok,
+            format!(
+                "{} -> {}",
+                credential_label(&report.credentials),
+                endpoint.host
+            ),
+        ),
+        _ => push(
+            credential_name,
+            Level::Failed,
+            report.guidance.clone().unwrap_or_default(),
+        ),
+    }
+    let login_line = match login {
+        LoginCheck::Agrees(label) => (mode == Mode::Check)
+            .then(|| (Level::Ok, format!("claude auth status agrees: {label}"))),
+        LoginCheck::Differs { reported, quip } => Some((
+            Level::Notice,
+            format!("claude auth status reports {reported}; Quip uses {quip}"),
+        )),
+        LoginCheck::Refined(code) => Some((
+            Level::Notice,
+            format!("claude auth status narrows the reason to {code}"),
+        )),
+        LoginCheck::Reported(label) => (mode == Mode::Check)
+            .then(|| (Level::Ok, format!("claude auth status reports {label}"))),
+        LoginCheck::UsesProfile { reported, profile } => Some((
+            Level::Notice,
+            format!(
+                "claude auth status reports {reported}, no claude.ai login, so Quip uses \
+                 {profile}"
+            ),
+        )),
+        LoginCheck::NoCli => None,
+        LoginCheck::Failed(text) => Some((Level::Notice, text)),
+    };
+    if let Some((level, detail)) = login_line {
+        push("providers.claude.login", level, detail);
+    }
+    let mut outcome = if ready {
+        Outcome::Ok
+    } else {
+        Outcome::Unusable
+    };
+    if let Some(probe) = report.probe().await {
+        let host = report
+            .endpoint
+            .as_ref()
+            .map_or("the endpoint", |endpoint| endpoint.host.as_str());
+        match probe {
+            Ok(Reachability::Listed(status)) => push(
+                "providers.claude.reachable",
+                Level::Ok,
+                format!("GET /v1/models {status}"),
+            ),
+            Ok(Reachability::NoModelsApi) => push(
+                "providers.claude.reachable",
+                Level::Ok,
+                "GET /v1/models 404 (reachable, without a Models API)".into(),
+            ),
+            Ok(Reachability::Rejected(status)) => {
+                outcome = Outcome::Rejected;
+                push(
+                    "providers.claude.reachable",
+                    Level::Failed,
+                    format!(
+                        "GET /v1/models {status}: {host} rejected the {}",
+                        credential_label(&report.credentials)
+                    ),
+                );
+            }
+            Ok(Reachability::Status(status)) => push(
+                "providers.claude.reachable",
+                Level::Notice,
+                format!("GET /v1/models {status}"),
+            ),
+            Err(message) => {
+                outcome = Outcome::Unreachable;
+                push(
+                    "providers.claude.reachable",
+                    Level::Failed,
+                    format!("{host} did not answer GET /v1/models: {message}"),
+                );
+            }
+        }
+    }
+    for notice in &report.notices {
+        let name = match notice.code {
+            "claude.project_settings_ignored" => "providers.claude.project",
+            "claude.managed_may_apply"
+            | "claude.managed_by_host"
+            | "claude.force_login_method"
+            | "claude.allowed_providers"
+            | "claude.model_not_available" => "providers.claude.managed",
+            "claude.plain_http" => "providers.claude.tls",
+            "claude.subscription_gateway" => "providers.claude.guard",
+            _ => "providers.claude.config",
+        };
+        push(name, Level::Notice, notice.text.clone());
+    }
+    (checks, outcome)
+}
+
+/// The Codex checks of EP §8.2, in order: `cli`, `version`, `credential`
+/// (or `guard` for a refused destination), `login`, `reachable` (only with
+/// a usable provider), then the notices: `project`, `managed`, `tls`,
+/// `guard` for a gateway that answered with subscription headers, and
+/// `config`.
+pub async fn codex_checks(
+    report: &mut CodexReport,
+    spawner: &dyn Spawner,
+    mode: Mode,
+) -> (Vec<ProviderCheck>, Outcome) {
+    let mut checks = Vec::new();
+    let mut push = |name, level, detail: String| {
+        checks.push(ProviderCheck {
+            name,
+            level,
+            detail,
+        });
+    };
+    let cli = report.cli(spawner);
+    match &cli {
+        Some(cli) => match &cli.version {
+            Some(version) => push(
+                "providers.codex.cli",
+                Level::Ok,
+                format!("Codex {version} on PATH"),
+            ),
+            None => push(
+                "providers.codex.cli",
+                Level::Notice,
+                "codex is on PATH, but `codex --version` failed".into(),
+            ),
+        },
+        None => push(
+            "providers.codex.cli",
+            Level::Notice,
+            "Codex is not on PATH; Quip reads its configuration without it".into(),
+        ),
+    }
+    if let Some(drift) = cli.as_ref().and_then(|cli| cli.drift()) {
+        push("providers.codex.version", Level::Notice, drift);
+    }
+    // The cross-check runs first: it can refine the credential verdict.
+    let login = report.check_login(spawner);
+    let credential_name = if report.verdict == CodexVerdict::Refused {
+        "providers.codex.guard"
+    } else {
+        "providers.codex.credential"
+    };
+    let ready = report.verdict == CodexVerdict::Ready;
+    match (&report.endpoint, ready) {
+        (Some(endpoint), true) => push(
+            credential_name,
+            Level::Ok,
+            format!(
+                "{} -> {}",
+                report
+                    .credential
+                    .clone()
+                    .unwrap_or_else(|| "no credential (requires_openai_auth = false)".into()),
+                endpoint.host
+            ),
+        ),
+        _ => push(
+            credential_name,
+            Level::Failed,
+            report.guidance.clone().unwrap_or_default(),
+        ),
+    }
+    let login_line = match login {
+        CodexLoginCheck::Refined(code) => Some((
+            Level::Notice,
+            format!("codex login status narrows the reason to {code}"),
+        )),
+        CodexLoginCheck::Reported(phrase) => (mode == Mode::Check).then(|| {
+            let said = if phrase.is_empty() {
+                "names no login Quip knows".to_owned()
+            } else {
+                format!("reports {phrase}")
+            };
+            (Level::Ok, format!("codex login status {said}"))
+        }),
+        CodexLoginCheck::NoCli => None,
+        CodexLoginCheck::Failed(text) => Some((Level::Notice, text)),
+    };
+    if let Some((level, detail)) = login_line {
+        push("providers.codex.login", level, detail);
+    }
+    let mut outcome = if ready {
+        Outcome::Ok
+    } else {
+        Outcome::Unusable
+    };
+    if let Some(probe) = report.probe().await {
+        let host = report
+            .endpoint
+            .as_ref()
+            .map_or("the endpoint", |endpoint| endpoint.host.as_str());
+        match probe {
+            Ok(Reachability::Listed(status)) => push(
+                "providers.codex.reachable",
+                Level::Ok,
+                format!("GET /models {status}"),
+            ),
+            Ok(Reachability::NoModelsApi) => push(
+                "providers.codex.reachable",
+                Level::Ok,
+                "GET /models 404 (reachable, without a models list)".into(),
+            ),
+            Ok(Reachability::Rejected(status)) => {
+                outcome = Outcome::Rejected;
+                push(
+                    "providers.codex.reachable",
+                    Level::Failed,
+                    format!(
+                        "GET /models {status}: {host} rejected the {}",
+                        codex_credential(report)
+                    ),
+                );
+            }
+            Ok(Reachability::Status(status)) => push(
+                "providers.codex.reachable",
+                Level::Notice,
+                format!("GET /models {status}"),
+            ),
+            Err(message) => {
+                outcome = Outcome::Unreachable;
+                push(
+                    "providers.codex.reachable",
+                    Level::Failed,
+                    format!("{host} did not answer GET /models: {message}"),
+                );
+            }
+        }
+    }
+    for notice in &report.notices {
+        let name = match notice.code {
+            "codex.project_untrusted" => "providers.codex.project",
+            "codex.managed_may_apply" => "providers.codex.managed",
+            "codex.plain_http" => "providers.codex.tls",
+            "codex.subscription_gateway" => "providers.codex.guard",
+            _ => "providers.codex.config",
+        };
+        push(name, Level::Notice, notice.text.clone());
+    }
+    (checks, outcome)
+}
+
+/// `claude-opus-5-5` for `claude/claude-opus-5-5`, and the slug for a Codex
+/// id.
+pub fn wire_label(id: &str) -> &str {
+    id.strip_prefix(super::CLAUDE_PREFIX)
+        .or_else(|| id.strip_prefix(super::codex::CODEX_PREFIX))
+        .unwrap_or(id)
+}
+
+/// How a Claude endpoint bills, as `quip provider show` says it.
+pub fn claude_billing_label(billing: Billing) -> &'static str {
+    match billing {
+        Billing::Metered => "metered (Anthropic API)",
+        Billing::Unknown => "unknown (custom endpoint)",
+        Billing::Free => "free",
+    }
+}
+
+/// How a Codex endpoint bills, as `quip provider show codex` says it.
+pub fn codex_billing_label(billing: Billing) -> &'static str {
+    match billing {
+        Billing::Metered => "metered (OpenAI API)",
+        Billing::Unknown => "unknown (custom endpoint)",
+        Billing::Free => "free (local provider)",
+    }
+}
+
+/// Where Codex's model catalog came from.
+pub fn catalog_label(source: quip_external_config::codex::catalog::CatalogSource) -> &'static str {
+    use quip_external_config::codex::catalog::CatalogSource;
+    match source {
+        CatalogSource::ModelCatalogJson => "model_catalog_json",
+        CatalogSource::ModelsCache => "models_cache.json",
+        CatalogSource::Bundled => "codex debug models --bundled",
+        CatalogSource::Unavailable => "none (no catalog file and no codex on PATH)",
+    }
+}
+
+fn field(fields: &mut Vec<ProviderField>, name: &str, value: impl Into<String>) {
+    fields.push(ProviderField {
+        name: name.to_owned(),
+        value: value.into(),
+    });
+}
+
+impl ClaudeReport {
+    /// Where the configuration, endpoint, credential, custom headers and
+    /// default model come from, the project notice and the billing, as
+    /// `quip provider show claude` prints them between its status and its
+    /// models.
+    pub fn provenance(&self) -> Vec<ProviderField> {
+        let mut fields = Vec::new();
+        if let Some(dir) = &self.config_dir {
+            field(&mut fields, "config", dir);
+        }
+        if let Some(endpoint) = &self.endpoint {
+            let source = endpoint.source.as_ref().map_or_else(
+                || "default".to_owned(),
+                |(variable, layer)| format!("{variable}, {layer}"),
+            );
+            field(
+                &mut fields,
+                "endpoint",
+                format!("{}  ({source})", endpoint.url),
+            );
+        }
+        for (index, slot) in self.credentials.iter().enumerate() {
+            let name = if index == 0 { "credential" } else { "" };
+            field(
+                &mut fields,
+                name,
+                format!("{}  ({}, {})", slot.kind(), slot.source, slot.layer),
+            );
+        }
+        if !self.headers.is_empty() {
+            field(
+                &mut fields,
+                "headers",
+                format!("{}  (ANTHROPIC_CUSTOM_HEADERS)", self.headers.join(", ")),
+            );
+        }
+        for notice in &self.notices {
+            if notice.code == "claude.project_settings_ignored" {
+                field(&mut fields, "project", &notice.text);
+            }
+        }
+        if let Some((id, source)) = &self.default_model {
+            field(
+                &mut fields,
+                "default",
+                format!("{}  ({source})", wire_label(id)),
+            );
+        }
+        if let Some(billing) = self.billing {
+            field(&mut fields, "billing", claude_billing_label(billing));
+        }
+        fields
+    }
+}
+
+impl CodexReport {
+    /// Where `CODEX_HOME`, the profile, the provider, its endpoint, its
+    /// credential, headers, query parameters, default model and catalog come
+    /// from, and the billing, as `quip provider show codex` prints them
+    /// between its status and its models.
+    pub fn provenance(&self) -> Vec<ProviderField> {
+        let mut fields = Vec::new();
+        if let Some(home) = &self.codex_home {
+            field(&mut fields, "home", home);
+        }
+        if let Some(profile) = &self.profile {
+            field(&mut fields, "profile", profile);
+        }
+        if let Some(provider) = &self.provider {
+            field(
+                &mut fields,
+                "provider",
+                format!("{}  ({})", provider.id, provider.source),
+            );
+        }
+        if let Some(endpoint) = &self.endpoint {
+            field(
+                &mut fields,
+                "endpoint",
+                format!("{}  ({})", endpoint.url, endpoint.source),
+            );
+        }
+        if self.verdict == CodexVerdict::Ready {
+            let credential = match &self.credential {
+                Some(source) => format!("Bearer token  ({source})"),
+                None => "none  (requires_openai_auth = false)".into(),
+            };
+            field(&mut fields, "credential", credential);
+        }
+        if !self.headers.is_empty() {
+            field(&mut fields, "headers", self.headers.join(", "));
+        }
+        if !self.query.is_empty() {
+            field(&mut fields, "query", self.query.join(", "));
+        }
+        if let Some((id, source)) = &self.default_model {
+            field(
+                &mut fields,
+                "default",
+                format!("{}  ({source})", wire_label(id)),
+            );
+        }
+        if let Some(billing) = self.billing {
+            field(&mut fields, "billing", codex_billing_label(billing));
+        }
+        if let Some(catalog) = self.catalog {
+            field(&mut fields, "catalog", catalog_label(catalog));
+        }
+        fields
+    }
+}
+
+/// `/login`'s Recheck for one chat (EP §6.5): the chat's cached resolutions
+/// and Claude Code login answers go, so its next request resolves again,
+/// then the provider resolves with the chat's snapshot and directory, as
+/// `quip provider check` resolves with a shell's, and runs the same checks.
+/// The spawns, the credential commands and the reachability request run on
+/// a blocking thread, never on a runtime worker. A provider that is off is
+/// checked anyway, as `quip provider check <name>` checks it.
+pub(crate) async fn recheck(
+    providers: &super::ExternalProviders,
+    environment: &ChatEnvironment,
+    settings: ProvidersSettings,
+    session_id: SessionId,
+    provider: ExternalProviderId,
+) -> ProviderCheckReport {
+    providers.forget_environment(environment);
+    let env = environment.view();
+    let cwd = environment.key.cwd.clone();
+    let handle = tokio::runtime::Handle::current();
+    let run = move || {
+        let spawner = ProcessSpawner::new(std::env::temp_dir()).allow_explicit_queries();
+        handle.block_on(async {
+            match provider {
+                ExternalProviderId::Claude => {
+                    let mut report = ClaudeReport::resolve(env, &cwd, &settings, &spawner);
+                    let (checks, _) = claude_checks(&mut report, &spawner, Mode::Check).await;
+                    (report.provenance(), checks)
+                }
+                ExternalProviderId::Codex => {
+                    let mut report = CodexReport::resolve(env, &cwd, &settings, &spawner);
+                    let (checks, _) = codex_checks(&mut report, &spawner, Mode::Check).await;
+                    (report.provenance(), checks)
+                }
+            }
+        })
+    };
+    let (provenance, checks) = match tokio::task::spawn_blocking(run).await {
+        Ok(found) => found,
+        Err(_) => (
+            Vec::new(),
+            vec![ProviderCheck {
+                name: match provider {
+                    ExternalProviderId::Claude => "providers.claude",
+                    ExternalProviderId::Codex => "providers.codex",
+                },
+                level: Level::Failed,
+                detail: "the check stopped before it finished".into(),
+            }],
+        ),
+    };
+    // A request that resolved while the checks ran may hold an answer from
+    // before them, so the chat's next request resolves again.
+    providers.forget_environment(environment);
+    ProviderCheckReport {
+        session_id,
+        provider,
+        provenance,
+        checks: checks.iter().map(ProviderCheckLine::from).collect(),
+        checked_at: crate::now_ms(),
+    }
+}

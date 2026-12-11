@@ -119,6 +119,12 @@ impl ProfileChecks {
         })
     }
 
+    /// Forgets every answer, so the next ask runs `claude auth status`
+    /// again (EP §6.5's Recheck).
+    pub(crate) fn clear(&self) {
+        lock(&self.answers).clear();
+    }
+
     fn stands(&self, (outcome, at): &(Outcome, Instant)) -> bool {
         let ttl = if outcome.is_ok() {
             self.answer_ttl

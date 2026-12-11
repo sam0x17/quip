@@ -67,6 +67,15 @@ so older binaries ignore it; one that rewrites the record drops it.
 `ChatModelChange::ScopedThinking` replaces it inside a `Batch` or alone.
 Protocol 4 added the request and the change.
 
+`ProviderStatus::auth` names how a provider authenticates for `/login`'s
+tags (`API key`, `account` or `subscription`), from a ready provider's slot
+sources or an unusable one's reason code, and `off_in_settings` tells a
+provider that is off apart from one `auto` hides. `ClientAction::CheckProvider`
+asks the daemon to resolve one provider again for a chat and run its explicit
+checks; the reply is a `ProviderCheckReport` of provenance fields and check
+lines, all labels. The action is new within protocol 4, so an older daemon
+refuses it as a request it cannot read.
+
 `fuzzy` is a port of Pi 1.8's fuzzy matcher (`fuzzy_match` and
 `fuzzy_filter`). It scores lowercase UTF-16 code units in `f64` with Pi's
 operation order, so scores, ties and orderings equal Pi's. `PiThinkingLevel`

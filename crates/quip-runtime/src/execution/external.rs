@@ -20,6 +20,7 @@
 //! --json` names no claude.ai login ([`profile`], EP §4.2.4 step 3); that
 //! answer is kept for ten minutes per binary, config dir and environment.
 
+pub(crate) mod checks;
 pub(crate) mod codex;
 pub(crate) mod codex_report;
 pub(crate) mod profile;
@@ -66,6 +67,7 @@ use quip_types::{
 };
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -251,8 +253,12 @@ pub(crate) struct ReadyClaude {
 
 /// Whether a chat's Claude configuration is usable.
 pub(crate) enum ClaudeState {
-    /// `enabled = "off"`, or `auto` with nothing configured.
-    Disabled,
+    /// `enabled = "off"` (`claude.disabled`), or `auto` with nothing
+    /// configured: the reason code and its guidance, which hold labels only.
+    Disabled {
+        code: &'static str,
+        text: String,
+    },
     /// Enabled but unusable: the reason code and its guidance, which hold
     /// labels only.
     Unavailable {
@@ -288,13 +294,13 @@ impl ClaudeResolution {
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
-        matches!(self.state, ClaudeState::Disabled)
+        matches!(self.state, ClaudeState::Disabled { .. })
     }
 
     pub(crate) fn models(&self) -> &[ClaudeModel] {
         match &self.state {
             ClaudeState::Ready(ready) => &ready.models,
-            ClaudeState::Disabled | ClaudeState::Unavailable { .. } => &[],
+            ClaudeState::Disabled { .. } | ClaudeState::Unavailable { .. } => &[],
         }
     }
 
@@ -328,7 +334,10 @@ impl ClaudeResolution {
             endpoint: String::new(),
         };
         match &self.state {
-            ClaudeState::Disabled => {}
+            ClaudeState::Disabled { code, text } => {
+                status.code = (*code).to_owned();
+                status.guidance = text.clone();
+            }
             ClaudeState::Unavailable { code, text } => {
                 status.state = ProviderState::Unavailable;
                 status.code = (*code).to_owned();
@@ -353,9 +362,11 @@ impl ClaudeResolution {
             ClaudeState::Unavailable { code, text } => {
                 format!("provider_unavailable: {code}. {text}")
             }
-            ClaudeState::Disabled => "provider_unavailable: claude.disabled. Claude models are \
+            ClaudeState::Disabled { .. } => {
+                "provider_unavailable: claude.disabled. Claude models are \
                  off ([providers.claude] enabled); choose another model in /model."
-                .into(),
+                    .into()
+            }
             ClaudeState::Ready(_) => "provider_unavailable: claude.model_not_listed. The chat's \
                  Claude model is not listed by this Claude configuration; choose another model \
                  in /model."
@@ -412,6 +423,21 @@ pub(crate) struct ExternalProviders {
     codex_permits: Mutex<Permits>,
     codex_statics: codex::CodexStatics,
     profile_checks: profile::ProfileChecks,
+    /// How many `/login` Rechecks run now.
+    checks: Arc<AtomicUsize>,
+}
+
+/// How many `/login` Rechecks may run at once, daemon-wide: each spawns the
+/// provider's CLI and may run a credential command.
+pub(crate) const MAX_CHECKS: usize = 2;
+
+/// One running Recheck's place among [`MAX_CHECKS`].
+pub(crate) struct CheckPermit(Arc<AtomicUsize>);
+
+impl Drop for CheckPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -479,7 +505,7 @@ impl ExternalProviders {
         let config = ClaudeConfig::load(&RealFs, &dir.path, Platform::current(), &view);
         let mut credentials = config.redaction_credentials(&view);
         let state = if settings.enabled == ProviderEnabled::Off {
-            ClaudeState::Disabled
+            claude_off()
         } else {
             self.endpoint(&config, &view, &dir.path, settings, &mut credentials)
         };
@@ -602,6 +628,34 @@ impl ExternalProviders {
         };
         lock(&self.cache).retain(|key, _| kept(key));
         lock(&self.codex_cache).retain(|key, _| kept(key));
+    }
+
+    /// A place for one more Recheck, or `None` while [`MAX_CHECKS`] run.
+    pub(crate) fn check_permit(&self) -> Option<CheckPermit> {
+        let mut running = self.checks.load(Ordering::Acquire);
+        loop {
+            if running >= MAX_CHECKS {
+                return None;
+            }
+            match self.checks.compare_exchange_weak(
+                running,
+                running + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(CheckPermit(Arc::clone(&self.checks))),
+                Err(now) => running = now,
+            }
+        }
+    }
+
+    /// Drops what the daemon keeps for a chat's environment: its cached
+    /// resolutions, and every Claude Code login answer, so the chat's next
+    /// request resolves again and asks Claude Code anew (EP §6.5's Recheck).
+    pub(crate) fn forget_environment(&self, environment: &ChatEnvironment) {
+        lock(&self.cache).remove(&environment.key);
+        lock(&self.codex_cache).remove(&environment.key);
+        self.profile_checks.clear();
     }
 
     /// Whether the periodic reap has anything to drop later.
@@ -741,18 +795,32 @@ pub(crate) fn credential_slots(endpoint: &credentials::ClaudeEndpoint) -> Vec<Cr
     .collect()
 }
 
+/// Claude while `[providers.claude] enabled` is `off`.
+fn claude_off() -> ClaudeState {
+    ClaudeState::Disabled {
+        code: "claude.disabled",
+        text: "Claude models are off in Quip's settings ([providers.claude] enabled = \"off\")."
+            .into(),
+    }
+}
+
+/// Nothing usable is configured: hidden under `auto` and `off`, unusable
+/// under `on`.
 fn not_configured(
     settings: &ClaudeProviderSettings,
     code: &'static str,
     text: &str,
 ) -> ClaudeState {
-    if settings.enabled != ProviderEnabled::On {
-        ClaudeState::Disabled
-    } else {
-        ClaudeState::Unavailable {
+    match settings.enabled {
+        ProviderEnabled::Off => claude_off(),
+        ProviderEnabled::Auto => ClaudeState::Disabled {
             code,
             text: text.to_owned(),
-        }
+        },
+        ProviderEnabled::On => ClaudeState::Unavailable {
+            code,
+            text: text.to_owned(),
+        },
     }
 }
 
@@ -1136,6 +1204,36 @@ mod tests {
             off.credentials().names().collect::<Vec<_>>(),
             ["CLAUDE_CODE_OAUTH_TOKEN"]
         );
+    }
+
+    #[test]
+    fn rechecks_are_bounded_and_forgetting_a_chat_drops_its_resolutions() {
+        let providers = ExternalProviders::default();
+        let permits: Vec<_> = (0..MAX_CHECKS)
+            .map(|_| providers.check_permit().expect("a free place"))
+            .collect();
+        assert!(providers.check_permit().is_none(), "all places are taken");
+        drop(permits);
+        assert!(providers.check_permit().is_some(), "places come back");
+
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = ProvidersSettings::default();
+        settings.claude.enabled = ProviderEnabled::On;
+        let chat = |url| {
+            ChatEnvironment::stored(
+                EnvironmentId::new(),
+                PathBuf::from("/project"),
+                snapshot(home.path(), url),
+            )
+        };
+        let (rechecked, other) = (chat("http://127.0.0.1:1"), chat("http://127.0.0.1:2"));
+        providers.claude(&rechecked, &settings, 0);
+        providers.claude(&other, &settings, 0);
+        assert_eq!(lock(&providers.cache).len(), 2);
+        providers.forget_environment(&rechecked);
+        let cache = lock(&providers.cache);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&other.key), "other chats keep theirs");
     }
 
     #[test]

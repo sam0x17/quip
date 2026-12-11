@@ -871,6 +871,62 @@ impl Supervisor {
         })
     }
 
+    /// `/login`'s Recheck for one of a chat's providers (EP §6.5): what to
+    /// run off the supervisor's loop, since the checks spawn the provider's
+    /// CLI and wait for its endpoint. At most
+    /// [`super::external::MAX_CHECKS`] run at once.
+    pub(super) async fn provider_check(
+        &self,
+        session_id: SessionId,
+        provider: ExternalProviderId,
+        ephemeral: Option<Arc<EphemeralChat>>,
+    ) -> std::result::Result<
+        impl std::future::Future<Output = ServerResult> + Send + 'static,
+        ProtocolError,
+    > {
+        if ephemeral.as_ref().is_some_and(|chat| chat.id != session_id) {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "session binding does not match the chat",
+            ));
+        }
+        let journal = ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal);
+        journal
+            .call(move |store| store.get_session(session_id))
+            .await
+            .map_err(store_error)?;
+        let Some(external) = self
+            .external_chat(journal, session_id, ephemeral.as_ref())
+            .await
+        else {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "this chat has no environment snapshot to resolve providers from",
+            ));
+        };
+        let Some(permit) = external.providers.check_permit() else {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "other provider checks are running; retry shortly",
+            ));
+        };
+        let (settings, _) = external.settings();
+        Ok(async move {
+            let _permit = permit;
+            let report = super::external::checks::recheck(
+                &external.providers,
+                &external.environment,
+                (*settings).clone(),
+                session_id,
+                provider,
+            )
+            .await;
+            ServerResult::ProviderCheck(Box::new(report))
+        })
+    }
+
     /// Where chats read `[providers]` at each model request.
     pub(super) fn providers_source(&self) -> ProvidersSource {
         match &self.live_settings {

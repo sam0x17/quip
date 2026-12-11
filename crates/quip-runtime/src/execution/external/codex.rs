@@ -125,8 +125,12 @@ pub(crate) struct ReadyCodex {
 
 /// Whether a chat's Codex configuration is usable.
 pub(crate) enum CodexState {
-    /// `enabled = "off"`, or `auto` with nothing configured.
-    Disabled,
+    /// `enabled = "off"` (`codex.disabled`), or `auto` with nothing
+    /// configured: the reason code and its guidance, which hold labels only.
+    Disabled {
+        code: &'static str,
+        text: String,
+    },
     /// Enabled but unusable: the reason code and its guidance, which hold
     /// labels only.
     Unavailable {
@@ -157,13 +161,13 @@ impl CodexResolution {
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
-        matches!(self.state, CodexState::Disabled)
+        matches!(self.state, CodexState::Disabled { .. })
     }
 
     pub(crate) fn models(&self) -> &[CodexModel] {
         match &self.state {
             CodexState::Ready(ready) => &ready.models,
-            CodexState::Disabled | CodexState::Unavailable { .. } => &[],
+            CodexState::Disabled { .. } | CodexState::Unavailable { .. } => &[],
         }
     }
 
@@ -197,7 +201,10 @@ impl CodexResolution {
             endpoint: String::new(),
         };
         match &self.state {
-            CodexState::Disabled => {}
+            CodexState::Disabled { code, text } => {
+                status.code = (*code).to_owned();
+                status.guidance = text.clone();
+            }
             CodexState::Unavailable { code, text } => {
                 status.state = ProviderState::Unavailable;
                 status.code = (*code).to_owned();
@@ -222,9 +229,11 @@ impl CodexResolution {
             CodexState::Unavailable { code, text } => {
                 format!("provider_unavailable: {code}. {text}")
             }
-            CodexState::Disabled => "provider_unavailable: codex.disabled. Codex models are off \
+            CodexState::Disabled { .. } => {
+                "provider_unavailable: codex.disabled. Codex models are off \
                  ([providers.codex] enabled); choose another model in /model."
-                .into(),
+                    .into()
+            }
             CodexState::Ready(_) => "provider_unavailable: codex.model_not_listed. The chat's \
                  Codex model is not listed by this Codex configuration; choose another model in \
                  /model."
@@ -564,7 +573,7 @@ impl ExternalProviders {
         let mut credentials =
             config.redaction_credentials(&view, settings.credential_env.as_deref());
         let state = if settings.enabled == ProviderEnabled::Off {
-            CodexState::Disabled
+            codex_off()
         } else {
             self.codex_endpoint(&config, &view, settings, &mut credentials)
         };
@@ -721,18 +730,32 @@ impl ExternalProviders {
     }
 }
 
+/// Codex while `[providers.codex] enabled` is `off`.
+fn codex_off() -> CodexState {
+    CodexState::Disabled {
+        code: "codex.disabled",
+        text: "Codex models are off in Quip's settings ([providers.codex] enabled = \"off\")."
+            .into(),
+    }
+}
+
+/// Nothing usable is configured: hidden under `auto` and `off`, unusable
+/// under `on`.
 fn not_configured_codex(
     settings: &CodexProviderSettings,
     code: &'static str,
     text: &str,
 ) -> CodexState {
-    if settings.enabled != ProviderEnabled::On {
-        CodexState::Disabled
-    } else {
-        CodexState::Unavailable {
+    match settings.enabled {
+        ProviderEnabled::Off => codex_off(),
+        ProviderEnabled::Auto => CodexState::Disabled {
             code,
             text: text.to_owned(),
-        }
+        },
+        ProviderEnabled::On => CodexState::Unavailable {
+            code,
+            text: text.to_owned(),
+        },
     }
 }
 
