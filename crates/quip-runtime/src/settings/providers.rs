@@ -7,6 +7,10 @@
 
 use super::{SettingsError, SettingsResult};
 use quip_agent::compaction::MINIMUM_CONTEXT_CEILING;
+pub use quip_external_config::claude::transport::{
+    SessionEnabled as ClaudeSessionEnabled, SettingSources as ClaudeSettingSources,
+    TransportSetting as ClaudeTransportSetting,
+};
 use quip_external_config::claude::windows::AUTOCOMPACT_BUFFER;
 pub use quip_external_config::codex::transport::TransportSetting as CodexTransportSetting;
 use serde::{Deserialize, Serialize};
@@ -103,6 +107,13 @@ pub struct ClaudeProviderSettings {
     /// Requests in flight to Claude at once, across chats.
     #[serde(skip_serializing_if = "is_default_concurrency")]
     pub max_concurrent_requests: u32,
+    /// Direct to the Messages API, through the Claude-session transport, or
+    /// chosen per login (CT §3.2).
+    #[serde(skip_serializing_if = "is_default")]
+    pub transport: ClaudeTransportSetting,
+    /// `[providers.claude.session]`.
+    #[serde(skip_serializing_if = "ClaudeSessionSettings::is_default")]
+    pub session: ClaudeSessionSettings,
 }
 
 impl Default for ClaudeProviderSettings {
@@ -115,7 +126,58 @@ impl Default for ClaudeProviderSettings {
             default_context: None,
             models: Vec::new(),
             max_concurrent_requests: DEFAULT_CONCURRENCY,
+            transport: ClaudeTransportSetting::Auto,
+            session: ClaudeSessionSettings::default(),
         }
+    }
+}
+
+/// How the Claude-session transport checks each step (CT §12.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaudeSessionAudit {
+    /// Claude Code's own request records in the step's session file.
+    #[default]
+    Records,
+    /// `--no-session-persistence` and Claude Code's debug log, which shows
+    /// hidden resends but not the content.
+    DebugLog,
+}
+
+/// `[providers.claude.session]` (CT §3.2), from Quip's user settings only:
+/// Quip's settings have no project layer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeSessionSettings {
+    /// `auto` serves subscription logins and setup tokens and keeps the
+    /// other kinds opt-in; `on` serves every eligible kind; `off` is the
+    /// kill switch: no `claude -p` at all.
+    #[serde(skip_serializing_if = "is_default")]
+    pub enabled: ClaudeSessionEnabled,
+    /// `none` runs each step with `--setting-sources ""`; `user` loads the
+    /// user's Claude Code settings with hooks and plugins turned off.
+    #[serde(skip_serializing_if = "is_default")]
+    pub setting_sources: ClaudeSettingSources,
+    /// Steps in flight at once, across chats; 0 is 2 for subscription
+    /// kinds and 4 otherwise (CT §13).
+    #[serde(skip_serializing_if = "is_default")]
+    pub max_concurrent: u32,
+    #[serde(skip_serializing_if = "is_default")]
+    pub audit: ClaudeSessionAudit,
+}
+
+impl ClaudeSessionSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> SettingsResult<()> {
+        if self.max_concurrent > MAX_CONCURRENT_REQUESTS {
+            return Err(SettingsError::Invalid(
+                "providers.claude.session.max_concurrent must be between 0 and 64",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -146,7 +208,7 @@ impl ClaudeProviderSettings {
                 "providers.claude.models must be at most 64 bounded model ids",
             ));
         }
-        Ok(())
+        self.session.validate()
     }
 }
 
@@ -427,6 +489,7 @@ mod tests {
                 default_context: Some(200_000),
                 models: vec!["claude-opus-4-6".into()],
                 max_concurrent_requests: 2,
+                ..ClaudeProviderSettings::default()
             }
         );
         parsed.validate().unwrap();
@@ -607,5 +670,84 @@ mod tests {
         assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
         assert_eq!(parse_duration("m"), None);
         assert_eq!(parse_duration("99999999999999999999h"), None);
+    }
+    #[test]
+    fn claude_session_keys_parse_default_on_for_subscriptions_and_the_kill_switch_is_written_alone()
+    {
+        let defaults = ClaudeProviderSettings::default();
+        assert_eq!(defaults.transport, ClaudeTransportSetting::Auto);
+        assert_eq!(defaults.session.enabled, ClaudeSessionEnabled::Auto);
+        assert_eq!(defaults.session.setting_sources, ClaudeSettingSources::None);
+        assert_eq!(defaults.session.max_concurrent, 0);
+        assert_eq!(defaults.session.audit, ClaudeSessionAudit::Records);
+        let parsed: ProvidersSettings = toml_edit::de::from_str(
+            "[claude]\ntransport = \"claude-session\"\n\
+             [claude.session]\nenabled = \"on\"\nsetting_sources = \"user\"\n\
+             max_concurrent = 3\naudit = \"debug-log\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.claude.transport,
+            ClaudeTransportSetting::ClaudeSession
+        );
+        assert_eq!(
+            parsed.claude.session,
+            ClaudeSessionSettings {
+                enabled: ClaudeSessionEnabled::On,
+                setting_sources: ClaudeSettingSources::User,
+                max_concurrent: 3,
+                audit: ClaudeSessionAudit::DebugLog,
+            }
+        );
+        parsed.validate().unwrap();
+        for transport in ["auto", "direct", "claude-session"] {
+            toml_edit::de::from_str::<ProvidersSettings>(&format!(
+                "[claude]\ntransport = \"{transport}\"\n"
+            ))
+            .unwrap();
+        }
+        for enabled in ["auto", "on", "off"] {
+            toml_edit::de::from_str::<ProvidersSettings>(&format!(
+                "[claude.session]\nenabled = \"{enabled}\"\n"
+            ))
+            .unwrap();
+        }
+        // Unknown values and keys are refused, as an older binary refuses
+        // the whole table.
+        for invalid in [
+            "[claude]\ntransport = \"session\"\n",
+            "[claude.session]\nenabled = true\n",
+            "[claude.session]\nsetting_sources = \"project\"\n",
+            "[claude.session]\naudit = \"none\"\n",
+            "[claude.session]\nprofile = \"isolated\"\n",
+        ] {
+            assert!(
+                toml_edit::de::from_str::<ProvidersSettings>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        // Defaults are never written; the kill switch alone is written alone.
+        let off = ProvidersSettings {
+            claude: ClaudeProviderSettings {
+                session: ClaudeSessionSettings {
+                    enabled: ClaudeSessionEnabled::Off,
+                    ..ClaudeSessionSettings::default()
+                },
+                ..ClaudeProviderSettings::default()
+            },
+            ..ProvidersSettings::default()
+        };
+        assert_eq!(
+            toml_edit::ser::to_string(&off).unwrap(),
+            "claude = { session = { enabled = \"off\" } }\n"
+        );
+        let invalid = ClaudeProviderSettings {
+            session: ClaudeSessionSettings {
+                max_concurrent: 65,
+                ..ClaudeSessionSettings::default()
+            },
+            ..ClaudeProviderSettings::default()
+        };
+        assert!(invalid.validate().is_err());
     }
 }
