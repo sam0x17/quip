@@ -691,8 +691,10 @@ change. Tool calls are collapsible and show their results. A result pairs with
 the latest earlier call that has the same ID and no result yet. A checkbox
 hides thinking, and images up to 8 MiB are embedded as data URIs. The header
 gives the chat's dates, directory, models, message and token counts, and how
-many entries are on the active branch. Quip escapes all recorded text, and the
-page's content security policy allows only inline styles and data images.
+many entries are on the active branch. A `/skill:` command's message shows as
+a collapsed skill card and its arguments, as described under Skills and
+captured environments. Quip escapes all recorded text, and the page's content
+security policy allows only inline styles and data images.
 Text attachments larger than 4 MiB show only their preview. `quip --export`
 reads a Quip JSONL export or a Pi v3 session file and writes
 `quip-session-FILE.html` by default. The page names the session ID recorded in
@@ -1220,7 +1222,28 @@ the command as a template only, with the optional `templates_only` field of
 the prompt expansion request; a daemon from before the field answers with the
 same error, and the command is sent as typed. Queued commands keep the
 expanded block if the file changes later, and editor history keeps the
-command as typed. The slash menu does not list skills yet.
+command as typed.
+
+The slash menu lists each skill the chat's inventory names as `skill:name`,
+after the built-in commands, the prompt templates, the extension commands and
+`mcp`, as Pi lists skills after its other commands. Each description starts
+with Pi's source tag: `[p]` for a project skill and `[u]` for a user skill,
+including Codex, Claude, plugin and `additional_dirs` skills. Pi's `[t]`, for a
+skill path given on the command line, waits for Quip to accept such paths. A
+name with whitespace, `/` or a control character is left out, because the
+command ends at the first space. The menu takes the list from the inventory
+read when a chat opens, after a settings save and after `/reload`.
+
+In the transcript a message that holds Pi's block shows as Pi's skill card,
+not the raw block: `[skill] name (ctrl+o to expand)` in the custom message
+colors, which Ctrl+O expands to the name in bold and the skill's text as
+Markdown. The arguments follow as an ordinary user message. A message over
+256 KiB is saved as a text blob with a 16 KiB preview, so its card shows the
+preview, arguments included, and the saved text's size. A click does not
+toggle the card yet. The HTML export shows the same message as a collapsed
+`[skill]` card followed by the arguments, and its tree names the entry
+`skill: name · user: args`, as Pi's export does. A JSONL export keeps the
+block's text as Pi writes it.
 
 ### Project instructions and prompt templates
 
