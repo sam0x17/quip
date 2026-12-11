@@ -1,0 +1,558 @@
+#![cfg(feature = "skills")]
+//! Pi's user and project skill roots: their order, Pi's collection rules and
+//! ignore files, and the project roots' share of the discovery limits.
+
+use quip_tools::skills::{
+    DiscoveryLimits, Invocation, SkillCatalog, SkillCollision, SkillPaths, SkillSettings,
+    SkillSource, body, discover, invocation_text,
+};
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+
+const PROJECT_LIMIT: &str = "project skill limit reached; later project skills were not loaded";
+
+/// A home with Quip's config directory and Pi's agent directory in it, and a
+/// Git repository whose `packages/app` is the chat's working directory.
+struct Roots {
+    _directory: TempDir,
+    base: PathBuf,
+    home: PathBuf,
+    config: PathBuf,
+    pi: PathBuf,
+    repo: PathBuf,
+    cwd: PathBuf,
+}
+
+impl Roots {
+    fn new() -> Self {
+        let directory = tempfile::Builder::new()
+            .prefix("quip skill roots ")
+            .tempdir()
+            .unwrap();
+        // Canonical, so paths compare equal whichever way they are reached.
+        let base = fs::canonicalize(directory.path()).unwrap();
+        let home = base.join("home");
+        let repo = base.join("repo");
+        let cwd = repo.join("packages/app");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        Self {
+            _directory: directory,
+            config: home.join(".quip"),
+            pi: home.join(".pi/agent"),
+            base,
+            home,
+            repo,
+            cwd,
+        }
+    }
+
+    fn paths(&self) -> SkillPaths {
+        SkillPaths::from_home(&self.home).with_session(
+            &self.cwd,
+            &self.config,
+            Some(self.pi.clone()),
+        )
+    }
+
+    fn catalog(&self, settings: &SkillSettings) -> SkillCatalog {
+        discover(&self.paths(), settings, &DiscoveryLimits::default()).unwrap()
+    }
+
+    /// Writes `path` with frontmatter naming `name` and describing it.
+    fn skill(&self, path: impl AsRef<Path>, name: &str) -> PathBuf {
+        let path = path.as_ref().to_owned();
+        write(
+            &path,
+            &format!("---\nname: {name}\ndescription: The {name} skill\n---\n# {name}\n"),
+        );
+        path
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn names(catalog: &SkillCatalog) -> Vec<&str> {
+    catalog
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect()
+}
+
+fn kind(source: &SkillSource) -> &'static str {
+    match source {
+        SkillSource::Additional => "additional",
+        SkillSource::Codex => "codex",
+        SkillSource::Claude => "claude",
+        SkillSource::ClaudePlugin { .. } => "plugin",
+        SkillSource::User { .. } => "user",
+        SkillSource::Project { .. } => "project",
+    }
+}
+
+#[test]
+fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
+    let roots = Roots::new();
+    let quip = roots.skill(roots.config.join("skills/quip/SKILL.md"), "quip-user");
+    roots.skill(roots.pi.join("skills/pi/SKILL.md"), "pi-user");
+    roots.skill(
+        roots.home.join(".agents/skills/agents/SKILL.md"),
+        "agents-user",
+    );
+    let codex = roots.skill(roots.home.join(".codex/skills/codex/SKILL.md"), "codex");
+    roots.skill(roots.home.join(".claude/skills/claude/SKILL.md"), "claude");
+    roots.skill(roots.cwd.join(".quip/skills/a/SKILL.md"), "quip-project");
+    roots.skill(roots.cwd.join(".pi/skills/b/SKILL.md"), "pi-project");
+    roots.skill(roots.cwd.join(".agents/skills/c/SKILL.md"), "near");
+    roots.skill(
+        roots.repo.join("packages/.agents/skills/d/SKILL.md"),
+        "middle",
+    );
+    roots.skill(roots.repo.join(".agents/skills/e/SKILL.md"), "far");
+    // Until a folder is trusted, a project cannot shadow a user's skill,
+    // and a later user root cannot shadow an earlier one.
+    let shadowed = roots.skill(roots.repo.join(".agents/skills/codex/SKILL.md"), "codex");
+    let duplicate = roots.skill(roots.home.join(".agents/skills/dup/SKILL.md"), "quip-user");
+
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert_eq!(
+        names(&catalog),
+        [
+            "quip-user",
+            "pi-user",
+            "agents-user",
+            "codex",
+            "claude",
+            "quip-project",
+            "pi-project",
+            "near",
+            "middle",
+            "far",
+        ]
+    );
+    let kinds: Vec<_> = catalog
+        .skills
+        .iter()
+        .map(|skill| kind(&skill.source))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user", "user", "user", "codex", "claude", "project", "project", "project", "project",
+            "project",
+        ]
+    );
+    let source_roots: Vec<_> = catalog
+        .skills
+        .iter()
+        .filter_map(|skill| match &skill.source {
+            SkillSource::User { root } | SkillSource::Project { root } => Some(root.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        source_roots,
+        [
+            roots.config.join("skills"),
+            roots.pi.join("skills"),
+            roots.home.join(".agents/skills"),
+            roots.cwd.join(".quip/skills"),
+            roots.cwd.join(".pi/skills"),
+            roots.cwd.join(".agents/skills"),
+            roots.repo.join("packages/.agents/skills"),
+            roots.repo.join(".agents/skills"),
+        ]
+    );
+    let collisions: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.collision.clone()))
+        .collect();
+    assert_eq!(
+        collisions,
+        [
+            (
+                duplicate,
+                Some(SkillCollision {
+                    name: "quip-user".into(),
+                    winner: quip,
+                })
+            ),
+            (
+                shadowed,
+                Some(SkillCollision {
+                    name: "codex".into(),
+                    winner: codex,
+                })
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_ancestor_walk_stops_at_the_git_root_and_otherwise_reaches_the_filesystem_root() {
+    let roots = Roots::new();
+    roots.skill(roots.repo.join(".agents/skills/inside/SKILL.md"), "inside");
+    roots.skill(
+        roots.base.join(".agents/skills/outside/SKILL.md"),
+        "outside",
+    );
+    // An ancestor whose `.agents` is a file is passed over, as Pi's
+    // `existsSync` passes over it.
+    write(&roots.repo.join("packages/.agents"), "not a directory");
+    let settings = SkillSettings::default();
+    let catalog = roots.catalog(&settings);
+    assert_eq!(names(&catalog), ["inside"]);
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+
+    // A worktree's `.git` file is a Git root too.
+    fs::remove_dir(roots.repo.join(".git")).unwrap();
+    fs::write(roots.repo.join(".git"), "gitdir: /elsewhere\n").unwrap();
+    assert_eq!(names(&roots.catalog(&settings)), ["inside"]);
+
+    // Outside a repository every ancestor is searched.
+    fs::remove_file(roots.repo.join(".git")).unwrap();
+    assert_eq!(names(&roots.catalog(&settings)), ["inside", "outside"]);
+
+    // A `.git` in the working directory itself searches only there.
+    fs::create_dir(roots.cwd.join(".git")).unwrap();
+    roots.skill(roots.cwd.join(".agents/skills/here/SKILL.md"), "here");
+    assert_eq!(names(&roots.catalog(&settings)), ["here"]);
+}
+
+#[test]
+fn a_user_root_is_never_a_project_root() {
+    let mut roots = Roots::new();
+    // The chat runs in the home directory, and Pi's agent directory is the
+    // working directory's `.pi`.
+    roots.cwd = roots.home.clone();
+    roots.pi = roots.home.join(".pi");
+    fs::create_dir(roots.home.join(".git")).unwrap();
+    roots.skill(roots.home.join(".agents/skills/agents/SKILL.md"), "agents");
+    roots.skill(roots.config.join("skills/quip/SKILL.md"), "quip");
+    roots.skill(roots.pi.join("skills/pi/SKILL.md"), "pi");
+    let all = roots.catalog(&SkillSettings::default());
+    assert_eq!(names(&all), ["quip", "pi", "agents"]);
+    assert!(
+        all.skills
+            .iter()
+            .all(|skill| matches!(skill.source, SkillSource::User { .. }))
+    );
+    assert!(all.diagnostics.is_empty(), "{:?}", all.diagnostics);
+    // Turning project roots off keeps them, and turning user roots off
+    // does not bring them back as project skills.
+    let user_only = SkillSettings {
+        project: false,
+        ..SkillSettings::default()
+    };
+    assert_eq!(names(&roots.catalog(&user_only)), ["quip", "pi", "agents"]);
+    let project_only = SkillSettings {
+        user: false,
+        ..SkillSettings::default()
+    };
+    assert!(roots.catalog(&project_only).skills.is_empty());
+
+    // A project root that leads to a user root by a symbolic link is the
+    // user's too.
+    let roots = Roots::new();
+    roots.skill(roots.home.join(".agents/skills/agents/SKILL.md"), "agents");
+    fs::create_dir_all(roots.cwd.join(".agents")).unwrap();
+    symlink(
+        roots.home.join(".agents/skills"),
+        roots.cwd.join(".agents/skills"),
+    )
+    .unwrap();
+    let catalog = roots.catalog(&project_only);
+    assert!(catalog.skills.is_empty() && catalog.diagnostics.is_empty());
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert_eq!(names(&catalog), ["agents"]);
+    assert!(matches!(catalog.skills[0].source, SkillSource::User { .. }));
+}
+
+#[test]
+fn user_and_project_settings_turn_their_roots_off() {
+    let roots = Roots::new();
+    roots.skill(roots.home.join(".agents/skills/agents/SKILL.md"), "agents");
+    roots.skill(roots.home.join(".codex/skills/codex/SKILL.md"), "codex");
+    roots.skill(roots.cwd.join(".agents/skills/local/SKILL.md"), "local");
+    let catalog = |user, project| {
+        let settings = SkillSettings {
+            user,
+            project,
+            ..SkillSettings::default()
+        };
+        names(&roots.catalog(&settings))
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(catalog(true, true), ["agents", "codex", "local"]);
+    assert_eq!(catalog(false, true), ["codex", "local"]);
+    assert_eq!(catalog(true, false), ["agents", "codex"]);
+    assert_eq!(catalog(false, false), ["codex"]);
+    // Paths without a session have user roots in the home directory only,
+    // and no project roots.
+    let catalog = discover(
+        &SkillPaths::from_home(&roots.home),
+        &SkillSettings::default(),
+        &DiscoveryLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(names(&catalog), ["agents", "codex"]);
+}
+
+// The skills and the warning are the ones Pi 1.8.0's `collectSkillEntries`
+// and `loadSkills` give for the same trees under Node, except that Pi names
+// the root file after its own directory.
+#[test]
+fn pi_native_roots_follow_pis_collection_rules() {
+    let roots = Roots::new();
+    let pi_root = roots.config.join("skills");
+    let described = "---\ndescription: Described here\n---\nRoot file body\n";
+    // `pi` mode: Markdown files directly in the root are skills when they
+    // have a description, named after their directory unless they say.
+    let root_file = pi_root.join("root-file.md");
+    write(&root_file, described);
+    roots.skill(pi_root.join("named.md"), "named");
+    write(
+        &pi_root.join("no-description.md"),
+        "---\nname: quiet\n---\nbody\n",
+    );
+    write(&pi_root.join("no-frontmatter.md"), "# Notes\n");
+    write(&pi_root.join("bad-yaml.md"), "---\ndescription: [\n---\n");
+    write(&pi_root.join("notes.txt"), described);
+    // Nested Markdown is not collected in `pi` mode, a `SKILL.md` is.
+    write(&pi_root.join("nested/deep.md"), described);
+    roots.skill(pi_root.join("nested/inner/SKILL.md"), "inner");
+    // A directory with a `SKILL.md` is one skill, with nothing below it.
+    roots.skill(pi_root.join("whole/SKILL.md"), "whole");
+    roots.skill(pi_root.join("whole/extra.md"), "extra");
+    roots.skill(pi_root.join("whole/sub/SKILL.md"), "below-whole");
+    // Hidden entries and `node_modules` are skipped; `target` is not.
+    roots.skill(pi_root.join(".hidden/SKILL.md"), "hidden");
+    roots.skill(pi_root.join("node_modules/dep/SKILL.md"), "dependency");
+    roots.skill(pi_root.join("target/built/SKILL.md"), "built");
+    // A broken link is passed over.
+    symlink(pi_root.join("missing"), pi_root.join("broken")).unwrap();
+    // A declared skill without a description is still reported.
+    let undescribed = pi_root.join("undescribed/SKILL.md");
+    write(&undescribed, "---\nname: undescribed\n---\nbody\n");
+
+    // `agents` mode: Markdown files below the root, not in it.
+    let agents = roots.home.join(".agents/skills");
+    write(&agents.join("top.md"), described);
+    let nested = agents.join("group/nested.md");
+    write(&nested, described);
+    write(&agents.join("group/plain.md"), "plain\n");
+
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert_eq!(
+        names(&catalog),
+        ["named", "inner", "skills", "built", "whole", "group"]
+    );
+    let origins: Vec<_> = catalog.skills.iter().map(|skill| skill.origin()).collect();
+    assert_eq!(origins[2], root_file);
+    assert_eq!(origins[5], nested);
+    assert_eq!(
+        catalog
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.path.as_path(), diagnostic.message.as_str()))
+            .collect::<Vec<_>>(),
+        [(undescribed.as_path(), "skill description is missing")]
+    );
+
+    // A skill file of either kind sends Pi's block, which names the file
+    // and its directory.
+    let loaded = catalog.load("group", Invocation::User).unwrap();
+    let text = invocation_text(
+        &loaded.skill.name,
+        loaded.skill.origin(),
+        loaded.skill.origin().parent().unwrap(),
+        &body(&loaded.markdown),
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "<skill name=\"group\" location=\"{}\">\nReferences are relative to {}.\n\nRoot file body\n</skill>",
+            nested.display(),
+            agents.join("group").display()
+        )
+    );
+}
+
+// Pi 1.8.0's `collectSkillEntries` and `loadSkills` give the same three
+// skills for this tree under Node.
+#[test]
+fn ignore_files_hide_skills_as_pi_reads_them() {
+    let roots = Roots::new();
+    let root = roots.cwd.join(".agents/skills");
+    write(&root.join(".gitignore"), "hidden/\n*.draft.md\n# comment\n");
+    write(
+        &root.join(".ignore"),
+        "!keep.draft.md\nmasked/SKILL.md\nUPPER/\n",
+    );
+    write(&root.join(".fdignore"), "secret\n");
+    roots.skill(root.join("hidden/x/SKILL.md"), "hidden");
+    roots.skill(root.join("team/notes.draft.md"), "draft");
+    roots.skill(root.join("team/keep.draft.md"), "kept-draft");
+    roots.skill(root.join("secret/SKILL.md"), "secret");
+    roots.skill(root.join("upper/SKILL.md"), "upper");
+    // An ignored `SKILL.md` leaves its directory an ordinary one.
+    roots.skill(root.join("masked/SKILL.md"), "masked");
+    roots.skill(root.join("masked/inner/SKILL.md"), "masked-inner");
+    // A nested file's rules are prefixed with its directory, as Pi prefixes
+    // them, so they hold only below it.
+    write(&root.join("team/.gitignore"), "local.md\n");
+    roots.skill(root.join("team/local.md"), "team-local");
+    roots.skill(root.join("other/local.md"), "other-local");
+
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert_eq!(
+        names(&catalog),
+        ["masked-inner", "other-local", "kept-draft"]
+    );
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+}
+
+#[test]
+fn an_unreadable_ignore_file_leaves_its_directory_out_with_a_warning() {
+    let roots = Roots::new();
+    let root = roots.cwd.join(".agents/skills");
+    roots.skill(root.join("open/SKILL.md"), "open");
+    let ignore = root.join("big/.gitignore");
+    write(&ignore, &"pattern\n".repeat(10_000));
+    roots.skill(root.join("big/inside/SKILL.md"), "inside");
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert_eq!(names(&catalog), ["open"]);
+    assert_eq!(catalog.diagnostics.len(), 1);
+    assert_eq!(catalog.diagnostics[0].path, ignore);
+    assert_eq!(
+        catalog.diagnostics[0].message,
+        "skill ignore file exceeds its byte limit"
+    );
+}
+
+#[test]
+fn project_roots_stop_at_a_quarter_of_the_limits_and_leave_global_skills_loaded() {
+    let roots = Roots::new();
+    for index in 0..3 {
+        roots.skill(
+            roots
+                .home
+                .join(format!(".codex/skills/global-{index}/SKILL.md")),
+            &format!("global-{index}"),
+        );
+    }
+    let project = roots.cwd.join(".agents/skills");
+    for index in 0..300 {
+        roots.skill(
+            project.join(format!("skill-{index:03}/SKILL.md")),
+            &format!("project-{index:03}"),
+        );
+    }
+    let catalog = roots.catalog(&SkillSettings::default());
+    let global = catalog
+        .skills
+        .iter()
+        .filter(|skill| skill.source == SkillSource::Codex)
+        .count();
+    let projects: Vec<_> = catalog
+        .skills
+        .iter()
+        .filter(|skill| matches!(skill.source, SkillSource::Project { .. }))
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(global, 3);
+    assert_eq!(projects.len(), 128);
+    assert_eq!(projects.first(), Some(&"project-000"));
+    assert_eq!(projects.last(), Some(&"project-127"));
+    assert_eq!(catalog.diagnostics.len(), 1);
+    assert_eq!(
+        catalog.diagnostics[0].path,
+        project.join("skill-128/SKILL.md")
+    );
+    assert_eq!(catalog.diagnostics[0].message, PROJECT_LIMIT);
+
+    // The other limits are shared the same way: a project tree of more
+    // directories than its quarter stops only the project roots.
+    let limits = DiscoveryLimits {
+        max_directories: 40,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&roots.paths(), &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .filter(|skill| skill.source == SkillSource::Codex)
+            .count(),
+        3
+    );
+    assert!(
+        catalog
+            .skills
+            .iter()
+            .filter(|skill| matches!(skill.source, SkillSource::Project { .. }))
+            .count()
+            < 10
+    );
+    assert_eq!(catalog.diagnostics.last().unwrap().message, PROJECT_LIMIT);
+}
+
+#[test]
+fn the_prompt_index_names_only_the_kind_of_a_user_or_project_root() {
+    let roots = Roots::new();
+    roots.skill(roots.home.join(".agents/skills/agents/SKILL.md"), "agents");
+    roots.skill(roots.cwd.join(".agents/skills/local/SKILL.md"), "local");
+    let catalog = roots.catalog(&SkillSettings::default());
+    let prompt = catalog.prompt_index().unwrap();
+    let index: serde_json::Value =
+        serde_json::from_str(prompt.rsplit_once("\n\n").unwrap().1).unwrap();
+    assert_eq!(index[0]["source"], serde_json::json!({"kind": "user"}));
+    assert_eq!(index[1]["source"], serde_json::json!({"kind": "project"}));
+    // The roots' paths are not in it, only each skill's own file.
+    assert!(!prompt.contains(&format!(
+        "\"{}\"",
+        roots.cwd.join(".agents/skills").display()
+    )));
+}
+
+#[test]
+fn session_paths_must_be_absolute() {
+    let roots = Roots::new();
+    let relative =
+        SkillPaths::from_home(&roots.home).with_session("relative/cwd", &roots.config, None);
+    assert!(
+        discover(
+            &relative,
+            &SkillSettings::default(),
+            &DiscoveryLimits::default()
+        )
+        .is_err()
+    );
+    let relative = SkillPaths::from_home(&roots.home).with_session(
+        &roots.cwd,
+        &roots.config,
+        Some(PathBuf::from("relative/pi")),
+    );
+    assert!(
+        discover(
+            &relative,
+            &SkillSettings::default(),
+            &DiscoveryLimits::default()
+        )
+        .is_err()
+    );
+}

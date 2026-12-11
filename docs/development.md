@@ -202,13 +202,15 @@ their `quip daemon` counterparts. Stop and restart refuse while work is active.
 Use `--force` to record a pause and wait for owned work to wind down. Restart
 preserves those paused runs for explicit resume. `quip daemon rollback` restores
 the previous registration after stop, or removes it after a first install.
-The settings file keeps schema 1 while new tables are added to it, and a build
-refuses a file with a table it does not know. Before rolling back to a build
-without native extensions, remove every `[extensions.NAME]` table, even a
-disabled one, or that build's daemon will not start. Builds from this one on
-name the unknown table in the error. Likewise, before rolling back to a build
-without project trust, remove a `default_project_trust` line, which Quip
-writes only for `always` or `never`.
+The settings file keeps schema 1 while new tables and keys are added to it,
+and a build refuses a file with a table or key it does not know. Before rolling
+back to a build without native extensions, remove every `[extensions.NAME]`
+table, even a disabled one, or that build's daemon will not start. Builds from
+this one on name the unknown table in the error. Likewise, before rolling back
+to a build without project trust, remove a `default_project_trust` line, which
+Quip writes only for `always` or `never`. Before rolling back to a build
+without Pi's user and project skill roots, remove `user = false` and
+`project = false` from `[skills]`; Quip writes them only while a source is off.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.
@@ -1173,19 +1175,64 @@ continuation remains a later milestone.
 New sessions save their launching client's environment in private storage.
 Tools and skill discovery use that snapshot when the session resumes. Skill
 discovery reads `HOME`, with optional absolute `CODEX_HOME` and
-`CLAUDE_CONFIG_DIR` overrides, to find global Codex skills, global Claude skills,
-and enabled user-installed Claude plugin skills. Without a captured `HOME`,
-there are no implicit global skill directories.
+`CLAUDE_CONFIG_DIR` overrides and the `PI_CODING_AGENT_DIR` that also locates
+Pi's instruction files. Without a captured `HOME`, discovery finds no skills.
+
+Discovery searches these roots in order, and the first skill with a given
+name wins:
+
+1. `additional_dirs` from settings.
+2. User roots, as Pi searches them: the `skills` directories of Quip's config
+   directory (`~/.quip/skills`) and of the Pi agent directory, then
+   `~/.agents/skills`.
+3. Global Codex skills, global Claude skills, and enabled user-installed
+   Claude plugin skills.
+4. Project roots of the chat's working directory: its `.quip/skills` and
+   `.pi/skills`, then `.agents/skills` in it and in each parent directory up
+   to the one that holds `.git`, whether a directory or a worktree's file, or
+   up to the filesystem root outside a repository.
+
+Project skills come last, so a repository cannot replace a user's skill of
+the same name; the startup listing names each such collision under
+`[Skill warnings]`. Pi puts a trusted folder's project skills first, which
+waits for Quip's project trust decisions to reach discovery. Project roots
+hold text the model reads, so project trust does not gate them, and
+`project = false` in `[skills]` turns them off. A project root that is also a
+user root, such as `.agents/skills` or `.quip/skills` in a chat that runs in
+the home directory, counts as the user's, and `user = false` turns off the
+user roots.
+
+The user and project roots follow Pi's rules. A directory with a `SKILL.md`
+is one skill, and nothing below it is searched. Markdown files directly in
+the `skills` directories of Quip's config directory, the Pi agent directory,
+`.quip` and `.pi`, or anywhere below an `.agents/skills` directory, are
+skills when their frontmatter has a description, named by their `name` or
+else by their directory; other Markdown files are passed over without a
+warning. Hidden entries and `node_modules` are skipped. `.gitignore`,
+`.ignore` and `.fdignore` files in the root and below it hide what they
+match, without regard to case, with each file's patterns prefixed by its
+directory's path as Pi prefixes them. An ignore file over 64 KiB, or one past
+4,096 patterns in a root, leaves its directory out with a warning. The
+additional, Codex, Claude and plugin roots find only `SKILL.md` files and
+also skip `target`, `venv` and `__pycache__`. Project roots may use at most a
+quarter of each discovery limit, 128 skills, 4,096 directory entries, 256
+directories and 2 MiB of paths, so a large repository cannot crowd out the
+global roots; past that, `project skill limit reached; later project skills
+were not loaded` appears under `[Skill warnings]`. Discovery runs when each
+turn starts, so a new project skill reaches the model at the chat's next
+turn, and the slash menu when the chat opens or after `/reload`.
 
 The model initially receives a bounded metadata index of skill names,
 descriptions, and paths. That index uses some context; full bodies are read only
 when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
-an already loaded body. Configure discovery in the `[skills]` table using
-`enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
-`disabled_skills`. Changes apply at the next daemon start. The terminal's
-startup listing shows the same skills under `[Skills]`, and a skill whose
-name an earlier source took under `[Skill warnings]`.
+an already loaded body. The index gives a user or project skill's source as
+`user` or `project` only, not its root's path. Configure discovery in the
+`[skills]` table using `enabled`, `codex`, `claude`, `claude_plugins`,
+`user`, `project`, `additional_dirs`, and `disabled_skills`; `user` and
+`project` are on unless set to `false`. Changes apply at the next daemon
+start. The terminal's startup listing shows the same skills under `[Skills]`,
+and a skill whose name an earlier source took under `[Skill warnings]`.
 
 Enter `/skill:name args` to send a skill's instructions yourself, as in Pi.
 The name runs to the first space, and the terminal drops trailing whitespace
@@ -1302,10 +1349,11 @@ chats and only while the agent permissions are full, so a child chat, a chat
 under restricted permissions and a daemon without inference list none.
 Ctrl+O expands `[Context]` to one path per line, with `~` for the home
 directory, and groups the other sections under `project`, for the working
-directory's `.quip/prompts` and `.pi/prompts`, and `user`, for everything
-else, with a Claude plugin's skills under `plugin:<name>` and each extension
-at its executable's path. A `prompt_paths` template is a `user` template
-even inside the project's prompt directories.
+directory's `.quip/prompts` and `.pi/prompts` and the project skill roots,
+and `user`, for everything else, with a Claude plugin's skills under
+`plugin:<name>` and each extension at its executable's path. A
+`prompt_paths` template is a `user` template even inside the project's prompt
+directories.
 
 Problems show without Ctrl+O. `[Skill warnings]` lists skills that could not
 be read, and `[Prompt conflicts]` templates that could not be read or whose

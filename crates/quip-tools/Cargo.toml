@@ -44,7 +44,7 @@ rustls-platform-verifier = { version = "0.7.1", optional = true }
 default = ["native"]
 sdk = []
 mcp = ["native", "dep:base64", "dep:reqwest", "dep:rmcp", "dep:rustls", "dep:rustls-platform-verifier"]
-skills = ["dep:yaml-rust2", "dep:sha2", "dep:rustix"]
+skills = ["dep:yaml-rust2", "dep:sha2", "dep:rustix", "dep:ignore"]
 native = ["sdk", "skills", "dep:tokio", "dep:tokio-util", "dep:tempfile", "dep:rustix", "dep:ignore", "dep:globset", "dep:regex", "dep:similar", "dep:libproc", "dep:sysctl"]
 
 [target.'cfg(target_os = "macos")'.dependencies]

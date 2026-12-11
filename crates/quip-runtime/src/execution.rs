@@ -27,7 +27,11 @@ use quip_store::{BlobStore, CommandDisposition};
 use quip_tools::skills::{self, DiscoveryLimits, SkillPaths, SkillSettings};
 use quip_tools::{ToolError, native::*};
 use quip_types::*;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::{Id, JoinError, JoinSet},
@@ -738,11 +742,13 @@ impl Supervisor {
             }
         };
         let skill_paths = if self.config.skill_settings.enabled {
-            match &self.config.skill_paths {
-                Some(paths) => Some(paths.clone()),
-                None => SkillPaths::from_environment_snapshot(&environment)
-                    .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
-            }
+            crate::resources::skill_paths(
+                self.config.skill_paths.as_ref(),
+                &environment,
+                Path::new(&session.cwd),
+                &self.resource_config_dir,
+            )
+            .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?
         } else {
             None
         };

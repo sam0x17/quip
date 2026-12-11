@@ -271,16 +271,20 @@ process loads later, such as modules or packages.
 
 The `skills` feature is included by `native` and can also be enabled on its own.
 It discovers global Codex and Claude skills, registered user Claude plugin
-skills, and explicit additional directories. The caller supplies home and config
-paths; discovery never reads the daemon's environment to choose them.
+skills, explicit additional directories, and the user and project roots Pi
+searches. The caller supplies home and config paths; discovery never reads the
+daemon's environment to choose them.
 `SkillPaths::from_environment_snapshot` selects these paths from captured
 `HOME`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR`. Values must be absolute. Without
 captured `HOME`, it returns no implicit global paths; a caller can still supply
 explicit `SkillPaths`. It never substitutes the daemon's home directory.
-`discover_with_cancellation` checks a supplied atomic cancellation flag between
-filesystem operations and returns no partial catalog on cancellation. An OS
-filesystem call can still block; async callers should use a bounded owned worker
-so a slow or unavailable filesystem does not block their control plane.
+`SkillPaths::with_session` adds a chat's working directory, Quip's config
+directory and Pi's agent directory, for the user roots in the latter two and
+the chat's project roots. `discover_with_cancellation` checks a supplied atomic
+cancellation flag between filesystem operations and returns no partial catalog
+on cancellation. An OS filesystem call can still block; async callers should
+use a bounded owned worker so a slow or unavailable filesystem does not block
+their control plane.
 
 ```rust,no_run
 use quip_tools::skills::{discover, DiscoveryLimits, Invocation, SkillPaths, SkillSettings};
@@ -298,7 +302,16 @@ let selected = catalog.load("fix-slop", Invocation::Model)?;
 ```
 
 Additional directories have precedence in their configured order, followed by
-Codex, Claude, and Claude plugins. Duplicate names keep the earlier source;
+the user roots (`<config>/skills`, `<pi agent>/skills`, `~/.agents/skills`),
+Codex, Claude, Claude plugins, and last the project roots (`<cwd>/.quip/skills`,
+`<cwd>/.pi/skills`, and `.agents/skills` in the working directory and each
+ancestor up to the Git root). `SkillSettings::user` and `project` turn those
+roots off. User and project roots use Pi's collection rules: Markdown files
+directly in a `skills` root, or below an `.agents/skills` root, are skills when
+they have a description; only hidden entries and `node_modules` are skipped;
+and `.gitignore`, `.ignore` and `.fdignore` apply as Pi applies them. Project
+roots stop at a quarter of each traversal limit. Duplicate names keep the
+earlier source;
 canonical inode identity deduplicates symlinks and hard links. Directory entries
 are sorted, hidden directories are skipped except `.system`, and traversal has
 depth, entry, directory, path-byte, skill-count, and index-byte limits. A skill

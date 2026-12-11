@@ -591,6 +591,28 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
         ]}})
         .to_string(),
     );
+    // Pi's user roots, Quip's config directory's in `pi` mode, and the
+    // chat's project roots, where a project skill cannot shadow a user's.
+    write(
+        &f.paths.config.join("skills/notes.md"),
+        "---\nname: notes\ndescription: Take notes\n---\nbody",
+    );
+    skill(
+        &home,
+        ".agents/skills/agents",
+        "name: agents\ndescription: Agents",
+    );
+    skill(
+        &f.cwd,
+        ".agents/skills/local",
+        "name: local\ndescription: Local",
+    );
+    skill(
+        &f.cwd,
+        ".pi/skills/review",
+        "name: review\ndescription: Project",
+    );
+    fs::create_dir(f.cwd.join(".git")).unwrap();
     let (daemon, mut client) = f.start(&endpoint).await;
     let session = f
         .session_with_environment(
@@ -621,6 +643,10 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
         .next_back()
         .expect("the turn checkpoints its skill index");
     let offered: Vec<Value> = serde_json::from_str(index.rsplit("\n\n").next().unwrap()).unwrap();
+    let kinds: Vec<_> = offered
+        .iter()
+        .map(|skill| skill["source"]["kind"].as_str().unwrap().to_owned())
+        .collect();
     let offered: Vec<_> = offered
         .iter()
         .map(|skill| {
@@ -637,10 +663,31 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
         .map(|skill| (skill.name.clone(), fs::canonicalize(&skill.path).unwrap()))
         .collect();
     assert_eq!(invocable, offered);
-    // Each user source is offered, in discovery's order, ahead of any source
-    // that turns search last.
+    // Each user source is offered, in discovery's order, then the project
+    // roots, ahead of any source that turns search last. The index names a
+    // Pi root's kind only.
     let names: Vec<_> = offered.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names[..3], ["edit", "review", "docs"]);
+    assert_eq!(
+        names[..6],
+        ["notes", "agents", "edit", "review", "docs", "local"]
+    );
+    assert_eq!(
+        kinds[..6],
+        [
+            "user",
+            "user",
+            "codex",
+            "claude",
+            "claude_plugin",
+            "project"
+        ]
+    );
+    let local = listed
+        .skills
+        .iter()
+        .find(|skill| skill.name == "local")
+        .unwrap();
+    assert_eq!(local.scope, ResourceScope::Project);
     // A skill the model may not invoke is loaded only by hand, and the
     // inventory lists it for the `skill:` commands.
     assert!(
@@ -650,6 +697,96 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
             .any(|skill| skill.name == "manual" && !skill.model_invocable)
     );
     provider.finish().await;
+    drop(client);
+    daemon.stop().await;
+}
+
+/// Pi's user roots and the chat's project roots, an `.agents/skills` in the
+/// working directory and in each ancestor up to the Git root: the inventory
+/// lists a project skill as `project`, a project skill a user skill shadows
+/// as Pi's collision, and `/skill:` sends either.
+#[tokio::test]
+async fn project_and_pi_user_skills_are_listed_with_their_scope_and_expand() {
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    let repo = f.cwd.parent().unwrap();
+    fs::create_dir(repo.join(".git")).unwrap();
+    let notes = f.paths.config.join("skills/notes.md");
+    write(
+        &notes,
+        "---\nname: notes\ndescription: Take notes\n---\nNote it.",
+    );
+    let pi = skill(
+        &home,
+        ".pi/agent/skills/pi",
+        "name: pi\ndescription: From Pi's agent directory",
+    );
+    let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let shadowed = skill(
+        &f.cwd,
+        ".pi/skills/edit",
+        "name: edit\ndescription: Project edit",
+    );
+    let local = skill(
+        &f.cwd,
+        ".agents/skills/local",
+        "name: local\ndescription: Local",
+    );
+    let ancestor = skill(
+        repo,
+        ".agents/skills/ancestor",
+        "name: ancestor\ndescription: Up",
+    );
+    let (daemon, mut client, _listener) = inference_daemon(&f).await;
+    let session = f
+        .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
+        .await;
+    let resources = inventory(&mut client, session.id).await;
+    // The daemon names its config directory by its canonical path.
+    let notes = fs::canonicalize(&f.paths.config)
+        .unwrap()
+        .join("skills/notes.md")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        resources
+            .skills
+            .iter()
+            .map(|skill| (skill.name.as_str(), skill.path.as_str(), skill.scope))
+            .collect::<Vec<_>>(),
+        [
+            ("notes", notes.as_str(), ResourceScope::User),
+            ("pi", pi.as_str(), ResourceScope::User),
+            ("edit", edit.as_str(), ResourceScope::User),
+            ("local", local.as_str(), ResourceScope::Project),
+            ("ancestor", ancestor.as_str(), ResourceScope::Project),
+        ]
+    );
+    assert_eq!(
+        resources.skill_diagnostics,
+        [ResourceDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            path: Some(shadowed.clone()),
+            message: "name \"edit\" collision".into(),
+            collision: Some(ResourceCollision {
+                name: "edit".into(),
+                winner_path: edit.clone(),
+                loser_path: shadowed,
+            }),
+        }]
+    );
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:local go").await,
+        Ok(Some(pi_block("local", &local, "body", "go")))
+    );
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:notes").await,
+        Ok(Some(pi_block("notes", &notes, "Note it.", "")))
+    );
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:edit").await,
+        Ok(Some(pi_block("edit", &edit, "body", "")))
+    );
     drop(client);
     daemon.stop().await;
 }
@@ -799,24 +936,50 @@ async fn a_daemon_without_inference_lists_the_skills_its_settings_file_names() {
         ".claude/skills/review",
         "name: review\ndescription: Review",
     );
+    skill(
+        &home,
+        ".agents/skills/agents",
+        "name: agents\ndescription: Agents",
+    );
+    let local = f.cwd.join(".agents/skills/local/SKILL.md");
+    write(&local, "---\nname: local\ndescription: Local\n---\nbody");
     let mut settings = Settings::default();
     settings.skills.codex = false;
-    SettingsStore::open(&f.paths.config)
-        .unwrap()
-        .initialize(settings)
-        .unwrap();
+    settings.skills.user = false;
+    let store = SettingsStore::open(&f.paths.config).unwrap();
+    let saved = store.initialize(settings.clone()).unwrap();
     let (daemon, mut client) = f.start_config(None).await;
     let session = f
         .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
         .await;
+    let listed = |resources: &ResourceInventory| {
+        resources
+            .skills
+            .iter()
+            .map(|skill| (skill.name.clone(), skill.path.clone(), skill.scope))
+            .collect::<Vec<_>>()
+    };
+    let resources = inventory(&mut client, session.id).await;
+    let local = local.to_string_lossy().into_owned();
+    assert_eq!(
+        listed(&resources),
+        [
+            ("review".into(), review.clone(), ResourceScope::User),
+            ("local".into(), local.clone(), ResourceScope::Project),
+        ]
+    );
+    // The file's switches decide each read.
+    settings.skills.user = true;
+    settings.skills.project = false;
+    store.update(&saved.stamp, settings).unwrap();
     let resources = inventory(&mut client, session.id).await;
     assert_eq!(
         resources
             .skills
             .iter()
-            .map(|skill| (skill.name.as_str(), skill.path.as_str()))
+            .map(|skill| skill.name.as_str())
             .collect::<Vec<_>>(),
-        [("review", review.as_str())]
+        ["agents", "review"]
     );
     // Without inference there are no last valid values to fall back on.
     break_settings(&f);

@@ -474,6 +474,14 @@ pub struct SkillPreferences {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
+    /// Pi's user roots: `~/.quip/skills`, the Pi agent directory's `skills`
+    /// and `~/.agents/skills`. Written only when off.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub user: bool,
+    /// The chat's project roots: `.quip/skills`, `.pi/skills` and each
+    /// `.agents/skills` up to the Git root. Written only when off.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub project: bool,
     pub additional_dirs: Vec<PathBuf>,
     pub disabled_skills: Vec<String>,
 }
@@ -485,8 +493,26 @@ impl Default for SkillPreferences {
             codex: true,
             claude: true,
             claude_plugins: true,
+            user: true,
+            project: true,
             additional_dirs: Vec::new(),
             disabled_skills: Vec::new(),
+        }
+    }
+}
+
+impl SkillPreferences {
+    /// These preferences as skill discovery reads them.
+    pub fn skill_settings(&self) -> quip_tools::skills::SkillSettings {
+        quip_tools::skills::SkillSettings {
+            enabled: self.enabled,
+            codex: self.codex,
+            claude: self.claude,
+            claude_plugins: self.claude_plugins,
+            user: self.user,
+            project: self.project,
+            additional_dirs: self.additional_dirs.clone(),
+            disabled_skills: self.disabled_skills.clone(),
         }
     }
 }
@@ -761,14 +787,7 @@ impl Settings {
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
-        config.skill_settings = quip_tools::skills::SkillSettings {
-            enabled: self.skills.enabled,
-            codex: self.skills.codex,
-            claude: self.skills.claude,
-            claude_plugins: self.skills.claude_plugins,
-            additional_dirs: self.skills.additional_dirs.clone(),
-            disabled_skills: self.skills.disabled_skills.clone(),
-        };
+        config.skill_settings = self.skills.skill_settings();
         config.lightpanda =
             self.lightpanda_executable
                 .clone()

@@ -69,15 +69,7 @@ impl TurnSkills {
     /// settings file's `[skills]` with the limits turns use by default.
     fn from_settings(settings: Option<&Settings>) -> Self {
         let settings = settings.map_or_else(SkillSettings::default, |settings| {
-            let skills = &settings.skills;
-            SkillSettings {
-                enabled: skills.enabled,
-                codex: skills.codex,
-                claude: skills.claude,
-                claude_plugins: skills.claude_plugins,
-                additional_dirs: skills.additional_dirs.clone(),
-                disabled_skills: skills.disabled_skills.clone(),
-            }
+            settings.skills.skill_settings()
         });
         Self {
             settings,
@@ -103,29 +95,58 @@ impl TurnSkills {
         }
     }
 
-    /// The skills a turn of the chat with `environment` would find. `None`
-    /// when skills are off or the chat has no global sources, since turns
-    /// then run no discovery.
+    /// The skills a turn of the chat in `cwd` with `environment` would find.
+    /// `None` when skills are off or the chat has no captured `HOME`, since
+    /// turns then run no discovery.
     fn catalog(
         &self,
-        environment: &[(OsString, OsString)],
+        chat: &ChatPaths,
         cancelled: &AtomicBool,
     ) -> Result<Option<SkillCatalog>, SkillError> {
         if !self.settings.enabled {
             return Ok(None);
         }
-        let paths = match &self.paths {
-            Some(paths) => paths.clone(),
-            None => match SkillPaths::from_environment_snapshot(environment)? {
-                Some(paths) => paths,
-                None => return Ok(None),
-            },
+        let Some(paths) =
+            skill_paths(self.paths.as_ref(), chat.environment, chat.cwd, chat.config)?
+        else {
+            return Ok(None);
         };
         #[cfg(test)]
-        slow_discovery(environment, cancelled);
+        slow_discovery(chat.environment, cancelled);
         skills::discover_with_cancellation(&paths, &self.settings, &self.limits, cancelled)
             .map(Some)
     }
+}
+
+/// Where a chat's skill discovery runs from.
+struct ChatPaths<'a> {
+    environment: &'a [(OsString, OsString)],
+    cwd: &'a Path,
+    /// Quip's config directory.
+    config: &'a Path,
+}
+
+/// The skill paths of a chat's turns, which its inventory and `/skill:`
+/// commands share: `configured`, which overrides the chat's captured
+/// `HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, or those variables, with
+/// the chat's working directory, Quip's `config` directory and the Pi agent
+/// directory that the chat's `PI_CODING_AGENT_DIR` or `HOME` gives. `None`
+/// without a captured `HOME`.
+pub(crate) fn skill_paths(
+    configured: Option<&SkillPaths>,
+    environment: &[(OsString, OsString)],
+    cwd: &Path,
+    config: &Path,
+) -> Result<Option<SkillPaths>, SkillError> {
+    let paths = match configured {
+        Some(paths) => paths.clone(),
+        None => match SkillPaths::from_environment_snapshot(environment)? {
+            Some(paths) => paths,
+            None => return Ok(None),
+        },
+    };
+    let pi_agent = ResourceRoots::new(environment).pi_agent(cwd);
+    Ok(Some(paths.with_session(cwd, config, pi_agent)))
 }
 
 #[derive(Clone)]
@@ -250,11 +271,15 @@ impl SessionResources {
                         // found as the inventory finds them, so with
                         // inference they expand while the settings file is
                         // invalid.
+                        let chat = ChatPaths {
+                            environment: &environment,
+                            cwd,
+                            config: &paths.config,
+                        };
                         if !templates_only
                             && let Some(command) = skill_block::split_skill_command(&input)
                             && let Some(turn) = TurnSkills::for_chat(turns.as_deref(), &settings)
-                            && let Some(text) =
-                                expand_skill(&turn, &environment, cancelled, command)?
+                            && let Some(text) = expand_skill(&turn, &chat, cancelled, command)?
                         {
                             return Ok(ServerResult::ExpandedPrompt(Some(text)));
                         }
@@ -327,11 +352,11 @@ fn load(
 /// sending it as typed when no template has its name.
 fn expand_skill(
     turn: &TurnSkills,
-    environment: &[(OsString, OsString)],
+    chat: &ChatPaths,
     cancelled: &AtomicBool,
     (name, args): (&str, &str),
 ) -> Result<Option<String>, String> {
-    let catalog = match turn.catalog(environment, cancelled) {
+    let catalog = match turn.catalog(chat, cancelled) {
         Ok(Some(catalog)) => catalog,
         Err(SkillError::Cancelled) => return Err("skill discovery was cancelled".into()),
         // Discovery that fails offers the chat's turns no skills either; the
@@ -446,9 +471,14 @@ impl Inventory<'_> {
             message,
             collision: None,
         };
-        // Turns run no discovery when skills are off, and have no global
-        // sources without a captured HOME.
-        let catalog = match turn.catalog(self.environment, self.cancelled) {
+        // Turns run no discovery when skills are off or without a captured
+        // HOME.
+        let chat = ChatPaths {
+            environment: self.environment,
+            cwd: self.cwd,
+            config: &self.paths.config,
+        };
+        let catalog = match turn.catalog(&chat, self.cancelled) {
             Ok(Some(catalog)) => catalog,
             Ok(None) => return Ok(0),
             Err(SkillError::Cancelled) => {
@@ -467,11 +497,23 @@ impl Inventory<'_> {
                 description: one_line(&skill.description),
                 // Where discovery found it, as Pi lists a skill's file.
                 path: skill.origin().to_string_lossy().into_owned(),
-                // Every source is a user-wide one, which Pi lists as `user`.
-                scope: ResourceScope::User,
+                // A project root's skill is Pi's `project` skill. Every
+                // other source is a user-wide one, which Pi lists as `user`.
+                scope: match &skill.source {
+                    SkillSource::Project { .. } => ResourceScope::Project,
+                    SkillSource::User { .. }
+                    | SkillSource::Additional
+                    | SkillSource::Codex
+                    | SkillSource::Claude
+                    | SkillSource::ClaudePlugin { .. } => ResourceScope::User,
+                },
                 package: match &skill.source {
                     SkillSource::ClaudePlugin { plugin } => Some(format!("plugin:{plugin}")),
-                    SkillSource::Additional | SkillSource::Codex | SkillSource::Claude => None,
+                    SkillSource::Additional
+                    | SkillSource::Codex
+                    | SkillSource::Claude
+                    | SkillSource::User { .. }
+                    | SkillSource::Project { .. } => None,
                 },
                 model_invocable: !skill.disable_model_invocation,
             })
@@ -541,6 +583,8 @@ fn one_line(description: &str) -> String {
 }
 
 pub(crate) struct ResourceRoots {
+    /// Pi's agent directory, which may be relative to the chat's working
+    /// directory.
     pi: Option<PathBuf>,
     home: Option<PathBuf>,
 }
@@ -560,6 +604,12 @@ impl ResourceRoots {
             .map(|path| roots.expand(Path::new(path)))
             .or_else(|| roots.home.as_ref().map(|home| home.join(".pi/agent")));
         roots
+    }
+
+    /// Pi's agent directory for a chat in `cwd`, as instruction discovery
+    /// resolves it.
+    fn pi_agent(&self, cwd: &Path) -> Option<PathBuf> {
+        self.pi.as_ref().map(|pi| cwd.join(pi))
     }
 
     fn expand(&self, path: &Path) -> PathBuf {

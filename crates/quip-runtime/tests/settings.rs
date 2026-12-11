@@ -613,6 +613,35 @@ fn default_project_trust_round_trips_and_is_omitted_at_ask() {
     assert_eq!(ask.settings.default_project_trust, Ask);
 }
 
+/// `[skills]` `user` and `project`, which turn Pi's user and project skill
+/// roots off, are written only when off, so a file that leaves both on stays
+/// readable by older builds, and a file without them, as older builds write
+/// it, searches both.
+#[test]
+fn user_and_project_skill_roots_are_on_by_default_and_written_only_when_off() {
+    let base = Settings::default().to_toml().unwrap();
+    assert!(
+        !base.contains("user =") && !base.contains("project ="),
+        "{base}"
+    );
+    let old = Settings::from_toml(&base).unwrap();
+    assert!(old.skills.user && old.skills.project);
+    for (user, project) in [(false, true), (true, false), (false, false)] {
+        let mut settings = Settings::default();
+        settings.skills.user = user;
+        settings.skills.project = project;
+        let written = settings.to_toml().unwrap();
+        assert_eq!(written.contains("user = false"), !user, "{written}");
+        assert_eq!(written.contains("project = false"), !project, "{written}");
+        assert!(!written.contains("user = true") && !written.contains("project = true"));
+        assert_eq!(Settings::from_toml(&written).unwrap(), settings);
+    }
+    let explicit = base.replace("[skills]\n", "[skills]\nuser = true\nproject = false\n");
+    assert_ne!(explicit, base);
+    let settings = Settings::from_toml(&explicit).unwrap();
+    assert!(settings.skills.user && !settings.skills.project);
+}
+
 /// A table written by a newer build is named, so a rollback says what to remove.
 /// Key names that could be anything else stay unnamed.
 #[test]
@@ -763,6 +792,8 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     settings.skills.codex = false;
     settings.skills.claude = false;
     settings.skills.claude_plugins = false;
+    settings.skills.user = false;
+    settings.skills.project = false;
     settings.skills.additional_dirs = vec![PathBuf::from("~/custom skills")];
     settings.skills.disabled_skills = vec!["disabled-skill".into()];
     let roundtrip = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
@@ -789,6 +820,8 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     assert!(!execution.skill_settings.codex);
     assert!(!execution.skill_settings.claude);
     assert!(!execution.skill_settings.claude_plugins);
+    assert!(!execution.skill_settings.user);
+    assert!(!execution.skill_settings.project);
     assert_eq!(
         execution.skill_settings.additional_dirs,
         settings.skills.additional_dirs

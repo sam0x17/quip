@@ -7,6 +7,7 @@
 mod command;
 mod discovery;
 mod files;
+mod ignores;
 mod metadata;
 mod plugins;
 mod prompt;
@@ -30,6 +31,13 @@ pub struct SkillSettings {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
+    /// Search the user roots that Pi searches, [`SkillPaths::quip_config`]
+    /// and [`SkillPaths::pi_agent`] `skills` and `~/.agents/skills`.
+    pub user: bool,
+    /// Search the project roots of [`SkillPaths::cwd`]: its `.quip/skills`
+    /// and `.pi/skills`, and `.agents/skills` in it and each ancestor up to
+    /// the Git root.
+    pub project: bool,
     /// In descending precedence. Absolute paths or `~/...` are accepted.
     pub additional_dirs: Vec<PathBuf>,
     pub disabled_skills: Vec<String>,
@@ -42,6 +50,8 @@ impl Default for SkillSettings {
             codex: true,
             claude: true,
             claude_plugins: true,
+            user: true,
+            project: true,
             additional_dirs: Vec::new(),
             disabled_skills: Vec::new(),
         }
@@ -54,6 +64,13 @@ pub struct SkillPaths {
     pub home: PathBuf,
     pub codex: PathBuf,
     pub claude: PathBuf,
+    /// The chat's working directory, whose project roots are searched. Set
+    /// by [`with_session`](Self::with_session); without it there are none.
+    pub cwd: Option<PathBuf>,
+    /// Quip's config directory, whose `skills` is a user root.
+    pub quip_config: Option<PathBuf>,
+    /// Pi's agent directory, whose `skills` is a user root.
+    pub pi_agent: Option<PathBuf>,
 }
 
 impl SkillPaths {
@@ -63,7 +80,25 @@ impl SkillPaths {
             codex: home.join(".codex"),
             claude: home.join(".claude"),
             home,
+            cwd: None,
+            quip_config: None,
+            pi_agent: None,
         }
+    }
+
+    /// The same paths for a chat in `cwd`, also searching the user roots in
+    /// Quip's `config` directory and Pi's agent directory, and the chat's
+    /// project roots. Each path must be absolute.
+    pub fn with_session(
+        mut self,
+        cwd: impl Into<PathBuf>,
+        config: impl Into<PathBuf>,
+        pi_agent: Option<PathBuf>,
+    ) -> Self {
+        self.cwd = Some(cwd.into());
+        self.quip_config = Some(config.into());
+        self.pi_agent = pi_agent;
+        self
     }
 
     /// Select global sources from the session's captured environment, never the
@@ -166,7 +201,21 @@ pub enum SkillSource {
     Additional,
     Codex,
     Claude,
-    ClaudePlugin { plugin: String },
+    ClaudePlugin {
+        plugin: String,
+    },
+    /// A user root that Pi also searches. The prompt index shows only the
+    /// kind, never the root's path.
+    User {
+        #[serde(skip)]
+        root: PathBuf,
+    },
+    /// A project root of the chat's working directory. The prompt index
+    /// shows only the kind, never the root's path.
+    Project {
+        #[serde(skip)]
+        root: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
