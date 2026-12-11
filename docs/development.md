@@ -1695,7 +1695,9 @@ session ID, original kept)" or Cancel. Pi also offers "Continue", which keeps
 the original session ID. Quip has no equivalent, because every import creates
 a new chat. The daemon holds the verified file while the prompt is open, for
 up to an hour, and discards it on Cancel. `quip session import` does not
-prompt.
+prompt. While either question is open it takes every key and ignores pastes,
+so Alt+O item focus and transcript search cannot open over it and Escape
+always answers it.
 
 The HTML page is one file with no scripts or remote resources. Like Pi's
 export, it has a sidebar tree of every entry, drawn with Pi's connectors and

@@ -850,8 +850,9 @@ impl App {
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
-                if self.directory_prompt.is_some() {
-                    // Pi's selector ignores pasted text.
+                if self.directory_prompt.is_some() || self.import_prompt.is_some() {
+                    // A question's selector ignores pasted text, which must
+                    // not reach the search or the editor behind it either.
                     return (false, had_hint);
                 }
                 if let Some(search) = &mut self.search {
@@ -866,9 +867,6 @@ impl App {
                             self.status.clear();
                         }
                     }
-                } else if self.import_prompt.is_some() {
-                    // Pi's selector ignores pasted text. It must not reach the
-                    // editor hidden behind the question either.
                 } else if self.delete_dialog.is_some() || self.picker_delete.is_some() {
                     // Pasted or dropped text is never a confirmation, and it must
                     // not land in the editor behind the dialog.
@@ -4281,6 +4279,26 @@ mod tests {
         assert!(!app.pending);
         app.key(key(KeyCode::Char('z'), KeyModifiers::NONE), &tx);
         assert_eq!(app.editor.text(), "z");
+    }
+
+    #[test]
+    fn import_questions_take_keys_before_transcript_search() {
+        // Env-robustness 4.5: an open question owns Escape, so search cannot
+        // open over it and take Escape away.
+        let mut app = attached();
+        app.fullscreen = true;
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/import saved.jsonl", &tx);
+        assert!(app.import_prompt.is_some());
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        assert!(app.search.is_none());
+        assert!(app.import_prompt.is_some());
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.import_prompt.is_none());
+        assert!(rx.try_recv().is_err());
+        // With the question gone, the same key opens search again.
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        assert!(app.search.is_some());
     }
 
     #[test]

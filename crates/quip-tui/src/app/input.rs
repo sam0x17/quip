@@ -70,10 +70,17 @@ impl App {
             }
             return false;
         }
-        // The missing-directory question takes every other key before search
-        // and pause (env-robustness 4.5).
+        // The missing-directory question, and `/import`'s, take every other
+        // key before item focus, search and pause (env-robustness 4.5).
         if self.directory_prompt.is_some() {
             return self.directory_key(key, ctrl_c, actions);
+        }
+        if self.import_prompt.is_some() {
+            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+                return true;
+            }
+            self.import_prompt_key(key, actions);
+            return false;
         }
         // Alt+O's item focus takes its keys first, and gives up any other.
         if self.focus.is_some() && self.focus_key(key) {
@@ -148,13 +155,6 @@ impl App {
         }
         if self.delete_dialog.is_some() {
             return self.delete_dialog_key(key, ctrl_c, actions);
-        }
-        if self.import_prompt.is_some() {
-            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
-                return true;
-            }
-            self.import_prompt_key(key, actions);
-            return false;
         }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
