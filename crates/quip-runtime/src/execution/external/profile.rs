@@ -181,8 +181,25 @@ mod tests {
         }
     }
 
-    const CLAUDE_AI: &str =
-        include_str!("../../../../../fixtures/claude-2.1.340/auth-status/claude-ai.json");
+    /// Claude Code 2.1.340's answer for a claude.ai login, as recorded in
+    /// the repository's `fixtures/claude-2.1.340/auth-status/claude-ai.json`,
+    /// which the package does not ship.
+    const CLAUDE_AI: &str = r#"{
+  "loggedIn": true,
+  "authMethod": "claude.ai",
+  "apiProvider": "firstParty",
+  "analyticsDisabled": true,
+  "projectsDirectory": "/home/u/.claude/projects",
+  "configDirectory": "/home/u/.claude",
+  "loginExpiresAt": null,
+  "consoleProfileSignInOffered": true,
+  "email": null,
+  "orgId": null,
+  "orgName": null,
+  "subscriptionType": "max",
+  "storedClaudeAiLogin": true,
+  "planTier": "max_other"
+}"#;
 
     fn setup() -> (tempfile::TempDir, EnvView, ClaudeConfig) {
         let root = tempfile::tempdir().unwrap();
