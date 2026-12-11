@@ -260,3 +260,62 @@ fn a_reload_at_the_inventory_budget_fits_one_frame() {
     let bytes = wire_bytes(&response) + 1;
     assert!(bytes <= MAX_FRAME_BYTES, "{bytes}");
 }
+
+/// The note that ends a shortened list keeps the text older clients show,
+/// and reads back as the count it carries; any other warning is no note.
+#[test]
+fn omission_notes_keep_their_text_and_read_back() {
+    let notes = [
+        (
+            OmissionNote::Skills(1),
+            "1 more skill was left out of the listing.",
+        ),
+        (
+            OmissionNote::Skills(7),
+            "7 more skills were left out of the listing.",
+        ),
+        (OmissionNote::Warnings(1), "1 more warning was left out."),
+        (
+            OmissionNote::Warnings(70),
+            "70 more warnings were left out.",
+        ),
+    ];
+    for (note, message) in notes {
+        let diagnostic = note.diagnostic();
+        assert_eq!(
+            round_trip(&diagnostic),
+            json!({
+                "severity": "warning",
+                "path": null,
+                "message": message,
+                "collision": null,
+            })
+        );
+        assert_eq!(OmissionNote::parse(&diagnostic), Some(note));
+    }
+    let warning = |message: &str| ResourceDiagnostic {
+        severity: DiagnosticSeverity::Warning,
+        path: None,
+        message: message.into(),
+        collision: None,
+    };
+    for other in [
+        warning("skill index exceeds 2 MiB"),
+        warning("1 more warnings were left out."),
+        warning("2 more warning was left out."),
+        warning("x more warnings were left out."),
+        warning(" more warnings were left out."),
+        warning("+3 more warnings were left out."),
+        warning("3 more warnings were left out"),
+        ResourceDiagnostic {
+            path: Some("/work/SKILL.md".into()),
+            ..warning("3 more warnings were left out.")
+        },
+        ResourceDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            ..warning("3 more warnings were left out.")
+        },
+    ] {
+        assert_eq!(OmissionNote::parse(&other), None, "{other:?}");
+    }
+}

@@ -9,7 +9,7 @@
 
 pub(super) use crate::mcp::view::cut;
 use quip_types::{
-    DiagnosticSeverity, MAX_RESOURCE_INVENTORY_BYTES, ResourceDiagnostic, ResourceInventory,
+    MAX_RESOURCE_INVENTORY_BYTES, OmissionNote, ResourceDiagnostic, ResourceInventory,
 };
 
 /// Room kept for the notes that report what was left out: at most four
@@ -128,24 +128,13 @@ fn list(inventory: &mut ResourceInventory, index: usize) -> &mut Vec<ResourceDia
     }
 }
 
-/// One pathless warning at the end of each list that lost entries.
+/// One pathless warning at the end of each list that lost entries, which
+/// a client can read back with [`OmissionNote::parse`].
 fn note(inventory: &mut ResourceInventory, omitted: Omitted) {
-    let warning = |message: String| ResourceDiagnostic {
-        severity: DiagnosticSeverity::Warning,
-        path: None,
-        message,
-        collision: None,
-    };
-    let more = |count: usize, one: &str, many: &str| match count {
-        1 => format!("1 more {one}"),
-        count => format!("{count} more {many}"),
-    };
     if omitted.skills > 0 {
-        inventory.skill_diagnostics.push(warning(more(
-            omitted.skills,
-            "skill was left out of the listing.",
-            "skills were left out of the listing.",
-        )));
+        inventory
+            .skill_diagnostics
+            .push(OmissionNote::Skills(omitted.skills).diagnostic());
     }
     for (count, index) in [
         (omitted.skill_diagnostics, 0),
@@ -153,11 +142,7 @@ fn note(inventory: &mut ResourceInventory, omitted: Omitted) {
         (omitted.context, 2),
     ] {
         if count > 0 {
-            list(inventory, index).push(warning(more(
-                count,
-                "warning was left out.",
-                "warnings were left out.",
-            )));
+            list(inventory, index).push(OmissionNote::Warnings(count).diagnostic());
         }
     }
 }
@@ -170,7 +155,8 @@ fn serialized(value: &impl serde::Serialize) -> usize {
 mod tests {
     use super::*;
     use quip_types::{
-        ExtensionInfo, PromptTemplateInfo, ResourceCollision, ResourceScope, SkillInfo,
+        DiagnosticSeverity, ExtensionInfo, PromptTemplateInfo, ResourceCollision, ResourceScope,
+        SkillInfo,
     };
 
     /// A path of control characters, which JSON writes as six bytes each.
