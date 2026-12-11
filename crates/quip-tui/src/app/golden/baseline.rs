@@ -150,6 +150,7 @@ impl Fixture {
             diff: None,
             created: None,
             has_patch: false,
+            job: None,
         };
         [
             ToolSummary {

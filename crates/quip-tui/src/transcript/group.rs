@@ -15,7 +15,7 @@ use super::{
     ToolPreview, Transcript, TranscriptTheme, agent, compact,
     tool::{BoxState, render_tool},
 };
-use quip_types::{Collapse, NodeId, SessionId, ToolSummary};
+use quip_types::{Collapse, JobId, NodeId, SessionId, ToolSummary};
 use ratatui::{style::Style, text::Line};
 use std::{
     collections::{HashMap, HashSet},
@@ -30,6 +30,17 @@ pub(super) struct Call {
     pub(super) section: usize,
     pub(super) result: Option<NodeId>,
     pub(super) summary: Option<Box<ToolSummary>>,
+}
+
+impl Call {
+    /// Whether the call is a shell command that moved into a background
+    /// job, as [`CallView::detached`] says. Only a folded call's facts are
+    /// kept, and only a shell call's facts name a job.
+    fn detached(&self) -> bool {
+        self.summary
+            .as_ref()
+            .is_some_and(|summary| summary.job.is_some())
+    }
 }
 
 /// Something the transcript draws, with what its rows depend on.
@@ -267,6 +278,14 @@ impl CallView<'_> {
         self.summary.is_some_and(|summary| summary.uncertain)
     }
 
+    /// The background job a shell command moved into while it was still
+    /// running. Its result is provisional: the command's exit arrives later
+    /// as mail.
+    pub(super) fn detached(&self) -> Option<JobId> {
+        (self.kind() == ToolKind::Shell && self.result.is_some() && !self.failed())
+            .then_some(self.summary?.job?)
+    }
+
     /// How the call is drawn while folded. Ctrl+O and clicks open rows
     /// into boxes later, keeping the rows' grouping.
     fn shape(&self, collapse: Collapse) -> Shape {
@@ -478,11 +497,12 @@ impl Group {
     }
 
     /// Whether `member`, a call of `shape`, joins the group: any activity
-    /// call joins an activity row, an edit joins a row of edits of its path,
-    /// and a spawn joins a launch tree of the spawns before it in its
-    /// message. Spawns of separate messages never share a tree: the first
-    /// is drawn before the next message exists, and a drawn agent row never
-    /// changes (design 3.10).
+    /// call joins an activity row, except that a command that moved into a
+    /// background job has a row of its own, an edit joins a row of edits of
+    /// its path, and a spawn joins a launch tree of the spawns before it in
+    /// its message. Spawns of separate messages never share a tree: the
+    /// first is drawn before the next message exists, and a drawn agent row
+    /// never changes (design 3.10).
     fn takes(&self, shape: Shape, member: &Member) -> bool {
         let Member::Call {
             call, kind, path, ..
@@ -496,20 +516,20 @@ impl Group {
         let last = self.members.iter().rev().find_map(|member| match member {
             Member::Call {
                 call, kind, path, ..
-            } => Some((call.node, *kind, path.as_ref())),
+            } => Some((call.node, *kind, path.as_ref(), call.detached())),
             Member::Thinking(_) => None,
         });
         match shape {
-            Shape::Activity => true,
+            Shape::Activity => !call.detached() && last.is_none_or(|(.., detached)| !detached),
             Shape::Change => {
                 *kind == ToolKind::Edit
                     && path.is_some()
-                    && last.is_some_and(|(_, last, last_path)| {
+                    && last.is_some_and(|(_, last, last_path, _)| {
                         last == ToolKind::Edit && last_path == path.as_ref()
                     })
             }
             Shape::Agent => {
-                *kind == ToolKind::Spawn && last == Some((call.node, ToolKind::Spawn, None))
+                *kind == ToolKind::Spawn && last == Some((call.node, ToolKind::Spawn, None, false))
             }
             Shape::Box => false,
         }

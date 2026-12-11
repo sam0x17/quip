@@ -96,6 +96,7 @@ pub(super) fn summaries(nodes: &[ConversationNode]) -> Vec<ToolSummary> {
                 diff: None,
                 created: None,
                 has_patch: false,
+                job: None,
             };
             match name.as_str() {
                 "bash" => {

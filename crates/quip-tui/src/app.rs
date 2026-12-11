@@ -3107,6 +3107,7 @@ mod tests {
             diff: None,
             created: None,
             has_patch: false,
+            job: None,
         };
         let history = |summaries| Update::History {
             branch: branch.clone(),
@@ -3175,6 +3176,7 @@ mod tests {
             diff: None,
             created: None,
             has_patch: false,
+            job: None,
         };
         let mut app = App::default();
         for ephemeral in [true, false, true] {

@@ -1,7 +1,7 @@
 //! Facts for drawing a tool call without its arguments or output. Native
 //! tools record them and the journal summarizes them for clients.
 
-use crate::{RunId, ToolInvocationId, ToolState};
+use crate::{JobId, RunId, ToolInvocationId, ToolState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -164,6 +164,11 @@ pub struct ToolSummary {
     /// The journal keeps this edit's patch, inline or in a blob.
     #[serde(default)]
     pub has_patch: bool,
+    /// The background job a `bash` call's command moved into while it was
+    /// still running. The call's result is then provisional, with no exit
+    /// code, and the command's exit reaches the chat later as mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobId>,
 }
 
 #[cfg(test)]
@@ -238,6 +243,7 @@ mod tests {
             diff: None,
             created: None,
             has_patch: false,
+            job: None,
         };
         let encoded = serde_json::to_value(&summary).unwrap();
         assert_eq!(

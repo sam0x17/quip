@@ -180,6 +180,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
                 diff: None,
                 created: Some(true),
                 has_patch: false,
+                job: None,
             },
             ToolSummary {
                 call_id: "call-shell".into(),
@@ -195,6 +196,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
                 diff: None,
                 created: None,
                 has_patch: false,
+                job: None,
             },
             ToolSummary {
                 call_id: "call-pending".into(),
@@ -210,6 +212,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
                 diff: None,
                 created: None,
                 has_patch: false,
+                job: None,
             },
             ToolSummary {
                 call_id: "call-edit".into(),
@@ -229,6 +232,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
                 }),
                 created: None,
                 has_patch: true,
+                job: None,
             },
         ]
     );
@@ -419,6 +423,86 @@ fn a_command_quip_stopped_reports_no_exit_of_its_own() {
             ("call-exit", Some(137), false)
         ]
     );
+}
+
+/// A `bash` call whose command moved into a background job settles with a
+/// provisional result that names the job; the command is still running, so
+/// it has no exit, and only the shell's own result is read as one.
+#[test]
+fn a_command_that_detached_names_its_background_job() {
+    let mut store = Store::in_memory().unwrap();
+    let session = create(&mut store);
+    let run = begin(&mut store, &session);
+    let job = JobId::new();
+    let detached = |job: Value| {
+        json!({
+            "status": "detached",
+            "job": job,
+            "pid": 4242,
+            "output_so_far": "Compiling quip\n",
+            "note": JOB_DETACHED_NOTE,
+            "outcome_unknown": false,
+            "wall_time_seconds": 10.0,
+        })
+    };
+    settled(
+        &mut store,
+        &run,
+        "call-detached",
+        "bash",
+        false,
+        detached(json!(job)),
+    );
+    settled(
+        &mut store,
+        &run,
+        "call-bad-job",
+        "bash",
+        false,
+        detached(json!("job-1")),
+    );
+    settled(
+        &mut store,
+        &run,
+        "call-other-tool",
+        "mcp__jobs__start",
+        false,
+        detached(json!(job)),
+    );
+    let mut finished = detached(json!(job));
+    finished["status"] = "exited".into();
+    finished["exit_code"] = 0.into();
+    settled(&mut store, &run, "call-finished", "bash", false, finished);
+    let (summaries, _) = store
+        .tool_summaries(
+            session.id,
+            &ids(&[
+                "call-detached",
+                "call-bad-job",
+                "call-other-tool",
+                "call-finished",
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|summary| (
+                summary.call_id.as_str(),
+                summary.job,
+                summary.exit_code,
+                summary.uncertain
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("call-detached", Some(job), None, false),
+            ("call-bad-job", None, None, false),
+            ("call-other-tool", None, None, false),
+            ("call-finished", None, Some(0), false),
+        ]
+    );
+    assert_eq!(summaries[0].wall_ms, Some(10_000));
+    assert_eq!(summaries[0].is_error, Some(false));
 }
 
 #[test]

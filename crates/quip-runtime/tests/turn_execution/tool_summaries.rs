@@ -95,6 +95,7 @@ async fn a_turns_file_tools_are_summarised_without_their_arguments_or_output() {
         diff: None,
         created: None,
         has_patch: false,
+        job: None,
     };
     assert_eq!(
         summaries,

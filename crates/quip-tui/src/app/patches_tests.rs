@@ -77,6 +77,7 @@ fn edit_nodes(app: &App, count: usize) -> (Vec<ConversationNode>, Vec<ToolSummar
             diff: None,
             created: None,
             has_patch: true,
+            job: None,
         });
     }
     (nodes, summaries)

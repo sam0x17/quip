@@ -72,6 +72,7 @@ fn summary(call_id: &str, state: ToolState) -> ToolSummary {
         diff: None,
         created: None,
         has_patch: false,
+        job: None,
     }
 }
 

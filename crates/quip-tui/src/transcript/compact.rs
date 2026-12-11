@@ -172,6 +172,17 @@ pub(super) fn live(
 /// The row of a run of one call.
 fn single(call: &CallView<'_>) -> Row {
     let target = call.target();
+    if let Some(job) = call.detached() {
+        // The command is still running, so the row has no time or lines,
+        // and names the job whose exit arrives later as mail.
+        let mut row = match target {
+            Some(_) => Row::target("Moved", target),
+            None => Row::new(vec![Phrase::text("Moved a command")]),
+        };
+        row.after = Some(" to the background".into());
+        row.lines = Some(format!("job {}", agent::short(job)));
+        return row;
+    }
     let summary = call.summary;
     let lines = summary.and_then(|summary| summary.lines);
     let mut row = match call.kind() {
@@ -378,6 +389,10 @@ struct Row {
     /// The verb phrase, or the whole phrase of a group.
     phrase: Vec<Phrase>,
     target: Option<String>,
+    /// Words after the target that belong to the verb phrase, which are cut
+    /// with it.
+    after: Option<String>,
+    /// The line or match count, or a detached command's job.
     lines: Option<String>,
     time: Option<String>,
     diff: Option<Diff>,
@@ -395,6 +410,7 @@ impl Row {
         Self {
             phrase,
             target: None,
+            after: None,
             lines: None,
             time: None,
             diff: None,
@@ -422,7 +438,8 @@ impl Row {
         let pad = width >= 4;
         let columns = usize::from(width.max(1)) - if pad { 2 } else { 0 };
         let theme = rows.theme;
-        let (phrase, target) = (self.phrase.clone(), self.target.clone());
+        let (phrase, target, after) =
+            (self.phrase.clone(), self.target.clone(), self.after.clone());
         for stage in 0..6 {
             if stage >= 1 {
                 self.time = None;
@@ -439,6 +456,7 @@ impl Row {
             }
             self.phrase.clone_from(&phrase);
             self.target.clone_from(&target);
+            self.after.clone_from(&after);
             if stage >= 3 {
                 self.cut_phrase(columns, theme);
             } else {
@@ -479,6 +497,9 @@ impl Row {
         if let Some(target) = self.target.take() {
             text.push_str(&target);
         }
+        if let Some(after) = self.after.take() {
+            text.push_str(&after);
+        }
         self.phrase = Vec::new();
         let room = columns.saturating_sub(self.width(theme)).max(MIN_CUT);
         self.phrase = vec![Phrase::text(&cut(&text, room))];
@@ -499,6 +520,9 @@ impl Row {
         );
         if let Some(target) = &self.target {
             spans.push(Span::styled(target.clone(), style));
+        }
+        if let Some(after) = &self.after {
+            spans.push(Span::styled(after.clone(), style));
         }
         // A target cut with `…` needs no second one.
         if self.ellipsis && !spans.last().is_some_and(|span| span.content.ends_with('…')) {

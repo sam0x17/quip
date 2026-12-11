@@ -2340,7 +2340,13 @@ status folds too, marked `· exit 1`, or `· 2 failed` on a shared row, in the
 error color, with one `⎿` line per failed command giving its last line of
 output. A command that printed nothing, or more than 16 KiB, whose history
 keeps only the head of the output, gets its exit there instead. The `⎿` line
-outlasts the mark when the terminal is too narrow for it. Rows have no blank rows between them and one blank row around them.
+outlasts the mark when the terminal is too narrow for it. A command that
+moved to the background while it ran (see [Coordinated agents and agent
+mail](#coordinated-agents-and-agent-mail)) is still running when its call
+settles, so it has a row of its own that joins no other and is not counted
+among the commands that ran: `Moved cargo build to the background (job
+3c4d5e6f)`, naming the job by the eight characters `/jobs` shows, with no
+time or line count. Its exit arrives later as mail. Rows have no blank rows between them and one blank row around them.
 Hidden thinking before visible text still shows `Thinking...`; thinking in a
 message that has only folded calls draws nothing. A run of rows ends at text,
 visible thinking, a box, a change row, an agent or mail row, or a notice.
@@ -2960,8 +2966,9 @@ the added and removed lines and the hunks of its whole diff, even when the
 diff's text is cut, and the edited file's lines afterwards (`file_lines`, as
 `str::lines` counts them) and whether it ends with a line break
 (`final_newline`). When a result's structured content moves to a blob, the
-journal keeps `display` (at most 512 bytes), `exit_code`, `wall_time_seconds`
-and `outcome_unknown` beside the blob reference. `quip_types::tool_target`
+journal keeps `display` (at most 512 bytes), `exit_code`, `wall_time_seconds`,
+`outcome_unknown`, `timed_out`, `output_limit`, and a detached command's
+`status` and `job`, beside the blob reference. `quip_types::tool_target`
 names what a call works on, such as a path or a command, in at most 120
 characters with control and format characters removed.
 
@@ -2969,7 +2976,9 @@ characters with control and format characters removed.
 of a chat's call IDs, with each call's name, state, error flag, exit code and
 wall time, but never its arguments or output. A command Quip stopped at its
 timeout or output limit has no exit code there, since Quip's signal ended
-it, not the command itself. A call recorded before display
+it, not the command itself. A `bash` call whose command moved into a
+background job names it in `job`: the call's result is provisional, and the
+command's exit arrives later as mail. An older terminal ignores `job`. A call recorded before display
 facts gets the facts that can be derived from its other fields: its line count
 comes only from a field that counted the same lines, so a command whose output
 was cut, or a tool other than `read`, `bash`, `grep`, `find` and `ls`, has

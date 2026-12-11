@@ -1,5 +1,7 @@
 //! Display facts for a chat's tool calls. Each lookup reads a few small
 //! fields of one record; arguments and output never leave the journal.
+//! The executor's `moved_details` keeps every field read here beside the
+//! blob reference when a result's structured content moves to a blob.
 
 use crate::*;
 use rusqlite::{Row, types::ValueRef};
@@ -25,7 +27,9 @@ const SUMMARY: &str = "SELECT id, state, record ->> '$.name',
         record ->> '$.outcome.structured_content.entries',
         run_id,
         record ->> '$.outcome.structured_content.timed_out',
-        record ->> '$.outcome.structured_content.output_limit'
+        record ->> '$.outcome.structured_content.output_limit',
+        record ->> '$.outcome.structured_content.status',
+        record ->> '$.outcome.structured_content.job'
    FROM tools INDEXED BY tools_session_call
   WHERE session_id = ?1 AND call_id = ?2
   ORDER BY rowid DESC LIMIT 1";
@@ -173,6 +177,13 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
         has_patch: name == "edit"
             && is_error != Some(true)
             && (patch_type.as_deref() == Some("text") || blob_type.as_deref() == Some("object")),
+        // A command that detached into a background job is still running:
+        // its result is provisional, and its exit arrives later as mail.
+        job: (name == "bash" && text(row, 19)? == Some("detached"))
+            .then(|| text(row, 20))
+            .transpose()?
+            .flatten()
+            .and_then(|job| job.parse().ok()),
         name,
     }))
 }
@@ -211,6 +222,14 @@ fn older_lines(name: &str, row: &Row<'_>) -> rusqlite::Result<Option<u64>> {
 fn integer(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<i64>> {
     Ok(match row.get_ref(index)? {
         ValueRef::Integer(value) => Some(value),
+        _ => None,
+    })
+}
+
+/// A JSON string field; any other type is treated as absent.
+fn text<'a>(row: &'a Row<'_>, index: usize) -> rusqlite::Result<Option<&'a str>> {
+    Ok(match row.get_ref(index)? {
+        ValueRef::Text(text) => std::str::from_utf8(text).ok(),
         _ => None,
     })
 }

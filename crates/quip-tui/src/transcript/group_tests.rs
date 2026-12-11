@@ -5,7 +5,7 @@
 
 use super::super::*;
 use quip_types::{
-    Appearance, BranchId, DiffStat, Message, RunId, SessionId, ToolInvocationId, ToolState,
+    Appearance, BranchId, DiffStat, JobId, Message, RunId, SessionId, ToolInvocationId, ToolState,
 };
 use std::time::Duration;
 
@@ -55,6 +55,7 @@ fn summary(call_id: &str, name: &str) -> ToolSummary {
         diff: None,
         created: None,
         has_patch: false,
+        job: None,
     }
 }
 
@@ -643,6 +644,87 @@ fn rows_without_facts_leave_out_counts_and_unknown_exits_stay_boxes() {
     ] {
         assert!(rows.contains(&row.into()), "{row:?} in {rows:#?}");
     }
+}
+
+/// A command that moved into a background job is still running when its
+/// call settles: its row says so and names the job, as `/jobs` does, gives
+/// no time, joins no other row and is not counted among commands that ran.
+#[test]
+fn a_command_moved_to_the_background_has_a_row_naming_its_job() {
+    let job: JobId = "0199a1b2-c3d4-7e5f-8a9b-0c1d3c4d5e6f".parse().unwrap();
+    let detached = serde_json::json!({
+        "status": "detached",
+        "job": job,
+        "pid": 4242,
+        "output_so_far": "Compiling quip",
+        "note": "Still running in the background.",
+    })
+    .to_string();
+    let mut chat = Chat::default();
+    chat.user("Build and test it.")
+        .assistant(vec![
+            read("r1", "src/lib.rs"),
+            bash("b1", "cargo build"),
+            bash("b2", "cargo test"),
+            read("r2", "Cargo.toml"),
+            call("b3", "bash", serde_json::json!({})),
+        ])
+        .result("r1", "fn main() {}", false)
+        .result("b1", &detached, false)
+        .result("b2", "ok", false)
+        .result("r2", "[package]", false)
+        .result("b3", &detached, false)
+        .fact(summary("r1", "read"))
+        .fact(ToolSummary {
+            wall_ms: Some(10_000),
+            job: Some(job),
+            ..summary("b1", "bash")
+        })
+        .fact(ToolSummary {
+            wall_ms: Some(3_100),
+            exit_code: Some(0),
+            lines: Some(1),
+            ..summary("b2", "bash")
+        })
+        .fact(summary("r2", "read"))
+        .fact(ToolSummary {
+            job: Some(job),
+            ..summary("b3", "bash")
+        });
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(
+        shown(&mut transcript, 120, "Read src/lib.rs"),
+        [
+            " Read src/lib.rs",
+            " Moved cargo build to the background (job 3c4d5e6f)",
+            " Ran 1 command, read 1 file",
+            " Moved a command to the background (job 3c4d5e6f)",
+        ]
+    );
+    // Narrow, the job goes before the words that say it is running.
+    assert_eq!(
+        shown(&mut transcript, 40, "Moved cargo")[0],
+        " Moved cargo build to the background"
+    );
+    assert_eq!(
+        shown(&mut transcript, 20, "Moved cargo")[0],
+        " Moved cargo build…"
+    );
+    // A click opens it into Pi's box, which shows the provisional result.
+    click(&mut transcript, 120, "Moved cargo build");
+    let rows = text(&mut transcript, 120);
+    assert!(rows.contains(&" $ cargo build".into()), "{rows:#?}");
+    // With `shell` off it is Pi's box, as Pi draws any command.
+    let shell_off = Appearance {
+        collapse: Collapse {
+            shell: false,
+            ..Collapse::default()
+        },
+        ..Appearance::default()
+    };
+    let rows = text(&mut chat.transcript(shell_off), 120);
+    assert!(rows.contains(&" $ cargo build".into()), "{rows:#?}");
+    assert!(rows.iter().all(|row| !row.contains("Moved")), "{rows:#?}");
 }
 
 /// TX-10: failures, refusals, cancellations, unknown outcomes and
