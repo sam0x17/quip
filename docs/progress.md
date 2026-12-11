@@ -661,3 +661,30 @@ Verification:
 
   Nothing was left in `/tmp`, and no process remained but the container's init and shell.
 - The tests use the fake `claude` with temporary homes, config dirs and state. No model was called, the real Claude Code wasn't run, no credential or user configuration was read or written by a test, and hosted CI has not run on these changes. Milestone T4's real-binary offline gate and live smoke remain.
+
+A review of the twenty-fourth external-providers batch, milestone T3, led to these fixes. Claude still ships `off`, so a fresh install uses the claude-session transport only once Claude models are turned on.
+
+- **A helper in user settings.** With `transport = "claude-session"` forcing the transport, a credential from the `apiKeyHelper` of Claude Code's user settings ran with `--setting-sources ""`, so Claude Code never ran the helper and used another login in the config dir without the notice, or none. The resolver now names `apiKeyHelper` among the values from user settings, so the step loads them, with hooks and plugins turned off, and says so once. A managed helper, or one the environment's credentials override, changes nothing.
+- **Blocked isn't ready.** A Claude Code older than 2.1.299, or a binary whose calibration failed for the version Quip detects, made every step fail, yet `quip provider show`, `list`, `quip setup`, `/login` and `/model` said ready, and `quip provider check claude` exited 0 and promised that the first request would calibrate the binary. The daemon now makes such a login unavailable with `claude.session_version` or `claude.session_calibration_failed`, the CLI says the same, `check` exits 3 without the calibration line for a version that never calibrates, and `quip provider session claude` says the transport is blocked. `quip provider check codex` fails the same way for a Codex daemon too old for the pipe it serves.
+- **Warnings someone sees.** A summary's or compaction's step, whose events nobody sees, used up the once-per-window usage warning. Such a step now keeps the plan usage without marking the window warned, so the next turn step gives the warning.
+- **Permits per class.** The transport's one semaphore was replaced whenever a route of another kind asked for another size, so a daemon serving a subscription and another login could run more than 2 subscription steps. The claude-session transport and the Codex pipe now keep one semaphore per class: plan logins share 2, other logins 4, and a set `max_concurrent` sizes one semaphore for every login.
+- **A refused token.** A refused `CLAUDE_CODE_OAUTH_TOKEN` or forced credential said to sign in to Claude Code, and reran `claude auth status` and resolved every chat again. The token now gets `claude.session_token_refused`, which says to run `claude setup-token` or unset the variable, the forced credential `claude.session_credential_refused`, and neither marks the config dir.
+- **The off switch.** With `[providers.claude.session] enabled = "off"`, `quip provider session claude` said `not used: not configured` and offered to turn the transport off. It now says the transport is off and how to turn it on. `check` and doctor list an ended daemon's leftovers whatever the settings, since the next daemon start removes them whatever they say. The user page and the development guide now say that the switch still lets `claude auth status` settle an Anthropic profile on disk, that the off sentence joins Claude's reason after an explicit check, and that `show --json` carries the notice's text.
+- **Notice delivery.** The CLI test fed the notice's text through a scripted server, so it couldn't see the route's notice go missing. A daemon test now runs a subscription chat's first turn against the fake `claude` and checks that its preview carries the notice once through the executor, and that the chat's next route, after a client fetched the notice, carries none.
+- **Left to the user.** The user decided that the transport is on by default for subscription logins. The review reads that as reaching a fresh install, where `[providers.claude] enabled` still ships `off` until the live gate (external-providers design §4.1.5). That default stays until the user confirms it.
+- **Deviations.** The designs record them. `claude.session_token_refused` and `claude.session_credential_refused` are new codes. The daemon makes a blocked login unavailable from the version it detected, which the review left optional. The Codex pipe's permits changed with the transport's, and its check fails for a daemon too old for the pipe.
+
+Verification:
+
+- On Rust 1.100, with the test egress guard on, all 2,531 workspace tests passed, with twelve opt-in tests skipped, and the documentation test passed. fmt, strict Clippy, rustdoc, the client-only, SDK-only and no-SDK tools builds, the external configuration tests without credentials, the extension and TUI builds with their dependency-boundary checks, the client-tree check, the package checks and a Rust 1.89 workspace check also passed; on Rust 1.89 `quip-runtime` still warns about the unfulfilled lint expectation.
+- In a Linux ARM64 container without network access, under an init process, these passed:
+  - the workspace check;
+  - strict Clippy on `quip-external-config`, `quip-models`, `quip-runtime` and `quip-cli`;
+  - the credential, transport and Claude configuration tests;
+  - the 86 claude-session unit tests;
+  - the 47 runtime external-provider unit tests, the 19 gate tests and the daemon's 17 provider-check and Claude tests, three times each;
+  - the CLI's provider and notice tests and its setup tests;
+  - the runtime client-only check.
+
+  Nothing was left in `/tmp`, and no process remained but the container's init and shell.
+- The tests use the fake `claude` with temporary homes, config dirs and state. No model was called, the real Claude Code wasn't run, no credential or user configuration was read or written by a test, and hosted CI has not run on these changes.
