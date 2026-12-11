@@ -70,6 +70,12 @@ impl NvidiaGpu {
     /// from [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
     /// the one eligibility checks. It reads no best-effort details, which
     /// the legacy pick ignores. Later readings use the same inventory.
+    ///
+    /// Without the details, the selection's used GPUs can include one the
+    /// check excludes for MIG mode or a Prohibited compute mode, so an
+    /// engine that launches on the first used GPU, rather than the legacy
+    /// pick, must read the details first. When they cannot be read, it
+    /// keeps the legacy pick and the check's notice that says so.
     pub(super) fn select_from(
         inventory: Arc<dyn GpuInventory>,
         options: EligibilityOptions,
@@ -495,6 +501,8 @@ mod tests {
         // The legacy pick is in MIG mode, which only the best-effort details
         // show. The engine reads none and launches on it, as it always has,
         // so the check refuses the host though the other GPU could be used.
+        // Its selection's first used GPU is the MIG one, not the check's:
+        // the engine must read the details before it launches on that one.
         let inventory = || FakeGpus {
             devices: vec![rtx_4090(OTHER), rtx_4090(SELECTED)],
             details: Some(vec![
@@ -522,6 +530,10 @@ mod tests {
         let devices = inventory().devices;
         let engine = LLAMA_GPU.select_all(&devices, None, options, &GpuChoice::All);
         assert_eq!(engine.legacy, selection.legacy);
+        assert_eq!(engine.used[0].device.uuid, SELECTED);
+        let details = inventory().details.unwrap();
+        let read = LLAMA_GPU.select_all(&devices, Some(&details), options, &GpuChoice::All);
+        assert_eq!(read.used, selection.used);
     }
 
     #[cfg(target_os = "linux")]
