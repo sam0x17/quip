@@ -423,6 +423,14 @@ impl CodexReport {
         let caching = CachingSpawner::new(spawner, &self.statics);
         let (catalog, _) = load_catalog(config, &self.env, &caching);
         self.catalog = Some(catalog.source);
+        // A forced pipe lists again after the direct listing: only the
+        // last listing's notes stand.
+        self.notices.retain(|notice| {
+            !matches!(
+                notice.code,
+                "codex.catalog_error" | "codex.default_replaced"
+            )
+        });
         self.notices
             .extend(catalog.errors.iter().map(|error| Notice {
                 code: "codex.catalog_error",
@@ -1039,6 +1047,94 @@ mod tests {
         let unconfigured = resolve(home.path(), "", &[]);
         assert_eq!(unconfigured.code, Some("codex.needs_codex_login"));
         assert_eq!(unconfigured.state(), ProviderState::Disabled);
+    }
+
+    /// A forced pipe lists its models after the direct listing: only the
+    /// pipe's notes stand, so a configured model the pipe drives isn't
+    /// reported as replaced by another, and a catalog error isn't doubled.
+    #[test]
+    fn a_forced_pipe_keeps_no_note_of_the_direct_listing() {
+        use crate::settings::CodexTransportSetting;
+        use std::os::unix::fs::PermissionsExt;
+        /// Codex 0.175's catalog shape: one plain model, one in the
+        /// code-mode tool format the direct path can't drive.
+        struct Catalog;
+        impl Spawner for Catalog {
+            fn run(&self, query: CliQuery, _: &EnvView) -> Result<SpawnOutput, SpawnError> {
+                let stdout = match query {
+                    CliQuery::CodexBundledModels => serde_json::json!({"models": [
+                        {"slug": "gpt-5.5", "display_name": "GPT-5.5", "context_window": 272_000,
+                         "visibility": "list", "priority": 2, "supported_in_api": true,
+                         "default_reasoning_level": "medium",
+                         "supported_reasoning_levels": [{"effort": "low", "description": "low"}]},
+                        {"slug": "gpt-lite", "display_name": "GPT Lite", "context_window": 128_000,
+                         "visibility": "list", "priority": 1, "supported_in_api": true,
+                         "supported_reasoning_levels": [{"effort": "low", "description": "low"}],
+                         "use_responses_lite": true, "tool_mode": "code_mode_only"},
+                    ]})
+                    .to_string(),
+                    CliQuery::CodexVersion => "codex-cli 0.175.0\n".into(),
+                    CliQuery::ClaudeVersion => return Err(SpawnError::NotFound),
+                };
+                Ok(SpawnOutput {
+                    stdout: stdout.into_bytes(),
+                })
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("codex"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let codex = home.path().join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(
+            codex.join("config.toml"),
+            "model = \"gpt-lite\"\nmodel_provider = \"gw\"\n[model_providers.gw]\n\
+             name = \"Gateway\"\nbase_url = \"http://127.0.0.1:9/v1\"\nenv_key = \"GW_KEY\"\n",
+        )
+        .unwrap();
+        let report = |transport| {
+            let mut settings = providers(ProviderEnabled::On);
+            settings.codex.transport = transport;
+            let env = EnvView::from_vars([
+                ("HOME", home.path().to_str().unwrap()),
+                ("PATH", bin.to_str().unwrap()),
+                ("GW_KEY", KEY),
+            ]);
+            CodexReport::resolve_with(env, home.path(), &settings, Some(&Catalog), None, |_| {
+                DaemonPresence::Running
+            })
+        };
+        let replaced = |report: &CodexReport| {
+            report
+                .notices
+                .iter()
+                .filter(|notice| notice.code == "codex.default_replaced")
+                .count()
+        };
+
+        let direct = report(CodexTransportSetting::Auto);
+        assert_eq!(
+            direct
+                .default_model
+                .as_ref()
+                .map(|(model, _)| model.as_str()),
+            Some("codex/gpt-5.5")
+        );
+        assert_eq!(replaced(&direct), 1, "{:?}", direct.notices);
+
+        let piped = report(CodexTransportSetting::CodexPipe);
+        assert_eq!(piped.verdict, CodexVerdict::Ready, "{:?}", piped.guidance);
+        assert_eq!(
+            piped
+                .default_model
+                .as_ref()
+                .map(|(model, _)| model.as_str()),
+            Some("codex/gpt-lite")
+        );
+        assert_eq!(replaced(&piped), 0, "{:?}", piped.notices);
     }
 
     /// `transport = "codex-pipe"` over a provider with a credential Quip can
