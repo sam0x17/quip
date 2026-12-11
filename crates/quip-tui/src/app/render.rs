@@ -279,7 +279,7 @@ impl App {
                 document,
                 prompts,
                 dock,
-                cursor: Some((cursor.0, cursor.1.saturating_add(2))),
+                cursor: cursor.map(|(column, row)| (column, row.saturating_add(2))),
             };
         }
 

@@ -1,8 +1,10 @@
-use super::super::tests::{attached, chat_model_update, key, model_state};
+use super::super::tests::{attached, chat_model_update, key, model_state, sent_change};
 use super::*;
 use crate::settings::{Draft, Preferences as Saved, ReplaceFuture, SaveFuture, Session, Source};
 use crossterm::event::MouseEvent;
 use quip_runtime::RuntimePaths;
+use quip_types::ChatModelChange;
+use ratatui::style::Style;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -194,7 +196,7 @@ fn the_list_draws_pi_rows_with_the_value_column_at_36() {
     let value_column: String = rows(&mut app, 100)[2].chars().skip(36).collect();
     assert_eq!(value_column, "true");
     let (lines, cursor) = app.pi_settings_rows(100).unwrap();
-    assert_eq!(cursor, (2, 0));
+    assert_eq!(cursor, Some((2, 0)));
     let selected = &lines[2].spans;
     assert!(
         selected
@@ -591,4 +593,281 @@ fn a_model_id_is_one_quoted_key() {
         "thinking.models.\"org/qwen.3 \\\"a\\\\b\\\"\\u000A\""
     );
     assert_eq!(Target::Setting(Setting::TuiMode).path(), "ui.tui_mode");
+}
+
+/// Opens the per-model submenu over the fixture's models, with the saved
+/// default `global`.
+fn levels_open(global: Option<PiThinkingLevel>) -> (App, Arc<Host>) {
+    let mut preferences = Saved::default();
+    preferences.thinking.default = global;
+    let (mut app, host, _) = with_host(preferences, false, Vec::new());
+    let mut state = model_state(&app);
+    state.thinking_default = Some("low".into());
+    chat_model_update(&mut app, &state, None);
+    let (actions, _) = mpsc::channel(4);
+    app.command("/pi-settings", &actions);
+    select(&mut app, Setting::ModelThinking, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    (app, host)
+}
+
+fn level_row(label: &str, description: &str, selected: bool) -> String {
+    format!(
+        "{}{label:<12}{description}",
+        if selected { "→ " } else { "  " }
+    )
+}
+
+/// Step 1 lists `<id> [<provider>]`, the chat's model first and then by
+/// provider, with a level saved for a model as its description; step 2
+/// lists the model's levels with Quip's descriptions, and finishing it
+/// saves the level, applies it to the chat when it is the chat's model, and
+/// starts step 1 again.
+#[tokio::test]
+async fn the_submenu_saves_a_level_per_model_and_loops() {
+    let (mut app, host) = levels_open(None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.status = "before".into();
+    let step_one = [
+        "Per-Model Thinking Level",
+        "",
+        "Step 1/2 · Select a model to configure",
+        "",
+        "> ",
+        "",
+        "→ qwen-abliterated [local]",
+        "  non-reasoning [external]",
+        "  qwen-standard [local]",
+        "",
+        "  Type to filter · enter to select · escape/ctrl+c to go back",
+    ];
+    assert_eq!(rows(&mut app, 100), step_one);
+    let (lines, cursor) = app.pi_settings_rows(100).unwrap();
+    assert_eq!(cursor, Some((2, 4)));
+    assert_eq!(
+        lines[0].style,
+        role("accent").add_modifier(ratatui::style::Modifier::BOLD)
+    );
+    assert_eq!(lines[2].style, role("muted"));
+    assert_eq!(lines[10].style, role("dim"));
+    let styles: Vec<_> = lines[6].spans.iter().map(|span| span.style).collect();
+    assert_eq!(styles, [role("accent"), role("accent"), role("muted")]);
+    let styles: Vec<_> = lines[7].spans.iter().map(|span| span.style).collect();
+    assert_eq!(styles, [Style::default(), Style::default(), role("muted")]);
+    // The mouse does nothing in a submenu, as in Pi.
+    app.pi_settings.panel.as_mut().unwrap().origin = 0;
+    assert!(!app.pi_settings_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 2,
+        row: 6,
+        modifiers: KeyModifiers::NONE,
+    }));
+
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(
+        rows(&mut app, 100),
+        [
+            "Thinking Level for qwen-abliterated [local]".to_owned(),
+            String::new(),
+            "Step 2/2 · Select default thinking level for this model".into(),
+            String::new(),
+            level_row("  off", "No reasoning", true),
+            level_row("  low", "Light reasoning", false),
+            level_row("  high", "Deep reasoning", false),
+            level_row("  xhigh", "Extra-high reasoning", false),
+            String::new(),
+            "  enter to select · escape/ctrl+c to go back".into(),
+        ]
+    );
+    assert_eq!(app.pi_settings_rows(100).unwrap().1, None);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::High)
+    );
+    // Back on step 1, the model shows its level.
+    let text = rows(&mut app, 100);
+    assert_eq!(text[0], "Per-Model Thinking Level");
+    assert_eq!(text[6], format!("→ {:<26}high", "qwen-abliterated [local]"));
+    let styles: Vec<_> = app.pi_settings_rows(100).unwrap().0[6]
+        .spans
+        .iter()
+        .map(|span| span.style)
+        .collect();
+    assert_eq!(
+        styles,
+        [
+            role("accent"),
+            role("accent"),
+            role("muted"),
+            Style::default()
+        ]
+    );
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [(
+            "thinking.models.\"qwen-abliterated\"".to_owned(),
+            None,
+            Some("high".to_owned())
+        )]
+    );
+    assert_eq!(app.status, "before");
+    let state = model_state(&app);
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::High)),
+    );
+    assert_eq!(app.status, "before");
+
+    // Step 2 marks the saved level, preselects it and offers to clear it.
+    press(&mut app, KeyCode::Enter, &actions);
+    let text = rows(&mut app, 100);
+    // The clear row widens the first column.
+    assert_eq!(text[4], format!("  {:<20}No reasoning", "  off"));
+    assert_eq!(text[6], format!("→ {:<20}Deep reasoning", "✓ high"));
+    assert_eq!(
+        text[8],
+        format!(
+            "  {:<20}Revert to global default (low)",
+            "  (clear override)"
+        )
+    );
+    press(&mut app, KeyCode::Up, &actions);
+    press(&mut app, KeyCode::Up, &actions);
+    press(&mut app, KeyCode::Up, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [(
+            "thinking.models.\"qwen-abliterated\"".to_owned(),
+            Some("high".to_owned()),
+            None
+        )]
+    );
+    // Escape on step 1 returns to the list on the per-model row.
+    press(&mut app, KeyCode::Esc, &actions);
+    let text = rows(&mut app, 100);
+    assert_eq!(
+        text[10],
+        row("Default thinking level per model", "none", true)
+    );
+}
+
+/// Finishing step 2 for the chat's model sets the chat's level without a
+/// status, and clearing it gives the chat the global default clamped to
+/// the model; a level for another model leaves the chat alone.
+#[tokio::test]
+async fn a_level_for_the_chats_model_applies_to_the_chat() {
+    let (mut app, _) = levels_open(Some(PiThinkingLevel::Medium));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.status = "before".into();
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Up, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh)
+    );
+    assert_eq!(app.status, "before");
+    let mut state = model_state(&app);
+    state.display.thinking = "xhigh".into();
+    state.preferences.revision = 5;
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::Xhigh)),
+    );
+    assert_eq!(app.status, "before");
+    finish_writes(&mut app, &actions).await;
+    while messages.try_recv().is_ok() {}
+    // Clearing names the saved default, which this model lacks, and the
+    // chat takes the nearest level above it.
+    press(&mut app, KeyCode::Enter, &actions);
+    let text = rows(&mut app, 100);
+    assert!(
+        text[8].ends_with("Revert to global default (medium)"),
+        "{text:?}"
+    );
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::High)
+    );
+    let state = model_state(&app);
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::High)),
+    );
+    finish_writes(&mut app, &actions).await;
+    while messages.try_recv().is_ok() {}
+    // A model without reasoning offers `off` alone, and the chat keeps its
+    // level.
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    let text = rows(&mut app, 100);
+    assert_eq!(text[0], "Thinking Level for non-reasoning [external]");
+    assert_eq!(text[4], level_row("  off", "No reasoning", true));
+    assert_eq!(text[5], "");
+    press(&mut app, KeyCode::Enter, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert!(
+        !std::iter::from_fn(|| messages.try_recv().ok())
+            .any(|action| matches!(action, Action::SetChatModels(_)))
+    );
+    assert_eq!(app.pi_settings.panel.as_ref().unwrap().levels.len(), 1);
+}
+
+/// Step 1 filters on the label and description and selects the first match;
+/// Escape on step 2 goes back to a fresh step 1.
+#[test]
+fn step_one_searches_and_step_two_goes_back() {
+    let (mut app, _) = levels_open(None);
+    let (actions, _) = mpsc::channel(4);
+    type_text(&mut app, "standard", &actions);
+    let text = rows(&mut app, 100);
+    assert_eq!(text[4], "> standard");
+    assert_eq!(text[6], "→ qwen-standard [local]");
+    assert_eq!(text[7], "");
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(
+        rows(&mut app, 100)[0],
+        "Thinking Level for qwen-standard [local]"
+    );
+    press(&mut app, KeyCode::Esc, &actions);
+    let text = rows(&mut app, 100);
+    assert_eq!(text[4], "> ");
+    assert_eq!(text[6], "→ qwen-abliterated [local]");
+    type_text(&mut app, "zzz", &actions);
+    assert_eq!(rows(&mut app, 100)[6], "  No matching commands");
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(rows(&mut app, 100)[0], "Per-Model Thinking Level");
+    app.pi_settings_paste("\nstandard");
+    assert_eq!(rows(&mut app, 100)[4], "> zzzstandard");
+}
+
+/// Without the chat's models, step 1 says how to get one, and choosing the
+/// row does nothing.
+#[test]
+fn step_one_without_models_says_how_to_get_one() {
+    let (mut app, _, _) = with_host(Saved::default(), false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    app.command("/pi-settings", &actions);
+    select(&mut app, Setting::ModelThinking, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    let expected = format!(
+        "→ {:<21}Start the daemon or run quip setup to configure a model",
+        "No models available"
+    );
+    assert_eq!(rows(&mut app, 100)[6], expected);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(rows(&mut app, 100)[6], expected);
+    // Narrow rows leave the description out.
+    assert_eq!(rows(&mut app, 40)[6], "→ No models available");
 }

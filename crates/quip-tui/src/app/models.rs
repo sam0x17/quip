@@ -40,6 +40,9 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
+    /// The pending thinking change came from `/pi-settings`, which reports
+    /// only a refusal.
+    quiet: bool,
     /// Ctrl+S in `/thinking`, until its settings write has landed and its
     /// chat change has a receipt.
     default_level: Option<DefaultLevel>,
@@ -354,6 +357,26 @@ impl App {
         }
     }
 
+    /// Sets the chat's level without a status of its own, as Pi's settings
+    /// list applies a level saved for the chat's model. A change already
+    /// waiting for its receipt keeps the chat's level; the saved level
+    /// still applies to the chats that follow it.
+    pub(super) fn set_chat_thinking_quietly(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        level: ReasoningLevel,
+    ) {
+        if self.models.saving || self.pending {
+            return;
+        }
+        let status = self.status.clone();
+        self.set_chat_model(actions, ChatModelChange::Thinking(level));
+        if self.models.saving {
+            self.status = status;
+            self.models.quiet = true;
+        }
+    }
+
     /// Pi's Ctrl+S in the thinking selector: `setThinkingLevel(level,
     /// {persist: true})` sets the session's level, then queues the write of
     /// the global default and returns without waiting for it. Quip sends
@@ -449,6 +472,7 @@ impl App {
         // Only an acknowledgment settles the pending wording; a refresh from
         // another client can arrive first.
         let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
+        let quiet = change.is_some() && std::mem::take(&mut self.models.quiet);
         // The receipt of a Ctrl+S chat change, which is the only change in
         // flight, settles the Ctrl+S status with its write.
         let default_write = match self.models.default_level.take() {
@@ -497,6 +521,7 @@ impl App {
                 self.models.modal = None;
                 self.status = format!("Model: {}", safe_text(&state.display.model));
             }
+            Some(ChatModelChange::Thinking(_)) if quiet => {}
             Some(ChatModelChange::Thinking(_)) => {
                 self.models.modal = None;
                 let level = safe_text(&state.display.thinking);

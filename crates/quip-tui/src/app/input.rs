@@ -99,7 +99,7 @@ impl App {
             return false;
         }
         if self.pi_settings.panel.is_some() && !picker {
-            self.pi_settings_key(key);
+            self.pi_settings_key(key, actions);
             return false;
         }
         if let Some(editor) = &mut self.rename_dialog {

@@ -12,7 +12,9 @@ use crate::{
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use quip_types::{DoubleEscapeAction, QuietStartup, TreeFilterMode, TuiMode};
+use quip_types::{
+    DoubleEscapeAction, PiThinkingLevel, QuietStartup, ReasoningLevel, TreeFilterMode, TuiMode,
+};
 use ratatui::text::{Line, Span};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use tokio::sync::{mpsc, oneshot};
@@ -275,6 +277,10 @@ fn saved_values(snapshot: &Snapshot) -> HashMap<Target, Option<String>> {
     saved
 }
 
+/// The panel's lines between its borders, and the search cursor when a
+/// search shows.
+pub(super) type Rows = (Vec<Line<'static>>, Option<(u16, u16)>);
+
 /// What a key or click in the panel asks of the app.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Effect {
@@ -284,6 +290,15 @@ pub(super) enum Effect {
     Change {
         setting: Setting,
         previous: String,
+    },
+    /// The per-model row opens its submenu, which needs the chat's models.
+    OpenLevels,
+    /// The submenu saved a level for `model`, or cleared it with `None`;
+    /// `previous` is the level it replaced.
+    Level {
+        model: String,
+        level: Option<String>,
+        previous: Option<String>,
     },
 }
 
@@ -306,6 +321,10 @@ pub(super) struct Panel {
     pub(super) origin: i64,
     /// How many lines the panel drew last.
     height: usize,
+    /// The per-model submenu, which replaces the list while open.
+    submenu: Option<levels::Levels>,
+    /// The saved `[thinking].default`, which `(clear override)` names.
+    global_default: Option<String>,
 }
 
 impl Panel {
@@ -341,6 +360,11 @@ impl Panel {
             pressed: None,
             origin: 0,
             height: 0,
+            submenu: None,
+            global_default: preferences
+                .thinking
+                .default
+                .map(|level| level.as_str().to_owned()),
         }
     }
 
@@ -375,6 +399,29 @@ impl Panel {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
+        if let Some(submenu) = &mut self.submenu {
+            return match submenu.key(key, &self.levels) {
+                levels::Outcome::Stay => Effect::Stay,
+                // Pi's `closeSubmenu`: the row shows the new summary and
+                // the selection returns to it.
+                levels::Outcome::Close => {
+                    self.submenu = None;
+                    self.values[Setting::ModelThinking.index()] = summary(&self.levels);
+                    Effect::Stay
+                }
+                levels::Outcome::Chosen { model, level } => {
+                    let previous = match &level {
+                        Some(level) => self.levels.insert(model.clone(), level.clone()),
+                        None => self.levels.remove(&model),
+                    };
+                    Effect::Level {
+                        model,
+                        level,
+                        previous,
+                    }
+                }
+            };
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let total = self.shown.len();
         match key.code {
@@ -416,6 +463,10 @@ impl Panel {
 
     /// Pasted text goes to the search on one line.
     pub(super) fn paste(&mut self, text: &str) {
+        if let Some(submenu) = &mut self.submenu {
+            submenu.paste(text);
+            return;
+        }
         let text: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
         if !text.is_empty() && self.search.insert(&text).is_ok() {
             self.filter();
@@ -438,6 +489,9 @@ impl Panel {
         let Some(&setting) = self.shown.get(self.selected) else {
             return Effect::Stay;
         };
+        if setting == Setting::ModelThinking {
+            return Effect::OpenLevels;
+        }
         let values = setting.values();
         if values.is_empty() {
             return Effect::Stay;
@@ -456,6 +510,10 @@ impl Panel {
     /// press selects a row and its release activates it. `None` leaves the
     /// event to the transcript.
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Option<Effect> {
+        // Pi's submenus take no mouse events.
+        if self.submenu.is_some() {
+            return None;
+        }
         let row = usize::try_from(i64::from(mouse.row) - self.origin).ok()?;
         if row >= self.height {
             return None;
@@ -492,7 +550,12 @@ impl Panel {
     }
 
     /// The panel's lines between the borders, and the search cursor.
-    pub(super) fn rows(&mut self, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
+    pub(super) fn rows(&mut self, width: u16) -> Rows {
+        if let Some(submenu) = &self.submenu {
+            let (lines, cursor) = submenu.rows(width, &self.levels);
+            self.height = lines.len();
+            return (lines, cursor);
+        }
         let columns = usize::from(width);
         let accent = role("accent");
         let dim = role("dim");
@@ -562,7 +625,7 @@ impl Panel {
         lines.push(Line::raw(""));
         lines.push(fit(Line::styled(hint(), dim), columns));
         self.height = lines.len();
-        (lines, cursor)
+        (lines, Some(cursor))
     }
 }
 
@@ -598,14 +661,17 @@ fn fit(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Pi's `wrapTextWithAnsi` for plain text: words fill each row, and a word
-/// wider than a row is broken.
+/// Pi's `wrapTextWithAnsi` for plain text: words fill each row, a word
+/// wider than a row is broken, and the text's indent stays on its first
+/// row.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
+    let body = text.trim_start_matches(' ');
+    let blank = |row: &str| row.trim_start_matches(' ').is_empty();
     let mut rows = Vec::new();
-    let mut row = String::new();
-    for word in text.split(' ') {
-        let gap = usize::from(!row.is_empty());
+    let mut row = " ".repeat((text.len() - body.len()).min(width - 1));
+    for word in body.split(' ') {
+        let gap = usize::from(!blank(&row));
         if row.width() + gap + word.width() <= width {
             if gap == 1 {
                 row.push(' ');
@@ -613,11 +679,11 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             row.push_str(word);
             continue;
         }
-        if !row.is_empty() {
+        if !blank(&row) {
             rows.push(std::mem::take(&mut row));
         }
         for grapheme in word.graphemes(true) {
-            if row.width() + grapheme.width() > width && !row.is_empty() {
+            if row.width() + grapheme.width() > width && !blank(&row) {
                 rows.push(std::mem::take(&mut row));
             }
             row.push_str(grapheme);
@@ -732,12 +798,18 @@ impl App {
         self.pi_settings.panel = Some(panel);
     }
 
-    pub(super) fn pi_settings_key(&mut self, key: KeyEvent) {
+    pub(super) fn pi_settings_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
         let Some(panel) = &mut self.pi_settings.panel else {
             return;
         };
-        let effect = panel.key(key);
-        self.pi_settings_effect(effect);
+        match panel.key(key) {
+            Effect::Level {
+                model,
+                level,
+                previous,
+            } => self.change_pi_level(model, level, previous, actions),
+            effect => self.pi_settings_effect(effect),
+        }
     }
 
     /// Pasted text goes to the open list's search.
@@ -763,21 +835,73 @@ impl App {
     }
 
     /// The list's lines between its borders, and the search cursor.
-    pub(super) fn pi_settings_rows(
-        &mut self,
-        width: u16,
-    ) -> Option<(Vec<Line<'static>>, (u16, u16))> {
+    pub(super) fn pi_settings_rows(&mut self, width: u16) -> Option<Rows> {
         self.pi_settings
             .panel
             .as_mut()
             .map(|panel| panel.rows(width))
     }
 
+    /// Carries out what a key or click asks, except a level chosen in the
+    /// submenu, which only a key chooses.
     fn pi_settings_effect(&mut self, effect: Effect) {
         match effect {
-            Effect::Stay => {}
+            Effect::Stay | Effect::Level { .. } => {}
             Effect::Close => self.pi_settings.panel = None,
             Effect::Change { setting, previous } => self.change_pi_setting(setting, previous),
+            Effect::OpenLevels => self.open_pi_levels(),
+        }
+    }
+
+    /// Opens the per-model submenu over the chat's models, as the daemon
+    /// last reported them. `(clear override)` names the saved default, else
+    /// the daemon's, else `high`.
+    fn open_pi_levels(&mut self) {
+        let state = self.models.state();
+        let Some(panel) = &mut self.pi_settings.panel else {
+            return;
+        };
+        let global_default = panel
+            .global_default
+            .clone()
+            .or_else(|| state.and_then(|state| state.thinking_default.clone()))
+            .unwrap_or_else(|| ReasoningLevel::High.as_str().to_owned());
+        panel.submenu = Some(levels::Levels::new(state, global_default));
+    }
+
+    /// Saves a level chosen for a model, or clears it. A level for the
+    /// chat's model applies to the chat at once, and clearing it gives the
+    /// chat the global default, as Pi's callbacks set the session's level.
+    fn change_pi_level(
+        &mut self,
+        model: String,
+        level: Option<String>,
+        previous: Option<String>,
+        actions: &mpsc::Sender<Action>,
+    ) {
+        let chat_level = self.models.state().and_then(|state| {
+            let chat_model = state
+                .models
+                .iter()
+                .find(|candidate| candidate.id == model && candidate.id == state.display.model)?;
+            let requested = match &level {
+                Some(level) => level.clone(),
+                None => self
+                    .pi_settings
+                    .panel
+                    .as_ref()
+                    .and_then(|panel| panel.global_default.clone())
+                    .or_else(|| state.thinking_default.clone())
+                    .unwrap_or_else(|| ReasoningLevel::High.as_str().to_owned()),
+            };
+            PiThinkingLevel::parse(&requested)?.clamp(&chat_model.thinking_levels)
+        });
+        self.pi_settings
+            .writes
+            .change(Target::Level(model), previous, level);
+        self.start_pi_write();
+        if let Some(chat_level) = chat_level {
+            self.set_chat_thinking_quietly(actions, chat_level);
         }
     }
 
@@ -978,5 +1102,6 @@ impl App {
     }
 }
 
+mod levels;
 #[cfg(test)]
 mod tests;
