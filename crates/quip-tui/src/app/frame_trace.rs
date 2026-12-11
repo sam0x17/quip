@@ -83,7 +83,7 @@ pub(super) struct Frames {
     due: Option<(Cause, Instant)>,
     /// The event being handled.
     received: Option<Received>,
-    /// The transcript's render count after the last frame.
+    /// The transcript's count of row cache rebuilds after the last frame.
     renders: u64,
 }
 

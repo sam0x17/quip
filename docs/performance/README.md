@@ -253,9 +253,9 @@ timeline:
 - the client's requests (`ipc`: round trip, request and response bytes);
 - the terminal client's frames (`frame`: cause, the time from the receipt
   of the event that made it due, before the client handled it, to the start
-  of the frame, build and draw times, the transcript's rows and re-renders,
-  and whether the logo is visible), and the `attach_done` mark when an
-  attach has delivered its history;
+  of the frame, build and draw times, the transcript's rows and row cache
+  rebuilds, and whether the logo is visible), and the `attach_done` mark
+  when an attach has delivered its history;
 - the daemon executor's spans (`span`: the kind's name, the run's number,
   the span's number in its run and its parent's, the duration, whether its
   work did not succeed (it returned an error, was cancelled or was dropped),

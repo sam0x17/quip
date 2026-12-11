@@ -515,7 +515,7 @@ pub(crate) struct Transcript {
     reading_images: HashSet<String>,
     /// Whether the window may hold images whose dimensions are unknown and not being read.
     unread_images: bool,
-    /// Full renders so far, for the performance trace's frames.
+    /// Rebuilds of the row cache so far, for the performance trace's frames.
     renders: u64,
 }
 
@@ -1245,8 +1245,9 @@ impl Transcript {
         &self.cached_rows
     }
 
-    /// How many times `rows` rendered every entry again, for the
-    /// performance trace's frames.
+    /// How many times `rows` rebuilt its row cache (grouping again and
+    /// drawing only the pieces that changed), for the performance trace's
+    /// frames.
     pub(crate) fn renders(&self) -> u64 {
         self.renders
     }

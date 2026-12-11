@@ -239,7 +239,8 @@ pub struct Frame {
     pub draw_us: u64,
     /// The transcript rows the frame's document holds.
     pub rows_total: u64,
-    /// Times the transcript rendered its rows again for this frame.
+    /// Times the transcript rebuilt its row cache for this frame, grouping
+    /// again and drawing only the pieces that changed.
     pub transcript_rerenders: u64,
     /// Whether the Q logo was on screen.
     pub logo_visible: bool,
