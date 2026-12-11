@@ -543,16 +543,17 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 }
 
 /// Protocol 4 added the chat model catalog, protocol 5 agent comms,
-/// protocol 6 the turn phase of a turn held for its settings and protocol 7
-/// environment bindings. A protocol 3 to 6 client is refused with a
-/// mismatch, even for a request every version knows, and a current client
-/// reads the catalog, which is empty without an inference backend.
+/// protocol 6 the turn phase of a turn held for its settings, protocol 7
+/// environment bindings and protocol 8 per-chat MCP views, project trust and
+/// resource reloads. A protocol 3 to 7 client is refused with a mismatch,
+/// even for a request every version knows, and a current client reads the
+/// catalog, which is empty without an inference backend.
 #[tokio::test]
-async fn protocol_7_serves_the_catalog_and_refuses_protocol_3_to_6_clients() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+async fn protocol_8_serves_the_catalog_and_refuses_protocol_3_to_7_clients() {
+    assert_eq!(PROTOCOL_VERSION, 8);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
-    for version in [3, 4, 5, 6] {
+    for version in [3, 4, 5, 6, 7] {
         for action in [ClientAction::Status, ClientAction::ListChatModels] {
             let request_id = CommandId::new();
             let response = bounded(client.exchange(ClientRequest {
@@ -569,7 +570,7 @@ async fn protocol_7_serves_the_catalog_and_refuses_protocol_3_to_6_clients() {
             assert_eq!(
                 error.message,
                 format!(
-                    "protocol {version} is unsupported; daemon uses 7; upgrade client/daemon together"
+                    "protocol {version} is unsupported; daemon uses 8; upgrade client/daemon together"
                 )
             );
         }

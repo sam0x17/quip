@@ -5387,15 +5387,20 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
         let id = session.id;
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            // Extension listings come on connections of their own.
+            // Extension listings and the inventory come on connections of
+            // their own; the MCP view's is never answered.
             let others = tokio::spawn(async move {
                 loop {
                     let (socket, _) = listener.accept().await.unwrap();
                     tokio::spawn(async move {
                         let mut stream = BufReader::new(socket);
                         let request = read_request(&mut stream).await;
-                        assert!(matches!(request.action, ClientAction::ListExtensionCommands { .. }));
-                        reply(&mut stream, &request, ServerResult::ExtensionCommands(ExtensionCommandList::default())).await;
+                        let result = match request.action {
+                            ClientAction::ListExtensionCommands { .. } => ServerResult::ExtensionCommands(ExtensionCommandList::default()),
+                            ClientAction::GetSessionResources { .. } => ServerResult::SessionResources(Default::default()),
+                            _ => return std::future::pending().await,
+                        };
+                        reply(&mut stream, &request, result).await;
                     });
                 }
             });
@@ -5419,15 +5424,14 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                     ]));
                     reply(&mut stream, &write, ServerResult::ChatModels(launch_chat_models(id, 4))).await;
                 }
-                for step in 0..6 {
+                for step in 0..5 {
                     let request = read_request(&mut stream).await;
                     let result = match (&request.action, step) {
                         (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
                         (ClientAction::ReadBranch { .. }, 1) => ServerResult::Nodes(Vec::new()),
                         (ClientAction::GetActiveRun { .. }, 2) => ServerResult::ActiveRun(None),
                         (ClientAction::GetChatModels { .. }, 3) => ServerResult::ChatModels(launch_chat_models(id, 4)),
-                        (ClientAction::GetSessionResources { .. }, 4) => ServerResult::SessionResources(Default::default()),
-                        (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+                        (ClientAction::GetQueuedInputs { .. }, 4) => ServerResult::QueuedInputs(Vec::new()),
                         _ => panic!("unexpected attach request {request:?}"),
                     };
                     reply(&mut stream, &request, result).await;
@@ -5529,13 +5533,14 @@ fn launch_model_setup() -> PreparedSetup {
     }
 }
 
-/// Answers the requests that show a bound chat after its launch flags.
+/// Answers the requests that show a bound chat after its launch flags. The
+/// inventory is read on a connection of its own, which is never answered.
 async fn answer_attach(
     stream: &mut BufReader<tokio::net::UnixStream>,
     id: SessionId,
     branch: &Branch,
 ) {
-    for step in 0..6 {
+    for step in 0..5 {
         let request = read_request(stream).await;
         let result = match (&request.action, step) {
             (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
@@ -5544,10 +5549,7 @@ async fn answer_attach(
             (ClientAction::GetChatModels { .. }, 3) => {
                 ServerResult::ChatModels(launch_chat_models(id, 3))
             }
-            (ClientAction::GetSessionResources { .. }, 4) => {
-                ServerResult::SessionResources(Default::default())
-            }
-            (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+            (ClientAction::GetQueuedInputs { .. }, 4) => ServerResult::QueuedInputs(Vec::new()),
             _ => panic!("unexpected attach request {request:?}"),
         };
         reply(stream, &request, result).await;

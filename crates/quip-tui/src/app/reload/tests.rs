@@ -160,6 +160,8 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
 #[test]
 fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved() {
     let mut app = attached();
+    app.thinking = true;
+    app.transcript.set_visibility(app.thinking, app.tools);
     let (tx, _rx) = mpsc::channel(4);
     let branch = app.branch.clone().unwrap();
     let node = |content: Vec<ContentBlock>, role| ConversationNode {
@@ -363,6 +365,7 @@ async fn a_reload_applies_in_pis_order_once_both_halves_arrive_and_keeps_ctrl_o(
     let (mut app, _root) = hosted();
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(4);
+    app.thinking = true;
     app.tools = true;
     app.transcript.set_visibility(app.thinking, app.tools);
     app.transcript.add_notice("An earlier status".into(), true);

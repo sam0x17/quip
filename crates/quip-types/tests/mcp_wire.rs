@@ -38,9 +38,10 @@ fn server(name: &str, state: McpConnectionState, tools: Vec<McpToolView>) -> Mcp
 
 #[test]
 fn the_mcp_controls_bump_the_local_protocol() {
-    // Version 4 is the next number above main's 3. If another branch bumps
-    // first, the merge renumbers this constant and this test with it.
-    assert_eq!(PROTOCOL_VERSION, 4);
+    // Version 8 is the next number above main's 7, which added environment
+    // bindings. If another branch bumps first, the merge renumbers this
+    // constant and this test with it.
+    assert_eq!(PROTOCOL_VERSION, 8);
 }
 
 #[test]

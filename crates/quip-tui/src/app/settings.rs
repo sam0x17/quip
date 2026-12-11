@@ -1499,7 +1499,7 @@ mod tests {
     fn the_transcript_preset_sets_thinking_and_every_switch_and_checkboxes_make_it_custom() {
         use quip_types::{Appearance, Collapse};
         let (_, mut modal) = fixture(false);
-        select(&mut modal, 9);
+        select(&mut modal, 11);
         assert!(matches!(modal.mode, Mode::Appearance));
         let page = |modal: &mut Modal| -> Vec<String> {
             let (rows, _) = modal.rows(100, 32, Style::default(), Style::default());
@@ -1858,7 +1858,7 @@ mod tests {
         modal.draft.agents.permissions = quip_types::AgentPermissions::RESEARCH;
         modal.draft.appearance.hide_thinking = false;
         modal.draft.model_alias = Some("qwen4-standard".into());
-        select(&mut modal, 12);
+        select(&mut modal, 14);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 if let Some(outcome) = modal.take_outcome() {
@@ -1878,10 +1878,10 @@ mod tests {
         assert_eq!(modal.changed_appearance(), None);
         // Only the model is left to save or discard.
         let options = modal.main_options();
-        assert_eq!(options[12], "Save and apply changes");
-        assert_eq!(options[13], "Discard changes and close");
+        assert_eq!(options[14], "Save and apply changes");
+        assert_eq!(options[15], "Discard changes and close");
         modal.draft.model_alias = modal.original.model_alias.clone();
-        assert_eq!(modal.main_options()[13], "Close");
+        assert_eq!(modal.main_options()[15], "Close");
     }
 
     #[tokio::test]
