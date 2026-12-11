@@ -2,8 +2,13 @@
 //! `continue`. A repeated flag's last value wins. Each `--thinking` level
 //! and each tool list is checked as it is read, so a problem is reported for
 //! every one, in command-line order, and the last valid one wins.
+//!
+//! The reference CLI's flags that Quip does not implement parse too, so that
+//! each is refused with the reason it is missing instead of as an unknown
+//! option, and so that its short spelling never reads as another flag:
+//! without `--no-approve`, `-na` would name the chat `a`.
 
-use clap::{ArgAction, ArgMatches, Args, FromArgMatches};
+use clap::{Arg, ArgAction, ArgMatches, Args, FromArgMatches, parser::ValueSource};
 use quip_runtime::{
     chat_setup::{ChatSetup, Diagnostic, ModelRequest},
     model_select::parse_scope,
@@ -125,7 +130,91 @@ pub enum OrderedFlag {
     /// `--tools` or `-t`, as typed, with its list.
     Tools(&'static str, String),
     ExcludeTools(String),
+    /// A flag Quip does not implement, by its long spelling without the
+    /// dashes, where it was first given.
+    Unsupported(&'static str),
 }
+
+/// A flag of the reference CLI that Quip does not implement.
+struct Unsupported {
+    /// The long spelling, without its dashes, which is also the argument's
+    /// ID.
+    long: &'static str,
+    short: Option<char>,
+    /// Whether it takes a value, which it then takes from the next argument
+    /// whatever that is, as the reference does.
+    value: bool,
+    /// Why it is refused, when it is not simply missing so far.
+    reason: Option<&'static str>,
+}
+
+impl Unsupported {
+    const fn new(long: &'static str, value: bool) -> Self {
+        Self {
+            long,
+            short: None,
+            value,
+            reason: None,
+        }
+    }
+
+    const fn short(mut self, short: char) -> Self {
+        self.short = Some(short);
+        self
+    }
+
+    const fn because(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
+    /// The hidden argument that reads the flag.
+    fn arg(&self) -> Arg {
+        let arg = Arg::new(self.long).long(self.long).hide(true);
+        let arg = match self.short {
+            Some(short) => arg.short(short),
+            None => arg,
+        };
+        if self.value {
+            arg.value_name("VALUE")
+                .allow_hyphen_values(true)
+                .action(ArgAction::Append)
+        } else {
+            arg.action(ArgAction::SetTrue).overrides_with(self.long)
+        }
+    }
+
+    /// The error that refuses the flag.
+    fn refusal(&self) -> Diagnostic {
+        Diagnostic::error(match self.reason {
+            Some(reason) => reason.to_owned(),
+            None => format!("--{} is not supported yet", self.long),
+        })
+    }
+}
+
+/// The reference CLI's resource, prompt, session, network and trust flags,
+/// which Quip refuses until it implements them.
+const UNSUPPORTED: [Unsupported; 16] = [
+    Unsupported::new("extension", true).short('e'),
+    Unsupported::new("no-extensions", false),
+    Unsupported::new("skill", true),
+    Unsupported::new("no-skills", false),
+    Unsupported::new("prompt-template", true),
+    Unsupported::new("no-prompt-templates", false),
+    Unsupported::new("no-context-files", false),
+    Unsupported::new("system-prompt", true),
+    Unsupported::new("append-system-prompt", true),
+    Unsupported::new("session-id", true),
+    Unsupported::new("session-dir", true)
+        .because("--session-dir is not supported; use --state-dir"),
+    Unsupported::new("offline", false),
+    Unsupported::new("verbose", false),
+    Unsupported::new("api-key", true)
+        .because("--api-key is not supported; configure the endpoint's auth in settings"),
+    Unsupported::new("approve", false).short('a'),
+    Unsupported::new("no-approve", false),
+];
 
 impl Args for ChatFlags {
     fn group_id() -> Option<clap::Id> {
@@ -133,11 +222,11 @@ impl Args for ChatFlags {
     }
 
     fn augment_args(command: clap::Command) -> clap::Command {
-        ChatArgs::augment_args(command)
+        ChatArgs::augment_args(command).args(UNSUPPORTED.iter().map(Unsupported::arg))
     }
 
     fn augment_args_for_update(command: clap::Command) -> clap::Command {
-        ChatArgs::augment_args_for_update(command)
+        ChatArgs::augment_args_for_update(command).args(UNSUPPORTED.iter().map(Unsupported::arg))
     }
 }
 
@@ -162,8 +251,15 @@ impl FromArgMatches for ChatFlags {
             positions("short_tools"),
             positions("exclude_tools"),
         );
+        let mut ordered: Vec<(usize, OrderedFlag)> = UNSUPPORTED
+            .iter()
+            .filter(|flag| matches.value_source(flag.long) == Some(ValueSource::CommandLine))
+            .filter_map(|flag| {
+                let first = positions(flag.long).into_iter().min()?;
+                Some((first, OrderedFlag::Unsupported(flag.long)))
+            })
+            .collect();
         let args = ChatArgs::from_arg_matches_mut(matches)?;
-        let mut ordered: Vec<(usize, OrderedFlag)> = Vec::new();
         ordered.extend(
             thinking_at
                 .into_iter()
@@ -291,15 +387,17 @@ impl ChatFlags {
     /// The chat setup the flags ask for, with the argument diagnostics in
     /// command-line order: an unknown thinking level is a warning, and that
     /// occurrence is ignored; a tool list the selection refuses is an error
-    /// that names its flag as typed. The last valid level and list win. Any
-    /// tool flag asks for a whole selection, which replaces the one a chat
-    /// saved; none leaves it.
+    /// that names its flag as typed; a flag Quip does not implement is an
+    /// error that says why. The last valid level and list win. Any tool flag
+    /// asks for a whole selection, which replaces the one a chat saved; none
+    /// leaves it.
     pub fn setup(&self) -> (ChatSetup, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
         let mut thinking = None;
         let mut tools = None;
         let mut exclude_tools = None;
         let mut refused = false;
+        let mut unsupported = Vec::new();
         for flag in &self.ordered {
             // Each list is checked on its own, as the flag that gave it.
             let alone = match flag {
@@ -307,6 +405,17 @@ impl ChatFlags {
                     match level.parse::<PiThinkingLevel>() {
                         Ok(level) => thinking = Some(level),
                         Err(error) => diagnostics.push(Diagnostic::warning(error.to_string())),
+                    }
+                    continue;
+                }
+                // Refused once, where it was first given, also when both
+                // the top-level flags and a subcommand's give it.
+                OrderedFlag::Unsupported(long) => {
+                    if !unsupported.contains(long)
+                        && let Some(flag) = UNSUPPORTED.iter().find(|flag| flag.long == *long)
+                    {
+                        unsupported.push(*long);
+                        diagnostics.push(flag.refusal());
                     }
                     continue;
                 }
@@ -683,6 +792,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn each_flag_quip_does_not_implement_is_refused_with_its_reason() {
+        let yet = |flag: &str| format!("Error: {flag} is not supported yet");
+        for (argv, expected) in [
+            (&["-e", "./ext.ts"][..], yet("--extension")),
+            (&["--extension", "builtin:mcp"], yet("--extension")),
+            (&["--no-extensions"], yet("--no-extensions")),
+            (&["--skill", "skills/review"], yet("--skill")),
+            (&["--no-skills"], yet("--no-skills")),
+            (&["--prompt-template", "p.md"], yet("--prompt-template")),
+            (&["--no-prompt-templates"], yet("--no-prompt-templates")),
+            (&["--no-context-files"], yet("--no-context-files")),
+            (&["--system-prompt", "Be brief."], yet("--system-prompt")),
+            (
+                &["--append-system-prompt", "x"],
+                yet("--append-system-prompt"),
+            ),
+            (&["--session-id", "abc"], yet("--session-id")),
+            (&["--offline"], yet("--offline")),
+            (&["--verbose"], yet("--verbose")),
+            (&["-a"], yet("--approve")),
+            (&["--approve"], yet("--approve")),
+            (&["--no-approve"], yet("--no-approve")),
+            (
+                &["--session-dir", "/tmp/s"],
+                "Error: --session-dir is not supported; use --state-dir".to_owned(),
+            ),
+            (
+                &["--api-key", "secret"],
+                "Error: --api-key is not supported; configure the endpoint's auth in settings"
+                    .to_owned(),
+            ),
+        ] {
+            assert_eq!(messages(argv), [expected], "{argv:?}");
+            let flags = parse(argv);
+            assert!(!flags.is_empty(), "{argv:?}");
+        }
+    }
+
+    /// A value is taken whatever it is, so it never becomes the prompt or
+    /// another flag, and the value itself is never repeated.
+    #[test]
+    fn an_unsupported_flag_takes_its_value_and_is_refused_once() {
+        let command = |argv: &[&str]| {
+            Command::try_parse_from(std::iter::once("quip").chain(argv.iter().copied())).unwrap()
+        };
+        let parsed = command(&["--api-key", "--print", "-e", "a", "-e", "b", "hi"]);
+        assert_eq!(parsed.prompt, ["hi"]);
+        assert_eq!(
+            parsed.chat.setup().1,
+            [
+                Diagnostic::error(
+                    "--api-key is not supported; configure the endpoint's auth in settings"
+                ),
+                Diagnostic::error("--extension is not supported yet"),
+            ]
+        );
+        assert_eq!(
+            messages(&["--offline", "--offline", "--verbose"]),
+            [
+                "Error: --offline is not supported yet",
+                "Error: --verbose is not supported yet",
+            ]
+        );
+        // A subcommand that repeats a top-level flag adds no second error.
+        let merged = parse(&["--offline"]).then(parse(&["--offline", "--no-skills"]));
+        assert_eq!(
+            merged
+                .setup()
+                .1
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "Error: --offline is not supported yet",
+                "Error: --no-skills is not supported yet",
+            ]
+        );
+        // They are hidden from the help.
+        use clap::CommandFactory;
+        let help = Command::command().render_long_help().to_string();
+        assert!(
+            !help.contains("--offline") && !help.contains("--api-key"),
+            "{help}"
+        );
+    }
+
     /// Diagnostics follow the command line, each flag's problem where the
     /// flag stands, and a subcommand's flags follow the top-level ones.
     #[test]
@@ -696,6 +892,14 @@ mod tests {
         assert_eq!(
             messages(&["--thinking", "bogus", "-t", "read,+grep"]),
             [warning, error]
+        );
+        assert_eq!(
+            messages(&["--offline", "-t", "read,+grep", "--skill", "s"]),
+            [
+                "Error: --offline is not supported yet",
+                error,
+                "Error: --skill is not supported yet",
+            ]
         );
         let top = parse(&["--thinking", "bogus"]);
         let later = parse(&["-t", "read,+grep", "--thinking", "bogus"]);

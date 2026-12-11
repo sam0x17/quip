@@ -3487,6 +3487,21 @@ give a daemon, after any capacity receipt, without resolving a credential. If
 the daemon refuses the request, a warning says so and the settings' models are
 listed instead.
 
+The reference CLI's resource, prompt and trust flags that Quip does not
+implement yet are refused with a reason rather than as unknown options, so a
+command line copied from it stops before anything runs. `-e` or
+`--extension`, `-ne` or `--no-extensions`, `--skill`, `-ns` or `--no-skills`,
+`--prompt-template`, `-np` or `--no-prompt-templates`, `-nc` or
+`--no-context-files`, `--system-prompt`, `--append-system-prompt`,
+`--session-id`, `--offline`, `--verbose`, `-a` or `--approve`, and `-na` or
+`--no-approve` print `Error: --FLAG is not supported yet`, naming the long
+flag. `--session-dir` prints `Error: --session-dir is not supported; use
+--state-dir`, and `--api-key` prints `Error: --api-key is not supported;
+configure the endpoint's auth in settings`. A flag that takes a value takes
+the next argument, whatever it is, so the value never becomes the prompt. Each
+refusal exits 1 before the terminal changes, also with `--help` or
+`--version`, and each flag is refused once however often it is given.
+
 Each chat uses the daemon's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the

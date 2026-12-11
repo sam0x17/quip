@@ -264,9 +264,21 @@ mod tests {
             (&["-t", "-nt", "-nt"], &["-t", "-nt", "--no-tools"]),
             (&["--tools", "-nbt"], &["--tools", "-nbt"]),
             (&["-pt", "-xt"], &["-pt", "-xt"]),
-            // Short forms of flags Quip does not define stay as typed.
-            (&["-ne", "hello"], &["-ne", "hello"]),
+            // The short forms of the flags Quip refuses become their long
+            // flags too, so the refusal names them.
+            (&["-ne", "hello"], &["--no-extensions", "hello"]),
+            (
+                &["-ns", "-np", "-nc", "-na"],
+                &[
+                    "--no-skills",
+                    "--no-prompt-templates",
+                    "--no-context-files",
+                    "--no-approve",
+                ],
+            ),
+            // Other short flags stay as typed.
             (&["-x", "@file.md"], &["-x", "@file.md"]),
+            (&["-e", "-nt"], &["-e", "-nt"]),
         ];
         for (argv, expected) in table {
             assert_eq!(quip(argv), *expected, "{argv:?}");
@@ -287,8 +299,6 @@ mod tests {
             (&["-n", "-nt"], &["-n", "-nt"]),
             (&["--name", "-nt", "-nt"], &["--name", "-nt", "--no-tools"]),
             (&["-pn", "-nt"], &["-pn", "-nt"]),
-            // Flags Quip does not define stay as typed.
-            (&["-ne", "-na"], &["-ne", "-na"]),
             (&["--", "-nt"], &["--", "-nt"]),
             (&["resume", "-nt"], &["resume", "--no-tools"]),
             (
@@ -299,6 +309,25 @@ mod tests {
         for (argv, expected) in table {
             assert_eq!(run(with_name_flag(), argv), *expected, "{argv:?}");
         }
+    }
+
+    /// A short flag whose long flag the command lacks stays as typed, so
+    /// `-ne` there is `-n e`.
+    #[test]
+    fn a_multi_character_short_flag_stays_as_typed_without_its_long_flag() {
+        let command = || {
+            Command::new("quip")
+                .arg(Arg::new("name").short('n').action(ArgAction::Set))
+                .arg(
+                    Arg::new("no-tools")
+                        .long("no-tools")
+                        .action(ArgAction::SetTrue),
+                )
+        };
+        assert_eq!(
+            run(command(), &["-ne", "-nt", "-na"]),
+            ["-ne", "--no-tools", "-na"]
+        );
     }
 
     #[test]
