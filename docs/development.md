@@ -2553,7 +2553,12 @@ chat cannot be exported.
 place in that order only to start: once the daemon runs the job they give it
 up, so later changes and reads go on while it runs, and `cancel` then asks the
 job to stop instead of answering `too_late`. A host that leaves leaves its
-compaction or shell running. `compact` summarizes the bound chat's older
+compaction or shell running. Every request about a job names it, so a poll
+the daemon cannot be reached for, or is too busy to take, is sent again until
+it answers, and a start is sent again a few times while the daemon's queue is
+full; a job that may have started never fails `retryable`, since sending the
+command again would start another job, and its error says to check what it
+did. `compact` summarizes the bound chat's older
 context into a checkpoint, as `/compact` does, following `customInstructions`
 of at most 8,192 bytes. It writes `compaction_start {reason: "manual"}` when
 the job starts, follows the job every 250 ms on a general connection, and
@@ -2570,19 +2575,25 @@ directory as a `!` command does, kept out of the model's context with
 `bash_execution_update {id, delta}` records carrying the command's `id`,
 deltas taken exactly from the running output's offsets, and a record after
 output that fell between two polls has `"gap": true`. When the command ends,
-the records finish its output from the final output or, when that is
-shortened, from the full captured output, or with a last `{delta: "", gap:
-true}` when neither can continue them exactly. The answer is `{output,
+the records finish its output from the final output, up to the notes Quip
+adds about how it ended, or, when that is shortened, from the full captured
+output at the raw byte the daemon says the last poll's output ended on, or
+with a last `{delta: "", gap: true}` when neither can continue them exactly,
+as when a poll fails. The answer is `{output,
 exitCode, cancelled, truncated}` with the final output: `exitCode` only for a
 command that exited, a `failure` reason for one that did not finish normally,
 and `fullOutput`, a blob reference `read_blob` reads, when the output was
 shortened or not valid UTF-8. `cancel` stops the shell and the command
-succeeds with `cancelled: true`; `abort_bash` cancels the shell running in the
-chat, whichever client started it, and succeeds when none runs. A `prompt`
-whose message is `/name arguments`, naming one of the chat's extension
-commands as `get_commands` lists them, runs that command at once on a daemon
-connection of its own, waiting up to 15 minutes for the extension; arguments
-over 16 KiB fail `invalid_request`. Its output becomes an
+succeeds with `cancelled: true`; `abort_bash` cancels every shell command the
+process runs, as `cancel` does, and the one running on the chat's active
+branch, whichever client started it, and succeeds when none runs. A `prompt`
+whose message is `/name arguments`, the name ending at the first space,
+naming one of the chat's extension commands as `get_commands` last listed
+them, runs that command at once on a daemon connection of its own, waiting up
+to 15 minutes for the extension; arguments over 16 KiB fail
+`invalid_request`. The first such message of a binding before any
+`get_commands` lists the commands itself, once for messages sent together, and
+holds up no change read after it. Its output becomes an
 `extension_ui_request` with method `notify`, `message` and `notifyType`
 `info` or `error`; its panel one with method `setWidget`, `widgetKey`
 `<extension>:<panel>`, `widgetLines` and `widgetTitle`; and a failure
@@ -2618,8 +2629,11 @@ command runs, the daemon decodes its output as UTF-8 read by read, replacing
 invalid bytes with U+FFFD as a lossy decode of the whole output would and
 holding back a character until its last byte arrives, and keeps the newest
 16 KiB on character boundaries. Its record's `output_offset` counts the decoded bytes
-dropped before `output`, so successive polls give exact deltas; a finished
-command's record has its final output and no offset.
+dropped before `output`, so successive polls give exact deltas, and
+`output_raw_end` names the raw byte the decoded output ends on, which differs
+only where invalid bytes were replaced. A finished command's record has its
+final output, no offset, and `printed_bytes`, how much of the output the
+command printed before Quip's notes about how it ended.
 These actions are additive, so the local protocol version is unchanged; a daemon
 from before them answers with a `quip restart` hint. The TUI, print mode and
 `quip rpc` still poll.
