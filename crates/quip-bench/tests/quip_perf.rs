@@ -907,6 +907,9 @@ fn a_live_run_against_the_fake_engine_divides_each_turn() {
         "65536",
         "--turns",
         "2",
+        // A timeout the clock cannot express waits without a deadline.
+        "--turn-timeout",
+        "18446744073709551615",
         "--allow-shared-host",
         "--out",
         out.to_str().unwrap(),

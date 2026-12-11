@@ -353,12 +353,13 @@ impl Bench {
     }
 
     /// Waits up to `timeout` for the run to end (complete or be cancelled)
-    /// and returns it as last seen.
+    /// and returns it as last seen. A timeout too long for the clock to
+    /// express waits without a deadline.
     pub fn wait_run(&self, run_id: RunId, timeout: Duration) -> Result<Run, Error> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline(timeout);
         loop {
             let run = self.run(run_id)?;
-            if run.state.is_terminal() || Instant::now() >= deadline {
+            if run.state.is_terminal() || passed(deadline) {
                 return Ok(run);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -510,6 +511,17 @@ fn model_arguments(upstream: &Upstream, backend: Option<&FakeBackend>) -> Vec<Os
     arguments
 }
 
+/// `timeout` from now, or `None` when the clock cannot express it (a
+/// `--turn-timeout` of `u64::MAX` seconds): no deadline.
+pub fn deadline(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
+}
+
+/// Whether a [`deadline`] has passed; never for no deadline.
+pub fn passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
 fn unexpected(action: &str, result: &ServerResult) -> Error {
     Error::Fixture(format!("{action} answered {result:?}"))
 }
@@ -543,5 +555,18 @@ pub fn log_tail(path: &Path) -> String {
     match (start > 0, text.find('\n')) {
         (true, Some(newline)) => text[newline + 1..].to_owned(),
         _ => text.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_beyond_the_clock_has_no_deadline() {
+        assert_eq!(deadline(Duration::from_secs(u64::MAX)), None);
+        assert!(!passed(None));
+        assert!(!passed(deadline(Duration::from_secs(3_600))));
+        assert!(passed(deadline(Duration::ZERO)));
     }
 }
