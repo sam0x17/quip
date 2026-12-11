@@ -103,6 +103,40 @@ journal format or the library APIs.
   project defines. The daemon does not start project resources yet: it
   refuses the new trust requests and reads neither.
 - Typing `/env ` offers `refresh`, and Tab completes it.
+- Claude and Codex models in chats, both off by default. With
+  `[providers.claude] enabled`, a chat lists the Claude models that Claude
+  Code's configuration in its folder selects, as `claude/<id>`, and sends
+  them over the Anthropic Messages API to the endpoint, with the
+  credentials, that Claude Code would use, including an `apiKeyHelper` and an
+  Anthropic profile's `ant` token. `[providers.codex] enabled` lists the
+  models of the provider Codex's configuration selects, as `codex/<slug>`,
+  over the OpenAI Responses API, with its `[auth]` command. Quip never signs
+  in, refuses claude.ai and ChatGPT logins and the ChatGPT backend, and
+  removes the providers' credential values from tool output. A chat reads
+  `[providers]` at each model request, so turning a provider off stops a
+  running turn at its next request.
+  [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats),
+  [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats)
+- `/model` shows Claude and Codex rows with their efforts and context
+  choices, and the footer names the provider.
+- `/login` lists Claude and Codex with each one's state, credential source
+  and auth type. A provider's panel shows where its settings come from and
+  rechecks it in the daemon. `/logout` points to `claude auth logout` and
+  `codex logout`, and `quip setup` asks whether to show Claude and Codex
+  models.
+- `quip provider list`, `quip provider show claude|codex` and
+  `quip provider check [claude|codex]` report where a provider's endpoint,
+  credential and models come from, by label only, and check the endpoint
+  with one free models request. They exit 3 when the provider is off or
+  unusable, 7 for a missing directory or chat, 8 for an unreachable endpoint
+  and 9 for a rejected credential.
+  [Provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
+- `quip doctor` reports Claude and Codex.
+- `--model`, `--provider`, `--thinking` and `--list-models` cover enabled
+  Claude and Codex models: `claude/<id>`, a label, Claude Code's aliases
+  with `--provider claude`, `codex/<slug>` or a slug. `--thinking` and
+  `:<level>` choose among a model's efforts. A print-mode turn that an
+  unusable provider blocks exits 3 with a typed `provider_unavailable` error.
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
   global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the
   global configuration directory of the coding agent whose v3 sessions Quip
@@ -187,9 +221,10 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 8, for turns that wait while `settings.toml`
-  cannot be read, for environment bindings, and for the per-chat MCP view,
-  `/reload`, project trust, skill commands and the resource listing. Run
+- The local protocol is now 9, for turns that wait while `settings.toml`
+  cannot be read, for environment bindings, for the per-chat MCP view,
+  `/reload`, project trust, skill commands and the resource listing, and for
+  the Claude and Codex effort choice and `/login`'s Recheck. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to

@@ -303,6 +303,20 @@ impl App {
                 cursor: None,
             };
         }
+        if let Some((rows, cursor)) = self.login_rows(width) {
+            let mut dock = vec![Line::raw("")];
+            dock.extend(
+                rows.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: cursor.map(|(column, row)| (column, row.saturating_add(1))),
+            };
+        }
         if let Some((body, cursor)) = self
             .model_rows(width, height)
             .or_else(|| self.permission_rows(width, height))
@@ -614,6 +628,7 @@ impl App {
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
             && !self.mcp.is_open()
+            && self.login.dialog.is_none()
             && self.directory_prompt.is_none()
             && width >= 7
             && first_visible < limit
@@ -784,15 +799,17 @@ impl App {
         let mut model = self
             .effective_profile()
             .map(|profile| {
+                // An external model shows its label: `(Claude) claude-opus-5-5`.
+                let name = self.models.model_label().unwrap_or(&profile.model);
                 if !self.models.reasoning_visible() {
-                    return profile.model.clone();
+                    return name.to_owned();
                 }
                 let thinking = if profile.thinking == "off" {
                     "thinking off"
                 } else {
                     &profile.thinking
                 };
-                format!("{} • {thinking}", profile.model)
+                format!("{name} • {thinking}")
             })
             .or_else(|| self.model.clone())
             .unwrap_or_else(|| "no-model".into());

@@ -86,6 +86,7 @@ impl ContentConverter<'_> {
                     call_id: call_id(&block["id"])?.to_owned(),
                     name: tool_name(&block["name"])?.to_owned(),
                     arguments: arguments.clone(),
+                    item: None,
                 })
             }
             _ => Err(ContentError::Invalid(
@@ -274,6 +275,7 @@ mod tests {
                 source,
                 preview,
                 kind,
+                ..
             },
         ] = converted.content.as_slice()
         else {

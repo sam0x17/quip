@@ -949,6 +949,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
                     | ClientAction::ListChatModels
+                    | ClientAction::CheckProvider { .. }
                     | ClientAction::AgentCommand(_)
                     | ClientAction::KillJob { .. }
                     | ClientAction::Mcp(_)
@@ -1133,6 +1134,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             _ => None,
         },
         ClientAction::GetChatModels { session_id }
+        | ClientAction::CheckProvider { session_id, .. }
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
         ClientAction::RunExtensionCommand(request) => Some(request.session_id),
@@ -1297,6 +1299,7 @@ fn dispatch(
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
         | ClientAction::ListChatModels
+        | ClientAction::CheckProvider { .. }
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
         | ClientAction::KillJob { .. }

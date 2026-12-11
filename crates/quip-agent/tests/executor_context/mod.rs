@@ -78,6 +78,7 @@ async fn with_auto_compaction_off_a_request_over_the_trigger_is_sent_uncompacted
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
             provider: fixture.executor.provider.clone(),
             ceiling: Some(65_536),
+            estimator: None,
         }));
         let outcome = run(&fixture).await;
         let requests = server.finish().await;

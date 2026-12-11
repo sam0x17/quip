@@ -38,10 +38,10 @@ fn server(name: &str, state: McpConnectionState, tools: Vec<McpToolView>) -> Mcp
 
 #[test]
 fn the_mcp_controls_bump_the_local_protocol() {
-    // Version 8 is the next number above main's 7, which added environment
-    // bindings. If another branch bumps first, the merge renumbers this
-    // constant and this test with it.
-    assert_eq!(PROTOCOL_VERSION, 8);
+    // The MCP controls took version 8, the next number above main's 7,
+    // which added environment bindings. Version 9, for the Claude and Codex
+    // effort choice, keeps them; a later bump renumbers this test with it.
+    assert_eq!(PROTOCOL_VERSION, 9);
 }
 
 #[test]

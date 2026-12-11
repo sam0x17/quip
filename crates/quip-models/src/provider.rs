@@ -7,6 +7,7 @@ use crate::{
     request::{encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
     token_count::{decode_count, decode_llama_count},
+    wire::{anthropic::AnthropicStream, responses::ResponsesStream},
 };
 use bytes::Bytes;
 use reqwest::{Client, Response, Url};
@@ -348,6 +349,10 @@ impl OpenAiProvider {
 
     /// Dropping this future or the returned stream cancels its network work.
     pub async fn stream(&self, request: CompletionRequest) -> Result<CompletionStream> {
+        self.chat_stream(request).await.map(CompletionStream::from)
+    }
+
+    async fn chat_stream(&self, request: CompletionRequest) -> Result<ChatStream> {
         let body = encode_request(&request, &self.profile, &self.limits)?;
         let mut request = self
             .client
@@ -425,7 +430,7 @@ impl OpenAiProvider {
                 "model endpoint did not return an SSE response",
             ));
         }
-        Ok(CompletionStream {
+        Ok(ChatStream {
             response: Some(response),
             decoder: SseDecoder::new(self.limits.sse_line_bytes, self.limits.sse_event_bytes),
             assembler: Assembler::new(self.limits.clone()),
@@ -454,8 +459,115 @@ impl OpenAiProvider {
     }
 }
 
-/// Partial output remains inspectable after errors. Only `result` is executable.
+/// Partial output remains inspectable after errors. Only `result` is
+/// executable. Each provider streams its own wire format behind it.
 pub struct CompletionStream {
+    inner: StreamInner,
+}
+
+enum StreamInner {
+    Chat(Box<ChatStream>),
+    Anthropic(Box<AnthropicStream>),
+    Responses(Box<ResponsesStream>),
+}
+
+impl From<ChatStream> for CompletionStream {
+    fn from(stream: ChatStream) -> Self {
+        Self {
+            inner: StreamInner::Chat(Box::new(stream)),
+        }
+    }
+}
+
+impl From<AnthropicStream> for CompletionStream {
+    fn from(stream: AnthropicStream) -> Self {
+        Self {
+            inner: StreamInner::Anthropic(Box::new(stream)),
+        }
+    }
+}
+
+impl From<ResponsesStream> for CompletionStream {
+    fn from(stream: ResponsesStream) -> Self {
+        Self {
+            inner: StreamInner::Responses(Box::new(stream)),
+        }
+    }
+}
+
+impl fmt::Debug for CompletionStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.fmt(f),
+            StreamInner::Anthropic(stream) => stream.fmt(f),
+            StreamInner::Responses(stream) => stream.fmt(f),
+        }
+    }
+}
+
+impl CompletionStream {
+    pub fn partial(&self) -> &PartialResponse {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.partial(),
+            StreamInner::Anthropic(stream) => stream.partial(),
+            StreamInner::Responses(stream) => stream.partial(),
+        }
+    }
+
+    pub fn result(&self) -> Option<&AssistantResponse> {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.result(),
+            StreamInner::Anthropic(stream) => stream.result(),
+            StreamInner::Responses(stream) => stream.result(),
+        }
+    }
+
+    pub fn failure(&self) -> Option<&ModelError> {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.failure(),
+            StreamInner::Anthropic(stream) => stream.failure(),
+            StreamInner::Responses(stream) => stream.failure(),
+        }
+    }
+
+    pub fn into_result(self) -> Result<AssistantResponse> {
+        match self.inner {
+            StreamInner::Chat(stream) => stream.into_result(),
+            StreamInner::Anthropic(stream) => stream.into_result(),
+            StreamInner::Responses(stream) => stream.into_result(),
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        match &mut self.inner {
+            StreamInner::Chat(stream) => stream.cancel(),
+            StreamInner::Anthropic(stream) => stream.cancel(),
+            StreamInner::Responses(stream) => stream.cancel(),
+        }
+    }
+
+    /// Whether the response came from a request sent again without seals
+    /// after the sealed one failed (EP §5.4.3). Chat Completions never
+    /// strips.
+    pub fn seals_stripped(&self) -> bool {
+        match &self.inner {
+            StreamInner::Chat(_) => false,
+            StreamInner::Anthropic(stream) => stream.seals_stripped(),
+            StreamInner::Responses(stream) => stream.seals_stripped(),
+        }
+    }
+
+    pub async fn next_event(&mut self) -> Result<Option<ModelEvent>> {
+        match &mut self.inner {
+            StreamInner::Chat(stream) => stream.next_event().await,
+            StreamInner::Anthropic(stream) => stream.next_event().await,
+            StreamInner::Responses(stream) => stream.next_event().await,
+        }
+    }
+}
+
+/// A Chat Completions stream.
+pub(crate) struct ChatStream {
     response: Option<Response>,
     decoder: SseDecoder,
     assembler: Assembler,
@@ -476,7 +588,7 @@ pub struct CompletionStream {
     protocol: ProviderProtocol,
 }
 
-impl fmt::Debug for CompletionStream {
+impl fmt::Debug for ChatStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompletionStream")
             .field("wire_bytes", &self.wire_bytes)
@@ -486,7 +598,7 @@ impl fmt::Debug for CompletionStream {
     }
 }
 
-impl CompletionStream {
+impl ChatStream {
     pub fn partial(&self) -> &PartialResponse {
         self.assembler.partial()
     }
@@ -674,7 +786,7 @@ impl CompletionStream {
     }
 }
 
-fn sse_error(error: SseError) -> ModelError {
+pub(crate) fn sse_error(error: SseError) -> ModelError {
     match error {
         SseError::LineTooLarge | SseError::EventTooLarge => {
             ModelError::new(ErrorKind::LimitExceeded, error.to_string())
@@ -823,11 +935,10 @@ fn backend_error(
     // URLs, which would move capacity wording late in a body to a retry.
     let (kind, transient) = classify::backend(status, &body, protocol);
     ModelError {
-        kind,
-        message,
         status,
         transient,
         retry_after_ms,
+        ..ModelError::new(kind, message)
     }
 }
 

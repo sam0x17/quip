@@ -5,6 +5,7 @@ mod branch_summary;
 mod chat_models;
 pub(crate) mod environment;
 mod extension_commands;
+pub(crate) mod external;
 pub(crate) mod goals;
 mod jobs;
 mod mcp_controls;
@@ -64,6 +65,8 @@ pub struct ExecutionConfig {
     /// The saved `[thinking]` levels the daemon started with. Saved settings
     /// replace them at each turn start; a daemon without them keeps these.
     pub thinking: ThinkingPreferences,
+    /// `[providers]`, when the daemon has no live settings.
+    pub providers: crate::settings::ProvidersSettings,
     /// Explicit paths override captured HOME/CODEX_HOME/CLAUDE_CONFIG_DIR.
     pub skill_paths: Option<SkillPaths>,
     pub skill_limits: DiscoveryLimits,
@@ -242,6 +245,7 @@ impl ExecutionConfig {
             max_active_runs: 64,
             skill_settings: SkillSettings::default(),
             thinking: ThinkingPreferences::default(),
+            providers: Default::default(),
             skill_paths: None,
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
             lightpanda: None,
@@ -324,9 +328,15 @@ struct PreparedExecution {
     turn: TurnSettings,
     root_session: bool,
     child: Option<AgentRecord>,
+    /// The chat's external provider context; `None` without a snapshot.
+    external: Option<chat_models::ExternalChat>,
+    /// Removes the chat's credential values from tool and `!` results.
+    secrets: Arc<quip_agent::redact::SecretRedactor>,
 }
 
-/// The settings one run reads when it starts. A running turn keeps them.
+/// The settings one run reads when it starts. A running turn keeps them;
+/// `[providers]` is read again at each model request instead
+/// (`chat_models::ProvidersSource`).
 struct TurnSettings {
     /// Changes whenever the values below change.
     generation: u64,
@@ -365,6 +375,8 @@ pub(crate) struct Supervisor {
     /// prompt and the configured reserve decide the smallest usable ceiling,
     /// and when a turn counts a system prompt, keyed by both.
     context_choices: std::sync::Mutex<Option<((u64, u64), chat_models::ContextChoices)>>,
+    /// Claude resolutions, endpoint memories and per-chat estimate state.
+    external: Arc<external::ExternalProviders>,
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
@@ -468,6 +480,7 @@ impl Supervisor {
             live_settings,
             goals_paused_at_startup: 0,
             context_choices: std::sync::Mutex::new(None),
+            external: Arc::default(),
             browsers: config
                 .lightpanda
                 .clone()
@@ -520,10 +533,13 @@ impl Supervisor {
             >= self.config.max_active_runs
     }
 
+    /// Whether the periodic reap has anything to look at: tool sessions, or
+    /// provider resolutions and ephemeral chat state that expire.
     pub fn has_tool_sessions(&self) -> bool {
         self.browsers.as_ref().is_some_and(Browsers::has_sessions)
             || self.mcp.has_chats()
             || self.extensions.has_chats()
+            || self.external.has_expiring()
     }
 
     /// Notified when a turn adds a chat to the MCP or extension table, from
@@ -539,6 +555,7 @@ impl Supervisor {
         }
         self.mcp.reap();
         self.extensions.reap();
+        self.external.prune();
     }
 
     /// Whether the agent settings cannot be read, so the schedulers start
@@ -741,6 +758,24 @@ impl Supervisor {
             ClientAction::ListChatModels => Ok(ServerResult::ChatModelCatalog(
                 self.config.chat_model_catalog(),
             )),
+            ClientAction::CheckProvider {
+                session_id,
+                provider,
+            } => match self
+                .provider_check(session_id, provider, control.ephemeral)
+                .await
+            {
+                Ok(check) => {
+                    // The checks spawn CLIs and wait on the network, so they
+                    // run beside the supervisor's loop, not in it.
+                    let reply = control.reply;
+                    tokio::spawn(async move {
+                        let _ = reply.send(Ok(check.await));
+                    });
+                    return;
+                }
+                Err(error) => Err(error),
+            },
             ClientAction::SetChatModels(update) => {
                 self.chat_models(update.session_id, Some(update), control.ephemeral)
                     .await
@@ -847,6 +882,8 @@ impl Supervisor {
             .call(move |store| goals::archive_session(store, &blobs, &request))
             .await
             .map_err(store_error)?;
+        // Deleted chats keep no estimate, seal or cached provider state.
+        self.external.forget(&family);
         if ephemeral.is_none() {
             // The deleted chats' background jobs stop with them.
             self.jobs
@@ -1090,6 +1127,25 @@ impl Supervisor {
             return Err(environment::missing_directory(&session));
         }
         let session_id = session.id.to_string();
+        // Providers resolve from where the chat runs, as its tools do.
+        let chat_environment = match (&ephemeral, session.environment) {
+            (Some(chat), _) => Some(external::ChatEnvironment::ephemeral(chat, cwd.clone())),
+            (None, Some(id)) => Some(external::ChatEnvironment::stored(
+                id,
+                cwd.clone(),
+                environment.clone(),
+            )),
+            (None, None) => None,
+        };
+        let external = chat_environment.map(|environment| chat_models::ExternalChat {
+            providers: Arc::clone(&self.external),
+            environment,
+            settings: self.providers_source(),
+        });
+        let secrets = Arc::new(chat_models::secret_redactor(
+            &environment,
+            external.as_ref(),
+        ));
         let mut tool_context = ToolContext {
             cwd,
             shell,
@@ -1115,6 +1171,8 @@ impl Supervisor {
             turn,
             root_session: session.parent_id.is_none(),
             child: None,
+            external,
+            secrets,
         })
     }
 
@@ -1144,6 +1202,8 @@ impl Supervisor {
             turn,
             root_session,
             child,
+            external,
+            secrets,
         } = prepared;
         let directory = tool_context.cwd.clone();
         // An answer run reads and sends mail only, so it writes nothing to a
@@ -1222,6 +1282,7 @@ impl Supervisor {
             None => (&self.journal, &self.blobs, &self.previews, provider),
         };
         let child_instruction = child.as_ref().map(agents::child_instruction);
+        let provider = provider.into();
         let mut base_system_prompt = self.config.base_system_prompt.clone();
         if let Some(instruction) = &child_instruction {
             base_system_prompt.push_str(instruction);
@@ -1236,7 +1297,10 @@ impl Supervisor {
             blobs: blobs.clone(),
             admission: self.admission.clone(),
             inference_gate: None,
-            inference_router: Some(Arc::new(self.chat_inference_for(journal, &turn))),
+            inference_router: Some(Arc::new(
+                self.chat_inference_for(journal, &turn)
+                    .with_external(external),
+            )),
             private: ephemeral.is_some(),
             tool_context,
             policy: turn.policy,
@@ -1271,6 +1335,7 @@ impl Supervisor {
             retry_policy: None,
             retry_clock: None,
             system_tokens: self.config.system_tokens.clone(),
+            secrets: Some(secrets),
         };
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();

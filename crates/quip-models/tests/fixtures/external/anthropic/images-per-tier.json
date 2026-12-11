@@ -1,0 +1,130 @@
+{
+  "claude-opus-5-5": {
+    "tier": "AnthropicHighRes",
+    "tokens": {
+      "1920x1080": 2691,
+      "4000x3000": 4740,
+      "1075x1520": 2145,
+      "100x100": 16,
+      "unknown size": 4784
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "What is this?"
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAB4AAAAQ4CAYAAAAAAAAA"
+        }
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgo="
+        }
+      }
+    ]
+  },
+  "claude-sonnet-4-6": {
+    "tier": "AnthropicStandard",
+    "tokens": {
+      "1920x1080": 1560,
+      "4000x3000": 1564,
+      "1075x1520": 1551,
+      "100x100": 16,
+      "unknown size": 1568
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "What is this?"
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAB4AAAAQ4CAYAAAAAAAAA"
+        }
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgo="
+        }
+      }
+    ]
+  },
+  "claude-haiku-4-5": {
+    "tier": "AnthropicStandard",
+    "tokens": {
+      "1920x1080": 1560,
+      "4000x3000": 1564,
+      "1075x1520": 1551,
+      "100x100": 16,
+      "unknown size": 1568
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "What is this?"
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAB4AAAAQ4CAYAAAAAAAAA"
+        }
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgo="
+        }
+      }
+    ]
+  },
+  "gateway-model": {
+    "tier": "AnthropicHighRes",
+    "tokens": {
+      "1920x1080": 2691,
+      "4000x3000": 4740,
+      "1075x1520": 2145,
+      "100x100": 16,
+      "unknown size": 4784
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "What is this?"
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAB4AAAAQ4CAYAAAAAAAAA"
+        }
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgo="
+        }
+      }
+    ]
+  }
+}

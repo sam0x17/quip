@@ -12,6 +12,7 @@ mod mcp;
 mod names;
 mod patches;
 mod picker;
+mod providers;
 mod resources;
 mod shell;
 mod summaries;
@@ -91,6 +92,12 @@ pub(crate) enum Action {
     McpReloaded(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
+    /// `/login`'s Recheck. Runs on a separate connection; the report
+    /// arrives as an update.
+    CheckProvider {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+    },
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -319,6 +326,13 @@ pub(crate) enum Update {
         state: Option<Box<ChatModelState>>,
         change: Option<ChatModelChange>,
         error: Option<String>,
+    },
+    ProviderCheck {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+        /// `Err` means the client could not deliver the check or read its
+        /// report.
+        result: Result<Box<ProviderCheckReport>, String>,
     },
     GoalCard {
         session_id: SessionId,
@@ -589,6 +603,7 @@ pub(crate) async fn work(
         extensions: Default::default(),
         mcp: Default::default(),
         resources: Default::default(),
+        provider_checks: Default::default(),
         viewing_older: false,
         staged_import: None,
         tool_summaries: Default::default(),
@@ -678,6 +693,7 @@ struct Worker {
     extensions: extensions::Tasks,
     mcp: mcp::Watch,
     resources: resources::Reads,
+    provider_checks: providers::Checks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
     tool_summaries: summaries::Summaries,
@@ -1072,6 +1088,15 @@ impl Worker {
             self.reload_resources(session_id).await;
             return Ok(());
         }
+        // So does `/login`'s Recheck.
+        if let Action::CheckProvider {
+            session_id,
+            provider,
+        } = action
+        {
+            self.check_provider(session_id, provider).await;
+            return Ok(());
+        }
         if let Action::RefreshExtensionCommands(session_id) = action {
             self.refresh_extension_commands(session_id);
             return Ok(());
@@ -1242,6 +1267,7 @@ impl Worker {
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
+            | Action::CheckProvider { .. }
             | Action::RunExtensionCommand(_)
             | Action::CancelExtensionCommand(_)
             | Action::McpPanel { .. }

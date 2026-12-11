@@ -304,7 +304,7 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` | In the terminal that saved it; other terminals when they start. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
@@ -498,6 +498,9 @@ When the running daemon paused goals at startup because
 `goals.resume_after_restart` is false, a `goals` notice says how many. The
 count describes that startup, so the notice stays while the daemon runs, even
 after the goals have been resumed, and its hint covers only goals still paused.
+The `providers.claude.*` and `providers.codex.*` checks are described under
+[Provider commands](#provider-commands); they fail the doctor only when that
+provider's `enabled` is `"on"`.
 
 The doctor's `environment_snapshots` check reads every environment snapshot of a
 bound state directory in one pass, from the directory and the journal
@@ -1250,6 +1253,21 @@ existing files. If the default model directory is absent, setup looks for the
 same pinned model in the legacy harness and can reuse it from its original
 location.
 
+After the local engine steps, setup lists the external models it found, as
+a chat started in the current directory would find them under `auto`: for
+example "Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings
+env) via llm-gateway.example.com" or "Codex: can't be used (codex.chatgpt)",
+with the full reason for a configuration Quip can't use. When Quip finds no
+credential it can use, setup asks `claude auth status --json` or `codex
+login status`, as `quip provider check` does, so a claude.ai or ChatGPT
+login is named rather than reported as no credential. In a terminal it asks "Show Claude models in Quip? [Y/n]" and the
+same for Codex. Yes turns `off` into `auto` and keeps `auto` or `on`; no
+turns `auto` or `on` into `off`; any other answer changes nothing. Setup
+never asks for a credential and prints labels only. Without a terminal it
+asks nothing, keeps `[providers]` as saved, and for each provider that is off
+prints the `quip settings set providers.<name>.enabled auto` command that
+shows it. Both providers ship `off` until their live gates pass.
+
 To reduce unified memory use, run `quip settings edit` and set
 `qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
 daemon restarts, oMLX reads the Qwen4 PLE embedding rows from the existing model
@@ -1932,11 +1950,15 @@ Current limits:
   and Codex transfers use protocol 3, those from before status mail and
   background jobs use protocol 4, those from before turns held for
   unreadable settings use protocol 5, those from before environment bindings
-  use protocol 6, and those from before the per-chat MCP and reload requests
-  use protocol 7; this build uses protocol 8. Older daemons still accept
-  lifecycle requests such as `quip restart`. A protocol 3 to 7 daemon answers
-  every other request from this client, new actions included, with a version
-  mismatch, which the client reports with a hint to run `quip restart`. Only
+  use protocol 6, those from before the per-chat MCP and reload requests
+  use protocol 7, and those from before the Claude and Codex effort choice
+  and `/login`'s Recheck use protocol 8; this build uses protocol 9. Older
+  daemons still accept lifecycle requests such as `quip restart`. A protocol
+  3 to 8 daemon answers every other request from this client, new actions
+  included, with a version mismatch, which the client reports with a hint to
+  run `quip restart`. So a daemon from before the providers answers a
+  Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
+  with that mismatch and hint, as it answers this client's other requests. Only
   daemons from before protocol 3 close the connection on a request they cannot
   read; the client reports that with the same hint. A terminal still open from
   an older build gets a mismatch from an updated daemon; open it again. Run
@@ -2020,11 +2042,69 @@ use it). The CLI calls them through `quip_runtime::interchange_client`.
 
 Tests use synthetic stores. `fixtures/fake-cli/{claude,codex}` are POSIX sh
 stand-ins that answer only `claude --version`, `codex --version` and
-`codex debug models --bundled`, the only commands Quip may spawn. They log
-their arguments and home to `$FAKE_CLI_LOG` and fail unless the home is a
-fresh, empty directory. Like the real one, the fake `codex` prints a catalog
-larger than 64 KiB, which is why the bundled query may print up to 16 MiB while
-a version query may print 64 KiB.
+`codex debug models --bundled`, the only commands of these CLIs Quip may
+spawn, plus `claude auth status --json` (explicit checks, and the settling of an Anthropic
+profile on disk) and the explicit-only `codex login status`. The fake
+`codex login status` prints Codex 0.175's line for `FAKE_CODEX_LOGIN`
+(`chatgpt`, `apikey`, `token`, `pat`, `bedrock` or `error`; anything else is
+signed out); Quip keeps only its leading phrase. They log their arguments and home to
+`$FAKE_CLI_LOG`. The static queries fail unless the home is a fresh, empty
+directory, with their own status (95) when it holds a credential or
+configuration file. `auth status --json` prints a fixture captured from Claude
+Code 2.1.340 (`fixtures/claude-2.1.340`, with its capture method) and fails
+unless nonessential traffic is off and no child-session variable is set. Like
+the real one, the fake `codex` prints a catalog larger than 64 KiB, which is
+why the bundled query may print up to 16 MiB while a version query may print
+64 KiB. `fixtures/fake-cli/ant` answers only `ant auth print-credentials
+--access-token`, with a sentinel token from `FAKE_ANT_TOKEN_FILE` or
+`FAKE_ANT_TOKEN`, or fails with `FAKE_ANT_FAIL` on standard error, and logs
+its folder and arguments to `$FAKE_CLI_LOG`. The credential-command tests
+(`crates/quip-external-config/tests/credential_commands.rs`,
+`crates/quip-models/tests/credential_commands.rs`) run small `/bin/sh`
+helpers and these fakes in temporary homes; none runs a real helper, `ant`
+or Codex auth command, or reads or refreshes a real token.
+
+The external-provider tests never leave loopback. With
+`QUIP_TEST_DENY_EGRESS=1` (set for every CI job), or once a test starts a fake
+provider, `quip_models::external::egress` refuses non-loopback URLs before a
+request is sent, answers only `localhost` names without DNS, and refuses
+redirects that leave loopback; other redirects follow the client's own policy,
+so the external provider layer, which follows none, follows none in tests
+either. It covers only HTTP clients built through
+`egress::guard` and requests passed to `egress::check_request`: the external
+provider layer and its test harness. The workspace's other HTTP clients (the
+OpenAI-compatible provider, the model downloader, the oMLX and llama.cpp
+engines, Linux provisioning and MCP) don't consult it. `FakeAnthropic` and
+`FakeResponses` in `crates/quip-models/tests/support` serve scripted Messages
+and Responses streams on 127.0.0.1 and capture each request; the Responses
+fake's base URL ends in `/v1`, as a Codex provider's does. Credential tests use random sentinels
+(`crates/quip-external-config/tests/support/sentinel.rs`) and check every
+rendered output, error and captured request for the whole sentinel and its
+first and last eight characters.
+
+The Anthropic provider's request goldens are in
+`crates/quip-models/tests/fixtures/external/anthropic/`: a synthetic
+conversation, one entry per row of the thinking table, the cache settings,
+`max_tokens` and betas, and images per tier. A golden compares key order too,
+because the request body is what the prompt cache sees. After an intended
+change to a request, rewrite them and review the diff:
+
+```sh
+QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test anthropic_provider --locked
+git diff crates/quip-models/tests/fixtures/external/anthropic
+```
+
+The Responses provider's goldens in
+`crates/quip-models/tests/fixtures/external/responses/` pin the synthetic
+conversation (instructions, replayed reasoning, a tool call and its result
+with an image, a later system message), one body per combination of effort,
+summary, verbosity, cache key and tools, and images in user messages and tool
+results:
+
+```sh
+QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test responses_provider --locked
+git diff crates/quip-models/tests/fixtures/external/responses
+```
 
 #### Importing a session
 
@@ -2550,8 +2630,8 @@ user shell command.
 | 4, 5 | Print mode only: interrupted, cancelled. |
 | 6 | A choice is needed and there is no terminal or `--yes`. |
 | 7 | Not found: an external store, a session id, a chat or a file, or model files Pirate Face does not mirror. |
-| 8 | Unreachable: no daemon is running, or no source could serve a model download. |
-| 9 | Reserved: a provider rejected the credentials. |
+| 8 | Unreachable: no daemon is running, no source could serve a model download, or a provider endpoint is unreachable (`quip provider check`). |
+| 9 | A provider rejected the credentials (`quip provider check`). |
 | 130 | This client received Ctrl-C. |
 
 The [user guide](interchange.md#exit-codes) maps them to the three transfer
@@ -2629,6 +2709,348 @@ sandbox check has run so far, for an unprivileged user in a Debian container.
 Per D-9 nothing resumes a session in your own Claude Code or Codex setup. The
 [user guide](interchange.md#seeing-the-result-yourself) describes the check
 you can run yourself after a real export.
+
+### Claude models in chats
+
+With `[providers.claude] enabled` set to `"on"` or `"auto"`, each chat also
+lists the Claude models the user's Claude Code configuration would use. The
+setting ships `"off"` until the live gate passes.
+
+```toml
+[providers.claude]
+enabled = "on"                   # auto | on | off (default off)
+honor_claude_code_env = true     # Claude Code's model knobs, such as CLAUDE_CODE_EFFORT_LEVEL
+thinking_display = "summarized"  # summarized | omitted
+cache_ttl = "5m"                 # 5m | 1h; CLAUDE_CODE_PROMPT_CACHE_TTL wins when honoured
+# default_context = 200000       # at least 49384; unset: 400K for 1M models, else CLAUDE_CODE_AUTO_COMPACT_WINDOW
+models = []                      # extra wire ids to list
+max_concurrent_requests = 4
+```
+
+- **Per chat.** A chat resolves from its own captured environment and
+  working directory, as a `claude` started there would. The direct Messages
+  API path takes an API key, a bearer token, a gateway, `apiKeyHelper` or an
+  Anthropic profile's `ant` token; a claude.ai login is reported as
+  unavailable until the Claude-session transport lands.
+  Resolutions are cached by snapshot, directory and settings generation for
+  at most 15 seconds, so an edited Claude Code settings file applies within
+  that, and a saved Quip setting at the chat's next model request.
+- **Credential commands.** `apiKeyHelper` from the managed or user settings
+  (managed wins) fills each header slot that `ANTHROPIC_AUTH_TOKEN` and
+  `ANTHROPIC_API_KEY` leave empty, as Claude Code does. With both slots
+  empty, an Anthropic profile (`ANTHROPIC_PROFILE`, a complete set of
+  federation variables, or the active or default profile under
+  `ANTHROPIC_CONFIG_DIR`, else `~/.config/anthropic`) takes a bearer token
+  from `ant auth print-credentials --access-token` and sends it to the
+  profile's own `base_url` unless `ANTHROPIC_BASE_URL` is set; without `ant`
+  in an absolute `PATH` entry the chat is `claude.ant_missing`. Claude Code
+  puts its claude.ai login ahead of a profile on disk (but not of
+  `ANTHROPIC_PROFILE` or federation), so for one of those Quip runs `claude
+  auth status --json` first: the daemon keeps the answer for ten minutes per
+  binary, config dir and environment (30 seconds after a failure), and
+  `quip provider show`, `check` and the model flags ask it each time. A
+  claude.ai login gives `claude.subscription`, a key Claude Code keeps gives
+  `claude.keychain_key`, any other answer or no `claude` on `PATH` uses the
+  profile, and no answer gives `claude.profile_unconfirmed`. Listing,
+  resolving and `quip provider show` run neither credential command; a
+  chat's request, and the reachability check of `quip provider check` and
+  the doctor, do. A helper
+  runs as `/bin/sh -c <helper>` from `$HOME`, never from the chat's folder
+  (`claude.command_no_home` without an absolute `HOME`), and one whose first
+  word is a relative path such as `./get-key` is refused
+  (`claude.helper_relative`). Each run gets the chat's environment with the
+  settings `env` values Quip reads (credential, endpoint and model
+  variables and `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`), `PATH` without empty,
+  `.` or relative entries, no standard input and its own process group,
+  which the timeout kills whole: 60 seconds for a helper, 30 for `ant`. A
+  helper still running after 10 seconds writes "quip: waiting for
+  apiKeyHelper in user settings to print a credential" to the daemon log, or
+  to standard error in `quip provider check` and the doctor. A command runs
+  before a request's deadline starts, so a slow one is never reported as the
+  host not answering, and one past its own timeout fails as that command.
+  The trimmed standard output, at most 64 KiB, is the credential and stays
+  in memory. It is reused for 5 minutes (a helper's
+  `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` overrides that) or until a JWT's `exp`;
+  concurrent requests share one run; and a 401, or a 403 for a helper, runs
+  the command again and sends the request once more. Each new value meets
+  the subscription-token guard before it is sent. A helper that fails three
+  runs in a row, or `ant` once, fails the request with `Authentication`,
+  the guidance (`claude.helper_failed`, `claude.ant_failed`) and one line of
+  its standard error, scrubbed and cut to 512 bytes; the next message runs
+  it again.
+- **Rows.** Claude models are `claude/<wire id>` with `display_id` set to
+  the wire id, the badge `Claude`, efforts instead of thinking levels, and
+  their own context choices: a 1M model offers 200K, 400K (the default) and
+  1M. `ChatModelChange::Effort` and `Context` set the chat's effort and
+  per-model ceiling (`context_by_model`); a model switch clears an effort the
+  new model lacks. `--thinking` and `:<level>` reach efforts by clamping:
+  the level itself when the model offers it, else the first effort above
+  it, else the nearest below.
+- **Routes.** A Claude request takes a permit from the provider's own
+  semaphore (`max_concurrent_requests`), not local admission. It compacts at
+  Claude Code's threshold, the ceiling less 33,000 tokens, while keeping
+  Quip's output reserve (`CompactionPolicy::for_external`). No Claude
+  ceiling is below 49,384 tokens, Quip's smallest ceiling plus that
+  33,000: a smaller `default_context` is refused, and a smaller
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` is raised to it.
+  A ceiling whose trigger cannot hold the system prompt and tool schemas
+  blocks the chat and names the smallest larger choice that can, as a local
+  ceiling does. Its estimate is
+  the previous reply's usage plus a Claude counter over newer messages while
+  the prefix is unchanged; otherwise Quip counts with `count_tokens` where the
+  endpoint answers it, else with the counter. A failed count falls back to
+  the estimate, except that a count that finds the request over the window
+  compacts before any request is sent. Messages record the internal
+  id. A chat whose saved Claude model its configuration no longer serves
+  blocks with `provider_unavailable: <code>` and the guidance; it is never
+  sent to a local model.
+- **Redaction.** Every tool result and `!` command output is journaled with
+  the chat's credential values replaced by `<redacted:NAME>`: secrets in its
+  snapshot and every credential in the env blocks of Claude Code's settings
+  files, whether Claude is on or off and whether Quip sends, refuses or never
+  uses the credential. URL passwords, credential query values and custom
+  headers that carry a credential count; a routing header such as
+  `x-portkey-provider` does not, since tool output can hold a file the model
+  edits next. A credential added to the settings during a run is redacted
+  from then on. The daemon keeps the last four values each credential
+  command printed, so a value is redacted (`<redacted:apiKeyHelper>`,
+  `<redacted:ant>`) after the command has printed a newer one. Full raw
+  output saved as a blob is kept as captured; reading it back goes through
+  the same redaction.
+- **Children.** A child that `agent_spawn` starts without naming a model
+  runs on its parent's selected model, with the parent's thinking, effort
+  and ceiling for it, written as the child's own model settings when it is
+  registered. Naming the daemon's model runs the child on that model. The
+  agent record's `model` stays the daemon's model string, which the
+  scheduler checks at claim; the child-models design replaces both.
+- **Goals.** `quip goal create`, `queue`, `replace` and `status` print
+  "Goal runs on Claude claude-opus-5-5 (metered API usage)" on standard error
+  when the chat's model is a metered or gateway-billed external model.
+
+- **In the terminal.** `/model` lists the rows with the `[Claude]` badge
+  (or `[Codex]`, followed by "untested" for an untested Codex model) and
+  names the endpoint host on the name line ("Model Name: Claude Opus
+  5.5 via llm-gateway.example.com"). The Effort and Context rows follow the
+  highlighted model: a Claude row lists its efforts (`low` to `max`) and its
+  own ceilings, and a 1M model reads `200K ─ ●400K (Recommended) ─ 1M`, so
+  1M is one Right away. Home selects the default. Choosing the default
+  saves `Context(None)`, any other choice `Context(Some(tokens))`, and an
+  effort `Effort(Some(id))`. Shift+Tab and `/effort LEVEL` walk and name the
+  model's efforts. When an enabled provider is unusable it lists no rows and
+  the panel ends with one dim line, "Claude unavailable: <guidance> Run
+  `quip provider check claude`." With more than one provider listed, the
+  footer shows the provider before the model: `(Claude) claude-opus-5-5 •
+  medium`. While a daemon retry waits, the working row reads
+  "Retrying (1/3) in 5s... (escape to cancel)", and a retry that fails adds
+  "Error: Retry failed after 3 attempts: <error>" to the transcript.
+  The daemon does not retry yet, so neither appears until retries are on.
+
+The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
+these paths against `FakeAnthropic` with sentinel credentials.
+
+### Codex models in chats
+
+With `[providers.codex] enabled` set to `"on"` or `"auto"`, each chat also
+lists the models the user's Codex configuration would serve through a
+provider Quip can call directly: an API key, a bearer token, a gateway, or a
+local provider without credentials. The setting ships `"off"`.
+
+```toml
+[providers.codex]
+enabled = "on"                 # auto | on | off (default off)
+# profile = "work"             # Codex's --profile: $CODEX_HOME/work.config.toml joins the layers
+reasoning_summary = "auto"     # auto | concise | detailed | none; Codex's model_reasoning_summary wins
+untested_models = false        # also list Responses Lite and code-mode models
+models = []                    # extra slugs to list
+max_concurrent_requests = 4
+# credential_env = "MY_KEY"    # the bearer for a provider that would need the Codex login
+```
+
+- **Per chat.** A chat resolves from its own captured environment and
+  working directory, as a `codex` started there would: `CODEX_HOME` (or
+  `~/.codex`), the system, user, profile and managed layers, the provider
+  (a `requirements.toml` pin, `model_provider`, else `openai`) and its table
+  (a table of that id in `requirements.toml` replaces the layers' whole):
+  `base_url` (or `openai_base_url` for `openai`), `http_headers`,
+  `env_http_headers`, `query_params`, `wire_api`, `requires_openai_auth`,
+  and the credential: `env_key`, `experimental_bearer_token` (even empty),
+  the `[auth]` command, none when `requires_openai_auth = false`, Quip's
+  `credential_env`, then `CODEX_API_KEY`. A FedRAMP key (`sk-proj-fedramp-`
+  or `sk-svcacct-fedramp-`) adds `X-OpenAI-Fedramp: true` and, for a
+  provider named `OpenAI` without its own base URL, goes to
+  `https://gov.api.openai.com/v1`, as in Codex. Values are read into memory
+  only, and each value's source names the layer that set it.
+- **Auth commands.** A provider's `[model_providers.<id>.auth]` table is
+  merged key by key over the layers, as Codex merges it, and read as Codex
+  0.175 reads it: `command` (required, not blank), `args`, `timeout_ms`
+  (default 5,000), `refresh_interval_ms` (default 300,000; 0 never expires
+  the token by age) and `cwd` (relative to the file that sets it, with `~`
+  expanded; default `CODEX_HOME`). Other keys are ignored, as Codex ignores
+  them without `--strict-config`. An absolute `command` runs as it is, one
+  with a `/` from `cwd`, and a bare name from `PATH`. The command runs only
+  when a request needs a token, with the chat's environment, `PATH`
+  without empty, `.` or relative entries, no standard input and its own
+  process group, which `timeout_ms` kills whole. Its trimmed standard
+  output is the bearer, reused until `refresh_interval_ms` passes or the
+  endpoint answers 401, which runs it again and sends the request once
+  more; concurrent requests share one run. Each new token meets the ChatGPT
+  token guard before it is sent. A failed run fails the request with
+  `Authentication` and `codex.auth_command_failed`, with one line of its
+  standard error, scrubbed and cut to 512 bytes. The command and its
+  arguments are held as secrets and scrubbed from error text, and tool
+  output is redacted of the last four tokens the command printed
+  (`<redacted:auth.command>`).
+- **Refusals.** What makes Codex 0.175 refuse to start makes Quip use
+  nothing from the configuration: a layer, trusted project layer or
+  `requirements.toml` it can't read or parse, or a key of the wrong type
+  (`codex.config_error`), and an invalid table under any provider id, such
+  as a reserved id, an empty name or an `openai` table that changes more
+  than `model_catalog_url` (`codex.provider_invalid`).
+- **Guards.** `chatgpt.com`, `chatgpt-staging.com` and their subdomains,
+  `chat.openai.com` and the host of the resolved `chatgpt_base_url`,
+  compared after IDNA mapping and
+  without a trailing dot, are refused before any byte is sent
+  (`codex.chatgpt_backend`), as is any credential, header or query value
+  that holds a ChatGPT access token (`codex.chatgpt_token`). There is no path
+  rule: a bearer gateway on its own host that serves `/backend-api/codex` is
+  direct. The Codex login itself (`auth.json`) is never read or used: a
+  provider that needs it is `codex.needs_codex_login`. A legacy top-level
+  `profile =` is `codex.legacy_profile`, as Codex refuses it.
+- **Rows.** The catalog is `model_catalog_json`, else `models_cache.json`,
+  else `codex debug models --bundled`, else none. The daemon keeps the
+  answers of `codex --version` and `codex debug models --bundled` per binary
+  path, size and modification time; a timeout or failed start is retried
+  after 30 seconds, concurrent first calls share one run, and the run
+  leaves the runtime worker free. A provider named `OpenAI`,
+  as Codex decides it, lists the catalog's API models by priority; any other
+  lists its `model`, the extra `models` and Codex's default. Listed models
+  are `codex/<slug>` with `display_id` set to the slug, the badge `Codex`,
+  the catalog's reasoning levels as efforts with Codex's default, images
+  when the catalog's input modalities include them, and context choices up
+  to Codex's effective window (the window at its effective percent, 95% by
+  default). Models that use Responses Lite or a code-mode tool format are
+  hidden (`codex.model_not_drivable`) unless `untested_models = true`, which
+  lists them marked "untested". `model` from the layers is the default; when
+  it is not listed, Codex's default is. When either is not drivable, the next
+  drivable model is, with a `codex.default_replaced` notice.
+- **Routes.** A Codex request goes to the provider's Responses endpoint with
+  `ResponsesProvider`, the chat's effort (else the catalog default), Quip's
+  `reasoning_summary` when the model supports summaries and the effort is
+  not `none`, the catalog's verbosity, and the chat id as
+  `prompt_cache_key`. It takes a permit from the provider's own semaphore.
+  It compacts at Codex's auto-compact threshold while keeping Quip's output
+  reserve (gpt-5.5's 258,400-token window compacts at 226,100), and also
+  before 12,000 input items, with reason `request_limit`, below the API's
+  16,384-item cap. The estimate is the previous reply's usage plus an OpenAI
+  estimate over newer messages.
+- **Redaction.** Tool results and `!` output are redacted of the Codex
+  credential values, as for Claude.
+
+The runtime tests in `crates/quip-runtime/tests/turn_execution/codex.rs` run
+these paths against `FakeResponses` with a temporary `CODEX_HOME` and
+sentinel credentials.
+
+### Provider commands
+
+`quip provider` reports what a chat started in the current directory would
+use, resolved in the invoking process from Claude Code's files and the
+environment, as the daemon does. It prints labels only: variable names,
+settings layers, the endpoint host and the base URL without its userinfo or
+query, never a credential value.
+
+```sh
+quip provider list [--json]
+quip provider show claude|codex [--cwd DIR | --session ID] [--json]
+quip provider check [claude|codex] [--cwd DIR]
+```
+
+- `list` prints one row per provider: `enabled`, a status (`ready`,
+  `disabled` or `unavailable`) and a detail, which is the credential and
+  host when ready and otherwise the reason with its code. It runs no Codex
+  command while Codex is off.
+- `show claude` names the Claude Code version, the status and reason, the
+  config directory, the endpoint and the variable and layer that set it,
+  each credential slot ("Bearer token  (ANTHROPIC_AUTH_TOKEN, user settings
+  env)"), custom header names, an ignored project `.claude/` directory, the
+  default model and its source, billing, and one line per model with its API
+  window, default ceiling, output limit, efforts (the default starred) and
+  images. `--session ID` shows what that chat resolved, from the daemon.
+  It exits 3 when a chat started there would not list Claude, which
+  includes `[providers.claude] enabled = "off"`, and 7 for a missing
+  directory or unknown chat.
+- `check` runs the explicit checks and prints `[ok|notice|failed] name
+  detail` lines: `providers.claude.cli`, `.version` (oldest supported 2.1.0,
+  tested 2.1.340), `.credential` (or `.guard` for a refused token),
+  `.login` (`claude auth status --json`, compared with Quip's slots; a
+  subscription login refines `no_usable_credential`), `.reachable`,
+  `.project`, `.managed`, `.tls` and `.config`. Reachability is one free
+  `GET /v1/models?limit=1` with a 5 second timeout: 200 is reachable, 404 is
+  reachable without a Models API, and 401 or 403 is a rejected credential.
+  An answer from a host other than Anthropic's that carries
+  `anthropic-ratelimit-unified-*` headers adds a `.guard` notice that the
+  gateway appears to serve a subscription login upstream; nothing is
+  refused.
+  It exits 3 when Claude is unusable or off in settings, 8 when the endpoint
+  does not answer and 9 when it rejects the credential; a 5xx is a notice.
+  With Claude off, `quip provider check` alone prints that it is disabled
+  and runs nothing; `quip provider check claude` checks it anyway and still
+  exits 3 when everything answers.
+- `quip doctor` runs the same checks except `.login`, which it shows only
+  when Claude Code disagrees. They are notices unless `enabled = "on"`; with
+  Claude off the doctor prints one notice that it is disabled in settings.
+  A local model whose id starts with `claude/` gets a `providers.claude.ids`
+  notice, since an enabled Claude hides it.
+- `show codex` names the Codex version, the status and reason, `CODEX_HOME`,
+  the profile, the provider and the key that chose it, the base URL and its
+  source, the credential ("Bearer token  (experimental_bearer_token of
+  model_providers.gateway in ~/.codex/config.toml)"), header and query
+  names, the default model, billing, the catalog source, one line per model
+  (untested ones marked), and a `not yet` line for each model hidden as not
+  drivable. It exits 3 when a chat started there would not list Codex,
+  including `[providers.codex] enabled = "off"`.
+- `check codex` prints `providers.codex.cli`, `.version` (tested 0.175.0),
+  `.credential` (or `.guard` for a refused destination or token), `.login`,
+  `.reachable` and the `.project`, `.managed`, `.tls`, `.guard` and `.config`
+  notices. `.login` runs `codex login status` with the user's `CODEX_HOME`,
+  the one Codex command Quip runs there, and only for `check` and the
+  doctor; Quip keeps its leading phrase ("Logged in using ChatGPT") and
+  nothing after it. When the provider needs the Codex login, the phrase
+  narrows the reason (`codex.chatgpt`, `codex.api_key_login`,
+  `codex.token_login`, `codex.cloud_provider` or `codex.not_logged_in`).
+  Reachability is one `GET <base_url>/models` with a 5 second timeout, read
+  as for Claude. The exits are those of `check claude`.
+- `quip provider check` without a name checks each provider that is not off
+  and prints a notice for each that is. The first failing provider decides
+  the exit; with both off it exits 3.
+- The doctor shows `.login` only when it narrows the reason or fails, and a
+  local model whose id starts with `codex/` gets a `providers.codex.ids`
+  notice while Codex is enabled.
+
+The model flags and `--list-models` include Claude when it is enabled.
+`--model` takes `claude/claude-opus-5-5`, the label `claude-opus-5-5` alone,
+or `Claude/claude-opus-5-5`, and Claude Code's aliases resolve after
+`claude/` or with `--provider claude` (`--provider claude --model opus:high`).
+An unknown id prints the error any unknown model gets. With Codex enabled,
+`--model` also takes `codex/gpt-5.5` or the slug `gpt-5.5`. The rows come from
+the same in-process resolution, which reads Claude Code's and Codex's files,
+credentials included, into memory only and sends nothing.
+
+In print mode a turn that an unusable provider blocks exits 3 with
+`quip: provider unavailable (claude.no_usable_credential): <guidance>` on
+standard error. `--json` writes a typed record before `run_end`:
+
+```json
+{"version":1,"type":"error","run_id":"…","error":"provider_unavailable","code":"claude.no_usable_credential","guidance":"…"}
+```
+
+`rpc` returns the blocked run unchanged; its reason reads
+`provider_unavailable: <code>. <guidance>`, which
+`quip_types::ProviderUnavailable::parse` splits.
+
+The CLI tests in `crates/quip-cli/tests/print/providers.rs` and
+`crates/quip-cli/tests/print/codex.rs` run these commands with temporary
+homes, sentinel credentials, the fake `claude` and `codex`, `FakeAnthropic`
+and `FakeResponses`.
 
 ### Persistent goals
 
@@ -3529,8 +3951,40 @@ The hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
 shared chats and points to `/export` for an HTML page or a JSONL file another
 Quip can import. `/bug` asks for `quip doctor` output in a GitHub
-issue. `/login` and `/logout` describe endpoint credentials in
-`[execution.auth]`, since Quip has no provider login. `/changelog` shows the
+issue. `/login` opens a "Select provider to configure:" selector over the
+chat's providers, with a search line, arrow keys and a status suffix on each
+row:
+`✓ env: ANTHROPIC_API_KEY` for a key from the shell, `✓ configured` for one
+from settings, a helper or a Codex provider, `• not configured`, `• off in
+settings`, or a short reason Quip can't use it, such as `• ChatGPT login
+can't be used by Quip`. When the two providers authenticate differently,
+each row carries a tag: `[API key]`, `[account]` for a helper, `ant`
+profile or Codex auth command, or `[subscription]` for a Claude
+subscription, a ChatGPT login or a Codex provider that needs Codex's own
+login. Enter opens the provider's panel, for a provider configured outside
+Quip: the status, then, once its first check finishes,
+`quip provider show`'s fields and `quip provider check`'s lines, and the
+full reason for an unusable provider. Opening a panel for the first time in
+a chat checks the provider; Enter rechecks. A provider that is off in
+settings is not checked until Enter, which its panel offers as "check
+anyway", since the check runs its credential command and sends a request.
+The daemon drops the chat's cached resolution, resolves the provider again
+from the chat's environment snapshot and directory, and runs
+`claude --version` and `claude auth status --json`, or `codex --version`,
+`codex debug models --bundled` and `codex login status`, plus the free
+reachability request, with any credential command run through the daemon's
+credential cache, so the check probes with the value the chat sends. The
+daemon keeps the login answer for the chat until its next Recheck: when
+Quip found no credential it can use, the chat's rows, `/model` and a
+blocked turn then give the narrower reason, such as `codex.chatgpt` for a
+ChatGPT login, and the selector shows it. Escape goes back to the selector
+the panel was opened from. `/login claude` or `/login codex` opens that
+panel directly, and Escape then closes it; any other argument starts the
+search. Quip never signs in, and the panel shows labels, never a
+credential. An older daemon refuses the check and the panel says to run
+`quip restart`. `/logout` says that there are no stored credentials to
+remove, since Quip stores none, and points to
+`claude auth logout` and `codex logout`. `/changelog` shows the
 installed version and source revision with a link to the commit history.
 `/appearance` opens the Appearance page of `/settings`.
 
@@ -3591,12 +4045,13 @@ Tab switches between scoped and all models. Down past the last model, or Tab
 without a scope, reaches the **Effort** row and then the **Context** slider.
 The effort row lists the levels of the highlighted model and marks the level
 the chat would get on it. Left and Right change the focused row, and Home on
-the slider selects max. Enter saves the rows you changed together as one
+the slider selects the highlighted model's default: max for a local model,
+400K for a 1M Claude model. Enter saves the rows you changed together as one
 change. An effort row you did not change saves no level, so after a model
 switch the daemon picks the level as it does for Ctrl+P, which is the level
-the row showed. An effort row you changed saves its level with a model
-switch, even a level the chat already has, unless the new model offers only
-one. Esc closes the panel without saving. If another client saves first, the
+the row showed. An effort row you changed saves its level with a switch to a
+local model, even a level the chat already has, unless the new model offers
+only one. Esc closes the panel without saving. If another client saves first, the
 panel stays open with the refreshed values. Rows you did not change,
 including the model, follow the other client's save, and Enter applies only
 your changes. `/model ID` switches directly when the ID matches one model.
@@ -3645,8 +4100,10 @@ with `quip settings set thinking.default medium` and `quip settings set
 thinking.models.ID LEVEL`, quoting an ID that contains a dot.
 
 The launch flags choose a model and level before the chat's first turn.
-`--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
-that matches one of the daemon's models, with an optional `:LEVEL` suffix.
+`--model PATTERN` takes an exact model ID or label, `provider/ID`,
+`provider/label` or a pattern that matches one of the daemon's models, with an
+optional `:LEVEL` suffix; Claude rows are described under
+[Provider commands](#provider-commands).
 `--provider NAME` narrows the search and needs `--model`. `--thinking LEVEL`
 takes the levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
 `max`, and overrides the suffix. Without `--model` it applies to the chat's
@@ -3667,7 +4124,8 @@ provider and ID. The model flags' diagnostics print first. The command exits 0,
 even after a model error, before piped input is read. With `--print` or
 `--json` the table goes to stderr, since in print mode stdout
 belongs to the answer. When no daemon is running, it lists the models the saved settings
-give a daemon, after any capacity receipt, without resolving a credential. If
+give a daemon, after any capacity receipt. With Claude enabled, the Claude rows
+a chat in the current directory would list are added. If
 the daemon refuses the request, a warning says so and the settings' models are
 listed instead.
 
@@ -4838,9 +5296,16 @@ The TUI's normal, build, and development dependency trees must exclude
 the TUI separately and checks all three dependency kinds so test helpers cannot
 silently pull execution back into the terminal client.
 
-`quip-external-config` has a `credentials` feature reserved for external
-providers. The runtime client and TUI trees include the crate without that
-feature, and CI checks both. Its tests run with the feature on and off, so the
+`quip-external-config` has a `credentials` feature for the external
+providers: the `Secret` type and Claude credential selection. The runtime
+client and TUI trees include the crate without that feature, and CI checks
+both. Only `quip-models`' external HTTP layer may call `Secret::expose`; the
+workspace `clippy.toml` lists it under `disallowed-methods`, so a call anywhere
+else fails strict Clippy. The runtime gets a chat's credential values for
+redaction from `AnthropicProvider::redaction_credentials`, which reads them
+there into a `quip_secrets::Credentials` set that gives no value back, so no
+other crate can print one.
+The configuration crate's tests run with the feature on and off, so the
 credential canary passes either way:
 
 ```sh
@@ -4850,9 +5315,9 @@ cargo test -p quip-external-config --no-default-features --locked
 `quip-agent` depends on `quip-external-session` for the transcript readers.
 That crate stays a pure leaf: no regex, Tokio, clock or Quip server crate, so
 the runtime client can keep using it. Secret redaction lives in
-`quip-secrets`, whose only dependencies are `regex` and `aho-corasick`: the
-runtime client redacts listings with it, and `quip-agent` re-exports it as
-`quip_agent::secrets` for imports and exports.
+`quip-secrets`, whose only dependencies are `regex`, `aho-corasick` and
+`zeroize`: the runtime client redacts listings with it, and `quip-agent`
+re-exports it as `quip_agent::secrets` for imports and exports.
 
 ## CI and packaging
 

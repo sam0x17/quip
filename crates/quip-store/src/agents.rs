@@ -728,6 +728,12 @@ fn spawn(
         },
         now,
     )?;
+    // A child that names no model runs on its parent's selection; one that
+    // names the daemon's model runs on it: naming a model drops the
+    // parent's choice.
+    if spec.model.is_none() {
+        chat_models::inherit(tx, parent.id, spec.id)?;
+    }
     if !active_schema {
         schema::activate_agents(tx, path)?;
     }

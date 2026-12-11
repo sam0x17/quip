@@ -388,7 +388,7 @@ fn bytes_label(value: u64) -> String {
 }
 
 fn tool_failed(message: &Message) -> bool {
-    matches!(message.content.first(), Some(ContentBlock::Text { text })
+    matches!(message.content.first(), Some(ContentBlock::Text { text, .. })
         if text.trim_end_matches('\n') == ERROR_PREFIX)
 }
 
@@ -408,7 +408,7 @@ fn system_text(content: &[ContentBlock]) -> String {
     content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -1314,13 +1314,13 @@ impl<W: Write> Renderer<'_, W> {
     ) -> Result<()> {
         for (block_index, block) in content.iter().enumerate() {
             match block {
-                ContentBlock::Text { text } if !text.trim().is_empty() => {
+                ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
                     self.page.raw("<div class=\"assistant-text\">")?;
                     self.page.markdown(text)?;
                     self.page.raw("</div>")?;
                 }
                 ContentBlock::Text { .. } => {}
-                ContentBlock::Thinking { text } if !text.trim().is_empty() => {
+                ContentBlock::Thinking { text, .. } if !text.trim().is_empty() => {
                     self.page.element(
                         "<details class=\"thinking-block\"><summary class=\"thinking-collapsed\">Thinking ...</summary><div class=\"thinking-text\">",
                         text,
@@ -1332,6 +1332,7 @@ impl<W: Write> Renderer<'_, W> {
                     source,
                     preview,
                     kind,
+                    ..
                 } => {
                     let (open, close) = match kind {
                         TextBlobKind::Text => {
@@ -1351,6 +1352,7 @@ impl<W: Write> Renderer<'_, W> {
                     call_id,
                     name,
                     arguments,
+                    ..
                 } => self.tool_call(call_id, name, arguments, result(block_index as u32))?,
                 ContentBlock::Resource {
                     source,
@@ -1458,7 +1460,7 @@ impl<W: Write> Renderer<'_, W> {
         }
         for block in &message.content[usize::from(failed)..] {
             match block {
-                ContentBlock::Text { text } => {
+                ContentBlock::Text { text, .. } => {
                     self.page.element("<pre>", text, "</pre>")?;
                 }
                 ContentBlock::TextBlob {

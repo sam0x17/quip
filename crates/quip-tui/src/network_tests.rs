@@ -67,6 +67,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         extensions: Default::default(),
         mcp: Default::default(),
         resources: Default::default(),
+        provider_checks: Default::default(),
         viewing_older: false,
         staged_import: None,
         tool_summaries: Default::default(),
@@ -964,6 +965,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         default_thinking: None,
                         thinking_default: None,
                         switch_thinking: Default::default(),
+                        providers: Vec::new(),
                     }),
                     (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
@@ -1170,6 +1172,7 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
                 source: actual,
                 preview,
                 kind,
+                ..
             },
         ] = message.content.as_slice()
         else {
@@ -1212,9 +1215,7 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
         "  complete  ",
     )));
     let no_text = node(NodePayload::Message(Message {
-        content: vec![ContentBlock::Thinking {
-            text: "private reasoning".into(),
-        }],
+        content: vec![ContentBlock::thinking("private reasoning")],
         ..Message::text(Role::Assistant, "")
     }));
     let branch_id = branch.id;
@@ -2498,6 +2499,104 @@ async fn a_reload_for_a_chat_no_longer_open_is_answered_at_once() {
         Ok(Update::Reloaded { session_id, result: Err(message) })
             if session_id == session.id && message == "the chat is no longer open"
     ));
+}
+
+#[tokio::test]
+async fn provider_checks_run_on_their_own_connection_and_report_refusals() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let report = ProviderCheckReport {
+            session_id: id,
+            provider: ExternalProviderId::Codex,
+            provenance: Vec::new(),
+            checks: vec![ProviderCheckLine {
+                name: "providers.codex.cli".into(),
+                level: CheckLevel::Ok,
+                detail: "Codex 0.175.0 on PATH".into(),
+            }],
+            checked_at: 1,
+        };
+        let server = {
+            let (session, report) = (session.clone(), report.clone());
+            tokio::spawn(async move {
+                for attempt in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(socket);
+                    let bind = read_request(&mut stream).await;
+                    assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
+                    reply(&mut stream, &bind, ServerResult::BoundSession { session: session.clone(), ephemeral: true }).await;
+                    let next = read_request(&mut stream).await;
+                    assert!(matches!(
+                        next.action,
+                        ClientAction::CheckProvider { session_id, provider: ExternalProviderId::Codex }
+                            if session_id == id
+                    ));
+                    if attempt == 0 {
+                        reply(&mut stream, &next, ServerResult::ProviderCheck(Box::new(report.clone()))).await;
+                    } else {
+                        // A refusal reaches the panel with its advice.
+                        reply_result(
+                            &mut stream,
+                            &next,
+                            Err(ProtocolError::new(
+                                ErrorCode::InvalidRequest,
+                                "the daemon cannot read this request; run `quip restart`",
+                            )),
+                        )
+                        .await;
+                    }
+                }
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        // A pending chat receipt doesn't hold the check back.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        let check = Action::CheckProvider {
+            session_id: id,
+            provider: ExternalProviderId::Codex,
+        };
+        worker.handle(check).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ProviderCheck { session_id, provider: ExternalProviderId::Codex, result: Ok(received) })
+                if session_id == id && *received == report
+        ));
+        worker
+            .handle(Action::CheckProvider {
+                session_id: id,
+                provider: ExternalProviderId::Codex,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ProviderCheck { result: Err(message), .. }) if message.contains("quip restart")
+        ));
+        server.await.unwrap();
+        worker.attached = None;
+        worker
+            .handle(Action::CheckProvider {
+                session_id: id,
+                provider: ExternalProviderId::Claude,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ProviderCheck { result: Err(message), .. }) if message.contains("active chat changed")
+        ));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -3953,7 +4052,7 @@ fn turn_text(sent: Option<ClientAction>) -> String {
     let Command::BeginTurn { message, .. } = request.command else {
         panic!("expected a new turn");
     };
-    let [ContentBlock::Text { text }] = message.content.as_slice() else {
+    let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
         panic!("expected inline text");
     };
     text.clone()
@@ -5386,6 +5485,7 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
         default_thinking: Some(ReasoningLevel::High),
         thinking_default: Some("high".into()),
         switch_thinking: Default::default(),
+        providers: Vec::new(),
     }
 }
 

@@ -25,6 +25,7 @@ mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
+mod provider_cli;
 mod release_update;
 mod session_env_cli;
 mod settings_cli;
@@ -252,6 +253,11 @@ enum Action {
     },
     /// Show the running daemon and its durable event cursor.
     Status,
+    /// Inspect the external model providers: Claude Code's configuration as Quip uses it.
+    Provider {
+        #[command(subcommand)]
+        command: provider_cli::ProviderAction,
+    },
     /// Check local configuration, service status, and startup prerequisites.
     Doctor {
         /// Print the diagnostic report as JSON.
@@ -544,10 +550,16 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         export_cli::capture_local_offset();
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(arguments))
+        .build()?;
+    let result = runtime.block_on(run(arguments));
+    // A credential command still running, such as a hung `apiKeyHelper`
+    // whose request was dropped, holds a thread of the blocking pool, and
+    // dropping the runtime waits for it: stop it first.
+    quip_runtime::providers::stop_credential_commands();
+    drop(runtime);
+    result
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
@@ -658,6 +670,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
         Action::Engine { command } => engine_cli::run(paths, command).await?,
         Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
+        Action::Provider { command } => provider_cli::run(&paths, command).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
@@ -715,6 +728,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Restart { .. }
                 | Action::Engine { .. }
                 | Action::Doctor { .. }
+                | Action::Provider { .. }
                 | Action::Setup(_)
                 | Action::Settings { .. }
                 | Action::Mcp { .. }
@@ -936,9 +950,20 @@ async fn prepare_chat_setup(
 ) -> Result<PreparedSetup, Box<dyn std::error::Error>> {
     let (prepared, diagnostics) = if setup.needs_catalog() {
         let mut client = exit::connect(paths).await?;
-        tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
             .await
-            .map_err(|_| "the daemon did not list its models in time")??
+            .map_err(|_| "the daemon did not list its models in time")??;
+        // A new chat here resolves Claude and Codex with this environment,
+        // so the flags see the rows it will list (EP §6.1).
+        let claude = provider_cli::flags_claude(paths);
+        let models = provider_cli::with_claude(catalog, claude.as_ref());
+        let codex = provider_cli::flags_codex(paths);
+        let models = provider_cli::with_codex(models, codex.as_ref());
+        let setup = ChatSetup {
+            models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
+            ..setup.clone()
+        };
+        chat_setup::resolve(&setup, &models)
     } else {
         chat_setup::resolve(setup, &[])
     };

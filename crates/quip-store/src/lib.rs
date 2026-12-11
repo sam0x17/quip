@@ -77,6 +77,8 @@ use std::{
 
 /// Larger content needs references to bytes stored in [`BlobStore`].
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+// An assistant message may use half a record, so one seal always can.
+const _: () = assert!(MAX_SEAL_PAYLOAD_BYTES <= MAX_RECORD_BYTES / 2);
 /// Queries may return fewer rows than the requested item count. Continue from
 /// the last returned cursor; no row is skipped when a byte boundary is reached.
 pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -252,7 +254,7 @@ impl Store {
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
                         ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
                         _ => None,
                     })

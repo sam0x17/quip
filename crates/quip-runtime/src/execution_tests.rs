@@ -1331,7 +1331,7 @@ async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<String>();

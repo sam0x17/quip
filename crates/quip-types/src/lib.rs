@@ -73,8 +73,11 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// `ProjectTrust` and the `source` and `project_root` of MCP servers and
 /// extensions) and the daemon's half of `/reload`
 /// (`ReloadSessionResources`, `ResourcesReloaded`); a client relies on the
-/// handshake to know its daemon serves them.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// handshake to know its daemon serves them. Version 9 adds the Claude and
+/// Codex models' effort choice, `ChatModelChange::Effort`, a new variant of
+/// a change that the existing `SetChatModels` request carries, along with
+/// `/login`'s Recheck (`CheckProvider`, `ProviderCheck`).
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

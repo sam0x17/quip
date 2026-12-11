@@ -45,6 +45,7 @@ const ENVIRONMENT_DIRECTORY: &str = "llama-environments";
 const ENVIRONMENT_DIRECTORY: &str = "omlx-environments";
 
 mod lightpanda;
+mod providers;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -364,6 +365,7 @@ async fn run_setup(
     if let Some(imported) = imported {
         imported.verify_sources(source)?;
     }
+    settings.providers = external_models(settings.providers, token).await?;
 
     eprintln!("Starting the Quip user service");
     let expected = snapshot.as_ref().map(|snapshot| &snapshot.stamp);
@@ -389,6 +391,35 @@ async fn run_setup(
     }
     println!("Quip is ready. Run `quip` to start a chat.");
     Ok(())
+}
+
+/// The external models step (EP §8.3), on its own thread: a question
+/// waits for a line on standard input, which Ctrl+C can't interrupt, so a
+/// cancelled setup returns without waiting for the answer.
+async fn external_models(
+    saved: quip_runtime::settings::ProvidersSettings,
+    token: &DownloadCancellation,
+) -> Result<quip_runtime::settings::ProvidersSettings> {
+    use std::io::IsTerminal;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let env = quip_runtime::providers::EnvView::from_vars(std::env::vars_os());
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let found = providers::survey(&env, &cwd, &saved);
+        let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+        let mut input = io::stdin().lock();
+        let result = providers::step(
+            &found,
+            &saved,
+            interactive.then_some(&mut input as &mut dyn io::BufRead),
+            &mut io::stderr().lock(),
+        );
+        let _ = sender.send(result);
+    });
+    tokio::select! {
+        result = receiver => Ok(result.map_err(|_| "the external models step stopped")??),
+        () = token.cancelled() => Err(DownloadError::Cancelled.into()),
+    }
 }
 
 /// Setup keeps saved capacities. It explains how to replace the earlier

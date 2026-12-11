@@ -5,7 +5,7 @@
 use quip_agent::{
     compaction::*,
     context::{
-        IssueKind,
+        IssueKind, LocalEstimator,
         counters::count_message,
         notices::{
             IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, IMPORT_NOTICE_HEADING, IMPORT_NOTICE_PREFIX,
@@ -99,7 +99,7 @@ fn text(message: &Message) -> String {
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -112,12 +112,12 @@ fn assert_notices(prepared: &PreparedForeign) {
     assert!(
         matches!(&first.payload, NodePayload::CustomMessage { kind, content, .. }
         if kind == IMPORT_BOUNDARY_KIND
-            && matches!(&content[0], ContentBlock::Text { text } if text.starts_with(IMPORT_NOTICE_PREFIX)))
+            && matches!(&content[0], ContentBlock::Text { text, .. } if text.starts_with(IMPORT_NOTICE_PREFIX)))
     );
     assert!(
         matches!(&last.payload, NodePayload::CustomMessage { kind, content, .. }
         if kind == IMPORT_BOUNDARY_KIND
-            && matches!(&content[0], ContentBlock::Text { text } if text == IMPORT_END_NOTICE))
+            && matches!(&content[0], ContentBlock::Text { text, .. } if text == IMPORT_END_NOTICE))
     );
     assert_eq!(prepared.head, last.id);
     for pair in prepared.entries.windows(2) {
@@ -738,7 +738,7 @@ fn long_tool_output_uses_the_bounded_shape() {
         .find(|message| message.role == Role::Tool)
         .unwrap();
     let [
-        ContentBlock::Text { text },
+        ContentBlock::Text { text, .. },
         ContentBlock::Resource { source, .. },
     ] = output.content.as_slice()
     else {
@@ -939,7 +939,7 @@ fn harness_text_and_thinking_are_handled_by_rule() {
     assert_eq!(prepared.findings.empty_thinking, 1);
     assert_eq!(prepared.findings.redacted_thinking, 1);
     assert!(all[1].content.iter().any(|block| matches!(block,
-        ContentBlock::Thinking { text } if text == "Consider the parser.")));
+        ContentBlock::Thinking { text, .. } if text == "Consider the parser.")));
 }
 
 /// A summarizer that always answers with the same short summary.
@@ -975,6 +975,7 @@ async fn compact(nodes: &mut Vec<ConversationNode>, summary: &str) {
         nodes.len() as u64,
         policy,
         FixedContextCosts::default(),
+        LocalEstimator::for_policy(policy),
         CompactionReason::Manual,
     )
     .unwrap()
@@ -1182,6 +1183,7 @@ fn a_retained_notice_is_not_copied_into_the_checkpoint() {
         1,
         policy,
         FixedContextCosts::default(),
+        LocalEstimator::for_policy(policy),
         CompactionReason::Manual,
     )
     .unwrap()

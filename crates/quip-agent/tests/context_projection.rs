@@ -290,6 +290,7 @@ fn call(ids: &[&str]) -> NodePayload {
             call_id: (*id).into(),
             name: "read".into(),
             arguments: json!({}),
+            item: None,
         })
         .collect();
     NodePayload::Message(message)
@@ -720,6 +721,7 @@ fn invalid_native_effect_content_and_empty_checkpoints_are_reported() {
         call_id: "call".into(),
         name: String::new(),
         arguments: Value::Null,
+        item: None,
     }];
     path.push(NodePayload::Message(invalid_call));
     path.push(result("call", "result"));

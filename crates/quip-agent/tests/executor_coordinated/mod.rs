@@ -105,6 +105,7 @@ async fn restoring_a_settled_wait_neither_restarts_the_tool_nor_invokes_the_mode
                 call_id: call_id.clone(),
                 name: "agent_wait".into(),
                 arguments: arguments.clone(),
+                item: None,
             }],
             tool_call_id: None,
             model: None,
@@ -265,7 +266,7 @@ fn known_errors(fixture: &Fixture) -> Vec<String> {
             assert_ne!(outcome.structured_content["outcome_unknown"], true);
             assert_ne!(outcome.structured_content["agent_wait_registered"], true);
             match &outcome.content[..] {
-                [ContentBlock::Text { text }] => text.clone(),
+                [ContentBlock::Text { text, .. }] => text.clone(),
                 other => panic!("unexpected tool result content {other:?}"),
             }
         })
@@ -748,6 +749,7 @@ fn assistant_calls(fixture: &Fixture, calls: &[(&str, &str, Value)]) {
                 call_id: (*call_id).into(),
                 name: (*name).into(),
                 arguments: arguments.clone(),
+                item: None,
             })
             .collect(),
         tool_call_id: None,

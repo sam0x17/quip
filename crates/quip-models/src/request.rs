@@ -1,5 +1,6 @@
 use crate::{
-    ErrorKind, ModelError, ProviderProfile, ProviderProtocol, Result, StreamLimits, ToolCall,
+    AssistantPart, ErrorKind, ModelError, ProviderProfile, ProviderProtocol, Result, StreamLimits,
+    ToolCall,
     catalog::{ReasoningLevel, Sampling},
     types::{valid_tool_call_id, valid_tool_name},
     vision,
@@ -32,16 +33,27 @@ pub enum RequestMessage {
     User {
         content: Vec<UserContent>,
     },
+    /// Each block in the order it was produced. A provider with separate
+    /// blocks keeps that order; Chat Completions flattens it (see
+    /// [`RequestMessage::chat_assistant`]).
     Assistant {
-        text: String,
-        thinking: Option<String>,
-        tool_calls: Vec<ToolCall>,
+        parts: Vec<AssistantPart>,
     },
     Tool {
         call_id: String,
         content: String,
         images: Vec<ImageSource>,
     },
+}
+
+/// An assistant message as Chat Completions sends it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatAssistant<'a> {
+    /// Every text part, concatenated.
+    pub text: Cow<'a, str>,
+    /// Every unsealed thinking part, joined by newlines; `None` when empty.
+    pub thinking: Option<Cow<'a, str>>,
+    pub tool_calls: Vec<&'a ToolCall>,
 }
 
 impl RequestMessage {
@@ -62,6 +74,79 @@ impl RequestMessage {
             call_id: call_id.into(),
             content: text.into(),
             images: Vec::new(),
+        }
+    }
+
+    /// An assistant message of unsealed thinking, then text, then tool calls.
+    pub fn assistant(
+        text: impl Into<String>,
+        thinking: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
+        let mut parts = Vec::with_capacity(tool_calls.len() + 2);
+        parts.extend(thinking.map(AssistantPart::thinking));
+        parts.push(AssistantPart::text(text));
+        parts.extend(tool_calls.into_iter().map(AssistantPart::tool_call));
+        Self::Assistant { parts }
+    }
+
+    /// The assistant message as Chat Completions sends it, or `None` for
+    /// another role. Its text parts are concatenated and its thinking parts
+    /// joined by newlines, as one `content` and one `reasoning_content`
+    /// field. A sealed thinking part belongs to the hosted provider that
+    /// issued it and is left out, so a local model never sees it.
+    pub fn chat_assistant(&self) -> Option<ChatAssistant<'_>> {
+        let Self::Assistant { parts } = self else {
+            return None;
+        };
+        let mut text = Pieces::default();
+        let mut thinking = Pieces::default();
+        let mut tool_calls = Vec::new();
+        for part in parts {
+            match part {
+                AssistantPart::Text { text: value, .. } => text.push(value, ""),
+                AssistantPart::Thinking { text: value, seal } if seal.is_none() => {
+                    thinking.push(value, "\n")
+                }
+                AssistantPart::Thinking { .. } => {}
+                AssistantPart::ToolCall { call, .. } => tool_calls.push(call),
+            }
+        }
+        let thinking = thinking.join();
+        Some(ChatAssistant {
+            text: text.join(),
+            thinking: (!thinking.is_empty()).then_some(thinking),
+            tool_calls,
+        })
+    }
+}
+
+/// Borrows a single piece and joins several only when needed.
+#[derive(Default)]
+struct Pieces<'a> {
+    first: Option<&'a str>,
+    joined: Option<String>,
+}
+
+impl<'a> Pieces<'a> {
+    fn push(&mut self, piece: &'a str, separator: &str) {
+        match (&mut self.joined, self.first) {
+            (Some(joined), _) => {
+                joined.push_str(separator);
+                joined.push_str(piece);
+            }
+            (None, Some(first)) => {
+                self.joined = Some([first, separator, piece].concat());
+            }
+            (None, None) => self.first = Some(piece),
+        }
+    }
+
+    fn join(self) -> Cow<'a, str> {
+        match (self.joined, self.first) {
+            (Some(joined), _) => Cow::Owned(joined),
+            (None, Some(first)) => Cow::Borrowed(first),
+            (None, None) => Cow::Borrowed(""),
         }
     }
 }
@@ -163,9 +248,9 @@ enum WireMessage<'a> {
         content: Vec<WireUserContent<'a>>,
     },
     Assistant {
-        content: Option<&'a str>,
+        content: Option<Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        reasoning_content: Option<&'a str>,
+        reasoning_content: Option<Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_calls: Option<Vec<WireToolCall<'a>>>,
     },
@@ -377,14 +462,14 @@ fn prepare_wire<'a>(
                 }
                 messages.push(WireMessage::User { content: parts });
             }
-            RequestMessage::Assistant {
-                text,
-                thinking,
-                tool_calls,
-            } => {
+            RequestMessage::Assistant { .. } => {
+                let ChatAssistant {
+                    text,
+                    thinking,
+                    tool_calls,
+                } = message.chat_assistant().expect("an assistant message");
                 budget.charge(text.len())?;
-                let thinking = thinking.as_deref().filter(|value| !value.is_empty());
-                if let Some(thinking) = thinking {
+                if let Some(thinking) = &thinking {
                     if !profile.qwen_reasoning {
                         return Err(invalid(
                             "the endpoint has no configured reasoning replay support",
@@ -685,7 +770,7 @@ fn prepare_image<'a>(
 }
 
 /// Validate a base64 image data URL and return its decoded bytes.
-fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
+pub(crate) fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
     let (header, encoded) = url
         .strip_prefix("data:")
         .and_then(|value| value.split_once(','))
@@ -710,7 +795,7 @@ fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
-fn validate_media_type(value: &str) -> Result<()> {
+pub(crate) fn validate_media_type(value: &str) -> Result<()> {
     if !matches!(
         value,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -754,7 +839,7 @@ fn validate_call_id(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<Vec<u8>> {
+pub(crate) fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<Vec<u8>> {
     struct Writer {
         bytes: Vec<u8>,
         maximum: usize,
@@ -829,17 +914,178 @@ mod tests {
     }
 
     fn assistant(calls: Vec<ToolCall>) -> RequestMessage {
-        RequestMessage::Assistant {
-            text: String::new(),
-            thinking: Some("inspect files".into()),
-            tool_calls: calls,
-        }
+        RequestMessage::assistant(String::new(), Some("inspect files".into()), calls)
     }
 
     fn image() -> ImageSource {
         ImageSource::Inline {
             media_type: "image/png".into(),
             bytes: vec![1, 2, 3],
+        }
+    }
+
+    fn sealed(text: &str, payload: &str) -> AssistantPart {
+        AssistantPart::Thinking {
+            text: text.into(),
+            seal: Some(Box::new(quip_types::ReasoningSeal {
+                family: quip_types::SealFamily::Anthropic,
+                model: "claude-opus-5-5".into(),
+                endpoint: "3f9c0a61d2b84e07".into(),
+                kind: quip_types::SealKind::Signature,
+                payload: payload.into(),
+                item_id: None,
+                summary: Vec::new(),
+            })),
+        }
+    }
+
+    fn with_history(history: Vec<RequestMessage>) -> CompletionRequest {
+        let mut request = request();
+        request.messages.extend(history);
+        request.tools.push(ToolDefinition {
+            name: "read".into(),
+            description: "Read a file.".into(),
+            parameters: json!({"type": "object"}),
+        });
+        request
+    }
+
+    fn wire(request: &CompletionRequest, profile: &ProviderProfile) -> Vec<u8> {
+        encode_request(request, profile, &StreamLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn chat_completions_send_ordered_parts_as_the_joined_fields_they_replace() {
+        // Blocks interleaved as a provider with separate blocks returns them.
+        let ordered = RequestMessage::Assistant {
+            parts: vec![
+                AssistantPart::thinking("first thought"),
+                AssistantPart::text("Let me "),
+                AssistantPart::tool_call(tool_call("call1")),
+                AssistantPart::thinking("second thought"),
+                AssistantPart::text("look."),
+                AssistantPart::tool_call(tool_call("call2")),
+            ],
+        };
+        let flat = ordered.chat_assistant().unwrap();
+        assert_eq!(flat.text, "Let me look.");
+        assert_eq!(
+            flat.thinking.as_deref(),
+            Some("first thought\nsecond thought")
+        );
+        assert_eq!(flat.tool_calls, [&tool_call("call1"), &tool_call("call2")]);
+        let joined = RequestMessage::assistant(
+            "Let me look.",
+            Some("first thought\nsecond thought".into()),
+            vec![tool_call("call1"), tool_call("call2")],
+        );
+        let replies = || {
+            vec![
+                RequestMessage::tool("call1", "one"),
+                RequestMessage::tool("call2", "two"),
+            ]
+        };
+        for profile in [
+            ProviderProfile::qwen_omlx("local-qwen4"),
+            ProviderProfile::qwen_llama_cpp("local-qwen4"),
+        ] {
+            let mut ordered_request = with_history(vec![ordered.clone()]);
+            ordered_request.messages.extend(replies());
+            let mut joined_request = with_history(vec![joined.clone()]);
+            joined_request.messages.extend(replies());
+            assert_eq!(
+                wire(&ordered_request, &profile),
+                wire(&joined_request, &profile)
+            );
+            assert_eq!(
+                encode_tokenize_request(&ordered_request, &profile, &StreamLimits::default())
+                    .unwrap(),
+                encode_tokenize_request(&joined_request, &profile, &StreamLimits::default())
+                    .unwrap()
+            );
+        }
+
+        // Each empty thinking part still adds its separator, as joining did.
+        let empty = RequestMessage::Assistant {
+            parts: vec![
+                AssistantPart::thinking(""),
+                AssistantPart::thinking(""),
+                AssistantPart::text("answer"),
+            ],
+        };
+        assert_eq!(
+            empty.chat_assistant().unwrap().thinking.as_deref(),
+            Some("\n")
+        );
+        let single = RequestMessage::assistant("answer", Some(String::new()), Vec::new());
+        assert_eq!(single.chat_assistant().unwrap().thinking, None);
+        assert!(matches!(
+            single.chat_assistant().unwrap().text,
+            Cow::Borrowed("answer")
+        ));
+        assert!(RequestMessage::user("question").chat_assistant().is_none());
+    }
+
+    /// Reasoning whose seal a newer build wrote, as this build loads it.
+    fn foreign(text: &str) -> AssistantPart {
+        let block: quip_types::ContentBlock = serde_json::from_value(json!({
+            "type": "thinking",
+            "text": text,
+            "seal": {"family": "gemini", "model": "gemini-9", "endpoint": "0123456789abcdef",
+                     "kind": "thought_signature", "payload": "FOREIGN-SEAL"},
+        }))
+        .unwrap();
+        let quip_types::ContentBlock::Thinking { text, seal } = block else {
+            panic!("thinking block expected");
+        };
+        AssistantPart::Thinking { text, seal }
+    }
+
+    #[test]
+    fn chat_completions_never_receive_a_sealed_thinking_part() {
+        let history = vec![RequestMessage::Assistant {
+            parts: vec![
+                sealed("signed reasoning", "SIG-NEVER-LOCAL"),
+                AssistantPart::thinking("local reasoning"),
+                sealed("", "REDACTED-NEVER-LOCAL"),
+                foreign("FOREIGN-REASONING"),
+                AssistantPart::text("answer"),
+            ],
+        }];
+        let request = with_history(history);
+        let body =
+            String::from_utf8(wire(&request, &ProviderProfile::qwen_omlx("local-qwen4"))).unwrap();
+        for hidden in [
+            "SIG-NEVER-LOCAL",
+            "REDACTED-NEVER-LOCAL",
+            "signed reasoning",
+            "FOREIGN-REASONING",
+            "FOREIGN-SEAL",
+        ] {
+            assert!(!body.contains(hidden), "{hidden}");
+        }
+        assert_eq!(
+            encoded(&request)["messages"][2]["reasoning_content"],
+            "local reasoning"
+        );
+
+        // A model without reasoning replay accepts history whose only
+        // reasoning is sealed, because none of it is sent. A seal this build
+        // cannot read is still a seal.
+        for seal in [
+            sealed("signed reasoning", "SIG-NEVER-LOCAL"),
+            foreign("FOREIGN-REASONING"),
+        ] {
+            let sealed_only = with_history(vec![RequestMessage::Assistant {
+                parts: vec![seal, AssistantPart::text("answer")],
+            }]);
+            let mut generic = ProviderProfile::generic("generic", 4096);
+            generic.supports_tools = true;
+            let value = encoded_with(&sealed_only, &generic);
+            assert_eq!(
+                value["messages"][2],
+                json!({"role": "assistant", "content": "answer"})
+            );
         }
     }
 
@@ -1009,11 +1255,11 @@ mod tests {
                 RequestMessage::User {
                     content: vec![UserContent::Image(screenshot())],
                 },
-                RequestMessage::Assistant {
-                    text: String::new(),
-                    thinking: None,
-                    tool_calls: vec![tool_call("call1"), tool_call("call2")],
-                },
+                RequestMessage::assistant(
+                    String::new(),
+                    None,
+                    vec![tool_call("call1"), tool_call("call2")],
+                ),
                 RequestMessage::Tool {
                     call_id: "call1".into(),
                     content: "Image result".into(),

@@ -204,7 +204,10 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         }),
         created_at: 1,
     };
-    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    let text = |text: &str| ContentBlock::Text {
+        text: text.into(),
+        item: None,
+    };
     let prompt = node(vec![text("Reply slowly.")], Role::User);
     app.update(Update::History {
         branch: branch.clone(),
@@ -253,6 +256,7 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         vec![
             ContentBlock::Thinking {
                 text: "Streaming slowly.".into(),
+                seal: None,
             },
             text("Slow reply done."),
         ],

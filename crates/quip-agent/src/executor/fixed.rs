@@ -12,6 +12,9 @@
 //! request. A failed count is not sent again for
 //! [`SYSTEM_COUNT_RETRY_AFTER`](crate::compaction::SYSTEM_COUNT_RETRY_AFTER);
 //! the requests meanwhile charge the estimate.
+//!
+//! Only a local engine counts here. A model a Claude or Codex endpoint serves
+//! keeps its own estimate, from its route's estimator (EP §5.5).
 
 use super::{browser::is_browser_tool, *};
 use crate::compaction::{ConfiguredPrompt, SYSTEM_COUNT_USER_MESSAGE, SystemKey};
@@ -33,16 +36,22 @@ impl FixedPrompt {
     /// the prompt, the tools, the provider's protocol and the request's
     /// reasoning level and output limit.
     pub(super) fn new(
-        provider: &OpenAiProvider,
+        provider: &ModelProvider,
         model: &str,
         system: &SystemState,
         options: &RequestOptions,
     ) -> Self {
         // As `bridge::prepare_request` renders the system message.
         let prompt = system.render_prompt();
+        let protocol = match provider {
+            ModelProvider::OpenAiChat(provider) => format!("{:?}", provider.profile().protocol),
+            // Never counted (see `count_fixed`); the key only has to differ
+            // from a local engine's.
+            ModelProvider::Anthropic(_) => "anthropic".into(),
+            ModelProvider::Responses(_) => "responses".into(),
+        };
         let settings = format!(
-            "{:?}\n{:?}\n{}",
-            provider.profile().protocol,
+            "{protocol}\n{:?}\n{}",
             options.reasoning,
             options.max_output_tokens.unwrap_or(0)
         );
@@ -76,13 +85,13 @@ impl FixedPrompt {
 
     /// Whether counting this prompt can be tried now: the provider counts
     /// tokens and no count of it failed recently.
-    fn countable(&self, cache: &SystemTokenCache, provider: &OpenAiProvider) -> bool {
+    fn countable(&self, cache: &SystemTokenCache, provider: &ModelProvider) -> bool {
         provider.supports_token_counting() && !cache.failed_recently(&self.key, Instant::now())
     }
 
     /// Count this prompt with `provider` and keep the count in `cache`, or
     /// remember that counting it failed.
-    async fn count(&self, cache: &SystemTokenCache, provider: &OpenAiProvider) -> Option<u64> {
+    async fn count(&self, cache: &SystemTokenCache, provider: &ModelProvider) -> Option<u64> {
         match provider.count_tokens(&self.request).await {
             Ok(count) => {
                 cache.insert(self.key.clone(), self.configured, count.input_tokens);
@@ -101,7 +110,7 @@ impl FixedPrompt {
 #[derive(Clone, Copy)]
 pub struct SystemCount<'a> {
     pub cache: &'a SystemTokenCache,
-    pub provider: &'a OpenAiProvider,
+    pub provider: &'a ModelProvider,
     /// The chat model of the request, which keys the count.
     pub model: &'a str,
     /// The request's options, so the count uses its reasoning level and
@@ -145,10 +154,11 @@ pub(super) enum FixedCount {
 impl Executor {
     /// The engine's count of `prompt`, from the cache or, when the provider
     /// counts tokens, from the engine. The caller holds the inference
-    /// permit, which counting shares with generation.
+    /// permit, which counting shares with generation. A hosted provider
+    /// never counts every request, so its estimate stays.
     pub(super) async fn count_fixed(
         &self,
-        provider: &OpenAiProvider,
+        provider: &ModelProvider,
         prompt: &FixedPrompt,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> FixedCount {
@@ -167,15 +177,18 @@ impl Executor {
         count.map_or(FixedCount::Unavailable, FixedCount::Counted)
     }
 
-    /// `reason`, from [`CompactionPolicy::ceiling_shortfall`], with what
-    /// else would let the chat run: turning off the browser when its tools
-    /// are part of the cost, and a tokenizer when the costs are estimates.
+    /// `reason`, from [`CompactionPolicy::ceiling_shortfall`] or
+    /// [`CompactionPolicy::choice_shortfall`], with what else would let the
+    /// chat run: turning off the browser when its tools are part of the
+    /// cost, and, for the executor's own `local` model, a tokenizer when
+    /// the costs are estimates. An external model's costs come from its
+    /// route's estimator, which a tokenizer endpoint does not change.
     pub(super) fn fixed_shortfall_reason(
         &self,
         mut reason: String,
         system: &SystemState,
         fixed: FixedContextCosts,
-        counted: bool,
+        (counted, local): (bool, bool),
     ) -> String {
         let browser = system
             .tools
@@ -184,9 +197,10 @@ impl Executor {
             .collect::<Vec<_>>();
         if !browser.is_empty() {
             let estimated = compaction::tool_schema_tokens(browser.iter().copied());
-            let tokens = if counted {
-                // The count covers every tool; the browser's part is its
-                // share of the estimate.
+            let tokens = if counted || !local {
+                // The count, or an external model's estimate, covers every
+                // tool; the browser's part is its share of the local
+                // estimate.
                 compaction::share(
                     estimated,
                     compaction::tool_schema_tokens(&system.tools),
@@ -200,7 +214,7 @@ impl Executor {
                  lightpanda false`; its tool schemas take about {tokens} of those tokens"
             ));
         }
-        if !counted {
+        if !counted && local {
             reason.push_str(
                 ". These costs are estimates: with a tokenizer endpoint for the model \
                  (`tokenizer_endpoint` under [execution]), Quip counts them exactly",

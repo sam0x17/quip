@@ -1,0 +1,1050 @@
+{
+ "codex_version": "0.175.0",
+ "about": "Codex 0.175.0 provider resolution as its source decides it (model-provider-info/src/lib.rs, model-provider/src/auth.rs, model-provider/src/provider.rs, config/src/config_toml.rs, config/src/loader/mod.rs, config/src/model_provider_requirements.rs), for Quip's resolver. $SENTINEL and $SENTINEL2 are replaced by fresh synthetic credentials and $JWT by a synthetic ChatGPT-shaped token; each config is $CODEX_HOME/config.toml, `files` adds other files by absolute path, `profile` is [providers.codex] profile, and `secret` is the bearer's expected value when it isn't $SENTINEL.",
+ "cases": [
+  {
+   "name": "openai without a credential needs the Codex login",
+   "config": "",
+   "env": {},
+   "expect": {
+    "code": "codex.needs_codex_login",
+    "provider": "openai"
+   }
+  },
+  {
+   "name": "openai with CODEX_API_KEY",
+   "config": "",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "codex_api_key",
+     "headers": [],
+     "query": [],
+     "billing": "metered",
+     "name": "OpenAI"
+    }
+   }
+  },
+  {
+   "name": "openai_base_url moves the OpenAI provider",
+   "config": "openai_base_url = \"https://proxy.example/v1/\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://proxy.example/v1",
+     "credential": "codex_api_key",
+     "headers": [],
+     "query": [],
+     "billing": "unknown",
+     "base_url_source": "openai_base_url in ~/.codex/config.toml"
+    }
+   }
+  },
+  {
+   "name": "an empty openai_base_url is Codex's default",
+   "config": "openai_base_url = \" \"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "codex_api_key",
+     "headers": [],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "OpenAI's organization and project headers come from the environment",
+   "config": "",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL",
+    "OPENAI_ORGANIZATION": "org-test",
+    "OPENAI_PROJECT": "proj-test"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "codex_api_key",
+     "headers": [
+      "openai-organization",
+      "openai-project"
+     ],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "an openai table may set model_catalog_url",
+   "config": "[model_providers.openai]\nmodel_catalog_url = \"https://chatgpt.com/backend-api/models\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "codex_api_key",
+     "headers": [],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "an openai table may not redefine the provider",
+   "config": "[model_providers.openai]\nbase_url = \"https://other.example/v1\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "env_key gives the bearer",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": "env_key",
+     "headers": [],
+     "query": [],
+     "billing": "unknown",
+     "name": "Gateway",
+     "base_url_source": "base_url of model_providers.gw in ~/.codex/config.toml"
+    }
+   }
+  },
+  {
+   "name": "a missing env_key is not configured, with its instructions",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nenv_key = \"GW_KEY\"\nenv_key_instructions = \"Ask the gateway team\\nfor a key.\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.missing_env_key",
+    "text": "The Codex provider gw reads its key from GW_KEY, which isn't set in this chat's environment. Ask the gateway team for a key."
+   }
+  },
+  {
+   "name": "a blank env_key value is missing",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "   "
+   },
+   "expect": {
+    "code": "codex.missing_env_key"
+   }
+  },
+  {
+   "name": "experimental_bearer_token gives the bearer",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/backend-api/codex\"\nexperimental_bearer_token = \"$SENTINEL\"\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/backend-api/codex",
+     "credential": "bearer_token",
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "env_key comes before the bearer token",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nenv_key = \"GW_KEY\"\nexperimental_bearer_token = \"$SENTINEL2\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "env_key",
+     "headers": [],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "an auth command gives the bearer, and CODEX_API_KEY doesn't",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.gw.auth]\ncommand = \"print-token\"\nargs = [\"--audience\", \"$SENTINEL2\"]\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": "auth_command",
+     "headers": [],
+     "query": [],
+     "billing": "unknown",
+     "name": "Gateway"
+    }
+   }
+  },
+  {
+   "name": "an auth command with env_key is refused by Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nenv_key = \"GW_KEY\"\n[model_providers.gw.auth]\ncommand = \"print-token\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "a loopback provider without auth is free",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"http://127.0.0.1:8000/v1\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "http://127.0.0.1:8000/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "free"
+    }
+   }
+  },
+  {
+   "name": "a remote provider without auth sends no credential",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nrequires_openai_auth = false\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "credential_env fills an OpenAI-auth provider",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nrequires_openai_auth = true\n",
+   "env": {
+    "MY_GW": "$SENTINEL",
+    "CODEX_API_KEY": "$SENTINEL2"
+   },
+   "credential_env": "MY_GW",
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": "credential_env",
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "CODEX_API_KEY fills an OpenAI-auth provider",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nrequires_openai_auth = true\n",
+   "env": {
+    "CODEX_API_KEY": "  $SENTINEL  "
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": "codex_api_key",
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "an OpenAI-auth provider without a credential needs the Codex login",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nrequires_openai_auth = true\n",
+   "env": {},
+   "expect": {
+    "code": "codex.needs_codex_login",
+    "text": "The Codex provider gw uses your Codex login, which Quip can't use. Set CODEX_API_KEY to an OpenAI API key, or configure a provider with env_key. Run `quip provider check codex` for details."
+   }
+  },
+  {
+   "name": "an unset credential_env is named",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nrequires_openai_auth = true\n",
+   "env": {},
+   "credential_env": "MY_GW",
+   "expect": {
+    "code": "codex.missing_env_key",
+    "text": "The Codex provider gw reads its key from MY_GW, which isn't set in this chat's environment. [providers.codex] credential_env names it."
+   }
+  },
+  {
+   "name": "http_headers are sent and the bearer wins over an authorization header",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nexperimental_bearer_token = \"$SENTINEL\"\nhttp_headers = { \"X-Tenant\" = \"tenant-1\", \"Authorization\" = \"Bearer $SENTINEL2\", \"bad header\" = \"x\" }\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "bearer_token",
+     "headers": [
+      "x-tenant"
+     ],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "an authorization header is the credential when there is no bearer",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nhttp_headers = { \"Authorization\" = \"Bearer $SENTINEL\" }\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": null,
+     "headers": [
+      "authorization"
+     ],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "env_http_headers come from the environment when set",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nenv_http_headers = { \"X-Gateway-Key\" = \"GW_HEADER\", \"X-Unset\" = \"GW_UNSET\" }\n",
+   "env": {
+    "GW_HEADER": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": null,
+     "headers": [
+      "x-gateway-key"
+     ],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "query_params are appended",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nquery_params = { \"api-version\" = \"2025-04-01\", key = \"$SENTINEL\" }\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": null,
+     "headers": [],
+     "query": [
+      "api-version",
+      "key"
+     ],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "wire_api responses is the default",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nwire_api = \"responses\"\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "wire_api chat is unsupported",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nwire_api = \"chat\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.wire_api",
+    "text": "The Codex provider gw uses wire_api = chat, which Quip doesn't support."
+   }
+  },
+  {
+   "name": "ollama is local and free",
+   "config": "model_provider = \"ollama\"\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "http://localhost:11434/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "free",
+     "name": "gpt-oss"
+    }
+   }
+  },
+  {
+   "name": "CODEX_OSS_PORT moves lmstudio",
+   "config": "model_provider = \"lmstudio\"\n",
+   "env": {
+    "CODEX_OSS_PORT": "9999"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "http://localhost:9999/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "free",
+     "base_url_source": "CODEX_OSS_PORT from the environment"
+    }
+   }
+  },
+  {
+   "name": "CODEX_OSS_BASE_URL moves ollama",
+   "config": "model_provider = \"ollama\"\n",
+   "env": {
+    "CODEX_OSS_BASE_URL": "http://127.0.0.1:7777/v1"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "http://127.0.0.1:7777/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "free"
+    }
+   }
+  },
+  {
+   "name": "ollama can't be redefined",
+   "config": "model_provider = \"ollama\"\n[model_providers.ollama]\nname = \"Mine\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "Amazon Bedrock is unsupported",
+   "config": "model_provider = \"amazon-bedrock\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.cloud_provider",
+    "text": "The Codex provider amazon-bedrock uses Amazon Bedrock, which Quip doesn't support yet."
+   }
+  },
+  {
+   "name": "Google Cloud is unsupported",
+   "config": "model_provider = \"gcp\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.cloud_provider"
+   }
+  },
+  {
+   "name": "gateway OAuth is unsupported",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.gw.gateway_oauth]\nauthorization_url = \"https://gw.example/oauth\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.cloud_provider"
+   }
+  },
+  {
+   "name": "aws on a custom provider is refused by Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\n[model_providers.gw.aws]\nprofile = \"x\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "a custom provider needs a name",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nbase_url = \"https://gw.example/v1\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider gw: its name is empty. Quip can't use it either."
+   }
+  },
+  {
+   "name": "an undefined provider is not found",
+   "config": "model_provider = \"nowhere\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_not_found",
+    "provider": "nowhere"
+   }
+  },
+  {
+   "name": "a base URL that is not http is invalid",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"ftp://gw.example/v1\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.base_url_invalid",
+    "text": "The base URL of the Codex provider gw (base_url of model_providers.gw in ~/.codex/config.toml) is not an http or https URL, so Quip can't use it."
+   }
+  },
+  {
+   "name": "stream_idle_timeout_ms is read",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nstream_idle_timeout_ms = 600000\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "unknown",
+     "stream_idle_timeout_ms": 600000
+    }
+   }
+  },
+  {
+   "name": "chatgpt.com is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://chatgpt.com/backend-api/codex\"\nexperimental_bearer_token = \"$SENTINEL\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_backend",
+    "text": "The Codex provider gw points at the ChatGPT backend (chatgpt.com), which only Codex may use. Point a provider at the OpenAI API or a gateway that holds its own API credentials."
+   }
+  },
+  {
+   "name": "a chatgpt.com subdomain is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://ab.chatgpt.com/backend-api/codex\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_backend"
+   }
+  },
+  {
+   "name": "chat.openai.com is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://chat.openai.com/backend-api/codex\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_backend"
+   }
+  },
+  {
+   "name": "chatgpt-staging.com is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://chatgpt-staging.com/backend-api/codex\"\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.chatgpt_backend",
+    "text": "The Codex provider gw points at the ChatGPT backend (chatgpt-staging.com), which only Codex may use. Point a provider at the OpenAI API or a gateway that holds its own API credentials."
+   }
+  },
+  {
+   "name": "a chatgpt-staging.com subdomain is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://api.chatgpt-staging.com/backend-api/codex\"\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.chatgpt_backend"
+   }
+  },
+  {
+   "name": "an upper-case, trailing-dot host is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://ChatGPT.COM./backend-api/codex\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_backend"
+   }
+  },
+  {
+   "name": "a full-width IDNA host is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://ｃｈａｔｇｐｔ.com/backend-api/codex\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_backend"
+   }
+  },
+  {
+   "name": "the chatgpt_base_url host is refused",
+   "config": "chatgpt_base_url = \"https://backend.corp.example/backend-api/\"\nmodel_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://Backend.Corp.Example./codex\"\nexperimental_bearer_token = \"$SENTINEL\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_backend",
+    "text": "The Codex provider gw points at the ChatGPT backend (backend.corp.example), which only Codex may use. Point a provider at the OpenAI API or a gateway that holds its own API credentials."
+   }
+  },
+  {
+   "name": "a gateway on another host with a backend-api path is direct",
+   "config": "chatgpt_base_url = \"https://chatgpt.com/backend-api/\"\nmodel_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"http://127.0.0.1:2455/backend-api/codex\"\nexperimental_bearer_token = \"$SENTINEL\"\nrequires_openai_auth = true\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "http://127.0.0.1:2455/backend-api/codex",
+     "credential": "bearer_token",
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "an internationalized gateway host resolves in ASCII",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://bücher.example/v1\"\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://xn--bcher-kva.example/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "a ChatGPT token as the bearer is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nexperimental_bearer_token = \"$JWT\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_token",
+    "text": "The credential from experimental_bearer_token of model_providers.gw in ~/.codex/config.toml is a ChatGPT login token, which only Codex may use. Use an OpenAI API key instead."
+   }
+  },
+  {
+   "name": "a ChatGPT token in CODEX_API_KEY is refused",
+   "config": "",
+   "env": {
+    "CODEX_API_KEY": "$JWT"
+   },
+   "expect": {
+    "code": "codex.chatgpt_token"
+   }
+  },
+  {
+   "name": "a ChatGPT token in a header is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nhttp_headers = { \"X-Forward\" = \"Bearer $JWT\" }\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_token"
+   }
+  },
+  {
+   "name": "a ChatGPT token in a query parameter is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nquery_params = { token = \"$JWT\" }\n",
+   "env": {},
+   "expect": {
+    "code": "codex.chatgpt_token"
+   }
+  },
+  {
+   "name": "plain HTTP to a remote host warns",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"http://gw.example/v1\"\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "http://gw.example/v1",
+     "credential": "env_key",
+     "headers": [],
+     "query": [],
+     "billing": "unknown",
+     "notices": [
+      "codex.plain_http"
+     ]
+    }
+   }
+  },
+  {
+   "name": "a wrong-typed base_url stops Codex, so nothing is sent",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = [\"https://gw.example/v1\"]\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL",
+    "CODEX_API_KEY": "$SENTINEL2"
+   },
+   "expect": {
+    "code": "codex.config_error",
+    "text": "Quip can't use Codex's configuration: ~/.codex/config.toml line 4, column 12: `model_providers.<id>.base_url` has the wrong type. Codex refuses to start with a file it can't parse or a key of the wrong type, so Quip uses nothing from it until that is fixed."
+   }
+  },
+  {
+   "name": "a wrong-typed env_key stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nenv_key = 7\nrequires_openai_auth = true\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed wire_api stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nwire_api = 5\n",
+   "env": {},
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed key Quip doesn't otherwise read stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nsupports_websockets = \"yes\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed key in a table that isn't selected stops Codex",
+   "config": "[model_providers.other]\nname = \"Other\"\nrequest_max_retries = -1\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed model_provider stops Codex",
+   "config": "model_provider = 5\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed openai_base_url stops Codex",
+   "config": "openai_base_url = 5\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in the user config stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error",
+    "text": "Quip can't use Codex's configuration: ~/.codex/config.toml line 2, column 20: invalid TOML. Codex refuses to start with a file it can't parse or a key of the wrong type, so Quip uses nothing from it until that is fixed."
+   }
+  },
+  {
+   "name": "a syntax error in the selected profile stops Codex instead of falling back to the user config",
+   "config": "model_provider = \"personal\"\n[model_providers.personal]\nname = \"Personal\"\nbase_url = \"https://personal.example/v1\"\nenv_key = \"PERSONAL_KEY\"\n",
+   "files": {
+    "/home/u/.codex/work.config.toml": "model_provider = \"corp\n"
+   },
+   "profile": "work",
+   "env": {
+    "PERSONAL_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in the system config stops Codex",
+   "config": "",
+   "files": {
+    "/etc/codex/config.toml": "[model_providers\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in the managed config stops Codex",
+   "config": "",
+   "files": {
+    "/etc/codex/managed_config.toml": "model_provider = = \"x\"\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in requirements.toml stops Codex",
+   "config": "",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider =\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a reserved id next to the selected provider stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.ollama]\nname = \"x\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider ollama: ollama and lmstudio are built in and can't be redefined. Quip can't use it either."
+   }
+  },
+  {
+   "name": "a table without a name that isn't selected stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.other]\nbase_url = \"https://other.example/v1\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider other: its name is empty. Quip can't use it either."
+   }
+  },
+  {
+   "name": "wire_api chat on a table that isn't selected stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.other]\nname = \"Other\"\nwire_api = \"chat\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider other: its wire_api isn't responses. Quip can't use it either."
+   }
+  },
+  {
+   "name": "an Amazon Bedrock table that sets env_key stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.amazon-bedrock]\nenv_key = \"AWS_KEY\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "an Amazon Bedrock table may change its region",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.amazon-bedrock.aws]\nregion = \"us-west-2\"\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "an openai table may keep the defaults Codex compares it against",
+   "config": "[model_providers.openai]\nname = \"\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\nmodel_catalog_url = \"https://chatgpt.com/backend-api/models\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "codex_api_key",
+     "headers": [],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "an openai table that names itself redefines the provider",
+   "config": "[model_providers.openai]\nname = \"OpenAI\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider openai: a [model_providers.openai] table may change only model_catalog_url. Quip can't use it either."
+   }
+  },
+  {
+   "name": "an empty bearer token is the credential, as Codex sends it",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nrequires_openai_auth = true\nexperimental_bearer_token = \"\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": "bearer_token",
+     "secret": "",
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "a required provider table replaces the user's table of that id",
+   "config": "[model_providers.corp]\nname = \"Corp\"\nbase_url = \"https://user-defined.example/v1\"\nenv_key = \"CORP_KEY\"\nhttp_headers = { \"X-User\" = \"u\" }\n",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider = \"corp\"\n[model_providers.corp]\nname = \"Corp\"\nbase_url = \"https://required.corp.example/v1\"\nenv_key = \"CORP_KEY\"\n"
+   },
+   "env": {
+    "CORP_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "provider": "corp",
+    "ready": {
+     "base_url": "https://required.corp.example/v1",
+     "credential": "env_key",
+     "headers": [],
+     "query": [],
+     "billing": "unknown",
+     "name": "Corp",
+     "base_url_source": "base_url of model_providers.corp in /etc/codex/requirements.toml"
+    }
+   }
+  },
+  {
+   "name": "a required provider table needs no user table",
+   "config": "",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider = \"corp\"\n[model_providers.corp]\nname = \"Corp\"\nbase_url = \"https://required.corp.example/v1\"\nexperimental_bearer_token = \"$SENTINEL\"\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL2"
+   },
+   "expect": {
+    "provider": "corp",
+    "ready": {
+     "base_url": "https://required.corp.example/v1",
+     "credential": "bearer_token",
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "a required provider table is validated as Codex validates it",
+   "config": "",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider = \"corp\"\n[model_providers.corp]\nbase_url = \"https://required.corp.example/v1\"\n"
+   },
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "a wrong-typed key in a required provider table stops Codex",
+   "config": "",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider = \"corp\"\n[model_providers.corp]\nname = \"Corp\"\nbase_url = 1\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a FedRAMP key in CODEX_API_KEY goes to the FedRAMP API with its header",
+   "config": "",
+   "env": {
+    "CODEX_API_KEY": "sk-proj-fedramp-$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gov.api.openai.com/v1",
+     "credential": "codex_api_key",
+     "secret": "sk-proj-fedramp-$SENTINEL",
+     "headers": [
+      "x-openai-fedramp"
+     ],
+     "query": [],
+     "billing": "metered",
+     "base_url_source": "Codex's FedRAMP endpoint for a FedRAMP key"
+    }
+   }
+  },
+  {
+   "name": "a FedRAMP service account key moves an OpenAI-named provider without a base URL",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"OpenAI\"\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "sk-svcacct-fedramp-$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gov.api.openai.com/v1",
+     "credential": "env_key",
+     "secret": "sk-svcacct-fedramp-$SENTINEL",
+     "headers": [
+      "x-openai-fedramp"
+     ],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "openai_base_url keeps a FedRAMP key on its proxy, with the header",
+   "config": "openai_base_url = \"https://proxy.example/v1\"\n",
+   "env": {
+    "CODEX_API_KEY": "sk-proj-fedramp-$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://proxy.example/v1",
+     "credential": "codex_api_key",
+     "secret": "sk-proj-fedramp-$SENTINEL",
+     "headers": [
+      "x-openai-fedramp"
+     ],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "a FedRAMP key on a provider not named OpenAI stays on the OpenAI API, with the header",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nexperimental_bearer_token = \"sk-proj-fedramp-$SENTINEL\"\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "bearer_token",
+     "secret": "sk-proj-fedramp-$SENTINEL",
+     "headers": [
+      "x-openai-fedramp"
+     ],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "a FedRAMP key keeps an OpenAI-named provider's own base URL, and its header wins",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"OpenAI\"\nbase_url = \"https://gw.example/v1\"\nenv_key = \"GW_KEY\"\nhttp_headers = { \"X-OpenAI-Fedramp\" = \"false\" }\n",
+   "env": {
+    "GW_KEY": "sk-proj-fedramp-$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": "env_key",
+     "secret": "sk-proj-fedramp-$SENTINEL",
+     "headers": [
+      "x-openai-fedramp"
+     ],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  }
+ ]
+}

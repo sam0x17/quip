@@ -22,7 +22,7 @@ fn model(provider: &str, id: &str, levels: &[ReasoningLevel]) -> ChatModel {
     }
 }
 
-fn catalog() -> Vec<ChatModel> {
+pub(super) fn catalog() -> Vec<ChatModel> {
     vec![
         model("oMLX", "qwen4-abliterated", &QWEN),
         model("oMLX", "qwen4-standard", &QWEN),
@@ -30,7 +30,10 @@ fn catalog() -> Vec<ChatModel> {
     ]
 }
 
-fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
+pub(super) fn chat_models(
+    session_id: SessionId,
+    preferences: ChatModelPreferences,
+) -> ChatModelState {
     ChatModelState {
         session_id,
         display: DisplayProfile {
@@ -52,12 +55,13 @@ fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> Chat
         default_thinking: Some(ReasoningLevel::High),
         thinking_default: Some("high".into()),
         switch_thinking: Default::default(),
+        providers: Vec::new(),
     }
 }
 
 /// Answers the catalog request, which comes on its own connection before
 /// any chat is selected.
-fn serve_catalog(listener: &UnixListener) {
+pub(super) fn serve_catalog(listener: &UnixListener) {
     let mut stream = accept(listener);
     let request = read(&mut stream);
     assert!(matches!(request.action, ClientAction::ListChatModels));
@@ -108,7 +112,7 @@ fn expect_change(fixture: &Fixture, stream: &mut BufReader<UnixStream>, expected
 }
 
 /// Starts the turn and completes it with `done`.
-fn complete_turn(fixture: &Fixture, mut stream: BufReader<UnixStream>) {
+pub(super) fn complete_turn(fixture: &Fixture, mut stream: BufReader<UnixStream>) {
     fixture.branch(&mut stream);
     let (mut stream, run, request) = fixture.turn(stream, Message::text(Role::User, "test input"));
     let ClientAction::StartTurn(command) = &request.action else {

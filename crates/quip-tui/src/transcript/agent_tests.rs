@@ -132,6 +132,7 @@ fn call(call_id: &str, name: &str, arguments: Value) -> ContentBlock {
         call_id: call_id.into(),
         name: name.into(),
         arguments,
+        item: None,
     }
 }
 
@@ -337,6 +338,7 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
         .assistant(vec![
             ContentBlock::Thinking {
                 text: "And a tester.".into(),
+                seal: None,
             },
             spawn("s2", "Tester", TEST),
         ])
@@ -932,7 +934,8 @@ fn large_receipts_are_cut_and_keep_checks_and_unresolved_items() {
         );
     assert!(chat.nodes.iter().all(|node| match &node.payload {
         NodePayload::Message(message) => message.content.iter().all(|block| match block {
-            ContentBlock::Text { text } => text.len() <= quip_types::MAX_TEXT_BLOB_PREVIEW_BYTES,
+            ContentBlock::Text { text, .. } =>
+                text.len() <= quip_types::MAX_TEXT_BLOB_PREVIEW_BYTES,
             _ => true,
         }),
         _ => true,
@@ -1068,6 +1071,8 @@ fn agent_boxes_fall_back_to_the_stored_result() {
             family.tester
         ),
         kind: quip_types::TextBlobKind::Text,
+        seal: None,
+        item: None,
     }];
     message.tool_call_id = Some("r1".into());
     chat.push(NodePayload::Message(message));
@@ -1144,7 +1149,10 @@ fn failed_agent_calls_are_error_boxes() {
 fn hidden_thinking_before_an_agent_row_keeps_its_label() {
     let family = Family::new();
     let mut chat = Chat::default();
-    let thinking = |text: &str| ContentBlock::Thinking { text: text.into() };
+    let thinking = |text: &str| ContentBlock::Thinking {
+        text: text.into(),
+        seal: None,
+    };
     chat.user("Wait, then check.")
         .assistant(vec![
             thinking("The tester needs time."),

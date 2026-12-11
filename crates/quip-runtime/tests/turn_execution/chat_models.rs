@@ -287,11 +287,34 @@ async fn the_catalog_lists_every_model_with_its_limits_and_the_default() {
         // An eighth of the window, below the 32,768 the endpoint allows.
         output_tokens: 25_000,
         images: true,
+        ..ChatModel::default()
     };
     assert_eq!(listed.models, [model("primary"), model("alternate")]);
-    // A chat's own state carries the same models, and the catalog needs no chat.
+    // A chat's own state carries the same models, and the catalog needs no
+    // chat. There each local row also carries the chat's choices as its own
+    // context (EP §6.4), with automatic sizing, the ceiling, as default.
     let session = fixture.session(&mut client).await;
-    assert_eq!(state(&mut client, session.id).await.models, listed.models);
+    let chat = state(&mut client, session.id).await;
+    let own = ModelContext {
+        choices: chat.context_choices.clone(),
+        default: chat.context_limit,
+        reason: chat.context_reason.clone(),
+    };
+    assert_eq!(own.choices.last(), Some(&200_000));
+    assert!(
+        chat.models
+            .iter()
+            .all(|model| model.context == Some(own.clone()))
+    );
+    let rows: Vec<ChatModel> = chat
+        .models
+        .into_iter()
+        .map(|model| ChatModel {
+            context: None,
+            ..model
+        })
+        .collect();
+    assert_eq!(rows, listed.models);
     daemon.stop().await;
 
     // A daemon without an inference backend routes no models.

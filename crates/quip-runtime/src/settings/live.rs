@@ -4,7 +4,8 @@
 //! prompt, the skill settings, `[context]` and `[thinking]` again whenever a
 //! run is prepared, through
 //! [`LiveSettings::current`], including a child run, which can therefore see
-//! a newer save than its parent. A Claude Code or Codex import reads the
+//! a newer save than its parent, and `[providers]` at every model request
+//! and model listing of a chat. A Claude Code or Codex import reads the
 //! custom prompt again when it is inspected and when it is committed, since
 //! the prompt counts against the new chat's room. A read costs what
 //! [`SettingsStore::load_cached`] costs: a few metadata calls while the file
@@ -66,6 +67,8 @@ pub struct HotSettings {
     /// Whether images reach the model. Runs read it before each model
     /// request, not only when they start.
     pub images: ImagePreferences,
+    /// The external providers. A chat reads them at every model request.
+    pub providers: super::ProvidersSettings,
 }
 
 pub struct LiveSettings {
@@ -104,6 +107,7 @@ impl LiveSettings {
             context: effective.context,
             thinking: effective.thinking,
             images: effective.images,
+            providers: effective.providers,
         };
         Self {
             store,
@@ -179,7 +183,8 @@ impl LiveState {
                 || settings.skills != self.current.skills
                 || settings.context != self.current.context
                 || settings.thinking != self.current.thinking
-                || settings.images != self.current.images;
+                || settings.images != self.current.images
+                || settings.providers != self.current.providers;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
@@ -188,6 +193,7 @@ impl LiveState {
                 context: settings.context,
                 thinking: settings.thinking.clone(),
                 images: settings.images,
+                providers: settings.providers.clone(),
             });
             self.seen = Some(snapshot.stamp.clone());
         }

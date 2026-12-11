@@ -350,7 +350,7 @@ async fn context_pages_stop_at_the_byte_limit_and_continue_from_the_next_offset(
         .iter()
         .chain(&rest.messages)
         .map(|message| match message.message.content.as_slice() {
-            [ContentBlock::Text { text }] => text.clone(),
+            [ContentBlock::Text { text, .. }] => text.clone(),
             other => panic!("expected one text block, got {other:?}"),
         })
         .collect();

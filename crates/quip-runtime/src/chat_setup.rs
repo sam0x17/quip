@@ -172,11 +172,28 @@ fn thinking_change(
     state: &ChatModelState,
     switching: bool,
 ) -> Option<ChatModelChange> {
+    // An external model takes efforts instead of levels (EP §6.3).
+    if let Some(external) = model.and_then(|model| model.external.as_ref()) {
+        return level
+            .clamp_by(&external.efforts, |effort| effort_level(&effort.id))
+            .filter(|effort| state.preferences.effort.as_deref() != Some(effort.id.as_str()))
+            .map(|effort| ChatModelChange::Effort(Some(effort.id.clone())));
+    }
     let offered = model.map_or(&[][..], |model| &model.thinking_levels[..]);
     level
         .clamp(offered)
         .filter(|level| switching || state.preferences.thinking != Some(*level))
         .map(ChatModelChange::Thinking)
+}
+
+/// The thinking level an effort stands for: its own spelling, and Codex's
+/// `none` for `off`. Efforts with no level's spelling are never chosen by a
+/// flag.
+fn effort_level(effort: &str) -> Option<ThinkingLevel> {
+    match effort {
+        "none" => Some(ThinkingLevel::Off),
+        effort => ThinkingLevel::parse(effort),
+    }
 }
 
 /// A setup resolved once for the process.
@@ -194,16 +211,21 @@ pub async fn prepare(
     setup: &ChatSetup,
 ) -> Result<(PreparedSetup, Vec<Diagnostic>)> {
     let catalog = if setup.needs_catalog() {
-        let ServerResult::ChatModelCatalog(catalog) =
-            client.request(ClientAction::ListChatModels).await?
-        else {
-            return Err(unexpected("catalog"));
-        };
-        catalog.models
+        catalog(client).await?
     } else {
         Vec::new()
     };
     Ok(resolve(setup, &catalog))
+}
+
+/// The daemon-wide catalog `--model` resolves against.
+pub async fn catalog(client: &mut Client) -> Result<Vec<ChatModel>> {
+    let ServerResult::ChatModelCatalog(catalog) =
+        client.request(ClientAction::ListChatModels).await?
+    else {
+        return Err(unexpected("catalog"));
+    };
+    Ok(catalog.models)
 }
 
 /// [`prepare`] against a catalog the caller already has, such as the one
@@ -360,7 +382,77 @@ mod tests {
             default_thinking: Some(ReasoningLevel::High),
             thinking_default: Some("high".into()),
             switch_thinking: Default::default(),
+            providers: Vec::new(),
         }
+    }
+
+    fn external(id: &str, efforts: &[&str]) -> ChatModel {
+        ChatModel {
+            external: Some(quip_types::ExternalModelInfo {
+                provider_id: quip_types::ExternalProviderId::Claude,
+                wire_model: id.into(),
+                api_window: 1_000_000,
+                efforts: efforts
+                    .iter()
+                    .map(|effort| quip_types::EffortOption {
+                        id: (*effort).into(),
+                        label: (*effort).into(),
+                        description: String::new(),
+                    })
+                    .collect(),
+                default_effort: None,
+                image_tier: None,
+                billing: quip_types::Billing::Unknown,
+                endpoint_label: String::new(),
+                via: None,
+                untested: false,
+            }),
+            ..model("Claude", id, &[])
+        }
+    }
+
+    #[test]
+    fn thinking_flags_reach_external_efforts_through_one_clamp() {
+        let claude = external("claude/opus", &["low", "medium", "high", "xhigh", "max"]);
+        let codex = external(
+            "codex/gpt",
+            &["none", "low", "medium", "high", "xhigh", "fast"],
+        );
+        let mut chat = state(ChatModelPreferences::default());
+        chat.models.extend([claude.clone(), codex.clone()]);
+        let change = |level: &str, model: &ChatModel, effort: Option<&str>| {
+            let mut chat = chat.clone();
+            chat.preferences.effort = effort.map(Into::into);
+            thinking_change(
+                ThinkingLevel::parse(level).unwrap(),
+                Some(model),
+                &chat,
+                false,
+            )
+        };
+        let effort = |id: &str| Some(ChatModelChange::Effort(Some(id.into())));
+        // The level clamps: itself, else the first above, else the nearest below.
+        assert_eq!(change("off", &claude, None), effort("low"));
+        assert_eq!(change("medium", &claude, None), effort("medium"));
+        assert_eq!(change("max", &codex, None), effort("xhigh"));
+        assert_eq!(change("off", &codex, None), effort("none"));
+        assert_eq!(change("minimal", &codex, None), effort("low"));
+        // A level the chat already has needs no change.
+        assert_eq!(change("high", &claude, Some("high")), None);
+        // A model with no efforts takes none.
+        assert_eq!(change("high", &external("claude/x", &[]), None), None);
+        // Switching from a local model sends the model and its effort together.
+        let choice = ModelChoice {
+            model: Some("claude/opus".into()),
+            thinking: Some(ThinkingLevel::Off),
+        };
+        assert_eq!(
+            choice.change(&chat),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("claude/opus".into()),
+                ChatModelChange::Effort(Some("low".into())),
+            ]))
+        );
     }
 
     fn request(

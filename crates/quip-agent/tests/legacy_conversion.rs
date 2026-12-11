@@ -408,13 +408,13 @@ fn normalize_native(message: &Message, blobs: &BlobStore) -> Value {
         Role::System => panic!("system messages are projected separately"),
     };
     let blocks: Vec<_> = message.content.iter().map(|block| match block {
-        ContentBlock::Text { text } => json!({"type":"text","text":text}),
-        ContentBlock::Thinking { text } => json!({"type":"thinking","text":text}),
+        ContentBlock::Text { text, .. } => json!({"type":"text","text":text}),
+        ContentBlock::Thinking { text, .. } => json!({"type":"thinking","text":text}),
         ContentBlock::TextBlob { source, kind, .. } => json!({
             "type":match kind { TextBlobKind::Text => "text", TextBlobKind::Thinking => "thinking" },
             "text":String::from_utf8(read_blob(blobs, source)).unwrap(),
         }),
-        ContentBlock::ToolCall { call_id, name, arguments } => json!({"type":"toolCall","id":call_id,"name":name,"arguments":arguments}),
+        ContentBlock::ToolCall { call_id, name, arguments, .. } => json!({"type":"toolCall","id":call_id,"name":name,"arguments":arguments}),
         ContentBlock::Image { source } => json!({"type":"image","mimeType":source.media_type,"data":STANDARD.encode(read_blob(blobs,source))}),
         _ => panic!("unexpected native content"),
     }).collect();

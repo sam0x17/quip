@@ -173,7 +173,8 @@ fn assert_refused(tool: &ToolInvocation, next: &Value) {
     assert_eq!(
         outcome.content,
         [ContentBlock::Text {
-            text: QUIP_PATHS_REFUSAL.into()
+            text: QUIP_PATHS_REFUSAL.into(),
+            item: None,
         }]
     );
     assert_eq!(outcome.structured_content, json!({"not_started": true}));

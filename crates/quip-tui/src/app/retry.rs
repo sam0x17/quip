@@ -439,6 +439,7 @@ mod tests {
                     message: message.into(),
                     cause: Some(TransientCause::ServerError),
                     retry_attempt: scheduled,
+                    ..Default::default()
                 }),
             },
         )
