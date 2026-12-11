@@ -415,7 +415,7 @@ impl Entry {
     /// shell card or unmatched result.
     fn levels(&self, display: &Display<'_>) -> Vec<bool> {
         match &self.kind {
-            EntryKind::Assistant | EntryKind::Diagnostic => {
+            EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. } => {
                 let thinking = (0..self.thinking_runs())
                     .map(|run| display.expanded(&Item::Thinking { node: self.id, run }));
                 let skills = self
@@ -443,16 +443,25 @@ impl Entry {
 
     /// Whether the entry draws any row besides its tool calls.
     fn draws_text(&self, absorb: bool) -> bool {
+        let text = || {
+            self.sections.iter().any(|section| match section.kind {
+                Kind::Tool(_) => false,
+                Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
+                Kind::Skill => true,
+                Kind::Markdown | Kind::Plain => {
+                    !(section.title.is_empty() && section.body.trim().is_empty())
+                }
+            })
+        };
         match self.kind {
-            EntryKind::Assistant | EntryKind::Diagnostic => {
-                self.sections.iter().any(|section| match section.kind {
-                    Kind::Tool(_) => false,
-                    Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
-                    Kind::Skill => true,
-                    Kind::Markdown | Kind::Plain => {
-                        !(section.title.is_empty() && section.body.trim().is_empty())
-                    }
-                })
+            EntryKind::Assistant | EntryKind::Diagnostic => text(),
+            // A failed reply without tool calls ends with its error line.
+            EntryKind::Failed { .. } => {
+                text()
+                    || !self
+                        .sections
+                        .iter()
+                        .any(|section| matches!(section.kind, Kind::Tool(_)))
             }
             EntryKind::Tool { .. } | EntryKind::Shell(_) => true,
             _ => !self.sections.is_empty(),
@@ -808,7 +817,10 @@ impl Transcript {
                 grouping.push(Piece::Label(label));
             }
             if !consumed.contains(&entry_index) {
-                if matches!(entry.kind, EntryKind::Assistant | EntryKind::Diagnostic) {
+                if matches!(
+                    entry.kind,
+                    EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. }
+                ) {
                     let live = split
                         .filter(|(split, _)| *split == entry_index)
                         .map(|(_, section)| section);
@@ -873,9 +885,11 @@ impl Transcript {
             let Kind::Tool(preview) = &section.kind else {
                 continue;
             };
+            // Each call of a failed reply takes the failure as its result.
             let result = results
                 .get(&(entry_index, section_index))
-                .map(|&index| &self.entries[index]);
+                .map(|&index| &self.entries[index])
+                .or_else(|| entry.failure());
             let summary = preview.id.as_ref().and_then(|id| self.summaries.get(id));
             let view = CallView {
                 name: &section.title,
@@ -1096,7 +1110,8 @@ impl Transcript {
         let result = call
             .result
             .and_then(|id| index.get(&id))
-            .map(|&entry| &self.entries[entry]);
+            .map(|&entry| &self.entries[entry])
+            .or_else(|| entry.failure());
         Some(CallView {
             name: &section.title,
             preview,

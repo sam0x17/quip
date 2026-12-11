@@ -291,12 +291,16 @@ struct ToolPreview {
     agent: Option<Box<agent::AgentCall>>,
 }
 
-/// `Failed` holds a failed model attempt's sanitized diagnostic; the entry is
-/// drawn as Pi draws an assistant message whose `stopReason` is `"error"`.
+/// `Failed` holds a failed model attempt's sanitized diagnostic and the
+/// error result each of its tool calls shows; the entry is drawn as Pi draws
+/// an assistant message whose `stopReason` is `"error"`.
 enum EntryKind {
     User,
     Assistant,
-    Failed(String),
+    Failed {
+        message: String,
+        result: Box<Entry>,
+    },
     Diagnostic,
     Custom {
         collapsed: Option<&'static str>,
@@ -1295,6 +1299,14 @@ impl Transcript {
 }
 
 impl Entry {
+    /// The error result each tool call of a failed reply shows.
+    fn failure(&self) -> Option<&Entry> {
+        match &self.kind {
+            EntryKind::Failed { result, .. } => Some(result),
+            _ => None,
+        }
+    }
+
     fn images(&self) -> impl Iterator<Item = &BlobRef> {
         self.sections
             .iter()
@@ -1307,7 +1319,7 @@ impl Entry {
         if self.sections.is_empty()
             && !matches!(
                 self.kind,
-                EntryKind::Tool { .. } | EntryKind::Shell(_) | EntryKind::Failed(_)
+                EntryKind::Tool { .. } | EntryKind::Shell(_) | EntryKind::Failed { .. }
             )
         {
             return;
@@ -1325,7 +1337,7 @@ impl Entry {
                 }
                 rows.blank(style);
             }
-            EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed(_) => {
+            EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. } => {
                 let first = rows.pushed;
                 let mut needs_spacer = true;
                 let mut run = 0;
@@ -1424,12 +1436,6 @@ impl Entry {
                         }
                     }
                 }
-                // Each call of a failed reply takes the failure as its result.
-                let failure = match &self.kind {
-                    EntryKind::Failed(message) => Some(failed_result(message)),
-                    _ => None,
-                };
-                let result = |index| failure.as_ref().or_else(|| result(index));
                 // Pi renders the assistant's whole message before its tool cards,
                 // even when the provider interleaves calls and text in one
                 // response. The calls are pieces of their own.
@@ -1441,7 +1447,7 @@ impl Entry {
                     rows.mark(first);
                 }
                 // Pi ends a failed reply without tool calls with its error.
-                if let EntryKind::Failed(message) = &self.kind
+                if let EntryKind::Failed { message, .. } = &self.kind
                     && !tool_calls
                 {
                     let message = if message.is_empty() {
@@ -1523,19 +1529,29 @@ impl Entry {
 
 /// The error result Pi gives each tool call of a failed reply.
 fn failed_result(message: &str) -> Entry {
+    let body = if message.is_empty() { "Error" } else { message };
     Entry {
         id: NodeId::new(),
         kind: EntryKind::Tool {
             id: None,
             failed: true,
+            last_line: body
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .map(str::to_owned),
+            receipt: None,
         },
         sections: vec![Section {
             title: String::new(),
-            body: if message.is_empty() { "Error" } else { message }.to_owned(),
+            body: body.to_owned(),
             kind: Kind::Plain,
-            color: Color::Reset,
+            tone: Tone::Default,
+            image: None,
         }],
         bytes: 0,
+        model: None,
+        turn: TurnMark::default(),
     }
 }
 
@@ -1557,8 +1573,10 @@ fn failed_calls(builder: &mut Builder, partial_response: &serde_json::Value) {
             id: None,
             detail: String::new(),
             range: String::new(),
+            target: None,
+            agent: None,
         };
-        builder.section(&fragment(name), "", Kind::Tool(call), Color::Yellow);
+        builder.section(&fragment(name), "", Kind::Tool(call), Tone::Warning);
     }
     builder.omitted |= calls.len() > MAX_BLOCKS;
 }
@@ -2316,11 +2334,14 @@ fn entry(node: &ConversationNode) -> Entry {
             // error, with no interrupted-output header. The store keeps tool
             // calls out of `content`; the calls the reply had started are in
             // `partial_response`.
-            builder.content(content, true, Color::Reset, true);
+            builder.content(content, true, Tone::Default, true);
             failed_calls(&mut builder, partial_response);
             let message = safe_text(&failure.message);
             builder.bytes += message.len();
-            kind = EntryKind::Failed(message);
+            kind = EntryKind::Failed {
+                result: Box::new(failed_result(&message)),
+                message,
+            };
         }
         NodePayload::InterruptedAssistant {
             content,
