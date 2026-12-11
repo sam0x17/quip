@@ -1990,7 +1990,8 @@ no credential it can use, the chat's rows, `/model` and a blocked turn then
 give the narrower reason, such as `codex.chatgpt` for a ChatGPT login, and
 the selector shows it. Escape goes
 back to the selector. `/login claude` or `/login codex` opens that panel,
-and any other argument starts the search. Quip never signs in, and the panel
+and Escape then closes it, as Pi's does; any other argument starts the
+search. Quip never signs in, and the panel
 shows labels, never a credential. An older daemon refuses the check and the
 panel says to run `quip restart`. `/logout` says, as Pi does with nothing
 stored, that there are no stored credentials to remove, and points to

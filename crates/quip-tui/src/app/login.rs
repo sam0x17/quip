@@ -48,7 +48,7 @@ pub(super) struct Login {
 
 pub(super) struct Dialog {
     /// The `/login` argument. Pi reopens the selector with it when a
-    /// provider's dialog closes.
+    /// provider's dialog opened from the selector closes.
     initial: String,
     view: View,
 }
@@ -58,7 +58,12 @@ enum View {
         search: Box<Editor>,
         selected: usize,
     },
-    Panel(ExternalProviderId),
+    Panel {
+        provider: ExternalProviderId,
+        /// Opened from the selector, so Escape goes back to it (Pi's
+        /// `onBack`); a panel `/login <provider>` opened closes instead.
+        back: bool,
+    },
 }
 
 #[derive(Default)]
@@ -308,7 +313,7 @@ impl Login {
                 let (rows, cursor) = selector_rows(state, search, *selected, width);
                 (rows, Some(cursor))
             }
-            View::Panel(provider) => (
+            View::Panel { provider, .. } => (
                 panel_rows(state, *provider, self.checks.get(provider), width),
                 None,
             ),
@@ -522,7 +527,11 @@ impl App {
             .collect();
         let mut dialog = Dialog::selector(argument);
         if let [provider] = named[..] {
-            dialog.view = View::Panel(provider);
+            // Pi's `handleLoginCommand` starts the login without `onBack`.
+            dialog.view = View::Panel {
+                provider,
+                back: false,
+            };
             self.login.dialog = Some(dialog);
             self.first_check(provider, actions);
         } else {
@@ -587,9 +596,10 @@ impl App {
             return;
         };
         let next = match &mut dialog.view {
-            View::Panel(_) if cancel => Next::Back,
-            View::Panel(provider) if key.code == KeyCode::Enter => Next::Recheck(*provider),
-            View::Panel(_) => Next::Stay,
+            View::Panel { back: true, .. } if cancel => Next::Back,
+            View::Panel { .. } if cancel => Next::Close,
+            View::Panel { provider, .. } if key.code == KeyCode::Enter => Next::Recheck(*provider),
+            View::Panel { .. } => Next::Stay,
             View::Selector { .. } if cancel => Next::Close,
             View::Selector { search, selected } => {
                 let Some(state) = self.models.state() else {
@@ -648,7 +658,10 @@ impl App {
             Next::Recheck(provider) => self.recheck(provider, actions),
             Next::Open(provider) => {
                 if let Some(dialog) = &mut self.login.dialog {
-                    dialog.view = View::Panel(provider);
+                    dialog.view = View::Panel {
+                        provider,
+                        back: true,
+                    };
                 }
                 self.first_check(provider, actions);
             }

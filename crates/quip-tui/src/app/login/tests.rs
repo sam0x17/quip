@@ -605,25 +605,30 @@ fn a_provider_argument_opens_its_panel_or_starts_the_search() {
     app.command("/login  Codex ", &actions);
     assert_eq!(check_action(&mut messages).1, ExternalProviderId::Codex);
     assert_eq!(dialog(&app)[1], " Codex setup");
-    // Back goes to the selector searching for the argument.
+    // Pi opens it without a way back: Escape closes the dialog.
     press(&mut app, KeyCode::Esc, &actions);
-    let rows = dialog(&app);
-    assert_eq!(rows[4], "> Codex");
-    assert!(rows[6].starts_with(" → Codex"));
-    assert_eq!(rows[7], "");
-    press(&mut app, KeyCode::Esc, &actions);
+    assert!(app.login.dialog.is_none());
+    assert_eq!(app.status, "");
 
     app.command("/login CLAUDE", &actions);
     assert_eq!(check_action(&mut messages).1, ExternalProviderId::Claude);
     assert_eq!(dialog(&app)[1], " Claude setup");
-    press(&mut app, KeyCode::Esc, &actions);
-    press(&mut app, KeyCode::Esc, &actions);
+    assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &actions));
+    assert!(app.login.dialog.is_none(), "Ctrl+C closes it too");
 
+    // A search goes back to the selector searching for the argument.
     app.command("/login cod", &actions);
     assert!(messages.try_recv().is_err());
     let rows = dialog(&app);
     assert_eq!(rows[4], "> cod");
     assert!(rows[6].starts_with(" → Codex"));
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(dialog(&app)[1], " Codex setup");
+    press(&mut app, KeyCode::Esc, &actions);
+    let rows = dialog(&app);
+    assert_eq!(rows[4], "> cod");
+    assert!(rows[6].starts_with(" → Codex"));
+    assert_eq!(rows[7], "");
 }
 
 #[test]
