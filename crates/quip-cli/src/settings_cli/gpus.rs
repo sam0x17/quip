@@ -65,7 +65,11 @@ pub(crate) struct Prepared {
 enum Entry {
     Index(u32),
     Uuid(String),
-    Prefix(String),
+    /// The start of a UUID, and the entry as given, for messages.
+    Prefix {
+        prefix: String,
+        given: String,
+    },
 }
 
 /// Turn the value given for `capacity.gpus` into the value to save.
@@ -107,7 +111,7 @@ pub(crate) fn prepare(
                 .iter()
                 .map(|entry| match entry {
                     Entry::Uuid(uuid) => Ok(uuid.clone()),
-                    Entry::Index(_) | Entry::Prefix(_) => Err(format!(
+                    Entry::Index(_) | Entry::Prefix { .. } => Err(format!(
                         "{KEY}: could not list the GPUs ({error}); give full UUIDs, or all"
                     )),
                 })
@@ -219,7 +223,9 @@ pub(crate) fn engine_note(paths: &RuntimePaths, settings: &Settings, engine: &st
 }
 
 /// The entries of `value`: a TOML array of strings, or a comma-separated
-/// list.
+/// list. An entry may be a label as `quip doctor` and `quip probe --plan`
+/// print it, `GPU 1 (GPU-f3a81c52…)` or `GPU-f3a81c52…`, which names the
+/// GPU by the start of its UUID.
 fn entries(value: &str) -> Result<Vec<Entry>, String> {
     let texts: Vec<String> = match value.strip_prefix('[') {
         Some(list) => toml_strings(list)
@@ -241,11 +247,14 @@ fn entries(value: &str) -> Result<Vec<Entry>, String> {
                     .map(Entry::Index)
                     .map_err(|_| format!("{KEY}: no GPU has index {text}"));
             }
-            let uuid = lowercase_uuid(text);
+            let uuid = lowercase_uuid(label_uuid(text));
             if canonical_uuid(&uuid) {
                 Ok(Entry::Uuid(uuid))
             } else if uuid.starts_with("GPU-") {
-                Ok(Entry::Prefix(text.clone()))
+                Ok(Entry::Prefix {
+                    prefix: uuid,
+                    given: text.clone(),
+                })
             } else {
                 Err(format!(
                     "{KEY} takes all, nvidia-smi indexes such as 0,1, or GPU UUIDs such as \
@@ -254,6 +263,24 @@ fn entries(value: &str) -> Result<Vec<Entry>, String> {
             }
         })
         .collect()
+}
+
+/// The UUID or UUID prefix `text` names: `text` itself, or the
+/// parenthesized part of a label such as `GPU 1 (GPU-f3a81c52…)`, without
+/// the ellipsis a shortened UUID ends with.
+fn label_uuid(text: &str) -> &str {
+    let uuid = text
+        .strip_suffix(')')
+        .and_then(|label| label.split_once(" ("))
+        .filter(|(index, _)| {
+            index.strip_prefix("GPU ").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+        .map_or(text, |(_, uuid)| uuid);
+    uuid.strip_suffix('…')
+        .or_else(|| uuid.strip_suffix("..."))
+        .unwrap_or(uuid)
 }
 
 /// The strings of a TOML array of plain strings after its `[`, such as
@@ -307,8 +334,10 @@ fn resolve(entry: &Entry, inventory: &DetectedGpus) -> Result<String, String> {
                 }
             ))
         }
-        Entry::Prefix(prefix) => {
-            let wanted = lowercase_uuid(prefix);
+        Entry::Prefix {
+            prefix: wanted,
+            given,
+        } => {
             let digits = wanted["GPU-".len()..]
                 .bytes()
                 .filter(u8::is_ascii_hexdigit)
@@ -317,12 +346,12 @@ fn resolve(entry: &Entry, inventory: &DetectedGpus) -> Result<String, String> {
                 .devices
                 .iter()
                 .map(|device| device.uuid.as_str())
-                .filter(|uuid| lowercase_uuid(uuid).starts_with(&wanted))
+                .filter(|uuid| lowercase_uuid(uuid).starts_with(wanted.as_str()))
                 .collect();
             match matches.as_slice() {
                 [only] if digits >= 8 => Ok(lowercase_uuid(only)),
                 _ => Err(format!(
-                    "{KEY}: {prefix} matches no listed GPU; give its full UUID to choose a GPU \
+                    "{KEY}: {given} matches no listed GPU; give its full UUID to choose a GPU \
                      that is not installed now"
                 )),
             }

@@ -140,7 +140,17 @@ fn every_input_form_saves_full_uuids() {
         ]
     );
 
-    for prefix in ["GPU-e97ced9a", "GPU-E97CED9A-8975"] {
+    // The labels `quip doctor` and `quip probe --plan` print name a GPU
+    // by the start of its UUID.
+    for prefix in [
+        "GPU-e97ced9a",
+        "GPU-E97CED9A-8975",
+        "GPU-e97ced9a…",
+        "GPU-e97ced9a...",
+        "GPU 0 (GPU-e97ced9a…)",
+        "GPU 7 (GPU-e97ced9a…)",
+        "[\"GPU 0 (GPU-e97ced9a…)\"]",
+    ] {
         assert_eq!(
             prepared(prefix, two).unwrap().value.as_deref(),
             Some(format!("[\"{E97}\"]").as_str()),
@@ -181,6 +191,22 @@ fn a_choice_without_a_usable_gpu_or_with_an_unknown_one_is_refused() {
         Err(
             "capacity.gpus: GPU-0b3c56a1 matches no listed GPU; give its full UUID to choose \
              a GPU that is not installed now"
+                .into()
+        )
+    );
+    assert_eq!(
+        prepared("GPU 1 (GPU-0b3c56a1…)", two),
+        Err(
+            "capacity.gpus: GPU 1 (GPU-0b3c56a1…) matches no listed GPU; give its full UUID \
+             to choose a GPU that is not installed now"
+                .into()
+        )
+    );
+    assert_eq!(
+        prepared("GPU-e97c…", two),
+        Err(
+            "capacity.gpus: GPU-e97c… matches no listed GPU; give its full UUID to choose a \
+             GPU that is not installed now"
                 .into()
         )
     );

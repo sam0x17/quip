@@ -985,12 +985,15 @@ removes the table. `quip settings set` changes every key:
 
   `quip settings set capacity.gpus` takes `all`, which removes the key as
   `--unset` does, `nvidia-smi` indexes such as `0,1`, UUID prefixes of at
-  least 8 hexadecimal digits such as `GPU-e97ced9a`, full UUIDs, or a TOML
-  array of them, and saves the full UUIDs, lowercase and sorted. It reads the
-  GPUs with `nvidia-smi` and refuses a list on another backend or host, an
-  index or prefix that names no listed GPU, a GPU that cannot run the model,
-  such as `capacity.gpus: GPU 2 cannot run the model: compute 6.1, needs
-  8.9`, and a choice that leaves no listed GPU the model can use:
+  least 8 hexadecimal digits such as `GPU-e97ced9a`, the labels `quip
+  doctor` and `quip probe --plan` print, such as `GPU 1 (GPU-f3a81c52…)` or
+  `GPU-f3a81c52…`, which name the GPU by the start of its UUID, full UUIDs,
+  or a TOML array of them, and saves the full UUIDs, lowercase and sorted.
+  It reads the GPUs with `nvidia-smi` and refuses a list on another backend
+  or host, an index or prefix that names no listed GPU, a GPU that cannot
+  run the model, such as `capacity.gpus: GPU 2 cannot run the model:
+  compute 6.1, needs 8.9`, and a choice that leaves no listed GPU the
+  model can use:
   `capacity.gpus must include at least one GPU this host can use: GPU 0
   (GPU-e97ced9a…) or GPU 1 (GPU-f3a81c52…)`. A full UUID the driver does not
   list is kept beside one it does. When the GPUs cannot be listed, full UUIDs
