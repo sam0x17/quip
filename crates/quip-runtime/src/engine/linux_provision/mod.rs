@@ -7,9 +7,11 @@ mod pins;
 mod tests;
 
 use crate::{
-    engine::omlx::provision::OperationLock,
     service::{CommandRunner, ManagerCommand, SystemCommandRunner},
-    settings::{SettingsError, filesystem::Directory},
+    settings::{
+        SettingsError,
+        filesystem::{Directory, Lock},
+    },
 };
 use pins::Pins;
 use quip_models::download::{
@@ -340,9 +342,8 @@ async fn install(
     Ok(staged.environment.clone())
 }
 
-fn operation_lock(root: &Directory) -> Result<OperationLock, ProvisionError> {
+fn operation_lock(root: &Directory) -> Result<Lock, ProvisionError> {
     root.try_lock("provision.lock")
-        .map(OperationLock::held)
         .map_err(|error| match error {
             SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 ProvisionError::Busy

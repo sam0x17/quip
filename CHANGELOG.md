@@ -56,6 +56,14 @@ journal format or the library APIs.
 - Your own `!` and `!!` commands no longer check the agent permissions, as in
   Pi: you are the one running them.
 
+### Fixed
+
+- A settings save, or a step of a Quip update, could keep its lock for a
+  moment after it finished if Quip was starting another process at the time.
+  A `quip setup` or update right after it could then fail, saying that another
+  operation held the settings lock or that another process was staging or
+  applying a Quip update. Quip now unlocks these files before closing them.
+
 ## [0.1.0] - 2026-12-10
 
 The first release on crates.io, published to reserve the crate names. It is a
