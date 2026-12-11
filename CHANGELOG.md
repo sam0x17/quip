@@ -70,6 +70,40 @@ journal format or the library APIs.
   move finished agents' worktrees. A daemon, print mode, a terminal chat and
   `quip doctor` on a moved directory print the rebind command.
   [Move a state or config directory](https://github.com/sam0x17/quip/blob/main/docs/development.md#move-a-state-or-config-directory)
+- Claude and Codex models in chats, both off by default. With
+  `[providers.claude] enabled`, a chat lists the Claude models that Claude
+  Code's configuration in its folder selects, as `claude/<id>`, and sends
+  them over the Anthropic Messages API to the endpoint, with the
+  credentials, that Claude Code would use, including an `apiKeyHelper` and an
+  Anthropic profile's `ant` token. `[providers.codex] enabled` lists the
+  models of the provider Codex's configuration selects, as `codex/<slug>`,
+  over the OpenAI Responses API, with its `[auth]` command. Quip never signs
+  in, refuses claude.ai and ChatGPT logins and the ChatGPT backend, and
+  removes the providers' credential values from tool output. A chat reads
+  `[providers]` at each model request, so turning a provider off stops a
+  running turn at its next request.
+  [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats),
+  [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats)
+- `/model` shows Claude and Codex rows with their efforts and context
+  choices, and the footer names the provider.
+- `/login` lists Claude and Codex with each one's state, credential source
+  and auth type. A provider's panel shows where its settings come from and
+  rechecks it in the daemon. `/logout` points to `claude auth logout` and
+  `codex logout`, and `quip setup` asks whether to show Claude and Codex
+  models.
+- `quip provider list`, `quip provider show claude|codex` and
+  `quip provider check [claude|codex]` report where a provider's endpoint,
+  credential and models come from, by label only, and check the endpoint
+  with one free models request. They exit 3 when the provider is off or
+  unusable, 7 for a missing directory or chat, 8 for an unreachable endpoint
+  and 9 for a rejected credential.
+  [Provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
+- `quip doctor` reports Claude and Codex.
+- `--model`, `--provider`, `--thinking` and `--list-models` cover enabled
+  Claude and Codex models: `claude/<id>`, a label, Claude Code's aliases
+  with `--provider claude`, `codex/<slug>` or a slug. `--thinking` and
+  `:<level>` choose among a model's efforts. A print-mode turn that an
+  unusable provider blocks exits 3 with a typed `provider_unavailable` error.
 
 ### Changed
 
