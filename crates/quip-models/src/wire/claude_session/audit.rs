@@ -21,7 +21,10 @@
 //!   or `date` line when a pinned one didn't match.
 //!
 //! [`audit`] compares them with the step's [`Expectations`]: exactly one
-//! request and no strip; the system blocks and the tools; the model,
+//! request and no strip; no context line of Claude Code's own, except a
+//! `date` line for today when the step pinned yesterday, the UTC date
+//! having turned while the step ran ([`Finding::DateRolled`]), whose note
+//! after the final message is then no changed message either; the system blocks and the tools; the model,
 //! `max_tokens`, thinking and `context_management`; each message, by the
 //! digest Claude Code computes ([`digest`]: SHA-256 of `{role, content}`
 //! without `cache_control`, keys sorted, compact, numbers as JavaScript
@@ -221,6 +224,8 @@ pub struct Expectations {
     pub messages: Vec<Value>,
     /// The credential label the profile should show, if known.
     pub credential: Option<String>,
+    /// The date the step's `date` line carries, `YYYY-MM-DD`.
+    pub date: Option<String>,
 }
 
 impl fmt::Debug for Expectations {
@@ -257,6 +262,9 @@ pub enum Finding {
     MessagesChanged(Option<usize>),
     /// Claude Code wrote its own context line of this kind.
     ContextLine(String),
+    /// Claude Code wrote its own `date` line for today where the step
+    /// pinned an earlier date: the UTC date turned while the step ran.
+    DateRolled,
     /// The credential label isn't the profile's.
     CredentialLabel,
 }
@@ -274,6 +282,7 @@ impl Finding {
             Self::MessagesChanged(Some(index)) => format!("message {index} changed"),
             Self::MessagesChanged(None) => "messages changed".into(),
             Self::ContextLine(kind) => format!("{kind} line added"),
+            Self::DateRolled => "date turned".into(),
             Self::CredentialLabel => "credential label".into(),
         }
     }
@@ -286,8 +295,11 @@ pub enum Verdict {
     /// The response stands; a drift notice once per binary and kind.
     Notice,
     /// The response stands, with a notice, and the binary falls back to the
-    /// debug-log audit until it calibrates again.
+    /// debug-log audit for a while.
     DebugLog,
+    /// The step goes again as it is, written for today; nothing about the
+    /// binary changed.
+    Retry,
     /// The conversation Claude Code sent wasn't Quip's: calibrate again and
     /// retry the step once.
     Recalibrate,
@@ -318,6 +330,7 @@ impl AuditReport {
                 Finding::SystemChanged
                 | Finding::ToolsChanged
                 | Finding::ParamsChanged("model") => Verdict::Block,
+                Finding::DateRolled => Verdict::Retry,
                 Finding::ParamsChanged(_)
                 | Finding::MessagesChanged(_)
                 | Finding::ContextLine(_) => Verdict::Recalibrate,
@@ -341,15 +354,32 @@ impl AuditReport {
     }
 }
 
-/// Audits `records` against `expected`.
+/// Audits `records` against `expected`, today.
 pub fn audit(records: &Records, expected: &Expectations) -> AuditReport {
+    audit_on(
+        records,
+        expected,
+        &super::context::utc_date(crate::wire::common::now_ms()),
+    )
+}
+
+/// Audits `records` against `expected` on the UTC date `today`.
+pub fn audit_on(records: &Records, expected: &Expectations, today: &str) -> AuditReport {
     let mut findings = Vec::new();
     let requests = records.requests.len();
     for object in &records.attachments {
         if let Some(kind) = object["type"].as_str()
             && super::context::PINNED_KINDS.contains(&kind)
         {
-            findings.push(Finding::ContextLine(kind.to_owned()));
+            let rolled = kind == "date"
+                && object["date"].as_str().is_some_and(|date| {
+                    date == today && expected.date.as_deref().is_some_and(|pinned| pinned < date)
+                });
+            findings.push(if rolled {
+                Finding::DateRolled
+            } else {
+                Finding::ContextLine(kind.to_owned())
+            });
         }
     }
     if records.thinking_stripped() {
@@ -409,7 +439,12 @@ pub fn audit(records: &Records, expected: &Expectations) -> AuditReport {
         findings.push(Finding::ParamsChanged("context_management"));
     }
     if let Some(index) = messages_differ(records, first, &expected.messages) {
-        findings.push(Finding::MessagesChanged(index));
+        // The note Claude Code adds after the final message for its own
+        // date line.
+        let note = index == Some(expected.messages.len());
+        if !(note && findings.contains(&Finding::DateRolled)) {
+            findings.push(Finding::MessagesChanged(index));
+        }
     }
     if let Some(credential) = &expected.credential
         && !records.credentials.is_empty()
@@ -665,6 +700,7 @@ mod tests {
             tools: vec![tool()],
             messages: messages(),
             credential: Some("key".into()),
+            date: None,
         }
     }
 
@@ -813,6 +849,57 @@ mod tests {
         expected.max_tokens = Some(1_000);
         let report = super::tests::report(&clean(), &expected);
         assert_eq!(report.findings, [Finding::ParamsChanged("max_tokens")]);
+        assert_eq!(report.verdict(), Verdict::Recalibrate);
+    }
+
+    /// Claude Code's date line for today, where the step pinned yesterday:
+    /// the date turned while the step ran, so the step is retried, with its
+    /// note after the final message; any other date line is a changed
+    /// conversation.
+    #[test]
+    fn a_date_that_turned_during_the_step_is_a_retry() {
+        let mut expected = expectations();
+        expected.date = Some("2026-12-11".into());
+        let mut lines = clean();
+        lines[4]["tail"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("DATE-NOTE"));
+        lines.insert(
+            1,
+            json!({"type": "attachment", "attachment": {"type": "date", "date": "2026-12-12"}}),
+        );
+        let file = file(
+            &[json!({"type": "user", "message": {"role": "user", "content": []}})],
+            &lines,
+        );
+        let records = Records::parse(&file, 1);
+        let report = audit_on(&records, &expected, "2026-12-12");
+        assert_eq!(report.findings, [Finding::DateRolled]);
+        assert_eq!(report.verdict(), Verdict::Retry);
+        // Not today's date, or not later than the pinned one: Claude Code
+        // computes another date than Quip, which calibration must catch.
+        for (today, pinned) in [("2026-12-11", "2026-12-11"), ("2026-12-12", "2026-12-12")] {
+            expected.date = Some(pinned.into());
+            let report = audit_on(&records, &expected, today);
+            assert_eq!(
+                report.findings,
+                [
+                    Finding::ContextLine("date".into()),
+                    Finding::MessagesChanged(Some(4))
+                ],
+                "{today} {pinned}"
+            );
+            assert_eq!(report.verdict(), Verdict::Recalibrate);
+        }
+        // Another change beside it still recalibrates.
+        expected.date = Some("2026-12-11".into());
+        expected.messages[2]["content"][1]["input"]["tz"] = json!("Europe/Paris");
+        let report = audit_on(&records, &expected, "2026-12-12");
+        assert_eq!(
+            report.findings,
+            [Finding::DateRolled, Finding::MessagesChanged(Some(2))]
+        );
         assert_eq!(report.verdict(), Verdict::Recalibrate);
     }
 

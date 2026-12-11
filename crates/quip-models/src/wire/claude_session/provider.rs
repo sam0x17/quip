@@ -24,7 +24,7 @@ use super::{
     Audit, ClaudeSessionHost, Controls, Launch, LaunchError, Limits, POST_STOP_GRACE, Profile,
     StepError,
     audit::Expectations,
-    context::{pinned_lines, utc_date},
+    context::{pinned_date, pinned_lines, utc_date},
     encode::{Encoded, SessionPlan, encode},
     gate::ClaudeSessionGate,
     protocol::{self, McpServer},
@@ -374,13 +374,14 @@ impl ClaudeSessionProvider {
     /// removed.
     pub async fn stream(&self, request: CompletionRequest) -> Result<ClaudeSessionStream> {
         let settings = &self.settings;
-        let (encoded, audit_mode, calibrated, gated) = match &self.gate {
+        let (encoded, audit_mode, calibrated, gated, date) = match &self.gate {
             Some(gate) => {
                 let prepared = gate.prepare(&self.host, settings).await?;
                 let today = utc_date(crate::wire::common::now_ms());
                 let started = settings.started.clone().unwrap_or_else(|| today.clone());
                 let pinned = pinned_lines(&prepared.templates, &settings.model, &started, &today)?;
                 let encoded = self.encode_with(&request, &pinned, Some(&prepared.version))?;
+                let date = pinned_date(&pinned);
                 let calibrated = Calibrated {
                     sdk_line: prepared.sdk_line.clone(),
                     thinking_type: prepared.thinking_type.clone(),
@@ -396,6 +397,7 @@ impl ClaudeSessionProvider {
                     mode,
                     Some(calibrated),
                     Some((gate.clone(), prepared)),
+                    date,
                 )
             }
             None => (
@@ -403,10 +405,12 @@ impl ClaudeSessionProvider {
                 settings.audit,
                 settings.calibrated.clone(),
                 None,
+                pinned_date(&settings.pinned),
             ),
         };
         let controls = self.controls(&request);
-        let expectations = self.expectations(&encoded, &controls, calibrated.as_ref());
+        let mut expectations = self.expectations(&encoded, &controls, calibrated.as_ref());
+        expectations.date = date;
         let model_arg = self.model_arg();
         let launch = Launch {
             program: &settings.program,
@@ -512,6 +516,7 @@ impl ClaudeSessionProvider {
                 .collect(),
             messages: encoded.request_messages(),
             credential: self.settings.credential_label.clone(),
+            date: None,
         }
     }
 }

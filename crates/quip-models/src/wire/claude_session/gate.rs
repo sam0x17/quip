@@ -20,8 +20,14 @@
 //! [`ClaudeSessionGate::observe`] takes each step's audit and drift
 //! (CT §12.4): a changed system prompt, tools or model blocks the binary at
 //! once; a changed conversation recalibrates the model and retries the
-//! step once, then blocks with "Claude Code changed the conversation it
-//! sent"; a step that Claude Code answered and ended by itself without
+//! step, and blocks with "Claude Code changed the conversation it sent"
+//! only when a step prepared from that fresh calibration changes it again
+//! before any step is clean. The allowance follows the calibration a step
+//! was prepared from, not the model: steps that see the same change at once
+//! all retry on one recalibration, and a verdict from a calibration that
+//! has since been replaced only retries. A step whose date line Claude
+//! Code rewrote because the UTC date turned while it ran is retried with
+//! nothing recalibrated. A step that Claude Code answered and ended by itself without
 //! request records switches the binary to the debug-log audit for
 //! [`RECORDS_RECHECK`], after which a step reads its records again, and
 //! the first one that has them, or a calibration, ends the fallback; a
@@ -111,6 +117,9 @@ pub struct Prepared {
     pub identity: String,
     /// The model's calibration key: the model and the snapshot's shell.
     pub key: String,
+    /// Which of the key's calibrations in this daemon the step was
+    /// prepared from: a verdict counts against that one only.
+    pub generation: u64,
     pub version: String,
     pub templates: Templates,
     pub sdk_line: Option<String>,
@@ -124,14 +133,77 @@ pub struct Prepared {
 #[derive(Debug, Default)]
 struct Binary {
     record: Option<CalibrationRecord>,
-    /// Calibration keys to calibrate again before their next step.
-    recalibrate: HashSet<String>,
-    /// Calibration keys already recalibrated for a changed conversation:
-    /// the next change blocks.
-    retried: HashSet<String>,
+    /// Each calibration key's state.
+    keys: HashMap<String, KeyState>,
     /// When a step last left no request records: steps until
     /// [`RECORDS_RECHECK`] after it use the debug-log audit.
     debug_log: Option<Instant>,
+}
+
+/// One calibration key's state in this daemon (CT §12.4).
+#[derive(Debug, Default)]
+struct KeyState {
+    /// The key's calibrations so far: 0 for a record loaded from disk.
+    generation: u64,
+    /// A step prepared from the current calibration sent a changed
+    /// conversation: calibrate again before the next step.
+    recalibrate: bool,
+    /// The current calibration came from such a recalibration and no step
+    /// prepared from it was clean yet: another change blocks.
+    after_drift: bool,
+}
+
+/// What the gate does with a step's verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// The response stands.
+    Stand,
+    /// The response stands, and the binary falls back to the debug-log
+    /// audit.
+    DebugLog,
+    /// The step goes again on the key's newest calibration, which exists
+    /// or another step already asked for.
+    Retry,
+    /// The key calibrates again, then the step goes again.
+    Recalibrate,
+    /// The binary is blocked.
+    Block,
+}
+
+impl KeyState {
+    /// The action for `verdict` from a step prepared from calibration
+    /// `generation`.
+    fn act(&mut self, generation: u64, verdict: Verdict) -> Action {
+        let current = generation == self.generation;
+        match verdict {
+            Verdict::Clean | Verdict::Notice => {
+                if current {
+                    self.after_drift = false;
+                }
+                Action::Stand
+            }
+            Verdict::DebugLog => Action::DebugLog,
+            // The conversation was Quip's but for the date, which turned
+            // while the step ran: the step goes again, written for today.
+            Verdict::Retry => Action::Retry,
+            // Prepared from a calibration since replaced, or another step
+            // prepared from the same one already asked for the next.
+            Verdict::Recalibrate if !current || self.recalibrate => Action::Retry,
+            Verdict::Recalibrate if !self.after_drift => {
+                self.recalibrate = true;
+                Action::Recalibrate
+            }
+            Verdict::Recalibrate | Verdict::Block => Action::Block,
+        }
+    }
+
+    /// The key calibrated again; `after_drift` when a changed conversation
+    /// asked for it.
+    fn calibrated(&mut self, after_drift: bool) {
+        self.generation += 1;
+        self.recalibrate = false;
+        self.after_drift = after_drift;
+    }
 }
 
 /// A binary's state, and the mutex its calibrations queue on.
@@ -281,16 +353,24 @@ impl ClaudeSessionGate {
                 .as_ref()
                 .and_then(|record| record.models.get(&key))
                 .is_some();
-            (!known || binary.recalibrate.contains(&key)).then(|| {
-                binary
-                    .record
-                    .as_ref()
-                    .is_some_and(|record| record.resend_probe)
-            })
+            let probed = binary
+                .record
+                .as_ref()
+                .is_some_and(|record| record.resend_probe);
+            let drifted = binary.keys.get(&key).is_some_and(|state| state.recalibrate);
+            (!known || drifted).then_some((probed, known && drifted))
         };
-        if let Some(probed) = needed {
-            self.run(&identity, &shared, host, settings, &key, !probed)
-                .await?;
+        if let Some((probed, after_drift)) = needed {
+            self.run(
+                &identity,
+                &shared,
+                host,
+                settings,
+                &key,
+                !probed,
+                after_drift,
+            )
+            .await?;
         }
         let binary = lock(&shared.state);
         let record = binary
@@ -322,9 +402,11 @@ impl ClaudeSessionGate {
                 },
             );
         }
+        let generation = binary.keys.get(&key).map_or(0, |state| state.generation);
         Ok(Prepared {
             identity: identity.hash.clone(),
             key,
+            generation,
             version: record.version.clone(),
             templates: calibrated.templates.clone(),
             sdk_line: record.sdk_line.clone(),
@@ -337,8 +419,10 @@ impl ClaudeSessionGate {
     }
 
     /// Calibrates `settings.model` with the snapshot's shell on the binary
-    /// and keeps the result under `key`. The caller holds the binary's
-    /// calibration mutex.
+    /// and keeps the result under `key`, as the key's next generation;
+    /// `after_drift` when a changed conversation asked for it. The caller
+    /// holds the binary's calibration mutex.
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         identity: &BinaryIdentity,
@@ -347,6 +431,7 @@ impl ClaudeSessionGate {
         settings: &ClaudeSessionSettings,
         key: &str,
         resend_probe: bool,
+        after_drift: bool,
     ) -> Result<(), ModelError> {
         let model = settings.model.clone();
         let traits: &ModelTraits = &settings.traits;
@@ -408,7 +493,11 @@ impl ClaudeSessionGate {
             }
         }
         record.models.insert(key.to_owned(), calibration.model);
-        binary.recalibrate.remove(key);
+        binary
+            .keys
+            .entry(key.to_owned())
+            .or_default()
+            .calibrated(after_drift);
         binary.debug_log = None;
         // A record that can't be kept still holds for this daemon.
         let _ = self.inner.store.save(&record);
@@ -425,7 +514,6 @@ impl ClaudeSessionGate {
         drift: &[Drift],
     ) -> Option<ModelError> {
         let identity = prepared.identity.as_str();
-        let key = prepared.key.as_str();
         let version = prepared.version.clone();
         for kind in drift {
             self.notice(
@@ -464,30 +552,27 @@ impl ClaudeSessionGate {
         if audit.source == Audit::Records && !audit.findings.contains(&Finding::MissingRecords) {
             binary.debug_log = None;
         }
-        match audit.verdict() {
-            Verdict::Clean | Verdict::Notice => {
-                binary.retried.remove(key);
-                None
-            }
-            Verdict::DebugLog => {
+        let verdict = audit.verdict();
+        let action = binary
+            .keys
+            .entry(prepared.key.clone())
+            .or_default()
+            .act(prepared.generation, verdict);
+        match action {
+            Action::Stand => None,
+            Action::DebugLog => {
                 binary.debug_log = Some(Instant::now());
                 self.notice(identity, GateNotice::RecordsMissing { version });
                 None
             }
-            Verdict::Recalibrate if !binary.retried.contains(key) => {
-                binary.retried.insert(key.to_owned());
-                binary.recalibrate.insert(key.to_owned());
-                Some(retry_after_drift())
-            }
-            Verdict::Recalibrate => {
-                binary.retried.remove(key);
-                Some(self.block(
-                    &mut binary,
-                    &audit.failures(),
-                    format!("Claude Code {version} changed the conversation it sent; the Claude-session transport is blocked for this Claude Code"),
-                ))
-            }
-            Verdict::Block => Some(self.block(
+            Action::Retry if verdict == Verdict::Retry => Some(retry_after_rollover()),
+            Action::Retry | Action::Recalibrate => Some(retry_after_drift()),
+            Action::Block if verdict == Verdict::Recalibrate => Some(self.block(
+                &mut binary,
+                &audit.failures(),
+                format!("Claude Code {version} changed the conversation it sent; the Claude-session transport is blocked for this Claude Code"),
+            )),
+            Action::Block => Some(self.block(
                 &mut binary,
                 &audit.failures(),
                 format!(
@@ -542,6 +627,16 @@ fn blocked(record: &CalibrationRecord) -> ModelError {
     )
 }
 
+/// The error that has the executor run the step again after the UTC date
+/// turned while Claude Code ran it.
+fn retry_after_rollover() -> ModelError {
+    ModelError::transient(
+        ErrorKind::UncertainResponse,
+        "the date changed while Claude Code ran the request; Quip sends it again",
+        TransientCause::ProviderFinishError,
+    )
+}
+
 /// The error that has the executor run the step again after the gate
 /// marked the model for calibration.
 fn retry_after_drift() -> ModelError {
@@ -562,5 +657,44 @@ fn drift_name(drift: Drift) -> &'static str {
         Drift::PostStopTimeout => "no result after the response",
         Drift::OutputAfterStop => "output after the response",
         Drift::UnknownReason => "an error reason Quip doesn't know",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The retry allowance follows the calibration a step was prepared
+    /// from (CT §12.4).
+    #[test]
+    fn a_changed_conversation_counts_against_its_own_calibration() {
+        let mut state = KeyState::default();
+        state.calibrated(false);
+        // Two steps prepared from the first calibration see the same
+        // change: one recalibration, and both go again.
+        assert_eq!(state.act(1, Verdict::Recalibrate), Action::Recalibrate);
+        assert_eq!(state.act(1, Verdict::Recalibrate), Action::Retry);
+        state.calibrated(true);
+        // A step prepared before the recalibration only goes again, and its
+        // clean answer doesn't vouch for the new calibration.
+        assert_eq!(state.act(1, Verdict::Recalibrate), Action::Retry);
+        assert_eq!(state.act(1, Verdict::Clean), Action::Stand);
+        assert!(state.after_drift);
+        // The change again, from the fresh calibration: blocked.
+        assert_eq!(state.act(2, Verdict::Recalibrate), Action::Block);
+
+        let mut state = KeyState::default();
+        state.calibrated(false);
+        assert_eq!(state.act(1, Verdict::Recalibrate), Action::Recalibrate);
+        state.calibrated(true);
+        // A clean step from the fresh calibration restores the allowance.
+        assert_eq!(state.act(2, Verdict::Notice), Action::Stand);
+        assert_eq!(state.act(2, Verdict::Recalibrate), Action::Recalibrate);
+        // A turned date retries and changes nothing; a purity failure
+        // blocks whatever the calibration.
+        assert_eq!(state.act(2, Verdict::Retry), Action::Retry);
+        assert!(state.recalibrate && !state.after_drift);
+        assert_eq!(state.act(1, Verdict::Block), Action::Block);
+        assert_eq!(state.act(2, Verdict::DebugLog), Action::DebugLog);
     }
 }

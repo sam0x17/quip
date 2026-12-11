@@ -494,6 +494,59 @@ async fn a_changed_conversation_recalibrates_once_then_blocks() {
     refused(&run(&provider).await, CALIBRATION_FAILED);
 }
 
+/// Steps that see the same change at once share one recalibration (CT
+/// §12.4): each was prepared from the same calibration, so each goes again
+/// and none blocks the binary; with the change gone, both retries pass.
+/// Before, the second step's change blocked the binary for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn steps_that_see_a_change_at_once_share_one_recalibration() {
+    let rig = Rig::new().await;
+    let marker = rig.path("drifting");
+    let flaky = rig.path("bin/claude-flaky");
+    std::fs::write(
+        &flaky,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then export FAKE_CLAUDE_SCENARIO=digest_drift; fi\nexec '{}' \"$@\"\n",
+            marker.display(),
+            env!("CARGO_BIN_EXE_quip-fake-claude")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&flaky, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let provider = rig.provider_with("text", |settings| settings.program = flaky.clone());
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    assert!(run(&provider).await.result.is_ok());
+    let calibrated = rig.records()[0].1.at_ms;
+
+    std::fs::write(&marker, b"").unwrap();
+    for _ in 0..2 {
+        rig.fake.push(anthropic::text(MODEL, "Nine."));
+    }
+    let (first, second) = tokio::join!(run(&provider), run(&provider));
+    for step in [&first, &second] {
+        let error = step.result.as_ref().unwrap_err();
+        assert_eq!(
+            (error.kind, error.transient),
+            (
+                ErrorKind::UncertainResponse,
+                Some(TransientCause::ProviderFinishError)
+            ),
+            "{error:?}"
+        );
+    }
+
+    std::fs::remove_file(&marker).unwrap();
+    for _ in 0..2 {
+        rig.fake.push(anthropic::text(MODEL, "Nine."));
+    }
+    let (first, second) = tokio::join!(run(&provider), run(&provider));
+    assert!(first.result.is_ok(), "{:?}", first.result);
+    assert!(second.result.is_ok(), "{:?}", second.result);
+    let record = rig.records().remove(0).1;
+    assert!(record.passed, "{:?}", record.failures);
+    assert_ne!(record.at_ms, calibrated, "calibrated again");
+}
+
 /// Templates are kept per shell (CT §12.2): Claude Code's `environment`
 /// line names the snapshot's shell, so chats whose snapshots name different
 /// shells each calibrate once, and no step of either fails for the other's

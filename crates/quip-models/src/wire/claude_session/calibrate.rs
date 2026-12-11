@@ -709,6 +709,16 @@ async fn calibrate_inner(target: &CalibrationTarget<'_>) -> Calibration {
             Ok(ran) => ran,
             Err(failure) => return calibration.surroundings(format!("{round}: {failure}")),
         };
+        if ran
+            .stream
+            .report()
+            .audit
+            .as_ref()
+            .is_some_and(|report| report.findings.contains(&super::Finding::DateRolled))
+        {
+            // The UTC date turned during the round: nothing Claude Code did.
+            return calibration.surroundings(format!("{round}: the date turned"));
+        }
         if let Some(error) = &ran.failed {
             calibration.fail(format!("{round}: the step failed ({:?})", error.kind));
         }

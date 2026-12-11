@@ -120,6 +120,15 @@ pub fn pinned_lines(
     Ok(lines)
 }
 
+/// The date the pinned `date` line carries, if any.
+pub fn pinned_date(lines: &[AttachmentLine]) -> Option<String> {
+    lines
+        .iter()
+        .find(|line| line.object["type"] == "date")
+        .and_then(|line| line.object["date"].as_str())
+        .map(str::to_owned)
+}
+
 /// The system message Claude Code builds from the pinned lines: their texts,
 /// in order, joined by blank lines. `None` without pinned lines.
 pub fn pinned_message_text(templates: &Templates, model: &str, started: &str) -> Option<String> {
@@ -223,6 +232,8 @@ mod tests {
             Some(text)
         );
         assert_eq!(lines_text(&lines).as_deref(), Some(text));
+        assert_eq!(pinned_date(&lines).as_deref(), Some("2026-12-11"));
+        assert_eq!(pinned_date(&[]), None);
         assert_eq!(pinned_message_text(&Templates::default(), "m", "d"), None);
     }
 

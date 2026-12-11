@@ -78,7 +78,7 @@ mod sweep;
 
 pub use audit::{
     AuditReport, Expectations, Finding, RESEND_LINE, Records, RequestRecord, STRIP_LINE, Verdict,
-    audit, digest, scan_debug_log,
+    audit, audit_on, digest, scan_debug_log,
 };
 pub use calibrate::{
     BinaryIdentity, CALIBRATION_DIR, CALIBRATION_LIMIT, CALIBRATION_PROMPT, Calibration,
@@ -92,7 +92,8 @@ pub use command::{
     control_variables, environment, is_removed,
 };
 pub use context::{
-    HOST_TEXT, PINNED_KINDS, Templates, lines_text, pinned_lines, pinned_message_text, utc_date,
+    HOST_TEXT, PINNED_KINDS, Templates, lines_text, pinned_date, pinned_lines, pinned_message_text,
+    utc_date,
 };
 pub use encode::{EMPTY_STDIN, Encoded, SealDrops, SessionPlan, encode};
 pub use errors::{RATE_LIMIT_FLOOR_MS, SIGNED_OUT};
