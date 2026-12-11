@@ -11,6 +11,9 @@ use quip_types::{
 
 const PAUSING: &str = "Requesting pause; waiting for tool cleanup.";
 
+/// A change to a working chat or its run.
+type Configure = dyn Fn(&mut App, &mut Run);
+
 fn queued(kind: QueuedInputKind, text: &str) -> QueuedInput {
     QueuedInput {
         id: NodeId::new(),
@@ -182,7 +185,7 @@ fn slash_pause_restores_the_queue_too() {
 /// queue stays for when they go on.
 #[test]
 fn turns_that_cannot_start_over_keep_their_queue() {
-    let configure: [&dyn Fn(&mut App, &mut Run); 3] = [
+    let configure: [&Configure; 3] = [
         &|app, _| {
             app.goal = Some(GoalCard {
                 objective: "ship it".into(),
