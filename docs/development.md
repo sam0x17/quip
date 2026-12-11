@@ -1239,11 +1239,16 @@ not the raw block: `[skill] name (ctrl+o to expand)` in the custom message
 colors, which Ctrl+O expands to the name in bold and the skill's text as
 Markdown. The arguments follow as an ordinary user message. A message over
 256 KiB is saved as a text blob with a 16 KiB preview, so its card shows the
-preview, arguments included, and the saved text's size. A click does not
-toggle the card yet. The HTML export shows the same message as a collapsed
-`[skill]` card followed by the arguments, and its tree names the entry
-`skill: name · user: args`, as Pi's export does. A JSONL export keeps the
-block's text as Pi writes it.
+preview, arguments included, and the saved text's size on a line after it.
+A click does not toggle the card yet. An unnamed chat still goes by the
+message's text, block included, as its picker row and Pi's picker show it.
+The HTML export shows the same message as a collapsed `[skill]` card followed
+by the arguments, then any pasted text saved as a blob, and its tree names
+the entry `skill: name · user: args`, as Pi's export does. A message saved
+whole as a text blob shows as a card, and is named so in the tree, only when
+the page reads it back, up to its 4 MiB text limit; a larger one is an
+ordinary message in both. A JSONL export keeps the block's text as Pi writes
+it.
 
 ### Project instructions and prompt templates
 
