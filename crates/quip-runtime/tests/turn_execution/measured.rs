@@ -4,17 +4,19 @@
 use super::chat_models::{compact, state};
 use super::settings::turn;
 use super::*;
+use quip_agent::compaction::SYSTEM_COUNT_USER_MESSAGE;
 use quip_models::EndpointConfig;
 use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsStore};
 
 /// What the backend's tokenizer says the system prompt and tools take.
 const SYSTEM_TOKENS: u64 = 20_000;
 
-/// About 73,700 estimated tokens, the most a saved custom prompt holds.
-/// With Quip's own prompt and tools the estimate is above the 65,536-token
-/// window, so only a count can fit a smaller ceiling.
+/// About 65,500 estimated tokens, close to the most a saved custom prompt
+/// holds: the estimate charges each ASCII digit a token. With Quip's own
+/// prompt and tools it is above the 65,536-token window, so only a count
+/// can fit a smaller ceiling.
 fn custom_prompt() -> String {
-    "Keep this project rule. ".repeat(2_730)
+    "0123456789".repeat(6_553)
 }
 
 /// A daemon over `listener` with a 65,536-token window, a 4,096-token
@@ -69,9 +71,18 @@ enum Sent {
     Generation,
 }
 
+/// Whether `body` counts the system prompt and tools alone: the system
+/// message beside the one-space user message a count of them sends.
+fn counts_system(body: &Value) -> bool {
+    let messages = body["messages"].as_array().unwrap();
+    let user = &messages.last().unwrap()["content"];
+    let text = user.as_str().or_else(|| user[0]["text"].as_str());
+    messages.len() == 2 && text == Some(SYSTEM_COUNT_USER_MESSAGE)
+}
+
 /// Answer the backend's requests until one generation finishes with
-/// `answer`. The system prompt and tools count as [`SYSTEM_TOKENS`] and each
-/// message adds 100.
+/// `answer`. The system prompt and tools count as [`SYSTEM_TOKENS`], and in
+/// a whole request each message after the system message adds 100.
 async fn serve(listener: &TcpListener, answer: &str) -> Vec<Sent> {
     let mut sent = Vec::new();
     loop {
@@ -85,13 +96,14 @@ async fn serve(listener: &TcpListener, answer: &str) -> Vec<Sent> {
             sent.push(Sent::Generation);
             return sent;
         }
+        if counts_system(&body) {
+            count(&mut stream, SYSTEM_TOKENS).await;
+            sent.push(Sent::SystemCount);
+            continue;
+        }
         let messages = body["messages"].as_array().unwrap().len() as u64;
         count(&mut stream, SYSTEM_TOKENS + 100 * (messages - 1)).await;
-        sent.push(if messages == 1 {
-            Sent::SystemCount
-        } else {
-            Sent::Count
-        });
+        sent.push(Sent::Count);
     }
 }
 

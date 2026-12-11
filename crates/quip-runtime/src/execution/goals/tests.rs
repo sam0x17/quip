@@ -369,6 +369,7 @@ fn a_restart_pass_pauses_each_runnable_goal_once_and_resumes_after_a_crash() {
         waiting,
         run.lease(),
         false,
+        FULL,
     )
     .unwrap();
 
@@ -538,7 +539,7 @@ async fn recovery_releases_the_engine_wait_of_a_goal_it_paused() {
     .unwrap();
     drop(crate::StateGuard::acquire(&paths).unwrap());
     let (sender, mut receiver) = mpsc::channel::<crate::journal::Job>(64);
-    let journal = JournalHandle(sender, None);
+    let journal = JournalHandle::new(sender);
     let mut store = Store::in_memory().unwrap();
     let worker = tokio::spawn(async move {
         while let Some(job) = receiver.recv().await {

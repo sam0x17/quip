@@ -216,7 +216,10 @@ async fn context_choices_follow_a_saved_prompt() {
         .await;
     let session = fixture.session(&mut client).await;
     let before = context_choices(&mut client, session.id).await;
-    assert_eq!(before, [32_768, 65_536]);
+    assert_eq!(before, [16_384, 32_768, 65_536]);
+    // About 25,000 estimated tokens: with Quip's own prompt and tools, more
+    // than a 32,768-token ceiling's 24,576-token trigger holds beside room
+    // for a summary.
     let mut settings = startup.settings.clone();
     settings.system_prompt = "Follow the house style. ".repeat(2_600);
     store.update(&startup.stamp, settings).unwrap();
@@ -254,13 +257,14 @@ async fn context_choices_follow_a_saved_reserve() {
         };
         FixedContextCosts::from_system(&system, 0, 0).total()
     };
-    // About 22,500 tokens. A 32,768-token ceiling's automatic 8,192-token
-    // reserve leaves a 24,576-token trigger, which cannot hold them and a
-    // 4,096-token retried summary; the minimum 4,096-token reserve a
-    // configured 2,048 is clamped to leaves 28,672, which can.
-    let prompt = "x".repeat(usize::try_from((22_528 - fixed("")) * 8 / 9).unwrap());
+    // About 22,500 tokens, two for every five bytes of the prompt. A
+    // 32,768-token ceiling's automatic 8,192-token reserve leaves a
+    // 24,576-token trigger, which cannot hold them and room for a summary
+    // (4,252 tokens); the minimum 4,096-token reserve a configured 2,048 is
+    // clamped to leaves 28,672, which can.
+    let prompt = "x".repeat(usize::try_from((22_528 - fixed("")) * 5 / 2).unwrap());
     let cost = fixed(&prompt);
-    assert!((20_481..=24_576).contains(&cost), "{cost}");
+    assert!((20_325..=24_420).contains(&cost), "{cost}");
 
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let startup = store
@@ -319,7 +323,7 @@ fn answer(text: &str) -> String {
 /// A daemon over `endpoint` with a 65,536-token window and a 4,096-token
 /// output limit, which compacts automatically above 49,152 tokens, started
 /// from saved settings it reads again at each turn. Skills are off, so the
-/// fixed prompt is Quip's own prompt and tools, about 10,000 tokens.
+/// fixed prompt is Quip's own prompt and tools, about 4,000 tokens.
 async fn context_daemon(fixture: &Fixture, endpoint: &str) -> (Daemon, Client, SettingsStore) {
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let mut saved = Settings::default();
@@ -364,11 +368,12 @@ async fn display_profile(client: &mut Client) -> DisplayProfile {
     profile
 }
 
-/// About 45,000 estimated tokens. With Quip's prompt and tools a request
-/// that carries it is above the automatic 49,152-token trigger and leaves
-/// room for the output in a 65,536-token window.
+/// About 49,700 estimated tokens. With Quip's prompt and tools a request
+/// that carries it is above the automatic 49,152-token trigger, below the
+/// 61,440-token trigger a 4,096-token reserve leaves, and leaves room for
+/// the output in a 65,536-token window.
 fn long_answer() -> String {
-    "context-settings ".repeat(2_353)
+    "context-settings ".repeat(2_600)
 }
 
 /// With `[context].auto_compaction` off, a request over the trigger is sent
@@ -475,7 +480,7 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
     // Quip's own prompt and tools, estimated: no turn has counted them.
     let fixed_tokens = shown.display.context_policy.unwrap().fixed_tokens;
     assert!(
-        fixed_tokens.is_some_and(|tokens| (8_192..12_288).contains(&tokens)),
+        fixed_tokens.is_some_and(|tokens| (3_072..6_144).contains(&tokens)),
         "{fixed_tokens:?}"
     );
     let configured = ContextPolicyView {
@@ -495,7 +500,7 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
         fixed_counted: false,
     };
     assert_eq!(shown.display.context_policy, Some(configured));
-    assert_eq!(shown.context_choices, [32_768, 65_536]);
+    assert_eq!(shown.context_choices, [16_384, 32_768, 65_536]);
     assert_eq!(
         display_profile(&mut client).await.context_policy,
         Some(configured)

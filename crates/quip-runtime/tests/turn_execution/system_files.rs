@@ -1,7 +1,7 @@
 use super::*;
 use quip_agent::{
-    compaction::{FixedContextCosts, estimate_text},
-    context::{SYSTEM_OVERRIDE_SECTION, project_native},
+    compaction::FixedContextCosts,
+    context::{SYSTEM_OVERRIDE_SECTION, SystemState, project_native},
 };
 use std::path::Path;
 
@@ -156,13 +156,18 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
         }
     );
     // Fixed costs charge the prompt that is sent: the override once and the
-    // replaced product policy not at all.
+    // replaced product policy not at all, as a prompt that is only the sent
+    // text is charged.
     let projection = project_native(&nodes).unwrap();
     assert_eq!(projection.system.content, "product-policy");
     assert_eq!(projection.system.render_prompt(), system_text(&body));
+    let sent = SystemState {
+        content: system_text(&body).to_owned(),
+        ..SystemState::default()
+    };
     assert_eq!(
         FixedContextCosts::from_system(&projection.system, 0, 0).system_prompt,
-        estimate_text(system_text(&body)).tokens + 32
+        FixedContextCosts::from_system(&sent, 0, 0).system_prompt
     );
 
     // Removing the file restores the chat's own base text.

@@ -207,7 +207,7 @@ async fn an_import_is_fitted_to_the_saved_custom_prompt() {
     // Half of the usable tokens, which an import needs at least 8,192 of.
     assert!(fit.budget_tokens >= 4_096, "{fit:?}");
 
-    // A 4,096-token reserve raises the trigger from 49,152 to 61,440 tokens,
+    // A 4,096-token reserve raises the trigger from 24,576 to 28,672 tokens,
     // and half the extra room goes to the budget.
     settings.context.reserve_tokens = Some(4_096);
     let reserved = store.update(&cleared.stamp, settings.clone()).unwrap();
@@ -220,7 +220,7 @@ async fn an_import_is_fitted_to_the_saved_custom_prompt() {
     .unwrap();
     assert_eq!(
         wider.fit.as_ref().expect("an automatic fit").budget_tokens,
-        fit.budget_tokens + 6_144
+        fit.budget_tokens + 2_048
     );
 
     settings.context.reserve_tokens = None;
