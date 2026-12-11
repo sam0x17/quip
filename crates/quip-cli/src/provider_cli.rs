@@ -821,6 +821,7 @@ async fn show_session(
                 "guidance": status.guidance,
             })),
             "endpoint": (!status.endpoint.is_empty()).then_some(&status.endpoint),
+            "transport": status.transport,
             "credential": {"slots": status.credentials},
             "billing": rows.first().and_then(|row| row.external.as_ref()).map(|external| external.billing),
             "model": current,
@@ -922,6 +923,7 @@ fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<
             "models": models.iter().map(ModelLine::json).collect::<Vec<_>>(),
             "not_drivable": report.not_drivable,
             "notices": report.notices.iter().map(|notice| &notice.text).collect::<Vec<_>>(),
+            "pipe": pipe_json(&report),
         }))?;
     } else {
         let mut text = codex_heading(cli.as_ref());
@@ -957,6 +959,30 @@ fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<
     } else {
         Err(CliExit::new(ExitCode::Blocked, codex_phrase(&report)).into())
     }
+}
+
+/// The Codex pipe as `quip provider show codex --json` gives it (CP §3.2,
+/// §9.3, §14.4): the transport rule's choice, the login kind, the daemon
+/// socket, the login, and while the pipe is in play the AGENTS.md block and
+/// the `[otel]` layer; labels only, from files. `null` when the rule
+/// didn't run, as with Codex off.
+fn pipe_json(report: &CodexReport) -> Value {
+    let Some(pipe) = &report.pipe else {
+        return Value::Null;
+    };
+    let in_play = report.pipe_in_play();
+    json!({
+        "choice": pipe.choice,
+        "kind": pipe.kind,
+        "daemon": pipe.daemon,
+        "login": pipe.login,
+        "agents_md": pipe.agents.as_ref().filter(|_| in_play).map(|agents| json!({
+            "path": agents.path,
+            "bytes": agents.bytes,
+            "sha256_prefix": agents.digest,
+        })),
+        "otel": pipe.otel.as_ref().filter(|_| in_play),
+    })
 }
 
 /// One provider's lines and what it makes `quip provider check` exit with.

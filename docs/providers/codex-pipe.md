@@ -113,7 +113,7 @@ Codex's store bills the key's owner.
 ## Checking and troubleshooting
 
 `quip provider show codex` names the transport, the daemon socket's state, the login once read, the AGENTS.md
-block and any `[otel]` table, without connecting. `quip provider check codex` connects to the daemon: its Codex
+block and any `[otel]` table, without connecting; with `--json` they are under `pipe`. `quip provider check codex` connects to the daemon: its Codex
 version and whether Quip has tested it, the originator, and the login. `quip provider doctor codex [--release]`
 adds leftover threads and releases them. The footer shows the plan's usage, such as `plan 12%/40%`, when Codex
 reports it.

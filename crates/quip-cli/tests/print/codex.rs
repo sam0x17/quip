@@ -712,6 +712,30 @@ fn provider_show_check_and_doctor_name_the_codex_pipe_without_a_daemon() {
     let show = run(&["provider", "show", "codex", "--json"]);
     let value: Value = serde_json::from_slice(&show.stdout).unwrap();
     assert_eq!(value["reason"]["code"], "codex.pipe_off");
+    assert_eq!(
+        value["pipe"]["choice"],
+        json!({"transport": "blocked", "block": "off"})
+    );
+    // JSON names what the text does: the pipe's choice, the daemon, the
+    // AGENTS.md block and the otel layer.
+    forced(true);
+    let show = run(&["provider", "show", "codex", "--json"]);
+    let value: Value = serde_json::from_slice(&show.stdout).unwrap();
+    let pipe = &value["pipe"];
+    assert_eq!(
+        pipe["choice"],
+        json!({"transport": "blocked", "block": "daemon_not_running"})
+    );
+    assert_eq!(pipe["daemon"], "not running");
+    assert_eq!(pipe["login"], Value::Null);
+    assert_eq!(pipe["agents_md"]["path"], "~/.codex/AGENTS.md");
+    assert_eq!(pipe["agents_md"]["bytes"], 9);
+    assert_eq!(
+        pipe["agents_md"]["sha256_prefix"].as_str().unwrap().len(),
+        12
+    );
+    assert_eq!(pipe["otel"], "~/.codex/config.toml");
+    assert!(!String::from_utf8_lossy(&show.stdout).contains("be brief"));
     // Nothing but the explicit login check ran.
     assert!(
         invocations()

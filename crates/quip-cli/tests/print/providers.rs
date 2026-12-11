@@ -1028,6 +1028,57 @@ fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat(
     assert_eq!(missing.status.code(), Some(7), "{missing:?}");
 }
 
+/// `--session --json` names the chat's Codex transport as the daemon
+/// resolved it: the pipe, the login kind and the login label.
+#[test]
+fn provider_show_session_json_names_the_chats_codex_transport() {
+    let fixture = Fixture::new();
+    let session_id = fixture.session.id;
+    let mut command = fixture.base_command();
+    command.args([
+        "provider",
+        "show",
+        "codex",
+        "--session",
+        &session_id.to_string(),
+        "--json",
+    ]);
+    let mut state = super::model_flags::chat_models(session_id, ChatModelPreferences::default());
+    state.providers.push(ProviderStatus {
+        provider_id: ExternalProviderId::Codex,
+        state: ProviderState::Ready,
+        code: String::new(),
+        guidance: String::new(),
+        credentials: Vec::new(),
+        endpoint: "Codex pipe".into(),
+        transport: Some(ProviderTransport {
+            transport: "codex-pipe".into(),
+            kind: "chatgpt".into(),
+            login: "ChatGPT login (plus)".into(),
+            plan_usage: None,
+        }),
+    });
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetChatModels { session_id: id } if id == session_id)
+        );
+        reply(&mut stream, &request, ServerResult::ChatModels(state));
+        fixture
+    });
+    let output = command.output().unwrap();
+    drop(server.join().unwrap());
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["provider"], "codex");
+    assert_eq!(value["endpoint"], "Codex pipe");
+    assert_eq!(
+        value["transport"],
+        json!({"transport": "codex-pipe", "kind": "chatgpt", "login": "ChatGPT login (plus)"})
+    );
+}
+
 /// A ready Claude gateway in `~/.claude/settings.json` and the environment.
 fn gateway(fixture: &Providers) -> [(&'static str, &'static str); 1] {
     fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
