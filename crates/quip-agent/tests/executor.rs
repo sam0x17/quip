@@ -51,6 +51,9 @@ mod image_execution;
 #[path = "executor_retry/mod.rs"]
 mod retry_execution;
 
+#[path = "executor_budget/mod.rs"]
+mod budget_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -518,6 +521,7 @@ impl Fixture {
             coordinated: None,
             retry_policy: None,
             retry_clock: None,
+            fixed_counts: Default::default(),
         };
         Self {
             root,
@@ -1674,6 +1678,8 @@ async fn blocked_by_ceiling(rules: usize, ceiling: u64, limit: Option<u64>) -> S
     let TurnOutcome::Blocked { reason } = outcome else {
         panic!("expected a blocked turn, got {outcome:?}");
     };
+    // The endpoint has no tokenizer, so the costs are estimates.
+    assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
     assert_eq!(fixture.saved_run().state, RunState::Blocked);
     assert!(
         fixture
@@ -1688,50 +1694,53 @@ async fn blocked_by_ceiling(rules: usize, ceiling: u64, limit: Option<u64>) -> S
 
 #[tokio::test]
 async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
-    // About 18K estimated tokens of instructions: more than a 16K ceiling
-    // leaves before compaction, and compaction cannot remove them.
-    let reason = blocked_by_ceiling(667, 16_384, None).await;
+    // About 11K estimated tokens of instructions and tools: more than a 16K
+    // ceiling leaves for them and a summary before compaction, and
+    // compaction cannot remove them.
+    let reason = blocked_by_ceiling(1_000, 16_384, None).await;
     assert!(
         reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
         "{reason}"
     );
     assert!(
-        reason.ends_with("choose 32768 tokens or more in /model"),
+        reason.contains("choose 32768 tokens or more in /model"),
         "{reason}"
     );
 }
 
 #[tokio::test]
 async fn the_larger_choice_a_blocked_chat_is_offered_stays_within_the_generation_limit() {
-    // About 27K estimated tokens of instructions: more than a 32K ceiling
-    // leaves before compaction, but within a 64K ceiling's trigger.
-    let unbounded = blocked_by_ceiling(1_000, 16_384, None).await;
+    // About 27K estimated tokens of instructions and tools: more than a 32K
+    // ceiling holds beside a summary, but within a 64K ceiling.
+    let unbounded = blocked_by_ceiling(2_700, 16_384, None).await;
     assert!(
-        unbounded.ends_with("choose 65536 tokens or more in /model"),
+        unbounded.contains("choose 65536 tokens or more in /model"),
         "{unbounded}"
     );
-    // A 48K generation still holds them below its trigger at its limit.
-    let bounded = blocked_by_ceiling(1_000, 16_384, Some(49_152)).await;
+    // A 48K generation still holds them at its limit.
+    let bounded = blocked_by_ceiling(2_700, 16_384, Some(49_152)).await;
     assert!(
-        bounded.ends_with("choose 49152 tokens or more in /model"),
+        bounded.contains("choose 49152 tokens or more in /model"),
         "{bounded}"
     );
 }
 
 #[tokio::test]
 async fn a_generation_limit_too_small_for_the_fixed_prompt_says_to_raise_it_at_any_ceiling() {
-    // About 27K estimated tokens of instructions exceed the 24,576-token
-    // trigger of a 32,768-token generation, Linux's unmeasured default. No
-    // chat ceiling helps, including the limit itself, and the turn is
-    // blocked before compaction with what can.
-    let backend = "the backend's 32768-token context limit cannot hold the chat's system prompt \
-                   and tool schemas";
-    let advice = "shorten the system prompt or project instructions such as AGENTS.md, or raise \
-                  the backend's limit with a capacity measurement or a context_tokens setting";
+    // About 27K estimated tokens of instructions and tools do not fit
+    // beside a summary below the 24,576-token trigger of a 32,768-token
+    // generation, Linux's unmeasured default. No chat ceiling helps,
+    // including the limit itself, and the turn is blocked before compaction
+    // with what can.
+    let advice = "raise the context to 65536 tokens or more with a capacity measurement or a \
+                  context_tokens setting, or shorten the system prompt or project instructions \
+                  such as AGENTS.md";
     for ceiling in [16_384, 32_768] {
-        let reason = blocked_by_ceiling(1_000, ceiling, Some(32_768)).await;
+        let reason = blocked_by_ceiling(2_700, ceiling, Some(32_768)).await;
         assert!(
-            reason.starts_with(backend) && reason.ends_with(advice),
+            reason.starts_with(&format!(
+                "the {ceiling}-token context cannot hold the system prompt and tool schemas"
+            )) && reason.contains(advice),
             "{reason}"
         );
     }

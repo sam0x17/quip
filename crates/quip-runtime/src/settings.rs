@@ -238,10 +238,11 @@ pub enum ExecutionSettings {
 /// The 32,768-token default context passed long-prompt recall on the RTX 4090.
 /// It is a measured lower bound and the automatic context's fallback: a
 /// capacity receipt for this host sets the ceiling of each engine launch.
-/// Quip's system prompt and tool definitions take about 10,000 tokens, so the
-/// earlier 8,192-token default could not hold an agent turn. Reasoning tokens
-/// count against the output limit, which follows the launched context unless
-/// it is pinned.
+/// Measured with the Qwen4 tokenizer, Quip's system prompt and tool definitions
+/// take about 7,300 tokens with the default Lightpanda browser tools (3,200
+/// without them), so the earlier 8,192-token default could not hold an agent
+/// turn. Reasoning tokens count against the output limit, which follows the
+/// launched context unless it is pinned.
 ///
 /// `context_tokens` and `output_tokens` are pins. Saved settings omit a
 /// capacity the user did not choose, and a missing value follows the shipped
@@ -339,8 +340,9 @@ impl ManagedLlamaSettings {
         if self.context_tokens == Some(Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS) {
             found.push(
                 "The saved RTX 4090 profile uses 8,192 context tokens, the previous default. \
-                 Quip's system prompt and tools need about 10,000 tokens, so agent turns cannot \
-                 fit; without the pin the context is 32,768 tokens or a capacity measurement.",
+                 Quip's system prompt and tools need about 7,300 tokens with the browser tools, \
+                 so agent turns cannot fit; without the pin the context is 32,768 tokens or a \
+                 capacity measurement.",
             );
             lines.push(format!(
                 "`context_tokens = {}`",

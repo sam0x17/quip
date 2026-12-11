@@ -755,11 +755,11 @@ async fn compact_keeps_recent_messages_within_the_chat_ceiling() {
 async fn a_ceiling_too_small_for_project_instructions_names_a_larger_choice() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
-    // About 6,750 estimated tokens of project instructions. With Quip's own
+    // About 8,000 estimated tokens of project instructions. With Quip's own
     // prompt and tools they no longer fit below a 16K ceiling's trigger.
     std::fs::write(
         fixture.cwd.join("AGENTS.md"),
-        "Follow this project rule. ".repeat(240),
+        "Follow this project rule. ".repeat(770),
     )
     .unwrap();
     let (daemon, mut client) = fixture
@@ -861,6 +861,9 @@ async fn a_ceiling_too_small_for_project_instructions_names_a_larger_choice() {
         reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
         "{reason}"
     );
-    assert!(reason.ends_with(advice), "{reason}");
+    assert!(reason.contains(advice), "{reason}");
+    // Without a tokenizer endpoint the costs are estimates, and the reason
+    // says how to have them counted.
+    assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
     daemon.stop().await;
 }
