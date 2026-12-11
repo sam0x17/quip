@@ -60,8 +60,12 @@ impl Fixture {
 
     fn base_command(&self) -> ProcessCommand {
         let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"));
+        // A terminal launch reads Pi's agent directory from the environment,
+        // so the caller's must not reach it.
         command
             .env_remove("HOME")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("QUIP_CONFIG_HOME")
             .stdin(Stdio::null())
             .env(
                 "STRAPON_PRIVATE_PRINT_TEST",
