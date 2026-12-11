@@ -347,7 +347,7 @@ impl Supervisor {
         let token = cancellation.clone();
         let candidate = request.clone();
         let kind = request.span_kind();
-        let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, async move {
+        let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
             // Summaries respect the chat's own context ceiling, like its turns.
             let ceiling = inference
                 .context_ceiling(session)

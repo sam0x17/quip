@@ -16,7 +16,7 @@ impl Executor {
             biased;
             _ = cancellation.cancelled() => return interrupted_cancel(PartialResponse::default()),
             _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(PartialResponse::default()),
-            result = span.poll(provider.stream(request)) => result,
+            result = span.poll(|| provider.stream(request)) => result,
         };
         let mut stream = match result {
             Ok(stream) => stream,
@@ -34,7 +34,7 @@ impl Executor {
                 _ = cancellation.cancelled() => return interrupted_cancel(stream.partial().clone()),
                 _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(stream.partial().clone()),
                 _ = progress.wait_for_flush() => { span.work(|| progress.flush()); continue; }
-                event = span.poll(stream.next_event()) => event,
+                event = span.poll(|| stream.next_event()) => event,
             };
             match event {
                 Ok(Some(event)) => {

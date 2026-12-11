@@ -116,7 +116,7 @@ impl Executor {
         // Dropping its caller cancels the token; the worker still records its
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
-            handle.block_on(handoff.scope(async move {
+            handle.block_on(handoff.scope(move || async move {
                 let execute_span = perf::span(perf::Kind::ToolExecute);
                 let result = if let Some(tools) = answer
                     && !answer_permits(tools, &name, &arguments)
@@ -158,8 +158,11 @@ impl Executor {
                         .await
                 };
                 execute_span.finish();
-                let settle = owner.finish_tool(lease, &mut worker_branch, tool, result);
-                let outcome = perf::timed(perf::Kind::ToolSettle, settle).await;
+                let settle_span = perf::span(perf::Kind::ToolSettle);
+                let outcome = owner
+                    .finish_tool(lease, &mut worker_branch, tool, result)
+                    .await;
+                settle_span.finish();
                 (worker_branch, outcome)
             }))
         });

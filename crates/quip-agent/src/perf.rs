@@ -13,6 +13,13 @@
 //! recorded when it ends; one that ends without finishing (cancelled, failed,
 //! or dropped with its future) is marked incomplete. Spans carry kinds,
 //! times, counts and sizes, never content, names or IDs.
+//!
+//! The wrappers that await work ([`timed`], [`run`], [`Handoff::scope`] and
+//! [`Timer::poll`]) take a closure that starts the work and await the future
+//! it returns in place. A wrapper that took the future itself would hold it
+//! twice, once as its argument and once as the future it awaits, and every
+//! task future around it would grow by that much whether or not a sink is
+//! installed.
 
 use std::{
     future::Future,
@@ -190,7 +197,7 @@ pub fn span(kind: Kind) -> Timer {
     Timer(sink().map(|sink| Open::new(sink, kind)))
 }
 
-/// Runs `work` as a span of `kind`.
+/// Runs `work` as a span of `kind`, which is complete when `work` returns.
 pub fn time<T>(kind: Kind, work: impl FnOnce() -> T) -> T {
     let timer = span(kind);
     let output = work();
@@ -198,27 +205,28 @@ pub fn time<T>(kind: Kind, work: impl FnOnce() -> T) -> T {
     output
 }
 
-/// Awaits `future` as a span of `kind`. Dropped before it returns, the span
-/// is incomplete.
-pub async fn timed<T>(kind: Kind, future: impl Future<Output = T>) -> T {
+/// Awaits the work `start` begins as a span of `kind`. Dropped before it
+/// returns, the span is incomplete.
+pub async fn timed<F: Future>(kind: Kind, start: impl FnOnce() -> F) -> F::Output {
     let timer = span(kind);
-    let output = future.await;
+    let output = start().await;
     timer.finish();
     output
 }
 
-/// Awaits `future` as a new run, under a root span of `kind`: `Run` for an
-/// execution, `BranchSummary` or `Compaction` for the runtime's summaries.
-pub async fn run<T>(kind: Kind, future: impl Future<Output = T>) -> T {
+/// Awaits the work `start` begins as a new run, under a root span of `kind`:
+/// `Run` for an execution, `BranchSummary` or `Compaction` for the runtime's
+/// summaries.
+pub async fn run<F: Future>(kind: Kind, start: impl FnOnce() -> F) -> F::Output {
     if sink().is_none() {
-        return future.await;
+        return start().await;
     }
     let context = Context {
         run: RUNS.fetch_add(1, Ordering::Relaxed) + 1,
         next: Arc::new(AtomicU64::new(0)),
         open: AtomicU64::new(0),
     };
-    CONTEXT.scope(context, timed(kind, future)).await
+    CONTEXT.scope(context, timed(kind, start)).await
 }
 
 /// The current task's run and open span, carried to work on another task so
@@ -245,17 +253,17 @@ impl Handoff {
         )
     }
 
-    /// Awaits `future` in the carried run.
-    pub async fn scope<T>(self, future: impl Future<Output = T>) -> T {
+    /// Awaits the work `start` begins in the carried run.
+    pub async fn scope<F: Future>(self, start: impl FnOnce() -> F) -> F::Output {
         match self.0 {
-            None => future.await,
+            None => start().await,
             Some((run, next, open)) => {
                 let context = Context {
                     run,
                     next,
                     open: AtomicU64::new(open),
                 };
-                CONTEXT.scope(context, future).await
+                CONTEXT.scope(context, start()).await
             }
         }
     }
@@ -376,10 +384,10 @@ impl Timer {
         }
     }
 
-    /// Awaits `future`, adding the time spent in its polls to the span's
-    /// `stream_cpu` child.
-    pub async fn poll<F: Future>(&mut self, future: F) -> F::Output {
-        let mut future = pin!(future);
+    /// Awaits the work `start` begins, adding the time spent in its polls to
+    /// the span's `stream_cpu` child.
+    pub async fn poll<F: Future>(&mut self, start: impl FnOnce() -> F) -> F::Output {
+        let mut future = pin!(start());
         let Some(open) = &mut self.0 else {
             return future.await;
         };
@@ -423,6 +431,42 @@ impl Drop for Timer {
     fn drop(&mut self) {
         if let Some(open) = self.0.take() {
             open.end(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{hint::black_box, mem::size_of_val};
+
+    /// The most a wrapper may add to the work it awaits: its timer, the
+    /// run's context and their state, never another copy of the work.
+    const OVERHEAD: usize = 256;
+
+    /// Work that holds 10 KiB across an await.
+    async fn large() -> Result<usize, ()> {
+        let buffer = black_box([1_u8; 10_240]);
+        tokio::task::yield_now().await;
+        Ok(buffer.iter().map(|byte| usize::from(*byte)).sum())
+    }
+
+    #[test]
+    fn wrappers_hold_their_work_once() {
+        let work = size_of_val(&large());
+        assert!(work >= 10_240, "{work}");
+        let mut timer = span(Kind::Generate);
+        let wrapped = [
+            ("timed", size_of_val(&timed(Kind::Commit, large))),
+            ("run", size_of_val(&run(Kind::Run, large))),
+            ("scope", size_of_val(&Handoff::default().scope(large))),
+            ("poll", size_of_val(&timer.poll(large))),
+        ];
+        for (wrapper, size) in wrapped {
+            assert!(
+                size <= work + OVERHEAD,
+                "{wrapper} takes {size} bytes for {work} bytes of work"
+            );
         }
     }
 }

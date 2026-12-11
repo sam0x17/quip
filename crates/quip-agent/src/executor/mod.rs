@@ -308,7 +308,7 @@ impl Executor {
         options: RunOptions<'_>,
     ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
-        let execution = self.execute_inner(lease, cancellation, options, &mut progress);
+        let execution = || self.execute_inner(lease, cancellation, options, &mut progress);
         let result = perf::run(perf::Kind::Run, execution).await;
         progress.finish(&result);
         result
@@ -532,10 +532,9 @@ impl Executor {
                     .last()
                     .is_some_and(|message| message.role != Role::User)
                     && matches!(
-                        perf::timed(
-                            perf::Kind::Commit,
+                        perf::timed(perf::Kind::Commit, || {
                             self.journal.advance_input(lease, InputBoundary::Request)
-                        )
+                        })
                         .await?,
                         InputAdvance::Appended
                     )
@@ -829,7 +828,7 @@ impl Executor {
                         biased;
                         _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
-                        count = perf::timed(perf::Kind::CountTokens, provider.count_tokens(&request)) => count,
+                        count = perf::timed(perf::Kind::CountTokens, || provider.count_tokens(&request)) => count,
                     };
                     match count {
                         Ok(count) => {
@@ -1132,7 +1131,7 @@ impl Executor {
     /// The store checks both and completes the run in one transaction, and
     /// counts the step that ended toward update-only exchanges.
     async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
-        let advance = self.journal.advance_input(lease, InputBoundary::Final);
+        let advance = || self.journal.advance_input(lease, InputBoundary::Final);
         match perf::timed(perf::Kind::Commit, advance).await? {
             InputAdvance::Appended => Ok(FinalBoundary::Steered),
             InputAdvance::Mail => Ok(FinalBoundary::Mail),

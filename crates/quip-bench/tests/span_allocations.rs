@@ -12,10 +12,10 @@ static ALLOCATOR: cap::Cap<System> = cap::Cap::new(System, usize::MAX);
 
 /// Every hook the executor calls, as it calls them.
 async fn hooks() {
-    perf::run(Kind::Run, async {
+    let outcome = perf::run(Kind::Run, || async {
         let mut generate = perf::span(Kind::Generate);
         assert!(!generate.is_recorded());
-        let stream = generate.poll(async { 3 }).await;
+        let stream = generate.poll(|| async { 3 }).await;
         generate.opened();
         generate.event(stream);
         generate.work(|| ());
@@ -23,14 +23,15 @@ async fn hooks() {
         generate.bytes(stream);
         generate.finish();
         perf::time(Kind::ContextCosts, || ());
-        perf::timed(Kind::Commit, async {}).await;
+        perf::timed(Kind::Commit, || async { Ok::<_, ()>(()) }).await?;
         perf::span(Kind::RetryWait).end(false);
         drop(perf::span(Kind::Admission));
         Handoff::current()
-            .scope(perf::timed(Kind::ToolExecute, async {}))
-            .await;
+            .scope(|| perf::timed(Kind::ToolSettle, || async { Err::<(), _>(()) }))
+            .await
     })
     .await;
+    assert_eq!(outcome, Err(()));
 }
 
 #[test]

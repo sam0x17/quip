@@ -2851,10 +2851,14 @@ call, in `executor/{mod,journal,model,retry,tools}.rs`. `generate` polls the
 provider's stream through its timer, which sums the executor's own time in
 those polls and in preview publishing into a `stream_cpu` child. A timer
 dropped before it finishes, by a cancelled or failed request or a dropped
-future, records its span as incomplete. A new executor stage that spends
-time the timing breakdown should see needs a span kind, a `Kind::name`, a
-category in `quip-bench`'s `scenarios/timing.rs`, and, if a tool round always
-records it, a place in `TURN_KINDS`.
+future, records its span as incomplete. The wrappers that await work
+(`perf::timed`, `perf::run`, `Handoff::scope` and `Timer::poll`) take a
+closure that starts it, so they hold the future it returns once, in place: a
+wrapper that took the future itself would hold it twice, and a test in
+`perf.rs` bounds what each adds to 10 KiB of work. A new executor stage that
+spends time the timing breakdown should see needs a span kind, a
+`Kind::name`, a category in `quip-bench`'s `scenarios/timing.rs`, and, if a
+tool round always records it, a place in `TURN_KINDS`.
 
 The units run with the crates' tests. `perf_execution::spans_follow_each_run`
 reruns the executor test binary for one ignored test, which installs a
@@ -2868,6 +2872,7 @@ cargo test -p quip-runtime --features server --lib perf_trace --locked
 cargo test -p quip-store --test record_bytes --locked
 cargo test -p quip-tui --lib frame_trace --locked
 cargo test -p quip-agent --test executor perf_execution --locked
+cargo test -p quip-agent --lib perf --locked
 cargo test -p quip-bench --test span_allocations --locked
 cargo test -p quip-bench --lib trace --locked
 cargo test -p quip-bench --lib timing --locked

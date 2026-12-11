@@ -16,10 +16,11 @@ impl Executor {
         &self,
         command: Command,
     ) -> Result<CommandExecution, ExecutorError> {
+        // The journal's future is boxed, so the closure holds only its box.
         let execution = self
             .journal
             .execute_with_disposition(CommandRequest::new(command));
-        Ok(perf::timed(perf::Kind::Commit, execution).await?)
+        Ok(perf::timed(perf::Kind::Commit, || execution).await?)
     }
     pub(super) async fn append(
         &self,
