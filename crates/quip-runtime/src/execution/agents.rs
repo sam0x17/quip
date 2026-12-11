@@ -99,8 +99,9 @@ impl Coordination {
     }
 
     /// The `[tools]` settings for a chat's tool selection: the saved table
-    /// in force, which stays what it last read while it cannot be read, as
-    /// the ceiling then holds the work.
+    /// in force, never wider than that of the last file read whole, which
+    /// stays what it was while it cannot be read, as the ceiling then holds
+    /// the work.
     pub(super) fn tools(&self) -> ToolSettings {
         self.saved_settings.as_ref().map_or_else(
             || self.initial_tools.clone(),

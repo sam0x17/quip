@@ -2,20 +2,19 @@
 //!
 //! The agent permissions, the Lightpanda switch, the MCP servers, the
 //! extensions and `[tools]` are read again before every model request and
-//! tool call. A
-//! strict parse of the whole file would let an unrelated mistake, or a
-//! table that a newer Quip added, take all of them away in the middle of a
-//! turn. These readers parse only their own tables, and the agent reader
-//! also skips unknown keys inside `[agents]`, such as a newer Quip's
-//! `[agents.child_models]`.
+//! tool call. A strict parse of the whole file would let an unrelated
+//! mistake, or a table that a newer Quip added, take all of them away in the
+//! middle of a turn. These readers parse only their own tables, and the
+//! agent reader also skips unknown keys inside `[agents]`, such as a newer
+//! Quip's `[agents.child_models]`.
 //!
-//! A file this build cannot read whole never widens the agent tables, so a
-//! misspelled `[agents.permission]` or `max_depht` cannot read as the
-//! defaults' full access. What the rest of such a file allows is narrowed to
-//! the tables of the last file read whole, or before one, the tables the
-//! daemon started with: a narrowing applies at once, and a widening waits
-//! until the file is fixed. `[mcp]` and `[extensions]` that cannot be read
-//! leave the last ones that did in force.
+//! A file this build cannot read whole never widens the agent tables or
+//! `[tools]`, so a misspelled `[agents.permission]`, `max_depht` or `[tool]`
+//! cannot read as the defaults' full access. What the rest of such a file
+//! allows is narrowed to the tables of the last file read whole, or before
+//! one, the tables the daemon started with: a narrowing applies at once, and
+//! a widening waits until the file is fixed. `[mcp]` and `[extensions]` that
+//! cannot be read leave the last ones that did in force.
 //!
 //! Each [`SettingsStore`] remembers what its readers last found. While the
 //! file's device, inode, size and timestamps are those it last read, and
@@ -27,7 +26,8 @@
 //! it writes the new file; after that, no file means the defaults. The
 //! directory's modification time tells how long it has been gone, so a
 //! reader that looks after a long pause sees the defaults at once. A file
-//! that a newer Quip saved keeps the agent tables last in force.
+//! that a newer Quip saved keeps the agent tables and `[tools]` last in
+//! force.
 
 use super::{
     ExtensionsSettings, McpSettings, SETTINGS_SCHEMA_VERSION, Settings, SettingsError,
@@ -149,10 +149,14 @@ pub(super) struct Recent {
     mcp_parsed: Option<(Arc<[u8]>, McpSettings)>,
     /// The last valid `[extensions]` parse and the contents it parsed.
     extensions_parsed: Option<(Arc<[u8]>, ExtensionsSettings)>,
-    /// The last `[tools]` that read, or before one, the daemon's startup
+    /// The `[tools]` of the last file read whole, or before one, the table
+    /// the daemon started with: the most a file read only in part allows.
+    tools_whole: Option<quip_types::ToolSettings>,
+    /// The `[tools]` last in force, or before one, the daemon's startup
     /// table.
     tools: Option<quip_types::ToolSettings>,
-    /// The last `[tools]` parse, valid or not, and the contents it parsed.
+    /// The last `[tools]` parse, whatever it found, and the contents it
+    /// parsed.
     tools_parsed: Option<(Arc<[u8]>, tools::Parse)>,
 }
 
@@ -446,17 +450,10 @@ fn parse_agents(bytes: &[u8]) -> Parsed {
         Ok(document) => document,
         Err(error) => return Parsed::Unreadable(syntax(text, error.span())),
     };
-    match document
-        .get("schema_version")
-        .and_then(Item::as_integer)
-        .and_then(|version| u32::try_from(version).ok())
-    {
-        Some(SETTINGS_SCHEMA_VERSION) => {}
-        Some(newer) if newer > SETTINGS_SCHEMA_VERSION => return Parsed::Newer(newer),
-        Some(other) => {
-            return Parsed::Unreadable(format!("schema_version {other} is unsupported"));
-        }
-        None => return Parsed::Unreadable("schema_version is missing".into()),
+    match schema(document.as_table()) {
+        Schema::Current => {}
+        Schema::Newer(version) => return Parsed::Newer(version),
+        Schema::Unreadable(keys) => return Parsed::Unreadable(keys),
     }
     let lightpanda = document.get("lightpanda").map_or(Some(true), Item::as_bool);
     let (agents, rest, skipped) = match read_agents(text.to_owned()) {
@@ -481,6 +478,30 @@ fn parse_agents(bytes: &[u8]) -> Parsed {
     Parsed::Tables {
         tables: AgentTables { agents, lightpanda },
         unread: (!unread.is_empty()).then(|| unread.join(", ")),
+    }
+}
+
+/// What a file's `schema_version` lets this build do with it.
+enum Schema {
+    /// This build's version: the file can be read.
+    Current,
+    /// A newer Quip saved the file, with this version.
+    Newer(u32),
+    /// The version is missing, or older than any this build reads.
+    Unreadable(String),
+}
+
+/// The schema of the file whose top level is `root`.
+fn schema(root: &toml_edit::Table) -> Schema {
+    match root
+        .get("schema_version")
+        .and_then(Item::as_integer)
+        .and_then(|version| u32::try_from(version).ok())
+    {
+        Some(SETTINGS_SCHEMA_VERSION) => Schema::Current,
+        Some(newer) if newer > SETTINGS_SCHEMA_VERSION => Schema::Newer(newer),
+        Some(other) => Schema::Unreadable(format!("schema_version {other} is unsupported")),
+        None => Schema::Unreadable("schema_version is missing".into()),
     }
 }
 

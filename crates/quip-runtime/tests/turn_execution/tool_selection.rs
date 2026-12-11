@@ -2,9 +2,10 @@
 //! offer and which calls start, for a durable chat and for a temporary one,
 //! whose flags live in its memory journal. A change saved between turns
 //! applies to the next one. The `[tools]` settings narrow every chat at the
-//! next check, mid-turn and without a restart, and a `[tools]` table that
-//! cannot be read holds the turn until it is fixed.
-use super::permissions_live::{advertised, begin, saved, say, start, system_patches};
+//! next check, mid-turn and without a restart, a file this build cannot read
+//! whole never widens them, and a `[tools]` table that cannot be read holds
+//! the turn until it is fixed.
+use super::permissions_live::{advertised, begin, follow_up, saved, say, start, system_patches};
 use super::*;
 use quip_runtime::SettingsStore;
 
@@ -354,6 +355,68 @@ async fn an_invalid_tools_table_holds_the_turn_until_it_is_fixed() {
     assert!(!advertised(&second, "bash"), "{second}");
     assert!(advertised(&second, "write"), "{second}");
     say(&mut stream, "Saved.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// The review's case: a hand edit that renames `[tools]` to `[tool]` leaves
+/// a file this build cannot read whole, whose rest reads as no exclusion.
+/// The exclusion stays in force: the turn's next request still leaves `bash`
+/// out, and a call to it is refused without starting. Once the file reads
+/// whole again, without the exclusion, the next turn offers `bash`.
+#[tokio::test]
+async fn a_renamed_tools_table_keeps_its_exclusion_until_the_file_reads_whole() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    set_exclude(&store, Some(r#"["bash"]"#));
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut stream, first) = request(&listener).await;
+    assert!(!advertised(&first, "bash"), "{first}");
+
+    let excluded = fs::read_to_string(fixture.paths.config.join("settings.toml")).unwrap();
+    let renamed = excluded.replace("[tools]\n", "[tool]\n");
+    assert_ne!(renamed, excluded);
+    rewrite(&fixture, &renamed);
+    assert!(
+        store.load().is_err(),
+        "this build cannot read the file whole"
+    );
+    reply(
+        &mut stream,
+        &tool("bash-1", "bash", json!({"command": "echo never"})),
+    )
+    .await;
+    let (mut stream, second) = request(&listener).await;
+    assert!(!advertised(&second, "bash"), "{second}");
+    assert!(advertised(&second, "write"), "{second}");
+    let refusal = "bash is turned off by tools.exclude in Quip settings.";
+    assert!(second["messages"].to_string().contains(refusal), "{second}");
+    say(&mut stream, "Noted.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let [call] = <[ToolInvocation; 1]>::try_from(invocations(&mut client, run.id).await).unwrap();
+    assert_eq!(
+        call.outcome.unwrap().structured_content,
+        json!({"tool_selection_denied": {"tool": "bash", "source": "settings"}, "not_started": true})
+    );
+
+    let fixed = renamed.replace("[tool]\nexclude = [\"bash\"]\n", "");
+    assert_ne!(fixed, renamed);
+    rewrite(&fixture, &fixed);
+    assert!(store.load().is_ok(), "the file reads whole again");
+    let run = follow_up(&mut client, &session).await;
+    let (mut stream, third) = request(&listener).await;
+    assert!(advertised(&third, "bash"), "{third}");
+    say(&mut stream, "Done.").await;
     assert_eq!(
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
