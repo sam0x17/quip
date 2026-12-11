@@ -181,3 +181,76 @@ async fn saving_the_built_in_skills_on_offers_them_at_the_next_turn() {
     assert!(!offered("off again").await);
     daemon.stop().await;
 }
+
+async fn inventory(client: &mut Client, session_id: SessionId) -> ResourceInventory {
+    let ServerResult::SessionResources(resources) =
+        ask(client, ClientAction::GetSessionResources { session_id }).await
+    else {
+        panic!("expected resource inventory");
+    };
+    resources
+}
+
+/// The inventory lists the built-in skill, as turns offer it, as a user
+/// skill without a package, at the file discovery found. A skill of the same
+/// name from any other root replaces it without a collision warning, the
+/// project's included.
+#[tokio::test]
+async fn the_inventory_lists_the_built_in_skill_and_another_one_replaces_it_quietly() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture
+        .start_config(Some(config("http://127.0.0.1:1/v1/chat/completions")))
+        .await;
+    let home = fixture.paths.state.parent().unwrap().join("empty home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(fixture.cwd.join(".git")).unwrap();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                (OsString::from("HOME"), home.into_os_string()),
+                (OsString::from("SHELL"), OsString::from("/bin/sh")),
+            ],
+        )
+        .await;
+    let listed = inventory(&mut client, session.id).await;
+    let skill = listed
+        .skills
+        .iter()
+        .find(|skill| skill.name == NAME)
+        .expect("the built-in skill is listed");
+    assert_eq!(skill.scope, ResourceScope::User);
+    assert_eq!(skill.package, None);
+    assert!(
+        skill.path.ends_with(&format!(
+            "skills/builtin/{}/{NAME}/SKILL.md",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{}",
+        skill.path
+    );
+
+    let project = fixture.cwd.join(".agents/skills").join(NAME);
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("SKILL.md"),
+        format!("---\nname: {NAME}\ndescription: The project's own.\n---\nBody.\n"),
+    )
+    .unwrap();
+    let listed = inventory(&mut client, session.id).await;
+    let skills: Vec<_> = listed
+        .skills
+        .iter()
+        .filter(|skill| skill.name == NAME)
+        .collect();
+    assert_eq!(skills.len(), 1, "{skills:?}");
+    assert_eq!(skills[0].scope, ResourceScope::Project);
+    assert_eq!(skills[0].description, "The project's own.");
+    assert!(
+        listed.skill_diagnostics.is_empty(),
+        "{:?}",
+        listed.skill_diagnostics
+    );
+    drop(client);
+    daemon.stop().await;
+}

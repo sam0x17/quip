@@ -263,13 +263,13 @@ async fn serve_inner(
                 automatic_compaction: true,
             })
         });
-        // Taken before the supervisor owns the config, so inventories list what turns offer.
-        let turns = execution.as_ref().map(crate::resources::TurnResources::new);
         let foreign_imports = crate::interchange::ForeignServices::new(
             execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
             crate::EnvironmentStore::open(&paths.state).ok(),
         );
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings)).transpose()?;
+        // Inventories list what the supervisor's turns offer.
+        let turns = supervisor.as_ref().map(Supervisor::turn_resources);
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
             supervisor.recover_jobs().await?;

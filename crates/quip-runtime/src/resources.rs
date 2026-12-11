@@ -9,6 +9,7 @@ use crate::{
     extensions::{self, ExtensionSource},
     journal::JournalHandle,
     preparation,
+    settings::LiveSettings,
 };
 use budget::Omitted;
 use quip_tools::{
@@ -23,25 +24,97 @@ use quip_types::*;
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, OnceLock, atomic::AtomicBool},
 };
 use tokio::sync::Semaphore;
+
+/// The skills shipped with Quip. The daemon writes them under its state
+/// directory at most once: at start when the settings offer them, or else
+/// for the first turn or inventory whose settings do. Turns and inventories
+/// share one, so both find the same root.
+#[derive(Clone)]
+pub(crate) struct BuiltinSkills {
+    state: PathBuf,
+    /// `None` once they could not be written.
+    root: Arc<OnceLock<Option<PathBuf>>>,
+}
+
+impl BuiltinSkills {
+    pub(crate) fn new(state: &Path) -> Self {
+        Self {
+            state: state.to_owned(),
+            root: Arc::default(),
+        }
+    }
+
+    /// Their root when `settings` offer them, written first if need be.
+    pub(crate) fn root(&self, settings: &SkillSettings) -> Option<&PathBuf> {
+        if !(settings.enabled && settings.builtin) {
+            return None;
+        }
+        self.root
+            .get_or_init(|| match skills::materialize_builtin(&self.state) {
+                Ok(materialized) => Some(materialized.root),
+                Err(error) => {
+                    // Chats still run, without the built-in skills.
+                    eprintln!("quip: the built-in skills could not be written: {error}");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// `paths` with their root when `settings` offer them and `paths`, as
+    /// explicit paths may, name none.
+    pub(crate) fn add(&self, paths: SkillPaths, settings: &SkillSettings) -> SkillPaths {
+        match (&paths.builtin, self.root(settings)) {
+            (None, Some(root)) => paths.with_builtin(root),
+            _ => paths,
+        }
+    }
+}
 
 /// What a daemon with inference gives its chats' turns, so a chat's
 /// inventory lists what its next turn is offered.
 pub(crate) struct TurnResources {
     skills: TurnSkills,
+    /// The saved settings turns read when they start. Without them turns
+    /// keep the skill settings the daemon started with.
+    live: Option<Arc<LiveSettings>>,
     /// Whether the agent permissions in settings decide if extensions run,
     /// as they do for every daemon started from settings.
     agents_from_settings: bool,
 }
 
 impl TurnResources {
-    pub fn new(config: &ExecutionConfig) -> Self {
+    pub fn new(
+        config: &ExecutionConfig,
+        live: Option<Arc<LiveSettings>>,
+        builtin: BuiltinSkills,
+    ) -> Self {
         Self {
-            skills: TurnSkills::new(config),
+            skills: TurnSkills::new(config, builtin),
+            live,
             agents_from_settings: config.agents_from_settings,
         }
+    }
+
+    /// The discovery a turn starting now runs, with the skill settings it
+    /// reads. Reading the live settings can wait on the file system, so
+    /// this runs on a resource worker.
+    fn skills(&self) -> TurnSkills {
+        let mut skills = self.skills.clone();
+        if let Some(live) = &self.live {
+            skills.settings = live.current().skills.skill_settings();
+        }
+        skills
+    }
+
+    /// Which saved revisions the daemon applies, which settings wait for a
+    /// restart and why the file cannot be read, as a lifecycle inspection
+    /// reports them. `None` without live settings.
+    fn settings_status(&self) -> Option<LiveSettingsStatus> {
+        self.live.as_ref().map(|live| live.status())
     }
 }
 
@@ -54,14 +127,18 @@ struct TurnSkills {
     /// `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
     paths: Option<SkillPaths>,
     limits: DiscoveryLimits,
+    /// The skills shipped with Quip, which only a daemon with inference
+    /// writes.
+    builtin: Option<BuiltinSkills>,
 }
 
 impl TurnSkills {
-    fn new(config: &ExecutionConfig) -> Self {
+    fn new(config: &ExecutionConfig, builtin: BuiltinSkills) -> Self {
         Self {
             settings: config.skill_settings.clone(),
             paths: config.skill_paths.clone(),
             limits: config.skill_limits.clone(),
+            builtin: Some(builtin),
         }
     }
 
@@ -78,6 +155,7 @@ impl TurnSkills {
                 max_index_bytes: 64 * 1024,
                 ..DiscoveryLimits::default()
             },
+            builtin: None,
         }
     }
 
@@ -89,7 +167,7 @@ impl TurnSkills {
         settings: &Result<Option<Settings>, String>,
     ) -> Option<Self> {
         match (turns, settings) {
-            (Some(turns), _) => Some(turns.skills.clone()),
+            (Some(turns), _) => Some(turns.skills()),
             (None, Ok(settings)) => Some(Self::from_settings(settings.as_ref())),
             (None, Err(_)) => None,
         }
@@ -106,11 +184,14 @@ impl TurnSkills {
         if !self.settings.enabled {
             return Ok(None);
         }
-        let Some(paths) =
+        let Some(mut paths) =
             skill_paths(self.paths.as_ref(), chat.environment, chat.cwd, chat.config)?
         else {
             return Ok(None);
         };
+        if let Some(builtin) = &self.builtin {
+            paths = builtin.add(paths, &self.settings);
+        }
         #[cfg(test)]
         slow_discovery(chat.environment, cancelled);
         skills::discover_with_cancellation(&paths, &self.settings, &self.limits, cancelled)

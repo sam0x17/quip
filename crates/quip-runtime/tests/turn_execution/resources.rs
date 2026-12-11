@@ -18,6 +18,15 @@ async fn inventory(client: &mut Client, session_id: SessionId) -> ResourceInvent
     resources
 }
 
+/// The inventory's skills before the built-in one, which comes last and
+/// which the built-in skill tests check.
+pub(super) fn own_skills(skills: &[SkillInfo]) -> &[SkillInfo] {
+    match skills.split_last() {
+        Some((last, own)) if last.name == "conversation-transfer" => own,
+        _ => skills,
+    }
+}
+
 async fn user_turn(client: &mut Client, session: &Session, text: &str) -> Run {
     let ServerResult::Branch(branch) = ask(
         client,
@@ -486,7 +495,7 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
         model_invocable: true,
     };
     assert_eq!(
-        resources.skills,
+        own_skills(&resources.skills),
         [
             user("edit", "Edit prose.", &edit),
             SkillInfo {
@@ -751,8 +760,7 @@ async fn project_and_pi_user_skills_are_listed_with_their_scope_and_expand() {
         .to_string_lossy()
         .into_owned();
     assert_eq!(
-        resources
-            .skills
+        own_skills(&resources.skills)
             .iter()
             .map(|skill| (skill.name.as_str(), skill.path.as_str(), skill.scope))
             .collect::<Vec<_>>(),
@@ -894,8 +902,10 @@ async fn invalid_settings_leave_an_inventory_that_names_their_error() {
         [("local".into(), Some(ResourceScope::Project))]
     );
     assert!(broken.extensions.is_empty());
-    assert_eq!(broken.skills.len(), 1);
-    assert_eq!(broken.skills[0].path, edit);
+    let [kept] = own_skills(&broken.skills) else {
+        panic!("{:?}", broken.skills);
+    };
+    assert_eq!(kept.path, edit);
     let [error] = &broken.context_diagnostics[..] else {
         panic!("{:?}", broken.context_diagnostics);
     };
@@ -1305,4 +1315,71 @@ async fn skill_commands_find_only_the_skills_the_chats_turns_would() {
     drop(client);
     daemon.stop().await;
     drop(listener);
+}
+
+/// With live settings, a saved `[skills]` reaches the inventory as it reaches
+/// the chat's next turn, without a restart.
+#[tokio::test]
+async fn the_inventory_follows_saved_skill_settings_as_the_next_turn_does() {
+    use super::settings::{stop, system, turn};
+    use quip_runtime::{ServeOptions, SettingsBaseline};
+
+    let (listener, endpoint) = listener().await;
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    skill(
+        &home,
+        ".codex/skills/edit",
+        "name: edit\ndescription: Edit prose",
+    );
+    let store = SettingsStore::open(&f.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.skills.codex = false;
+    let startup = store.initialize(saved.clone()).unwrap();
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.skill_settings = saved.skills.skill_settings();
+    let (daemon, mut client) = f
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    let session = f
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("HOME".into(), home.into_os_string()),
+                ("SHELL".into(), "/bin/sh".into()),
+            ],
+        )
+        .await;
+    let lists_edit =
+        |inventory: &ResourceInventory| inventory.skills.iter().any(|skill| skill.name == "edit");
+    assert!(!lists_edit(&inventory(&mut client, session.id).await));
+
+    saved.skills.codex = true;
+    store.update(&startup.stamp, saved).unwrap();
+    assert!(lists_edit(&inventory(&mut client, session.id).await));
+    let run = turn(&mut client, &session, "after the save").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(system(&body).contains("\"name\":\"edit\""), "{body}");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
 }

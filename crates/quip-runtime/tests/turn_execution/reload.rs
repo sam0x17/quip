@@ -121,7 +121,8 @@ async fn a_reload_reads_the_chats_resources_again_also_with_invalid_settings() {
         .await;
     let before = reload(&mut client, session.id).await;
     assert_eq!(before.mcp, McpReload::Restarted);
-    assert!(before.inventory.templates.is_empty() && before.inventory.skills.is_empty());
+    assert!(before.inventory.templates.is_empty());
+    assert!(super::resources::own_skills(&before.inventory.skills).is_empty());
 
     // Resources added after the daemon started are listed by the next reload.
     write(
@@ -135,8 +136,10 @@ async fn a_reload_reads_the_chats_resources_again_also_with_invalid_settings() {
     let after = reload(&mut client, session.id).await;
     assert_eq!(after.inventory.templates.len(), 1);
     assert_eq!(after.inventory.templates[0].name, "review");
-    assert_eq!(after.inventory.skills.len(), 1);
-    assert_eq!(after.inventory.skills[0].name, "edit");
+    let [edit] = super::resources::own_skills(&after.inventory.skills) else {
+        panic!("{:?}", after.inventory.skills);
+    };
+    assert_eq!(edit.name, "edit");
     assert!(after.inventory.context_diagnostics.is_empty());
 
     // An invalid settings file does not fail the reload: the inventory names
