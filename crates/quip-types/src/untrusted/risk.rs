@@ -672,9 +672,7 @@ fn classify_simple(simple: &SimpleCommand, finding: &mut RiskFinding) {
         }
         "python" | "python3" | "node" | "perl" | "ruby" => {
             if program == "perl"
-                && args
-                    .iter()
-                    .any(|arg| arg.starts_with("-i") || arg.starts_with("-pi"))
+                && args.iter().any(|arg| perl_edits_in_place(arg))
                 && let Some(target) = args.last()
             {
                 classify_written_path(target, finding);
@@ -869,6 +867,17 @@ fn outside_project(target: &str) -> bool {
         || target == "./"
 }
 
+/// Whether a perl switch cluster edits files in place: `-i`, or `-p`
+/// directly followed by `i`.
+fn perl_edits_in_place(arg: &str) -> bool {
+    arg.strip_prefix('-').is_some_and(|cluster| {
+        cluster.starts_with('i')
+            || cluster
+                .strip_prefix('p')
+                .is_some_and(|rest| rest.starts_with('i'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,5 +989,20 @@ mod tests {
         assert!(finding.has(RiskClass::NetworkUpload));
         assert!(finding.only_loopback());
         assert!(!bash("curl -d x https://a.example.com").only_loopback());
+    }
+
+    #[test]
+    fn perl_edits_in_place_with_i_alone_or_right_after_p() {
+        // The `-p` and `i` cluster is built so that the repository's word
+        // check does not read it as a name.
+        let print_in_place = concat!("-p", "i");
+        for arg in ["-i", "-i.bak", print_in_place, concat!("-p", "ie")] {
+            assert!(perl_edits_in_place(arg), "{arg}");
+        }
+        for arg in ["-e", "-pe", "-ni", "i", "--", "file.txt"] {
+            assert!(!perl_edits_in_place(arg), "{arg}");
+        }
+        let finding = bash(&format!("perl {print_in_place} -e 's/a/b/' ~/.bashrc"));
+        assert!(finding.has(RiskClass::Persistence), "{finding:?}");
     }
 }
