@@ -19,7 +19,7 @@
 //!    ends;
 //! 4. stops the daemon and divides each turn's wall time with the daemon's
 //!    spans and the proxy's timestamps, as the traced pass does with the
-//!    fake backend's ([`timing`]).
+//!    fake backend's (`scenarios::timing`).
 //!
 //! A measured turn whose first model request took more than [`COLD_FACTOR`]
 //! times the measured turns' median time to first delta is a cold load (the
@@ -82,7 +82,7 @@ pub const PROMPT: &str = "Answer in one short sentence and use no tools: \
 which colour is the sky on a clear day?";
 /// Room left below the admission limit for the generator, which may
 /// overshoot a profile's nominal tokens a little, in percent.
-const GENERATOR_SLACK_PERCENT: u64 = 1;
+pub const GENERATOR_SLACK_PERCENT: u64 = 1;
 /// On Linux a fixture holds at most a quarter of the available memory at
 /// this many bytes per nominal token: the journal, the daemon's projection
 /// and request, and the copies a turn makes.
