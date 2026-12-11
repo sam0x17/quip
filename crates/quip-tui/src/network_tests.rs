@@ -60,6 +60,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         summary: None,
         shell: None,
         extensions: Default::default(),
+        provider_checks: Default::default(),
         viewing_older: false,
         staged_import: None,
     }
@@ -1565,6 +1566,105 @@ async fn extension_commands_bind_their_own_connection_and_refuse_a_changed_chat(
         assert!(matches!(
             rx.recv().await,
             Some(Update::ExtensionCommand { result: Err(message), .. }) if message.contains("active chat changed")
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn provider_checks_run_on_their_own_connection_and_report_refusals() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let report = ProviderCheckReport {
+            session_id: id,
+            provider: ExternalProviderId::Codex,
+            provenance: Vec::new(),
+            checks: vec![ProviderCheckLine {
+                name: "providers.codex.cli".into(),
+                level: CheckLevel::Ok,
+                detail: "Codex 0.175.0 on PATH".into(),
+            }],
+            checked_at: 1,
+        };
+        let server = {
+            let (session, report) = (session.clone(), report.clone());
+            tokio::spawn(async move {
+                for attempt in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(socket);
+                    let bind = read_request(&mut stream).await;
+                    assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
+                    reply(&mut stream, &bind, ServerResult::BoundSession { session: session.clone(), ephemeral: true }).await;
+                    let next = read_request(&mut stream).await;
+                    assert!(matches!(
+                        next.action,
+                        ClientAction::CheckProvider { session_id, provider: ExternalProviderId::Codex }
+                            if session_id == id
+                    ));
+                    if attempt == 0 {
+                        reply(&mut stream, &next, ServerResult::ProviderCheck(Box::new(report.clone()))).await;
+                    } else {
+                        // An older daemon can't read the action.
+                        reply_result(
+                            &mut stream,
+                            &next,
+                            Err(ProtocolError {
+                                code: ErrorCode::InvalidRequest,
+                                message: "the daemon cannot read this request; run `quip restart`"
+                                    .into(),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        // A pending chat receipt doesn't hold the check back.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        let check = Action::CheckProvider {
+            session_id: id,
+            provider: ExternalProviderId::Codex,
+        };
+        worker.handle(check).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ProviderCheck { session_id, provider: ExternalProviderId::Codex, result: Ok(received) })
+                if session_id == id && *received == report
+        ));
+        worker
+            .handle(Action::CheckProvider {
+                session_id: id,
+                provider: ExternalProviderId::Codex,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ProviderCheck { result: Err(message), .. }) if message.contains("quip restart")
+        ));
+        server.await.unwrap();
+        worker.attached = None;
+        worker
+            .handle(Action::CheckProvider {
+                session_id: id,
+                provider: ExternalProviderId::Claude,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ProviderCheck { result: Err(message), .. }) if message.contains("active chat changed")
         ));
     })
     .await

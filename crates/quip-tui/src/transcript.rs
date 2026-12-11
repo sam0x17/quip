@@ -1313,6 +1313,18 @@ pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'stati
     rows.finish(width)
 }
 
+/// [`text_rows`] for styled spans: Pi's `Text` with one column of padding.
+pub(crate) fn span_rows(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let safe: Vec<Span<'_>> = spans
+        .iter()
+        .map(|span| Span::styled(safe_text(&span.content), span.style))
+        .collect();
+    let mut rows = Rows::default();
+    rows.styled(&safe, width, Style::default(), true);
+    rows.finish(width)
+}
+
 /// Wrap a bounded transient preview using the same terminal-safe path as history.
 pub(crate) fn wrap_preview(text: &str, width: u16) -> Vec<Line<'static>> {
     let width = width.max(1);

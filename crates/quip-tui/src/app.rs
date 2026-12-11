@@ -4,6 +4,7 @@ pub(crate) mod completion;
 mod delete;
 mod extensions;
 mod input;
+mod login;
 mod models;
 mod picker;
 pub(crate) mod render;
@@ -198,6 +199,7 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
+                    app.apply_login(&actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
@@ -371,6 +373,8 @@ struct App {
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
     models: models::Controls,
+    /// `/login`'s selector or provider panel, and the chat's Rechecks.
+    login: login::Login,
     tree: Option<tree::Picker>,
     compaction: Option<compaction::State>,
     shells: Vec<UserShellRecord>,
@@ -446,6 +450,7 @@ impl Default for App {
             settings_source: None,
             settings: None,
             models: models::Controls::default(),
+            login: login::Login::default(),
             tree: None,
             compaction: None,
             shells: Vec::new(),
@@ -682,6 +687,8 @@ impl App {
                     if !self.pending {
                         self.cancel_delete();
                     }
+                } else if self.login.dialog.is_some() && self.screen != Screen::Picker {
+                    self.paste_login_search(&text);
                 } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
                 } else if let Some(modal) = self
@@ -829,6 +836,7 @@ impl App {
                 }
                 self.model = None;
                 self.models = models::Controls::default();
+                self.login = login::Login::default();
                 self.usage = None;
                 self.totals = TokenUsage::default();
                 self.usage_tail = None;
@@ -906,8 +914,22 @@ impl App {
                 change,
                 error,
             } => {
+                if let Some(error) = &error
+                    && state.is_none()
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.id == session_id)
+                {
+                    self.login_unavailable(error);
+                }
                 self.chat_models_update(session_id, state, change, error);
             }
+            Update::ProviderCheck {
+                session_id,
+                provider,
+                result,
+            } => self.provider_checked(session_id, provider, result),
             Update::SessionStats { session_id, stats } => {
                 if let Some(session) = self.session.as_ref().filter(|s| s.id == session_id) {
                     self.pending = false;
@@ -1318,6 +1340,7 @@ impl App {
             // its modal, which closes itself when the save finishes.
             self.search = None;
             self.import_prompt = None;
+            self.login = login::Login::default();
             if !self.settings_pending() {
                 self.settings = None;
             }
@@ -1701,7 +1724,7 @@ impl App {
             "/clone" => self.clone_session(actions),
             "/share" => self.explain(service::SHARE),
             "/bug" => self.explain(service::BUG),
-            "/login" => self.explain(&service::login(self.models.state())),
+            "/login" => self.open_login(argument, actions),
             "/logout" => self.explain(service::LOGOUT),
             "/changelog" => self.show_changelog(),
             "/help" | "/hotkeys" => {

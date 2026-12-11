@@ -4,6 +4,7 @@ mod agents;
 mod extensions;
 mod goals;
 mod picker;
+mod providers;
 mod shell;
 mod tree;
 
@@ -42,6 +43,12 @@ pub(crate) enum Action {
     CancelExtensionCommand(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
+    /// `/login`'s Recheck. Runs on a separate connection; the report
+    /// arrives as an update.
+    CheckProvider {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+    },
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -202,6 +209,13 @@ pub(crate) enum Update {
         state: Option<Box<ChatModelState>>,
         change: Option<ChatModelChange>,
         error: Option<String>,
+    },
+    ProviderCheck {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+        /// `Err` means the client could not deliver the check or read its
+        /// report.
+        result: Result<Box<ProviderCheckReport>, String>,
     },
     GoalCard {
         session_id: SessionId,
@@ -414,6 +428,7 @@ pub(crate) async fn work(
         summary: None,
         shell: None,
         extensions: Default::default(),
+        provider_checks: Default::default(),
         viewing_older: false,
         staged_import: None,
     };
@@ -490,6 +505,7 @@ struct Worker {
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
     extensions: extensions::Tasks,
+    provider_checks: providers::Checks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
 }
@@ -788,6 +804,14 @@ impl Worker {
             self.cancel_extension_command(session_id).await;
             return Ok(());
         }
+        if let Action::CheckProvider {
+            session_id,
+            provider,
+        } = action
+        {
+            self.check_provider(session_id, provider).await;
+            return Ok(());
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -942,6 +966,7 @@ impl Worker {
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
+            | Action::CheckProvider { .. }
             | Action::RunExtensionCommand(_)
             | Action::CancelExtensionCommand(_) => {
                 unreachable!("handled before action admission")

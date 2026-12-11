@@ -1949,13 +1949,29 @@ Pi's hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
 shared chats and points to `/export` for an HTML page or a JSONL file another
 Quip can import. `/bug` asks for `quip doctor` output in a GitHub
-issue. `/login` prints one status line per provider, such as "Claude: ready
-(Bearer token from ANTHROPIC_AUTH_TOKEN, user settings env) via
-llm-gateway.example.com" and "Codex: ready (Bearer token from
-experimental_bearer_token, ~/.codex/config.toml) via llm-gateway.example.com",
-or "Codex: not enabled" while it is off, then says that Quip doesn't
-sign in to providers and uses what Claude Code and Codex are configured with.
-`/logout` points to `claude auth logout` and `codex logout`. `/changelog` shows the
+issue. `/login` opens Pi 1.8's "Select provider to configure:" selector
+over the chat's providers, with Pi's search, keys and status suffixes:
+`✓ env: ANTHROPIC_API_KEY` for a key from the shell, `✓ configured` for one
+from settings, a helper or a Codex provider, `• not configured`, `• off in
+settings`, or the first clause of the reason Quip can't use it, such as `•
+Codex is signed in with ChatGPT`. When the two providers authenticate
+differently, each row carries Pi's tag: `[API key]`, `[account]` for a
+helper, `ant` profile or Codex auth command, or `[subscription]`. Enter opens
+the provider's panel, Pi's dialog for a provider configured outside it: the
+status, then, once its first check finishes, `quip provider show`'s fields
+and `quip provider check`'s lines, and the full reason for an unusable
+provider. Opening a panel for the first time in a chat checks the provider;
+Enter rechecks. The daemon drops the chat's cached resolution, resolves the
+provider again from the chat's environment snapshot and directory, and runs
+`claude --version` and `claude auth status --json`, or `codex --version`,
+`codex debug models --bundled` and `codex login status`, plus the free
+reachability request; the selector then shows the new state. Escape goes
+back to the selector. `/login claude` or `/login codex` opens that panel,
+and any other argument starts the search. Quip never signs in, and the panel
+shows labels, never a credential. An older daemon refuses the check and the
+panel says to run `quip restart`. `/logout` says, as Pi does with nothing
+stored, that there are no stored credentials to remove, and points to
+`claude auth logout` and `codex logout`. `/changelog` shows the
 installed version and source revision with a link to the commit history.
 `/pi-settings` opens the same appearance settings as `/appearance`.
 

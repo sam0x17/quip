@@ -234,6 +234,20 @@ impl App {
                 cursor: None,
             };
         }
+        if let Some((rows, cursor)) = self.login_rows(width) {
+            let mut dock = vec![Line::raw("")];
+            dock.extend(
+                rows.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: cursor.map(|(column, row)| (column, row.saturating_add(1))),
+            };
+        }
         if let Some((body, cursor)) = self.model_rows(width, height) {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
@@ -420,6 +434,7 @@ impl App {
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
+            && self.login.dialog.is_none()
             && width >= 7
             && first_visible < if wide_logo(width, self.tools) { 5 } else { 3 }
     }

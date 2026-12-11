@@ -134,6 +134,13 @@ impl App {
             self.import_prompt_key(key, actions);
             return false;
         }
+        if self.login.dialog.is_some() && !picker {
+            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+                return true;
+            }
+            self.login_key(key, actions);
+            return false;
+        }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
