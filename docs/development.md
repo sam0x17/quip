@@ -2841,26 +2841,28 @@ unstable module (design 4.11). When the daemon's trace opens,
 `perf_trace::start` installs the process's one `SpanSink`, which writes each
 span as a `span` record; without it every hook is a `OnceLock` load and a
 branch and allocates nothing. `Executor::execute_with` makes each execution
-a run with a root `run` span (`perf::run`), and the runtime gives each branch
-summary and requested compaction a run of its own (`branch_summary` or
-`compaction`). A task-local context numbers a run's spans in start order and
-names the innermost open span as each new span's parent; `perf::Handoff`
+a run with a root `run` span (`perf::run`), and the runtime gives each
+branch summary and requested compaction a run of its own (`branch_summary`
+or `compaction`). A task-local context numbers a run's spans in start order
+and names the innermost open span as each new span's parent; `perf::Handoff`
 carries it to the blocking thread a tool runs on. The hooks are narrow on
 purpose: a `perf::span` timer, or `perf::time` and `perf::timed` around one
 call, in `executor/{mod,journal,model,retry,tools}.rs`. `generate` polls the
-provider's stream through its timer, which sums the executor's own time in
-those polls and in preview publishing into a `stream_cpu` child. A span is
-incomplete when its work did not succeed: `perf::timed` and `perf::run`
-mark an `Err` result, and a timer dropped before it finishes, by a cancelled
-request, an early return from a failure or a dropped future, marks its span
-too. The wrappers that await work
-(`perf::timed`, `perf::run`, `Handoff::scope` and `Timer::poll`) take a
-closure that starts it, so they hold the future it returns once, in place: a
-wrapper that took the future itself would hold it twice, and a test in
-`perf.rs` bounds what each adds to 10 KiB of work. A new executor stage that
-spends time the timing breakdown should see needs a span kind, a
-`Kind::name`, a category in `quip-bench`'s `scenarios/timing.rs`, and, if a
-tool round always records it, a place in `TURN_KINDS`.
+provider's request and stream through its timer, which sums the executor's
+own time into three children: `request_send` (the polls that serialize and
+write the request), `stream_cpu` (the polls of the open stream) and
+`preview` (updating and publishing the preview). A span is incomplete when
+its work did not succeed: `perf::timed` and `perf::run` mark an `Err`
+result, and a timer dropped before it finishes, by a cancelled request, an
+early return from a failure or a dropped future, marks its span too. The
+wrappers that await work (`perf::timed`, `perf::run`, `Handoff::scope`,
+`Timer::send` and `Timer::poll`) take a closure that starts it, so they hold
+the future it returns once, in place: a wrapper that took the future itself
+would hold it twice, and a test in `perf.rs` bounds what each adds to 10 KiB
+of work. A new executor stage that spends time the timing breakdown should
+see needs a span kind, a `Kind::name`, a category in `quip-bench`'s
+`scenarios/timing.rs`, and, if a tool round always records it, a place in
+`TURN_KINDS`.
 
 The units run with the crates' tests. `perf_execution::spans_follow_each_run`
 reruns the executor test binary for one ignored test, which installs a

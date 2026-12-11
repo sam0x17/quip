@@ -15,8 +15,8 @@
 //! finished, as when the executor returns early from a failure. Spans carry
 //! kinds, times, counts and sizes, never content, names or IDs.
 //!
-//! The wrappers that await work ([`timed`], [`run`], [`Handoff::scope`] and
-//! [`Timer::poll`]) take a closure that starts the work and await the future
+//! The wrappers that await work ([`timed`], [`run`], [`Handoff::scope`],
+//! [`Timer::send`] and [`Timer::poll`]) take a closure that starts the work and await the future
 //! it returns in place. A wrapper that took the future itself would hold it
 //! twice, once as its argument and once as the future it awaits, and every
 //! task future around it would grow by that much whether or not a sink is
@@ -83,12 +83,23 @@ pub enum Kind {
     /// A model request, from its start to the end of its stream. It records
     /// when the stream opened and when its first event arrived; `items`
     /// counts events and `bytes` their text, reasoning and argument bytes.
+    /// Three sums lie inside it: [`RequestSend`](Kind::RequestSend),
+    /// [`StreamCpu`](Kind::StreamCpu) and [`Preview`](Kind::Preview). Each
+    /// begins with its request and lasts its total, so it is a sum, not an
+    /// interval, and `items` counts its parts.
     Generate,
-    /// Inside a [`Generate`](Kind::Generate) span: the executor's own time in
-    /// the stream, polling it (reading, decoding and assembling) and
-    /// publishing previews. It begins with its request and lasts that total,
-    /// so it is a sum, not an interval. `items` counts the polls.
+    /// Inside a [`Generate`](Kind::Generate) span: the executor's own time
+    /// in the polls of its open stream, reading, decoding and assembling its
+    /// events. `items` counts the polls.
     StreamCpu,
+    /// Inside a [`Generate`](Kind::Generate) span: the executor's own time
+    /// in the polls that start its request, serializing and writing it, up
+    /// to the stream's opening. `items` counts the polls.
+    RequestSend,
+    /// Inside a [`Generate`](Kind::Generate) span: the executor's time
+    /// updating and publishing the turn's preview from the stream's events.
+    /// `items` counts the updates.
+    Preview,
     /// A model retry's backoff.
     RetryWait,
     /// An in-turn compaction, its summary request included.
@@ -107,7 +118,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 15] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Run,
         Kind::LoadContext,
         Kind::ContextCosts,
@@ -116,6 +127,8 @@ impl Kind {
         Kind::Admission,
         Kind::Generate,
         Kind::StreamCpu,
+        Kind::RequestSend,
+        Kind::Preview,
         Kind::RetryWait,
         Kind::Compaction,
         Kind::Commit,
@@ -136,6 +149,8 @@ impl Kind {
             Kind::Admission => "admission",
             Kind::Generate => "generate",
             Kind::StreamCpu => "stream_cpu",
+            Kind::RequestSend => "request_send",
+            Kind::Preview => "preview",
             Kind::RetryWait => "retry_wait",
             Kind::Compaction => "compaction",
             Kind::Commit => "commit",
@@ -284,8 +299,21 @@ pub struct Timer(Option<Open>);
 struct Open {
     sink: &'static dyn SpanSink,
     span: Span,
-    /// The time and polls of a stream, for a `stream_cpu` child.
-    busy: Option<(Duration, u64)>,
+    /// A request's sums, in [`SUMS`] order, for its children.
+    sums: [Option<Busy>; 3],
+}
+
+/// The children a request records as sums, in the order they are numbered.
+const SUMS: [Kind; 3] = [Kind::RequestSend, Kind::StreamCpu, Kind::Preview];
+const SEND: usize = 0;
+const STREAM: usize = 1;
+const PREVIEW: usize = 2;
+
+/// The executor's time in one part of a request, and how many parts.
+#[derive(Clone, Copy, Debug, Default)]
+struct Busy {
+    time: Duration,
+    parts: u64,
 }
 
 impl Open {
@@ -313,15 +341,22 @@ impl Open {
                 opened: None,
                 first_event: None,
             },
-            busy: None,
+            sums: [None; 3],
         }
+    }
+
+    /// Adds `time` spent on one part to the request's sum `sum`.
+    fn add(&mut self, sum: usize, time: Duration) {
+        let busy = self.sums[sum].get_or_insert_default();
+        busy.time += time;
+        busy.parts += 1;
     }
 
     fn end(mut self, incomplete: bool) {
         self.span.end = Instant::now();
         self.span.incomplete = incomplete;
         let seq = self.span.seq;
-        let mut busy_seq = 0;
+        let mut sum_seqs = [0; 3];
         if seq != 0 {
             let _ = CONTEXT.try_with(|context| {
                 // Spans of a task end in reverse order of their starts.
@@ -331,22 +366,29 @@ impl Open {
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 );
-                if self.busy.is_some() {
-                    busy_seq = context.next.fetch_add(1, Ordering::Relaxed) + 1;
+                for (sum_seq, _) in sum_seqs
+                    .iter_mut()
+                    .zip(self.sums)
+                    .filter(|(_, sum)| sum.is_some())
+                {
+                    *sum_seq = context.next.fetch_add(1, Ordering::Relaxed) + 1;
                 }
             });
         }
-        if let Some((busy, polls)) = self.busy {
+        for ((kind, sum), sum_seq) in SUMS.into_iter().zip(self.sums).zip(sum_seqs) {
+            let Some(busy) = sum else {
+                continue;
+            };
             let start = self.span.start;
             self.sink.record(&Span {
-                kind: Kind::StreamCpu,
+                kind,
                 run: self.span.run,
-                seq: busy_seq,
+                seq: sum_seq,
                 parent: (seq != 0).then_some(seq),
                 start,
-                end: start + busy.min(self.span.duration()),
+                end: start + busy.time.min(self.span.duration()),
                 incomplete,
-                items: polls,
+                items: busy.parts,
                 bytes: 0,
                 opened: None,
                 first_event: None,
@@ -392,9 +434,25 @@ impl Timer {
         }
     }
 
-    /// Awaits the work `start` begins, adding the time spent in its polls to
-    /// the span's `stream_cpu` child.
-    pub async fn poll<F: Future>(&mut self, start: impl FnOnce() -> F) -> F::Output {
+    /// Awaits the request's start, the work `start` begins, adding the time
+    /// spent in its polls to the span's `request_send` child.
+    pub fn send<F: Future>(
+        &mut self,
+        start: impl FnOnce() -> F,
+    ) -> impl Future<Output = F::Output> {
+        self.busy(SEND, start)
+    }
+
+    /// Awaits the work `start` begins on the open stream, adding the time
+    /// spent in its polls to the span's `stream_cpu` child.
+    pub fn poll<F: Future>(
+        &mut self,
+        start: impl FnOnce() -> F,
+    ) -> impl Future<Output = F::Output> {
+        self.busy(STREAM, start)
+    }
+
+    async fn busy<F: Future>(&mut self, sum: usize, start: impl FnOnce() -> F) -> F::Output {
         let mut future = pin!(start());
         let Some(open) = &mut self.0 else {
             return future.await;
@@ -402,23 +460,21 @@ impl Timer {
         std::future::poll_fn(|context| {
             let started = Instant::now();
             let poll = future.as_mut().poll(context);
-            let (busy, polls) = open.busy.get_or_insert((Duration::ZERO, 0));
-            *busy += started.elapsed();
-            *polls += 1;
+            open.add(sum, started.elapsed());
             poll
         })
         .await
     }
 
-    /// Runs `work`, adding its time to the span's `stream_cpu` child.
-    pub fn work<T>(&mut self, work: impl FnOnce() -> T) -> T {
+    /// Runs `work`, an update of the turn's preview, adding its time to the
+    /// span's `preview` child.
+    pub fn preview<T>(&mut self, work: impl FnOnce() -> T) -> T {
         let Some(open) = &mut self.0 else {
             return work();
         };
         let started = Instant::now();
         let output = work();
-        let (busy, _) = open.busy.get_or_insert((Duration::ZERO, 0));
-        *busy += started.elapsed();
+        open.add(PREVIEW, started.elapsed());
         output
     }
 
@@ -449,8 +505,9 @@ mod tests {
     use std::{hint::black_box, mem::size_of_val};
 
     /// The most a wrapper may add to the work it awaits: its timer, the
-    /// run's context and their state, never another copy of the work.
-    const OVERHEAD: usize = 256;
+    /// run's context and their state (under 300 bytes), never another copy
+    /// of the work.
+    const OVERHEAD: usize = 512;
 
     /// Work that holds 10 KiB across an await.
     async fn large() -> Result<usize, ()> {
@@ -463,12 +520,13 @@ mod tests {
     fn wrappers_hold_their_work_once() {
         let work = size_of_val(&large());
         assert!(work >= 10_240, "{work}");
-        let mut timer = span(Kind::Generate);
+        let (mut sending, mut polling) = (span(Kind::Generate), span(Kind::Generate));
         let wrapped = [
             ("timed", size_of_val(&timed(Kind::Commit, large))),
             ("run", size_of_val(&run(Kind::Run, large))),
             ("scope", size_of_val(&Handoff::default().scope(large))),
-            ("poll", size_of_val(&timer.poll(large))),
+            ("send", size_of_val(&sending.send(large))),
+            ("poll", size_of_val(&polling.poll(large))),
         ];
         for (wrapper, size) in wrapped {
             assert!(

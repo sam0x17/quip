@@ -4,23 +4,27 @@
 //! each run's wall time, from its `run` span, by the spans directly inside
 //! it, which follow one another:
 //!
-//! - backend: `generate` (request sent to stream end) and `count_tokens`,
-//!   and the part of a `compaction` the fake backend spent serving its
-//!   summary request;
-//! - harness: `load_context`, `context_costs`, `prepare_request`, `commit`,
-//!   `tool_dispatch` and `tool_settle` (their journal writes included), and
-//!   the rest of a compaction;
+//! - backend: `generate` (the request's start to its stream's end) less
+//!   its `request_send` and `preview` sums, `count_tokens`, and the part of
+//!   a `compaction` the fake backend spent serving its summary request;
+//! - harness: `load_context`, `context_costs`, `prepare_request`, each
+//!   request's `request_send` (the executor serializing and writing it) and
+//!   `preview` (its preview updates and flushes), `commit`, `tool_dispatch`
+//!   and `tool_settle` (their journal writes included), and the rest of a
+//!   compaction;
 //! - queue: `admission`; retry: `retry_wait`; tool: `tool_execute`.
 //!
-//! `stream_cpu`, the executor's own time inside its streams (reading,
-//! decoding, assembling and publishing previews), lies within the
-//! backend's `generate` time, so it is shown beside the categories and not
-//! added to them. The residual is the wall time no span covers: the
+//! `stream_cpu`, the executor's own time reading, decoding and assembling
+//! its open streams, lies within the backend's `generate` time, so it is
+//! shown beside the categories and not added to them. [`OVERLAP`] says so
+//! in the report's notes. The residual is the wall time no span covers: the
 //! executor's decisions between spans and the journal reads outside them.
 //!
-//! Each `generate` span is set against the request the fake backend
-//! received during it, from the request's arrival to its last byte. They
-//! agree when they differ by at most max(5 ms, 2%) of the backend's time.
+//! Each `generate` span, from the end of its `request_send` sum, which
+//! stands for the request written, is set against the request the fake
+//! backend received during it, from the request's arrival to its last byte.
+//! They agree when they differ by at most max(5 ms, 2%) of the backend's
+//! time.
 //! `timing.generate_agreement` is the largest difference as a share of that
 //! allowance and `timing.residual_pct` the largest run's residual; both
 //! are gated in full mode and reported in smoke. `check.trace.timing`
@@ -57,7 +61,7 @@ const CLOCK_SLACK_US: u64 = 50;
 
 /// The span kinds of a turn that counts tokens and calls a tool. The
 /// daemon runs no model retries, and compaction only near its ceiling.
-pub const TURN_KINDS: [Kind; 12] = [
+pub const TURN_KINDS: [Kind; 14] = [
     Kind::Run,
     Kind::LoadContext,
     Kind::ContextCosts,
@@ -66,11 +70,20 @@ pub const TURN_KINDS: [Kind; 12] = [
     Kind::Admission,
     Kind::Generate,
     Kind::StreamCpu,
+    Kind::RequestSend,
+    Kind::Preview,
     Kind::Commit,
     Kind::ToolDispatch,
     Kind::ToolExecute,
     Kind::ToolSettle,
 ];
+
+/// The report's note on what the timing categories still share.
+pub const OVERLAP: &str = "Timing: backend `generate` time runs from a request's start to the end \
+of its stream, less the executor's own time serializing and writing the request \
+(`request_send`) and updating its preview (`preview`), which are harness. It still holds \
+the executor reading, decoding and assembling the stream (`stream_cpu`, shown beside the \
+categories) and any wait between writing the request and its arrival at the backend.";
 
 /// The harness's monotonic clock against the trace's: an instant and the
 /// trace time at it.
@@ -204,6 +217,18 @@ pub fn breakdown(scenario: &str, spans: &[&Span], served: &[Served]) -> Breakdow
             .copied()
             .filter(|span| span.run == root.run)
             .collect();
+        // Each request's `request_send` and `preview` sums, by its seq.
+        let mut harness_sums: BTreeMap<u64, [u64; 2]> = BTreeMap::new();
+        for span in &run {
+            let index = match Kind::named(&span.name) {
+                Some(Kind::RequestSend) => 0,
+                Some(Kind::Preview) => 1,
+                _ => continue,
+            };
+            if let Some(parent) = span.parent {
+                harness_sums.entry(parent).or_default()[index] += span.dur_us;
+            }
+        }
         let mut run_covered = 0;
         let root_end = root.t_us + root.dur_us;
         let mut children: Vec<&Span> = run
@@ -258,6 +283,23 @@ pub fn breakdown(scenario: &str, spans: &[&Span], served: &[Served]) -> Breakdow
                     .or_default() += counted - backend;
                 continue;
             }
+            if kind == Some(Kind::Generate) {
+                let [send, preview] = harness_sums.get(&span.seq).copied().unwrap_or_default();
+                let send = send.min(counted);
+                let preview = preview.min(counted - send);
+                for (name, us) in [
+                    (Kind::RequestSend.name(), send),
+                    (Kind::Preview.name(), preview),
+                ] {
+                    *sums[Category::Harness as usize]
+                        .entry(name.to_owned())
+                        .or_default() += us;
+                }
+                *sums[Category::Backend as usize]
+                    .entry(span.name.to_string())
+                    .or_default() += counted - send - preview;
+                continue;
+            }
             *sums[category(kind) as usize]
                 .entry(span.name.to_string())
                 .or_default() += counted;
@@ -267,6 +309,10 @@ pub fn breakdown(scenario: &str, spans: &[&Span], served: &[Served]) -> Breakdow
             match Kind::named(&span.name) {
                 Some(Kind::StreamCpu) => stream_cpu += span.dur_us,
                 Some(Kind::Generate) => {
+                    // The request is written when its `request_send` ends.
+                    let [send, _] = harness_sums.get(&span.seq).copied().unwrap_or_default();
+                    let send = send.min(span.dur_us);
+                    let written = span.t_us + send;
                     let request = served
                         .iter()
                         .enumerate()
@@ -275,15 +321,16 @@ pub fn breakdown(scenario: &str, spans: &[&Span], served: &[Served]) -> Breakdow
                                 && served.received_us + MATCH_SLACK_US >= span.t_us
                                 && served.received_us <= span.t_us + span.dur_us + MATCH_SLACK_US
                         })
-                        .min_by_key(|(_, served)| served.received_us.abs_diff(span.t_us));
+                        .min_by_key(|(_, served)| served.received_us.abs_diff(written));
                     match request {
                         Some((index, request)) => {
                             used[index] = true;
                             let backend = request.us() as f64;
                             let allowance = AGREEMENT_FLOOR_US.max(AGREEMENT_SHARE * backend);
+                            let generated = (span.dur_us - send) as f64;
                             result
                                 .agreement
-                                .push(tidy((span.dur_us as f64 - backend).abs() / allowance));
+                                .push(tidy((generated - backend).abs() / allowance));
                         }
                         None => result.problems.push(format!(
                             "generate span {} of run {} has no request the fake backend served",
@@ -421,12 +468,18 @@ mod tests {
             span("generate", 16, Some(1), 1_595_000, 300_000),
             span("stream_cpu", 17, Some(16), 1_595_000, 8_000),
             span("commit", 18, Some(1), 1_895_000, 85_000),
+            // Each request's own time writing it and updating its preview.
+            span("request_send", 19, Some(7), 1_030_000, 100),
+            span("preview", 20, Some(7), 1_030_000, 3_000),
+            span("request_send", 21, Some(16), 1_595_000, 200),
+            span("preview", 22, Some(16), 1_595_000, 2_000),
         ]
     }
 
     fn served() -> Vec<Served> {
         vec![
-            // 401 ms against the first request's 400: 1 ms of 8.02.
+            // 401 ms against the first request's 399.9 written: 1.1 ms of
+            // 8.02.
             Served {
                 received_us: 1_030_200,
                 last_us: 1_431_200,
@@ -435,7 +488,7 @@ mod tests {
                 received_us: 1_550_000,
                 last_us: 1_580_000,
             },
-            // 280 ms against 300: 20 ms, over the 5.6 ms allowance.
+            // 280 ms against 299.8: 19.8 ms, over the 5.6 ms allowance.
             Served {
                 received_us: 1_595_300,
                 last_us: 1_875_300,
@@ -466,6 +519,8 @@ mod tests {
                 ("context_costs", 1.0),
                 ("load_context", 10.0),
                 ("prepare_request", 4.0),
+                ("preview", 5.0),
+                ("request_send", 0.3),
                 ("tool_dispatch", 5.0),
                 ("tool_settle", 5.0),
             ])
@@ -475,7 +530,7 @@ mod tests {
             ms(&[
                 ("compaction", 30.0),
                 ("count_tokens", 10.0),
-                ("generate", 700.0)
+                ("generate", 694.7)
             ])
         );
         assert_eq!(timing.stream_cpu_ms, Some(20.0));
@@ -484,7 +539,7 @@ mod tests {
         assert_eq!(timing.tool_ms, ms(&[("tool_execute", 100.0)]));
         assert_eq!(timing.residual_pct, Some(2.0));
         assert_eq!(breakdown.residual_pct, [2.0]);
-        assert_eq!(breakdown.agreement, [0.124688, 3.571429]);
+        assert_eq!(breakdown.agreement, [0.137157, 3.535714]);
 
         let (timings, results) = results(std::slice::from_ref(&breakdown), 1);
         assert_eq!(timings, std::slice::from_ref(&breakdown.timing));
@@ -524,7 +579,7 @@ mod tests {
                 "the turn recorded no tool_execute span",
             ]
         );
-        assert_eq!(breakdown.agreement, [0.124688]);
+        assert_eq!(breakdown.agreement, [0.137157]);
         let (_, results) = results(&[breakdown], 1);
         let check = results.last().unwrap();
         assert_eq!(

@@ -518,8 +518,9 @@ pub struct Timing {
     pub wall_ms: Option<f64>,
     pub harness_ms: BTreeMap<String, Option<f64>>,
     pub backend_ms: BTreeMap<String, Option<f64>>,
-    /// The executor's own time in its model streams. It lies within the
-    /// backend's `generate` time and is not added to the categories.
+    /// The executor's own time reading, decoding and assembling its open
+    /// model streams. It lies within the backend's `generate` time and is
+    /// not added to the categories.
     pub stream_cpu_ms: Option<f64>,
     pub queue_ms: BTreeMap<String, Option<f64>>,
     pub retry_ms: BTreeMap<String, Option<f64>>,

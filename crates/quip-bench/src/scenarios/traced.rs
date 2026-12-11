@@ -155,8 +155,9 @@ struct Run {
     frames: Vec<(&'static str, Frame)>,
 }
 
-/// Runs the pass and adds its results to `report`; returns why it stopped
-/// early when the measured binary changed.
+/// Runs the pass and adds its results to `report` and its notes to
+/// `notes`; returns why it stopped early when the measured binary changed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     traced: &Traced,
     cache: &FixtureCache,
@@ -165,6 +166,7 @@ pub(super) fn run(
     recorder: &Recorder,
     report: &mut Report,
     measured: &mut Measured,
+    notes: &mut Vec<String>,
 ) -> Result<Option<String>, Error> {
     eprintln!(
         "quip-perf: traced pass ({} fixtures)",
@@ -289,6 +291,9 @@ pub(super) fn run(
     attach_figures(&runs, report);
     let expected = usize::from(traced.streaming.is_some() && refused.is_none());
     let (timings, results) = timing::results(&turns, expected);
+    if !timings.is_empty() {
+        notes.push(timing::OVERLAP.into());
+    }
     report.timings.extend(timings);
     report.results.extend(results);
     let timing_problems: Vec<String> = turns

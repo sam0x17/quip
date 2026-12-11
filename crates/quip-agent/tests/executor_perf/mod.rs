@@ -8,6 +8,8 @@ use super::*;
 use quip_agent::perf::{self, Kind, Span};
 
 const CHILD: &str = "QUIP_PERF_SPANS_CHILD";
+/// The sums inside a request, in the order they are numbered.
+const SUMS: [Kind; 3] = [Kind::RequestSend, Kind::StreamCpu, Kind::Preview];
 
 #[test]
 fn spans_follow_each_run() {
@@ -93,9 +95,9 @@ fn check(spans: &[Span]) -> &Span {
             parent.start <= span.start && span.end <= parent.end,
             "{span:?} is outside {parent:?}"
         );
-        // A stream's own time is numbered when its request ends; every
-        // other span is numbered as it starts.
-        if span.kind != Kind::StreamCpu {
+        // A request's sums are numbered when it ends; every other span is
+        // numbered as it starts.
+        if !SUMS.contains(&span.kind) {
             let previous = &spans[index - 1];
             assert!(previous.start <= span.start, "{previous:?} {span:?}");
         }
@@ -110,7 +112,7 @@ fn check(spans: &[Span]) -> &Span {
         "{covered:?} > {:?}",
         root.duration()
     );
-    for span in of(spans, Kind::StreamCpu) {
+    for span in spans.iter().filter(|span| SUMS.contains(&span.kind)) {
         let parent = &spans[span.parent.unwrap() as usize - 1];
         assert_eq!(parent.kind, Kind::Generate);
         assert_eq!(span.start, parent.start);
@@ -212,7 +214,13 @@ async fn recorded_spans() {
         assert!(generate.start <= opened && opened <= first && first <= generate.end);
         assert_eq!(generate.bytes, bytes as u64, "{generate:?}");
         assert!(generate.items >= 2, "{generate:?}");
-        assert_eq!(kinds(&spans, generate.seq), [Kind::StreamCpu]);
+        assert_eq!(kinds(&spans, generate.seq), SUMS);
+        let previews = spans
+            .iter()
+            .find(|span| span.kind == Kind::Preview && span.parent == Some(generate.seq))
+            .unwrap();
+        // An update per event and at least the final flush.
+        assert!(previews.items > generate.items, "{previews:?}");
     }
     let loads = of(&spans, Kind::LoadContext);
     assert!(loads[2].items > loads[0].items, "{loads:?}");
@@ -296,6 +304,7 @@ async fn recorded_spans() {
     assert!(generate.incomplete);
     assert!(generate.opened.is_some());
     assert!(of(&spans, Kind::StreamCpu)[0].incomplete);
+    assert!(of(&spans, Kind::RequestSend)[0].incomplete);
 
     // Dropping the execution ends every open span incomplete, the run's
     // included.
@@ -319,7 +328,9 @@ async fn recorded_spans() {
         spans
             .iter()
             .filter(|span| span.incomplete)
-            .all(|span| matches!(span.kind, Kind::Run | Kind::Generate | Kind::StreamCpu)),
+            .all(
+                |span| matches!(span.kind, Kind::Run | Kind::Generate) || SUMS.contains(&span.kind)
+            ),
         "{spans:#?}"
     );
     drop(server);

@@ -15,10 +15,11 @@ async fn hooks() {
     let outcome = perf::run(Kind::Run, || async {
         let mut generate = perf::span(Kind::Generate);
         assert!(!generate.is_recorded());
-        let stream = generate.poll(|| async { 3 }).await;
+        let stream = generate.send(|| async { 3 }).await;
         generate.opened();
-        generate.event(stream);
-        generate.work(|| ());
+        let event = generate.poll(|| async { stream }).await;
+        generate.event(event);
+        generate.preview(|| ());
         generate.items(stream);
         generate.bytes(stream);
         generate.finish();

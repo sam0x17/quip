@@ -606,6 +606,7 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
             &recorder,
             &mut report,
             &mut measured,
+            &mut notes,
         )?;
         traced_ran = refused.is_none();
     }

@@ -511,9 +511,11 @@ the trace clock through a `Clock`, a reading of `Instant::now` and
 `perf_trace::now_us` together. `breakdown` divides each `run` span by the
 spans directly inside it into the report's `Timing` categories, counting
 each only within the run and after the span before it, splits a
-compaction by the backend time served within it, adds up `stream_cpu`, and
-matches each `generate` span with the unused served request that arrived
-closest to its start. `results` turns the turns into the report's timings,
+compaction by the backend time served within it, moves each request's
+`request_send` and `preview` sums from backend to harness, adds up
+`stream_cpu`, and matches each `generate` span with the unused served
+request that arrived closest to the end of its `request_send`; the pass
+adds `OVERLAP`, what backend time still holds, to the report's notes. `results` turns the turns into the report's timings,
 `timing.residual_pct`, `timing.generate_agreement` and
 `check.trace.timing`, which counts missing span kinds (`TURN_KINDS`),
 unmatched `generate` spans, spans that overlap the one before them or lie
