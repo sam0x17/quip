@@ -291,6 +291,12 @@ pub enum ThreadNotification {
     },
     /// `thread/closed`: the thread unloaded.
     ThreadClosed,
+    /// `serverRequest/resolved`: Codex settled one of its requests on this
+    /// thread without Quip's answer, such as a held tool call. An answer
+    /// sent now is ignored.
+    ServerRequestResolved {
+        request_id: RequestId,
+    },
     /// A known notification for this thread whose body didn't parse.
     Malformed {
         method: &'static str,
@@ -416,6 +422,7 @@ pub(crate) fn notification(method: &str, params: Option<&RawValue>) -> Option<Ro
         "mcpServer/startupStatus/updated" => ("mcpServer/startupStatus/updated", mcp_startup),
         "model/rerouted" => ("model/rerouted", rerouted),
         "thread/closed" => ("thread/closed", |_| Ok(ThreadNotification::ThreadClosed)),
+        "serverRequest/resolved" => ("serverRequest/resolved", request_resolved),
         _ => return None,
     };
     #[derive(Deserialize)]
@@ -641,6 +648,18 @@ fn rerouted(params: &str) -> serde_json::Result<ThreadNotification> {
         turn_id: note.turn_id,
         from_model: note.from_model,
         to_model: note.to_model,
+    })
+}
+
+fn request_resolved(params: &str) -> serde_json::Result<ThreadNotification> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Note {
+        request_id: RequestId,
+    }
+    let note: Note = serde_json::from_str(params)?;
+    Ok(ThreadNotification::ServerRequestResolved {
+        request_id: note.request_id,
     })
 }
 
@@ -892,6 +911,20 @@ mod tests {
         assert_eq!(scope(r#"{"threadId":null}"#), (None, None));
         assert_eq!(scope("[1]"), (None, None));
         assert_eq!(request_scope(None), (None, None));
+    }
+
+    #[test]
+    fn resolved_requests_route_to_their_thread() {
+        let Some(Routed::Thread(thread, ThreadNotification::ServerRequestResolved { request_id })) =
+            notification(
+                "serverRequest/resolved",
+                Some(&raw(r#"{"threadId":"a","requestId":12}"#)),
+            )
+        else {
+            panic!("a resolved request");
+        };
+        assert_eq!(thread.as_str(), "a");
+        assert_eq!(request_id, RequestId::Integer(12));
     }
 
     #[test]

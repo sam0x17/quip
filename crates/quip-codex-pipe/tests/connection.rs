@@ -807,6 +807,23 @@ async fn an_abandoned_turn_start_is_interrupted_when_its_answer_arrives() {
 }
 
 #[tokio::test]
+async fn resolved_requests_reach_their_thread() {
+    let fake = FakeDaemon::start(Script::default()).await;
+    let connection = connect(&fake).await;
+    let (_, mut route) = connection.thread_start(start_params()).await.unwrap();
+    fake.notify(
+        "serverRequest/resolved",
+        json!({"threadId": "thr-1", "requestId": 7}),
+    );
+    assert_eq!(
+        next(&mut route).await,
+        ThreadEvent::Notification(ThreadNotification::ServerRequestResolved {
+            request_id: RequestId::Integer(7)
+        })
+    );
+}
+
+#[tokio::test]
 async fn connection_events_nobody_reads_are_bounded() {
     let fake = FakeDaemon::start(Script::default()).await;
     let connection = connect(&fake).await;

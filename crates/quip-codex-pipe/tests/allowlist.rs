@@ -37,6 +37,7 @@ const INBOUND: &[&str] = &[
     "mcpServer/startupStatus/updated",
     "model/rerouted",
     "thread/closed",
+    "serverRequest/resolved",
     "item/tool/call",
 ];
 
@@ -157,7 +158,6 @@ fn every_method_name_in_the_source_is_allowed() {
         .chain(INBOUND)
         .chain(OPTED_OUT_NOTIFICATIONS)
         .copied()
-        .chain(["serverRequest/resolved"])
         .chain(NOT_METHODS.iter().copied())
         .collect();
     let mut found = BTreeSet::new();
