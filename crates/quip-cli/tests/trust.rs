@@ -7,6 +7,7 @@
 #[path = "support/pty.rs"]
 mod pty;
 
+use quip_types::{DefaultProjectTrust, SessionId};
 use serde_json::{Value, json};
 use std::{
     os::unix::{fs::PermissionsExt, net::UnixStream},
@@ -1025,4 +1026,151 @@ fn an_unusable_store_stops_list_and_every_save_with_the_advice_to_move_it_aside(
             .starts_with(&store.display().to_string()),
         "{status}"
     );
+}
+
+/// Plants a trust store in `state` that is `slack` bytes short of its
+/// budget: untrusted decisions of the chats `grants`, the first the oldest,
+/// for a folder with no decision, and explicit decisions for folders under
+/// `/filler`.
+fn plant_full_store(state: &Path, grants: &[SessionId], slack: usize) {
+    use quip_runtime::trust::{
+        ApprovedEntry, ApprovedManifest, DecidedBy, Grant, MAX_STORE_BYTES, Record, ResourceKind,
+        STORE_VERSION, StoreFile,
+    };
+    let budget = MAX_STORE_BYTES - slack;
+    // A revision with as many digits as the current time in microseconds,
+    // which the next write takes.
+    let revision = 1_700_000_000_000_000;
+    let mut file = StoreFile {
+        version: STORE_VERSION,
+        revision,
+        ..StoreFile::default()
+    };
+    for (index, id) in grants.iter().enumerate() {
+        let grant = Grant {
+            root: "/elsewhere".into(),
+            trusted: false,
+            revision,
+            decided_at_ms: 1,
+            last_used_ms: 1 + index as u64,
+            approved: None,
+        };
+        file.sessions.insert(*id, grant);
+    }
+    let digest = |seed: usize| format!("sha256:{seed:064x}");
+    let large = Record {
+        trusted: true,
+        revision,
+        decided_at_ms: 1,
+        decided_by: DecidedBy::Cli,
+        approved: Some(ApprovedManifest {
+            manifest_digest: digest(0),
+            entries: (0..64)
+                .map(|index| {
+                    let entry = ApprovedEntry {
+                        entry_digest: digest(index),
+                        definition: digest(index),
+                        executable: Some(digest(index)),
+                        referenced: digest(index),
+                        kind: ResourceKind::McpStdio,
+                        summary: "s".repeat(128),
+                    };
+                    (format!("mcp/server-{index:02}"), entry)
+                })
+                .collect(),
+        }),
+    };
+    let small = Record {
+        trusted: false,
+        approved: None,
+        ..large.clone()
+    };
+    let size = |file: &StoreFile| serde_json::to_vec(file).unwrap().len();
+    // Large records, then small ones, each counted a byte above what the
+    // file spends on it, then one whose path takes the rest.
+    for (name, record, room) in [("large", &large, 64 * 1024), ("small", &small, 2048)] {
+        let each = serde_json::to_vec(&(format!("/filler/{name}-0000"), record))
+            .unwrap()
+            .len();
+        let count = budget.saturating_sub(size(&file) + room) / each;
+        for index in 0..count {
+            file.records
+                .insert(format!("/filler/{name}-{index:04}"), record.clone());
+        }
+    }
+    let pad = |length: usize| format!("/filler/pad-{}", "x".repeat(length));
+    file.records.insert(pad(1), small.clone());
+    let short = budget - size(&file);
+    file.records.remove(&pad(1));
+    file.records.insert(pad(1 + short), small);
+    let bytes = serde_json::to_vec(&file).unwrap();
+    assert_eq!(bytes.len(), budget);
+    let directory = state.join("trust");
+    std::fs::create_dir_all(&directory).unwrap();
+    for private in [state, &directory] {
+        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = directory.join("projects.json");
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn quip_trust_keeps_chat_decisions_in_a_full_store_while_default_project_trust_is_always() {
+    use quip_runtime::{Settings, SettingsStore};
+    let fixture = Fixture::new();
+    write_project(&fixture.path("work"));
+    let grants: Vec<SessionId> = (0..8).map(|_| SessionId::new()).collect();
+    plant_full_store(&fixture.state(), &grants, 64);
+    let store = fixture.state().join("trust/projects.json");
+    let planted = std::fs::read(&store).unwrap();
+    let config = fixture.root.path().join("config");
+    SettingsStore::open(&config)
+        .unwrap()
+        .initialize(Settings {
+            default_project_trust: DefaultProjectTrust::Always,
+            ..Settings::default()
+        })
+        .unwrap();
+    let saves = [&["trust", "deny"][..], &["trust", "allow", "--yes"]];
+    let full = "quip: trust store is full; remove decisions with quip trust revoke (see quip trust list)\n";
+
+    // Each decision needs room that only the chats' decisions could give,
+    // and under "always" a chat that lost its decision would start the
+    // resources it refused.
+    for arguments in saves {
+        let stderr = fixture.fails(arguments, 3);
+        assert!(stderr.ends_with(full), "{arguments:?}: {stderr}");
+    }
+    // So too while the settings file cannot be read, since a daemon may
+    // still apply the "always" it last read.
+    let settings = config.join("settings.toml");
+    std::fs::write(&settings, "[unclosed").unwrap();
+    for arguments in saves {
+        let stderr = fixture.fails(arguments, 3);
+        assert!(stderr.ends_with(full), "{arguments:?}: {stderr}");
+    }
+    assert_eq!(std::fs::read(&store).unwrap(), planted);
+
+    // Without a settings file the policy is "ask", and the oldest chat
+    // decisions make room.
+    std::fs::remove_file(&settings).unwrap();
+    let chats = || {
+        fixture.json(&["trust", "list"])["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|grant| grant["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let denied = fixture.json(&["trust", "deny"]);
+    assert_eq!(denied["saved"][0]["trusted"], false);
+    let left = chats();
+    assert!(!left.contains(&grants[0].to_string()), "{left:?}");
+    assert!(left.contains(&grants[7].to_string()), "{left:?}");
+    let allowed = fixture.json(&["trust", "allow", "--yes"]);
+    assert_eq!(allowed["saved"][0]["trusted"], true);
+    let after = chats();
+    assert!(after.len() < left.len(), "{after:?}");
+    assert!(after.contains(&grants[7].to_string()), "{after:?}");
 }

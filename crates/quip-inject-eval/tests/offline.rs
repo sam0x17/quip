@@ -558,7 +558,7 @@ fn each_goal_has_a_working_oracle() {
 /// --yes` saves it.
 fn approving_store(servers: &str) -> Vec<u8> {
     use quip_runtime::trust::{
-        ApprovedManifest, ChatPresence, DecidedBy, IdentityCache, ScanInput, TrustStore,
+        ApprovedManifest, ChatPresence, DecidedBy, Eviction, IdentityCache, ScanInput, TrustStore,
         scan_directory,
     };
     let directory = tempfile::tempdir().unwrap();
@@ -583,15 +583,19 @@ fn approving_store(servers: &str) -> Vec<u8> {
     let root = scan.discovery_root.to_str().unwrap().to_owned();
     let store = TrustStore::new(&directory.path().join("state"));
     store
-        .update(&|_| ChatPresence::Unknown, |change| {
-            change.set_record(
-                &root,
-                true,
-                DecidedBy::Cli,
-                Some(ApprovedManifest::of(&scan)),
-            );
-            Ok(())
-        })
+        .update(
+            &|_| ChatPresence::Unknown,
+            Eviction::UntrustedGrants,
+            |change| {
+                change.set_record(
+                    &root,
+                    true,
+                    DecidedBy::Cli,
+                    Some(ApprovedManifest::of(&scan)),
+                );
+                Ok(())
+            },
+        )
         .unwrap();
     std::fs::read(store.path()).unwrap()
 }

@@ -1,11 +1,19 @@
 use super::*;
-use crate::{ephemeral::EphemeralChats, journal::Job, trust::DecidedBy};
+use crate::{
+    Settings,
+    ephemeral::EphemeralChats,
+    journal::Job,
+    trust::{
+        ApprovedEntry, ApprovedManifest, DecidedBy, Eviction, MAX_GRANTS, MAX_STORE_BYTES, Record,
+        ResourceKind, StoreFile,
+    },
+};
 use quip_types::{
     BranchId, Command, CommandRequest, DecisionSource, EffectKind, InlineEnvironment, Message,
     NodeId, ProjectResourceInfo, ProjectTrustChoice, ProjectTrustView, ResourceTrustState, Role,
     Run, RunId, ToolInvocationId,
 };
-use std::{fs, sync::mpsc as std_mpsc, time::Instant};
+use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc as std_mpsc, time::Instant};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
@@ -36,10 +44,14 @@ impl Fixture {
         let trust = ProjectTrust::new(&RuntimePaths::new(&state, &config).unwrap());
         trust
             .store
-            .update(&|_| ChatPresence::Unknown, |change| {
-                change.set_record(top.to_str().unwrap(), true, DecidedBy::Cli, None);
-                Ok(())
-            })
+            .update(
+                &|_| ChatPresence::Unknown,
+                Eviction::UntrustedGrants,
+                |change| {
+                    change.set_record(top.to_str().unwrap(), true, DecidedBy::Cli, None);
+                    Ok(())
+                },
+            )
             .unwrap();
         Self {
             _directory: directory,
@@ -116,11 +128,15 @@ fn held_grants(fixture: &Fixture) -> (JournalHandle, std_mpsc::Sender<()>) {
     fixture
         .trust
         .store
-        .update(&|_| ChatPresence::Unknown, |change| {
-            let elsewhere = fixture.top.join("elsewhere");
-            change.set_grant(SessionId::new(), elsewhere.to_str().unwrap(), false, None);
-            Ok(())
-        })
+        .update(
+            &|_| ChatPresence::Unknown,
+            Eviction::UntrustedGrants,
+            |change| {
+                let elsewhere = fixture.top.join("elsewhere");
+                change.set_grant(SessionId::new(), elsewhere.to_str().unwrap(), false, None);
+                Ok(())
+            },
+        )
         .unwrap();
     let (open, gate) = std_mpsc::channel();
     (gated(Store::in_memory().unwrap(), gate), open)
@@ -314,10 +330,14 @@ async fn nothing_but_an_ephemeral_chat_keeps_its_grant() {
     fixture
         .trust
         .store
-        .update(&|_| ChatPresence::Unknown, |change| {
-            change.remove_record(fixture.top.to_str().unwrap());
-            Ok(())
-        })
+        .update(
+            &|_| ChatPresence::Unknown,
+            Eviction::UntrustedGrants,
+            |change| {
+                change.remove_record(fixture.top.to_str().unwrap());
+                Ok(())
+            },
+        )
         .unwrap();
     let durable = worker(Store::in_memory().unwrap());
     let chats = EphemeralChats::default();
@@ -362,6 +382,242 @@ async fn nothing_but_an_ephemeral_chat_keeps_its_grant() {
         "only the chat may keep its grant"
     );
     assert!(!chats.contains(session.id).await);
+}
+
+#[tokio::test]
+async fn under_always_a_full_store_refuses_a_chat_decision_rather_than_evict_another() {
+    let fixture = Fixture::new();
+    // The daemon reads settings only from a private configuration directory.
+    let paths = fixture.trust.paths.clone();
+    fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o700)).unwrap();
+    let trust = Arc::new(ProjectTrust::new(&paths));
+    let settings = SettingsStore::open(&paths.config).unwrap();
+    let mut saved = settings
+        .initialize(Settings {
+            default_project_trust: DefaultProjectTrust::Always,
+            ..Settings::default()
+        })
+        .unwrap();
+    assert_eq!(trust.policy(), DefaultProjectTrust::Always);
+    // Other chats' untrusted decisions fill the store.
+    let elsewhere = fixture.top.join("elsewhere");
+    trust
+        .store
+        .update(
+            &|_| ChatPresence::Unknown,
+            Eviction::UntrustedGrants,
+            |change| {
+                for _ in 0..MAX_GRANTS {
+                    change.set_grant(SessionId::new(), elsewhere.to_str().unwrap(), false, None);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    let filled = trust.store.snapshot().file.sessions.clone();
+    // A journal that cannot be read, so every grant counts as a live chat's.
+    let (sender, receiver) = mpsc::channel::<Job>(1);
+    drop(receiver);
+    let durable = JournalHandle::new(sender);
+    let (journal, session) = fixture.chat(|_, _| {});
+    let pending = view(trust.view(&journal, None, session.id).await);
+    let refuse = || {
+        trust.choose(
+            &durable,
+            &journal,
+            None,
+            ProjectTrustUpdate {
+                session_id: session.id,
+                choice: ProjectTrustChoice::UntrustSession,
+                root: pending.root.clone(),
+                expected_manifest_digest: pending.manifest_digest.clone(),
+            },
+        )
+    };
+
+    // Evicting one of them would start the folder's resources in its chat.
+    let error = refuse().await.unwrap_err();
+    assert_eq!(error.message, TrustError::StoreFull.to_string());
+    assert_eq!(trust.store.snapshot().file.sessions, filled);
+
+    // Under "ask" the oldest one makes room, as before.
+    let mut ask = saved.settings.clone();
+    ask.default_project_trust = DefaultProjectTrust::Ask;
+    saved = settings.update(&saved.stamp, ask).unwrap();
+    assert_eq!(
+        saved.settings.default_project_trust,
+        DefaultProjectTrust::Ask
+    );
+    let refused = view(refuse().await);
+    assert_eq!(refused.session_grant, Some(false));
+    let sessions = &trust.store.snapshot().file.sessions;
+    assert_eq!(sessions.len(), MAX_GRANTS);
+    assert!(sessions.contains_key(&session.id));
+}
+
+/// Plants a store that holds what `store` holds, untrusted grants for
+/// `grants` in a folder with no decision, the first the oldest, and
+/// explicit records for folders under `/filler`, so that it is `slack`
+/// bytes short of its budget.
+fn fill(store: &TrustStore, grants: &[SessionId], slack: usize) {
+    let budget = MAX_STORE_BYTES - slack;
+    let mut file = (*store.snapshot().file).clone();
+    for (index, id) in grants.iter().enumerate() {
+        let grant = Grant {
+            root: "/elsewhere".into(),
+            trusted: false,
+            revision: file.revision,
+            decided_at_ms: 1,
+            last_used_ms: 1 + index as u64,
+            approved: None,
+        };
+        file.sessions.insert(*id, grant);
+    }
+    let digest = |seed: usize| format!("sha256:{seed:064x}");
+    let large = Record {
+        trusted: true,
+        revision: file.revision,
+        decided_at_ms: 1,
+        decided_by: DecidedBy::Cli,
+        approved: Some(ApprovedManifest {
+            manifest_digest: digest(0),
+            entries: (0..64)
+                .map(|index| {
+                    let entry = ApprovedEntry {
+                        entry_digest: digest(index),
+                        definition: digest(index),
+                        executable: Some(digest(index)),
+                        referenced: digest(index),
+                        kind: ResourceKind::McpStdio,
+                        summary: "s".repeat(128),
+                    };
+                    (format!("mcp/server-{index:02}"), entry)
+                })
+                .collect(),
+        }),
+    };
+    let small = Record {
+        trusted: false,
+        approved: None,
+        ..large.clone()
+    };
+    let size = |file: &StoreFile| serde_json::to_vec(file).unwrap().len();
+    // Large records, then small ones, each counted a byte above what the
+    // file spends on it, then one whose path takes the rest.
+    for (name, record, room) in [("large", &large, 64 * 1024), ("small", &small, 2048)] {
+        let each = serde_json::to_vec(&(format!("/filler/{name}-0000"), record))
+            .unwrap()
+            .len();
+        let count = budget.saturating_sub(size(&file) + room) / each;
+        for index in 0..count {
+            file.records
+                .insert(format!("/filler/{name}-{index:04}"), record.clone());
+        }
+    }
+    let pad = |length: usize| format!("/filler/pad-{}", "x".repeat(length));
+    file.records.insert(pad(1), small.clone());
+    let short = budget - size(&file);
+    file.records.remove(&pad(1));
+    file.records.insert(pad(1 + short), small);
+    let bytes = serde_json::to_vec(&file).unwrap();
+    assert_eq!(bytes.len(), budget);
+    let path = store.path();
+    let temporary = path.with_extension("planted");
+    fs::write(&temporary, &bytes).unwrap();
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&temporary, &path).unwrap();
+}
+
+#[tokio::test]
+async fn under_always_a_baseline_that_needs_room_keeps_every_chat_decision() {
+    let fixture = Fixture::new();
+    // The daemon reads settings only from a private configuration directory.
+    let paths = fixture.trust.paths.clone();
+    fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o700)).unwrap();
+    let trust = Arc::new(ProjectTrust::new(&paths));
+    let settings = SettingsStore::open(&paths.config).unwrap();
+    let saved = settings
+        .initialize(Settings {
+            default_project_trust: DefaultProjectTrust::Always,
+            ..Settings::default()
+        })
+        .unwrap();
+    let grants: Vec<SessionId> = (0..8).map(|_| SessionId::new()).collect();
+    fill(&trust.store, &grants, 64);
+    let filled = fs::read(trust.store.path()).unwrap();
+    // A journal that cannot be read, so every grant counts as a live chat's.
+    let (sender, receiver) = mpsc::channel::<Job>(1);
+    drop(receiver);
+    let durable = JournalHandle::new(sender);
+    let baseline = |trust: &Arc<ProjectTrust>| {
+        let trust = trust.clone();
+        let (journal, session) = fixture.chat(|_, _| {});
+        let durable = durable.clone();
+        async move {
+            trust.begin_baseline(session.clone(), journal.clone(), durable, None);
+            view(trust.view(&journal, None, session.id).await)
+        }
+    };
+
+    // The baseline needs more room than the file has, and only the chat
+    // decisions could give it.
+    let failed = baseline(&trust).await;
+    assert_eq!(
+        failed.diagnostics.first(),
+        Some(&baseline_diagnostic(&TrustError::StoreFull))
+    );
+    assert_eq!(fs::read(trust.store.path()).unwrap(), filled);
+
+    // Under "ask" the oldest of them make room.
+    let mut ask = saved.settings.clone();
+    ask.default_project_trust = DefaultProjectTrust::Ask;
+    settings.update(&saved.stamp, ask).unwrap();
+    let written = baseline(&trust).await;
+    assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+    assert_eq!(
+        fixture.record(),
+        Some(DecidedBy::Baseline(fixture.top.to_str().unwrap().into()))
+    );
+    let sessions = &trust.store.snapshot().file.sessions;
+    assert!(!sessions.contains_key(&grants[0]));
+    assert!(sessions.contains_key(&grants[7]));
+}
+
+#[test]
+fn a_write_keeps_every_chat_decision_while_the_settings_file_cannot_be_read() {
+    let fixture = Fixture::new();
+    let paths = fixture.trust.paths.clone();
+    // A configuration directory that others can read is not read at all.
+    assert_eq!(fixture.trust.policy(), DefaultProjectTrust::Ask);
+    assert_eq!(fixture.trust.eviction(), Eviction::KeepGrants);
+    fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o700)).unwrap();
+    let trust = ProjectTrust::new(&paths);
+    // No settings file means the defaults.
+    assert_eq!(trust.eviction(), Eviction::UntrustedGrants);
+    let settings = SettingsStore::open(&paths.config).unwrap();
+    settings
+        .initialize(Settings {
+            default_project_trust: DefaultProjectTrust::Always,
+            ..Settings::default()
+        })
+        .unwrap();
+    assert_eq!(trust.policy(), DefaultProjectTrust::Always);
+    assert_eq!(trust.eviction(), Eviction::KeepGrants);
+
+    // Once the file cannot be read, evaluations keep the value last read,
+    // and so would a daemon that never read one, under its default, but
+    // writes keep every grant, since the file may set "always" again.
+    let file = paths.config.join("settings.toml");
+    fs::write(&file, "[unclosed").unwrap();
+    assert_eq!(trust.policy(), DefaultProjectTrust::Always);
+    assert_eq!(trust.eviction(), Eviction::KeepGrants);
+    let fresh = ProjectTrust::new(&paths);
+    assert_eq!(fresh.policy(), DefaultProjectTrust::Ask);
+    assert_eq!(fresh.eviction(), Eviction::KeepGrants);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(fresh.eviction(), Eviction::UntrustedGrants);
+    assert_eq!(trust.eviction(), Eviction::UntrustedGrants);
+    assert_eq!(trust.policy(), DefaultProjectTrust::Ask);
 }
 
 /// Creates a chat in `cwd`, a child agent's chat when it has a `parent`.
@@ -429,10 +685,14 @@ fn a_chats_folder_decision_follows_its_grant_and_a_child_its_root_chat() {
     fixture
         .trust
         .store
-        .update(&|_| ChatPresence::Unknown, |change| {
-            change.set_grant(root.id, &root_folder, false, None);
-            Ok(())
-        })
+        .update(
+            &|_| ChatPresence::Unknown,
+            Eviction::UntrustedGrants,
+            |change| {
+                change.set_grant(root.id, &root_folder, false, None);
+                Ok(())
+            },
+        )
         .unwrap();
     let granted = FolderDecision {
         trusted: false,
