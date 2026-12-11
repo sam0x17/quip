@@ -3,7 +3,7 @@
 //! next turn. The worker compares the snapshot with this process's
 //! environment; only counts reach the transcript.
 
-use super::App;
+use super::{App, dialog::SelectItem};
 use crate::network::{Action, EnvironmentReport};
 use tokio::sync::mpsc;
 
@@ -45,6 +45,15 @@ impl App {
             _ => self.status = "Usage: /env [refresh]".into(),
         }
         true
+    }
+
+    /// The argument completions for `/env `: `refresh` while the text is a
+    /// prefix of it.
+    pub(super) fn environment_arguments(&self, text: &str) -> Option<Vec<SelectItem>> {
+        let text = text.trim_start();
+        "refresh"
+            .starts_with(text)
+            .then(|| vec![SelectItem::new("refresh", "refresh", "")])
     }
 
     /// The worker's `/env` report, shown when its chat is still shown.
@@ -89,6 +98,35 @@ mod tests {
             .lines()
             .map(|row| row.trim_end().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn typing_env_arguments_offers_refresh_and_tab_completes_it() {
+        let mut app = attached();
+        assert_eq!(
+            app.environment_arguments("  re")
+                .unwrap()
+                .into_iter()
+                .map(|item| item.value)
+                .collect::<Vec<_>>(),
+            ["refresh"]
+        );
+        assert!(app.environment_arguments("x").is_none());
+        let (tx, mut rx) = mpsc::channel(4);
+        for ch in "/env r".chars() {
+            app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        }
+        let menu: Vec<String> = app
+            .input
+            .menu
+            .render(80, Default::default(), Default::default())
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(menu, ["→ refresh"]);
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), "/env refresh");
+        assert!(rx.try_recv().is_err(), "Tab completed without submitting");
     }
 
     #[test]

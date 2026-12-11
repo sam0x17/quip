@@ -19,7 +19,10 @@ const VISIBLE_ITEMS: usize = 5;
 pub(super) type ArgumentSource = fn(&App, &str) -> Option<Vec<SelectItem>>;
 
 /// Commands that complete their arguments, one row each.
-pub(super) const ARGUMENT_SOURCES: &[(&str, ArgumentSource)] = &[("mcp", App::mcp_arguments)];
+pub(super) const ARGUMENT_SOURCES: &[(&str, ArgumentSource)] = &[
+    ("mcp", App::mcp_arguments),
+    ("env", App::environment_arguments),
+];
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("settings", "Open settings menu"),
