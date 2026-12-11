@@ -375,58 +375,6 @@ fn truncate(text: &str, width: usize) -> String {
         .collect()
 }
 
-// Pi ranks both the first subsequence and each contiguous match.
-// Integer tenths avoid floating-point ties.
-pub(super) fn match_score(needle: &str, name: &str) -> Option<i64> {
-    needle
-        .split_whitespace()
-        .map(|part| token_score(part, name))
-        .sum()
-}
-
-fn token_score(needle: &str, name: &str) -> Option<i64> {
-    let mut cursor = 0;
-    let mut positions = Vec::new();
-    for byte in needle.bytes() {
-        let index = name.as_bytes()[cursor..]
-            .iter()
-            .position(|value| *value == byte)?
-            + cursor;
-        positions.push(index);
-        cursor = index + 1;
-    }
-    let mut best = score_alignment(name, positions);
-    for (index, _) in name.match_indices(needle) {
-        best = best.min(score_alignment(name, index..index + needle.len()));
-    }
-    Some(best - if needle == name { 1000 } else { 0 })
-}
-
-fn score_alignment(name: &str, positions: impl IntoIterator<Item = usize>) -> i64 {
-    let mut score = 0;
-    let mut previous = -1;
-    let mut consecutive = 0;
-    for at in positions {
-        let index = at as i64;
-        let gap = index - previous - 1;
-        if gap == 0 {
-            consecutive += 1;
-            score -= consecutive * 50;
-        } else {
-            consecutive = 0;
-            if previous >= 0 {
-                score += gap * 20;
-            }
-        }
-        if at == 0 || b" -_./:".contains(&name.as_bytes()[at - 1]) {
-            score -= 100;
-        }
-        score += index;
-        previous = index;
-    }
-    score
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

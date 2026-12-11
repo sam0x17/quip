@@ -1,5 +1,6 @@
 //! Ctrl+P's model switch, with the level the chat's model scope gives the
-//! next model, and the status and footer once the daemon applied it.
+//! next model, and the status and footer once the daemon applied it; and the
+//! panel's search ranking.
 
 use super::super::tests::{attached, key, model_state};
 use super::*;
@@ -184,4 +185,36 @@ fn ctrl_p_keeps_the_level_for_an_unscoped_model_and_restores_a_scoped_one() {
     state.preferences.revision += 1;
     acknowledge(&mut app, &state, Some(update.change));
     assert_eq!(app.status, "Model: qwen-standard");
+}
+
+/// The panel's search ranks models as the slash menu ranks commands: each
+/// word, or each part between slashes, must match, best first, and a query of
+/// letters then digits also finds its swapped form, below direct matches.
+#[test]
+fn model_search_ranks_rows_with_the_slash_menu_matcher() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    for id in ["mini-4o", "mini-o4"] {
+        state.models.push(ChatModel {
+            id: id.into(),
+            name: String::new(),
+            provider: "external".into(),
+            ..Default::default()
+        });
+    }
+    acknowledge(&mut app, &state, None);
+    let (actions, _messages) = mpsc::channel(4);
+    let mut rows = |query: &str| -> Vec<String> {
+        app.command(&format!("/model {query}"), &actions);
+        let modal = app.models.modal.take().expect("the panel opens");
+        modal
+            .items(&state)
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    };
+    assert_eq!(rows("o4"), ["mini-o4", "mini-4o"]);
+    assert_eq!(rows("4o"), ["mini-4o", "mini-o4"]);
+    assert_eq!(rows("mini/external"), ["mini-4o", "mini-o4"]);
+    assert_eq!(rows("abliterated   QWEN"), ["qwen-abliterated"]);
 }

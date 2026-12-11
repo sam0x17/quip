@@ -4,12 +4,12 @@
 //! `/model` opens one panel for the model, its reasoning effort, and the
 //! chat's context ceiling. `/effort` opens the same panel on the effort row.
 
-use super::{App, completion::match_score, input::dialog_key, render::format_tokens};
+use super::{App, input::dialog_key, render::format_tokens};
 use crate::{editor::Editor, network::Action, palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile, ReasoningLevel,
-    SessionId,
+    SessionId, fuzzy::fuzzy_filter,
 };
 use ratatui::{
     style::Modifier,
@@ -700,8 +700,10 @@ impl Modal {
         }
     }
 
+    /// The rows the search keeps, best match first, ranked as the slash menu
+    /// ranks commands.
     fn items(&self, state: &ChatModelState) -> Vec<Item> {
-        let mut items: Vec<_> = match &self.mode {
+        let items: Vec<_> = match &self.mode {
             Mode::Panel(panel) => model_pool(state, panel.scoped)
                 .into_iter()
                 .map(|model| model_item(model, model.id == state.display.model))
@@ -731,16 +733,7 @@ impl Modal {
                 })
                 .collect(),
         };
-        let query = self.search.text().trim().to_lowercase();
-        if !query.is_empty() {
-            let mut matches: Vec<_> = items
-                .into_iter()
-                .filter_map(|item| match_score(&query, &item.search).map(|score| (score, item)))
-                .collect();
-            matches.sort_by_key(|(score, _)| *score);
-            items = matches.into_iter().map(|(_, item)| item).collect();
-        }
-        items
+        fuzzy_filter(items, self.search.text(), |item| item.search.clone())
     }
 
     fn key(&mut self, key: KeyEvent, state: &ChatModelState, saving: bool) -> Effect {
