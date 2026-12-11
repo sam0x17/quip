@@ -3008,7 +3008,7 @@ and code in their Markdown do not. The Q logo keeps its own colors.
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
 | Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
 | Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
-| Esc | Interrupt an active turn or return from the picker to an attached chat |
+| Esc | Interrupt an active turn, bringing its queued messages back to the editor in a chat where Enter can start the turn over, or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
 
@@ -3418,6 +3418,24 @@ chat keeps pending input across terminal closure and daemon restart.
 An ephemeral chat keeps it in memory for the lifetime of the chat.
 Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
+
+Escape during a turn, or `/pause`, pauses it first, so it takes no more
+queued input. Once the daemon accepts the pause, the client takes the
+branch's queue, all of it or none, and puts it in the editor above the draft:
+steering messages, then follow-ups, then the draft, joined by blank lines. A
+draft of only whitespace gives way to the queue. No status is shown, and the
+pending lines and their Alt+Up hint go. Once the turn has stopped, Enter
+sends the text as a new turn in place of it, as described below, unless the
+turn left a tool call unsettled. This happens only for a root chat's turn on
+the branch shown that no goal holds: a goal's turn, a sub-agent's and one on
+another branch only pause, and keep their queue for when they go on, where
+Alt+Up still takes it. When the queue would not fit the editor beside the
+draft, it stays queued with
+`Queued messages stay queued; they are too large for the editor.` as the
+status, and goes to the turn that comes next on the branch. A daemon that
+stops answering gets the same take again once the client reconnects, so a
+queue it took is never lost. `quip run cancel`, another client's pause and a
+daemon stop leave the queue where it is.
 
 Enter in a chat whose turn the user paused, or a restart or an internal error
 interrupted, starts a new turn in place of that one, as a turn starts after an
@@ -4764,6 +4782,27 @@ and the error line's text, color and exit status, match Quip's.
 `--no-reference` skips that comparison. The evidence goes to
 `quip-cli-flags-pty.json` and the captures, with the request and daemon logs, to
 `quip-cli-flags-pty/`, both beside the script.
+
+`.local/verification/esc-queue-restore.py` checks that Escape brings a turn's
+queue back to the editor, on the same harness in a 100x32 terminal:
+
+```sh
+cargo build -p quip-cli --locked
+python3 -I .local/verification/esc-queue-restore.py target/debug/quip
+```
+
+It runs the reference agent, then Quip, on the same script: a prompt whose
+model reply the fake model holds, so the turn keeps working; a steering
+message sent with Enter and a follow-up with Alt+Enter, which must both show in
+the pending lines; a draft typed and left in the editor; then Escape. It fails
+unless the pending lines go and the rows between the editor's rules are the
+same in both, the steering message, a blank row, the follow-up, a blank row
+and the draft, and unless Enter then sends that text as the next request's
+prompt and the reply shows. For Quip it also checks with `quip run list` that
+the stopped turn is cancelled with the reason
+`interrupted by the user; superseded by a new turn` and the new one completed.
+The evidence goes to `esc-queue-restore.json` and the screens, terminal bytes,
+requests and daemon log to `esc-queue-restore/`, both beside the script.
 
 ## Fixtures and live qualification
 

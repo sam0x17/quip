@@ -138,6 +138,12 @@ journal format or the library APIs.
   turns with a tool call still settling or of unknown outcome keep
   `/run-resume`; in a sub-agent's chat, Enter still sends guidance mail.
   [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
+- Escape or `/pause` during a turn brings the messages queued for it back to
+  the editor above your draft, steering first, then follow-ups, so Enter sends
+  them as the new turn. Before, they stayed queued and ran when the turn was
+  resumed. Goal and sub-agent turns, and turns on another branch, still keep
+  their queue, and a queue too large for the editor stays queued.
+  [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 - A sub-agent whose directory or environment snapshot cannot be used pauses
   instead of failing, and its parent gets one message with the fix. It
   resumes on its own after a refresh or directory override, or within 30
