@@ -205,6 +205,12 @@ journal format or the library APIs.
   earlier builds keeps its text. In the terminal, a chat or agent without a
   name is also shown by the last eight characters of its ID.
   [Agent mail](https://github.com/sam0x17/quip/blob/main/docs/development.md#coordinated-agents-and-agent-mail)
+- Creating a chat, or importing one, saves the environment with one write.
+  It made a system call for every few bytes of it, and on a busy machine a
+  few kilobytes of environment took seconds to save.
+- An `edit` with a long patch writes the patch's spill file through a buffer.
+  A patch of a few thousand lines made tens of thousands of system calls, and
+  on a busy machine the edit took several seconds.
 
 ## [0.1.0] - 2026-12-10
 
