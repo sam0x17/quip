@@ -364,6 +364,49 @@ fn a_session_file_is_imported_once_then_opened_again() {
     assert_eq!(texts(&model.next()).len(), 5);
 }
 
+/// Once the chat a file was imported into is deleted, `--session FILE`
+/// stops before any turn and says how to restore it, since importing the
+/// file again finds that chat; `--fork FILE` still copies it.
+#[test]
+fn a_session_file_whose_chat_was_deleted_says_how_to_restore_it() {
+    let fixture = Fixture::new();
+    let (_daemon, model) = start(&fixture);
+    let original = fixture.print("work", &["--print"]);
+    model.next();
+    fixture.export(original, "root.jsonl");
+    let imported = fixture.print("work", &["--session", "root.jsonl"]);
+    model.next();
+    let archived = fixture
+        .command("work")
+        .args(["session", "archive", &imported.to_string()])
+        .output()
+        .unwrap();
+    assert!(archived.status.success(), "{archived:?}");
+
+    let output = fixture
+        .command("work")
+        .args(["--print", "--session", "root.jsonl", "Say done."])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "Error: The chat this file was imported into was deleted. Restore it with quip session unarchive {imported}.\n"
+        )
+    );
+    assert!(model.idle());
+
+    let copy = fixture.print("work", &["--fork", "root.jsonl"]);
+    assert_eq!(
+        texts(&model.next()),
+        ["Say done.", "done", "Say done.", "done", "Say done."]
+    );
+    assert!(![original, imported].contains(&copy), "{copy}");
+    assert!(fixture.show(imported).archived);
+}
+
 /// `--fork` copies a chat from another directory into this one: the copy
 /// keeps the name, the tool selection and the history, and runs here bound
 /// to this process's environment, while the source stays as it was.

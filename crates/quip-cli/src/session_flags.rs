@@ -143,7 +143,7 @@ pub async fn open(
                     .await
                     .map_err(failure)?;
             if !fork {
-                return Ok(imported.id);
+                return opened_import(&imported);
             }
             imported
         }
@@ -155,6 +155,20 @@ pub async fn open(
         .await
         .map(|copy| copy.id)
         .map_err(failure)
+}
+
+/// The chat `--session FILE` opens: the file's import, unless that chat was
+/// deleted. A repeated import finds the deleted chat rather than making a
+/// new one, so the file opens again only once the chat is restored; `--fork
+/// FILE` still copies it.
+fn opened_import(imported: &Session) -> Result<SessionId, Box<dyn Error>> {
+    if imported.archived {
+        return Err(Box::new(Failure::new(format!(
+            "Error: The chat this file was imported into was deleted. Restore it with quip session unarchive {}.",
+            imported.id
+        ))));
+    }
+    Ok(imported.id)
 }
 
 /// A refusal or failure while finding or opening the chat, as the reference

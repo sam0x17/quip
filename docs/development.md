@@ -3553,7 +3553,11 @@ the missing daemon then exits 8. `--session` opens the chat it names. A file
 is imported as `quip session import FILE` imports it, a Claude Code session
 or a Codex rollout included, but without asking: the first time into a new
 chat, and after that into the chat the first import made, so the same file
-always opens the same chat.
+always opens the same chat. Once that chat is deleted, importing the file
+again still finds it, so `--session FILE` prints `Error: The chat this file was
+imported into was deleted. Restore it with quip session unarchive ID.` in red
+and exits 1 before any turn; `quip session unarchive ID` restores it, and
+`--fork FILE` still copies it.
 
 `--fork VALUE` copies the named chat's active path into a new chat that runs
 in the current directory, bound to a new snapshot of this process's
