@@ -44,8 +44,9 @@ journal format or the library APIs.
   chat may use. A new chat keeps the selection; a later `--session`,
   `--continue` or `resume` with tool flags replaces it, and without them the
   chat keeps it. Print mode warns on stderr when it replaces a different
-  saved selection or keeps one. A `--tools` list that mixes names with
-  `+name` or `-name` entries exits 1 before any chat opens.
+  saved selection or keeps one, and the terminal warns when its launch flags
+  replace one. A `--tools` list that mixes names with `+name` or `-name`
+  entries exits 1 before any chat opens.
   [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 - `quip session tools CHAT_ID` prints a chat's saved tool selection as JSON,
   with the selections of the ancestors that cap it. `--tools`,

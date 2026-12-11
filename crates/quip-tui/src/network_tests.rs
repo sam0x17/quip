@@ -3708,6 +3708,178 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
     .expect("the retried launch flags must apply within the timeout");
 }
 
+fn launch_tools_setup(tools: ToolFlags) -> PreparedSetup {
+    PreparedSetup {
+        tools: Some(tools),
+        ..PreparedSetup::default()
+    }
+}
+
+/// The launch chat is created with the launch flags' tool selection, in the
+/// command that creates it, so applying the flags after it is bound finds
+/// the selection already saved and writes nothing.
+#[tokio::test]
+async fn the_launch_chat_is_created_with_the_launch_tool_selection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let selection = ToolFlags {
+            tools: Some(vec!["read".into()]),
+            ..ToolFlags::default()
+        };
+        let expected = selection.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            let ClientAction::Execute(created) = &request.action else {
+                panic!("expected the chat creation, got {:?}", request.action);
+            };
+            let Command::CreateSession { tools, .. } = &created.command else {
+                panic!("expected the chat creation, got {:?}", created.command);
+            };
+            assert_eq!(tools.as_ref(), Some(&expected));
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: created.id,
+                    first_event: 1,
+                    last_event: 1,
+                    result: CommandResult::Session(session.clone()),
+                })),
+            )
+            .await;
+            let bind = read_request(&mut stream).await;
+            assert!(
+                matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id)
+            );
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, expected).await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.launch_setup = Some(launch_tools_setup(selection));
+        worker
+            .handle(Action::New {
+                cwd: directory.path().to_owned(),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(worker.launch_setup.is_none());
+        drop(worker);
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Warning(message) => panic!("unexpected warning: {message}"),
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the launch chat must be created within the timeout");
+}
+
+/// Launch tool flags replace a different selection the chat saved, and the
+/// warning that names both comes after the chat is shown.
+#[tokio::test]
+async fn launch_tool_flags_replace_a_saved_selection_with_a_warning_after_the_chat() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let saved = ToolFlags {
+            exclude: vec!["foo".into()],
+            ..ToolFlags::default()
+        };
+        let launch = ToolFlags {
+            no_tools: Some(NoTools::All),
+            ..ToolFlags::default()
+        };
+        let written = launch.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, saved).await;
+            let write = read_request(&mut stream).await;
+            let ClientAction::Execute(command) = &write.action else {
+                panic!("expected the tool selection write, got {:?}", write.action);
+            };
+            assert_eq!(
+                command.command,
+                Command::SetChatTools {
+                    session_id: id,
+                    expected_revision: 1,
+                    flags: written.clone(),
+                }
+            );
+            reply(
+                &mut stream,
+                &write,
+                ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: command.id,
+                    first_event: 2,
+                    last_event: 2,
+                    result: CommandResult::ChatTools(ToolFlagRecord {
+                        revision: 2,
+                        flags: written,
+                    }),
+                })),
+            )
+            .await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.launch_setup = Some(launch_tools_setup(launch));
+        worker.attach(id).await.unwrap();
+        server.await.unwrap();
+        drop(worker);
+        assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        assert!(
+            matches!(rx.recv().await, Some(Update::Status(status)) if status == environment::NOT_BOUND)
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Warning(message))
+                if message == "Saved tool selection for this chat replaced: --exclude-tools foo \u{2192} --no-tools"
+        ));
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Warning(message) => panic!("unexpected warning: {message}"),
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the launch tool flags must apply within the timeout");
+}
+
 #[tokio::test]
 async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
     tokio::time::timeout(Duration::from_secs(5), async {

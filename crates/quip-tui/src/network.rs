@@ -22,7 +22,7 @@ pub(crate) use picker::PickerRow;
 use crate::{Launch, LaunchMode, TuiError, goal};
 use quip_runtime::chat_setup::{self, ChatOrigin, PreparedSetup};
 use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
-use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
+use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, SessionCreation};
 use quip_types::*;
 use std::collections::VecDeque;
 use std::{
@@ -355,6 +355,9 @@ pub(crate) enum Update {
     DirectoryMissing(Box<DirectoryQuestion>),
     /// Pi's status line after the chat a choice opened is shown.
     StatusNotice(String),
+    /// A warning line, such as a saved tool selection the launch flags
+    /// replaced, shown after the chat it concerns.
+    Warning(String),
     /// No choice could be made. In a chat the message is the status; at
     /// launch the client exits 1 and prints it in red, as Pi does.
     DirectoryFailed {
@@ -985,7 +988,22 @@ impl Worker {
         match action {
             Action::New { cwd, prompt } => {
                 let ephemeral = self.ephemeral_launch || self.private_scope.is_some();
-                let action = EnvironmentStore::create_session(&self.paths.state, &cwd, ephemeral)?;
+                // A chat made before the launch flags applied, the launch chat,
+                // is created with their tool selection, so it never runs
+                // without it.
+                let creation = SessionCreation {
+                    tools: self
+                        .launch_setup
+                        .as_ref()
+                        .and_then(|setup| setup.tools.clone()),
+                    ..SessionCreation::default()
+                };
+                let action = EnvironmentStore::create_session_with(
+                    &self.paths.state,
+                    &cwd,
+                    ephemeral,
+                    creation,
+                )?;
                 self.pending = Some(Pending {
                     action,
                     after: After::Create { prompt },
@@ -1816,9 +1834,12 @@ impl Worker {
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
-        let setup_error = match self.launch_setup.clone() {
-            Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
-            None => None,
+        let (setup_error, setup_warnings) = match self.launch_setup.clone() {
+            Some(setup) => match self.apply_launch_setup(id, &setup).await {
+                Ok(warnings) => (None, warnings),
+                Err(error) => (Some(error), Vec::new()),
+            },
+            None => (None, Vec::new()),
         };
         self.leave_extension_command(Some(id));
         let branch = self.branch(session.active_branch).await?;
@@ -1852,6 +1873,10 @@ impl Worker {
             && let Some(warning) = environment::attach_warning(&self.paths.state, &session)
         {
             self.emit(Update::Status(warning.into())).await;
+        }
+        // After the restored history and before any launch prompt is sent.
+        for warning in setup_warnings {
+            self.emit(Update::Warning(warning.message)).await;
         }
         if let Some(error) = setup_error {
             // As in Pi, the launch message goes only to the model the flags
@@ -1929,13 +1954,15 @@ impl Worker {
         }
     }
 
-    /// Gives a just-bound chat the launch flags' model and level, as one
-    /// revision, on the connection that bound it.
+    /// Gives a just-bound chat the launch flags' tool selection, and their
+    /// model and level as one revision, on the connection that bound it, and
+    /// returns the warnings to show, such as a saved tool selection the flags
+    /// replaced.
     async fn apply_launch_setup(
         &mut self,
         session_id: SessionId,
         setup: &PreparedSetup,
-    ) -> Result<(), TuiError> {
+    ) -> Result<Vec<chat_setup::Diagnostic>, TuiError> {
         let Some(client) = self.client.as_mut() else {
             return Err(TuiError::Message(
                 "the daemon connection closed before the launch flags applied".into(),
@@ -1947,7 +1974,7 @@ impl Worker {
         )
         .await
         .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))
-        .and_then(|result| result.map(drop).map_err(TuiError::from));
+        .and_then(|result| result.map_err(TuiError::from));
         if applied
             .as_ref()
             .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))

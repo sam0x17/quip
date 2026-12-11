@@ -860,8 +860,11 @@ says so, as `Warning: Saved tool selection for this chat replaced: --no-tools
 its saved selection, and print mode writes `Warning: This chat keeps its
 saved tool selection: --no-tools. Run quip session tools CHAT_ID --reset to
 clear it.` Print mode writes these warnings to stderr before the turn starts;
-stdout keeps only the answer or the JSONL records. The flags change only the
-chat the process opens first, as the model flags do.
+stdout keeps only the answer or the JSONL records. The terminal shows the
+replacement warning as a `Warning:` line in the warning color once the chat and
+its history are shown, before a launch prompt is sent, and creates its launch
+chat with the selection. The flags change only the chat the process opens
+first, as the model flags do.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip

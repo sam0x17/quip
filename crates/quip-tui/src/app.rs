@@ -1522,6 +1522,7 @@ impl App {
                 self.directory_failed(message, startup);
             }
             Update::StatusNotice(message) => self.directory_notice(message),
+            Update::Warning(message) => self.transcript.add_warning(message),
             Update::Environment(report) => self.show_environment(*report),
             Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
