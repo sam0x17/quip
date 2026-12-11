@@ -708,7 +708,7 @@ async fn a_turn_does_not_wait_for_a_server_the_manager_is_still_connecting() {
     let (arrived, arrival) = oneshot::channel();
     let provider = ProviderTask(Some(tokio::spawn(async move {
         let (mut stream, first) = request(&provider).await;
-        arrived.send(std::time::Instant::now()).unwrap();
+        arrived.send(()).unwrap();
         assert!(has_tool(&first));
         assert!(!first["tools"].as_array().unwrap().iter().any(|tool| {
             tool["function"]["name"]
@@ -742,14 +742,15 @@ async fn a_turn_does_not_wait_for_a_server_the_manager_is_still_connecting() {
     })
     .await;
 
-    let started = std::time::Instant::now();
+    // The turn waits at most the discovery timeout for the manager's connect
+    // and then goes on without the server. The connect itself may take the
+    // manager's 30-second limit, so the first request arriving while it still
+    // runs shows that the turn did not wait for it to finish or fail. The
+    // order is checked rather than the time, which a loaded host stretches.
     let run = start_turn(&mut client, &session).await;
-    let arrived = bounded(arrival).await.unwrap();
-    assert!(
-        arrived - started < Duration::from_millis(3500),
-        "{:?}",
-        arrived - started
-    );
+    bounded(arrival).await.unwrap();
+    let shown = view(&mut client, session.id, LOOK).await;
+    assert_eq!(row(&shown, "hung").state, McpConnectionState::Connecting);
     assert_eq!(
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
