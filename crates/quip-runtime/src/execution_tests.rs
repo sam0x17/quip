@@ -662,10 +662,16 @@ done
         },
     );
     let cancellation = Cancellation::new();
+    let trust = crate::trust::TrustContext {
+        session_id: session,
+        cwd: cwd.clone(),
+        environment: environment.to_vec(),
+        ephemeral: None,
+    };
     let mcp = fixture
         .supervisor
         .mcp
-        .for_turn(session, lease, &environment, false);
+        .for_turn(session, lease, &environment, false, trust);
     let extensions =
         fixture
             .supervisor

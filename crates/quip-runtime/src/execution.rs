@@ -24,7 +24,7 @@ use crate::{
     live::LivePreviews,
     mcp::McpServers,
     resources::{BuiltinSkills, TurnResources},
-    trust::ProjectTrust,
+    trust::{ProjectTrust, TrustContext},
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
@@ -484,6 +484,7 @@ impl Supervisor {
                 crate::mcp::view::settings_path(paths),
                 config.agents_from_settings,
                 tool_signal.clone(),
+                trust.clone(),
             ),
             extensions: Extensions::new(settings, config.agents_from_settings, tool_signal.clone()),
             trust,
@@ -1195,6 +1196,12 @@ impl Supervisor {
                     lease,
                     &tool_context.environment,
                     ephemeral.is_some(),
+                    TrustContext {
+                        session_id: run.session_id,
+                        cwd: tool_context.cwd.clone(),
+                        environment: tool_context.environment.clone(),
+                        ephemeral: ephemeral.as_ref().map(|chat| chat.trust_grant.clone()),
+                    },
                 )),
                 Some(self.extensions.for_turn(
                     run.session_id,

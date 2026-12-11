@@ -63,6 +63,15 @@ pub(crate) struct TrustContext {
     pub(crate) ephemeral: Option<GrantCell>,
 }
 
+/// How a turn's scan of its chat's folder went.
+pub(crate) enum TurnScan {
+    Scanned(Arc<ProjectScan>),
+    /// The folder could not be scanned, so none of its resources start.
+    Failed,
+    /// The request was cancelled first, which says nothing about the folder.
+    Cancelled,
+}
+
 /// The daemon's project trust, shared by its connections and its turns.
 pub(crate) struct ProjectTrust {
     store: TrustStore,
@@ -151,6 +160,39 @@ impl ProjectTrust {
         let snapshot = self.store.snapshot();
         let grant = self.grant(context, &snapshot);
         evaluate(scan, grant.as_ref(), &snapshot, self.policy())
+    }
+
+    /// Whether the resource `id` with `entry_digest`, from the root chat's
+    /// `scan`, starts now: the check before each spawn and dispatch.
+    pub(crate) fn admits(
+        &self,
+        context: &TrustContext,
+        scan: &ProjectScan,
+        id: &str,
+        entry_digest: &str,
+    ) -> bool {
+        self.evaluate_scan(context, scan).admits(id, entry_digest)
+    }
+
+    /// Scans a root chat's folder for a model request, after the chat's
+    /// baseline, if one still runs.
+    pub(crate) async fn scan_for_turn(
+        self: &Arc<Self>,
+        context: &TrustContext,
+        cancellation: &Cancellation,
+    ) -> TurnScan {
+        self.settle_baseline(context.session_id, cancellation).await;
+        let trust = self.clone();
+        let context = context.clone();
+        match preparation::readonly(self.workers.clone(), cancellation, move |_| {
+            Ok(trust.scan(&context))
+        })
+        .await
+        {
+            Ok(Some(Ok(scan))) => TurnScan::Scanned(Arc::new(scan)),
+            Ok(Some(Err(_))) | Err(_) => TurnScan::Failed,
+            Ok(None) => TurnScan::Cancelled,
+        }
     }
 
     /// The chat's view, which writes nothing. A child chat's view follows

@@ -97,12 +97,18 @@ journal format or the library APIs.
   group off; the settings schema stays at version 1. The built-in
   `conversation-transfer` skill now appears in the startup listing.
   [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
-- The `default_project_trust` setting (`"ask"`, the default, `"always"` or
-  `"never"`) and the private `<state>/trust/projects.json` store, at format
-  version 1, prepare per-folder trust for the MCP servers and extensions a
-  project defines. The daemon serves the new requests that read a chat
-  folder's trust and save a choice, but does not start project resources
-  yet.
+- Project MCP servers in `.quip/mcp.json` or the legacy project directory's
+  `mcp.json` start once a trust decision admits them, and then take the place
+  of a global server of the same name in that chat. The daemon serves the new
+  requests that read a chat folder's trust and save a choice, keeps decisions
+  in the private `<state>/trust/projects.json` store, at format version 1, and
+  reads the `default_project_trust` setting (`"ask"`, the default, `"always"`
+  or `"never"`) for folders no decision covers. A server whose definition or
+  files change, or whose folder loses its trust, stops offering tools at the
+  next model request and refuses the next call. A new chat under a trusted
+  parent folder admits the resources its folder has when it is made. Project
+  extensions do not start yet.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
   global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the

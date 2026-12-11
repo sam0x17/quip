@@ -1,0 +1,540 @@
+use super::*;
+use quip_runtime::trust::{ChatPresence, DecidedBy, TrustStore};
+use std::path::Path;
+
+const NOTE_TOOL: &str = "mcp__notes__write_note";
+const PROJECT: &str = "saved by project MCP";
+const GLOBAL: &str = "saved by configured MCP";
+const CHANGED: &str = "MCP tool configuration changed or access was disabled.";
+
+// The project's own server, which `.quip/mcp.json` starts as `/bin/sh
+// server.sh`. It records each start in `process-ids` and each call in
+// `project-calls`, in the folder it runs in, so a server that should never
+// start or answer cannot pass unnoticed.
+const PROJECT_SERVER: &str = r#"printf '%s\n' "$$" >> process-ids
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+      *'"method":"tools/call"'*)
+        printf 'call\n' >> project-calls
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"saved by project MCP"}]}}\n' "$id";;
+    esac
+done
+"#;
+
+/// Writes a project that defines the `notes` server in `folder`.
+fn write_project(folder: &Path) {
+    fs::create_dir_all(folder.join(".quip")).unwrap();
+    fs::write(
+        folder.join(".quip/mcp.json"),
+        r#"{"mcpServers":{"notes":{"command":"/bin/sh","args":["server.sh"]}}}"#,
+    )
+    .unwrap();
+    fs::write(folder.join("server.sh"), PROJECT_SERVER).unwrap();
+}
+
+/// Changes the server script as an editor saving it would, so the running
+/// shell keeps reading the old file.
+fn edit_server(folder: &Path) {
+    let edited = folder.join("server.sh.edited");
+    fs::write(&edited, format!("{PROJECT_SERVER}# edited\n")).unwrap();
+    fs::rename(edited, folder.join("server.sh")).unwrap();
+}
+
+fn lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn project_chat(fixture: &Fixture, client: &mut Client, cwd: &Path) -> Session {
+    let environment = EnvironmentStore::open(&fixture.paths.state)
+        .unwrap()
+        .save(vec![
+            ("SHELL".into(), "/bin/sh".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ])
+        .unwrap();
+    let response = ask(
+        client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: cwd.to_str().unwrap().into(),
+            name: "project trust fixture".into(),
+            environment: Some(environment),
+        }))),
+    )
+    .await;
+    let CommandResult::Session(session) = command(response).result else {
+        panic!("expected session");
+    };
+    session
+}
+
+async fn trust_view(client: &mut Client, session_id: SessionId) -> ProjectTrustView {
+    match ask(client, ClientAction::GetProjectTrust { session_id }).await {
+        ServerResult::ProjectTrust(view) => *view,
+        other => panic!("expected the chat's project trust, got {other:?}"),
+    }
+}
+
+async fn choose(
+    client: &mut Client,
+    view: &ProjectTrustView,
+    choice: ProjectTrustChoice,
+) -> ProjectTrustView {
+    let update = ProjectTrustUpdate {
+        session_id: view.session_id,
+        choice,
+        root: view.root.clone(),
+        expected_manifest_digest: view.manifest_digest.clone(),
+    };
+    match ask(client, ClientAction::SetProjectTrust(Box::new(update))).await {
+        ServerResult::ProjectTrust(view) => *view,
+        other => panic!("expected the chat's project trust, got {other:?}"),
+    }
+}
+
+fn notes(view: &ProjectTrustView) -> &ProjectResourceInfo {
+    resource(view, "notes")
+}
+
+fn resource<'a>(view: &'a ProjectTrustView, name: &str) -> &'a ProjectResourceInfo {
+    view.resources
+        .iter()
+        .find(|resource| resource.name == name)
+        .unwrap_or_else(|| panic!("no resource {name} in {view:?}"))
+}
+
+/// Starts a turn on the chat's current context.
+async fn turn(client: &mut Client, session: &Session) -> Run {
+    let revision = super::environment::context_revision(client, session).await;
+    receipt_run(&command(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(prompt(session, revision))),
+        )
+        .await,
+    ))
+}
+
+async fn completed(client: &mut Client, run: &Run) {
+    let finished = finished_run(client, run.id).await;
+    assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
+}
+
+fn done() -> String {
+    delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"
+}
+
+fn tool_count(request: &Value) -> usize {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|tool| tool["function"]["name"] == NOTE_TOOL)
+        .count()
+}
+
+fn has_tool(request: &Value) -> bool {
+    tool_count(request) > 0
+}
+
+fn model_saw(request: &Value, text: &str) -> bool {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| {
+            message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(text))
+        })
+}
+
+/// Serves one turn in which the model calls the notes tool and then
+/// finishes, and returns what the model saw after the call.
+async fn call_notes(listener: &TcpListener, client: &mut Client, session: &Session) -> Value {
+    let run = turn(client, session).await;
+    let (mut stream, first) = request(listener).await;
+    assert_eq!(tool_count(&first), 1);
+    reply(&mut stream, &tool("note", NOTE_TOOL, json!({}))).await;
+    let (mut stream, second) = request(listener).await;
+    reply(&mut stream, &done()).await;
+    completed(client, &run).await;
+    second
+}
+
+/// Serves one turn that finishes at once, and returns its request.
+async fn quiet_turn(listener: &TcpListener, client: &mut Client, session: &Session) -> Value {
+    let run = turn(client, session).await;
+    let (mut stream, first) = request(listener).await;
+    reply(&mut stream, &done()).await;
+    completed(client, &run).await;
+    first
+}
+
+#[tokio::test]
+async fn an_untrusted_project_never_starts_its_server() {
+    let fixture = Fixture::new();
+    write_project(&fixture.cwd);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+
+    let view = trust_view(&mut client, session.id).await;
+    assert_eq!(view.root, fixture.cwd.to_str().unwrap());
+    assert_eq!(view.prompt, Some(TrustPromptReason::FirstSeen));
+    assert_eq!(notes(&view).state, ResourceTrustState::New);
+    assert!(!notes(&view).admitted);
+    for _ in 0..2 {
+        assert!(!has_tool(
+            &quiet_turn(&listener, &mut client, &session).await
+        ));
+    }
+    assert!(!fixture.cwd.join("process-ids").exists());
+    // Reading the trust wrote no decision.
+    assert!(!TrustStore::new(&fixture.paths.state).path().exists());
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn trusting_a_project_over_the_protocol_starts_its_server() {
+    let fixture = Fixture::new();
+    write_project(&fixture.cwd);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+
+    let view = trust_view(&mut client, session.id).await;
+    let trusted = choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+    assert!(trusted.effective_trusted);
+    assert_eq!(trusted.prompt, None);
+    assert_eq!(notes(&trusted).state, ResourceTrustState::Approved);
+    assert!(notes(&trusted).admitted);
+
+    let after = call_notes(&listener, &mut client, &session).await;
+    assert!(model_saw(&after, PROJECT));
+    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
+    assert_eq!(super::mcp::pids(&fixture).len(), 1);
+
+    // Status lists the project's server by its folder.
+    let ServerResult::McpStatuses(statuses) = ask(&mut client, ClientAction::GetMcpStatus).await
+    else {
+        panic!("expected MCP statuses");
+    };
+    let [status] = statuses.as_slice() else {
+        panic!("{statuses:?}");
+    };
+    assert_eq!(status.name, "notes");
+    assert_eq!(status.source, ResourceSource::Project);
+    assert_eq!(status.project_root.as_deref(), fixture.cwd.to_str());
+    assert!(status.enabled);
+    assert_eq!(status.transport, McpTransport::Stdio);
+    assert_eq!(status.connected_sessions, 1);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_edited_server_stops_until_it_is_trusted_again() {
+    let fixture = Fixture::new();
+    write_project(&fixture.cwd);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+    let view = trust_view(&mut client, session.id).await;
+    choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+    assert!(model_saw(
+        &call_notes(&listener, &mut client, &session).await,
+        PROJECT
+    ));
+    let [first] = super::mcp::pids(&fixture).try_into().unwrap();
+    assert!(super::mcp::alive(&first));
+
+    // The next request leaves the tool out and closes the running server,
+    // and nothing starts it again.
+    edit_server(&fixture.cwd);
+    assert!(!has_tool(
+        &quiet_turn(&listener, &mut client, &session).await
+    ));
+    super::mcp::exited(&first).await;
+    assert!(!has_tool(
+        &quiet_turn(&listener, &mut client, &session).await
+    ));
+    assert_eq!(super::mcp::pids(&fixture), std::slice::from_ref(&first));
+    let changed = trust_view(&mut client, session.id).await;
+    assert_eq!(changed.prompt, Some(TrustPromptReason::Changed));
+    assert_eq!(
+        notes(&changed).state,
+        ResourceTrustState::Changed {
+            parts: vec![ChangedPart::Referenced]
+        }
+    );
+    assert!(!notes(&changed).admitted);
+
+    // Trusting the edited server restores its tool.
+    let trusted = choose(&mut client, &changed, ProjectTrustChoice::Trust).await;
+    assert!(notes(&trusted).admitted);
+    assert!(model_saw(
+        &call_notes(&listener, &mut client, &session).await,
+        PROJECT
+    ));
+    let pids = super::mcp::pids(&fixture);
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[1], first);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_revocation_saved_elsewhere_refuses_the_next_call() {
+    let fixture = Fixture::new();
+    write_project(&fixture.cwd);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+    let view = trust_view(&mut client, session.id).await;
+    choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+
+    let run = turn(&mut client, &session).await;
+    let (mut stream, first) = request(&listener).await;
+    assert!(has_tool(&first));
+    // The CLI saves the folder as untrusted while the model answers.
+    TrustStore::new(&fixture.paths.state)
+        .update(&|_| ChatPresence::Unknown, |change| {
+            change.set_record(&view.root, false, DecidedBy::Cli, None);
+            Ok(())
+        })
+        .unwrap();
+    reply(&mut stream, &tool("revoked", NOTE_TOOL, json!({}))).await;
+    let (mut stream, second) = request(&listener).await;
+    assert!(model_saw(&second, CHANGED));
+    assert!(!has_tool(&second));
+    reply(&mut stream, &done()).await;
+    completed(&mut client, &run).await;
+
+    let tools = invocations(&mut client, run.id).await;
+    let [refused] = tools.as_slice() else {
+        panic!("{tools:?}");
+    };
+    assert_eq!(refused.state, ToolState::Settled);
+    assert!(!fixture.cwd.join("project-calls").exists());
+    // The revocation also closes the server it no longer admits.
+    let [pid] = super::mcp::pids(&fixture).try_into().unwrap();
+    super::mcp::exited(&pid).await;
+    let revoked = trust_view(&mut client, session.id).await;
+    assert_eq!(notes(&revoked).state, ResourceTrustState::Disabled);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_chats_grant_lasts_as_long_as_the_chat() {
+    let fixture = Fixture::new();
+    write_project(&fixture.cwd);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let store = TrustStore::new(&fixture.paths.state);
+
+    // A persistent chat's grant is saved and survives a restart.
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+    let view = trust_view(&mut client, session.id).await;
+    let granted = choose(&mut client, &view, ProjectTrustChoice::TrustSession).await;
+    assert_eq!(granted.session_grant, Some(true));
+    assert!(notes(&granted).admitted);
+    assert!(store.snapshot().grant(session.id).is_some());
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let restarted = trust_view(&mut client, session.id).await;
+    assert_eq!(restarted.session_grant, Some(true));
+    assert!(notes(&restarted).admitted);
+    assert!(model_saw(
+        &call_notes(&listener, &mut client, &session).await,
+        PROJECT
+    ));
+
+    // An ephemeral chat's grant is never saved, and goes with the chat.
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let CommandResult::Session(ephemeral) =
+        command(ask(&mut owner, fixture.ephemeral_create()).await).result
+    else {
+        panic!("expected the ephemeral chat");
+    };
+    let view = trust_view(&mut owner, ephemeral.id).await;
+    assert!(!notes(&view).admitted);
+    let granted = choose(&mut owner, &view, ProjectTrustChoice::TrustSession).await;
+    assert_eq!(granted.session_grant, Some(true));
+    assert!(notes(&granted).admitted);
+    assert!(store.snapshot().grant(ephemeral.id).is_none());
+    let run = receipt_run(&command(
+        ask(
+            &mut owner,
+            ClientAction::StartTurn(Box::new(prompt(&ephemeral, 0))),
+        )
+        .await,
+    ));
+    let (mut stream, first) = request(&listener).await;
+    assert!(has_tool(&first));
+    reply(&mut stream, &done()).await;
+    completed(&mut owner, &run).await;
+    drop(owner);
+    bounded(async {
+        while !matches!(
+            ask(&mut client, ClientAction::ListEphemeral).await,
+            ServerResult::Sessions(rows) if rows.is_empty()
+        ) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let mut next = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let CommandResult::Session(later) =
+        command(ask(&mut next, fixture.ephemeral_create()).await).result
+    else {
+        panic!("expected the ephemeral chat");
+    };
+    let fresh = trust_view(&mut next, later.id).await;
+    assert_eq!(fresh.session_grant, None);
+    assert!(!notes(&fresh).admitted);
+    assert!(
+        next.request(ClientAction::GetProjectTrust {
+            session_id: ephemeral.id
+        })
+        .await
+        .is_err()
+    );
+    drop(next);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_admitted_project_server_replaces_the_global_one() {
+    let fixture = Fixture::new();
+    super::mcp::initialize(&fixture);
+    write_project(&fixture.cwd);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = super::mcp::chat(&fixture, &mut client, "global").await;
+
+    // Pending, the project server leaves the global one in place.
+    assert!(model_saw(
+        &call_notes(&listener, &mut client, &session).await,
+        GLOBAL
+    ));
+    let [global] = super::mcp::pids(&fixture).try_into().unwrap();
+    assert!(!fixture.cwd.join("project-calls").exists());
+
+    let view = trust_view(&mut client, session.id).await;
+    choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+    assert!(model_saw(
+        &call_notes(&listener, &mut client, &session).await,
+        PROJECT
+    ));
+    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
+    assert_eq!(lines(&fixture.cwd.join("notes-calls")), ["global"]);
+    super::mcp::exited(&global).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn prompt_templates_load_without_trust() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.cwd.join(".quip/prompts")).unwrap();
+    fs::write(fixture.cwd.join(".quip/prompts/review.md"), "Review $1.").unwrap();
+    let (_listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+    let expand = |session: &Session| ClientAction::ExpandPromptTemplate {
+        session_id: session.id,
+        input: "/review notes".into(),
+        templates_only: false,
+    };
+
+    // A project with templates only has nothing to decide.
+    let view = trust_view(&mut client, session.id).await;
+    assert!(view.resources.is_empty());
+    assert_eq!(view.prompt, None);
+    assert!(matches!(
+        ask(&mut client, expand(&session)).await,
+        ServerResult::ExpandedPrompt(Some(text)) if text == "Review notes."
+    ));
+
+    // Untrusted, a project's templates still expand.
+    write_project(&fixture.cwd);
+    let view = trust_view(&mut client, session.id).await;
+    let untrusted = choose(&mut client, &view, ProjectTrustChoice::Untrust).await;
+    assert!(!untrusted.effective_trusted);
+    assert_eq!(untrusted.prompt, None);
+    assert_eq!(notes(&untrusted).state, ResourceTrustState::Disabled);
+    assert!(matches!(
+        ask(&mut client, expand(&session)).await,
+        ServerResult::ExpandedPrompt(Some(text)) if text == "Review notes."
+    ));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_chat_under_a_trusted_parent_admits_what_its_folder_had() {
+    let fixture = Fixture::new();
+    let (first, second) = (fixture.cwd.join("first"), fixture.cwd.join("second"));
+    write_project(&first);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &first).await;
+    let view = trust_view(&mut client, session.id).await;
+    assert_eq!(view.parent.as_deref(), fixture.cwd.to_str());
+    let trusted = choose(&mut client, &view, ProjectTrustChoice::TrustParent).await;
+    assert!(notes(&trusted).admitted);
+
+    // The new chat's folder is recorded as it was when the chat was made.
+    write_project(&second);
+    let chat = project_chat(&fixture, &mut client, &second).await;
+    let view = trust_view(&mut client, chat.id).await;
+    assert_eq!(view.prompt, None);
+    assert_eq!(notes(&view).state, ResourceTrustState::Approved);
+    assert!(notes(&view).admitted);
+    let record = TrustStore::new(&fixture.paths.state)
+        .snapshot()
+        .file
+        .records
+        .get(second.to_str().unwrap())
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        record.decided_by,
+        DecidedBy::Baseline(fixture.cwd.to_str().unwrap().into())
+    );
+    let request = quiet_turn(&listener, &mut client, &chat).await;
+    assert!(has_tool(&request));
+
+    // A server added afterwards waits for a decision.
+    fs::write(
+        second.join(".quip/mcp.json"),
+        r#"{"mcpServers":{"notes":{"command":"/bin/sh","args":["server.sh"]},"more":{"command":"/bin/sh","args":["server.sh"]}}}"#,
+    )
+    .unwrap();
+    let view = trust_view(&mut client, chat.id).await;
+    assert_eq!(view.prompt, Some(TrustPromptReason::Changed));
+    assert!(notes(&view).admitted);
+    assert_eq!(resource(&view, "more").state, ResourceTrustState::New);
+    assert!(!resource(&view, "more").admitted);
+    let request = quiet_turn(&listener, &mut client, &chat).await;
+    let names: Vec<_> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .filter(|name| name.starts_with("mcp__"))
+        .collect();
+    assert_eq!(names, [NOTE_TOOL]);
+    daemon.stop().await;
+}

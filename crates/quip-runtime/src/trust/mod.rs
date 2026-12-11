@@ -7,8 +7,9 @@
 //! binds to each definition as written and to the identity of every file the
 //! launch opens. This module records those
 //! identities, saves decisions in `<state>/trust/projects.json` and resolves
-//! them for a chat. The daemon serves the protocol's trust requests and
-//! records a new chat's baseline; it does not start project resources yet.
+//! them for a chat. The daemon serves the protocol's trust requests, records
+//! a new chat's baseline and starts the project MCP servers a decision
+//! admits; it does not start project extensions yet.
 
 mod evaluate;
 mod identity;
@@ -33,7 +34,7 @@ pub use store::{
     Record, STORE_VERSION, Snapshot, StoreFile, TrustError, TrustStore,
 };
 
-pub(crate) use service::{GrantCell, ProjectTrust, created_session};
+pub(crate) use service::{GrantCell, ProjectTrust, TrustContext, TurnScan, created_session};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};

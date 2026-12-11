@@ -1080,8 +1080,26 @@ the next request drops the servers' tools, and full access offers them again
 from the next request, through the same connection while it is open. A
 narrowing does not close a connection: like any other, it closes once it has
 gone unused for 60 seconds.
-Lightpanda has its own browser permission. Project manifest review is planned
-separately.
+Lightpanda has its own browser permission.
+
+A project folder can define MCP servers as well, in `.quip/mcp.json` or the
+legacy project directory's `mcp.json`, and the daemon starts one only while a
+[trust decision](#project-trust) admits that exact server. An admitted project
+server takes the place of the global server of the same name in that chat,
+under the same full-access rule, and its tools keep the server's name; while
+the project server is pending, the global one serves. Before each model request
+the daemon scans the chat's folder again: a server whose definition,
+executable or referenced project files changed since the decision leaves that
+request's tools, its connection closes, and nothing starts it again until a
+new decision covers it. Before each call the daemon reads the saved decisions
+again, so a decision saved elsewhere, such as by another terminal or the CLI,
+refuses the next call with `MCP tool configuration changed or access was
+disabled.` and drops the tool from the next request. Each start checks the
+executable and the referenced files against the decision once more. The
+`/mcp` manager still lists global servers only. `quip mcp status` also lists
+the project servers found in the folders of chats with MCP servers in use,
+each with `"source": "project"` and its `project_root`, enabled while a
+decision admits it for one of those chats.
 
 The local protocol has a per-chat MCP request, which the `/mcp` manager sends.
 Each answer is the chat's view after the request:
@@ -1150,25 +1168,26 @@ decision, and a folder with only those has nothing to decide.
 A daemon of the same protocol version from before project trust refuses both
 requests with `InvalidRequest`; a client learns from that refusal, not from
 the protocol version, whether its daemon serves project trust.
-The daemon does not start project MCP servers or extensions yet, and
-`quip mcp status` and `quip extension status` print rows from the global
-settings file as before.
+`quip extension status` prints rows from the global settings file as before,
+and project extensions never start yet.
 
 When a root chat is created in a folder whose nearest saved decision trusts a
 parent folder, the daemon records the folder's current resources as approved
-for it, after answering the request that created the chat, so that a server
-added to the folder later waits for a decision. A trust read of the chat
-waits up to 10 seconds for that record; if it cannot be written, the chat's
-trust view says why and the resources stay pending. Forks, imports and
-reloads never record one. At start the daemon removes saved grants of chats
-that no longer exist or whose folder changed.
+for it, after answering the request that created the chat. They start in that
+chat at once, while a server added to the folder later waits for a decision.
+A trust read or model request of the chat waits up to 10 seconds for that
+record; if it cannot be written, the chat's trust view says why and the
+resources stay pending. Forks, imports and reloads never record one. At start
+the daemon removes saved grants of chats that no longer exist or whose folder
+changed.
 
 The settings file accepts a fallback for a folder that no decision covers:
 `default_project_trust = "ask"`, the default, which the file leaves out,
-`"always"` or `"never"`. The daemon reads it at every trust check. Saved
-decisions are kept in `<state>/trust/projects.json`, a private file outside
-the journal, so chat exports and imports never carry them; the legacy
-harness's `trust.json` and `defaultProjectTrust` are not imported.
+`"always"` or `"never"`. The daemon reads it at every trust check, so a change
+applies at the next model request or call. Saved decisions are kept in
+`<state>/trust/projects.json`, a private file outside the journal, so chat
+exports and imports never carry them; the legacy harness's `trust.json` and
+`defaultProjectTrust` are not imported.
 
 ### Native extensions
 
