@@ -487,7 +487,9 @@ fn parse_agents(bytes: &[u8]) -> Parsed {
 /// Deserializes `[agents]` from the whole document, which ignores other
 /// top-level keys, and removes each unknown key inside it that the
 /// deserializer names, until it reads. Returns the settings, the document
-/// without those keys and their paths.
+/// without those keys and their paths. Only a plain key is removed: every
+/// table on its path is one `[agents]` defines, as it has no map, so
+/// [`path_in`] gives each of them as written.
 fn read_agents(mut text: String) -> Result<(AgentSettings, String, Vec<String>), String> {
     let mut skipped = Vec::new();
     for _ in 0..=MAX_SKIPPED_KEYS {
@@ -550,13 +552,7 @@ fn describe(message: &str, path: &str) -> String {
     let missing = message
         .strip_prefix("missing field `")
         .and_then(|rest| rest.split('`').next())
-        .filter(|name| {
-            !name.is_empty()
-                && name.len() <= 64
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        });
+        .filter(|name| plain_key(name));
     match (missing, path.is_empty()) {
         (Some(field), true) => format!("{field} is missing"),
         (Some(field), false) => format!("{path}.{field} is missing"),
@@ -565,11 +561,36 @@ fn describe(message: &str, path: &str) -> String {
     }
 }
 
-/// The path of the key a deserializer error at `span` in `text` names.
+/// Whether a settings problem may name `name` as typed: a nonempty key of
+/// at most 64 ASCII letters, digits, `_` and `-`, as every key Quip defines
+/// is. Any other key, such as a quoted one with spaces or control
+/// characters, could carry a value or redraw the terminal.
+fn plain_key(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// The path of the key a deserializer error at `span` in `text` names. A
+/// key that is not [plain](plain_key) is given as `<key>`, so the path can
+/// be shown wherever a settings problem is: the terminal, `quip doctor` and
+/// the model's refusal texts.
 fn path_in(text: &str, span: &Range<usize>) -> Option<Vec<String>> {
     let document = Document::parse(text).ok()?;
     let mut path = Vec::new();
-    path_at(document.as_table(), span, &mut path).then_some(path)
+    path_at(document.as_table(), span, &mut path).then(|| {
+        path.into_iter()
+            .map(|name| {
+                if plain_key(&name) {
+                    name
+                } else {
+                    "<key>".to_owned()
+                }
+            })
+            .collect()
+    })
 }
 
 /// The path of the deepest key whose name is at `span`, or whose value
@@ -962,6 +983,37 @@ mod tests {
             &format!("{RESTRICTED}\n[mcp.servers.notes]\ntransport = \"{secret}\"\n"),
         );
         assert!(!unread(&read).contains(secret), "{read:?}");
+    }
+
+    /// A quoted key with control characters or spaces is never shown as
+    /// typed, wherever it is: the texts reach the terminal and the model.
+    #[test]
+    fn a_key_that_is_not_a_plain_name_is_shown_as_a_placeholder() {
+        let clear = "\\u001b[2Jsecret token: abc";
+        let title = "\\u001b]0;pwned\\u0007";
+        for (text, keys) in [
+            (
+                format!("schema_version = 1\n[agents]\n\"{clear}\" = 1\n"),
+                "agents.<key> is invalid",
+            ),
+            (
+                format!("schema_version = 1\n[agents.\"{title}\"]\nmax_depth = 1\n"),
+                "agents.<key> is invalid",
+            ),
+        ] {
+            assert_eq!(held(agents(&text)), keys, "{text}");
+        }
+        for (text, keys) in [
+            (format!("\"{clear}\" = 1\n{RESTRICTED}"), "<key> is invalid"),
+            (
+                format!(
+                    "{RESTRICTED}\n[mcp.servers.\"{title}\"]\ntransport = \"stdio\"\nexecutable = \"/bin/sh\"\ncwd = \"/tmp\"\n\"{clear}\" = 1\n"
+                ),
+                "mcp.servers.<key> is invalid",
+            ),
+        ] {
+            assert_eq!(unread(&after(WIDE, &text)), keys, "{text}");
+        }
     }
 
     #[test]

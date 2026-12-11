@@ -188,6 +188,15 @@ mod tests {
                 "[tools]\ndefault = [\"read\"]\nexclude = [\"\"]\n",
                 "tools.exclude is invalid",
             ),
+            // A key that is not a plain name is never shown as typed.
+            (
+                "[tools]\n\"\\u001b[2Jsecret token: abc\" = 1\n",
+                "tools.<key> is invalid",
+            ),
+            (
+                "[tools.\"\\u001b]0;pwned\\u0007\"]\n",
+                "tools.<key> is invalid",
+            ),
         ] {
             let text = format!("schema_version = 1\n{addition}");
             assert_eq!(parse_tools(text.as_bytes()), Err(keys.to_owned()), "{text}");
