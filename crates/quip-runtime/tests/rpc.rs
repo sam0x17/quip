@@ -2,7 +2,8 @@
 
 //! The session RPC against a daemon in this process: startup, `rpc_ready`,
 //! the read commands, `hello`, `ping`, `cancel`, the ephemeral anchor, the
-//! event stream, and the commands that bind, rename and delete chats.
+//! event stream, and the commands that bind, rename and delete chats or
+//! change their models.
 //! The host's stdin and stdout are in-memory pipes; the model endpoint is a
 //! local fake.
 

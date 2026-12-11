@@ -3,6 +3,7 @@
 
 mod control;
 mod events;
+mod models;
 mod read;
 mod session;
 
@@ -83,8 +84,17 @@ pub(crate) fn lane(command: &str) -> Option<Lane> {
         | "get_fork_messages"
         | "get_last_assistant_text"
         | "read_blob" => Lane::Large,
-        "new_session" | "switch_session" | "fork" | "clone" | "set_session_name"
-        | "delete_session" => Lane::Mutation,
+        "new_session"
+        | "switch_session"
+        | "fork"
+        | "clone"
+        | "set_session_name"
+        | "delete_session"
+        | "set_model"
+        | "cycle_model"
+        | "set_thinking_level"
+        | "cycle_thinking_level"
+        | "set_context_tokens" => Lane::Mutation,
         _ => return None,
     })
 }
@@ -105,6 +115,13 @@ pub(crate) async fn run(
         "clone" => return session::clone(shared, ticket).await,
         "set_session_name" => return session::set_session_name(shared, ticket, record).await,
         "delete_session" => return session::delete_session(shared, ticket, record).await,
+        "set_model" => return models::set_model(shared, ticket, record).await,
+        "cycle_model" => return models::cycle_model(shared, ticket, record).await,
+        "set_thinking_level" => return models::set_thinking_level(shared, ticket, record).await,
+        "cycle_thinking_level" => {
+            return models::cycle_thinking_level(shared, ticket, record).await;
+        }
+        "set_context_tokens" => return models::set_context_tokens(shared, ticket, record).await,
         _ => read(shared, command, record).await?,
     };
     Ok(data.into())

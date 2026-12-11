@@ -282,3 +282,135 @@ async fn new_switched_forked_and_cloned_chats_are_bound_after_a_resync() {
     host.close().await;
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn model_commands_change_the_chat_with_the_revision_rule() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let session = fixture.session(&mut client, "models").await;
+    let mut host = bound_to(&fixture, session.id).await;
+
+    let response = call(&mut host, json!({"id": "state", "type": "get_state"})).await;
+    let provider = data(&response)["model"]["provider"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = call(
+        &mut host,
+        json!({"id": "set", "type": "set_model", "provider": provider, "modelId": "fixture-qwen"}),
+    )
+    .await;
+    assert_eq!(data(&response)["id"], "fixture-qwen");
+    let response = call(
+        &mut host,
+        json!({"id": "unknown", "type": "set_model", "provider": "nowhere", "modelId": "x"}),
+    )
+    .await;
+    assert_eq!(
+        failure(&response, "not_found"),
+        "Model not found: nowhere/x"
+    );
+    // The daemon routes one model, so there is no other to cycle to.
+    let response = call(&mut host, json!({"id": "cycle", "type": "cycle_model"})).await;
+    assert_eq!(response["data"], Value::Null, "{response}");
+
+    let response = call(
+        &mut host,
+        json!({"id": "levels", "type": "get_available_thinking_levels"}),
+    )
+    .await;
+    let levels: Vec<String> = data(&response)["levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|level| level.as_str().unwrap().to_owned())
+        .collect();
+    let response = call(
+        &mut host,
+        json!({"id": "bad", "type": "set_thinking_level", "level": "telepathy"}),
+    )
+    .await;
+    assert!(
+        failure(&response, "invalid_request").starts_with("Invalid thinking level \"telepathy\""),
+        "{response}"
+    );
+    // The strongest level is clamped to the strongest the model offers.
+    let response = call(
+        &mut host,
+        json!({"id": "max", "type": "set_thinking_level", "level": "max"}),
+    )
+    .await;
+    let strongest = levels.last().unwrap();
+    assert_eq!(data(&response)["level"], strongest.as_str());
+    let response = call(&mut host, json!({"id": "now", "type": "get_state"})).await;
+    assert_eq!(data(&response)["thinkingLevel"], strongest.as_str());
+    let response = call(
+        &mut host,
+        json!({"id": "next", "type": "cycle_thinking_level"}),
+    )
+    .await;
+    if levels.iter().any(|level| level != "off") {
+        // After the strongest comes the weakest.
+        assert_eq!(data(&response)["level"], levels[0].as_str());
+    } else {
+        assert_eq!(response["data"], Value::Null, "{response}");
+    }
+
+    let response = call(
+        &mut host,
+        json!({"id": "auto", "type": "set_context_tokens", "tokens": null}),
+    )
+    .await;
+    assert!(data(&response)["contextTokens"].as_u64().unwrap() > 0);
+    let response = call(
+        &mut host,
+        json!({"id": "tiny", "type": "set_context_tokens", "tokens": 7}),
+    )
+    .await;
+    assert!(
+        failure(&response, "invalid_request").contains("context size 7 is unavailable"),
+        "{response}"
+    );
+    let response = call(
+        &mut host,
+        json!({"id": "none", "type": "set_context_tokens"}),
+    )
+    .await;
+    failure(&response, "invalid_request");
+
+    // With expectedRevision a change is compare-and-set.
+    let response = call(&mut host, json!({"id": "revisions", "type": "get_state"})).await;
+    let models = data(&response)["modelRevision"].as_u64().unwrap();
+    let chat = data(&response)["sessionRevision"].as_u64().unwrap();
+    assert!(models > 0, "{response}");
+    let response = call(&mut host, json!({
+            "id": "stale", "type": "set_thinking_level", "level": "off", "expectedRevision": models - 1
+        }))
+        .await;
+    failure(&response, "conflict");
+    let response = call(
+        &mut host,
+        json!({
+            "id": "fresh", "type": "set_thinking_level", "level": "off", "expectedRevision": models
+        }),
+    )
+    .await;
+    // "off" applies as the weakest level the model offers.
+    assert_eq!(data(&response)["level"], levels[0].as_str());
+    let response = call(&mut host, json!({
+            "id": "stale name", "type": "set_session_name", "name": "a", "expectedRevision": chat + 1
+        }))
+        .await;
+    failure(&response, "conflict");
+    let response = call(
+        &mut host,
+        json!({
+            "id": "fresh name", "type": "set_session_name", "name": "a", "expectedRevision": chat
+        }),
+    )
+    .await;
+    data(&response);
+    host.close().await;
+    daemon.stop().await;
+}

@@ -21,8 +21,9 @@
 //!   records.
 //!
 //! This build serves startup, the event stream, the read commands, `hello`,
-//! `ping`, `cancel`, `subscribe`, `get_events` and the commands that bind
-//! another chat, rename it or delete it. Any other command fails with
+//! `ping`, `cancel`, `subscribe`, `get_events`, the commands that bind
+//! another chat, rename it or delete it, and those that change its model,
+//! thinking level and context size. Any other command fails with
 //! `Unknown command: <type>`.
 
 mod commands;
