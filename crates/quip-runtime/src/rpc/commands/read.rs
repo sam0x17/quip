@@ -331,10 +331,42 @@ pub(super) async fn get_fork_messages(shared: &Arc<Shared>) -> Outcome {
     Ok(Data::Value(json!({ "messages": messages })))
 }
 
+/// Whether Pi's `getLastAssistantText` sees text in a reply: a text block
+/// that is not blank. Stored text counts unless its preview, which holds all
+/// of a short text, is blank.
+fn has_text(content: &[ContentBlock]) -> bool {
+    content.iter().any(|block| match block {
+        ContentBlock::Text { text } => !text.trim().is_empty(),
+        ContentBlock::TextBlob {
+            source,
+            preview,
+            kind: TextBlobKind::Text,
+        } => !preview.trim().is_empty() || source.byte_length > preview.len() as u64,
+        _ => false,
+    })
+}
+
+/// The content of a node `get_last_assistant_text` stops at: a reply that
+/// ended normally, Pi's `stopReason` `stop`, even without text, or any other
+/// reply with text. As in Pi, a reply that only calls tools, and one stopped
+/// or failed before it wrote text, are passed over.
+fn last_reply(payload: &NodePayload) -> Option<&[ContentBlock]> {
+    let (content, stopped) = match payload {
+        NodePayload::Message(message) if message.role == Role::Assistant => (
+            &message.content,
+            !message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall { .. })),
+        ),
+        NodePayload::InterruptedAssistant { content, .. } => (content, false),
+        _ => return None,
+    };
+    (stopped || has_text(content)).then_some(content.as_slice())
+}
+
 /// `get_last_assistant_text`: the text of the newest reply on the active
-/// path, trimmed, or null when it has none. As in Pi, a reply stopped by the
-/// user before it produced anything is skipped, and any other reply counts,
-/// even one that only calls tools.
+/// path that [`last_reply`] accepts, trimmed, or null when it has none.
 pub(super) async fn get_last_assistant_text(shared: &Arc<Shared>) -> Outcome {
     let session_id = shared.pool.binding.session_id;
     let mut lease = shared.pool.general().await?;
@@ -343,16 +375,8 @@ pub(super) async fn get_last_assistant_text(shared: &Arc<Shared>) -> Outcome {
     let reply = 'path: loop {
         let page = path_page(&mut lease, branch.id, before).await?;
         for node in &page {
-            match &node.payload {
-                NodePayload::Message(message) if message.role == Role::Assistant => {
-                    break 'path Some(message.content.clone());
-                }
-                NodePayload::InterruptedAssistant {
-                    content, failure, ..
-                } if failure.is_some() || !content.is_empty() => {
-                    break 'path Some(content.clone());
-                }
-                _ => {}
+            if let Some(content) = last_reply(&node.payload) {
+                break 'path Some(content.to_vec());
             }
         }
         match older(&page) {
@@ -824,4 +848,86 @@ pub(super) async fn read_blob(shared: &Arc<Shared>, record: Value) -> Outcome {
         "base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
         "offset": offset,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_types::{AttemptFailure, BlobRef, RunId};
+
+    fn reply(content: Vec<ContentBlock>) -> NodePayload {
+        NodePayload::Message(Message {
+            role: Role::Assistant,
+            content,
+            tool_call_id: None,
+            model: None,
+            usage: None,
+        })
+    }
+
+    fn interrupted(content: Vec<ContentBlock>, failed: bool) -> NodePayload {
+        NodePayload::InterruptedAssistant {
+            run_id: RunId::new(),
+            content,
+            model: None,
+            usage: None,
+            reason: "paused by the user".into(),
+            partial_response: Value::Null,
+            failure: failed.then(|| AttemptFailure {
+                message: "HTTP 500".into(),
+                cause: None,
+                retry_attempt: None,
+            }),
+        }
+    }
+
+    fn call() -> ContentBlock {
+        ContentBlock::ToolCall {
+            call_id: "call-1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "ls"}),
+        }
+    }
+
+    fn thinking() -> ContentBlock {
+        ContentBlock::Thinking {
+            text: "plan".into(),
+        }
+    }
+
+    fn stored(preview: &str, bytes: u64) -> ContentBlock {
+        ContentBlock::TextBlob {
+            source: BlobRef {
+                sha256: "0".repeat(64),
+                media_type: "text/plain".into(),
+                byte_length: bytes,
+            },
+            preview: preview.into(),
+            kind: TextBlobKind::Text,
+        }
+    }
+
+    #[test]
+    fn the_last_reply_is_one_that_ended_normally_or_has_text_as_in_pi() {
+        // A reply that ended normally counts even without text.
+        assert!(last_reply(&reply(vec![ContentBlock::text("Here is X")])).is_some());
+        assert!(last_reply(&reply(vec![thinking()])).is_some());
+        assert!(last_reply(&reply(Vec::new())).is_some());
+        // One that calls tools counts only with text.
+        assert!(last_reply(&reply(vec![call()])).is_none());
+        assert!(last_reply(&reply(vec![thinking(), ContentBlock::text(" \n"), call()])).is_none());
+        assert!(last_reply(&reply(vec![ContentBlock::text("Checking."), call()])).is_some());
+        // So does one stopped or failed part way, whatever the failure.
+        for failed in [false, true] {
+            assert!(last_reply(&interrupted(Vec::new(), failed)).is_none());
+            assert!(last_reply(&interrupted(vec![thinking()], failed)).is_none());
+            assert!(last_reply(&interrupted(vec![ContentBlock::text("Part")], failed)).is_some());
+        }
+        // Stored text counts by its preview, or by the text past it.
+        assert!(last_reply(&reply(vec![stored("Long", 4), call()])).is_some());
+        assert!(last_reply(&reply(vec![stored("  ", 2), call()])).is_none());
+        assert!(last_reply(&reply(vec![stored("  ", 40_000), call()])).is_some());
+        // Other records are not replies.
+        assert!(last_reply(&NodePayload::Message(Message::text(Role::User, "Hi"))).is_none());
+    }
 }

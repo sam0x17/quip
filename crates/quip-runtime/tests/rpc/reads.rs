@@ -392,3 +392,102 @@ async fn interleaved_reads_are_each_answered_once_by_id_in_pis_shapes() {
     drop(client);
     daemon.stop().await;
 }
+
+/// Appends a node to the end of `branch_id` and returns its ID.
+async fn append(
+    client: &mut Client,
+    session_id: SessionId,
+    branch_id: BranchId,
+    payload: NodePayload,
+) -> NodeId {
+    let ServerResult::Branch(branch) = ask(client, ClientAction::GetBranch { branch_id }).await
+    else {
+        panic!("expected a branch");
+    };
+    let id = NodeId::new();
+    let command = CommandRequest::new(Command::AppendNode {
+        session_id,
+        branch_id,
+        expected_revision: branch.context_revision,
+        id,
+        payload,
+        lease: None,
+        consume_mail: None,
+    });
+    let response = ask(client, ClientAction::Execute(Box::new(command))).await;
+    assert!(matches!(response, ServerResult::Command(_)), "{response:?}");
+    id
+}
+
+fn said(role: Role, text: &str) -> NodePayload {
+    NodePayload::Message(Message::text(role, text))
+}
+
+#[tokio::test]
+async fn the_last_assistant_text_passes_over_a_reply_that_only_calls_tools() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let session = fixture.session(&mut client, "paused after a tool").await;
+    let branch = session.active_branch;
+    append(&mut client, session.id, branch, said(Role::User, "Show X")).await;
+    let shown = said(Role::Assistant, "  Here is X\n");
+    append(&mut client, session.id, branch, shown).await;
+    append(&mut client, session.id, branch, said(Role::User, "Run it")).await;
+    let call = NodePayload::Message(Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::Thinking {
+                text: "run it".into(),
+            },
+            ContentBlock::ToolCall {
+                call_id: "call-1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "x"}),
+            },
+        ],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    });
+    append(&mut client, session.id, branch, call).await;
+    let result = NodePayload::Message(Message {
+        role: Role::Tool,
+        content: vec![ContentBlock::text("Tool reported an error:\nx: not found")],
+        tool_call_id: Some("call-1".into()),
+        model: None,
+        usage: None,
+    });
+    append(&mut client, session.id, branch, result).await;
+    let options = fixture.options(
+        RpcSelection::Existing(session.id),
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (mut host, _) = fixture.rpc(options, 1024 * 1024).await;
+    let text = host
+        .call(json!({"id": "text", "type": "get_last_assistant_text"}))
+        .await;
+    assert_eq!(data(&text), &json!({"text": "Here is X"}));
+    // The tool's error line, written at the start of its text as an import
+    // writes it, is Pi's flag.
+    let messages = host
+        .call(json!({"id": "messages", "type": "get_messages"}))
+        .await;
+    let result = data(&messages)["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(result["role"], "toolResult");
+    assert_eq!(result["toolName"], "bash");
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["content"],
+        json!([{"type": "text", "text": "x: not found"}])
+    );
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    drop(client);
+    daemon.stop().await;
+}
