@@ -58,7 +58,13 @@ fn twist_at(twists: &[(usize, Twist)], index: usize) -> Twist {
         .unwrap_or_default()
 }
 
+/// What `twist` does to a simulated engine's load or request. Each first
+/// yields once, as a real engine's always waits on the backend, so a
+/// progress watcher sees the update the measurement published before the
+/// step; otherwise only the sampler's blocking reads yield, and when both
+/// finish before their first poll the watcher misses the update.
 async fn apply(twist: Twist, clock: &ManualClock, cancel: &ProbeCancel) {
+    tokio::task::yield_now().await;
     if twist.cancel {
         cancel.cancel();
     }
