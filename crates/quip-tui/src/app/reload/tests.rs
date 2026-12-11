@@ -51,15 +51,53 @@ impl Source for Saved {
     }
 }
 
+/// A settings host whose saved theme is `theme` and whose `theme_paths` are `paths`.
+struct Listing {
+    theme: &'static str,
+    paths: Vec<PathBuf>,
+}
+
+impl Source for Listing {
+    fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String> {
+        let mut snapshot = Saved(Appearance {
+            theme: Some(self.theme.into()),
+            ..Appearance::default()
+        })
+        .open(paths)?;
+        snapshot.theme_paths = self.paths.clone();
+        Ok(snapshot)
+    }
+}
+
+/// A settings host whose settings cannot be read, as while `settings.toml` is part way through
+/// an edit.
+struct Unreadable;
+
+impl Source for Unreadable {
+    fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+        Err("settings.toml: expected `=`".into())
+    }
+}
+
 /// The terminal's files under a temporary config directory, read with an empty environment so
 /// nothing outside it is read.
 fn client_load(config: &Path, source: Option<&dyn Source>) -> ClientLoad {
+    client_load_keeping(config, source, &[])
+}
+
+/// [`client_load`], with the saved `theme_paths` in use.
+fn client_load_keeping(
+    config: &Path,
+    source: Option<&dyn Source>,
+    kept_theme_paths: &[PathBuf],
+) -> ClientLoad {
     let paths = RuntimePaths::new(config.join("state"), config).unwrap();
     ClientLoad::from(presentation::load_in(
         &paths,
         source,
         &Presentation::default(),
         Platform::default(),
+        kept_theme_paths,
         |_: &str| None::<OsString>,
         config,
     ))
@@ -375,6 +413,51 @@ fn a_reload_keeps_use_theme_and_the_setting_when_settings_cannot_be_read() {
     assert_eq!(app.theme.setting(), Some("dark"));
     assert_eq!(app.theme.run_override(), Some("mint"));
     assert_eq!(role("accent").fg, Some(Color::Rgb(0x12, 0x34, 0x56)));
+}
+
+#[test]
+fn settings_that_cannot_be_read_keep_the_theme_files_their_theme_paths_listed() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    theme_file(&config.path().join("elsewhere"), "listed", "#00ff88");
+    let listing = Listing {
+        theme: "listed",
+        paths: vec!["elsewhere/listed.json".into()],
+    };
+    let mut app = App::default();
+    let load = client_load(config.path(), Some(&listing));
+    app.theme_paths = load.theme_paths;
+    app.theme = ThemeController::new(load.themes, Some("listed".into()), None, None);
+    app.theme.set_truecolor(true);
+    app.apply_theme();
+    assert_eq!(app.theme.active(), "listed");
+    theme_file(&config.path().join("elsewhere"), "listed", "#123456");
+
+    // The settings file cannot be read at `/reload`: the theme its `theme_paths` listed is
+    // read again and stays, with no fallback notice.
+    reload(&mut app, &tx);
+    app.reload.as_mut().unwrap().client = read(client_load_keeping(
+        config.path(),
+        Some(&Unreadable),
+        &app.theme_paths,
+    ));
+    assert!(app.poll_reload());
+    assert_eq!(lines(&mut app), [RELOADED_CLIENT]);
+    assert_eq!(app.theme.setting(), Some("listed"));
+    assert_eq!(app.theme.active(), "listed");
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0x12, 0x34, 0x56)));
+    assert_eq!(app.theme_paths, [PathBuf::from("elsewhere/listed.json")]);
+
+    // Settings read again replace them.
+    reload(&mut app, &tx);
+    app.reload.as_mut().unwrap().client = read(client_load_keeping(
+        config.path(),
+        Some(&Saved(Appearance::default())),
+        &app.theme_paths,
+    ));
+    assert!(app.poll_reload());
+    assert!(app.theme_paths.is_empty());
+    assert_eq!(app.theme.active(), SYSTEM);
 }
 
 #[test]

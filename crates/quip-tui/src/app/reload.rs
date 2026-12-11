@@ -21,7 +21,7 @@ use crate::{
 };
 use quip_runtime::RuntimePaths;
 use quip_types::{Appearance, ResourceInventory, SessionId, TurnPhase};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{
     mpsc,
     oneshot::{self, error::TryRecvError},
@@ -53,16 +53,27 @@ pub(crate) struct ClientLoad {
     pub(crate) keybindings: Keybindings,
     /// The theme files loaded again, in Pi's precedence order.
     pub(crate) themes: Registry,
+    /// The saved `theme_paths` those theme files were loaded from.
+    pub(crate) theme_paths: Vec<PathBuf>,
 }
 
-/// Reads the terminal's own files for `/reload`. It blocks, so call it off the UI thread.
+/// Reads the terminal's own files for `/reload`. Settings that cannot be read load the themes
+/// of `kept_theme_paths`, the saved `theme_paths` in use, as Pi keeps its last settings. It
+/// blocks, so call it off the UI thread.
 pub(crate) fn load_client(
     paths: &RuntimePaths,
     source: Option<&dyn Source>,
     options: &Presentation,
     platform: Platform,
+    kept_theme_paths: &[PathBuf],
 ) -> ClientLoad {
-    ClientLoad::from(presentation::load(paths, source, options, platform))
+    ClientLoad::from(presentation::load(
+        paths,
+        source,
+        options,
+        platform,
+        kept_theme_paths,
+    ))
 }
 
 impl From<presentation::Loaded> for ClientLoad {
@@ -71,6 +82,7 @@ impl From<presentation::Loaded> for ClientLoad {
             appearance: loaded.snapshot.map(|snapshot| snapshot.draft.appearance),
             keybindings: loaded.keybindings,
             themes: loaded.themes,
+            theme_paths: loaded.theme_paths,
         }
     }
 }
@@ -122,6 +134,7 @@ impl App {
                 self.settings_source.clone(),
                 self.presentation.clone(),
                 self.keymap.platform(),
+                self.theme_paths.clone(),
             )),
             None => Client::Read(None),
         };
@@ -289,6 +302,7 @@ impl App {
             // setting read again, `--use-theme` kept, and the terminal asked for its colors
             // again, keeping those it reported before.
             let setting = client.appearance.map(|appearance| appearance.theme);
+            self.theme_paths = client.theme_paths;
             let notice = self.theme.reload(client.themes, setting);
             self.theme_applied(notice);
             self.query_colors = true;
@@ -317,10 +331,17 @@ fn read_client(
     source: Option<Arc<dyn Source>>,
     options: Presentation,
     platform: Platform,
+    kept_theme_paths: Vec<PathBuf>,
 ) -> oneshot::Receiver<ClientLoad> {
     let (sender, receiver) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
-        let _ = sender.send(load_client(&paths, source.as_deref(), &options, platform));
+        let _ = sender.send(load_client(
+            &paths,
+            source.as_deref(),
+            &options,
+            platform,
+            &kept_theme_paths,
+        ));
     });
     receiver
 }

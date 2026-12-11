@@ -22,6 +22,9 @@ pub(crate) struct Loaded {
     pub snapshot: Option<Snapshot>,
     /// The theme files of the saved `theme_paths`, the theme directories and `--theme`.
     pub themes: Registry,
+    /// The saved `theme_paths` the themes were loaded from: those of `snapshot`, or the ones
+    /// kept from the last settings read when these could not be read.
+    pub theme_paths: Vec<PathBuf>,
 }
 
 /// The keybinding file in use, what it sets, and what is wrong with it. Messages leave out the
@@ -39,12 +42,15 @@ pub(crate) struct Keybindings {
 
 /// Read the presentation files for `paths`, finding Pi's agent directory and the home directory
 /// from this process's environment. Without settings, or with settings that cannot be read,
-/// themes still load from the theme directories and `--theme`.
+/// themes still load from the theme directories and `--theme`, and from `kept_theme_paths`,
+/// the saved `theme_paths` of the last settings read, as Pi keeps its last settings when they
+/// cannot be read again.
 pub(crate) fn load(
     paths: &RuntimePaths,
     source: Option<&dyn Source>,
     options: &Presentation,
     platform: Platform,
+    kept_theme_paths: &[PathBuf],
 ) -> Loaded {
     let cwd = env::current_dir().unwrap_or_default();
     load_in(
@@ -52,6 +58,7 @@ pub(crate) fn load(
         source,
         options,
         platform,
+        kept_theme_paths,
         |name| env::var_os(name),
         &cwd,
     )
@@ -63,6 +70,7 @@ pub(crate) fn load_in(
     source: Option<&dyn Source>,
     options: &Presentation,
     platform: Platform,
+    kept_theme_paths: &[PathBuf],
     var: impl Fn(&str) -> Option<OsString>,
     cwd: &Path,
 ) -> Loaded {
@@ -71,14 +79,16 @@ pub(crate) fn load_in(
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
     let snapshot = source.and_then(|source| source.open(paths).ok());
+    let theme_paths = snapshot.as_ref().map_or_else(
+        || kept_theme_paths.to_vec(),
+        |snapshot| snapshot.theme_paths.clone(),
+    );
     let themes = registry::build(&Sources {
         config: &paths.config,
         pi_agent_dir: pi.as_deref(),
         home: home.as_deref(),
         cwd,
-        settings: snapshot
-            .as_ref()
-            .map_or(&[], |snapshot| snapshot.theme_paths.as_slice()),
+        settings: &theme_paths,
         cli: &options.theme_paths,
         no_themes: options.no_themes,
     });
@@ -86,6 +96,7 @@ pub(crate) fn load_in(
         keybindings: keybindings(&paths.config, pi.as_deref(), platform),
         snapshot,
         themes,
+        theme_paths,
     }
 }
 
@@ -205,6 +216,15 @@ mod tests {
         }
     }
 
+    /// A settings host whose settings cannot be read.
+    struct Unreadable;
+
+    impl Source for Unreadable {
+        fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+            Err("settings.toml: expected `=`".into())
+        }
+    }
+
     impl Source for Saved {
         fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
             let mut draft = crate::settings::Draft::default();
@@ -263,23 +283,40 @@ mod tests {
                 .map(|entry| entry.name.clone())
                 .collect()
         };
+        let kept = [PathBuf::from("kept")];
         let loaded = load_in(
             &paths,
             Some(&source),
             &options,
             Platform::default(),
+            &kept,
             var,
             root.path(),
         );
         assert_eq!(names(&loaded), ["saved", "configured", "from-pi", "flag"]);
+        assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
         let snapshot = loaded.snapshot.unwrap();
         assert_eq!(snapshot.draft.appearance.theme.as_deref(), Some("saved"));
+        // Settings that cannot be read keep the `theme_paths` of the last ones read.
+        let loaded = load_in(
+            &paths,
+            Some(&Unreadable),
+            &options,
+            Platform::default(),
+            &[PathBuf::from("saved")],
+            var,
+            root.path(),
+        );
+        assert_eq!(names(&loaded), ["saved", "configured", "from-pi", "flag"]);
+        assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
+        assert!(loaded.snapshot.is_none());
         // Without a settings host, everything else still loads.
         let loaded = load_in(
             &paths,
             None,
             &options,
             Platform::default(),
+            &[],
             var,
             root.path(),
         );

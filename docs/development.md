@@ -336,7 +336,9 @@ as written, so a list copied from Pi never makes the settings unreadable. A
 relative entry starts at the config directory, not at the chat's working
 directory as `prompt_paths` does, and a leading `~` names the home directory.
 It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
-NUL. The terminal reads both keys when it starts and at `/reload`. A theme
+NUL. The terminal reads both keys when it starts and at `/reload`; when the
+settings cannot be read at `/reload`, it keeps the theme setting and the
+`theme_paths` it read last, as Pi keeps its last settings. A theme
 chosen in the settings panel and saved also applies at once in the terminal
 that saved it; a hand edit, or a change to `theme_paths`, takes effect at the
 next `/reload` or in the next terminal, even when the panel saves other

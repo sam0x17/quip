@@ -149,6 +149,7 @@ pub(crate) async fn run(
             app.settings_source.as_deref(),
             &presentation,
             platform,
+            &[],
         )
     });
     let mut registry = Registry::default();
@@ -160,6 +161,7 @@ pub(crate) async fn run(
             app.apply_appearance(snapshot.draft.appearance);
         }
         registry = loaded.themes;
+        app.theme_paths = loaded.theme_paths;
     }
     app.theme = ThemeController::new(
         registry,
@@ -546,6 +548,9 @@ struct App {
     truecolor: bool,
     /// This run's theme flags, which `/reload` reads the theme files with again.
     presentation: crate::Presentation,
+    /// The saved `theme_paths` the themes in use were loaded from, which `/reload` loads again
+    /// when the settings cannot be read, as Pi keeps its last settings.
+    theme_paths: Vec<PathBuf>,
     /// Set when the terminal's colors should be asked for again, as `/reload` does.
     query_colors: bool,
     /// The `/reload` waiting for the daemon and the terminal's own files.
@@ -642,6 +647,7 @@ impl Default for App {
             held_errors: Vec::new(),
             truecolor: false,
             presentation: crate::Presentation::default(),
+            theme_paths: Vec::new(),
             query_colors: false,
             reload: None,
             saved_hide_thinking: None,
