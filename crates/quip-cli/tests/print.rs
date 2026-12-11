@@ -2331,3 +2331,177 @@ fn a_stopped_service_says_to_start_it_instead_of_a_foreground_daemon() {
         "{stderr}"
     );
 }
+
+/// A new chat asked for while the daemon drains for an update is created
+/// on the next daemon by the same command, which a daemon that had taken it
+/// would answer from its receipt, and the turn follows.
+#[test]
+fn a_new_chat_asked_for_during_an_update_is_created_by_the_same_command_on_the_next_daemon() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let cwd = fixture.directory.path().canonicalize().unwrap();
+    let mut command = fixture.base_command();
+    command
+        .current_dir(&cwd)
+        .args(["--print", "--verbose", "test input"]);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let first = read(&mut stream);
+        let ClientAction::Execute(create) = first.action.clone() else {
+            panic!("expected the new chat first, got {:?}", first.action);
+        };
+        let Command::CreateSession { id, cwd: asked, .. } = &create.command else {
+            panic!("expected CreateSession, got {:?}", create.command);
+        };
+        assert_eq!(std::path::Path::new(asked), cwd);
+        // The old daemon drains to stop and refuses it, then goes.
+        refuse(
+            &mut stream,
+            &first,
+            ProtocolError::new(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED),
+        );
+        drop(stream);
+        let Fixture {
+            directory,
+            listener,
+            mut session,
+            branch,
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let mut stream = accept(&listener);
+        let again = read(&mut stream);
+        let ClientAction::Execute(retried) = &again.action else {
+            panic!("expected the same new chat again, got {:?}", again.action);
+        };
+        assert_eq!(**retried, *create, "the same command, with its ID");
+        session.id = *id;
+        session.root_id = *id;
+        session.cwd = cwd.to_str().unwrap().into();
+        let branch = Branch {
+            session_id: *id,
+            ..branch
+        };
+        reply(
+            &mut stream,
+            &again,
+            ServerResult::Command(Box::new(CommandOutcome {
+                command_id: create.id,
+                first_event: 1,
+                last_event: 2,
+                result: CommandResult::Session(session.clone()),
+            })),
+        );
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetBranch { branch_id } if branch_id == branch.id),
+            "{:?}",
+            request.action
+        );
+        reply(&mut stream, &request, ServerResult::Branch(branch.clone()));
+        let request = read(&mut stream);
+        let ClientAction::StartTurn(turn) = &request.action else {
+            panic!("expected the turn, got {:?}", request.action);
+        };
+        let Command::BeginTurn { id: run_id, .. } = turn.command else {
+            panic!("expected BeginTurn");
+        };
+        let run = Run {
+            id: run_id,
+            session_id: session.id,
+            branch_id: branch.id,
+            epoch: 1,
+            state: RunState::Running,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+            final_response: None,
+            model_retry: None,
+        };
+        reply(&mut stream, &request, receipt(turn.id, &run));
+        loop {
+            let request = read(&mut stream);
+            match request.action {
+                ClientAction::ReadEvents { .. } => {
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![
+                            node(
+                                &run,
+                                12,
+                                NodePayload::Message(Message::text(
+                                    Role::Assistant,
+                                    "in the new chat",
+                                )),
+                            ),
+                            ended(&run, 13, RunState::Completed),
+                        ]),
+                    );
+                    break;
+                }
+                ClientAction::GetTurnPreview { .. } => {
+                    reply(&mut stream, &request, ServerResult::TurnPreview(None))
+                }
+                action => panic!("unexpected request {action:?}"),
+            }
+        }
+        drop(directory);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "in the new chat\n"
+    );
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+}
+
+/// A connection that drops once and comes straight back, with the daemon
+/// still running, showed no state, so print mode says nothing about it.
+#[test]
+fn a_connection_that_drops_and_returns_at_once_says_nothing() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    command.arg("--verbose");
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        // This connection closes; the daemon keeps listening.
+        drop(stream);
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::ReadEvents { after: 9, .. }),
+            "{:?}",
+            request.action
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(
+                    &run,
+                    12,
+                    NodePayload::Message(Message::text(Role::Assistant, "after the drop")),
+                ),
+                ended(&run, 13, RunState::Completed),
+            ]),
+        );
+        drop(fixture);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "after the drop\n"
+    );
+    assert_eq!(stderr, "");
+}

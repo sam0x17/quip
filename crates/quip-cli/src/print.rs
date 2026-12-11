@@ -128,10 +128,35 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     // Selecting it refuses a chat whose stored directory is missing, and
     // clears an override the stored directory no longer needs, before the
     // flags change the chat.
-    let (session, ephemeral) = tokio::select! {
-        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result.map_err(|error| selection_error(&paths, error))?,
-        _ = interrupts.recv() => return Err(before_turn_interrupt()),
+    //
+    // A daemon that drains to stop, or goes, before the turn is sent took
+    // nothing this process needs to follow: the chat is selected and the
+    // turn built again on the daemon that starts next. A new saved chat is
+    // created by the same command, which a daemon that took it answers from
+    // its receipt.
+    let selection = turn::PreparedSelection::new(&paths, options.selection.clone())
+        .map_err(|error| selection_error(&paths, error))?;
+    let run_id = RunId::new();
+    let mut outage: Option<DaemonWait> = None;
+    let (session, ephemeral, command) = loop {
+        let result = tokio::select! {
+            result = select_and_prepare(&mut client, &paths, &selection, &options, run_id) => result,
+            _ = interrupts.recv() => return Err(before_turn_interrupt()),
+        };
+        let error = match result {
+            Ok(prepared) => break prepared,
+            Err(error) if is_outage(&error) => error,
+            Err(error) => return Err(selection_error(&paths, error)),
+        };
+        let wait = outage.get_or_insert_with(DaemonWait::default);
+        client = tokio::select! {
+            result = recover(&paths, wait, error, &mut status, &mut output) => result?,
+            _ = interrupts.recv() => return Err(before_turn_interrupt()),
+        };
     };
+    if outage.take().is_some_and(|wait| wait.showed()) {
+        status.report(Some(State::Reconnected), &mut output).await?;
+    }
     // The upstream session format cannot record such a choice, so this case
     // has no upstream text.
     if !ephemeral && let turn::Directory::Override(cwd_override) = turn::directory(&session) {
@@ -154,11 +179,6 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         }
     }
     let private_scope = ephemeral.then_some(session.id);
-    let run_id = RunId::new();
-    let command = tokio::select! {
-        result = prepare_turn(&mut client, &session, run_id, options.prompt) => result?,
-        _ = interrupts.recv() => return Err(before_turn_interrupt()),
-    };
     let command_id = command.id;
     let inspect = if ephemeral {
         format!("quip resume {}", session.id)
@@ -172,7 +192,6 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     // next, which answers from its receipt if it was taken. An ephemeral
     // chat lives only in the daemon that stops, so it does not wait.
     let mut held = ProbeWait::default();
-    let mut outage: Option<DaemonWait> = None;
     let response = loop {
         let result = tokio::select! {
             result = turn::request(&mut client, ClientAction::StartTurn(Box::new(command.clone()))) => result,
@@ -289,7 +308,11 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
                         return Err(Box::new(PrintExitError::from_run(&progress.run, true, true)));
                     }
                 };
-                status.report(Some(State::Reconnected), &mut output).await?;
+                // A connection that dropped once and came straight back
+                // showed no state, so there is nothing to say it ended.
+                if wait.showed() {
+                    status.report(Some(State::Reconnected), &mut output).await?;
+                }
             }
         }
     }
@@ -472,6 +495,21 @@ async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResu
     Ok(turn::request(client, action).await?)
 }
 
+/// Selects the chat and builds its turn on `client`, as one attempt that a
+/// daemon going away ends with its connection error.
+async fn select_and_prepare(
+    client: &mut Client,
+    paths: &RuntimePaths,
+    selection: &turn::PreparedSelection,
+    options: &PrintOptions,
+    run_id: RunId,
+) -> std::result::Result<(Session, bool, CommandRequest), RuntimeError> {
+    let (session, ephemeral) =
+        turn::select_prepared(client, paths, selection, &options.setup, true).await?;
+    let command = prepare_turn(client, &session, run_id, options.prompt.clone()).await?;
+    Ok((session, ephemeral, command))
+}
+
 /// Builds the turn as the terminal client would: a prompt naming one of its
 /// built-in commands is sent as written, not expanded as a template. A
 /// `/skill:` command whose skill cannot be read writes the daemon's message
@@ -481,8 +519,8 @@ pub(super) async fn prepare_turn(
     session: &Session,
     run_id: RunId,
     prompt: UserPrompt,
-) -> Result<CommandRequest> {
-    Ok(turn::prepare_turn(
+) -> std::result::Result<CommandRequest, RuntimeError> {
+    turn::prepare_turn(
         client,
         session,
         run_id,
@@ -490,7 +528,7 @@ pub(super) async fn prepare_turn(
         quip_tui::prompt_template_name,
         |message| eprintln!("{message}"),
     )
-    .await?)
+    .await
 }
 
 struct Progress {
