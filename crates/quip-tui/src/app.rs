@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod agent_mail_tests;
 mod attachments;
+#[cfg(feature = "bench")]
+pub mod bench;
 mod collate;
 mod compaction;
 pub(crate) mod completion;
@@ -11,6 +13,7 @@ mod directory;
 mod environment;
 mod extensions;
 mod focus;
+mod frame_trace;
 #[cfg(test)]
 mod golden;
 mod input;
@@ -33,6 +36,7 @@ mod selection;
 mod service;
 mod settings;
 mod shell;
+mod steps;
 mod transfer;
 mod tree;
 
@@ -42,12 +46,17 @@ use crate::{
     external_editor, goal,
     keymap::{Keymap, Platform},
     network::{self, Action, PickerRow, Update},
-    palette::{self, Probe},
+    palette::Probe,
     presentation,
     terminal::TerminalGuard,
+    theme::{
+        controller::{self, ThemeController},
+        registry::Registry,
+    },
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use frame_trace::Cause;
 use futures_util::StreamExt;
 use quip_runtime::{RuntimePaths, prompt::UserPrompt};
 use quip_types::*;
@@ -72,7 +81,10 @@ pub(crate) async fn run(
     launch: Launch,
     requested_mode: Option<TerminalMode>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
+    presentation: crate::Presentation,
 ) -> Result<(), TuiError> {
+    // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
+    let _trace = quip_runtime::perf_trace::start("tui");
     let mut client = tokio::time::timeout(
         Duration::from_secs(2),
         quip_runtime::Client::connect(&paths),
@@ -142,33 +154,63 @@ pub(crate) async fn run(
         ..App::default()
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;
-    // Key bindings and display preferences apply before the first frame, including on resume.
+    // Key bindings, display preferences and the theme apply before the first frame, including
+    // on resume. A file theme shows at once; the system theme is solved when the terminal
+    // reports its colors.
     let platform = Platform::detect();
     app.keymap = Keymap::defaults(platform);
-    if let Some(paths) = &app.paths {
-        app.apply_keybindings(presentation::load(paths, platform).keybindings);
+    // The settings read before the terminal changed name the theme and the saved
+    // `theme_paths`; settings that cannot be read load the theme directories and flags only.
+    let saved = startup_settings
+        .as_ref()
+        .and_then(|settings| settings.as_ref().ok());
+    let loaded = app
+        .paths
+        .as_ref()
+        .map(|paths| presentation::load(paths, saved, &presentation, platform, &[]));
+    let setting = saved.and_then(|snapshot| snapshot.draft.appearance.theme.clone());
+    let mut registry = Registry::default();
+    if let Some(loaded) = loaded {
+        app.apply_keybindings(loaded.keybindings);
+        app.client_resources = reload::theme_resources(&loaded.themes);
+        registry = loaded.themes;
+        app.theme_paths = loaded.theme_paths;
     }
     if let Some(snapshot) = startup_settings {
         app.apply_startup_settings(snapshot);
     }
     app.refresh_security();
+    app.theme = ThemeController::new(
+        registry,
+        setting,
+        presentation.use_theme.clone(),
+        std::env::var("COLORFGBG").ok(),
+    );
+    // `/reload` reads the theme files again with the same flags.
+    app.presentation = presentation;
     let mut probe = Probe::query();
     app.truecolor = probe.truecolor();
-    app.apply_palette();
+    app.theme.set_truecolor(app.truecolor);
+    app.apply_theme();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
+    theme_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_read: Option<tokio::task::JoinHandle<controller::Reloaded>> = None;
     // Saved agent permissions another terminal changed reach this chat's
     // extension commands within a second, also while it is idle.
     let mut settings_watch = tokio::time::interval(Duration::from_secs(1));
     settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
+    let mut frames = frame_trace::Frames::new(quip_runtime::perf_trace::get());
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
         if app.logo_visible && app.logo_frame != frame {
+            frames.receive(Cause::Logo, dirty);
             app.logo_frame = frame;
             dirty = true;
         }
@@ -176,21 +218,25 @@ pub(crate) async fn run(
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
+                frames.receive(Cause::Tick, dirty);
                 dirty |= app.poll_pointer(Instant::now());
             }
             _ = interrupts.recv() => break,
             _ = suspends.recv() => app.input.suspend = true,
             insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
+                frames.receive(Cause::Update, dirty);
                 if insert_single {
                     app.complete_selection();
                 }
                 dirty = true;
             }
             _ = input::Input::wait_for_close_hint(app.input.close_hint_until) => {
+                frames.receive(Cause::Tick, dirty);
                 app.input.close_hint_until = None;
                 dirty = true;
             }
             result = async { paste_read.as_mut().expect("active paste").future.as_mut().await }, if paste_read.is_some() => {
+                frames.receive(Cause::Paste, dirty);
                 let read = paste_read.take().expect("completed paste");
                 if app.session.as_ref().is_some_and(|s| s.id == read.target) {
                     match result {
@@ -215,18 +261,40 @@ pub(crate) async fn run(
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
             }
+            // The theme watcher: look at the shown custom theme's file, and read it again off
+            // the UI thread once a change has settled.
+            _ = theme_watch.tick(), if theme_read.is_none() && app.theme.watching() => {
+                let mut stamps = Vec::new();
+                for file in app.theme.watched_files() {
+                    let metadata = tokio::fs::metadata(&file).await.ok();
+                    stamps.push(metadata.as_ref().and_then(controller::Stamp::of));
+                }
+                if let Some(read) = app.theme.watch_tick(&stamps) {
+                    theme_read = Some(tokio::task::spawn_blocking(move || read.run()));
+                }
+            }
+            reloaded = async { theme_read.as_mut().expect("a theme read").await }, if theme_read.is_some() => {
+                theme_read = None;
+                frames.receive(Cause::Settings, dirty);
+                if let Ok(reloaded) = reloaded {
+                    dirty |= app.theme_file_changed(reloaded);
+                }
+            }
             _ = settings_watch.tick(), if app.screen == Screen::Chat && !app.switching => {
+                frames.receive(Cause::Settings, dirty);
                 dirty |= app.watch_permissions();
             }
             event = events.next() => match event {
                 Some(Ok(event)) => {
                     let mut exit = false;
                     probe.filter(event, |event| {
+                        frames.receive(Cause::of(&event), dirty);
                         let (quit, redraw) = app.event(event, &actions);
                         exit |= quit;
                         dirty |= redraw;
                     });
                     if exit { break; }
+                    frames.receive(Cause::Palette, dirty);
                     dirty |= app.take_palette(&mut probe);
                 }
                 Some(Err(error)) => return Err(error.into()),
@@ -234,19 +302,13 @@ pub(crate) async fn run(
             },
             update = update_rx.recv() => match update {
                 Some(update) => {
+                    frames.receive(Cause::Update, dirty);
                     if matches!(update, Update::Attached { .. }) && layout != terminal_mode {
                         terminal.activate_fullscreen()?;
                         layout = terminal_mode;
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
-                    app.update(update);
-                    app.apply_requested_chat_model(&actions);
-                    app.send_probe_requests(&actions);
-                    app.send_mcp_reconnects(&actions);
-                    app.apply_login(&actions);
-                    app.poll_prefetch();
-                    app.sync_patches(&actions);
-                    app.read_image_dimensions(&actions);
+                    app.worker_update(update, &actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
@@ -254,31 +316,31 @@ pub(crate) async fn run(
             _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
                 let mut exit = false;
                 probe.tick(|event| {
+                    frames.receive(Cause::of(&event), dirty);
                     let (quit, redraw) = app.event(event, &actions);
                     exit |= quit;
                     dirty |= redraw;
                 });
                 if exit { break; }
+                frames.receive(Cause::Palette, dirty);
                 dirty |= app.take_palette(&mut probe);
-                dirty |= app.poll_settings(&actions);
-                dirty |= app.poll_reload(&actions);
-                dirty |= app.poll_flash();
-                dirty |= app.poll_prefetch();
-                if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
+                app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
-                        let lines = app.inline_document(size.width, size.height);
-                        let length = lines.len();
-                        let on_screen = terminal.draw_inline(size.width, size.height, lines)?;
-                        app.inline_drawn(size.width, length - on_screen);
+                        frames.draw_inline(app, size, dirty, |lines| {
+                            terminal.draw_inline(size.width, size.height, lines)
+                        })
                     } else {
-                        terminal.terminal.draw(|frame| app.draw(frame))?;
+                        Ok(frames.draw(&mut terminal.terminal, app, dirty)?)
                     }
-                    // What is on screen decides which patches come first.
-                    app.sync_patches(&actions);
-                    dirty = false;
-                }
+                })?;
+                dirty = false;
             },
+        }
+        dirty |= app.sync_theme_preview();
+        // `/reload` asks the terminal for its colors again, keeping those it reported before.
+        if std::mem::take(&mut app.query_colors) {
+            probe.requery(app.theme.reports().clone());
         }
         if app.directory_step(&actions, &mut terminal, layout)? {
             break;
@@ -290,6 +352,7 @@ pub(crate) async fn run(
                 && !app.input.suspend
                 && let Some(event) = app.attachments.next_event()
             {
+                frames.receive(Cause::of(&event), dirty);
                 let (exit, changed) = app.event(event, &actions);
                 if exit {
                     break 'ui;
@@ -300,6 +363,7 @@ pub(crate) async fn run(
         if let Some(paste) = app.attachments.paste.take()
             && let Some(session) = &app.session
         {
+            frames.receive(Cause::Paste, dirty);
             app.attachments.reading = true;
             app.status = "Reading attachment…".into();
             paste_read = Some(attachments::Read::start(session.id, paste));
@@ -313,6 +377,7 @@ pub(crate) async fn run(
             terminal = TerminalGuard::enter(layout)?;
             events = EventStream::new();
             dirty = true;
+            frames.resumed();
         }
         if std::mem::take(&mut app.input.edit_external) {
             match app.prepare_external_editor() {
@@ -338,8 +403,12 @@ pub(crate) async fn run(
                 Err(error) => app.notice(error),
             }
             dirty = true;
+            frames.resumed();
         }
-        dirty |= app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)?;
+        if app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)? {
+            dirty = true;
+            frames.resumed();
+        }
     }
     app.finish_preference_writes(&actions).await;
     let size = terminal.terminal.size()?;
@@ -572,10 +641,22 @@ struct App {
     /// The pending copy of the last reply came from Ctrl+X in fullscreen,
     /// which is confirmed with a flash.
     copy_flash: bool,
-    /// The colors the terminal reported, which the system theme is solved from.
-    reports: palette::Reports,
+    /// The theme setting, the loaded themes and the terminal's color reports, which together
+    /// decide the styles drawn.
+    theme: ThemeController,
+    /// Errors raised while the picker hides the transcript, such as the startup theme fallback.
+    /// Opening a chat clears the transcript's notices, so these are shown after that, ahead of
+    /// the chat's history, where upstream shows them after its own picker.
+    held_errors: Vec<String>,
     /// Whether the terminal renders 24-bit color.
     truecolor: bool,
+    /// This run's theme flags, which `/reload` reads the theme files with again.
+    presentation: crate::Presentation,
+    /// The saved `theme_paths` the themes in use were loaded from, which `/reload` loads again
+    /// when the settings cannot be read, as the reference agent keeps its last settings.
+    theme_paths: Vec<PathBuf>,
+    /// Set when the terminal's colors should be asked for again, as `/reload` does.
+    query_colors: bool,
     /// The keybinding actions and their keys. Key handling and the header's
     /// `[Keybinding issues]` read these next; until then the app only holds them.
     #[allow(dead_code)]
@@ -691,8 +772,12 @@ impl Default for App {
             selection: selection::Selection::default(),
             flashes: Vec::new(),
             copy_flash: false,
-            reports: palette::Reports::default(),
+            theme: ThemeController::default(),
+            held_errors: Vec::new(),
             truecolor: false,
+            presentation: crate::Presentation::default(),
+            theme_paths: Vec::new(),
+            query_colors: false,
             // `run` replaces this with the detected platform's keymap before the first frame.
             keymap: Keymap::defaults(Platform::default()),
             keybinding_file: None,
@@ -719,15 +804,39 @@ impl App {
         let Some(reports) = probe.take_changed() else {
             return false;
         };
-        self.reports = reports;
-        self.apply_palette();
+        self.theme.on_reports(reports);
+        self.update_theme();
         true
     }
 
-    /// Install the system theme for the terminal's reports, and redraw the transcript with it.
-    fn apply_palette(&mut self) {
-        palette::install(palette::ActiveStyles::system(&self.reports, self.truecolor));
+    /// Install the theme the setting names, or the system theme with the upstream notice when
+    /// it cannot load, and redraw the transcript with it.
+    fn apply_theme(&mut self) {
+        let notice = self.theme.apply();
+        self.theme_applied(notice);
+    }
+
+    /// Show the theme just installed, and the upstream notice when the setting's theme could
+    /// not load.
+    fn theme_applied(&mut self, notice: Option<String>) {
+        if let Some(notice) = notice {
+            let error = format!("Error: {notice}");
+            if self.screen == Screen::Picker {
+                self.held_errors.push(error);
+            } else {
+                self.transcript.add_error(error);
+            }
+        }
         self.update_theme();
+    }
+
+    /// The theme watch read the shown theme's file again. Returns whether the styles changed.
+    fn theme_file_changed(&mut self, reloaded: controller::Reloaded) -> bool {
+        let changed = self.theme.reloaded(reloaded);
+        if changed {
+            self.update_theme();
+        }
+        changed
     }
 
     fn update_theme(&mut self) {
@@ -842,14 +951,47 @@ impl App {
         if let Some(appearance) = appearance {
             self.change_display(patches::Change::Appearance(appearance));
         }
+        // A theme chosen in the panel applies once a save wrote it, a partial
+        // save too, and ends `--use-theme`, as the reference agent's
+        // `onThemeChange` does. A save that chose none leaves the theme
+        // alone; `sync_theme_preview` ends the panel's preview.
+        if let Some(theme) = outcome.theme {
+            if let Some(notice) = self.theme.save(theme) {
+                self.transcript.add_error(format!("Error: {notice}"));
+            }
+            self.update_theme();
+        }
         if outcome.close {
             self.refresh_security();
-            self.read_resources_after_save(actions);
-            self.notice(safe_text(&outcome.message));
+            let message = safe_text(&outcome.message);
+            // "Apply saved settings / reload resources" reloads as `/reload`
+            // does; any other save reads the chat's resources again quietly.
+            if outcome.reload {
+                self.reload_after_apply(actions, message);
+            } else {
+                self.read_resources_after_save(actions);
+                self.notice(message);
+            }
         }
         // A save may restart the daemon or change its memory mode.
         self.probe.check = true;
         self.send_probe_requests(actions);
+        true
+    }
+
+    /// Show the settings panel's theme preview: the Theme submenu's highlight, or a theme
+    /// chosen there and not saved yet. Once the panel closes or the preview ends, the theme the
+    /// settings name shows again. Returns whether the styles changed.
+    fn sync_theme_preview(&mut self) -> bool {
+        let wanted = self
+            .settings
+            .as_ref()
+            .and_then(settings::Modal::theme_preview);
+        if wanted.as_deref() == self.theme.previewing() {
+            return false;
+        }
+        self.theme.preview(wanted);
+        self.update_theme();
         true
     }
 
@@ -861,6 +1003,7 @@ impl App {
         };
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
             Ok(mut modal) => {
+                modal.set_themes(self.settings_themes());
                 modal.follow_daemon(self.models.state(), source.display_profile(paths));
                 modal.wait_for_writes(self.preference_writes.watch());
                 self.settings = Some(modal);
@@ -868,6 +1011,26 @@ impl App {
                 self.status.clear();
             }
             Err(error) => self.status = safe_text(&error),
+        }
+    }
+
+    /// The themes, terminal appearance and theme setting in use that the settings panel's
+    /// Appearance page shows.
+    fn settings_themes(&self) -> settings::Themes {
+        settings::Themes {
+            names: self
+                .theme
+                .registry()
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            terminal: self.theme.terminal_appearance(),
+            run_theme: self
+                .theme
+                .run_override()
+                .or(self.theme.setting())
+                .map(str::to_owned),
         }
     }
 
@@ -1071,7 +1234,7 @@ impl App {
         mouse: crossterm::event::MouseEvent,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+        use crossterm::event::MouseButton;
         if let Some(modal) = self
             .settings
             .as_mut()
@@ -1079,14 +1242,8 @@ impl App {
         {
             let effect = match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let code = if mouse.kind == MouseEventKind::ScrollUp {
-                        KeyCode::Up
-                    } else {
-                        KeyCode::Down
-                    };
-                    modal.key(KeyEvent::new(code, KeyModifiers::NONE))
-                }
+                MouseEventKind::ScrollUp => modal.wheel(false),
+                MouseEventKind::ScrollDown => modal.wheel(true),
                 _ => return false,
             };
             self.settings_effect(effect, actions);
@@ -1213,6 +1370,9 @@ impl App {
                 self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
                 self.replace_tool_summaries(summaries);
+                for error in std::mem::take(&mut self.held_errors) {
+                    self.transcript.add_error_before_history(error);
+                }
                 self.reset_selection();
                 self.nodes = nodes;
                 self.preview = None;
@@ -4734,9 +4894,10 @@ mod tests {
             summaries: Vec::new(),
             names: Default::default(),
         });
-        let mut probe = fixtures::probe(app.reports.clone());
+        let mut probe = fixtures::probe(app.theme.reports().clone());
         app.truecolor = probe.truecolor();
-        app.apply_palette();
+        app.theme.set_truecolor(app.truecolor);
+        app.apply_theme();
         let fallback = cell_style(&mut app, 60, 20, "Prompt about opal");
         assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
 
@@ -4749,13 +4910,187 @@ mod tests {
             probe.filter(event, |event| panic!("a color reply leaked as {event:?}"));
         }
         assert!(app.take_palette(&mut probe));
-        assert_eq!(app.reports, fixtures::dark());
+        assert_eq!(app.theme.reports(), &fixtures::dark());
         let solved = role("userMessageBg").bg.unwrap();
         assert!(matches!(solved, ratatui::style::Color::Rgb(..)));
         assert_eq!(
             cell_style(&mut app, 60, 20, "Prompt about opal").bg,
             Some(solved)
         );
+    }
+
+    /// A registry whose config theme directory holds `fixture`, the upstream light theme with its own
+    /// user message background, dim text and editor border.
+    fn fixture_themes() -> (tempfile::TempDir, crate::theme::ResolvedTheme) {
+        let root = tempfile::tempdir().unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_str(crate::theme::BUILTINS[1].1).unwrap();
+        document["name"] = "fixture".into();
+        document["colors"]["userMessageBg"] = "#102030".into();
+        document["colors"]["dim"] = "#405060".into();
+        document["colors"]["thinkingOff"] = "#708090".into();
+        let text = document.to_string();
+        std::fs::create_dir_all(root.path().join("themes")).unwrap();
+        std::fs::write(root.path().join("themes/fixture.json"), &text).unwrap();
+        let theme = crate::theme::file::parse("fixture", text.as_bytes()).unwrap();
+        (root, theme)
+    }
+
+    fn themed_chat(config: &Path, setting: Option<&str>) -> (App, Terminal<TestBackend>) {
+        use crate::theme::registry::{self, Sources};
+        let mut app = attached();
+        app.fullscreen = true;
+        let nodes = vec![message(&app, Role::User, "Prompt about opal")];
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+            names: Default::default(),
+            summaries: Default::default(),
+        });
+        let themes = registry::build(&Sources {
+            config,
+            agent_dir: None,
+            home: None,
+            cwd: config,
+            settings: &[],
+            cli: &[],
+            no_themes: false,
+        });
+        app.theme = ThemeController::new(themes, setting.map(str::to_owned), None, None);
+        app.truecolor = true;
+        app.theme.set_truecolor(true);
+        app.apply_theme();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        (app, terminal)
+    }
+
+    #[test]
+    fn a_saved_theme_colors_the_first_frame_and_leaves_the_logo_alone() {
+        use crate::theme::tokens;
+        use ratatui::style::Color;
+        let (root, fixture) = fixture_themes();
+        let cells = |terminal: &Terminal<TestBackend>| -> Vec<(String, Option<Color>)> {
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| (cell.symbol().to_owned(), cell.style().fg))
+                .collect()
+        };
+        // The logo's cells under the system theme, before any terminal reply.
+        let (_, terminal) = themed_chat(root.path(), None);
+        let logo_colors = crate::palette::logo().map(|style| style.fg);
+        let system = cells(&terminal);
+        let logo: Vec<usize> = (0..system.len())
+            .filter(|&index| logo_colors.contains(&system[index].1) && system[index].0 != " ")
+            .collect();
+        assert!(logo.len() > 10, "{logo:?}");
+        for (setting, theme) in [
+            ("dark", crate::theme::builtin("dark").unwrap()),
+            ("light", crate::theme::builtin("light").unwrap()),
+            ("fixture", fixture),
+        ] {
+            let (mut app, terminal) = themed_chat(root.path(), Some(setting));
+            assert_eq!(app.theme.active(), setting);
+            let color = |token| theme.color(tokens::find(token).unwrap()).terminal(true);
+            let rows = screen(&terminal);
+            let at = |text: &str| {
+                let (y, row) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.contains(text))
+                    .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", rows.join("\n")));
+                let x = row[..row.find(text).unwrap()].chars().count();
+                terminal.backend().buffer()[(x as u16, y as u16)].style()
+            };
+            assert_eq!(
+                at("Prompt about opal").bg,
+                Some(color("userMessageBg")),
+                "{setting}"
+            );
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            assert_eq!(at(&version).fg, Some(color("dim")), "{setting}");
+            let border = rows
+                .iter()
+                .rposition(|row| row.chars().all(|ch| ch == '─'))
+                .unwrap();
+            assert_eq!(
+                terminal.backend().buffer()[(0, border as u16)].style().fg,
+                Some(color("thinkingOff")),
+                "{setting}"
+            );
+            let themed = cells(&terminal);
+            for &index in &logo {
+                assert_eq!(themed[index], system[index], "{setting}: logo cell {index}");
+            }
+            // The cached transcript rows follow a later theme change too.
+            app.theme = ThemeController::new(Registry::default(), None, None, None);
+            app.apply_theme();
+            assert_eq!(
+                cell_style(&mut app, 100, 30, "Prompt about opal").bg,
+                Some(Color::Reset)
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_theme_that_cannot_load_falls_back_with_the_upstream_error() {
+        let mut app = attached();
+        app.theme = ThemeController::new(
+            Registry::default(),
+            Some("absent\u{1b}]0;title\u{7}".into()),
+            None,
+            None,
+        );
+        app.apply_theme();
+        assert_eq!(app.theme.active(), "system");
+        let shown = drawn_screen(&mut app, 100, 20);
+        assert!(!shown.contains('\u{1b}'));
+        assert!(
+            shown.contains(" Error: Failed to load theme \"absent\": Theme not found: absent"),
+            "{shown}"
+        );
+        assert!(shown.contains(" Fell back to the system theme."), "{shown}");
+        // Without a saved theme there is nothing to report.
+        let mut app = attached();
+        app.apply_theme();
+        assert!(!drawn_screen(&mut app, 100, 20).contains("Error:"));
+    }
+
+    #[test]
+    fn a_theme_error_raised_over_the_picker_shows_in_the_chat_it_opens() {
+        // `quip resume` starts on the picker, which hides the transcript, and opening a chat
+        // clears the transcript's notices. Upstream runs its picker first and shows the error after.
+        let existing = attached();
+        let nodes = vec![message(&existing, Role::User, "Prompt about opal")];
+        let mut app = App {
+            screen: Screen::Picker,
+            ..App::default()
+        };
+        app.theme = ThemeController::new(Registry::default(), Some("absent".into()), None, None);
+        app.apply_theme();
+        assert_eq!(app.theme.active(), "system");
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(existing.session.clone().unwrap()),
+            branch: existing.branch.clone().unwrap(),
+            nodes,
+            run: None,
+            names: Default::default(),
+            summaries: Default::default(),
+        });
+        let shown = drawn_screen(&mut app, 100, 30);
+        let error = shown
+            .find(" Error: Failed to load theme \"absent\": Theme not found: absent")
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(shown.contains(" Fell back to the system theme."), "{shown}");
+        // As in upstream, the error comes before the chat's history.
+        assert!(error < shown.find("Prompt about opal").unwrap(), "{shown}");
+        assert!(app.held_errors.is_empty());
     }
 
     #[test]

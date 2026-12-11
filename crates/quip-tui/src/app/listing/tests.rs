@@ -358,10 +358,12 @@ fn quip_sections_follow_the_daemon_diagnostics_in_order() {
             ClientSource {
                 path: "/home/u/.quip/themes/solarized.json".into(),
                 scope: ResourceScope::User,
+                label: None,
             },
             ClientSource {
                 path: "/home/u/proj/.ag/themes/dark.json".into(),
                 scope: ResourceScope::Project,
+                label: None,
             },
         ],
         diagnostics: vec![

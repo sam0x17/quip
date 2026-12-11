@@ -877,6 +877,236 @@ fn transcript_switches_round_trip_and_are_written_only_when_changed() {
 }
 
 #[test]
+fn a_theme_setting_round_trips_with_its_comments() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    // A version-1 file without the key loads, and the default writes none.
+    assert_eq!(initial.settings.appearance.theme, None);
+    assert!(!initial.toml.contains("theme"), "{}", initial.toml);
+    let document = format!(
+        "{}\n# Presentation\n[appearance] # this terminal's look\n\
+         theme = \"light/dark\" # follow the terminal\n",
+        initial.toml
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(
+        edited.settings.appearance.theme.as_deref(),
+        Some("light/dark")
+    );
+
+    // An unrelated typed edit keeps the key and its comments.
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated.toml.contains(
+            "# Presentation\n[appearance] # this terminal's look\n\
+             theme = \"light/dark\" # follow the terminal\n"
+        ),
+        "{}",
+        unrelated.toml
+    );
+
+    // A typed edit of the theme changes only its value.
+    let mut settings = unrelated.settings.clone();
+    settings.appearance.theme = Some("solarized".into());
+    let renamed = store.update(&unrelated.stamp, settings).unwrap();
+    let revision = |snapshot: &quip_runtime::SettingsSnapshot| {
+        format!("revision = {}\n", snapshot.stamp.revision)
+    };
+    assert_eq!(
+        renamed.toml,
+        unrelated
+            .toml
+            .replace(&revision(&unrelated), &revision(&renamed))
+            .replace("\"light/dark\"", "\"solarized\"")
+    );
+    assert_eq!(
+        store.load().unwrap().settings.appearance.theme.as_deref(),
+        Some("solarized")
+    );
+
+    // The upstream `system` is stored as no theme, which removes the key.
+    let mut settings = renamed.settings.clone();
+    settings.appearance.theme = None;
+    let cleared = store.update(&renamed.stamp, settings).unwrap();
+    assert_eq!(cleared.settings.appearance.theme, None);
+    assert!(!cleared.toml.contains("theme ="), "{}", cleared.toml);
+    assert!(cleared.toml.contains("# Presentation"), "{}", cleared.toml);
+}
+
+#[test]
+fn a_theme_setting_is_checked_for_its_bounds_only() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let with_theme = |theme: &str| {
+        format!(
+            "{}\n[appearance]\ntheme = {}\n",
+            initial.toml,
+            toml_edit::Value::from(theme)
+        )
+    };
+
+    // The client decides what a name means: three parts, a name no file
+    // defines, an escape sequence it must strip before drawing, and the
+    // longest accepted setting all load.
+    let longest = "é".repeat(quip_types::Appearance::MAX_THEME_BYTES / 2);
+    for accepted in [
+        "a/b/c",
+        "no such theme",
+        " dark ",
+        "\u{1b}]0;title\u{7}",
+        longest.as_str(),
+    ] {
+        let settings = Settings::from_toml(&with_theme(accepted)).unwrap();
+        assert_eq!(settings.appearance.theme.as_deref(), Some(accepted));
+        settings.validate().unwrap();
+    }
+    let saved = store
+        .update_document(&initial.stamp, &with_theme("a/b/c"))
+        .unwrap();
+    assert_eq!(saved.settings.appearance.theme.as_deref(), Some("a/b/c"));
+
+    // A theme over 4096 bytes, or one with NUL, fails validation and leaves
+    // the file untouched, whether it comes as a document or a typed edit.
+    let before = fs::read(fixture.settings()).unwrap();
+    let message = "invalid settings: appearance theme must be at most 4096 bytes without NUL";
+    for refused in [
+        "x".repeat(quip_types::Appearance::MAX_THEME_BYTES + 1),
+        "dark\0".to_owned(),
+    ] {
+        let error = store
+            .update_document(&saved.stamp, &with_theme(&refused))
+            .unwrap_err();
+        assert_eq!(error.to_string(), message);
+        let mut settings = saved.settings.clone();
+        settings.appearance.theme = Some(refused);
+        let error = store.update(&saved.stamp, settings).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+    }
+}
+
+#[test]
+fn theme_paths_round_trip_with_their_comments_within_their_bounds() {
+    use std::os::unix::ffi::OsStrExt;
+    // A version-1 file from before either key loads without them.
+    let earlier = Settings::from_toml(include_str!("fixtures/settings/v1-commented.toml")).unwrap();
+    assert!(earlier.theme_paths.is_empty());
+    assert_eq!(earlier.appearance.theme, None);
+
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    assert!(initial.settings.theme_paths.is_empty());
+    assert!(!initial.toml.contains("theme_paths"), "{}", initial.toml);
+    let document = initial.toml.replace(
+        "revision = 0\n",
+        "revision = 0\n# Terminal themes\n\
+         theme_paths = [\"~/themes\", \"work/solarized.json\"] # mine first\n",
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(
+        edited.settings.theme_paths,
+        [PathBuf::from("~/themes"), "work/solarized.json".into()]
+    );
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated.toml.contains(
+            "# Terminal themes\ntheme_paths = [\"~/themes\", \"work/solarized.json\"] # mine first\n"
+        ),
+        "{}",
+        unrelated.toml
+    );
+    let mut settings = unrelated.settings.clone();
+    settings.theme_paths.clear();
+    let cleared = store.update(&unrelated.stamp, settings).unwrap();
+    assert!(cleared.settings.theme_paths.is_empty());
+    assert!(!cleared.toml.contains("theme_paths"), "{}", cleared.toml);
+
+    // At most 128 paths, each nonempty UTF-8 of at most 4096 bytes without
+    // NUL. A refused list leaves the file as it was.
+    let accepted = |paths: Vec<PathBuf>| {
+        let settings = Settings {
+            theme_paths: paths,
+            ..Settings::default()
+        };
+        settings.validate().is_ok()
+    };
+    assert!(accepted(vec!["themes".into(); 128]));
+    assert!(accepted(vec!["t".repeat(4096).into()]));
+    let message = "invalid settings: theme paths must be bounded UTF-8 paths";
+    let before = fs::read(fixture.settings()).unwrap();
+    for refused in [
+        vec![PathBuf::from("themes"); 129],
+        vec![PathBuf::new()],
+        vec!["t".repeat(4097).into()],
+        vec!["themes\0".into()],
+        vec![PathBuf::from(std::ffi::OsStr::from_bytes(b"themes\xff"))],
+    ] {
+        assert!(!accepted(refused.clone()));
+        let mut settings = cleared.settings.clone();
+        settings.theme_paths = refused;
+        let error = store.update(&cleared.stamp, settings).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+    }
+    let revision = format!("revision = {}\n", cleared.stamp.revision);
+    let error = store
+        .update_document(
+            &cleared.stamp,
+            &cleared
+                .toml
+                .replace(&revision, &format!("{revision}theme_paths = [\"\"]\n")),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), message);
+    assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+}
+
+#[test]
+fn pattern_entries_in_theme_paths_load_and_are_kept_as_written() {
+    // The upstream `themes` takes globs and `!`, `+` and `-` overrides. Quip does
+    // not interpret them yet, but a list copied from upstream must still load.
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let entries = [
+        "!old.json",
+        "~/themes/*.json",
+        "dark?.json",
+        "+keep.json",
+        "-drop.json",
+    ];
+    let list = entries.map(|entry| format!("{entry:?}")).join(", ");
+    let document = initial.toml.replace(
+        "revision = 0\n",
+        &format!("revision = 0\ntheme_paths = [{list}]\n"),
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(edited.settings.theme_paths, entries.map(PathBuf::from));
+    edited.settings.validate().unwrap();
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated
+            .toml
+            .contains(&format!("theme_paths = [{list}]\n")),
+        "{}",
+        unrelated.toml
+    );
+    assert_eq!(
+        store.load().unwrap().settings.theme_paths,
+        entries.map(PathBuf::from)
+    );
+}
+
+#[test]
 fn unsafe_directory_permissions_are_rejected_without_chmod() {
     let fixture = Fixture::new();
     fs::DirBuilder::new()

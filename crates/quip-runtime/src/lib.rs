@@ -3,6 +3,9 @@
 #[cfg(not(unix))]
 compile_error!("quip-runtime currently supports macOS and Linux");
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 pub mod binding;
 mod environment;
 #[cfg(any(feature = "client", test))]
@@ -51,12 +54,16 @@ mod mcp;
 pub mod migration;
 #[cfg(feature = "client")]
 pub mod model_select;
+#[cfg(feature = "client")]
+pub mod perf_trace;
 #[cfg(feature = "server")]
 mod preparation;
 #[cfg(feature = "client")]
 pub mod prompt;
 #[cfg(feature = "server")]
 mod resources;
+#[cfg(feature = "client")]
+pub mod rpc;
 #[cfg(feature = "server")]
 mod server;
 /// Claude as this process's environment and working directory resolve it,

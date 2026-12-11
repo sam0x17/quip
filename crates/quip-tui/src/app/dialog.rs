@@ -95,7 +95,7 @@ fn single_line(text: &str) -> String {
 /// Terminal-safe text with each run of line breaks replaced by a space. The
 /// reference TUI shows a label as given, leading spaces included; Quip keeps it
 /// on its row.
-fn joined_lines(text: &str) -> String {
+pub(crate) fn joined_lines(text: &str) -> String {
     safe_text(text)
         .split('\n')
         .filter(|line| !line.is_empty())
@@ -158,7 +158,7 @@ impl Columns {
     /// The default layout: a fixed 32-column primary column.
     pub(crate) const DEFAULT: Self = Self { min: 32, max: 32 };
     /// The editor's `SLASH_COMMAND_SELECT_LIST_LAYOUT`, used when the
-    /// completion prefix starts with `/`.
+    /// completion prefix starts with `/`, and the theme submenus' layout.
     pub(crate) const SLASH: Self = Self { min: 12, max: 32 };
 
     fn fit(self, widest: usize) -> usize {
@@ -289,7 +289,8 @@ pub(crate) enum ListKey {
 
 /// The reference TUI's `SelectList` with its keys: Up and Down wrap around,
 /// Page Up and Page Down move by the visible count and stop at the ends, and
-/// the mouse wheel moves one row without wrapping. The reference agent's row
+/// the mouse wheel moves one row without wrapping. Any modifier, Shift
+/// included, makes a key no list key. The reference agent's row
 /// clicks (a press selects the row, a click confirms it) are not handled yet;
 /// the first dialog that takes clicks adds them here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,13 +317,6 @@ impl SelectList {
         Self::new(items, rows)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "kept for the dialogs that reuse these widgets, such as the theme and trust prompts"
-        )
-    )]
     pub(crate) fn with_columns(mut self, columns: Columns) -> Self {
         self.columns = columns;
         self
@@ -332,13 +326,6 @@ impl SelectList {
         &self.items
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "kept for the dialogs that reuse these widgets, such as the theme and trust prompts"
-        )
-    )]
     pub(crate) fn selected_index(&self) -> usize {
         self.selected
     }
@@ -348,13 +335,6 @@ impl SelectList {
     }
 
     /// Clamped to the list, as the reference TUI's `setSelectedIndex`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "kept for the dialogs that reuse these widgets, such as the theme and trust prompts"
-        )
-    )]
     pub(crate) fn set_selected_index(&mut self, index: usize) {
         self.selected = index.min(self.items.len().saturating_sub(1));
     }
@@ -388,7 +368,8 @@ impl SelectList {
         match key.code {
             KeyCode::Esc => ListKey::Cancel,
             KeyCode::Char('c') if control && !alt => ListKey::Cancel,
-            _ if control || alt => ListKey::Ignored,
+            // A modified key is another key: `up` does not match `shift+up`.
+            _ if !key.modifiers.is_empty() => ListKey::Ignored,
             KeyCode::Up | KeyCode::Down if count == 0 => ListKey::Moved,
             KeyCode::Up => {
                 self.selected = self.selected.checked_sub(1).unwrap_or(count - 1);
@@ -412,13 +393,6 @@ impl SelectList {
     }
 
     /// One wheel step. Returns whether the selection changed.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the MCP manager leaves the wheel to the transcript; dialogs that forward it come later"
-        )
-    )]
     pub(crate) fn wheel(&mut self, down: bool) -> bool {
         let previous = self.selected;
         self.selected = if down {
@@ -453,14 +427,22 @@ impl SelectList {
     }
 
     /// The rows of the list in at most `rows` lines, the `(i/n)` line
-    /// included, but always at least one item.
-    fn render_within(&self, width: u16, rows: usize) -> Vec<Line<'static>> {
+    /// included, but always at least one item. Returns the lines and the
+    /// items they show, which a click's row maps to.
+    pub(crate) fn render_within(
+        &self,
+        width: u16,
+        rows: usize,
+    ) -> (Vec<Line<'static>>, Range<usize>) {
         let count = self.items.len();
         let mut visible = self.max_visible.min(count);
         if visible + usize::from(visible < count) > rows {
             visible = rows.saturating_sub(1).max(1);
         }
-        self.render_rows(width, visible)
+        (
+            self.render_rows(width, visible),
+            self.view(visible).visible(),
+        )
     }
 }
 
@@ -584,7 +566,7 @@ impl<'a> Frame<'a> {
             Body::Text(body) => lines.extend(text(body, role("muted"))),
             Body::List(list) => {
                 let room = rows.saturating_sub(lines.len() + footer.len());
-                lines.extend(list.render_within(width, room));
+                lines.extend(list.render_within(width, room).0);
             }
         }
         lines.extend(footer);

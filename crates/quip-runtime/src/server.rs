@@ -174,6 +174,11 @@ pub struct ServeOptions {
     /// the custom prompt and skill settings from the saved file when they
     /// start, and inspections report both applied revisions.
     pub settings: Option<SettingsBaseline>,
+    /// Closes a client connection that sends nothing for this long, instead
+    /// of after 60 seconds. Tests of clients that keep their connections
+    /// open, such as the session RPC's keepalive, shorten it.
+    #[doc(hidden)]
+    pub client_idle_limit: Option<Duration>,
     /// Probes run this script instead of measuring.
     #[cfg(test)]
     pub(crate) probe_script: Option<Arc<crate::engine::ProbeScript>>,
@@ -282,6 +287,11 @@ async fn serve_inner(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
+    // Declared first, so the trace ends after everything below has stopped.
+    let trace = crate::perf_trace::start("daemon");
+    if let Some(error) = trace.error() {
+        eprintln!("quip: {error}");
+    }
     if [
         options.execution.is_some(),
         options.managed_omlx.is_some(),
@@ -299,6 +309,7 @@ async fn serve_inner(
     let guard = Arc::new(StateGuard::acquire(&paths)?);
     let paths = guard.paths.clone();
     let socket_path = guard.paths.socket();
+    let client_idle_limit = options.client_idle_limit;
     if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
         if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(RuntimeError::State(
@@ -716,7 +727,7 @@ async fn serve_inner(
                             if matches!(request.action, McpSessionAction::View { connect: false, .. }));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
-                    } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
+                    } else if let Some(supervisor) = &mut supervisor { control.caller.clone().scope(|| supervisor.handle(control)).await; }
                 },
                 Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
@@ -754,6 +765,7 @@ async fn serve_inner(
                         admission: admission.clone(),
                         lifecycle: lifecycle_sender.clone(),
                         engine: engine_sender.clone(),
+                        idle_limit: client_idle_limit,
                         transfer: TransferServices {
                             database: paths.database(),
                             state: paths.state.clone(),
@@ -766,7 +778,9 @@ async fn serve_inner(
                         },
                         state: paths.state.clone(),
                     };
-                    clients.spawn(async move { let _ = connection(stream, services).await; });
+                    clients.spawn(async move {
+                        let _ = crate::perf_trace::daemon::connection(|| connection(stream, services)).await;
+                    });
                 }
             }
         };
@@ -826,6 +840,8 @@ struct ConnectionServices {
     admission: Admission,
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
+    /// Replaces the 60-second idle limit, for tests.
+    idle_limit: Option<Duration>,
     transfer: TransferServices,
     /// The canonical state directory, whose snapshot files commands name.
     state: PathBuf,
@@ -855,6 +871,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         admission,
         lifecycle,
         engine,
+        idle_limit,
         transfer: transfer_services,
         state,
     } = services;
@@ -866,12 +883,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     let mut tool_summaries = RequestPace::default();
     let mut stream = BufReader::new(stream);
     loop {
-        let frame = tokio::time::timeout(transfer.idle_timeout(), framing::read_frame(&mut stream))
+        let idle = idle_limit.map_or(transfer.idle_timeout(), |limit| {
+            limit.min(transfer.idle_timeout())
+        });
+        let frame = tokio::time::timeout(idle, framing::read_frame(&mut stream))
             .await
             .map_err(|_| RuntimeError::State("idle local client timed out".into()))??;
         let Some(frame) = frame else {
             return Ok(());
         };
+        let mut traced = crate::perf_trace::daemon::Request::begin(&frame);
         let request: ClientRequest = match serde_json::from_slice(&frame) {
             Ok(request) => request,
             Err(error) => {
@@ -887,6 +908,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 continue;
             }
         };
+        if let Some(traced) = &mut traced {
+            traced.decoded();
+        }
         let journal = bound.as_ref().map_or(&durable, |chat| &chat.journal);
         let blobs = bound.as_ref().map_or(&durable_blobs, |chat| &chat.blobs);
         let previews = bound
@@ -1303,6 +1327,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         ephemeral: bound.clone(),
                         reply,
                         _activity: activity.as_mut().expect("admitted control").take(),
+                        caller: crate::perf_trace::daemon::Caller::current(),
                     }) {
                         Ok(()) if cancel_on_hangup => tokio::select! {
                             response = response => response.map_err(|_| RuntimeError::WorkerStopped)?,
@@ -1354,10 +1379,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 } else {
                     quip_store::MailView::STOPPED
                 };
+                let job = crate::perf_trace::daemon::Job::begin();
                 match journal.0.try_send(Box::new(move |store| {
                     let _activity = activity;
-                    let _ = reply
-                        .send(dispatch(store, &blobs, view, request.action).map_err(store_error));
+                    let result = crate::perf_trace::daemon::Job::run(job, || {
+                        dispatch(store, &blobs, view, request.action).map_err(store_error)
+                    });
+                    let _ = reply.send(result);
                 })) {
                     Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                     Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
@@ -1386,9 +1414,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             request_id: request.request_id,
             result,
         };
+        if let Some(traced) = &mut traced {
+            traced.handled();
+        }
+        let encoded = framing::encode_frame(&response)?;
+        if let Some(traced) = traced.take() {
+            traced.finish(encoded.len().saturating_sub(1));
+        }
         tokio::time::timeout(
             Duration::from_secs(30),
-            framing::write_frame(stream.get_mut(), &response),
+            framing::write_encoded(stream.get_mut(), &encoded),
         )
         .await
         .map_err(|_| RuntimeError::State("slow local client timed out".into()))??;

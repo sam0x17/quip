@@ -223,6 +223,31 @@ journal format or the library APIs.
   line, and a scheduled retry counts down in the dock.
 - With automatic compaction off, a run that outgrows the model's context
   blocks instead of compacting, and `/compact` still works.
+- The terminal chat takes color themes in the reference agent's theme
+  format. `theme` under `[appearance]` names a theme or a `light/dark` pair
+  that follows the terminal's background, and the top-level `theme_paths`
+  lists more theme files or directories, relative to the config directory.
+  Themes also load from `themes` under the config directory and the
+  compatible agent directory, and the first file to claim a name keeps it. A
+  theme that cannot load falls back to `system` with a notice, and the
+  startup listing's `[Theme conflicts]` section names the files that lost a
+  name or did not load. A `theme_paths` glob or `!`, `+` or `-` override
+  loads as a plain path for now. Earlier builds refuse a settings file that
+  contains either key, so remove them before rolling back.
+  [Theme files](https://github.com/sam0x17/quip/blob/main/docs/development.md#theme-files)
+- `/settings` → Appearance has a Theme row. It opens a theme menu, for one
+  theme or an automatic light and dark pair, that previews the highlighted
+  theme across the terminal, and the chosen theme applies once it is saved.
+- While a custom theme is on screen, the terminal watches its file and
+  repaints with each edit once the writes stop.
+- `/reload` also reads the theme files and the theme settings again and
+  lists theme problems under `[Theme conflicts]`. **Apply saved settings /
+  reload resources** in `/settings` applies the saved settings and then
+  reloads as `/reload` does.
+- `--theme PATH` loads more theme files for one terminal chat and can repeat,
+  `--use-theme NAME` or `--use-theme LIGHT/DARK` applies a theme for the run
+  without saving it, and `--no-themes` loads only the `--theme` paths. Print
+  mode accepts and ignores them.
 - Prompt-injection defenses, which ask for no approval and block no tool.
   Tool results, user-shell output, imported messages and agent mail bodies
   reach the model inside `<untrusted-ID>` delimiters, whose IDs derive from a

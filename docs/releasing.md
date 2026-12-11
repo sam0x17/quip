@@ -15,9 +15,9 @@ follows `main` and is not affected by releases.
 
 ## What is published
 
-Every crate in the workspace shares one version, and a release publishes all
-of them together, dependencies first. `cargo publish --workspace` works out
-this order itself:
+Every crate in the workspace shares one version, and a release publishes the
+eleven crates below together, dependencies first. `cargo publish --workspace`
+works out this order itself:
 
 | Order | Crate | Workspace dependencies |
 | --- | --- | --- |
@@ -56,9 +56,9 @@ or scan the repository's files need the workspace, so the crate's `include`
 list leaves them out with a `!tests/...` pattern, and Cargo drops their targets
 from the packaged manifest; CI runs them from the workspace. A unit test that
 reads a shared fixture returns early when the fixture is missing outside a Git
-checkout. CI checks that every `include_str!` and `include_bytes!` in a
-package names a file in that package, and the package rehearsal in step 3 runs
-each package's tests from its archive.
+checkout. CI checks that every `include_str!`, `include_bytes!` and `#[path]`
+module in a package names a file in that package, and the package rehearsal in
+step 3 runs each package's tests from its archive.
 
 `examples/hello-extension` (`quip-hello-extension`) is not published. It is an
 example for extension authors to copy, no published crate depends on it, and
@@ -67,10 +67,17 @@ it builds against the published `quip-tools` SDK like any other extension.
 evaluation harness, is not published either; `publish = false` keeps
 `cargo publish --workspace` from packaging it.
 
+The workspace's test harnesses, `quip-test-support` and `quip-bench`, are not
+published either. They take the workspace version but set `publish = false`,
+so `cargo publish --workspace` skips them, and the package rehearsal in step 3
+never packages them. A published crate may name a harness only as a
+development dependency with a path and no version, which Cargo strips when it
+packages the crate; CI refuses any other dependency on one.
+
 ## Before a release
 
 1. The owner has approved this version.
-2. The Checks workflow passed on all four jobs for the `main` commit being
+2. The Checks workflow passed on every job for the `main` commit being
    released:
 
    ```sh
@@ -111,19 +118,26 @@ evaluation harness, is not published either; `publish = false` keeps
    ```sh
    python3 scripts/rehearse-packages.py
    RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
-   cargo publish --workspace --dry-run --locked
+   dry_run="$(mktemp -d)"
+   CARGO_TARGET_DIR="$dry_run" cargo publish --workspace --dry-run --locked
+   rm -rf "$dry_run"
    ```
 
-   The rehearsal packages every crate, runs each package's tests from its
-   archive and installs `quip-cli` from a temporary local registry. The dry run
-   packages each crate, builds its library and binaries (not its tests) against
-   the packages before it, and stops short of uploading. Give it a fresh
-   `CARGO_TARGET_DIR`, such as one from `mktemp -d`, since Cargo reuses an
-   earlier extraction of its temporary registry and can then build a stale
-   package of a crate whose version has not changed. Fix any warning, such
-   as a yanked dependency in `Cargo.lock`, before going on. The exception is
-   Cargo's "ignoring test ... is not included in the published package" for
-   each test that a crate's `include` list leaves out.
+   The rehearsal packages every published crate, runs each package's tests from
+   its archive and installs `quip-cli` from a temporary local registry. The dry
+   run packages each crate, builds its library and binaries (not its tests)
+   against the packages before it, and stops short of uploading. Fix any
+   warning, such as a yanked dependency in `Cargo.lock`, before going on. The
+   exception is Cargo's "ignoring test ... is not included in the published
+   package" for each test that a crate's `include` list leaves out.
+
+   The dry run unpacks the packages under `~/.cargo/registry/src/`, in a
+   directory whose name Cargo derives from the target directory's path, and a
+   later dry run in the same target directory reuses those sources even when
+   the packages changed since. It can then build a crate against an older copy
+   of its dependency and fail, or pass, on it. Run the dry run in a target
+   directory that no earlier dry run used, as the commands above do, or first
+   delete the `quip-*` directories under `~/.cargo/registry/src/-*/`.
 
 4. **Publish.**
 

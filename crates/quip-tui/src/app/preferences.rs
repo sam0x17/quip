@@ -190,6 +190,7 @@ mod tests {
                 ..Saved::default()
             },
             overview: Default::default(),
+            theme_paths: Vec::new(),
         })
     }
 

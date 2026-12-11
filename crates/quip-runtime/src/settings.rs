@@ -97,6 +97,13 @@ pub struct Settings {
     /// Additional Markdown prompt files or directories, relative to the session cwd.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_paths: Vec<PathBuf>,
+    /// Additional theme files or directories for the terminal. Relative
+    /// entries start at the config directory, and a leading `~` names the
+    /// home directory. Only the terminal reads them. Each entry is a plain
+    /// path: the upstream glob entries and its `!`, `+` and `-` overrides are kept as
+    /// written but not supported yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub theme_paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_editor: Option<String>,
     #[serde(default, skip_serializing_if = "appearance_is_default")]
@@ -161,6 +168,7 @@ impl Default for Settings {
             execution: ExecutionSettings::JournalOnly,
             system_prompt: String::new(),
             prompt_paths: Vec::new(),
+            theme_paths: Vec::new(),
             external_editor: None,
             appearance: Appearance::default(),
             skills: SkillPreferences::default(),
@@ -855,6 +863,17 @@ impl Settings {
                 "prompt paths must be bounded UTF-8 paths",
             ));
         }
+        if self.theme_paths.len() > 128
+            || self.theme_paths.iter().any(|path| {
+                path.to_str()
+                    .is_none_or(|p| p.is_empty() || p.len() > 4096 || p.contains('\0'))
+            })
+        {
+            return Err(SettingsError::Invalid(
+                "theme paths must be bounded UTF-8 paths",
+            ));
+        }
+        self.appearance.validate().map_err(SettingsError::Invalid)?;
         self.model_storage.validate()?;
         self.capacity.validate()?;
         self.mcp.validate()?;

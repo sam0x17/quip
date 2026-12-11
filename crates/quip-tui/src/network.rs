@@ -2213,6 +2213,7 @@ impl Worker {
                 Err(error) => self.error(error, Some(prompt.text)).await,
             }
         }
+        quip_runtime::perf_trace::mark("attach_done");
         Ok(())
     }
 

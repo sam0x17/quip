@@ -284,6 +284,17 @@ mod tests {
             // `-n` takes a value, so `-nt` after it is the name.
             (&["-n", "-nt"], &["-n", "-nt"]),
             (&["--name", "-nt", "-nt"], &["--name", "-nt", "--no-tools"]),
+            // Upstream takes any next argument as --theme's path, but none that
+            // starts with a dash as --use-theme's name.
+            (
+                &["--theme", "-nt", "-nt"],
+                &["--theme", "-nt", "--no-tools"],
+            ),
+            (&["--use-theme", "-nt"], &["--use-theme", "--no-tools"]),
+            (
+                &["--use-theme", "dark", "-nt"],
+                &["--use-theme", "dark", "--no-tools"],
+            ),
             (&["-pn", "-nt"], &["-pn", "-nt"]),
             // Flags Quip does not define stay as typed.
             (&["-ne", "-na"], &["-ne", "-na"]),

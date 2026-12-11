@@ -69,6 +69,10 @@ pub(crate) struct ClientDiagnostic {
 pub(crate) struct ClientSource {
     pub(crate) path: String,
     pub(crate) scope: ResourceScope,
+    /// The source shown in the scope's place, when the scope alone does not
+    /// say it: `auto (user)` for a theme a theme directory's scan found, or
+    /// `path (temp)` for a `--theme` file loaded for this run only.
+    pub(crate) label: Option<&'static str>,
 }
 
 /// What the terminal's own loads add to the listing. themes-keybindings
@@ -516,19 +520,26 @@ impl Listing<'_> {
         let inventory = self.inventory;
         let mut map = HashMap::new();
         for extension in &inventory.extensions {
-            map.insert(extension.path.as_str(), (extension.scope, None));
+            map.insert(extension.path.as_str(), Label::Scope(extension.scope, None));
         }
         for skill in &inventory.skills {
-            map.insert(skill.path.as_str(), (skill.scope, skill.package.as_deref()));
+            map.insert(
+                skill.path.as_str(),
+                Label::Scope(skill.scope, skill.package.as_deref()),
+            );
         }
         for template in &inventory.templates {
             map.insert(
                 template.path.as_str(),
-                (self.template_scope(template), None),
+                Label::Scope(self.template_scope(template), None),
             );
         }
         for source in &self.client.sources {
-            map.insert(source.path.as_str(), (source.scope, None));
+            let label = match source.label {
+                Some(label) => Label::Fixed(label),
+                None => Label::Scope(source.scope, None),
+            };
+            map.insert(source.path.as_str(), label);
         }
         Sources { listing: self, map }
     }
@@ -536,7 +547,16 @@ impl Listing<'_> {
 
 struct Sources<'a> {
     listing: &'a Listing<'a>,
-    map: HashMap<&'a str, (ResourceScope, Option<&'a str>)>,
+    map: HashMap<&'a str, Label<'a>>,
+}
+
+/// How a loaded resource's source is shown.
+#[derive(Clone, Copy)]
+enum Label<'a> {
+    /// Its scope, after its package if it has one.
+    Scope(ResourceScope, Option<&'a str>),
+    /// A label of its own.
+    Fixed(&'a str),
 }
 
 impl Sources<'_> {
@@ -553,8 +573,10 @@ impl Sources<'_> {
             source = self.map.get(current);
         }
         let display = self.listing.display(path);
-        let Some(&(scope, package)) = source else {
-            return display;
+        let (scope, package) = match source {
+            None => return display,
+            Some(Label::Fixed(label)) => return format!("{label} {display}"),
+            Some(&Label::Scope(scope, package)) => (scope, package),
         };
         let scope = match scope {
             ResourceScope::Project => Some("project"),

@@ -48,8 +48,18 @@ use settings_cli::SettingsAction;
 
 /// `<version> (<commit>)`: the release and the source commit this build
 /// names, or `unknown` when it was built outside a Git checkout without
-/// `QUIP_BUILD_COMMIT`. The doctor's `version` check prints the same.
-static VERSION: LazyLock<String> = LazyLock::new(|| quip_runtime::build_identity().version_text());
+/// `QUIP_BUILD_COMMIT`. The doctor's `version` check prints the same. A test
+/// build with fault points adds ` (fault-injection)`, so a fixture can refuse
+/// a binary that would ignore its plan and the package rehearsal can prove the
+/// installed one has none.
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    let version = quip_runtime::build_identity().version_text();
+    if quip_types::fault::ENABLED {
+        format!("{version} (fault-injection)")
+    } else {
+        version
+    }
+});
 
 #[derive(Parser)]
 #[command(
@@ -564,6 +574,16 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::run_job_spool(limit)?;
         return Ok(());
     }
+    // Test builds read their fault plan here, after the helpers above, which
+    // must never act on one. Other builds read nothing.
+    let role = match &arguments.command {
+        Some(Action::Daemon {
+            command: DaemonAction::Run(_) | DaemonAction::ServeManaged { .. },
+        }) => quip_types::fault::Role::Daemon,
+        _ => quip_types::fault::Role::Cli,
+    };
+    quip_types::fault::init_from_env(role)
+        .map_err(|error| format!("{}: {error}", quip_types::fault::FAULTS_VARIABLE))?;
     if matches!(
         &arguments.command,
         Some(Action::Session {
@@ -666,6 +686,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             paths,
             chat,
             &setup,
+            &chat_flags,
             arguments.prompt,
             arguments.print,
             arguments.json,
@@ -903,6 +924,7 @@ async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
     setup: &ChatSetup,
+    flags: &ChatFlags,
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
@@ -938,6 +960,8 @@ async fn run_chat(
     }
     // Capture attachments before creating a session. Paths are never opened by the daemon.
     let cwd = process_cwd()?;
+    // Print mode ignores the theme flags, which apply only to the terminal.
+    let presentation = flags.presentation(&cwd);
     let mut content = tokio::task::spawn_blocking(move || {
         quip_runtime::prompt::UserPrompt::with_files(&paths_to_read, &cwd)
     })
@@ -1018,6 +1042,7 @@ async fn run_chat(
         },
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
+        presentation,
     )
     .await
     .map_err(chat_error)?;

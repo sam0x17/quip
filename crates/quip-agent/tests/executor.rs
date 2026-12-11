@@ -84,6 +84,9 @@ mod image_execution;
 #[path = "executor_retry/mod.rs"]
 mod retry_execution;
 
+#[path = "executor_perf/mod.rs"]
+mod perf_execution;
+
 #[path = "executor_budget/mod.rs"]
 mod budget_execution;
 

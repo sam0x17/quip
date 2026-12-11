@@ -46,6 +46,8 @@ fn result(request: &UserShellRequest, output: &str) -> UserShellRecord {
         truncated: false,
         artifact: None,
         output_offset: 0,
+        printed_bytes: Some(output.len() as u64),
+        output_raw_end: None,
     }
 }
 

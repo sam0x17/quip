@@ -1697,7 +1697,7 @@ fn incremental_rows_equal_rows_drawn_from_scratch() {
             incremental.rows(width);
             incremental.set_visibility(!appearance.hide_thinking, false);
             let check = |incremental: &mut Transcript, step: &str| {
-                let mut fresh = chat.transcript(appearance);
+                let mut fresh = chat.transcript(appearance.clone());
                 fresh.overrides.clone_from(&incremental.overrides);
                 let rows = incremental.rows(width).to_vec();
                 assert_eq!(rows, fresh.rows(width), "{appearance:?} at {width} {step}");

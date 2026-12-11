@@ -3,41 +3,60 @@ use quip_runtime::{
     AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings,
     SettingsStore, settings::McpServerSettings,
 };
+use quip_test_support::{
+    ledger::EffectLedger,
+    mcp::{CallBehavior, StdioScript},
+    script,
+};
 
 const NOTE_TOOL: &str = "mcp__notes__write_note";
 const STORED: &str = "saved by configured MCP";
 const DISABLED: &str = "MCP server is disabled in global settings.";
 
-// This deterministic server captures its own calls so a refusal cannot pass by
-// returning a plausible-looking tool result after dispatch.
-const SERVER: &str = r#"
-test -z "${PRIVATE_TEST_VALUE+sent}" || exit 9
-printf '%s\n' "$$" >> process-ids
-while IFS= read -r line; do
-    field=${line#*\"id\":}
-    id=${field%%[!0-9]*}
-    case "$line" in
-      *'"method":"initialize"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
-      *'"method":"tools/list"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
-      *'"method":"tools/call"'*)
-        printf '%s\n' "$QUIP_MCP_LABEL" >> notes-calls
-        test "$QUIP_MCP_LABEL" != disconnect || exit 4
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"saved by configured MCP"}],"structuredContent":{"source":"configured fixture"}}}\n' "$id";;
-    esac
-done
-"#;
+// This deterministic server records its own calls, each tagged with the
+// calling chat's label, so a refusal cannot pass by returning a
+// plausible-looking tool result after dispatch. It refuses to start if a
+// variable outside the inherited allowlist reaches it.
+fn notes_server(fixture: &Fixture) -> StdioScript {
+    StdioScript::new("notes")
+        .tool("write_note", json!({"type": "object"}))
+        .forbid_env("PRIVATE_TEST_VALUE")
+        .pid_file(fixture.cwd.join("process-ids"))
+        .ledger(fixture.cwd.join("notes-calls"))
+        .ledger_tag("QUIP_MCP_LABEL")
+}
+
+/// The notes server's calls, as `write_note <chat label>`.
+fn notes_calls(fixture: &Fixture) -> Vec<String> {
+    EffectLedger::new(fixture.cwd.join("notes-calls")).entries()
+}
 
 pub(super) fn initialize(fixture: &Fixture) -> (SettingsStore, quip_runtime::SettingsSnapshot) {
+    initialize_with(
+        fixture,
+        notes_server(fixture).on_call(
+            "write_note",
+            CallBehavior::Result(json!({
+                "content": [{"type": "text", "text": STORED}],
+                "structuredContent": {"source": "configured fixture"},
+            })),
+        ),
+    )
+}
+
+fn initialize_with(
+    fixture: &Fixture,
+    server: StdioScript,
+) -> (SettingsStore, quip_runtime::SettingsSnapshot) {
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let mut settings = Settings::default();
+    let (executable, args) = server.command();
     settings.mcp.servers.insert(
         "notes".into(),
         McpServerSettings::Stdio {
             enabled: true,
-            executable: "/bin/sh".into(),
-            args: vec!["-c".into(), SERVER.into()],
+            executable,
+            args,
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
         },
@@ -186,10 +205,7 @@ async fn configured_mcp_journals_results_and_fences_advertised_tools_after_disab
             .iter()
             .any(|tool| tool.state == ToolState::Settled && outcome_contains(tool, DISABLED))
     );
-    assert_eq!(
-        fs::read_to_string(fixture.cwd.join("notes-calls")).unwrap(),
-        "chat-one\n"
-    );
+    assert_eq!(notes_calls(&fixture), ["write_note chat-one"]);
 
     let mut settings = snapshot.settings;
     settings
@@ -207,11 +223,10 @@ async fn configured_mcp_journals_results_and_fences_advertised_tools_after_disab
     );
     provider.finish().await;
     assert_eq!(
-        fs::read_to_string(fixture.cwd.join("notes-calls")).unwrap(),
-        "chat-one\nchat-two\n"
+        notes_calls(&fixture),
+        ["write_note chat-one", "write_note chat-two"]
     );
-    let ids = fs::read_to_string(fixture.cwd.join("process-ids")).unwrap();
-    let ids: Vec<_> = ids.lines().collect();
+    let ids = script::pids(&fixture.cwd.join("process-ids"));
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
     daemon.stop().await;
@@ -223,7 +238,11 @@ async fn configured_mcp_journals_results_and_fences_advertised_tools_after_disab
 #[tokio::test]
 async fn lost_mcp_result_requires_reconciliation_without_repeating_the_call() {
     let fixture = Fixture::new();
-    initialize(&fixture);
+    // The server exits after receiving the call, so its result is lost.
+    initialize_with(
+        &fixture,
+        notes_server(&fixture).on_call("write_note", CallBehavior::Exit(4)),
+    );
     let (provider, endpoint) = listener().await;
     let provider = ProviderTask(Some(tokio::spawn(async move {
         let (mut stream, first) = request(&provider).await;
@@ -244,10 +263,7 @@ async fn lost_mcp_result_requires_reconciliation_without_repeating_the_call() {
     let tools = invocations(&mut client, run.id).await;
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].state, ToolState::OutcomeUnknown);
-    assert_eq!(
-        fs::read_to_string(fixture.cwd.join("notes-calls")).unwrap(),
-        "disconnect\n"
-    );
+    assert_eq!(notes_calls(&fixture), ["write_note disconnect"]);
     provider.finish().await;
     daemon.stop().await;
 }
@@ -755,10 +771,7 @@ async fn a_turn_does_not_wait_for_a_server_the_manager_is_still_connecting() {
         RunState::Completed
     );
     provider.finish().await;
-    assert_eq!(
-        fs::read_to_string(fixture.cwd.join("notes-calls")).unwrap(),
-        "busy\n"
-    );
+    assert_eq!(notes_calls(&fixture), ["write_note busy"]);
     let shown = view(&mut client, session.id, LOOK).await;
     assert_eq!(row(&shown, "hung").state, McpConnectionState::Connecting);
     daemon.stop().await;

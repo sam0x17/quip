@@ -61,8 +61,12 @@ impl Fixture {
 
     fn base_command(&self) -> ProcessCommand {
         let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"));
+        // A terminal launch reads the compatible agent directory from the environment,
+        // so the caller's must not reach it.
         command
             .env_remove("HOME")
+            .env_remove(quip_types::compat::AGENT_DIR_VAR)
+            .env_remove("QUIP_CONFIG_HOME")
             .stdin(Stdio::null())
             .env(
                 "STRAPON_PRIVATE_PRINT_TEST",
@@ -1350,6 +1354,9 @@ mod codex;
 #[path = "../../quip-models/tests/support/fake_providers.rs"]
 #[allow(dead_code)]
 mod fake_providers;
+
+#[path = "print/theme_flags.rs"]
+mod theme_flags;
 
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {

@@ -210,6 +210,7 @@ impl Source for SettingsSource {
             draft,
             models,
             max_instances,
+            theme_paths: original.theme_paths.clone(),
             instance_report,
             memory,
             hardware_probe,
@@ -445,7 +446,7 @@ fn draft(settings: &Settings) -> Draft {
         auto_update: settings.auto_update,
         agents: settings.agents,
         system_prompt: settings.system_prompt.clone(),
-        appearance: settings.appearance,
+        appearance: settings.appearance.clone(),
         skills_enabled: settings.skills.enabled,
         codex_skills: settings.skills.codex,
         claude_skills: settings.skills.claude,
@@ -738,7 +739,7 @@ impl EditSession {
         // writer: the draft keeps the saved values.
         settings.appearance = quip_types::Appearance {
             hide_thinking: settings.appearance.hide_thinking,
-            ..draft.appearance
+            ..draft.appearance.clone()
         };
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
@@ -2044,6 +2045,53 @@ url = "https://example.invalid/mcp"
             Err("settings.toml has a syntax error; fix it first (quip doctor shows where).".into())
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[agents\n");
+    }
+
+    #[tokio::test]
+    async fn an_appearance_save_keeps_the_theme_its_comment_and_the_theme_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "{}\n[appearance]\ntheme = \"light/dark\" # follow the terminal\n",
+            initial.toml.replace(
+                "revision = 0\n",
+                "revision = 0\ntheme_paths = [\"~/themes\", \"work/solarized.json\"]\n"
+            )
+        );
+        store.update_document(&initial.stamp, &document).unwrap();
+        let Snapshot {
+            mut draft,
+            session,
+            theme_paths,
+            ..
+        } = SettingsSource.open(&paths).unwrap();
+        // The terminal gets the paths as written and resolves them itself.
+        assert_eq!(
+            theme_paths,
+            [PathBuf::from("~/themes"), "work/solarized.json".into()]
+        );
+        assert_eq!(draft.appearance.theme.as_deref(), Some("light/dark"));
+        // Show thinking saves at once, outside the draft.
+        draft.appearance.expand_tool_output = true;
+        let result = session.save(Some(draft)).await.unwrap();
+        assert_eq!(result.message, "Appearance saved.");
+        let saved = store.load().unwrap();
+        assert!(saved.settings.appearance.expand_tool_output);
+        assert_eq!(
+            saved.settings.appearance.theme.as_deref(),
+            Some("light/dark")
+        );
+        assert_eq!(saved.settings.theme_paths, theme_paths);
+        assert!(
+            saved
+                .toml
+                .contains("theme = \"light/dark\" # follow the terminal"),
+            "{}",
+            saved.toml
+        );
     }
 
     #[tokio::test]

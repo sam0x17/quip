@@ -402,7 +402,7 @@ fn walk(
     appearance: Appearance,
     visit: impl FnMut(Visit<'_>, &mut App),
 ) {
-    let (fixture, root, child, mut walk) = start(palette, fullscreen, appearance, visit);
+    let (fixture, root, child, mut walk) = start(palette, fullscreen, appearance.clone(), visit);
     // An edit on a change row needs no patch until Ctrl+O shows its box.
     let boxed = !appearance.collapse.changes;
 
@@ -627,7 +627,7 @@ fn regular_mode_shows_the_document_after_every_draw() {
         walk(
             TestPalette::Dark,
             false,
-            appearance,
+            appearance.clone(),
             |visit, app| match visit {
                 Visit::Step => {
                     let (width, height) = current;
