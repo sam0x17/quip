@@ -2477,6 +2477,41 @@ fn external_policies_trigger_at_the_cli_threshold_less_the_output_reserve() {
     assert_eq!(policy.trigger_tokens(), 87_500);
 }
 
+/// The `[context]` settings reach an external policy (EP §5.7): a reserve
+/// lowers the trigger below the CLI's threshold but never raises it, the
+/// tail and automatic compaction apply as they do locally, and rebuilding
+/// the policy under other settings keeps the CLI's threshold.
+#[test]
+fn context_settings_apply_to_external_policies_only_lowering_the_trigger() {
+    let overrides = |reserve, keep_recent| ContextOverrides {
+        automatic: false,
+        reserve,
+        keep_recent,
+    };
+    let external = |settings| CompactionPolicy::for_external(400_000, 128_000, 367_000, settings);
+    let earlier = external(overrides(Some(50_000), Some(20_000))).unwrap();
+    assert_eq!(earlier.trigger_tokens(), 350_000);
+    assert_eq!(earlier.reserve_tokens, 50_000);
+    assert_eq!(earlier.reserve_clamp, None);
+    assert_eq!(earlier.keep_recent_tokens, 20_000);
+    assert!(!earlier.automatic());
+    assert_eq!(earlier.external_trigger, Some(367_000));
+    // A reserve smaller than the CLI's leaves its threshold, and says the
+    // backend set the reserve.
+    let later = external(overrides(Some(20_000), None)).unwrap();
+    assert_eq!(later.trigger_tokens(), 367_000);
+    assert_eq!(later.reserve_clamp, Some(ContextClamp::Backend));
+    // Applying settings to the CLI's policy is building it with them, and
+    // dropping them again restores the CLI's threshold.
+    let plain = external(ContextOverrides::default()).unwrap();
+    assert_eq!(
+        plain.with_overrides(overrides(Some(50_000), Some(20_000))),
+        earlier
+    );
+    assert_eq!(earlier.with_overrides(ContextOverrides::default()), plain);
+    assert_eq!(plain.trigger_tokens(), 367_000);
+}
+
 /// A format 2 mail batch from a child, one message per body.
 fn mail_batch(bodies: &[String]) -> (NodePayload, Vec<MailId>) {
     let (child, parent) = (SessionId::new(), SessionId::new());

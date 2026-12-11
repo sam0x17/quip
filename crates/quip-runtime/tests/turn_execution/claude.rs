@@ -687,6 +687,60 @@ async fn a_child_spawned_on_claude_runs_on_claude() {
     daemon.stop().await;
 }
 
+/// The `[context]` reserve, tail and automatic settings reach a Claude
+/// model's policy: a reserve can only make it compact earlier than Claude
+/// Code's own threshold, never later.
+#[tokio::test]
+async fn context_settings_apply_to_a_claude_models_policy() {
+    use quip_agent::compaction::ContextOverrides;
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.policy = config.policy.with_overrides(ContextOverrides {
+        automatic: false,
+        reserve: Some(50_000),
+        keep_recent: Some(20_000),
+    });
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "context home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let chosen = change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.display.context_tokens, 400_000);
+    let policy = chosen.display.context_policy.expect("a Claude policy");
+    // Claude Code compacts at 367,000 of 400,000; the reserve lowers that.
+    assert_eq!(policy.trigger_tokens, 350_000);
+    assert_eq!(policy.reserve.tokens, 50_000);
+    assert_eq!(policy.reserve.configured, Some(50_000));
+    assert_eq!(policy.keep_recent.tokens, 20_000);
+    assert!(!policy.automatic);
+    // A larger reserve than Claude Code's leaves its threshold in place.
+    let larger = change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Context(Some(1_000_000)),
+    )
+    .await
+    .unwrap();
+    let policy = larger.display.context_policy.expect("a Claude policy");
+    assert_eq!(policy.trigger_tokens, 950_000);
+    daemon.stop().await;
+}
+
 /// A tool that prints its environment on a Claude chat journals and sends
 /// the snapshot's credential only as its name (EP §11.4).
 #[tokio::test]
