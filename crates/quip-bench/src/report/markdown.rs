@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 /// The version of this rendering, named on a page's first line. A published
 /// page is compared with its sidecar only by a `quip-perf` that renders the
 /// same version, so bump it whenever the rendering changes.
-pub const MARKDOWN_VERSION: u32 = 1;
+pub const MARKDOWN_VERSION: u32 = 2;
 
 /// The first line of a page: an HTML comment, which Markdown does not show.
 const MARKER_PREFIX: &str = "<!-- quip-perf-markdown/";
@@ -720,8 +720,10 @@ fn timings(out: &mut String, report: &Report) {
         .map(|timing| {
             vec![
                 code(&timing.scenario),
+                maybe_decimal(timing.wall_ms),
                 spans(&timing.harness_ms),
                 spans(&timing.backend_ms),
+                maybe_decimal(timing.stream_cpu_ms),
                 spans(&timing.queue_ms),
                 spans(&timing.retry_ms),
                 spans(&timing.tool_ms),
@@ -734,9 +736,17 @@ fn timings(out: &mut String, report: &Report) {
     table(
         out,
         &[
-            "Scenario", "Harness", "Backend", "Queue", "Retry", "Tool", "Residual",
+            "Scenario",
+            "Wall",
+            "Harness",
+            "Backend",
+            "Stream CPU",
+            "Queue",
+            "Retry",
+            "Tool",
+            "Residual",
         ],
-        "llllllr",
+        "lrllrlllr",
         &rows,
     );
 }

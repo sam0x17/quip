@@ -19,6 +19,7 @@ mod attach;
 mod bench;
 mod idle;
 mod keys;
+mod timing;
 mod traced;
 
 pub use bench::{Bench, BenchOptions, TuiMode, file_label, log_tail};

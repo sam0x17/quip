@@ -304,6 +304,7 @@
   "timings": [
     {
       "scenario": "turn.long-active",
+      "wall_ms": 2540.0,
       "harness_ms": {
         "load_context": 84.5,
         "prepare_request": 12.0
@@ -311,6 +312,7 @@
       "backend_ms": {
         "generate": 2400.0
       },
+      "stream_cpu_ms": 18.25,
       "queue_ms": {
         "admission": 0.5
       },

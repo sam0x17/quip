@@ -18,6 +18,12 @@
 //!   daemon read for one request of each action the attach sent
 //!   (`ipc.record_independence`). `get_session_stats` reads the whole
 //!   session by design, so its record bytes are only reported.
+//! - The streaming turn's timing breakdown (design 4.10, [`timing`]): a
+//!   `turn.<fixture>` row of the report's timings from the daemon's
+//!   executor spans, `timing.residual_pct` and `timing.generate_agreement`
+//!   against the fake backend's timestamps (gated in full mode), and
+//!   `check.trace.timing`, the span kinds or served requests the turn's
+//!   trace lacks.
 //! - `check.trace`: traces that are missing or incomplete, including any
 //!   with dropped records, traces holding a path, a fixture's content
 //!   marker or the chat's ID, steps that failed, and record bytes that
@@ -35,7 +41,7 @@ use super::{
     Bench, BenchOptions, Case, Collected, Keys, Kind, Measured, PREDICATE_TIMEOUT, Recorder, SIZE,
     TuiMode,
     attach::{Failure, close, detach, fail},
-    check_measurement, file_label, keys,
+    check_measurement, file_label, keys, timing,
 };
 use crate::{
     Error, daemon,
@@ -170,6 +176,7 @@ pub(super) fn run(
     let mut idle_frames = 0_usize;
     let mut runs = Vec::new();
     let mut rows = Vec::new();
+    let mut turns = Vec::new();
     let mut refused = None;
     for &profile in &traced.fixtures {
         if let Some(change) = measured.changed() {
@@ -214,6 +221,7 @@ pub(super) fn run(
             fail(recorder, &case, "setup", failure, &mut collected);
         }
         bench.stop();
+        let served = timing::served(&bench.backend().records(), timing::Clock::now());
         drop(bench);
         problems.extend(collected.problems);
 
@@ -265,10 +273,37 @@ pub(super) fn run(
         if let Some(attach) = &run.attach {
             rows.push(json!({"fixture": profile.to_string(), "attach": attach}));
         }
+        if traced.streaming == Some(profile) {
+            let turn = timing::turn(&format!("turn.{label}"), &files, &served);
+            rows.push(json!({
+                "fixture": profile.to_string(),
+                "timing": turn.timing,
+                "residual_pct": turn.residual_pct,
+                "generate_agreement": turn.agreement,
+            }));
+            turns.push(turn);
+        }
         runs.push(run);
     }
     frames(&runs, report);
     attach_figures(&runs, report);
+    let expected = usize::from(traced.streaming.is_some() && refused.is_none());
+    let (timings, results) = timing::results(&turns, expected);
+    report.timings.extend(timings);
+    report.results.extend(results);
+    let timing_problems: Vec<String> = turns
+        .iter()
+        .flat_map(|turn| &turn.problems)
+        .map(|problem| format!("timing: {problem}"))
+        .collect();
+    for problem in &timing_problems {
+        eprintln!("quip-perf:     {problem}");
+    }
+    rows.extend(
+        timing_problems
+            .iter()
+            .map(|problem| json!({"problem": recorder.redactor.text(problem)})),
+    );
     report
         .results
         .push(check_measurement("check.trace.idle_frames", idle_frames));

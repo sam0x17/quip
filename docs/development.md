@@ -2761,8 +2761,12 @@ turn streams. `trace_read` checks each trace and reads B2f
 (`frame.build[.<cause>]`), B4i (`ipc.attach_requests`,
 `ipc.attach_response_bytes`, `ipc.attach_independence`,
 `ipc.record_independence`), `check.trace.idle_frames` and `check.trace`
-from them; [Tracing](performance/README.md#methodology) describes the
-records and figures.
+from them. From the streaming turn's daemon spans, `scenarios::timing`
+builds the report's `turn.<fixture>` timing row, the validation results
+`timing.residual_pct` and `timing.generate_agreement` (each `generate` span
+against the request the fake backend served during it), and
+`check.trace.timing`; [Tracing](performance/README.md#methodology) describes
+the records and figures.
 
 `check.*` results are deterministic, so they gate in smoke as well as in full
 mode, and so do B4i's. A `quip` binary that changes while the run measures it
@@ -2777,7 +2781,7 @@ A run's directory, `<out>/<report id>/`, holds:
   (`--keep-screens` keeps every sample's screen);
 - a redacted tail of each daemon's log, under `logs/`;
 - the traced pass's trace files, under `trace/<fixture>/`, and its frames,
-  idle frames and attach figures in `samples/trace.jsonl`.
+  idle frames, attach figures and turn timing in `samples/trace.jsonl`.
 
 `--only <ID>,...` runs only the named cases, or every case under an ID
 prefix (`attach`, `keystroke.idle_burst`), and the traced pass only when it
@@ -2830,13 +2834,43 @@ messages, reads its branch and asks for its chat models, and checks that
 each request counts the record bytes its jobs read and that no job was left
 untagged while a request waited. The variable stays out
 of environment snapshots, so tools, servers and extensions that a traced
-client's chat starts do not trace. The units run with the crates' tests:
+client's chat starts do not trace.
+
+The daemon's executor reports spans through `quip_agent::perf`, a hidden,
+unstable module (design 4.11). When the daemon's trace opens,
+`perf_trace::start` installs the process's one `SpanSink`, which writes each
+span as a `span` record; without it every hook is a `OnceLock` load and a
+branch and allocates nothing. `Executor::execute_with` makes each execution
+a run with a root `run` span (`perf::run`), and the runtime gives each branch
+summary and requested compaction a run of its own (`branch_summary` or
+`compaction`). A task-local context numbers a run's spans in start order and
+names the innermost open span as each new span's parent; `perf::Handoff`
+carries it to the blocking thread a tool runs on. The hooks are narrow on
+purpose: a `perf::span` timer, or `perf::time` and `perf::timed` around one
+call, in `executor/{mod,journal,model,retry,tools}.rs`. `generate` polls the
+provider's stream through its timer, which sums the executor's own time in
+those polls and in preview publishing into a `stream_cpu` child. A timer
+dropped before it finishes, by a cancelled or failed request or a dropped
+future, records its span as incomplete. A new executor stage that spends
+time the timing breakdown should see needs a span kind, a `Kind::name`, a
+category in `quip-bench`'s `scenarios/timing.rs`, and, if a tool round always
+records it, a place in `TURN_KINDS`.
+
+The units run with the crates' tests. `perf_execution::spans_follow_each_run`
+reruns the executor test binary for one ignored test, which installs a
+recording sink and runs a tool round with token counting, a retried 503, a
+capacity compaction, a cancelled and a dropped stream, and checks each run's
+kinds, order, nesting and incomplete spans. `span_allocations` counts
+allocations around every hook with no sink installed:
 
 ```sh
 cargo test -p quip-runtime --features server --lib perf_trace --locked
 cargo test -p quip-store --test record_bytes --locked
 cargo test -p quip-tui --lib frame_trace --locked
+cargo test -p quip-agent --test executor perf_execution --locked
+cargo test -p quip-bench --test span_allocations --locked
 cargo test -p quip-bench --lib trace --locked
+cargo test -p quip-bench --lib timing --locked
 ```
 
 ### Microbenchmarks

@@ -9,7 +9,7 @@
 //! too, so windows the harness timed select records from any process.
 
 use crate::Error;
-use quip_runtime::perf_trace::{self, Frame, Ipc, JournalJob, Record};
+use quip_runtime::perf_trace::{self, Frame, Ipc, JournalJob, Record, Span};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -115,6 +115,14 @@ impl TraceFile {
     pub fn jobs(&self) -> impl Iterator<Item = &JournalJob> {
         self.records.iter().filter_map(|record| match record {
             Record::Journal(job) => Some(job),
+            _ => None,
+        })
+    }
+
+    /// The daemon executor's spans, in the order they ended.
+    pub fn spans(&self) -> impl Iterator<Item = &Span> {
+        self.records.iter().filter_map(|record| match record {
+            Record::Span(span) => Some(span),
             _ => None,
         })
     }

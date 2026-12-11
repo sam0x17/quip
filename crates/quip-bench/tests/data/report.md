@@ -1,4 +1,4 @@
-<!-- quip-perf-markdown/1 -->
+<!-- quip-perf-markdown/2 -->
 # Performance report 2026-12-15T18-02-11Z-mac-m5max-128g-b34ec43
 
 | Field | Value |
@@ -97,9 +97,9 @@ Idle CPU: daemon 1.25%, terminal 0.5%.
 
 ## Timings (ms)
 
-| Scenario | Harness | Backend | Queue | Retry | Tool | Residual |
-| --- | --- | --- | --- | --- | --- | ---: |
-| `turn.long-active` | load_context 84.5, prepare_request 12 | generate 2400 | admission 0.5 |  | tool_execute 35 | 1.5% |
+| Scenario | Wall | Harness | Backend | Stream CPU | Queue | Retry | Tool | Residual |
+| --- | ---: | --- | --- | ---: | --- | --- | --- | ---: |
+| `turn.long-active` | 2540 | load_context 84.5, prepare_request 12 | generate 2400 | 18.25 | admission 0.5 |  | tool_execute 35 | 1.5% |
 
 ## Notes
 

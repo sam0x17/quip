@@ -509,13 +509,18 @@ pub struct CpuShare {
 }
 
 /// Where a turn's time went (design 4.10), in milliseconds per category and
-/// span; `null` for a span that did not end.
+/// span; `null` for a value that is not finite.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Timing {
     pub scenario: String,
+    /// The turn's runs, from their start to their outcome in the daemon.
+    pub wall_ms: Option<f64>,
     pub harness_ms: BTreeMap<String, Option<f64>>,
     pub backend_ms: BTreeMap<String, Option<f64>>,
+    /// The executor's own time in its model streams. It lies within the
+    /// backend's `generate` time and is not added to the categories.
+    pub stream_cpu_ms: Option<f64>,
     pub queue_ms: BTreeMap<String, Option<f64>>,
     pub retry_ms: BTreeMap<String, Option<f64>>,
     pub tool_ms: BTreeMap<String, Option<f64>>,

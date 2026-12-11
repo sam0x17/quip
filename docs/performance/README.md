@@ -12,9 +12,9 @@ the `smoke` and `run` commands, which run the terminal scenarios (B1-B3), the
 `__alloc-probe` and `__pty-exec`. The harness has the fake backend, the
 recording proxy, process metrics, the qualification sampling, the
 microbenchmarks and the allocation gates B4 and B4a, which every test run
-checks, and a traced pass that measures B2f, B4i and the idle-frame gate.
-CI's `perf-smoke` job runs `quip-perf smoke` on macOS and Linux. The timing
-breakdown and the `live` mode come later.
+checks, and a traced pass that measures B2f, B4i, the idle-frame gate and
+the streaming turn's timing breakdown. CI's `perf-smoke` job runs
+`quip-perf smoke` on macOS and Linux. The `live` mode comes later.
 The first qualified baselines will fill in the calibration table and the
 hardware requirements below.
 
@@ -224,7 +224,21 @@ timeline:
   of the event that made it due, before the client handled it, to the start
   of the frame, build and draw times, the transcript's rows and re-renders,
   and whether the logo is visible), and the `attach_done` mark when an
-  attach has delivered its history.
+  attach has delivered its history;
+- the daemon executor's spans (`span`: the kind's name, the run's number,
+  the span's number in its run and its parent's, the duration, whether it
+  ended before its work did, and a count and size where the kind has one).
+  Each execution is a run under a `run` span, and each branch summary or
+  requested compaction one under a `branch_summary` or `compaction` span.
+  Inside a run: `load_context` (projected messages), `admission` (engine
+  route, inference gate, admission permit and dispatch check),
+  `context_costs`, `prepare_request`, `count_tokens`, `generate` (from the
+  request to the end of its stream, with the times to its opening and first
+  event, its events and their text, reasoning and argument bytes) and its
+  `stream_cpu` child (the executor's own time polling the stream and
+  publishing previews, a sum that begins with the request), `retry_wait`,
+  `compaction`, `commit` (one journal write), `tool_dispatch`,
+  `tool_execute` and `tool_settle`.
 
 The action is the request's tag, so a new request needs no trace change.
 Records carry sizes, times, counts and those fixed names, never content,
@@ -258,7 +272,27 @@ streams text and tool calls. From the traces it reports:
   bytes that do not measure the attach's reads: none for `bind_session` or
   `read_branch`, records under half of `read_branch`'s page, or a journal
   job tagged `executor` that was queued and ran while the daemon handled a
-  request of the attach window.
+  request of the attach window;
+- the streaming turn's timing breakdown (design 4.10), the report's
+  `turn.<fixture>` timing row. The spans directly inside each `run` span
+  follow one another and divide its wall time: backend is `generate`,
+  `count_tokens` and the part of a `compaction` the fake backend spent
+  serving its summary request; harness is `load_context`, `context_costs`,
+  `prepare_request`, `commit`, `tool_dispatch`, `tool_settle` and the rest
+  of a compaction; queue is `admission`, retry `retry_wait` and tool
+  `tool_execute`. `stream_cpu` lies within `generate` and is shown beside
+  the categories, not added. The residual is the wall time no span covers.
+  The daemon runs no model retries yet, so the turn has no retry time;
+  `quip-agent`'s tests cover `retry_wait`;
+- `timing.residual_pct`, the largest run's residual share of its wall time
+  (budget under 5%), and `timing.generate_agreement`, how far each
+  `generate` span is from the request the fake backend received during it
+  (arrival to last byte), as a share of max(5 ms, 2% of the backend's time)
+  (budget under 1). Both validate the breakdown, so they gate a qualified
+  full run, are `info` in smoke and are never compared with a baseline;
+- `check.trace.timing`, what the turn's trace lacks: a span kind that every
+  tool round with token counting records, or a request the fake backend
+  served for a `generate` span.
 
 Journal work the supervisor does while it answers a request it serves
 (`get_chat_models`, `list_extension_commands`, turn control) counts as that
@@ -295,7 +329,7 @@ as a missed precondition, not a pass.
 
 | Mode | Builds | Gates |
 | --- | --- | --- |
-| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: the scenarios' checks (predicates reached, terminal restored, clean exits, turns completed, no output in an idle window), allocation, and from the traced pass B4i, zero idle frames and complete traces. Latency, footprint, CPU and B2f are recorded as `info` |
+| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: the scenarios' checks (predicates reached, terminal restored, clean exits, turns completed, no output in an idle window), allocation, and from the traced pass B4i, zero idle frames, complete traces and every span kind of the turn's timing. Latency, footprint, CPU, B2f and the timing validation are recorded as `info` |
 | `full` | Release, on a qualified local host | Every budget, and the comparison with the profile's baseline |
 | `live` | Release, against a real local engine through a recording proxy | Reported only; it records engine versions and the effective context ceiling |
 
@@ -340,7 +374,7 @@ most 2 ms). Both commands write
 `report.json`, `report.md`, `samples/<case>.jsonl`, the screen of every
 failed sample (all of them with `--keep-screens`), a redacted tail of each
 daemon's log under `logs/`, and the traced pass's files under
-`trace/<fixture>/` with its frames and attach figures in
+`trace/<fixture>/` with its frames, attach figures and turn timing in
 `samples/trace.jsonl`. They print the summary and every failure. With
 `--check` they exit 1 when a gated result fails. `--only <ID>[,<ID>...]`
 runs only those cases, or every case under an ID prefix, and the traced pass
@@ -514,10 +548,11 @@ The JSON format is `quip-perf-report/1`. Its sections are: `mode`,
 backend, fixtures and neighbouring processes); `budgets`; `results`, one per
 metric with its samples' summary, budget, status and breakdown; `ipc`;
 `resources` (idle footprints, the attach peak and idle CPU per process);
-`timings` (harness, backend, queue, retry and tool time per scenario);
-`live`; `regressions`; and `notes`. A number that is not finite, such as a
-statistic with a timed-out sample or a span that never ended, is written as
-`null` and shown as `—`. The Markdown page shows the same sections as tables
+`timings` (per scenario: the turn's wall time, harness, backend, queue,
+retry and tool time per span kind, the stream's own CPU time and the
+residual); `live`; `regressions`; and `notes`. A number that is not finite,
+such as a statistic with a timed-out sample, is written as `null` and shown
+as `—`. The Markdown page shows the same sections as tables
 in a fixed order.
 
 **Redaction.** Before a report is written, its free text is redacted: the
@@ -559,6 +594,7 @@ Each result's class comes from the first segment of its ID:
 | Microbenchmark | `micro.*` | none; baseline only | no | yes |
 | Allocation | `alloc.*` | at most (`≤`) | yes | no |
 | Deterministic | `ipc.*`, `check.*` | at most (`≤`) | yes | no |
+| Validation | `timing.*` | strictly below (`<`); no baseline | no | yes |
 | Informational | anything else, such as `stream.*` | none | no | no |
 
 A result's status is `pass` or `fail` against its budget, `info` when it has
@@ -587,7 +623,7 @@ Baselines change only through `quip-perf baseline --accept`, which rewrites
 `baselines/<profile-id>.json` for a reviewed commit. The file
 (`quip-perf-baseline/1`) holds the profile ID, the host fingerprint, the
 accepted report's ID and commit, the tolerances, and for every gated result
-its unit, statistic, value and MAD. Criterion's own saved baselines under
+other than a validation its unit, statistic, value and MAD. Criterion's own saved baselines under
 `target/` are a local convenience and never a comparison source.
 
 ## Calibration

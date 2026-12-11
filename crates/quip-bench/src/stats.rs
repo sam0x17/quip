@@ -164,6 +164,10 @@ pub enum MetricClass {
     Deterministic,
     /// Idle CPU (B3c): fail over max(25%, 3 x MAD).
     IdleCpu,
+    /// Checks of the measurement itself, such as the timing breakdown's
+    /// residual (design 4.10): strictly below the budget in a qualified full
+    /// run, and never compared with a baseline.
+    Validation,
     /// Reported only (B2s and anything not listed).
     Informational,
 }
@@ -177,6 +181,7 @@ impl MetricClass {
             "alloc" => MetricClass::Allocation,
             "ipc" | "check" => MetricClass::Deterministic,
             "micro" => MetricClass::Micro,
+            "timing" => MetricClass::Validation,
             _ => MetricClass::Informational,
         }
     }
@@ -187,7 +192,10 @@ impl MetricClass {
     pub fn needs_qualification(self) -> bool {
         matches!(
             self,
-            MetricClass::Budget | MetricClass::Micro | MetricClass::IdleCpu
+            MetricClass::Budget
+                | MetricClass::Micro
+                | MetricClass::IdleCpu
+                | MetricClass::Validation
         )
     }
 
@@ -226,7 +234,7 @@ impl Statistic {
     pub fn of(id: &str) -> Self {
         match id.split('.').next().unwrap_or_default() {
             "rss" | "cpu" | "micro" => Statistic::Median,
-            "alloc" | "ipc" | "check" => Statistic::Max,
+            "alloc" | "ipc" | "check" | "timing" => Statistic::Max,
             _ => Statistic::P95,
         }
     }
@@ -337,7 +345,7 @@ pub fn compare(
 ) -> Option<Verdict> {
     let mad = mad.filter(|mad| mad.is_finite()).unwrap_or(0.0);
     let (fail, warn, tolerance_pct) = match class {
-        MetricClass::Informational => return None,
+        MetricClass::Informational | MetricClass::Validation => return None,
         MetricClass::Budget | MetricClass::IdleCpu => {
             let (fail_pct, warn_pct, factor) = if class == MetricClass::Budget {
                 (
@@ -542,6 +550,11 @@ mod tests {
                 "micro.projection/load_context/medium",
                 MetricClass::Micro,
                 Statistic::Median,
+            ),
+            (
+                "timing.residual_pct",
+                MetricClass::Validation,
+                Statistic::Max,
             ),
             (
                 "stream.delta_to_screen",

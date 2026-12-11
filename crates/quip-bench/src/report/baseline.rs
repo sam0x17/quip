@@ -77,7 +77,10 @@ impl Baseline {
         let mut metrics = BTreeMap::new();
         let mut missing = Vec::new();
         for result in &report.results {
-            if result.class() == MetricClass::Informational {
+            if matches!(
+                result.class(),
+                MetricClass::Informational | MetricClass::Validation
+            ) {
                 continue;
             }
             match result.value() {

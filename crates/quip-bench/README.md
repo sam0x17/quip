@@ -244,7 +244,7 @@ absolute deviation. Timeouts and `NaN` count as `+inf`, so a percentile that
 reaches one is infinite. `MetricClass::of(id)` classifies a result by its ID's
 first segment (`attach`, `keystroke`, `frame` and `rss` are budgets, `cpu` is
 idle CPU, `micro` criterion, `alloc` allocation, `ipc` and `check`
-deterministic, anything else informational), and `Statistic::of(id)` picks the statistic its budget
+deterministic, `timing` validation, anything else informational), and `Statistic::of(id)` picks the statistic its budget
 and baseline judge. `compare` applies the regression table with the
 `Tolerances` a baseline was accepted with; a difference within one part in
 10^9 is rounding.
@@ -503,6 +503,19 @@ section), `check.trace.idle_frames` and `check.trace`, which also fails when
 records are under half of its page, or a job went untagged, and writes every
 frame with the step it fell in to `samples/trace.jsonl`. `--only trace` runs
 it alone.
+
+`scenarios::timing` reads the streaming fixture's daemon spans
+(`TraceFile::spans`). Before the bench is dropped, the pass reads the fake
+backend's `RequestRecord`s and places each finished completion request on
+the trace clock through a `Clock`, a reading of `Instant::now` and
+`perf_trace::now_us` together. `breakdown` divides each `run` span by the
+spans directly inside it into the report's `Timing` categories, splits a
+compaction by the backend time served within it, adds up `stream_cpu`, and
+matches each `generate` span with the unused served request that arrived
+closest to its start. `results` turns the turns into the report's timings,
+`timing.residual_pct`, `timing.generate_agreement` and
+`check.trace.timing`, which counts missing span kinds (`TURN_KINDS`),
+unmatched `generate` spans and a streaming fixture without a turn.
 
 `tests/quip_perf.rs` runs the `__pty-exec` self-test: `stty size` reads
 `40 120`, and the child leads its own session.

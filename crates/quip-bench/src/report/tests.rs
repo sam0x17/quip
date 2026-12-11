@@ -209,12 +209,14 @@ pub(crate) fn sample() -> Report {
     };
     report.timings = vec![Timing {
         scenario: "turn.long-active".into(),
+        wall_ms: Some(2_540.0),
         harness_ms: [
             ("load_context".to_owned(), Some(84.5)),
             ("prepare_request".to_owned(), Some(12.0)),
         ]
         .into(),
         backend_ms: [("generate".to_owned(), Some(2_400.0))].into(),
+        stream_cpu_ms: Some(18.25),
         queue_ms: [("admission".to_owned(), Some(0.5))].into(),
         retry_ms: BTreeMap::new(),
         tool_ms: [("tool_execute".to_owned(), Some(35.0))].into(),
@@ -375,7 +377,7 @@ fn markdown_of_a_bare_report_has_only_its_header_and_hardware() {
     );
     assert_eq!(
         render_markdown(&report),
-        "<!-- quip-perf-markdown/1 -->\n\
+        "<!-- quip-perf-markdown/2 -->\n\
          # Performance report 2026-12-15T18-02-11Z-ci-linux-nogit\n\n\
          | Field | Value |\n| --- | --- |\n| Mode | smoke |\n| Qualified | yes |\n\n\
          ## Hardware\n\n| Field | Value |\n| --- | --- |\n| Profile | `ci-linux` |\n"
