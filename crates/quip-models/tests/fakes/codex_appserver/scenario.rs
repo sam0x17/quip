@@ -65,6 +65,9 @@ pub enum Scenario {
     /// requests are refused with -32001, as a daemon whose ingress queue is
     /// full refuses a request without handling it.
     OverloadedInterrupt,
+    /// As `Text`, and the first [`OVERLOADED_INTERRUPTS`]
+    /// `thread/unsubscribe` requests are refused with -32001 in the same way.
+    OverloadedUnsubscribe,
     /// As `Stall`, but `turn/start` is never answered: the turn starts and
     /// reports `turn/started` all the same.
     TurnStartAnswerLost,
@@ -74,7 +77,8 @@ pub enum Scenario {
 }
 
 /// How many `turn/interrupt` requests [`Scenario::OverloadedInterrupt`]
-/// refuses.
+/// refuses, and `thread/unsubscribe` requests
+/// [`Scenario::OverloadedUnsubscribe`] does.
 pub const OVERLOADED_INTERRUPTS: u32 = 5;
 
 impl Scenario {
@@ -101,6 +105,7 @@ impl Scenario {
             "silent" => Self::Silent,
             "slow_interrupt" => Self::SlowInterrupt,
             "overloaded_interrupt" => Self::OverloadedInterrupt,
+            "overloaded_unsubscribe" => Self::OverloadedUnsubscribe,
             "turn_start_answer_lost" => Self::TurnStartAnswerLost,
             "unknown_item" => Self::UnknownItem,
             _ => return None,

@@ -340,8 +340,8 @@ struct State {
     /// Delayed notifications the connection's task sends once the current
     /// frame is handled.
     later: Vec<Later>,
-    /// The `turn/interrupt` requests [`Scenario::OverloadedInterrupt`] has
-    /// yet to refuse.
+    /// The requests [`Scenario::OverloadedInterrupt`] or
+    /// [`Scenario::OverloadedUnsubscribe`] has yet to refuse.
     overloads_left: u32,
 }
 
@@ -1382,13 +1382,25 @@ fn answer(state: &mut State, id: &Value, frame: &Value) {
     }
 }
 
+/// Refuses the request as an overloaded daemon does, at ingress and
+/// unhandled (`app-server-transport`'s `enqueue_incoming_message`), while
+/// `scenario` is the fake's and has refusals left.
+fn overloaded(state: &mut State, client: usize, id: &Value, scenario: Scenario) -> bool {
+    if state.scenario != scenario || state.overloads_left == 0 {
+        return false;
+    }
+    state.overloads_left -= 1;
+    let method = match scenario {
+        Scenario::OverloadedUnsubscribe => "thread/unsubscribe",
+        _ => "turn/interrupt",
+    };
+    state.push("overloaded", json!(method));
+    state.refuse(client, id, -32001, "Server overloaded; retry later.");
+    true
+}
+
 fn interrupt(state: &mut State, client: usize, id: &Value, params: &Value) {
-    if state.scenario == Scenario::OverloadedInterrupt && state.overloads_left > 0 {
-        // Refused at ingress, unhandled (`app-server-transport`'s
-        // `enqueue_incoming_message`).
-        state.overloads_left -= 1;
-        state.push("overloaded", json!("turn/interrupt"));
-        state.refuse(client, id, -32001, "Server overloaded; retry later.");
+    if overloaded(state, client, id, Scenario::OverloadedInterrupt) {
         return;
     }
     let thread_id = params["threadId"].as_str().unwrap_or_default().to_owned();
@@ -1472,6 +1484,9 @@ fn settle_interrupt(state: &mut State, thread_id: &str, turn_id: &str) {
 }
 
 fn unsubscribe(state: &mut State, client: usize, id: &Value, params: &Value) {
+    if overloaded(state, client, id, Scenario::OverloadedUnsubscribe) {
+        return;
+    }
     let thread_id = params["threadId"].as_str().unwrap_or_default().to_owned();
     state.push("unsubscribes", json!(thread_id));
     let status = match state.threads.get_mut(&thread_id) {

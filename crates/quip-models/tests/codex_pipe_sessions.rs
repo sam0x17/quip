@@ -581,6 +581,45 @@ async fn an_interrupt_refused_as_overloaded_is_retried_then_left_to_the_sweep() 
     assert!(fake.leases().is_empty());
 }
 
+/// The same for `thread/unsubscribe`: refused as overloaded past the
+/// retries, the thread keeps its lease, and the sweep releases it once its
+/// connection is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsubscribe_refused_as_overloaded_is_retried_then_left_to_the_sweep() {
+    let mut fake = Fake::start("overloaded_unsubscribe");
+    let pipe = fake.pipe();
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), fake.settings(PROVIDER));
+    let stream = step(&provider, opening(), &["read"]).await;
+    assert_eq!(stream.thread_use(), ThreadUse::PerStep);
+    let thread = stream.thread_id().clone();
+    drop(stream);
+    // The first try and three more, each refused without being handled.
+    let record = fake
+        .record_when(|record| len(record, "overloaded") == 4)
+        .await;
+    assert!(unsubscribed(&record).is_empty());
+    assert_eq!(fake.leased_threads(), [thread.as_str()]);
+
+    drop(provider);
+    drop(pipe);
+    let record = fake.record_when(|record| loaded(record).is_empty()).await;
+    assert_eq!(record["disconnects"], 1);
+    let next = fake.pipe();
+    let report = next.sweep().await.unwrap();
+    assert_eq!(
+        report,
+        SweepReport {
+            released: 1,
+            kept: 0
+        }
+    );
+    let record = fake.record();
+    no_violations(&record);
+    assert_eq!(len(&record, "overloaded"), 5);
+    assert_eq!(unsubscribed(&record), [thread.as_str()]);
+    assert!(fake.leases().is_empty());
+}
+
 /// A request the daemon never answers trips the watchdog, which closes the
 /// connection and fails the step as a timeout (CP §8.2). The thread's lease
 /// stays for the sweep, which the next connection runs.
