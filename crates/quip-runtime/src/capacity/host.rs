@@ -21,9 +21,9 @@ pub mod mac;
 
 pub use command::TOOL_TIMEOUT;
 pub use eligibility::{
-    Eligibility, EligibilityOptions, GpuFound, GpuRequirements, GpuShortfall, GpuVerdict,
-    HostIneligible, LLAMA_GPU, LLAMA_SYSTEM_MEMORY_BYTES, Machine, OMLX_MACOS_MAJOR,
-    OMLX_UNIFIED_MEMORY_BYTES, Requirement, SelectedGpu,
+    Eligibility, EligibilityOptions, ExcludedGpu, Exclusion, GpuChoice, GpuFound, GpuRequirements,
+    GpuSelection, GpuShortfall, GpuVerdict, HostIneligible, LLAMA_GPU, LLAMA_SYSTEM_MEMORY_BYTES,
+    Machine, OMLX_MACOS_MAJOR, OMLX_UNIFIED_MEMORY_BYTES, Requirement, SelectedGpu,
 };
 pub use gpu::{GpuInventory, NvidiaSmi};
 pub use linux::{LinuxFacts, LinuxRoot};

@@ -453,6 +453,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// Default details of the GPU `nvidia-smi` lists at `index`.
+    pub fn indexed(uuid: &str, index: u32) -> GpuDetails {
+        GpuDetails {
+            index: Some(index),
+            pci_bus_id: Some(format!("00000000:{:02X}:00.0", index + 1)),
+            ..details(uuid, ComputeMode::Default, None, false)
+        }
+    }
+
     #[test]
     fn device_rows_of_several_gpus_keep_unreadable_fields_as_unknown() {
         let output = format!(

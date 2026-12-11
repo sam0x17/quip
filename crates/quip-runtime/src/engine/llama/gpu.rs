@@ -2,7 +2,7 @@ use super::LlamaError;
 use crate::capacity::{
     grouped,
     host::{
-        EligibilityOptions, LLAMA_GPU,
+        EligibilityOptions, GpuChoice, LLAMA_GPU,
         gpu::{GpuFreeMemory, GpuInventory, NvidiaSmi},
         linux::MemInfo,
     },
@@ -65,9 +65,11 @@ impl NvidiaGpu {
         Self::select_from(Arc::new(NvidiaSmi::system()), options)
     }
 
-    /// The GPU [`GpuRequirements::select`](crate::capacity::host::GpuRequirements::select)
-    /// chooses in `inventory` with `options`, the one eligibility checks.
-    /// Later readings use the same inventory.
+    /// The one GPU the engine launches on in `inventory` with `options`:
+    /// [`GpuSelection::legacy`](crate::capacity::host::GpuSelection::legacy)
+    /// from [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
+    /// the one eligibility checks. It reads no best-effort details, which
+    /// the legacy pick ignores. Later readings use the same inventory.
     pub(super) fn select_from(
         inventory: Arc<dyn GpuInventory>,
         options: EligibilityOptions,
@@ -75,8 +77,9 @@ impl NvidiaGpu {
         let devices = inventory
             .devices()
             .map_err(|_| LlamaError::GpuUnavailable)?;
-        let device = LLAMA_GPU
-            .select(&devices, options)
+        let selection = LLAMA_GPU.select_all(&devices, None, options, &GpuChoice::All);
+        let device = selection
+            .legacy_device()
             .ok_or(LlamaError::GpuUnavailable)?;
         Ok(Self {
             uuid: device.uuid.clone(),
@@ -480,6 +483,45 @@ mod tests {
                 assert_eq!(launched.as_deref(), expected, "{devices:?} {options:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_engine_launches_on_the_legacy_pick_whatever_the_details_say() {
+        use crate::capacity::host::{
+            Eligibility, GpuChoice, HostFacts, LinuxFacts, PlatformFacts, gpu::tests::details,
+        };
+        use inventory::ComputeMode;
+        let rtx_4090 = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+        // The legacy pick is in MIG mode, which only the best-effort details
+        // show. The engine reads none and launches on it, as it always has,
+        // so the check refuses the host though the other GPU could be used.
+        let inventory = || FakeGpus {
+            devices: vec![rtx_4090(OTHER), rtx_4090(SELECTED)],
+            details: Some(vec![
+                details(SELECTED, ComputeMode::Default, Some(true), false),
+                details(OTHER, ComputeMode::Default, None, false),
+            ]),
+            ..FakeGpus::default()
+        };
+        let options = EligibilityOptions::default();
+        let gpu = NvidiaGpu::select_from(Arc::new(inventory()), options).unwrap();
+        assert_eq!(gpu.uuid(), SELECTED);
+        let host = HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(65_520_244),
+                ..LinuxFacts::default()
+            }),
+        };
+        let checked = Eligibility::llama(&host, &inventory(), options);
+        assert_eq!(checked.gpu, None);
+        let selection = checked.gpus.unwrap();
+        assert_eq!(selection.legacy.as_deref(), Some(SELECTED));
+        assert_eq!(selection.used[0].device.uuid, OTHER);
+        let devices = inventory().devices;
+        let engine = LLAMA_GPU.select_all(&devices, None, options, &GpuChoice::All);
+        assert_eq!(engine.legacy, selection.legacy);
     }
 
     #[cfg(target_os = "linux")]

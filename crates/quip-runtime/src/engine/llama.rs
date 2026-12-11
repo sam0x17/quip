@@ -151,7 +151,10 @@ enum Launch {
 }
 
 impl GpuDevice {
-    /// The GPU of this host that `options` select, which full offload uses.
+    /// The GPU of this host that `options` select, which full offload uses:
+    /// one GPU, the legacy pick of
+    /// [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
+    /// for production and probe routers alike.
     async fn select(options: EligibilityOptions) -> Result<Self, LlamaError> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(LlamaError::UnsupportedPlatform);
