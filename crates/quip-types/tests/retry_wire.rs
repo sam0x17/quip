@@ -81,8 +81,16 @@ fn a_retry_record_round_trips_with_tagged_statuses() {
 #[test]
 fn causes_and_statuses_from_a_newer_quip_decode_as_unknown() {
     assert_eq!(
-        serde_json::from_value::<TransientCause>(json!("overloaded")).unwrap(),
+        serde_json::from_value::<TransientCause>(json!("provider_melted")).unwrap(),
         TransientCause::Unknown
+    );
+    assert_eq!(
+        serde_json::to_value(TransientCause::Overloaded).unwrap(),
+        json!("overloaded")
+    );
+    assert_eq!(
+        serde_json::from_value::<TransientCause>(json!("overloaded")).unwrap(),
+        TransientCause::Overloaded
     );
     let retry: ModelRetry = serde_json::from_value(json!({
         "attempt": 1,
@@ -139,6 +147,7 @@ fn older_interrupted_nodes_load_and_failures_round_trip() {
             message: "Service Unavailable".into(),
             cause: Some(TransientCause::ServerError),
             retry_attempt: Some(1),
+            ..AttemptFailure::default()
         }),
     };
     let value = serde_json::to_value(&failed).unwrap();
@@ -202,4 +211,27 @@ fn diagnostics_are_bounded_on_a_character_boundary() {
     assert!(bounded.len() <= MAX_RETRY_ERROR_BYTES);
     assert_eq!(bounded.len(), MAX_RETRY_ERROR_BYTES - 1);
     assert!(long.starts_with(&bounded));
+}
+
+#[test]
+fn attempt_failures_carry_the_status_and_provider_code_only_when_known() {
+    let older: AttemptFailure =
+        serde_json::from_value(serde_json::json!({"message": "overloaded", "cause": "overloaded"}))
+            .unwrap();
+    assert_eq!(older.status, None);
+    assert_eq!(older.provider_code, None);
+    let plain = serde_json::to_value(&older).unwrap();
+    assert!(plain.get("status").is_none() && plain.get("provider_code").is_none());
+    let claude = AttemptFailure {
+        status: Some(529),
+        provider_code: Some("overloaded_error".into()),
+        ..older
+    };
+    let wire = serde_json::to_value(&claude).unwrap();
+    assert_eq!(wire["status"], 529);
+    assert_eq!(wire["provider_code"], "overloaded_error");
+    assert_eq!(
+        serde_json::from_value::<AttemptFailure>(wire).unwrap(),
+        claude
+    );
 }

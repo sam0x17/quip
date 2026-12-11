@@ -4,7 +4,9 @@
 //! A reference resolves in Pi's order: an exact id (case-insensitive), then a
 //! `provider/id` hint for a known provider, longest first, then a substring of
 //! an id or name, preferring aliases and then the greatest id. A trailing
-//! `:<level>` names a thinking level. Every configured model counts as usable,
+//! `:<level>` names a thinking level. An external model also matches its
+//! label exactly, alone or after its provider: `claude-opus-5-5` and
+//! `Claude/claude-opus-5-5` name `claude/claude-opus-5-5` (EP §6.1). Every configured model counts as usable,
 //! so the daemon's catalog never needs credentials to choose between
 //! providers.
 //!
@@ -126,7 +128,7 @@ pub fn resolve_cli_model<'m>(
         Status::Ambiguous(candidates) => {
             let mut names: Vec<String> = candidates
                 .iter()
-                .map(|model| format!("{}/{}", model.provider, model.id))
+                .map(|model| format!("{}/{}", model.provider, model.label()))
                 .collect();
             names.sort_by(|a, b| locale_compare(a, b));
             Err(format!(
@@ -273,15 +275,24 @@ fn js_trim_units(units: &[u16]) -> &[u16] {
     &units[start..end]
 }
 
-/// An exact id, or a `provider/rest` hint. The rest may also be a whole id
-/// on another provider, such as a gateway's `zai/glm-5`; with every provider
-/// usable, the named provider wins.
+/// Whether `lower`, in lower case, is the model's id or its label.
+fn names_exactly(model: &ChatModel, lower: &str) -> bool {
+    model.id.to_lowercase() == lower
+        || model
+            .display_id
+            .as_deref()
+            .is_some_and(|label| label.to_lowercase() == lower)
+}
+
+/// An exact id or label, or a `provider/rest` hint. The rest may also be a
+/// whole id on another provider, such as a gateway's `zai/glm-5`; with every
+/// provider usable, the named provider wins.
 fn select_reference<'m>(text: &str, pool: &[&'m ChatModel], fuzzy: bool) -> Option<Status<'m>> {
     let lower = text.to_lowercase();
     let raw: Vec<&'m ChatModel> = pool
         .iter()
         .copied()
-        .filter(|model| model.id.to_lowercase() == lower)
+        .filter(|model| names_exactly(model, &lower))
         .collect();
     let named = split_provider_prefix(text, pool).and_then(|(provider, model_text)| {
         let provider_models: Vec<&'m ChatModel> = pool
@@ -294,7 +305,7 @@ fn select_reference<'m>(text: &str, pool: &[&'m ChatModel], fuzzy: bool) -> Opti
         provider_models
             .iter()
             .copied()
-            .find(|model| model.id.to_lowercase() == lower_model_text)
+            .find(|model| names_exactly(model, &lower_model_text))
             .or_else(|| raw.iter().copied().find(|model| model.provider == provider))
             .or_else(|| {
                 fuzzy
@@ -436,6 +447,47 @@ mod tests {
             provider: provider.into(),
             ..ChatModel::default()
         }
+    }
+
+    #[test]
+    fn external_models_match_their_label_alone_or_after_their_provider() {
+        let claude = ChatModel {
+            display_id: Some("claude-opus-5-5".into()),
+            ..model("Claude", "claude/claude-opus-5-5")
+        };
+        let models = [model("oMLX", "qwen4"), claude];
+        for text in [
+            "claude/claude-opus-5-5",
+            "claude-opus-5-5",
+            "Claude/claude-opus-5-5",
+            "CLAUDE-OPUS-5-5",
+            "opus",
+        ] {
+            let found = resolve_cli_model(None, Some(text), &models)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.model.id, "claude/claude-opus-5-5", "{text}");
+        }
+        let found = resolve_cli_model(Some("claude"), Some("claude-opus-5-5:high"), &models)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.model.id, "claude/claude-opus-5-5");
+        assert_eq!(found.thinking, Some(PiThinkingLevel::High));
+        assert_eq!(
+            resolve_cli_model(Some("claude"), Some("qwen4"), &models).unwrap_err(),
+            "Model \"qwen4\" not found. Use --list-models to see available models."
+        );
+        // The same label on two providers names both by label.
+        let twin = ChatModel {
+            display_id: Some("claude-opus-5-5".into()),
+            ..model("Gateway", "gateway/claude-opus-5-5")
+        };
+        let models = [models[1].clone(), twin];
+        assert_eq!(
+            resolve_cli_model(None, Some("claude-opus-5-5"), &models).unwrap_err(),
+            "Model \"claude-opus-5-5\" is ambiguous across providers: Claude/claude-opus-5-5, \
+             Gateway/claude-opus-5-5. Use --provider or provider/model."
+        );
     }
 
     #[test]

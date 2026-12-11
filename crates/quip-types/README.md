@@ -14,9 +14,24 @@ allow callers to reject stale changes without conflating unrelated updates.
 Content blocks distinguish text, reasoning, tool calls, images, blob-backed text,
 resources, and loaded skills with source provenance. `TextBlobKind` keeps full
 assistant text separate from reasoning when clients retrieve saved output.
+A thinking block, or a reasoning blob, may carry a `ReasoningSeal`: the opaque
+signature or encrypted reasoning a hosted provider returned with it, with the
+provider family, endpoint key and model that produced it. Seals are never
+shown and are left out of HTML exports; Quip's own JSONL export copies them
+with the rest of the journal. They are omitted from stored JSON when absent,
+so older records and their digests are unchanged. An older Quip ignores
+the field. A seal this build cannot decode loads as `ReasoningSeal::unreadable`
+instead of failing its message; its block stays sealed, so no model receives
+it, and its text is still shown.
+An assistant text block, text blob or tool call may carry an `ItemTag`: the id
+and, for a message, the `phase` (`commentary`, `final_answer`) of the OpenAI
+Responses output item it came from, so a later request can send the item back
+as it came. Like a seal, a tag is omitted from stored JSON when absent, ignored
+by an older Quip, and loads as none when this build cannot decode it.
 Interrupted assistant output remains visible diagnostic history and cannot
 authorize tool execution. A failed model attempt carries an optional
-`AttemptFailure`, and a run's optional `ModelRetry` describes an automatic retry
+`AttemptFailure`, whose provider code the journal keeps only when
+`is_provider_code` accepts it, and a run's optional `ModelRetry` describes an automatic retry
 of its failed model request: the attempt, the policy ceiling, the
 `TransientCause`, the bounded diagnostic, and whether the retry is scheduled,
 requesting, failed, cancelled, or interrupted. Clients render a backoff's
@@ -71,6 +86,17 @@ thinking level per scoped model, in Pi's spelling, and is omitted when empty,
 so older binaries ignore it; one that rewrites the record drops it.
 `ChatModelChange::ScopedThinking` replaces it inside a `Batch` or alone.
 Protocol 4 added the request and the change.
+
+`ProviderStatus::auth` names how a provider authenticates for `/login`'s
+tags (`API key`, `account` or `subscription`), from a ready provider's slot
+sources or an unusable one's reason code, and `off_in_settings` tells a
+provider that is off apart from one `auto` hides. `ClientAction::CheckProvider`
+asks the daemon to resolve one provider again for a chat and run its explicit
+checks; the reply is a `ProviderCheckReport` of provenance fields and check
+lines, all labels. Protocol 9 added the action, along with
+`ChatModelChange::Effort`, the effort choice of a Claude or Codex model, so a
+daemon from before them answers both with a version mismatch, as it answers
+every request from a protocol 9 client.
 
 `fuzzy` is a port of Pi 1.8's fuzzy matcher (`fuzzy_match` and
 `fuzzy_filter`). It scores lowercase UTF-16 code units in `f64` with Pi's

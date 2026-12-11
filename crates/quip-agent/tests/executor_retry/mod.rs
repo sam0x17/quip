@@ -161,7 +161,7 @@ async fn run(fixture: &Fixture, cancellation: Cancellation) -> TurnOutcome {
 /// Routes through `permit`, counting live engine assignments. Each call takes
 /// the next scripted revocation signal; `None` means no engine is available.
 struct ScriptedRouter {
-    provider: OpenAiProvider,
+    provider: ModelProvider,
     permit: Arc<Semaphore>,
     gate: Option<Arc<InferenceProbe>>,
     script: Mutex<VecDeque<Option<Cancellation>>>,
@@ -196,20 +196,24 @@ impl InferenceRouter for ScriptedRouter {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let next = self.script.lock().unwrap().pop_front();
             let revoked = match next {
-                Some(None) => return Ok(None),
+                Some(None) => return Ok(None.into()),
                 Some(Some(revoked)) => revoked,
                 None => Cancellation::new(),
             };
             self.assignments.fetch_add(1, Ordering::SeqCst);
             Ok(Some(InferenceRoute {
+                estimator: None,
                 provider: self.provider.clone(),
                 permit: self.permit.clone(),
                 gate: self.gate.clone().map(|gate| gate as Arc<dyn InferenceGate>),
                 reasoning: None,
                 context_tokens: None,
+                policy: None,
+                larger_policies: Vec::new(),
                 revoked,
                 assignment: Box::new(Assignment(self.assignments.clone())),
-            }))
+            })
+            .into())
         })
     }
 }
@@ -937,6 +941,7 @@ async fn a_transient_summary_failure_at_the_threshold_compacts_once_after_the_re
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
+        estimator: None,
     }));
     assert_eq!(
         run(&fixture, Cancellation::new()).await,

@@ -455,7 +455,7 @@ async fn update_mail_never_detaches() {
     let outcome = tool_now(&mut client, &build).await.outcome.unwrap();
     assert_eq!(outcome.structured_content["exit_code"], 0, "{outcome:?}");
     assert!(outcome.structured_content.get("status").is_none());
-    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+    let [ContentBlock::Text { text, .. }] = &outcome.content[..] else {
         panic!("expected one text block: {outcome:?}");
     };
     assert!(text.contains("built"), "{text}");

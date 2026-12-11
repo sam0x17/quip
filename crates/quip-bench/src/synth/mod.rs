@@ -104,7 +104,9 @@ pub fn image_tokens() -> u64 {
 
 fn block_tokens(block: &ContentBlock) -> u64 {
     match block {
-        ContentBlock::Text { text } | ContentBlock::Thinking { text } => nominal_tokens(text),
+        ContentBlock::Text { text, .. } | ContentBlock::Thinking { text, .. } => {
+            nominal_tokens(text)
+        }
         ContentBlock::TextBlob { source, .. }
         | ContentBlock::Resource { source, .. }
         | ContentBlock::Skill { source, .. } => source.byte_length.div_ceil(4),

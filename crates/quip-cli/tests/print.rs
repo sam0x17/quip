@@ -286,12 +286,11 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
             call_id: "call".into(),
             name: "ls".into(),
             arguments: serde_json::json!({}),
+            item: None,
         });
         let mut answer = Message::text(Role::Assistant, "");
         answer.content = vec![
-            ContentBlock::Thinking {
-                text: "private reasoning".into(),
-            },
+            ContentBlock::thinking("private reasoning"),
             ContentBlock::TextBlob {
                 source: BlobRef {
                     sha256: "b".repeat(64),
@@ -300,11 +299,15 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
                 },
                 preview: "thoughts".into(),
                 kind: TextBlobKind::Thinking,
+                seal: None,
+                item: None,
             },
             ContentBlock::TextBlob {
                 source: source.clone(),
                 preview: "truncated preview".into(),
                 kind: TextBlobKind::Text,
+                seal: None,
+                item: None,
             },
         ];
         reply(
@@ -429,6 +432,75 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
     assert!(output.stderr.is_empty());
 }
 
+/// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
+/// a typed `provider_unavailable` error before `run_end` (EP §6.11).
+#[test]
+fn an_unusable_provider_is_a_typed_error_with_exit_3() {
+    const REASON: &str = "provider_unavailable: claude.no_usable_credential. Quip found no \
+        Claude credential it can use in this chat's environment or your Claude settings.";
+    for json in [false, true] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(json);
+        let server = std::thread::spawn(move || {
+            let (mut stream, run, _) = fixture.handshake();
+            let request = read(&mut stream);
+            assert_events(&request);
+            let JournalEvent {
+                event: Event::RunChanged(mut blocked),
+                ..
+            } = ended(&run, 12, RunState::Blocked)
+            else {
+                unreachable!()
+            };
+            blocked.reason = Some(REASON.into());
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Events(vec![JournalEvent {
+                    version: JOURNAL_VERSION,
+                    sequence: 12,
+                    recorded_at: 0,
+                    session_id: run.session_id,
+                    event: Event::RunChanged(blocked),
+                }]),
+            );
+        });
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if json {
+            let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let types: Vec<&str> = records
+                .iter()
+                .map(|record| record["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(types, ["session_start", "event", "error", "run_end"]);
+            let error = &records[2];
+            assert_eq!(error["error"], "provider_unavailable");
+            assert_eq!(error["code"], "claude.no_usable_credential");
+            assert!(
+                error["guidance"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Quip found no Claude credential")
+            );
+            assert_eq!(error["run_id"], records[3]["run_id"]);
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        assert_eq!(
+            stderr,
+            "quip: provider unavailable (claude.no_usable_credential): Quip found no Claude \
+             credential it can use in this chat's environment or your Claude settings.\n"
+        );
+    }
+}
+
 #[test]
 fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
     for (state, code) in [
@@ -453,9 +525,7 @@ fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
                         NodePayload::InterruptedAssistant {
                             run_id: run.id,
                             content: vec![
-                                ContentBlock::Thinking {
-                                    text: "hidden".into(),
-                                },
+                                ContentBlock::thinking("hidden"),
                                 ContentBlock::text("partial text"),
                             ],
                             model: None,
@@ -853,6 +923,8 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
             source,
             preview: expected[..end].to_owned(),
             kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
         }];
         let (mut stream, run, request) = fixture.turn(stream, message);
         let ClientAction::StartTurn(command) = &request.action else {
@@ -1188,6 +1260,16 @@ mod pty;
 
 #[path = "print/list_models.rs"]
 mod list_models;
+
+#[path = "print/providers.rs"]
+mod providers;
+
+#[path = "print/codex.rs"]
+mod codex;
+
+#[path = "../../quip-models/tests/support/fake_providers.rs"]
+#[allow(dead_code)]
+mod fake_providers;
 
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {

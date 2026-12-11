@@ -407,7 +407,7 @@ pub(crate) fn edit(
     });
     let mut result = capture.finish(json!({"changes":changes,"bytes_written":revised.len(),"first_changed_line":first_changed_line,"display":facts}), false)?;
     let patch = match &result.content[0] {
-        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Text { text, .. } => text.clone(),
         _ => unreachable!("capture always begins with text"),
     };
     result.structured_content["patch"] = patch.into();

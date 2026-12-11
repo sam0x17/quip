@@ -3,7 +3,8 @@
 //! A daemon fixes the settings it reads only at startup. It reads the custom
 //! prompt and skill settings again whenever a run is prepared, through
 //! [`LiveSettings::current`], including a child run, which can therefore see
-//! a newer save than its parent. A Claude Code or Codex import reads the
+//! a newer save than its parent, and `[providers]` at every model request
+//! and model listing of a chat. A Claude Code or Codex import reads the
 //! custom prompt again when it is inspected and when it is committed, since
 //! the prompt counts against the new chat's room. A read costs what
 //! [`SettingsStore::load_cached`] costs: a few metadata calls while the file
@@ -53,6 +54,7 @@ pub struct HotSettings {
     pub stamp: Option<SettingsStamp>,
     pub custom_system_prompt: String,
     pub skills: SkillPreferences,
+    pub providers: super::ProvidersSettings,
 }
 
 pub struct LiveSettings {
@@ -85,6 +87,7 @@ impl LiveSettings {
             stamp: structural.clone(),
             custom_system_prompt: effective.system_prompt,
             skills: effective.skills,
+            providers: effective.providers,
         };
         Self {
             store,
@@ -150,12 +153,14 @@ impl LiveState {
             }
             let settings = &snapshot.settings;
             let changed = settings.system_prompt != self.current.custom_system_prompt
-                || settings.skills != self.current.skills;
+                || settings.skills != self.current.skills
+                || settings.providers != self.current.providers;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
                 custom_system_prompt: settings.system_prompt.clone(),
                 skills: settings.skills.clone(),
+                providers: settings.providers.clone(),
             });
             self.seen = Some(snapshot.stamp.clone());
         }

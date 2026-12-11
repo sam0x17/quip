@@ -51,7 +51,19 @@
 //!   `n_output_tokens_x/y` divide each edge by 16 and then 2, and
 //!   `tools/mtmd/mtmd.cpp` wraps the embeddings in `<|vision_start|>` and
 //!   `<|vision_end|>`.
+//!
+//! Claude charges `ceil(w / 28) * ceil(h / 28)` tokens for an image after it
+//! fits the image to its tier's longest edge and token limit, with no
+//! delimiters (the claude-api skill's `vision-coordinates.md`, which gives
+//! the `resized_size` fit that [`resized_size`] ports).
+//!
+//! An OpenAI Responses model charges one token per 32 x 32 patch of the
+//! image it sees. Codex 0.175 fits a high-detail image within 2048 px and
+//! 2,500 patches (`utils/image/src/lib.rs`, `PromptImageMode::HIGH_DETAIL`),
+//! the fit [`openai_size`] ports; Quip sends `detail: "auto"`, which the
+//! estimate takes as high, without a per-model multiplier (an assumption).
 
+use quip_types::ImageTier;
 // The header parser is shared with clients, which cannot depend on this crate.
 pub use quip_types::image::{ImageDimensions, read_image_dimensions};
 
@@ -71,6 +83,20 @@ const LLAMA_CPP_MAX_PIXELS: i64 = 46 * 46 * 1_024;
 /// Pillow's JPEG draft decoding can shift a downscaled edge by about one
 /// pixel. The oMLX estimate takes the largest count within this distance.
 const THUMBNAIL_SLACK: i64 = 2;
+/// Claude's patch edge: an image costs one token per started 28 x 28 tile.
+pub const ANTHROPIC_PATCH: u32 = 28;
+/// Claude's high-resolution tier (Claude 4.7 and later).
+pub const ANTHROPIC_HIGH_RES_EDGE: u32 = 2_576;
+pub const ANTHROPIC_HIGH_RES_TOKENS: u64 = 4_784;
+/// Claude's standard tier.
+pub const ANTHROPIC_STANDARD_EDGE: u32 = 1_568;
+pub const ANTHROPIC_STANDARD_TOKENS: u64 = 1_568;
+/// An OpenAI patch edge: one token per started 32 x 32 patch.
+pub const OPENAI_PATCH: u32 = 32;
+/// The longest edge of a high-detail OpenAI image.
+pub const OPENAI_MAX_EDGE: u32 = 2_048;
+/// The most patches of a high-detail OpenAI image.
+pub const OPENAI_MAX_PATCHES: u64 = 2_500;
 
 /// The image preprocessing used by a configured backend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,17 +111,57 @@ pub enum ImageTokenProfile {
     /// largest of the oMLX, model processor and llama.cpp counts.
     #[default]
     Qwen4Conservative,
+    /// Claude 4.7 and later, and any Claude model Quip does not know: fit
+    /// 2576 px and 4,784 tokens.
+    AnthropicHighRes,
+    /// Older Claude models: fit 1568 px and 1,568 tokens.
+    AnthropicStandard,
+    /// An OpenAI Responses model: fit 2048 px and 2,500 patches of 32 x 32,
+    /// one token each.
+    OpenAiResponses,
 }
 
 impl ImageTokenProfile {
-    /// Prompt tokens for one image, including its two delimiters. Unknown
-    /// dimensions use the profile's per-image maximum.
+    /// The profile that charges images for an external tier.
+    pub fn for_image_tier(tier: ImageTier) -> Option<Self> {
+        match tier {
+            ImageTier::AnthropicHighRes => Some(Self::AnthropicHighRes),
+            ImageTier::AnthropicStandard => Some(Self::AnthropicStandard),
+            ImageTier::OpenAi => Some(Self::OpenAiResponses),
+        }
+    }
+
+    /// Prompt tokens for one image. A Qwen4 count includes its two
+    /// delimiters; Claude's has none. Unknown dimensions use the profile's
+    /// per-image maximum.
     pub fn image_tokens(self, dimensions: Option<ImageDimensions>) -> u64 {
+        if self == Self::OpenAiResponses {
+            return dimensions.map_or(OPENAI_MAX_PATCHES, |dimensions| {
+                let (width, height) = openai_size(dimensions.width, dimensions.height);
+                openai_patches(width, height).min(OPENAI_MAX_PATCHES)
+            });
+        }
+        if let Some((edge, limit)) = self.anthropic_limits() {
+            return dimensions.map_or(limit, |dimensions| {
+                let (width, height) =
+                    resized_size(dimensions.width, dimensions.height, edge, limit);
+                anthropic_tiles(width, height)
+            });
+        }
         let patches = match dimensions {
             Some(dimensions) => self.merged_patches(dimensions),
             None => self.max_merged_patches(),
         };
         patches.saturating_add(VISION_DELIMITER_TOKENS)
+    }
+
+    /// The longest edge and token limit of a Claude tier.
+    fn anthropic_limits(self) -> Option<(u32, u64)> {
+        match self {
+            Self::AnthropicHighRes => Some((ANTHROPIC_HIGH_RES_EDGE, ANTHROPIC_HIGH_RES_TOKENS)),
+            Self::AnthropicStandard => Some((ANTHROPIC_STANDARD_EDGE, ANTHROPIC_STANDARD_TOKENS)),
+            _ => None,
+        }
     }
 
     /// The count for an image whose dimensions cannot be read: the most the
@@ -114,6 +180,9 @@ impl ImageTokenProfile {
             Self::Qwen4Conservative => omlx_patches(width, height)
                 .max(processor_patches(width, height))
                 .max(llama_cpp_patches(width, height)),
+            Self::AnthropicHighRes | Self::AnthropicStandard | Self::OpenAiResponses => {
+                self.image_tokens(Some(dimensions))
+            }
         }
     }
 
@@ -124,8 +193,94 @@ impl ImageTokenProfile {
             Self::Qwen4Omlx => (OMLX_MAX_IMAGE_SIDE / QWEN4_FACTOR).pow(2),
             Self::Qwen4LlamaCpp => LLAMA_CPP_MAX_PIXELS as u64 / area,
             Self::Qwen4Conservative => QWEN4_MAX_PIXELS / area,
+            Self::AnthropicHighRes => ANTHROPIC_HIGH_RES_TOKENS,
+            Self::AnthropicStandard => ANTHROPIC_STANDARD_TOKENS,
+            Self::OpenAiResponses => OPENAI_MAX_PATCHES,
         }
     }
+}
+
+/// The wire tier for a tier of the Claude fallback table.
+pub fn claude_image_tier(tier: quip_external_config::claude::models::ImageTier) -> ImageTier {
+    use quip_external_config::claude::models::ImageTier as Claude;
+    match tier {
+        Claude::HighRes => ImageTier::AnthropicHighRes,
+        Claude::Standard => ImageTier::AnthropicStandard,
+    }
+}
+
+/// An OpenAI model's patches for an image of this size: one per started
+/// 32 x 32 patch.
+fn openai_patches(width: u32, height: u32) -> u64 {
+    u64::from(width.div_ceil(OPENAI_PATCH)) * u64::from(height.div_ceil(OPENAI_PATCH))
+}
+
+/// The size a high-detail OpenAI image is sent at: scaled to fit 2048 px,
+/// then by area to fit 2,500 patches with the patch grid rounded down. A
+/// port of Codex 0.175's `prompt_image_output_dimensions_for_limits`.
+pub fn openai_size(width: u32, height: u32) -> (u32, u32) {
+    let fits = |w: u32, h: u32| {
+        w <= OPENAI_MAX_EDGE && h <= OPENAI_MAX_EDGE && openai_patches(w, h) <= OPENAI_MAX_PATCHES
+    };
+    let (width, height) = (width.max(1), height.max(1));
+    if fits(width, height) {
+        return (width, height);
+    }
+    let edge_scale = (f64::from(OPENAI_MAX_EDGE) / f64::from(width.max(height))).min(1.0);
+    let width = ((f64::from(width) * edge_scale).round() as u32).max(1);
+    let height = ((f64::from(height) * edge_scale).round() as u32).max(1);
+    if fits(width, height) {
+        return (width, height);
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let patch = f64::from(OPENAI_PATCH);
+    let mut scale = (patch * patch * OPENAI_MAX_PATCHES as f64 / w / h).sqrt();
+    let wide = w * scale / patch;
+    let high = h * scale / patch;
+    scale *= (wide.floor() / wide).min(high.floor() / high);
+    (
+        ((w * scale).floor() as u32).max(1),
+        ((h * scale).floor() as u32).max(1),
+    )
+}
+
+/// Claude's tokens for an image of this size: one per started 28 x 28 tile.
+fn anthropic_tiles(width: u32, height: u32) -> u64 {
+    u64::from(width.div_ceil(ANTHROPIC_PATCH)) * u64::from(height.div_ceil(ANTHROPIC_PATCH))
+}
+
+/// The size Claude resizes an image to before padding: the largest
+/// aspect-preserving size whose 28-pixel-padded edges fit `max_edge` and whose
+/// tiles fit `max_tokens`. A port of the claude-api skill's `resized_size`,
+/// keeping Python's `round`, which sends exact halves to the even neighbour as
+/// the API does.
+pub fn resized_size(width: u32, height: u32, max_edge: u32, max_tokens: u64) -> (u32, u32) {
+    let fits = |w: u32, h: u32| {
+        u64::from(w.div_ceil(ANTHROPIC_PATCH)) * u64::from(ANTHROPIC_PATCH) <= u64::from(max_edge)
+            && u64::from(h.div_ceil(ANTHROPIC_PATCH)) * u64::from(ANTHROPIC_PATCH)
+                <= u64::from(max_edge)
+            && anthropic_tiles(w, h) <= max_tokens
+    };
+    if fits(width, height) || width == 0 || height == 0 {
+        return (width, height);
+    }
+    if height > width {
+        let (h, w) = resized_size(height, width, max_edge, max_tokens);
+        return (w, h);
+    }
+    let aspect = f64::from(width) / f64::from(height);
+    let other = |w: u32| ((f64::from(w) / aspect).round_ties_even() as u32).max(1);
+    // `low` always fits; `high` never does.
+    let (mut low, mut high) = (1, width);
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if fits(middle, other(middle)) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    (low, other(low))
 }
 
 /// mlx-vlm `_smart_resize_image` (transformers `smart_resize`), returning

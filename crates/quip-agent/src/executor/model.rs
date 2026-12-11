@@ -4,7 +4,7 @@ use quip_models::ModelEvent;
 impl Executor {
     pub(super) async fn generate(
         &self,
-        provider: &OpenAiProvider,
+        provider: &ModelProvider,
         request: CompletionRequest,
         cancellation: &Cancellation,
         revoked: Option<&Cancellation>,
@@ -66,7 +66,12 @@ impl Executor {
     /// tokens, the plan uses its count instead of the estimate in `costs`.
     pub(super) async fn compact(
         &self,
-        (lease, provider, fixed): (RunLease, &OpenAiProvider, &FixedPrompt),
+        (lease, provider, estimator, fixed): (
+            RunLease,
+            &ModelProvider,
+            &dyn ContextEstimator,
+            &FixedPrompt,
+        ),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         costs: &ContextCosts,
@@ -106,6 +111,7 @@ impl Executor {
             loaded.branch.context_revision,
             policy,
             costs,
+            estimator,
             reason,
         )
         .map_err(|error| match error {
@@ -198,15 +204,17 @@ impl ImageSizes {
 }
 
 /// Prompt costs outside the serialized conversation text. The system prompt
-/// and tool schemas are fixed. Each image in a user message, tool result, or
-/// delivered queued input is charged to its message as its Qwen4 vision
-/// expansion for the provider's preprocessing, using the size in the stored
-/// header, so compaction frees it with the message. An unreadable header is
-/// charged that backend's largest image, never the blob's byte length.
+/// and tool schemas are fixed, sized by the route's estimator. Each image in
+/// a user message, tool result, or delivered queued input is charged to its
+/// message as its Qwen4 vision expansion for the provider's preprocessing,
+/// using the size in the stored header, so compaction frees it with the
+/// message. An unreadable header is charged that backend's largest image,
+/// never the blob's byte length.
 pub fn context_costs(
     projection: &NativeProjection,
     blobs: &BlobStore,
     images: ImageTokenProfile,
+    estimator: &dyn ContextEstimator,
     sizes: &mut ImageSizes,
 ) -> ContextCosts {
     let message_images = projection
@@ -226,7 +234,7 @@ pub fn context_costs(
         })
         .collect();
     ContextCosts {
-        fixed: FixedContextCosts::from_system(&projection.system, 0, 0),
+        fixed: estimator.fixed_costs(&projection.system),
         message_images,
     }
 }
@@ -240,12 +248,16 @@ pub(super) enum Compacted {
     Transient(ModelFailure),
 }
 
-/// The text, reasoning or argument bytes of a model event.
+/// The text, reasoning or argument bytes of a model event. A block boundary
+/// and a thinking block's opaque seal carry none.
 fn event_bytes(event: &ModelEvent) -> usize {
     match event {
         ModelEvent::Text(text) | ModelEvent::Thinking(text) => text.len(),
         ModelEvent::ToolCallFragment { arguments, .. } => arguments.len(),
-        ModelEvent::Usage(_) | ModelEvent::Finish(_) => 0,
+        ModelEvent::Usage(_)
+        | ModelEvent::Finish(_)
+        | ModelEvent::Boundary(_)
+        | ModelEvent::Seal(_) => 0,
     }
 }
 

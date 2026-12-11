@@ -56,6 +56,7 @@ fn edit_nodes(app: &App, count: usize) -> (Vec<ConversationNode>, Vec<ToolSummar
                 call_id: call_id.clone(),
                 name: "edit".into(),
                 arguments: serde_json::json!({"path": format!("file_{index:02}.txt")}),
+                item: None,
             }],
             ..Message::text(Role::Assistant, "")
         }));

@@ -570,14 +570,14 @@ impl Segment {
     ) -> NodeId {
         let at = self.clock.tick();
         let id = NodeId(self.clock.uuid());
-        turn.events.push(Event::Node(NodeSpec {
+        turn.events.push(Event::Node(Box::new(NodeSpec {
             session_id: self.session,
             branch_id: branch,
             id,
             parent: Some(parent),
             payload,
             at,
-        }));
+        })));
         id
     }
 
@@ -587,14 +587,14 @@ impl Segment {
         let id = NodeId(self.clock.uuid());
         turn.tokens += node_tokens(&payload);
         turn.context += context_tokens(&payload);
-        turn.events.push(Event::Node(NodeSpec {
+        turn.events.push(Event::Node(Box::new(NodeSpec {
             session_id: self.session,
             branch_id: self.branch,
             id,
             parent: turn.last.or(self.head),
             payload,
             at,
-        }));
+        })));
         turn.nodes += 1;
         turn.first.get_or_insert(id);
         turn.last = Some(id);
@@ -779,6 +779,8 @@ impl Segment {
             source,
             preview,
             kind,
+            seal: None,
+            item: None,
         }
     }
 
@@ -794,6 +796,7 @@ impl Segment {
             let size = self.rng.range(mix.reasoning.low, mix.reasoning.high);
             ContentBlock::Thinking {
                 text: corpus::prose(&mut self.rng, size as usize),
+                seal: None,
             }
         }
     }
@@ -861,6 +864,7 @@ impl Segment {
                 call_id: call_id.clone(),
                 name: name.into(),
                 arguments,
+                item: None,
             });
             planned.push((call_id, name));
         }
@@ -969,6 +973,7 @@ impl Segment {
         let content = vec![
             ContentBlock::Thinking {
                 text: corpus::prose(&mut self.rng, reasoning),
+                seal: None,
             },
             ContentBlock::text(corpus::prose(&mut self.rng, partial)),
         ];

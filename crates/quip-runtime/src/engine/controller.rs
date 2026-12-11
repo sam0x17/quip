@@ -155,11 +155,14 @@ impl EngineRoutes {
             route.provider
         };
         Some(InferenceRoute {
-            provider,
+            estimator: None,
+            provider: provider.into(),
             permit: route.permit,
             gate: Some(route.gate),
             reasoning: None,
             context_tokens: None,
+            policy: None,
+            larger_policies: Vec::new(),
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),
         })

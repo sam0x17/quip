@@ -6,6 +6,7 @@
 //! Pi compatibility source attribution is retained in `PI-NOTICE.md`.
 
 pub mod counters;
+mod estimate;
 mod groups;
 mod mail;
 mod native;
@@ -14,6 +15,7 @@ pub mod pi;
 pub(crate) mod stored;
 mod system;
 
+pub use estimate::{ContextEstimator, ExternalChatState, ExternalEstimator, LocalEstimator};
 pub use groups::MessageGroup;
 pub use mail::whole_mail;
 pub use native::{

@@ -161,6 +161,13 @@ impl App {
             self.import_prompt_key(key, actions);
             return false;
         }
+        if self.login.dialog.is_some() && !picker {
+            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+                return true;
+            }
+            self.login_key(key, actions);
+            return false;
+        }
         // The reference agent's manager and selector replace the editor and
         // take every key while they are on screen, also over a branch summary's
         // progress; Ctrl+C goes back or closes them, as Escape does.

@@ -7,7 +7,7 @@ use crate::{
 };
 use quip_agent::{
     bridge::{RequestOptions, prepare_request},
-    context::project_native,
+    context::{LocalEstimator, project_native},
     executor::{ImageSizes, Journal, context_costs, load_context},
 };
 use quip_models::{ProviderProfile, vision::ImageTokenProfile};
@@ -115,6 +115,8 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
     let projection = Rc::new(projection);
     let blobs = Rc::new(blobs);
     let (costs_projection, costs_blobs) = (projection.clone(), blobs.clone());
+    // A local chat's estimator, as the executor sizes a local route.
+    let estimator = LocalEstimator::new(options.replay_thinking);
     cases.push(Case::new(
         "context_costs/images_12",
         Some(Throughput::Elements(images)),
@@ -124,6 +126,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                     &costs_projection,
                     &costs_blobs,
                     ImageTokenProfile::Qwen4Conservative,
+                    &estimator,
                     &mut ImageSizes::default(),
                 ));
             })

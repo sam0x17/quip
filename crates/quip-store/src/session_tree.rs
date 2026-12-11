@@ -628,7 +628,7 @@ pub(crate) fn preview(
                         .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
                         && !message.content.iter().any(|block| {
                             matches!(block,
-                                ContentBlock::Text { text } if !text.trim().is_empty()
+                                ContentBlock::Text { text, .. } if !text.trim().is_empty()
                             ) || matches!(
                                 block,
                                 ContentBlock::TextBlob {
@@ -731,7 +731,7 @@ fn content_preview(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text }
+            ContentBlock::Text { text, .. }
             | ContentBlock::TextBlob {
                 preview: text,
                 kind: TextBlobKind::Text,

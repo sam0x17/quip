@@ -32,6 +32,10 @@ mod chat_models;
 mod chat_setup;
 #[path = "turn_execution/child_permissions.rs"]
 mod child_permissions;
+#[path = "turn_execution/claude.rs"]
+mod claude;
+#[path = "turn_execution/codex.rs"]
+mod codex;
 #[path = "turn_execution/environment.rs"]
 mod environment;
 #[path = "turn_execution/extensions.rs"]
@@ -50,6 +54,8 @@ mod permission_goals;
 mod permission_notes;
 #[path = "turn_execution/permissions_live.rs"]
 mod permissions_live;
+#[path = "turn_execution/provider_checks.rs"]
+mod provider_checks;
 #[path = "turn_execution/quip_paths.rs"]
 mod quip_paths;
 #[path = "turn_execution/refusals.rs"]
@@ -657,7 +663,7 @@ async fn detached_turn_executes_once_and_survives_daemon_restart() {
     assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool)).count(), 2);
     assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message)
         if message.role == Role::Assistant && message.content.iter().any(|block|
-            matches!(block, ContentBlock::Text { text } if text == "The saved file contains written once.")))).count(), 1);
+            matches!(block, ContentBlock::Text { text, .. } if text == "The saved file contains written once.")))).count(), 1);
 
     // Environment/path checks must not invalidate an already durable receipt.
     fs::rename(&fixture.cwd, fixture.cwd.with_file_name("moved project")).unwrap();
@@ -904,7 +910,7 @@ async fn truncated_response_preserves_partial_text_and_never_dispatches_tool() {
         })
         .collect();
     assert_eq!(interrupted.len(), 1);
-    assert!(interrupted[0].0.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Visible interrupted progress.")));
+    assert!(interrupted[0].0.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text == "Visible interrupted progress.")));
     assert!(
         !interrupted[0]
             .0

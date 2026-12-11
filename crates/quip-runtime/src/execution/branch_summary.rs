@@ -1,8 +1,9 @@
 use super::*;
 use quip_agent::{
-    bridge::OpenAiSummarizer,
-    compaction::{self, CompactionReason, FixedContextCosts},
-    executor::{ImageSizes, InferenceRouter, LoadedContext, context_costs, load_context},
+    bridge::ProviderSummarizer,
+    compaction::{self, CompactionReason},
+    context::{ContextEstimator, LocalEstimator},
+    executor::{ImageSizes, InferenceRouter, LoadedContext, Routing, context_costs, load_context},
 };
 use quip_store::Store;
 use std::collections::VecDeque;
@@ -342,7 +343,12 @@ impl Supervisor {
         let options = self.config.request_options.clone();
         let mut policy = self.config.policy;
         policy.replay_thinking = options.replay_thinking;
-        let inference = self.chat_inference(&journal);
+        // A Claude chat summarizes on its Claude model, with that route's
+        // policy and estimator.
+        let external = self
+            .external_chat(&journal, session, ephemeral.as_ref())
+            .await;
+        let inference = self.chat_inference(&journal).with_external(external);
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
@@ -362,26 +368,49 @@ impl Supervisor {
                 _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
                 result = load_source(&journal, &candidate, &options, policy) => result?,
             };
-            let source = match source {
-                SummarySource::Unchanged(result) => return Ok(result),
-                SummarySource::Compaction(loaded, notes) => {
-                    // The shortfall compares only the system prompt and tool
-                    // schemas; images belong to messages that compaction frees.
-                    let fixed = FixedContextCosts::from_system(&loaded.projection.system, 0, 0);
-                    if let Some(reason) = policy.ceiling_shortfall(maximum, fixed) {
-                        return Err(protocol(ErrorCode::InvalidRequest, reason));
-                    }
-                    SummarySource::Compaction(loaded, notes)
-                }
-                source => source,
-            };
+            if let SummarySource::Unchanged(result) = source {
+                return Ok(result);
+            }
             let route = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(summary_cancelled()),
-                route = inference.route(session, None, private) => route.map_err(store_error)?.ok_or_else(engine_disabled)?,
+                route = inference.route(session, None, private) => match route.map_err(store_error)? {
+                    Routing::Ready(route) => *route,
+                    Routing::Blocked(reason) => return Err(protocol(ErrorCode::Busy, reason)),
+                },
             };
-            let (provider, permit, gate, revoked, _assignment) =
-                (route.provider, route.permit, route.gate, route.revoked, route.assignment);
+            // An external model's route carries its own policy (EP §5.7).
+            let policy = route.policy.map_or(policy, |mut routed| {
+                routed.replay_thinking = policy.replay_thinking;
+                routed
+            });
+            if let SummarySource::Compaction(loaded, _) = &source {
+                // The shortfall compares only the system prompt and tool
+                // schemas; images belong to messages that compaction frees.
+                // As for a turn, a route with its own policy is checked with
+                // its estimator against its model's context choices, and a
+                // local chat against the executor's window.
+                let fixed = route
+                    .estimator
+                    .as_deref()
+                    .unwrap_or(LocalEstimator::for_policy(policy))
+                    .fixed_costs(&loaded.projection.system);
+                let shortfall = match route.policy {
+                    Some(_) => policy.choice_shortfall(&route.larger_policies, fixed),
+                    None => policy.ceiling_shortfall(maximum, fixed),
+                };
+                if let Some(reason) = shortfall {
+                    return Err(protocol(ErrorCode::InvalidRequest, reason));
+                }
+            }
+            let (provider, estimator, permit, gate, revoked, _assignment) = (
+                route.provider,
+                route.estimator,
+                route.permit,
+                route.gate,
+                route.revoked,
+                route.assignment,
+            );
             let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
                 if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
             })?;
@@ -400,11 +429,14 @@ impl Supervisor {
                 }
             }
             let summarization_cancel = compaction::Cancellation::default();
-            let mut summarizer = OpenAiSummarizer(&provider);
+            let mut summarizer = ProviderSummarizer(&provider);
+            let estimator = estimator
+                .as_deref()
+                .unwrap_or(LocalEstimator::for_policy(policy));
             let summary = summarize_source(
                 source,
                 &blobs,
-                policy,
+                (policy, estimator),
                 candidate.instructions().0,
                 &mut summarizer,
                 &summarization_cancel,
@@ -500,12 +532,10 @@ async fn load_source(
                     "branch changed before compaction",
                 ));
             }
+            // Checked before routing, so with the local estimate, which is
+            // higher than the external counters; planning uses the route's.
             if loaded.projection.issues.is_empty()
-                && compaction::estimate_messages_for_context(
-                    &loaded.projection.messages,
-                    policy.replay_thinking,
-                )
-                .tokens
+                && LocalEstimator::for_policy(policy).messages_tokens(&loaded.projection.messages)
                     <= policy.keep_recent_tokens
             {
                 SummarySource::Unchanged(PreparedSummary::Compaction(None))
@@ -525,9 +555,9 @@ async fn load_source(
 async fn summarize_source(
     source: SummarySource,
     blobs: &BlobStore,
-    policy: CompactionPolicy,
+    (policy, estimator): (CompactionPolicy, &dyn ContextEstimator),
     instructions: Option<&str>,
-    provider: &mut OpenAiSummarizer<'_>,
+    provider: &mut ProviderSummarizer<'_>,
     cancellation: &compaction::Cancellation,
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
@@ -552,7 +582,8 @@ async fn summarize_source(
             let mut costs = context_costs(
                 &loaded.projection,
                 blobs,
-                provider.0.profile().image_tokens,
+                provider.0.image_tokens(),
+                estimator,
                 &mut ImageSizes::default(),
             );
             costs.fixed.other = costs
@@ -564,6 +595,7 @@ async fn summarize_source(
                 loaded.branch.context_revision,
                 policy,
                 costs,
+                estimator,
                 CompactionReason::Manual,
             )?
             else {

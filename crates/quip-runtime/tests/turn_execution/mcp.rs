@@ -113,10 +113,9 @@ fn model_saw(request: &Value, text: &str) -> bool {
 
 fn outcome_contains(tool: &ToolInvocation, text: &str) -> bool {
     tool.outcome.as_ref().is_some_and(|result| {
-        result
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::Text { text: body } if body.contains(text)))
+        result.content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text: body, .. } if body.contains(text)),
+        )
     })
 }
 

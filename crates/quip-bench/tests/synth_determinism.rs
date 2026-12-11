@@ -506,7 +506,7 @@ fn long_histories_carry_every_kind_of_node() {
         })
         .flatten()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -610,14 +610,15 @@ fn scripts_stream_each_assistant_message_back() {
         let mut calls = Vec::new();
         for block in &message.content {
             match block {
-                ContentBlock::Thinking { text } => reasoning.push_str(text),
+                ContentBlock::Thinking { text, .. } => reasoning.push_str(text),
                 ContentBlock::TextBlob { source, .. } => reasoning
                     .push_str(std::str::from_utf8(memory.blob_bytes(source).unwrap()).unwrap()),
-                ContentBlock::Text { text: part } => text.push_str(part),
+                ContentBlock::Text { text: part, .. } => text.push_str(part),
                 ContentBlock::ToolCall {
                     call_id,
                     name,
                     arguments,
+                    ..
                 } => calls.push((call_id.clone(), name.clone(), arguments.to_string())),
                 _ => {}
             }
@@ -660,10 +661,10 @@ impl synth::Sink for Collect<'_> {
         Ok(())
     }
     fn node(&mut self, value: &synth::NodeSpec) -> Result<(), quip_bench::Error> {
-        self.0.push(Event::Node(synth::NodeSpec {
+        self.0.push(Event::Node(Box::new(synth::NodeSpec {
             payload: NodePayload::Message(Message::text(Role::User, "")),
             ..value.clone()
-        }));
+        })));
         Ok(())
     }
     fn fork(&mut self, value: &synth::ForkSpec) -> Result<(), quip_bench::Error> {

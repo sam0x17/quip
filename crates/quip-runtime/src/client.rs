@@ -164,13 +164,11 @@ impl Client {
 /// outcome was unknown.
 pub fn reconciliation(succeeded: bool) -> ToolOutcome {
     ToolOutcome {
-        content: vec![ContentBlock::Text {
-            text: if succeeded {
-                "The user checked this call and recorded that it succeeded.".into()
-            } else {
-                "The user checked this call and recorded that it failed.".into()
-            },
-        }],
+        content: vec![ContentBlock::text(if succeeded {
+            "The user checked this call and recorded that it succeeded."
+        } else {
+            "The user checked this call and recorded that it failed."
+        })],
         is_error: !succeeded,
         structured_content: serde_json::Value::Null,
     }

@@ -397,7 +397,7 @@ fn check_bytes(check: &(String, Option<i64>)) -> usize {
 impl Receipt {
     /// The receipt in a tool result's text, if it is one.
     pub(super) fn parse(blocks: &[ContentBlock]) -> Option<Self> {
-        let Some(ContentBlock::Text { text }) = blocks.first() else {
+        let Some(ContentBlock::Text { text, .. }) = blocks.first() else {
             return None;
         };
         if text.len() > RECEIPT_LIMIT {
@@ -744,6 +744,7 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
                         call_id,
                         name,
                         arguments,
+                        ..
                     } = block
                     else {
                         continue;
@@ -771,7 +772,7 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
                     continue;
                 };
                 if let Some(name) = spawns.get(call_id)
-                    && let Some(ContentBlock::Text { text }) = message.content.first()
+                    && let Some(ContentBlock::Text { text, .. }) = message.content.first()
                     && text.len() <= RECEIPT_LIMIT
                     && let Ok(value) = serde_json::from_str::<Value>(text)
                     && let Some(id) = value

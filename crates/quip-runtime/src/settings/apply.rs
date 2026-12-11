@@ -65,6 +65,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
+    ("providers", ApplyClass::NextUse),
     // Every model download reads it when it starts.
     ("pirate_face_fallback", ApplyClass::NextUse),
     ("system_prompt", ApplyClass::NextTurn),
@@ -130,6 +131,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         goals: _,
         ui: _,
         images: _,
+        providers: _,
         lightpanda: _,
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
@@ -426,6 +428,9 @@ url = "http://127.0.0.1:1/mcp"
 
 [extensions.example]
 command = "/bin/true"
+
+[providers.claude]
+enabled = "auto"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
         settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
@@ -474,6 +479,7 @@ command = "/bin/true"
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
         ("prompt_paths", ApplyClass::NextUse),
+        ("providers", ApplyClass::NextUse),
         ("pirate_face_fallback", ApplyClass::NextUse),
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
@@ -578,6 +584,11 @@ command = "/bin/true"
         );
         assert_eq!(class_of(&path("lightpanda")), ApplyClass::Immediate);
         assert_eq!(class_of(&path("unknown_table.x")), ApplyClass::DaemonStart);
+        // A chat reads `[providers]` again at every model request.
+        assert_eq!(
+            class_of(&path("providers.claude.enabled")),
+            ApplyClass::NextUse
+        );
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);
         assert!(ApplyClass::NextUse > ApplyClass::Immediate);

@@ -202,6 +202,7 @@ fn call(call_id: &str, name: &str, arguments: Value) -> ContentBlock {
         call_id: call_id.into(),
         name: name.into(),
         arguments,
+        item: None,
     }
 }
 
@@ -493,7 +494,10 @@ fn hidden_thinking_screens_match_their_goldens() {
     let _palette = TestPalette::Dark.install();
     let mut goldens = Goldens::new();
     let family = family();
-    let thinking = |text: &str| ContentBlock::Thinking { text: text.into() };
+    let thinking = |text: &str| ContentBlock::Thinking {
+        text: text.into(),
+        seal: None,
+    };
     let mut chat = Chat::new(family.main, None, "");
     chat.user("Wait for the tester, then check the tree.")
         .assistant(vec![

@@ -51,7 +51,7 @@ pub(super) fn summaries(nodes: &[ConversationNode]) -> Vec<ToolSummary> {
                 let mut failed = false;
                 let mut output = String::new();
                 for block in &message.content {
-                    if let ContentBlock::Text { text } = block {
+                    if let ContentBlock::Text { text, .. } = block {
                         if text == "Tool reported an error:\n" {
                             failed = true;
                         } else {
@@ -74,6 +74,7 @@ pub(super) fn summaries(nodes: &[ConversationNode]) -> Vec<ToolSummary> {
                 call_id,
                 name,
                 arguments,
+                ..
             } = block
             else {
                 continue;
@@ -513,6 +514,7 @@ pub(super) fn run_count(app: &mut App) {
         call_id,
         name,
         arguments,
+        ..
     }) = message.content.last()
     else {
         panic!("the count's call");
@@ -614,6 +616,7 @@ fn queued(reads: usize) -> App {
         call_id,
         name: name.into(),
         arguments,
+        item: None,
     };
     let mut content = vec![call(
         "call_test".into(),

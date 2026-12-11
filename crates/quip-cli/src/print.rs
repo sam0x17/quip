@@ -73,6 +73,16 @@ impl PrintExitError {
 
 impl fmt::Display for PrintExitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An unusable provider names its code and guidance (EP §6.11).
+        if !self.detached
+            && let Some(unavailable) = self.reason.as_deref().and_then(ProviderUnavailable::parse)
+        {
+            write!(f, "provider unavailable ({})", unavailable.code)?;
+            if !unavailable.guidance.is_empty() {
+                write!(f, ": {}", unavailable.guidance)?;
+            }
+            return Ok(());
+        }
         if self.detached {
             f.write_str("print client detached after interruption; the daemon retains the run and any pending cleanup")?;
         } else if let Some(state) = self.state {
@@ -519,13 +529,33 @@ async fn finish(
     user_interrupt: bool,
 ) -> Result<()> {
     if json {
+        // A typed error before the end of a run that an unusable provider
+        // blocked (EP §6.11).
+        if progress.run.state == RunState::Blocked
+            && let Some(unavailable) = progress
+                .run
+                .reason
+                .as_deref()
+                .and_then(ProviderUnavailable::parse)
+        {
+            output
+                .json(serde_json::json!({
+                    "version": 1,
+                    "type": "error",
+                    "run_id": progress.run.id,
+                    "error": "provider_unavailable",
+                    "code": unavailable.code,
+                    "guidance": unavailable.guidance,
+                }))
+                .await?;
+        }
         return output.json(serde_json::json!({"version":1,"type":"run_end","run_id":progress.run.id,"run":progress.run,"user_interrupt":user_interrupt})).await;
     }
     let mut wrote = false;
     let mut newline = false;
     for block in &progress.output {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text, .. } => {
                 if !text.is_empty() {
                     output.bytes(text.as_bytes().to_vec()).await?;
                     wrote = true;

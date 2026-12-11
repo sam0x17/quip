@@ -6,12 +6,17 @@ mod extensions;
 pub(crate) mod filesystem;
 mod live;
 mod mcp;
+mod providers;
 mod store;
 mod tables;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
 pub use mcp::{McpServerSettings, McpSettings};
+pub use providers::{
+    CacheTtlSetting, ClaudeProviderSettings, CodexProviderSettings, MINIMUM_CLAUDE_CONTEXT,
+    ProviderEnabled, ProvidersSettings, ReasoningSummarySetting, ThinkingDisplaySetting,
+};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
@@ -115,6 +120,9 @@ pub struct Settings {
     pub ui: UiPreferences,
     #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
     pub images: ImagePreferences,
+    /// `[providers]`: external providers whose models chats can use.
+    #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
+    pub providers: ProvidersSettings,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +167,7 @@ impl Default for Settings {
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
+            providers: ProvidersSettings::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -687,6 +696,7 @@ impl Settings {
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
+        self.providers.validate()?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
                 "agent limits or permissions are inconsistent",
@@ -876,6 +886,7 @@ impl Settings {
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
         config.skill_settings = self.skills.skill_settings();
+        config.providers = self.providers.clone();
         config.lightpanda =
             self.lightpanda_executable
                 .clone()

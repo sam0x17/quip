@@ -32,6 +32,7 @@ fn view_in(tree: &Tree, cwd: &str) -> (EnvView, CodexConfigView) {
         home: &home,
         cwd: path(cwd),
         platform: Platform::Linux,
+        profile: None,
     });
     (view, config)
 }

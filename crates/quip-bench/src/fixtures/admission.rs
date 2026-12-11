@@ -4,7 +4,8 @@
 //! send without compacting first. The check runs the daemon's own path on
 //! the built journal: `quip_runtime::bench::journal`, then
 //! `quip_agent::executor::load_context` on the target branch,
-//! `context_costs` with the conservative Qwen image profile, and
+//! `context_costs` with the conservative Qwen image profile and the local
+//! estimator, and
 //! `bridge::prepare_request`. Each must succeed, and the target's nominal
 //! active tokens plus the fixed costs must stay at least
 //! [`MARGIN_PERCENT`]% below the automatic compaction trigger of the window
@@ -17,6 +18,7 @@ use crate::{
 use quip_agent::{
     bridge::{RequestOptions, prepare_request},
     compaction::CompactionPolicy,
+    context::LocalEstimator,
     executor::{ImageSizes, context_costs, load_context},
 };
 use quip_models::vision::ImageTokenProfile;
@@ -151,10 +153,12 @@ pub fn admit(
     thread.join()?;
     let loaded = loaded.map_err(|error| fail(AdmissionCheck::LoadContext, error.to_string()))?;
     let projection = loaded.projection;
+    // A local chat's estimator, as the executor sizes a local route.
     let costs = context_costs(
         &projection,
         &blobs,
         ImageTokenProfile::Qwen4Conservative,
+        &LocalEstimator::new(options.replay_thinking),
         &mut ImageSizes::default(),
     );
     let request = prepare_request(&projection, &blobs, &options)

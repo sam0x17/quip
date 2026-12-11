@@ -160,6 +160,7 @@ fn history(turns: usize) -> Vec<PreparedForeignNode> {
                         call_id: call.clone(),
                         name: "bash".into(),
                         arguments: json!({"command": "echo synthetic"}),
+                        item: None,
                     },
                 ],
                 tool_call_id: None,

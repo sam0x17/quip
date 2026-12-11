@@ -1951,7 +1951,7 @@ impl Builder {
                 .scan_remaining
                 .saturating_sub(pending_calls.min(8) * 512 + images.len().min(8) * 128);
             match block {
-                ContentBlock::Text { text } => self.limited_section(
+                ContentBlock::Text { text, .. } => self.limited_section(
                     "",
                     text,
                     kind,
@@ -1962,6 +1962,7 @@ impl Builder {
                     source,
                     preview,
                     kind: blob_kind,
+                    ..
                 } => {
                     let reference = format!(
                         "[Full saved text: {} bytes; blob {}]",
@@ -1990,13 +1991,14 @@ impl Builder {
                         self.section("", &reference, Kind::Plain, tone);
                     }
                 }
-                ContentBlock::Thinking { text } => {
+                ContentBlock::Thinking { text, .. } => {
                     self.reasoning("Reasoning", text, reserved, 0);
                 }
                 ContentBlock::ToolCall {
                     call_id,
                     name,
                     arguments,
+                    ..
                 } => {
                     pending_calls = pending_calls.saturating_sub(1);
                     let name = fragment(name);
@@ -2200,7 +2202,7 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
             let text = content
                 .iter()
                 .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
                 .collect::<String>();
@@ -2240,7 +2242,7 @@ fn entry(node: &ConversationNode) -> Entry {
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
-                let failed = matches!(message.content.first(), Some(ContentBlock::Text { text })
+                let failed = matches!(message.content.first(), Some(ContentBlock::Text { text, .. })
                     if text.trim_end_matches('\n') == "Tool reported an error:");
                 let last_line = failed
                     .then(|| last_output_line(&message.content[1..]))
@@ -2405,7 +2407,7 @@ fn fragment(text: &str) -> String {
 /// and the line is kept to 1 KiB.
 fn last_output_line(blocks: &[ContentBlock]) -> Option<String> {
     const LIMIT: usize = 1024;
-    let Some(ContentBlock::Text { text }) = blocks.first() else {
+    let Some(ContentBlock::Text { text, .. }) = blocks.first() else {
         return None;
     };
     let mut start = text.len().saturating_sub(MAX_SCAN_BYTES);
@@ -2783,6 +2785,7 @@ mod tests {
             call_id: "read-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"note.txt"}),
+            item: None,
         });
         let reply = Message::text(Role::Assistant, "Final answer");
         let mut transcript = Transcript::new();
@@ -2847,25 +2850,21 @@ mod tests {
         let user = Message::text(Role::User, "Read note.txt then reply.");
         let mut assistant = Message::text(Role::Assistant, "");
         assistant.content = vec![
-            ContentBlock::Thinking {
-                text: "I should use the fixture.".into(),
-            },
+            ContentBlock::thinking("I should use the fixture."),
             ContentBlock::ToolCall {
                 call_id: "read-1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"note.txt"}),
+                item: None,
             },
         ];
         let mut tool = Message::text(Role::Tool, "A synthetic fixture line.");
         tool.tool_call_id = Some("read-1".into());
         let mut final_answer =
             Message::text(Role::Assistant, "Oracle **reply**.\n\n- alpha\n- beta");
-        final_answer.content.insert(
-            0,
-            ContentBlock::Thinking {
-                text: "I should use the fixture.".into(),
-            },
-        );
+        final_answer
+            .content
+            .insert(0, ContentBlock::thinking("I should use the fixture."));
         let mut transcript = Transcript::new();
         transcript.replace(&[
             node(NodePayload::Message(user)),
@@ -2944,11 +2943,13 @@ mod tests {
                 call_id: "call\x1b[31m".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"first.txt"}),
+                item: None,
             },
             ContentBlock::ToolCall {
                 call_id: "call".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"second.txt"}),
+                item: None,
             },
         ];
         let results = [
@@ -2977,16 +2978,14 @@ mod tests {
     #[test]
     fn reasoning_and_tool_bodies_collapse_without_hiding_their_presence() {
         let mut assistant = Message::text(Role::Assistant, "final text");
-        assistant.content.insert(
-            0,
-            ContentBlock::Thinking {
-                text: "private reasoning body".into(),
-            },
-        );
+        assistant
+            .content
+            .insert(0, ContentBlock::thinking("private reasoning body"));
         assistant.content.push(ContentBlock::ToolCall {
             call_id: "call-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"requested-file"}),
+            item: None,
         });
         let mut tool = Message::text(Role::Tool, "tool output body");
         tool.tool_call_id = Some("call-1".into());
@@ -3016,19 +3015,17 @@ mod tests {
             format!("\x1b]{}", "x".repeat(MAX_SCAN_BYTES)),
         ] {
             let mut assistant = Message::text(Role::Assistant, "THE ANSWER");
-            assistant.content.insert(
-                0,
-                ContentBlock::Thinking {
-                    text: reasoning.clone(),
-                },
-            );
             assistant
                 .content
-                .insert(0, ContentBlock::Thinking { text: reasoning });
+                .insert(0, ContentBlock::thinking(reasoning.clone()));
+            assistant
+                .content
+                .insert(0, ContentBlock::thinking(reasoning));
             assistant.content.push(ContentBlock::ToolCall {
                 call_id: "call-1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"next"}),
+                item: None,
             });
             let mut transcript = Transcript::new();
             transcript.append(&node(NodePayload::Message(assistant)));
@@ -3045,6 +3042,7 @@ mod tests {
             call_id: "call-2".into(),
             name: "write".into(),
             arguments: serde_json::json!({"path":"next"}),
+            item: None,
         });
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(assistant)));
@@ -3057,6 +3055,7 @@ mod tests {
             call_id: "call-3".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"next"}),
+            item: None,
         });
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(assistant)));
@@ -3084,6 +3083,7 @@ mod tests {
                         call_id: "incomplete".into(),
                         name: "write".into(),
                         arguments: serde_json::json!({"path":"not-executed"}),
+                        item: None,
                     },
                 ],
                 model: None,
@@ -3199,6 +3199,7 @@ mod tests {
                 call_id: (*path).into(),
                 name: "read".into(),
                 arguments: serde_json::json!({ "path": path }),
+                item: None,
             })
             .collect();
         node(NodePayload::Message(request))
@@ -3571,6 +3572,7 @@ mod tests {
             call_id: format!("call-{name}"),
             name: name.into(),
             arguments: serde_json::json!({}),
+            item: None,
         }];
         NodePayload::Message(message)
     }
@@ -3754,6 +3756,8 @@ mod tests {
                 source: reference.clone(),
                 preview: "saved reasoning preview".into(),
                 kind: TextBlobKind::Thinking,
+                seal: None,
+                item: None,
             },
             ContentBlock::Skill {
                 name: "fix-slop".into(),
@@ -3789,10 +3793,12 @@ mod tests {
         request.content = vec![
             ContentBlock::Thinking {
                 text: "First run of thought.".into(),
+                seal: None,
             },
             ContentBlock::text("Between the runs."),
             ContentBlock::Thinking {
                 text: "Second run of thought.".into(),
+                seal: None,
             },
             ContentBlock::Skill {
                 name: "fix-slop".into(),
@@ -3803,11 +3809,13 @@ mod tests {
                 call_id: "call_read".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path": "a.txt"}),
+                item: None,
             },
             ContentBlock::ToolCall {
                 call_id: "call_bash".into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({"command": "make"}),
+                item: None,
             },
         ];
         let mut result = Message::text(

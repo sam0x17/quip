@@ -1,0 +1,14 @@
+{
+  "the model's maximum": 128000,
+  "the knob's cap": 16000,
+  "the request's limit": 2048,
+  "a request above the cap": 16000,
+  "request_max_tokens": {
+    "opus-5-5, 10k input": 128000,
+    "opus-5-5, 950k input": 48976,
+    "haiku-4-5, 150k input": 48976,
+    "unknown, 190k input": 8976,
+    "unknown, past the window": 1
+  },
+  "anthropic-beta with ANTHROPIC_BETAS": "context-management-2025-06-27,thinking-binding-controls-2026-08-01,custom-beta-2026-01-01"
+}

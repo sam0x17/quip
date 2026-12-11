@@ -91,13 +91,14 @@ pub struct ArchiveSpec {
 }
 
 /// One generated step, in the order a sink receives it. The digest hashes
-/// each event's JSON, without timestamps.
+/// each event's JSON, without timestamps. A node is boxed, because its
+/// payload is several times the size of every other event.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum Event {
     Session(SessionSpec),
     Blob(BlobSpec),
-    Node(NodeSpec),
+    Node(Box<NodeSpec>),
     Fork(ForkSpec),
     Mail(MailSpec),
     Archive(ArchiveSpec),
@@ -390,20 +391,22 @@ impl Sink for SseScriptSink {
         };
         for block in content {
             match block {
-                ContentBlock::Thinking { text } => script.reasoning.extend(token_pieces(text)),
+                ContentBlock::Thinking { text, .. } => script.reasoning.extend(token_pieces(text)),
                 ContentBlock::TextBlob {
                     source,
                     preview,
                     kind: quip_types::TextBlobKind::Thinking,
+                    ..
                 } => {
                     let body = self.texts.get(&source.sha256).unwrap_or(preview);
                     script.reasoning.extend(token_pieces(body));
                 }
-                ContentBlock::Text { text } => script.text.extend(token_pieces(text)),
+                ContentBlock::Text { text, .. } => script.text.extend(token_pieces(text)),
                 ContentBlock::ToolCall {
                     call_id,
                     name,
                     arguments,
+                    ..
                 } => script.calls.push(ScriptedCall {
                     id: call_id.clone(),
                     name: name.clone(),

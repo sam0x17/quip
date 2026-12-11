@@ -65,7 +65,7 @@ fn texts(page: &ContextPage) -> Vec<&str> {
     page.messages
         .iter()
         .map(|message| match message.message.content.as_slice() {
-            [ContentBlock::Text { text }] => text.as_str(),
+            [ContentBlock::Text { text, .. }] => text.as_str(),
             other => panic!("expected one text block, got {other:?}"),
         })
         .collect()

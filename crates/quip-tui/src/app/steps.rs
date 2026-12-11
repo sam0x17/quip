@@ -20,6 +20,7 @@ impl App {
         self.update(update);
         self.apply_requested_chat_model(actions);
         self.send_mcp_reconnects(actions);
+        self.apply_login(actions);
         self.poll_prefetch();
         self.sync_patches(actions);
         self.read_image_dimensions(actions);

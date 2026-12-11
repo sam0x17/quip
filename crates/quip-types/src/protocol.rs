@@ -466,6 +466,15 @@ pub enum ClientAction {
     SetChatModels(ChatModelUpdate),
     /// The daemon's routable models and its default, without a chat.
     ListChatModels,
+    /// Resolve one of the chat's external providers again and run its
+    /// explicit checks with the chat's environment snapshot (EP §6.5's
+    /// Recheck): the CLI's version, its own login cross-check and a free
+    /// reachability request. Protocol 9 added it, so an older daemon
+    /// answers it with a version mismatch.
+    CheckProvider {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+    },
     GetSessionStats {
         session_id: SessionId,
     },
@@ -745,6 +754,7 @@ pub enum ServerResult {
     DisplayProfile(Option<DisplayProfile>),
     ChatModels(ChatModelState),
     ChatModelCatalog(ChatModelCatalog),
+    ProviderCheck(Box<ProviderCheckReport>),
     SessionCard(SessionCard),
     SessionStats(SessionStats),
     GoalCard(Option<GoalCard>),

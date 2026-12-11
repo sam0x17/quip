@@ -50,7 +50,7 @@ fn picker_prompt(blocks: &[ContentBlock]) -> String {
     let text: String = blocks
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
             _ => None,
         })
@@ -125,7 +125,7 @@ impl Builder {
     /// false, adding nothing, for any other message.
     pub(super) fn skill_invocation(&mut self, blocks: &[ContentBlock]) -> bool {
         let mut texts = blocks.iter().filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         });
         let text = match (texts.next(), texts.next()) {
@@ -181,6 +181,7 @@ impl Builder {
                 source,
                 preview,
                 kind: TextBlobKind::Text,
+                ..
             },
             rest,
         )) = blocks.split_first()
@@ -482,6 +483,8 @@ mod tests {
             },
             preview: preview.clone(),
             kind: TextBlobKind::Text,
+            item: None,
+            seal: None,
         }]);
         let expected: String = preview.chars().take(512).collect();
         assert_eq!(transcript.first_prompt(), Some(expected.as_str()));
@@ -579,6 +582,8 @@ mod tests {
             },
             preview,
             kind: TextBlobKind::Text,
+            item: None,
+            seal: None,
         }]);
         let rows = text(transcript.rows(100));
         assert_eq!(rows, ["", "", " [skill] fixture (ctrl+o to expand)", ""]);
@@ -605,6 +610,8 @@ mod tests {
             },
             preview: "plain long text".into(),
             kind: TextBlobKind::Text,
+            item: None,
+            seal: None,
         }]);
         let rows = text(transcript.rows(100));
         assert!(rows.contains(&" plain long text".to_owned()));
@@ -622,6 +629,8 @@ mod tests {
                 },
                 preview: preview.into(),
                 kind: TextBlobKind::Text,
+                item: None,
+                seal: None,
             }])
         };
         // A preview that ends inside a code block.

@@ -183,7 +183,7 @@ fn a_tail_fixture_opens_from_a_copy_with_its_tail_and_snapshot() {
     let NodePayload::Message(last) = &page[0].payload else {
         panic!("the tail ends with an answer");
     };
-    let ContentBlock::Text { text } = last.content.last().unwrap() else {
+    let ContentBlock::Text { text, .. } = last.content.last().unwrap() else {
         panic!("the answer ends with text");
     };
     assert!(text.ends_with(&tail_marker()));

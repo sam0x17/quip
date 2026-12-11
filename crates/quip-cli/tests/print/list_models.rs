@@ -23,6 +23,7 @@ fn model(provider: &str, id: &str, context: u64, output: u32, images: bool) -> C
         context_tokens: context,
         output_tokens: output,
         images,
+        ..ChatModel::default()
     }
 }
 

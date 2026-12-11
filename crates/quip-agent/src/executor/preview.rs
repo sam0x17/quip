@@ -1,5 +1,5 @@
 use super::*;
-use quip_models::ModelEvent;
+use quip_models::{BlockKind, ModelEvent};
 use std::{
     io::Write,
     time::{Duration, Instant},
@@ -180,6 +180,20 @@ impl Progress {
             ModelEvent::Usage(usage) => preview.usage = usage.clone(),
             // A finish delta alone grants neither execution nor completion.
             ModelEvent::Finish(_) => {}
+            // A later block of the same kind starts on a new paragraph.
+            // The separator counts toward the tail's offset like any text.
+            ModelEvent::Boundary(BlockKind::Text) if !preview.text.is_empty() => {
+                let dropped = append_tail(&mut preview.text, "\n\n", PREVIEW_TEXT_BYTES);
+                preview.text_offset = preview.text_offset.saturating_add(dropped);
+                preview.truncated |= dropped != 0;
+            }
+            ModelEvent::Boundary(BlockKind::Thinking) if !preview.thinking.is_empty() => {
+                let dropped = append_tail(&mut preview.thinking, "\n\n", PREVIEW_THINKING_BYTES);
+                preview.thinking_offset = preview.thinking_offset.saturating_add(dropped);
+                preview.truncated |= dropped != 0;
+            }
+            // Tool fragments carry their own index, and a seal is never shown.
+            ModelEvent::Boundary(_) | ModelEvent::Seal(_) => return,
         }
         self.publish(false);
     }
@@ -455,5 +469,50 @@ mod tests {
             ),
             ("", 0, 0)
         );
+    }
+
+    #[test]
+    fn block_boundaries_separate_paragraphs_and_seals_are_never_shown() {
+        let recorder = Arc::new(Snapshots::default());
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let mut progress = Progress::new(lease, Some(recorder.clone()));
+        progress.generation();
+        let seal = ReasoningSeal {
+            family: SealFamily::Anthropic,
+            model: "claude-opus-5-5".into(),
+            endpoint: "3f9c0a61d2b84e07".into(),
+            kind: SealKind::Signature,
+            payload: "SIG-NEVER-PREVIEWED".into(),
+            item_id: None,
+            summary: Vec::new(),
+        };
+        for event in [
+            ModelEvent::Boundary(BlockKind::Thinking),
+            ModelEvent::Thinking("first".into()),
+            ModelEvent::Seal(Box::new(seal.clone())),
+            ModelEvent::Boundary(BlockKind::Text),
+            ModelEvent::Text("Reading.".into()),
+            ModelEvent::Boundary(BlockKind::ToolCall),
+            ModelEvent::Boundary(BlockKind::Thinking),
+            ModelEvent::Thinking("second".into()),
+            ModelEvent::Seal(Box::new(seal)),
+            ModelEvent::Boundary(BlockKind::Text),
+            ModelEvent::Text("Done.".into()),
+        ] {
+            progress.event(&event);
+        }
+        progress.flush();
+        let published = recorder.0.lock().unwrap();
+        let last = published.last().unwrap();
+        assert_eq!(last.thinking, "first\n\nsecond");
+        assert_eq!(last.text, "Reading.\n\nDone.");
+        assert!(!last.truncated);
+        for preview in published.iter() {
+            let encoded = serde_json::to_string(preview).unwrap();
+            assert!(!encoded.contains("SIG-NEVER-PREVIEWED"));
+        }
     }
 }
