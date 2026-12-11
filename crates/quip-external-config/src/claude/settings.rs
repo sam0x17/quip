@@ -84,6 +84,14 @@ pub struct ClaudeSettingsView {
     pub force_login_method: Option<LoginMethod>,
     /// `allowedProviders`, as labels (see [`plain_label`]).
     pub allowed_providers: Option<Vec<String>>,
+    /// `cleanupPeriodDays`, which a Claude-session step's overlay keeps so
+    /// that Claude Code's housekeeping of the user's transcripts doesn't
+    /// change (CT §14.3). A wrong type reads as unset.
+    pub cleanup_period_days: Option<u64>,
+    /// The `enabledPlugins` entries set to `true` (plugin ids, such as
+    /// `formatter@market`): a Claude-session step that loads user settings
+    /// turns them off (CT §3.4). A wrong type reads as none.
+    pub enabled_plugins: Vec<String>,
 }
 
 /// `forceLoginMethod`: Claude Code accepts `claudeai` and `console`.
@@ -326,6 +334,20 @@ impl ClaudeSettings {
             .last()
     }
 
+    /// `cleanupPeriodDays` from the managed layer, else the user layer.
+    pub fn cleanup_period_days(&self) -> Option<u64> {
+        self.layers()
+            .filter_map(|layer| layer.view.cleanup_period_days)
+            .last()
+    }
+
+    /// The plugins user settings enable (CT §3.4).
+    pub fn enabled_plugins(&self) -> &[String] {
+        self.user
+            .as_ref()
+            .map_or(&[], |layer| layer.view.enabled_plugins.as_slice())
+    }
+
     /// The highest layer's `forceLoginMethod`.
     pub fn force_login_method(&self) -> Option<(LoginMethod, ClaudeLayerKind)> {
         self.layers()
@@ -536,6 +558,8 @@ enum RootKey {
     ApiKeyHelper,
     ForceLoginMethod,
     AllowedProviders,
+    CleanupPeriodDays,
+    EnabledPlugins,
     Other,
 }
 
@@ -549,6 +573,8 @@ impl RootKey {
             Self::ApiKeyHelper => "apiKeyHelper",
             Self::ForceLoginMethod => "forceLoginMethod",
             Self::AllowedProviders => "allowedProviders",
+            Self::CleanupPeriodDays => "cleanupPeriodDays",
+            Self::EnabledPlugins => "enabledPlugins",
             Self::Other => "",
         }
     }
@@ -567,6 +593,8 @@ impl<'de> DeserializeSeed<'de> for RootKeySeed {
             "apiKeyHelper" => RootKey::ApiKeyHelper,
             "forceLoginMethod" => RootKey::ForceLoginMethod,
             "allowedProviders" => RootKey::AllowedProviders,
+            "cleanupPeriodDays" => RootKey::CleanupPeriodDays,
+            "enabledPlugins" => RootKey::EnabledPlugins,
             _ => RootKey::Other,
         }))
     }
@@ -694,6 +722,28 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                     if view.allowed_providers.is_none() {
                         self.wrong.push(name.into());
                     }
+                    true
+                }
+                RootKey::CleanupPeriodDays => {
+                    view.cleanup_period_days = match map.next_value::<serde_json::Value>()? {
+                        serde_json::Value::Number(number) => number.as_u64(),
+                        _ => None,
+                    };
+                    true
+                }
+                RootKey::EnabledPlugins => {
+                    view.enabled_plugins = match map.next_value::<serde_json::Value>()? {
+                        serde_json::Value::Object(plugins) => plugins
+                            .into_iter()
+                            .filter(|(plugin, enabled)| {
+                                *enabled == serde_json::Value::Bool(true)
+                                    && (1..=256).contains(&plugin.len())
+                            })
+                            .map(|(plugin, _)| plugin)
+                            .take(256)
+                            .collect(),
+                        _ => Vec::new(),
+                    };
                     true
                 }
                 RootKey::Other => true,

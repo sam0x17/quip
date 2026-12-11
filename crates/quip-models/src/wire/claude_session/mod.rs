@@ -96,7 +96,7 @@ pub use context::{
     utc_date,
 };
 pub use encode::{EMPTY_STDIN, Encoded, SealDrops, SessionPlan, encode};
-pub use errors::{RATE_LIMIT_FLOOR_MS, SIGNED_OUT};
+pub use errors::{NOT_SIGNED_IN, RATE_LIMIT_FLOOR_MS, SIGNED_OUT};
 pub use gate::{
     CALIBRATION_FAILED, ClaudeSessionGate, DRIFT_BLOCKED, GateNotice, Prepared, RECORDS_RECHECK,
     VERSION_BLOCKED,

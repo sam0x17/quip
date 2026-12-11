@@ -38,6 +38,11 @@ pub const RATE_LIMIT_FLOOR_MS: u64 = 5_000;
 /// What Quip says when Claude Code isn't signed in.
 pub const SIGNED_OUT: &str = "Claude Code isn't signed in for this chat's config dir. Run `claude` in a terminal and sign in, then retry. Quip doesn't sign in for you.";
 
+/// The code of a step refused for its login without a narrower category
+/// (CT §11.1): the daemon runs `claude auth status` again before the next
+/// route (CT §3.1).
+pub const NOT_SIGNED_IN: &str = "claude.session_not_signed_in";
+
 /// The authentication categories of Claude Code's error frames.
 const SIGNED_OUT_CATEGORIES: [&str; 4] = [
     "authentication_failed",
@@ -143,7 +148,8 @@ pub(crate) fn step_failure(
         return with_status(ModelError {
             provider_code: category
                 .filter(|name| SIGNED_OUT_CATEGORIES.contains(name))
-                .and_then(provider_code),
+                .and_then(provider_code)
+                .or_else(|| Some(NOT_SIGNED_IN.into())),
             ..ModelError::new(ErrorKind::Authentication, SIGNED_OUT)
         });
     }
@@ -464,7 +470,14 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::Authentication);
             assert_eq!(error.message, SIGNED_OUT);
             assert_eq!(error.transient, None);
+            assert!(error.provider_code.is_some(), "{error:?}");
         }
+        let (error, _) = map(
+            Some(&api(401, "authentication_error", "Invalid API key")),
+            None,
+            false,
+        );
+        assert_eq!(error.provider_code.as_deref(), Some(NOT_SIGNED_IN));
     }
 
     #[test]

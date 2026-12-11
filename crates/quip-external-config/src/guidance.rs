@@ -363,6 +363,36 @@ pub const CLAUDE_SESSION_USER_SETTINGS: Guidance = Guidance {
     text: "<variable> comes from your Claude Code user settings, so the Claude-session transport loads them, with hooks and plugins turned off.",
 };
 
+/// The one-time notice of a subscription login on the Claude-session
+/// transport (CT §3.3, §16): what the transport does, whose usage it draws
+/// on, the terms consideration with its two policy links, and the switch.
+/// It never blocks the request. `<usage>` is the kind's sentence.
+pub const CLAUDE_SESSION_NOTICE: Guidance = Guidance {
+    code: "claude.session_notice",
+    text: "Quip is using your Claude Code login (<login>, <config dir>) through the Claude-session transport: each model request runs one `claude -p` with Quip's own prompt and tools, for inference only, and Claude Code runs no tools and keeps no history. <usage> Anthropic's Claude Code legal and compliance page says subscription sign-in \"is designed to support ordinary use of Claude Code and other native Anthropic applications\" and that third-party developers may not \"route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users\"; whether that covers your own use of Quip is for you to judge: https://code.claude.com/docs/en/legal-and-compliance and https://code.claude.com/docs/en/agent-sdk/overview. To turn it off, set [providers.claude.session] enabled = \"off\" (for example with `quip settings edit`); it applies from the chat's next model request.",
+};
+
+/// [`CLAUDE_SESSION_NOTICE`]'s `<usage>` for a claude.ai login.
+pub const CLAUDE_SESSION_USAGE_SUBSCRIPTION: &str =
+    "Its requests count against your Claude plan's usage limits.";
+
+/// [`CLAUDE_SESSION_NOTICE`]'s `<usage>` for `CLAUDE_CODE_OAUTH_TOKEN`.
+pub const CLAUDE_SESSION_USAGE_SETUP_TOKEN: &str = "Its requests count against the usage limits of the Claude plan CLAUDE_CODE_OAUTH_TOKEN belongs to.";
+
+/// A Claude-session step was refused for its login (CT §11.1); the daemon
+/// asks `claude auth status` again before the next route (CT §3.1).
+pub const CLAUDE_SESSION_NOT_SIGNED_IN: Guidance = Guidance {
+    code: "claude.session_not_signed_in",
+    text: "Claude Code isn't signed in for this chat's config dir. Run `claude` in a terminal and sign in, then retry. Quip doesn't sign in for you.",
+};
+
+/// The Claude-session transport would serve the login, but `claude` isn't
+/// on the chat's `PATH`.
+pub const CLAUDE_CLI_MISSING: Guidance = Guidance {
+    code: "claude.cli_missing",
+    text: "The Claude-session transport runs Claude Code's `claude` command, which isn't on this chat's PATH. Install Claude Code, or start Quip from a shell whose PATH finds it.",
+};
+
 /// `ANTHROPIC_BASE_URL` is not an http or https URL.
 pub const CLAUDE_BASE_URL_INVALID: Guidance = Guidance {
     code: "claude.base_url_invalid",

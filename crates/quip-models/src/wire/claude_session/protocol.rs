@@ -413,6 +413,51 @@ impl RateLimitInfo {
     pub fn rejected(&self) -> bool {
         self.status.as_deref() == Some("rejected")
     }
+
+    /// Whether the plan's usage is close to the window's limit.
+    pub fn warning(&self) -> bool {
+        self.status.as_deref() == Some("allowed_warning")
+    }
+
+    /// The window in words: `5-hour`, `weekly`, `weekly Opus`; any other
+    /// label as it is, `usage` without one.
+    pub fn window_words(&self) -> String {
+        match self.window.as_deref() {
+            Some("five_hour") => "5-hour".into(),
+            Some("seven_day") => "weekly".into(),
+            Some(window) => match window.strip_prefix("seven_day_") {
+                Some(model) if !model.is_empty() => {
+                    let mut model = model.replace('_', " ");
+                    model[..1].make_ascii_uppercase();
+                    format!("weekly {model}")
+                }
+                _ => window.replace('_', " "),
+            },
+            None => "usage".into(),
+        }
+    }
+
+    /// The notice for an `allowed_warning` (CT §11.3), at `now_ms`: "Claude
+    /// usage is at 80% of your 5-hour limit; resets in 2 h 5 min." `None`
+    /// for any other status.
+    pub fn warning_text(&self, now_ms: u64) -> Option<String> {
+        if !self.warning() {
+            return None;
+        }
+        let window = self.window_words();
+        let mut text = match self.utilization {
+            Some(percent) => format!("Claude usage is at {percent}% of your {window} limit"),
+            None => format!("Claude usage is close to your {window} limit"),
+        };
+        if let Some(at) = self.resets_at_ms {
+            text.push_str(&format!(
+                "; resets in {}",
+                crate::wire::common::duration_words(at.saturating_sub(now_ms))
+            ));
+        }
+        text.push('.');
+        Some(text)
+    }
 }
 
 fn rate_limit(frame: &Map<String, Value>) -> RateLimitInfo {
@@ -694,6 +739,23 @@ mod tests {
         assert_eq!(info.resets_at_ms, Some(1_797_012_000_000));
         assert_eq!(info.window.as_deref(), Some("five_hour"));
         assert!(!format!("{info:?}").contains("PRIVATE"));
+        assert_eq!(info.warning_text(0), None);
+        let warning = |window: Option<&str>, utilization: Option<u32>| RateLimitInfo {
+            status: Some("allowed_warning".into()),
+            resets_at_ms: Some(1_000 + 2 * 3_600_000 + 5 * 60_000),
+            window: window.map(str::to_owned),
+            utilization,
+        };
+        assert_eq!(
+            warning(Some("five_hour"), Some(80)).warning_text(1_000),
+            Some("Claude usage is at 80% of your 5-hour limit; resets in 2 h 5 min.".into())
+        );
+        assert_eq!(
+            warning(Some("seven_day_opus"), None).warning_text(1_000),
+            Some("Claude usage is close to your weekly Opus limit; resets in 2 h 5 min.".into())
+        );
+        assert_eq!(warning(Some("seven_day"), None).window_words(), "weekly");
+        assert_eq!(warning(Some("overage_x"), None).window_words(), "overage x");
         let Frame::Result(result) = parse(
             json!({"type": "result", "subtype": "error_during_execution",
             "is_error": true, "num_turns": 0, "errors": ["No conversation found at /PRIVATE"],
