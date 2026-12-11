@@ -2412,7 +2412,7 @@ stdout and returns the reason. Unlike Pi's `--continue`, which starts a new
 session in a directory without one, continuing there fails as not found, as
 print mode's does. Each input line runs in its own task and gets
 one response with its `id` when it finishes, in any order. `hello`, `ping`,
-`cancel` and `subscribe` answer at once. The read commands share at most two general daemon
+`cancel`, `subscribe` and `abort_bash` answer at once. The read commands share at most two general daemon
 connections, closed after 45 s unused, before the daemon's 60 s idle limit,
 and at most two of `get_messages`, `get_entries`, `get_tree`,
 `get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
@@ -2423,7 +2423,7 @@ follow-up modes, which accept only `one-at-a-time`. As in Pi 1.8,
 were written, and `get_last_assistant_text` passes over replies that only
 call tools and stopped or failed replies without text. Other commands answer
 `Unknown command` until they are served. At most 32 requests are in flight
-beside `hello`, `ping`, `cancel` and `subscribe`; `cancel` drops a read's daemon request,
+beside `hello`, `ping`, `cancel`, `subscribe` and `abort_bash`; `cancel` drops a read's daemon request,
 which closes that connection. Results have Pi's shapes: `AgentMessage` values,
 session entries with ISO times, and models with zero costs and no `baseUrl`.
 Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
@@ -2455,7 +2455,8 @@ epoch or begins a scheduled retry; `message_start` and `message_end` for user
 messages and tool results; `tool_execution_start` and `tool_execution_end`,
 with `durationMs` from the events' times and `outcome: "unknown"` for a call
 whose outcome is unknown; `queue_update`, `session_info_changed`,
-`thinking_level_changed` and the compaction records; and, when a run stops
+`thinking_level_changed` and the compaction records, with reason `threshold`,
+or `manual` for a compaction this process runs; and, when a run stops
 working, the open reply ended `aborted`, `turn_end` with the results so far,
 `agent_end` with at most 8 MiB of messages (`messagesOmitted` counts the
 rest) and `agent_settled`, unless a scheduled retry or an active goal goes on,
@@ -2504,7 +2505,7 @@ the changes read before it, though not for other reads, and holds up no change
 read after it, so it describes the chat those changes bound and what they
 changed and is answered after them: a `get_state` or `get_messages` sent right
 after `switch_session` reads the new chat, and one sent after a rename has the
-new name. `hello`, `ping`, `cancel` and `subscribe` wait for nothing. Renames, deletion
+new name. `hello`, `ping`, `cancel`, `subscribe` and `abort_bash` wait for nothing. Renames, deletion
 and model changes read the chat's revision just before they send and, when
 another client changed the chat in between, read it and send once more, so the
 last writer wins; with `expectedRevision`, the `sessionRevision` or
@@ -2548,6 +2549,50 @@ directory, or to `quip-session-<chat ID>.html` or `.jsonl` there, over a
 general connection of their own. Cancelling one closes that connection, which
 discards what the daemon staged, and removes the partial file. An ephemeral
 chat cannot be exported.
+`compact`, `bash` and the extension commands that `prompt` names take their
+place in that order only to start: once the daemon runs the job they give it
+up, so later changes and reads go on while it runs, and `cancel` then asks the
+job to stop instead of answering `too_late`. A host that leaves leaves its
+compaction or shell running. `compact` summarizes the bound chat's older
+context into a checkpoint, as `/compact` does, following `customInstructions`
+of at most 8,192 bytes. It writes `compaction_start {reason: "manual"}` when
+the job starts, follows the job every 250 ms on a general connection, and
+answers `{summary, firstKeptEntryId, tokensBefore: null,
+estimatedTokensAfter: null}` after the checkpoint's `compaction_end`. A job
+that ends without a checkpoint writes `compaction_end` with `aborted: true`
+when `cancel` stopped it, and the command fails `cancelled` with `Compaction
+cancelled`; otherwise the record has an `errorMessage` and the command fails
+`conflict` with `Nothing to compact (session too small)` or `Already
+compacted`, or with the daemon's reason. `get_state` reports `isCompacting`
+while the process's own compaction runs. `bash` runs `command` in the chat's
+directory as a `!` command does, kept out of the model's context with
+`excludeFromContext`, and follows it every 100 ms. Its output arrives as
+`bash_execution_update {id, delta}` records carrying the command's `id`,
+deltas taken exactly from the running output's offsets, and a record after
+output that fell between two polls has `"gap": true`. When the command ends,
+the records finish its output from the final output or, when that is
+shortened, from the full captured output, or with a last `{delta: "", gap:
+true}` when neither can continue them exactly. The answer is `{output,
+exitCode, cancelled, truncated}` with the final output: `exitCode` only for a
+command that exited, a `failure` reason for one that did not finish normally,
+and `fullOutput`, a blob reference `read_blob` reads, when the output was
+shortened or not valid UTF-8. `cancel` stops the shell and the command
+succeeds with `cancelled: true`; `abort_bash` cancels the shell running in the
+chat, whichever client started it, and succeeds when none runs. A `prompt`
+whose message is `/name arguments`, naming one of the chat's extension
+commands as `get_commands` lists them, runs that command at once on a daemon
+connection of its own, waiting up to 15 minutes for the extension; arguments
+over 16 KiB fail `invalid_request`. Its output becomes an
+`extension_ui_request` with method `notify`, `message` and `notifyType`
+`info` or `error`; its panel one with method `setWidget`, `widgetKey`
+`<extension>:<panel>`, `widgetLines` and `widgetTitle`; and a failure
+`extension_error {extensionPath: "command:<name>", event: "command", error,
+extension}`. These records precede the answer, `{disposition: "handled"}`.
+`cancel` closes the command's connection, which cancels it in the daemon.
+`steer` and `follow_up` refuse an extension command with `Extension command
+"/<name>" cannot be queued. Use prompt() or execute the command when not
+streaming.`; other prompts and queued messages fail `unsupported` until turns
+are served.
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview
 of a watched run, answered as soon as either has something new and otherwise
