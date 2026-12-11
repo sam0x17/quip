@@ -10,15 +10,29 @@ const USE_BACKEND: &str = "Use backend default";
 /// A level only Pi has, such as one imported from Pi's settings.
 const PI_LEVEL: &str = "Pi level; each model uses the nearest level it offers";
 
-/// The main page's row.
-pub(super) fn row(level: Option<PiThinkingLevel>) -> String {
-    format!(
-        "Default thinking: {}",
-        level.map_or("backend default", PiThinkingLevel::as_str)
-    )
+/// The main page's row: the draft's level, else the backend's default and
+/// the level it gives when that is known, as a budget shows `auto (N)`.
+pub(super) fn row(level: Option<PiThinkingLevel>, backend: Option<PiThinkingLevel>) -> String {
+    match (level, backend) {
+        (Some(level), _) => format!("Default thinking: {}", level.as_str()),
+        (None, Some(backend)) => {
+            format!("Default thinking: backend default ({})", backend.as_str())
+        }
+        (None, None) => "Default thinking: backend default".into(),
+    }
 }
 
 impl Modal {
+    /// The backend's default level. The chat's model state reports it as
+    /// the global default while no default is saved; a saved default takes
+    /// its place there, so a draft that drops the saved one shows no level
+    /// until it is saved.
+    pub(super) fn backend_thinking(&self) -> Option<PiThinkingLevel> {
+        self.live
+            .thinking_default
+            .filter(|_| self.original.thinking_default.is_none())
+    }
+
     /// Quip's levels, with a saved level that only Pi has in Pi's order.
     pub(super) fn thinking_choices(&self) -> Vec<PiThinkingLevel> {
         PiThinkingLevel::ALL

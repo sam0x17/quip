@@ -13,7 +13,7 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::RuntimePaths;
-use quip_types::{ChatModelState, DisplayProfile};
+use quip_types::{ChatModelState, DisplayProfile, PiThinkingLevel};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -115,6 +115,9 @@ struct Live {
     /// The daemon's context ceiling, why it has that value and what would
     /// raise it, from the chat's model state.
     ceiling: Option<(u64, String, String)>,
+    /// The global default thinking level, from the chat's model state: the
+    /// saved `[thinking].default`, else the backend's default.
+    thinking_default: Option<PiThinkingLevel>,
     refresh: Option<oneshot::Receiver<Option<DisplayProfile>>>,
 }
 
@@ -261,7 +264,7 @@ impl Modal {
     /// ceiling and its reason, and `profile` the daemon's display profile
     /// now, which replaces the one the panel opened with when it arrives.
     pub(super) fn follow_daemon(&mut self, chat: Option<&ChatModelState>, profile: ProfileFuture) {
-        self.follow_ceiling(chat);
+        self.follow_chat(chat);
         let (sender, receiver) = oneshot::channel();
         self.live.refresh = Some(receiver);
         tokio::spawn(async move {
@@ -269,9 +272,10 @@ impl Modal {
         });
     }
 
-    /// The daemon's context ceiling and why it has that value, which a
-    /// chat's model state reports. Daemons that predate them send zero.
-    fn follow_ceiling(&mut self, chat: Option<&ChatModelState>) {
+    /// What a chat's model state reports: the daemon's context ceiling and
+    /// why it has that value, which daemons that predate them send as zero,
+    /// and the global default thinking level.
+    fn follow_chat(&mut self, chat: Option<&ChatModelState>) {
         self.live.ceiling = chat.filter(|state| state.context_limit > 0).map(|state| {
             (
                 state.context_limit,
@@ -279,6 +283,9 @@ impl Modal {
                 state.context_hint.clone(),
             )
         });
+        self.live.thinking_default = chat
+            .and_then(|state| state.thinking_default.as_deref())
+            .and_then(PiThinkingLevel::parse);
     }
 
     /// The daemon's display profile has not arrived yet.
@@ -831,7 +838,9 @@ impl Modal {
                 self.draft.additional_skill_dirs.len()
             ),
             MainRow::Context => context::row(&self.draft.context),
-            MainRow::Thinking => thinking::row(self.draft.thinking_default),
+            MainRow::Thinking => {
+                thinking::row(self.draft.thinking_default, self.backend_thinking())
+            }
             MainRow::ResumeGoals => checkbox(
                 "Resume goals after restart",
                 self.draft.goals.resume_after_restart,
@@ -1273,7 +1282,7 @@ mod tests {
     use crate::settings::{
         Applied, Backend, BackendMode, Configured, ManagedOmlxDraft, SaveFuture,
     };
-    use quip_types::{ContextBudget, ContextClamp, ContextPolicyView, PiThinkingLevel};
+    use quip_types::{ContextBudget, ContextClamp, ContextPolicyView};
     use std::sync::Mutex;
 
     pub(super) struct Host {
@@ -1981,6 +1990,74 @@ mod tests {
         assert_eq!(modal.draft.thinking_default, None);
     }
 
+    /// Without a saved default the row names the backend's default level,
+    /// which the chat's model state reports, as a budget shows `auto (N)`.
+    #[test]
+    fn the_default_thinking_row_names_the_backends_level() {
+        let (_, mut modal) = fixture(false);
+        let mut state = crate::app::tests::model_state(&crate::app::tests::attached());
+        state.thinking_default = Some("high".into());
+        modal.follow_chat(Some(&state));
+        assert_eq!(
+            option(&modal, MainRow::Thinking),
+            "Default thinking: backend default (high)"
+        );
+        // The list keeps the design's wording.
+        select_row(&mut modal, MainRow::Thinking);
+        assert_eq!(
+            modal.thinking_page().options.last().unwrap(),
+            "Use backend default (current)"
+        );
+        // A level in the draft replaces it.
+        select(&mut modal, 1);
+        assert_eq!(option(&modal, MainRow::Thinking), "Default thinking: low");
+
+        // With a saved default the state reports that one, so a draft that
+        // drops it does not know the backend's level.
+        modal.original.thinking_default = Some(PiThinkingLevel::Low);
+        state.thinking_default = Some("low".into());
+        modal.follow_chat(Some(&state));
+        modal.draft.thinking_default = None;
+        assert_eq!(
+            option(&modal, MainRow::Thinking),
+            "Default thinking: backend default"
+        );
+        // Nor does a daemon that reports no level or text that names none.
+        modal.original.thinking_default = None;
+        for reported in [None, Some("\u{1b}[2Jhigh")] {
+            state.thinking_default = reported.map(Into::into);
+            modal.follow_chat(Some(&state));
+            assert_eq!(
+                option(&modal, MainRow::Thinking),
+                "Default thinking: backend default"
+            );
+        }
+        state.thinking_default = Some("high".into());
+        modal.follow_chat(Some(&state));
+        modal.follow_chat(None);
+        assert_eq!(
+            option(&modal, MainRow::Thinking),
+            "Default thinking: backend default"
+        );
+    }
+
+    /// `/settings` reads the attached chat's model state.
+    #[tokio::test]
+    async fn settings_opened_in_a_chat_show_its_backend_level() {
+        let mut app = crate::app::tests::attached();
+        let state = crate::app::tests::model_state(&app);
+        crate::app::tests::chat_model_update(&mut app, &state, None);
+        let (host, _) = fixture(false);
+        app.paths = Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
+        app.settings_source = Some(Arc::new(host));
+        app.open_settings();
+        let modal = app.settings.as_ref().expect("/settings opens a panel");
+        assert_eq!(
+            option(modal, MainRow::Thinking),
+            "Default thinking: backend default (high)"
+        );
+    }
+
     #[test]
     fn resume_goals_toggles_in_the_draft() {
         let (host, mut modal) = fixture(false);
@@ -2047,7 +2124,7 @@ mod tests {
         let mut state = crate::app::tests::model_state(&crate::app::tests::attached());
         state.context_limit = 32_768;
         modal.live.ceiling = None;
-        modal.follow_ceiling(Some(&state));
+        modal.follow_chat(Some(&state));
         assert!(
             modal.info_page(info::Page::Backend).context.contains(
                 &"Effective ceiling: 32,768 tokens (configured backend limit)".to_owned()
