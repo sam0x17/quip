@@ -1384,14 +1384,60 @@ async fn a_one_message_request_needs_the_context_lines() {
     rig.no_steps_left().await;
 }
 
+/// The real request is Quip's projection: Quip's system prompt after
+/// Claude Code's two fixed blocks, the history, the pinned context lines
+/// as one system message after the first user message, and the final user
+/// message from stdin.
+fn assert_projection(body: &Value) {
+    let system = body["system"].as_array().expect("system blocks");
+    assert_eq!(system.len(), 3, "Claude Code's two blocks, then Quip's");
+    assert_eq!(system[2]["text"], "You are Quip, a coding agent.");
+    let text = |text: &str| json!([{"type": "text", "text": text}]);
+    let messages = body["messages"].as_array().expect("messages");
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        roles[..4],
+        ["user", "system", "assistant", "user"],
+        "{roles:?}"
+    );
+    assert_eq!(messages[0]["content"], text("What time is it?"));
+    assert_eq!(
+        messages[1]["content"],
+        "Conversation host: Quip.\n\nStarted."
+    );
+    assert_eq!(messages[2]["content"], text("Noon."));
+    assert_eq!(
+        messages[3]["content"],
+        text("And in Tokyo?"),
+        "the final user message, from stdin"
+    );
+    // Nothing may follow the final user message. Until milestone T2 opens
+    // the session with calibrated context lines, Claude Code 2.1.341 doesn't
+    // take `pinned()`'s for its own and appends its environment block (CT
+    // §19.3). This pins that known gap; with T2's lines the tail is empty.
+    let tail = &messages[4..];
+    assert_eq!(tail.len(), 1, "{roles:?}");
+    assert_eq!(tail[0]["role"], "system");
+    assert!(
+        tail[0]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("# Environment")),
+        "only Claude Code's environment block follows the final user message"
+    );
+}
+
 /// The installed Claude Code, offline and with zero tokens: the
 /// calibration profile's fresh `HOME` and config dir, a dummy key and
 /// `FakeAnthropic` on loopback, and on macOS `sandbox-exec` allowing only
 /// loopback connections and no writes under `~/.claude`. It lists Quip's
 /// tools from the in-process MCP server, returns parallel calls unexecuted
 /// after the denial with `aborted_tools`, relays a thinking and text answer
-/// whose events are the direct path's, and makes no second request after a
-/// hard stop.
+/// whose events are the direct path's, sends Quip's projection, effort and
+/// thinking display, exits by itself when drained beside a timer, and makes
+/// no second request after a hard stop.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs QUIP_TEST_CLAUDE_BIN; run with --ignored"]
 async fn the_real_claude_returns_calls_unexecuted() {
@@ -1480,6 +1526,7 @@ async fn the_real_claude_returns_calls_unexecuted() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["get_time", "read_file"]);
+    assert_projection(&body);
 
     // Claude Code relays the stream unchanged: the direct path's events.
     let direct_fake = FakeAnthropic::start().await;
@@ -1498,13 +1545,44 @@ async fn the_real_claude_returns_calls_unexecuted() {
     assert_eq!(step.result.unwrap().text, "Nine at night.");
     assert_eq!(step.report.terminal_reason.as_deref(), Some("completed"));
     assert!(step.report.drift.is_empty(), "{:?}", step.report.drift);
+    let body = rig.fake.requests()[1].json();
+    assert_projection(&body);
+    assert_eq!(body["thinking"]["display"], "summarized");
+    assert_eq!(body["output_config"], json!({"effort": "medium"}));
+
+    // The effort knob and the thinking display, as on the direct path.
+    let mut settings = provider.settings().clone();
+    settings.effort_knob = Some(EffortKnob::Level("high".into()));
+    settings.display = ThinkingDisplay::Omitted;
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    step_ok(&provider.with_settings(settings), conversation()).await;
+    let body = rig.fake.requests()[2].json();
+    assert_projection(&body);
+    assert_eq!(
+        body["thinking"]["display"], "updates",
+        "Claude Code's choice"
+    );
+    assert_eq!(body["output_config"], json!({"effort": "high"}));
+
+    // Drained as the executor drains it, a dropped call never abandons
+    // the exit: Claude Code ends by itself and leaves no session record.
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let stream = provider.stream(conversation()).await.unwrap();
+    let (step, dropped) = drain_with(stream, Some(Duration::from_millis(5))).await;
+    assert!(dropped > 0);
+    let exit = step.report.exit.expect("the exit was waited for");
+    assert_eq!((exit.code, exit.killed), (Some(0), None));
+    let sessions = std::fs::read_dir(calibration.config_dir().join("sessions"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(sessions, 0, "a step killed as it exited leaves its record");
 
     rig.fake.push(stopped_by("max_tokens"));
     rig.fake.push(anthropic::text(MODEL, "continued"));
     let step = run_step(&provider, conversation()).await;
     assert_eq!(step.result.unwrap_err().kind, ErrorKind::Truncated);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(rig.fake.requests().len(), 3, "no continuation");
+    assert_eq!(rig.fake.requests().len(), 5, "no continuation");
     drop(calibration);
     rig.no_steps_left().await;
 }
