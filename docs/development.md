@@ -1193,6 +1193,46 @@ applies at the next model request or call. Saved decisions are kept in
 exports and imports never carry them; the legacy harness's `trust.json` and
 `defaultProjectTrust` are not imported.
 
+`quip trust` reads and saves the same decisions from the command line, with
+or without a daemon, and prints JSON. A decision it saves is recorded as made
+with `quip trust`, and running chats apply it at their next check.
+
+- `quip trust status [DIR]` scans a folder, the current one by default, and
+  prints its decision, the policy, the manifest digest and each resource's
+  state.
+- `quip trust allow [DIR]` trusts the folder's current resources. On a
+  terminal it lists them on stderr and asks `Trust these project resources for
+  <root>? [y/N]`, then scans again, so a change made while it asked is
+  refused. Otherwise it needs `--yes`, or `--digest` with the
+  `manifest_digest` that `status` printed; a folder that changed since exits 1
+  with `project resources changed; review them again`, and neither flag exits
+  6. `--parent` trusts the parent folder too, and the folder's decision then
+  follows it.
+- `quip trust deny [DIR]` saves the folder as not trusted, or with `--parent`
+  its parent.
+- `quip trust revoke [DIR]` removes the folder's decision, with `--parent` the
+  nearest decision saved for a folder above it, and with `--session ID` a
+  chat's own decision. Nothing to remove exits 7.
+- `quip trust list` prints the saved decisions, whether each applies, and the
+  chats' own decisions, each with `archived` as the running daemon reports it,
+  or `null`.
+
+With `--parent`, `deny` and `revoke` report in `derived_records_stopped` how
+many folder decisions that followed the parent stop applying. A server can
+name a bare command, which the `PATH` of its chat's environment resolves, so
+`status` and `allow` scan with the environment of the folder's most recent
+chat, found as `quip continue` finds it, and print `Evaluated with the
+environment of chat <id>.` on stderr. `--session ID` names the chat, whose
+folder is then the default. With `--shell-env`, without a daemon or without a
+chat in the folder, they scan with the shell's environment and print, for each
+bare command, the file it resolved to and that a chat with a different `PATH`
+will show it as changed. A store that cannot be read makes `list` exit 3 with
+the advice to move it aside, and every save refuses with the same text.
+`allow`, `deny` and `revoke` exit 3 where `QUIP_TOOL_PROCESS` is set, which
+nothing sets until tool processes are marked; an agent with full access can
+still edit the store file, so this only keeps a model from deciding by
+accident.
+
 ### Native extensions
 
 A native extension is an executable that adds model tools, slash commands, and

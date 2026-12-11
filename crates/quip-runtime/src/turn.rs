@@ -118,43 +118,50 @@ async fn find_session(
             Ok((session, ephemeral))
         }
         SessionSelection::Existing(session_id) => bind_session(client, session_id).await,
-        SessionSelection::Continue { cwd } => {
-            let cwd = std::fs::canonicalize(cwd)?;
-            let mut before = None;
-            loop {
-                let ServerResult::Sessions(sessions) = request(
-                    client,
-                    ClientAction::ListSessionPage {
-                        before,
-                        limit: PAGE_SIZE,
-                    },
-                )
-                .await?
-                else {
-                    return Err(state("daemon returned the wrong session list"));
-                };
-                for session in &sessions {
-                    if !session.archived
-                        && session.parent_id.is_none()
-                        && std::fs::canonicalize(&session.cwd)
-                            .is_ok_and(|candidate| candidate == cwd)
-                    {
-                        return Ok((session.clone(), false));
-                    }
-                }
-                let Some(last) = sessions.last() else {
-                    return Err(state("no previous chat exists for this working directory"));
-                };
-                let next = SessionCursor {
-                    updated_at: last.updated_at,
-                    id: last.id,
-                };
-                if before.as_ref() == Some(&next) {
-                    return Err(state("daemon session pagination did not advance"));
-                }
-                before = Some(next);
+        SessionSelection::Continue { cwd } => latest_session(client, &cwd)
+            .await?
+            .map(|session| (session, false))
+            .ok_or_else(|| state("no previous chat exists for this working directory")),
+    }
+}
+
+/// The most recently updated root chat in `cwd` that is not deleted, which
+/// `quip continue` opens; `None` when there is none. Ephemeral chats are
+/// not saved, so they are never found.
+pub async fn latest_session(client: &mut Client, cwd: &Path) -> Result<Option<Session>> {
+    let cwd = std::fs::canonicalize(cwd)?;
+    let mut before = None;
+    loop {
+        let ServerResult::Sessions(sessions) = request(
+            client,
+            ClientAction::ListSessionPage {
+                before,
+                limit: PAGE_SIZE,
+            },
+        )
+        .await?
+        else {
+            return Err(state("daemon returned the wrong session list"));
+        };
+        for session in &sessions {
+            if !session.archived
+                && session.parent_id.is_none()
+                && std::fs::canonicalize(&session.cwd).is_ok_and(|candidate| candidate == cwd)
+            {
+                return Ok(Some(session.clone()));
             }
         }
+        let Some(last) = sessions.last() else {
+            return Ok(None);
+        };
+        let next = SessionCursor {
+            updated_at: last.updated_at,
+            id: last.id,
+        };
+        if before.as_ref() == Some(&next) {
+            return Err(state("daemon session pagination did not advance"));
+        }
+        before = Some(next);
     }
 }
 

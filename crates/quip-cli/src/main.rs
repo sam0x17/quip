@@ -31,6 +31,7 @@ mod settings_cli;
 mod settings_tui;
 mod setup_cli;
 mod source_update;
+mod trust_cli;
 mod update_cli;
 
 use chat_flags::ChatFlags;
@@ -237,6 +238,12 @@ enum Action {
     Extension {
         #[command(subcommand)]
         command: extension_cli::ExtensionAction,
+    },
+    /// Review and save which folders may start their project MCP servers and
+    /// extensions.
+    Trust {
+        #[command(subcommand)]
+        command: trust_cli::TrustAction,
     },
     /// Check for updates and switch the installed CLI and daemon together.
     Update(update_cli::UpdateArgs),
@@ -662,6 +669,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
         Action::Extension { command } => extension_cli::run(paths, command).await?,
+        Action::Trust { command } => trust_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
@@ -719,6 +727,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Settings { .. }
                 | Action::Mcp { .. }
                 | Action::Extension { .. }
+                | Action::Trust { .. }
                 | Action::Update(_)
                 | Action::Goal(_)
                 | Action::Agents(_)

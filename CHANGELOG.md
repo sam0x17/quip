@@ -117,6 +117,12 @@ journal format or the library APIs.
   names admitted project extensions under `project`, and `quip extension
   status` lists those found in the folders of chats that use extensions.
   [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions)
+- `quip trust status|allow|deny|revoke|list` reviews and saves which folders
+  may start their project MCP servers and extensions, with or without a
+  daemon. `status` and `allow` resolve a folder's commands with the
+  environment of its latest chat, and `allow` asks on a terminal or takes the
+  reviewed `--digest` or `--yes`.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
   global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the

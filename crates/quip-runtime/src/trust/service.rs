@@ -582,9 +582,11 @@ fn created_session(result: &ServerResult) -> Option<&Session> {
     }
 }
 
-/// A chat environment as its tools see it: with the chat's id and this
-/// daemon's directories, as a turn sets them.
-fn tool_environment(
+/// A chat environment as its tools see it: with the chat's id and the
+/// daemon's directories `paths`, canonical, as a turn sets them. A scan with
+/// it resolves commands and `env` templates as the chat's turns do, which is
+/// how `quip trust` evaluates a folder with a chat's environment.
+pub fn tool_environment(
     mut environment: Vec<(OsString, OsString)>,
     session_id: SessionId,
     paths: &RuntimePaths,

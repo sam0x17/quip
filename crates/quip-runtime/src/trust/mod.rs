@@ -20,8 +20,9 @@ mod store;
 
 pub use evaluate::{
     BaselineChat, BaselineOutcome, ChoiceChat, ChoiceOutcome, EvaluatedEntry, Evaluation,
-    apply_choice, baseline_diagnostic, baseline_new_chat, child_directory, evaluate,
-    evaluate_child, evaluate_directory, folder_decision,
+    FolderChoice, FolderOutcome, apply_choice, baseline_diagnostic, baseline_new_chat,
+    child_directory, evaluate, evaluate_child, evaluate_directory, folder_decision, revoke_grant,
+    save_folder_choice,
 };
 pub use identity::{FileRef, IdentityCache};
 pub use scan::{
@@ -34,6 +35,7 @@ pub use store::{
     Record, STORE_VERSION, Snapshot, StoreFile, TrustError, TrustStore,
 };
 
+pub use service::tool_environment;
 pub(crate) use service::{GrantCell, ProjectTrust, TrustContext, TurnScan, creates_chat};
 
 use serde::{Deserialize, Serialize};

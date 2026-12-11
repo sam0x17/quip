@@ -10,8 +10,8 @@ use super::{
     identity::IdentityCache,
     scan::scan_directory,
     store::{
-        ApprovedEntry, ApprovedManifest, ChatPresence, DecidedBy, Decider, Grant, Record, Snapshot,
-        StoreFile, TrustError, TrustStore, grant,
+        ApprovedEntry, ApprovedManifest, Change, ChatPresence, DecidedBy, Decider, Grant, Record,
+        Snapshot, StoreFile, TrustError, TrustStore, grant,
     },
 };
 use quip_types::{
@@ -659,16 +659,7 @@ pub fn apply_choice(
                 change.set_record(&root, true, decider.into(), manifest());
             }
             ProjectTrustChoice::TrustParent => {
-                let parent =
-                    parent_text(&root).ok_or_else(|| TrustError::NoParent(root.clone()))?;
-                let file = change.file();
-                let kept = file
-                    .records
-                    .get(&parent)
-                    .filter(|record| record.trusted && file.applies(&parent, record))
-                    .and_then(|record| record.approved.clone());
-                change.set_record(&parent, true, decider.into(), kept);
-                change.set_record(&root, true, DecidedBy::Parent(parent), manifest());
+                trust_parent(change, &root, decider, ApprovedManifest::of(chat.scan))?;
             }
             ProjectTrustChoice::Untrust => {
                 change.set_record(&root, false, decider.into(), None);
@@ -690,6 +681,161 @@ pub fn apply_choice(
         Ok(ChoiceOutcome::Saved {
             revision: change.revision(),
         })
+    })
+}
+
+/// Saves Trust parent folder for the folder `root`: the parent's record,
+/// trusted, keeping the resources a trusted record of the parent that
+/// applies already approved, and the folder's record following the parent
+/// with `manifest`. Returns the parent.
+fn trust_parent(
+    change: &mut Change<'_>,
+    root: &str,
+    decider: Decider,
+    manifest: ApprovedManifest,
+) -> Result<String, TrustError> {
+    let parent = parent_text(root).ok_or_else(|| TrustError::NoParent(root.to_owned()))?;
+    let file = change.file();
+    let kept = file
+        .records
+        .get(&parent)
+        .filter(|record| record.trusted && file.applies(&parent, record))
+        .and_then(|record| record.approved.clone());
+    change.set_record(&parent, true, decider.into(), kept);
+    change.set_record(
+        root,
+        true,
+        DecidedBy::Parent(parent.clone()),
+        Some(manifest),
+    );
+    Ok(parent)
+}
+
+/// A decision `quip trust` saves for a folder, with no chat.
+#[derive(Clone, Copy, Debug)]
+pub enum FolderChoice<'a> {
+    /// Trust the folder `scan` found with its current resources, or with
+    /// `parent` choose Trust parent folder for it. The choice is a
+    /// `Conflict` when the folder's manifest is not
+    /// `expected_manifest_digest`, the one the user reviewed.
+    Allow {
+        scan: &'a ProjectScan,
+        parent: bool,
+        expected_manifest_digest: &'a str,
+    },
+    /// Save the discovery root `root`, or with `parent` its parent folder,
+    /// as not trusted.
+    Deny { root: &'a str, parent: bool },
+    /// Remove the record saved for the discovery root `root`, or with
+    /// `parent` the nearest explicit record above it.
+    Revoke { root: &'a str, parent: bool },
+}
+
+/// What a [`FolderChoice`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderOutcome {
+    /// The records it saved, by folder: one, or for Trust parent folder the
+    /// parent's and then the folder's.
+    pub saved: Vec<(String, Record)>,
+    /// The record it removed, by folder.
+    pub removed: Option<(String, Record)>,
+    /// The store revision it wrote.
+    pub revision: u64,
+    /// How many records that follow a trusted parent folder applied before
+    /// the choice and no longer do.
+    pub derived_stopped: usize,
+}
+
+/// Applies a [`FolderChoice`] under the store lock. Decisions for a folder
+/// are newer than every grant, so they apply to its chats at once, as a
+/// choice saved in the terminal does. An approval of more than 64 resources
+/// is refused, and revoking a record that does not exist is
+/// [`TrustError::NoDecision`].
+pub fn save_folder_choice(
+    store: &TrustStore,
+    choice: FolderChoice<'_>,
+    decider: Decider,
+    chats: &dyn Fn(SessionId) -> ChatPresence,
+) -> Result<FolderOutcome, TrustError> {
+    store.update(chats, |change| {
+        let before = change.file().clone();
+        let mut saved = Vec::new();
+        let mut removed = None;
+        match choice {
+            FolderChoice::Allow {
+                scan,
+                parent,
+                expected_manifest_digest,
+            } => {
+                if expected_manifest_digest != scan.manifest_digest {
+                    return Err(TrustError::Conflict);
+                }
+                if scan.truncated {
+                    return Err(TrustError::TooMany);
+                }
+                let root = root_text(scan);
+                let manifest = ApprovedManifest::of(scan);
+                if parent {
+                    saved.push(trust_parent(change, &root, decider, manifest)?);
+                } else {
+                    change.set_record(&root, true, decider.into(), Some(manifest));
+                }
+                saved.push(root);
+            }
+            FolderChoice::Deny { root, parent } => {
+                let path = if parent {
+                    parent_text(root).ok_or_else(|| TrustError::NoParent(root.to_owned()))?
+                } else {
+                    root.to_owned()
+                };
+                change.set_record(&path, false, decider.into(), None);
+                saved.push(path);
+            }
+            FolderChoice::Revoke { root, parent } => {
+                let path = if parent {
+                    change
+                        .file()
+                        .nearest_explicit_ancestor(root)
+                        .map(|(path, _)| path.to_owned())
+                        .ok_or_else(|| TrustError::NoDecision(format!("a folder above {root}")))?
+                } else {
+                    root.to_owned()
+                };
+                let record = change
+                    .remove_record(&path)
+                    .ok_or_else(|| TrustError::NoDecision(path.clone()))?;
+                removed = Some((path, record));
+            }
+        }
+        let saved = saved
+            .into_iter()
+            .map(|path| {
+                let record = change.file().records[&path].clone();
+                (path, record)
+            })
+            .collect();
+        Ok(FolderOutcome {
+            saved,
+            removed,
+            revision: change.revision(),
+            derived_stopped: before.derived_stopped(change.file()),
+        })
+    })
+}
+
+/// Removes a persistent chat's grant under the store lock, returning it and
+/// the store revision written; a chat without one is
+/// [`TrustError::NoDecision`]. The chat then follows its folder's decision.
+pub fn revoke_grant(
+    store: &TrustStore,
+    session_id: SessionId,
+    chats: &dyn Fn(SessionId) -> ChatPresence,
+) -> Result<(Grant, u64), TrustError> {
+    store.update(chats, |change| {
+        let grant = change
+            .remove_grant(session_id)
+            .ok_or_else(|| TrustError::NoDecision(format!("chat {session_id}")))?;
+        Ok((grant, change.revision()))
     })
 }
 

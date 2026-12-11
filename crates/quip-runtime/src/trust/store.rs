@@ -254,6 +254,10 @@ pub enum TrustError {
     Unsavable(String),
     #[error("trust store is full; remove decisions with quip trust revoke (see quip trust list)")]
     StoreFull,
+    /// Nothing is saved for what a revocation names: a folder, `a folder
+    /// above` one, or a chat.
+    #[error("no trust decision is saved for {0}")]
+    NoDecision(String),
     #[error("cannot write the trust store: {0}")]
     Io(String),
 }
@@ -268,6 +272,7 @@ impl From<TrustError> for quip_types::ProtocolError {
             | TrustError::NoParent(_)
             | TrustError::OtherChat
             | TrustError::Unsavable(_) => ErrorCode::InvalidRequest,
+            TrustError::NoDecision(_) => ErrorCode::NotFound,
             TrustError::StoreInvalid(_) | TrustError::StoreFull | TrustError::Io(_) => {
                 ErrorCode::Internal
             }

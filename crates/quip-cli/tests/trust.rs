@@ -1,0 +1,496 @@
+//! `quip trust`: saving and removing project trust decisions with and
+//! without a daemon, the environment that resolves a folder's bare commands,
+//! and the refusal in a process a chat's tool started. The daemons here keep
+//! the journal or talk to an in-test fake chat-completions endpoint.
+
+#[allow(dead_code)]
+#[path = "support/pty.rs"]
+mod pty;
+
+use serde_json::{Value, json};
+use std::{
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const SHELL_PATH: &str = "/usr/bin:/bin";
+
+/// The notes server a project's `.quip/mcp.json` starts as `/bin/sh
+/// server.sh`. It answers the MCP handshake and offers one tool.
+const PROJECT_SERVER: &str = r#"while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    esac
+done
+"#;
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("quip-cli-trust-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["work", "home", "projects/app"] {
+            std::fs::create_dir_all(root.path().join(name)).unwrap();
+        }
+        Self { root }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        std::fs::canonicalize(self.root.path().join(name)).unwrap()
+    }
+
+    fn text(&self, name: &str) -> String {
+        self.path(name).to_str().unwrap().to_owned()
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.path().join("state")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
+        command
+            .arg("--state-dir")
+            .arg(self.state())
+            .arg("--config-dir")
+            .arg(self.root.path().join("config"))
+            .current_dir(self.path("work"))
+            .env("HOME", self.path("home"))
+            .env("PATH", SHELL_PATH)
+            .env("SHELL", "/bin/sh")
+            .env_remove("QUIP_TOOL_PROCESS")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command().args(arguments).output().unwrap()
+    }
+
+    /// Runs a command that must succeed and returns its JSON and stderr.
+    fn json_and_stderr(&self, command: &mut Command) -> (Value, String) {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        (
+            serde_json::from_slice(&output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    fn json(&self, arguments: &[&str]) -> Value {
+        self.json_and_stderr(self.command().args(arguments)).0
+    }
+
+    /// Runs a command that must fail with `code` and print nothing on
+    /// stdout; returns its stderr.
+    fn fails(&self, arguments: &[&str], code: i32) -> String {
+        let output = self.run(arguments);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{arguments:?}: {output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    fn daemon(&self, options: &[&str]) -> Daemon {
+        let mut daemon = Daemon(
+            self.command()
+                .args(["daemon", "run"])
+                .args(options)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let socket = self.state().join("daemon.sock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(&socket).is_err() {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "the daemon exited before binding"
+            );
+            assert!(Instant::now() < deadline, "the daemon did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+        daemon
+    }
+
+    /// A chat created in `cwd` by a CLI whose environment has `path` as
+    /// `PATH`, which the chat captures.
+    fn chat(&self, cwd: &Path, path: &str) -> String {
+        let (created, _) = self.json_and_stderr(
+            self.command()
+                .env("PATH", path)
+                .args(["session", "new", "--cwd"])
+                .arg(cwd),
+        );
+        created["data"]["result"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+/// Writes a project that defines the `notes` server in `folder`.
+fn write_project(folder: &Path) {
+    std::fs::create_dir_all(folder.join(".quip")).unwrap();
+    std::fs::write(
+        folder.join(".quip/mcp.json"),
+        r#"{"mcpServers":{"notes":{"command":"/bin/sh","args":["server.sh"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("server.sh"), PROJECT_SERVER).unwrap();
+}
+
+fn executable(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn quip_trust_saves_reviewed_resources_and_removes_folder_decisions() {
+    let fixture = Fixture::new();
+    write_project(&fixture.path("work"));
+    let root = fixture.text("work");
+
+    // Without a daemon, status scans the current folder with this shell's
+    // environment; the server's command names its path.
+    let (status, stderr) = fixture.json_and_stderr(fixture.command().args(["trust", "status"]));
+    assert_eq!(stderr, "");
+    assert_eq!(status["session_id"], Value::Null);
+    assert_eq!(status["root"], root);
+    assert_eq!(status["parent"], fixture.text(""));
+    assert_eq!(status["saved"], Value::Null);
+    assert_eq!(
+        status["folder"],
+        json!({"trusted": false, "source": {"type": "undecided"}})
+    );
+    assert_eq!(status["effective_trusted"], false);
+    assert_eq!(status["policy"], "ask");
+    assert_eq!(status["prompt"], "first_seen");
+    let resources = status["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 1, "{status}");
+    assert_eq!(resources[0]["id"], "mcp/notes");
+    assert_eq!(resources[0]["kind"], "mcp_stdio");
+    assert_eq!(resources[0]["source"], ".quip/mcp.json");
+    assert_eq!(resources[0]["state"], json!({"state": "new"}));
+    assert_eq!(resources[0]["admitted"], false);
+    let digest = status["manifest_digest"].as_str().unwrap().to_owned();
+    assert!(digest.starts_with("sha256:"), "{digest}");
+
+    // Without a terminal, allow needs the reviewed digest or --yes, and a
+    // digest from before a change is refused.
+    let needed = fixture.fails(&["trust", "allow"], 6);
+    assert!(needed.contains("--digest SHA256"), "{needed}");
+    assert_eq!(
+        fixture.fails(&["trust", "allow", "--digest", "sha256:00"], 1),
+        "quip: project resources changed; review them again\n"
+    );
+    assert_eq!(fixture.json(&["trust", "list"])["records"], json!([]));
+
+    let allowed = fixture.json(&["trust", "allow", "--digest", &digest]);
+    assert_eq!(allowed["manifest_digest"], digest);
+    assert_eq!(allowed["derived_records_stopped"], 0);
+    let saved = &allowed["saved"][0];
+    assert_eq!(saved["path"], root);
+    assert_eq!(saved["trusted"], true);
+    assert_eq!(saved["decided_by"], "cli");
+    assert_eq!(saved["approved_resources"], 1);
+
+    let status = fixture.json(&["trust", "status", &root]);
+    assert_eq!(status["effective_trusted"], true);
+    assert_eq!(
+        status["saved"],
+        json!({"path": root, "trusted": true, "inherited": false})
+    );
+    assert_eq!(
+        status["resources"][0]["state"],
+        json!({"state": "approved"})
+    );
+    assert_eq!(status["resources"][0]["admitted"], true);
+    assert_eq!(status["prompt"], Value::Null);
+
+    let list = fixture.json(&["trust", "list"]);
+    assert_eq!(
+        list["store"],
+        fixture.path("state/trust/projects.json").to_str().unwrap()
+    );
+    assert_eq!(list["grants"], json!([]));
+    let records = list["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{list}");
+    assert_eq!(records[0]["path"], root);
+    assert_eq!(records[0]["trusted"], true);
+    assert_eq!(records[0]["decided_by"], "cli");
+    assert_eq!(records[0]["approved_resources"], 1);
+    assert_eq!(records[0]["applies"], true);
+    assert!(records[0]["decided_at_ms"].as_u64().unwrap() > 0);
+
+    let denied = fixture.json(&["trust", "deny"]);
+    assert_eq!(denied["saved"][0]["path"], root);
+    assert_eq!(denied["saved"][0]["trusted"], false);
+    assert_eq!(denied["saved"][0]["approved_resources"], 0);
+    let status = fixture.json(&["trust", "status"]);
+    assert_eq!(
+        status["resources"][0]["state"],
+        json!({"state": "disabled"})
+    );
+
+    let revoked = fixture.json(&["trust", "revoke", "."]);
+    assert_eq!(revoked["removed"]["path"], root);
+    assert_eq!(revoked["removed"]["trusted"], false);
+    assert_eq!(
+        fixture.fails(&["trust", "revoke"], 7),
+        format!("quip: no trust decision is saved for {root}\n")
+    );
+    assert_eq!(fixture.json(&["trust", "list"])["records"], json!([]));
+    assert!(
+        fixture
+            .fails(
+                &[
+                    "trust",
+                    "revoke",
+                    "--session",
+                    "00000000-0000-7000-8000-000000000000"
+                ],
+                7
+            )
+            .starts_with("quip: no trust decision is saved for chat ")
+    );
+    let missing = fixture.fails(&["trust", "status", "missing"], 7);
+    assert!(
+        missing.starts_with("quip: cannot open the folder "),
+        "{missing}"
+    );
+}
+
+#[test]
+fn quip_trust_asks_on_a_terminal_before_it_saves() {
+    let fixture = Fixture::new();
+    write_project(&fixture.path("work"));
+    let root = fixture.text("work");
+    let ask = |answer: &[u8]| {
+        let (controller, terminal) = pty::terminal();
+        rustix::io::write(&controller, answer).unwrap();
+        let output = fixture
+            .command()
+            .args(["trust", "allow"])
+            .stdin(Stdio::from(terminal.try_clone().unwrap()))
+            .stderr(Stdio::from(terminal.try_clone().unwrap()))
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&pty::drain(&controller)).into_owned();
+        drop(terminal);
+        (output, shown)
+    };
+
+    let (output, shown) = ask(b"n\n");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(shown.contains("Project resources:\r\n"), "{shown}");
+    assert!(
+        shown.contains("new      MCP server notes: /bin/sh server.sh"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("Trust these project resources for {root}? [y/N] ")),
+        "{shown}"
+    );
+    assert!(shown.contains("quip: nothing was saved"), "{shown}");
+    assert_eq!(fixture.json(&["trust", "list"])["records"], json!([]));
+
+    let (output, _) = ask(b"y\n");
+    assert!(output.status.success(), "{output:?}");
+    let allowed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(allowed["saved"][0]["path"], root);
+    assert_eq!(allowed["saved"][0]["approved_resources"], 1);
+}
+
+#[test]
+fn quip_trust_parent_decisions_report_the_folders_that_stop_following_them() {
+    let fixture = Fixture::new();
+    write_project(&fixture.path("projects/app"));
+    let app = fixture.text("projects/app");
+    let projects = fixture.text("projects");
+
+    let allowed = fixture.json(&["trust", "allow", &app, "--parent", "--yes"]);
+    let saved = allowed["saved"].as_array().unwrap();
+    assert_eq!(saved.len(), 2, "{allowed}");
+    assert_eq!(saved[0]["path"], projects);
+    assert_eq!(saved[0]["decided_by"], "cli");
+    assert_eq!(saved[0]["approved_resources"], 0);
+    assert_eq!(saved[1]["path"], app);
+    assert_eq!(saved[1]["decided_by"], json!({"parent": projects}));
+    assert_eq!(saved[1]["approved_resources"], 1);
+    let status = fixture.json(&["trust", "status", &app]);
+    assert_eq!(status["effective_trusted"], true);
+    assert_eq!(
+        status["resources"][0]["state"],
+        json!({"state": "approved"})
+    );
+
+    let revoked = fixture.json(&["trust", "revoke", &app, "--parent"]);
+    assert_eq!(revoked["removed"]["path"], projects);
+    assert_eq!(revoked["derived_records_stopped"], 1);
+    assert_eq!(
+        fixture.json(&["trust", "status", &app])["effective_trusted"],
+        false
+    );
+
+    fixture.json(&["trust", "allow", &app, "--parent", "--yes"]);
+    let denied = fixture.json(&["trust", "deny", &app, "--parent"]);
+    assert_eq!(denied["saved"][0]["path"], projects);
+    assert_eq!(denied["saved"][0]["trusted"], false);
+    assert_eq!(denied["derived_records_stopped"], 1);
+    let list = fixture.json(&["trust", "list"]);
+    let records = list["records"].as_array().unwrap();
+    let app_record = records.iter().find(|record| record["path"] == app).unwrap();
+    assert_eq!(app_record["applies"], false, "{list}");
+
+    let revoked = fixture.json(&["trust", "revoke", &app, "--parent"]);
+    assert_eq!(revoked["removed"]["path"], projects);
+    assert_eq!(revoked["derived_records_stopped"], 0);
+    assert_eq!(
+        fixture.fails(&["trust", "revoke", &app, "--parent"], 7),
+        format!("quip: no trust decision is saved for a folder above {app}\n")
+    );
+    assert!(
+        fixture
+            .fails(&["trust", "deny", "/", "--parent"], 1)
+            .contains("has no parent folder")
+    );
+}
+
+#[test]
+fn quip_trust_resolves_bare_commands_with_the_folders_latest_chat() {
+    let fixture = Fixture::new();
+    let bare = fixture.root.path().join("bare");
+    std::fs::create_dir_all(bare.join(".quip")).unwrap();
+    std::fs::write(
+        bare.join(".quip/mcp.json"),
+        r#"{"mcpServers":{"tool":{"command":"notes-tool"}}}"#,
+    )
+    .unwrap();
+    executable(
+        &fixture.root.path().join("chat-bin/notes-tool"),
+        "#!/bin/sh\necho chat\n",
+    );
+    executable(
+        &fixture.root.path().join("shell-bin/notes-tool"),
+        "#!/bin/sh\necho shell\n",
+    );
+    let bare = fixture.text("bare");
+    let chat_path = format!("{}:{SHELL_PATH}", fixture.text("chat-bin"));
+    let shell_path = format!("{}:{SHELL_PATH}", fixture.text("shell-bin"));
+    let shell = |arguments: &[&str]| {
+        fixture.json_and_stderr(fixture.command().env("PATH", &shell_path).args(arguments))
+    };
+
+    let daemon = fixture.daemon(&[]);
+    let chat = fixture.chat(Path::new(&bare), &chat_path);
+    let evaluated = format!("Evaluated with the environment of chat {chat}.\n");
+
+    // The folder's latest chat resolves `notes-tool` with its own PATH.
+    let (status, stderr) = shell(&["trust", "status", &bare]);
+    assert_eq!(stderr, evaluated);
+    assert_eq!(status["session_id"], chat);
+    assert_eq!(status["resources"][0]["state"], json!({"state": "new"}));
+    let (allowed, stderr) = shell(&["trust", "allow", &bare, "--yes"]);
+    assert_eq!(stderr, evaluated);
+    assert_eq!(allowed["saved"][0]["approved_resources"], 1);
+    let (status, _) = shell(&["trust", "status", &bare]);
+    assert_eq!(
+        status["resources"][0]["state"],
+        json!({"state": "approved"})
+    );
+
+    // This shell's PATH finds another file, which the decision did not
+    // approve.
+    let warning = format!(
+        "mcp/tool: notes-tool is {}/notes-tool, resolved with this shell's PATH; a chat with a different PATH will show it as changed\n",
+        fixture.text("shell-bin")
+    );
+    let (status, stderr) = shell(&["trust", "status", &bare, "--shell-env"]);
+    assert_eq!(stderr, warning);
+    assert_eq!(status["session_id"], Value::Null);
+    assert_eq!(
+        status["resources"][0]["state"],
+        json!({"state": "changed", "parts": ["executable"]})
+    );
+
+    // A named chat is evaluated in its own folder.
+    let (status, stderr) = shell(&["trust", "status", "--session", &chat]);
+    assert_eq!(stderr, evaluated);
+    assert_eq!(status["root"], bare);
+    assert_eq!(
+        status["resources"][0]["state"],
+        json!({"state": "approved"})
+    );
+
+    // Without a daemon the shell's environment is the only one.
+    drop(daemon);
+    let (status, stderr) = shell(&["trust", "status", &bare]);
+    assert_eq!(stderr, warning);
+    assert_eq!(status["resources"][0]["state"]["state"], "changed");
+    let output = fixture
+        .command()
+        .args(["trust", "status", "--session", &chat])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+}
+
+#[test]
+fn quip_trust_refuses_to_change_decisions_from_a_tools_process() {
+    let fixture = Fixture::new();
+    write_project(&fixture.path("work"));
+    let refused = |arguments: &[&str]| {
+        let output = fixture
+            .command()
+            .env("QUIP_TOOL_PROCESS", "1")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{arguments:?}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "quip: project trust is the user's decision; run quip trust from your own terminal\n"
+        );
+    };
+    refused(&["trust", "allow", "--yes"]);
+    refused(&["trust", "deny"]);
+    refused(&["trust", "revoke"]);
+    // Reading is allowed.
+    let output = fixture
+        .command()
+        .env("QUIP_TOOL_PROCESS", "1")
+        .args(["trust", "status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fixture.json(&["trust", "list"])["records"], json!([]));
+}

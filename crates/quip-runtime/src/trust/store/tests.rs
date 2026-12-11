@@ -1071,6 +1071,14 @@ fn errors_map_to_protocol_codes() {
     assert_eq!(code(TrustError::TooMany), ErrorCode::InvalidRequest);
     assert_eq!(code(TrustError::StoreFull), ErrorCode::Internal);
     assert_eq!(
+        code(TrustError::NoDecision("/p".into())),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        TrustError::NoDecision("a folder above /p".into()).to_string(),
+        "no trust decision is saved for a folder above /p"
+    );
+    assert_eq!(
         ProtocolError::from(TrustError::Conflict).message,
         "project resources changed; review them again"
     );

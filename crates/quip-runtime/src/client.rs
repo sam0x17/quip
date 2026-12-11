@@ -161,6 +161,15 @@ pub fn reconciliation(succeeded: bool) -> ToolOutcome {
     }
 }
 
+/// Set in the environment of the processes a chat's tools start. The
+/// commands that save the user's own decisions refuse to run where it is set.
+pub const TOOL_PROCESS_VARIABLE: &str = "QUIP_TOOL_PROCESS";
+
+/// Why a project trust decision is refused in a process a chat's tool
+/// started.
+pub const TOOL_PROCESS_TRUST_REFUSAL: &str =
+    "project trust is the user's decision; run quip trust from your own terminal";
+
 /// Proxies bounded newline-framed requests without mixing diagnostics into stdout.
 pub async fn proxy_rpc(
     client: &mut Client,
