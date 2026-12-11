@@ -173,7 +173,12 @@ impl Menu {
     /// whitespace-separated token appears in it in order, ignoring case. Equal
     /// scores keep the menu's order of built-ins, templates, then extension
     /// commands, and an empty query lists them all in that order.
+    ///
+    /// A name that starts with `skill:` is ranked by the rest of the name,
+    /// and those that match only with the prefix follow all other matches,
+    /// ranked among themselves by the whole name, as in the reference agent.
     pub(super) fn refresh(&mut self, before_cursor: &str) {
+        const SKILL: &str = "skill:";
         self.close();
         let trimmed = before_cursor.trim_start();
         let Some(prefix) = trimmed.strip_prefix('/').filter(|prefix| {
@@ -182,8 +187,22 @@ impl Menu {
             return;
         };
         self.start = before_cursor.len() - trimmed.len();
-        let commands = (0..COMMANDS.len() + self.templates.len() + self.extensions.len()).collect();
-        self.matches = fuzzy_filter(commands, prefix, |&index| self.command(index).0);
+        let count = COMMANDS.len() + self.templates.len() + self.extensions.len();
+        let mut matches = fuzzy_filter((0..count).collect(), prefix, |&index| {
+            let name = self.command(index).0;
+            name.strip_prefix(SKILL).unwrap_or(name)
+        });
+        let mut matched = vec![false; count];
+        for &index in &matches {
+            matched[index] = true;
+        }
+        let prefixed = (0..count)
+            .filter(|&index| !matched[index] && self.command(index).0.starts_with(SKILL))
+            .collect();
+        matches.extend(fuzzy_filter(prefixed, prefix, |&index| {
+            self.command(index).0
+        }));
+        self.matches = matches;
         self.selected = 0;
     }
 
@@ -740,5 +759,88 @@ mod tests {
         // Only one run of letters and one of digits is swapped.
         menu.refresh("/notes4o");
         assert!(!menu.open());
+    }
+
+    /// A `skill:` name ranks by the rest of the name, and the ones that
+    /// match only with the prefix follow every other match. The orders are
+    /// the ones the reference agent's 1.8 autocomplete gives for these names
+    /// after the menu's built-ins.
+    #[test]
+    fn skill_names_rank_by_the_rest_of_the_name_and_prefix_only_matches_come_last() {
+        let template = |name: &str| quip_types::PromptTemplateInfo {
+            name: name.into(),
+            description: String::new(),
+            argument_hint: None,
+            path: "fixture.md".into(),
+        };
+        let mut menu = Menu::default();
+        menu.set_templates(
+            &[
+                "skill:fix-slop",
+                "skill:security-review",
+                "skill:simplify",
+                "skillful",
+            ]
+            .map(template),
+        );
+        let mut offered = |draft: &str| -> Vec<String> {
+            menu.refresh(draft);
+            menu.matches
+                .iter()
+                .map(|&index| menu.command(index).0.to_owned())
+                .collect()
+        };
+        // No bare name holds a `k`, so the three skills come last. Ranked
+        // by whole names, they would come first.
+        assert_eq!(
+            offered("/k"),
+            [
+                "skillful",
+                "hotkeys",
+                "fork",
+                "thinking",
+                "skill:fix-slop",
+                "skill:security-review",
+                "skill:simplify",
+            ]
+        );
+        assert_eq!(
+            offered("/kf"),
+            ["skillful", "skill:fix-slop", "skill:simplify"]
+        );
+        assert_eq!(
+            offered("/skill:"),
+            ["skill:fix-slop", "skill:security-review", "skill:simplify"]
+        );
+        assert_eq!(offered("/fix"), ["skill:fix-slop"]);
+        // An empty query keeps the menu's order.
+        assert_eq!(
+            offered("/")[COMMANDS.len()..],
+            [
+                "skill:fix-slop",
+                "skill:security-review",
+                "skill:simplify",
+                "skillful",
+            ]
+        );
+        let rows = offered("/s");
+        assert_eq!(
+            rows[..7],
+            [
+                "settings",
+                "scoped-models",
+                "share",
+                "session",
+                "skill:security-review",
+                "skill:simplify",
+                "skillful",
+            ]
+        );
+        let position = |name: &str| rows.iter().position(|row| row == name).unwrap();
+        assert!(position("skill:fix-slop") < position("resume"));
+        assert_eq!(
+            offered("/se")[..3],
+            ["settings", "session", "skill:security-review"]
+        );
     }
 }
