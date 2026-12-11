@@ -356,6 +356,23 @@ deleted chat as binding it does. A connection must bind an ephemeral chat
 before sending it this request, as for other commands, and an ephemeral chat's
 failures show without their text.
 
+The same protocol has a request that reloads one chat's resources, for
+`/reload`. The daemon restarts the chat's MCP connections, unless a turn runs
+in the chat, and then reads the chat's inventory again, as the startup listing
+shows it, on one of its resource workers, so a slow skill tree holds up
+neither the daemon's other requests nor the chat's other connections. The
+answer carries the inventory and what happened to the connections: restarted,
+after which the chat's next view or turn connects fresh; not restarted, with
+`MCP servers were not restarted because a turn is running. Run /reload again
+after it finishes.`; or unavailable, for a child chat and for every chat of a
+daemon started without an inference endpoint, which still answers with the
+inventory. Lightpanda is not restarted; Reconnect in `/mcp` checks it again.
+A reload never changes a running turn. Unknown and deleted chats are refused
+as for the MCP request, an ephemeral chat must be bound first, and a stopping
+daemon refuses the request. The terminal's `/reload` does not send it yet: it
+still reads the inventory and restarts the chat's extensions with separate
+requests.
+
 The same protocol has requests to read the project trust of a chat's folder and
 to save a trust choice, for the MCP servers and extensions a project folder
 defines. They answer with the folder's decision and each resource's state
@@ -770,8 +787,8 @@ Current limits:
 - Attachments from a rejected import can remain in the content-addressed blob
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
-  local protocol 2, and those from before the per-chat MCP request use protocol
-  3; this build uses protocol 4. Older daemons still accept lifecycle requests
+  local protocol 2, and those from before the per-chat MCP and reload requests
+  use protocol 3; this build uses protocol 4. Older daemons still accept lifecycle requests
   such as `quip restart`. A protocol-3 daemon answers every other request from
   this client with a version mismatch and keeps the connection open. A
   protocol-2 daemon does the same for the requests it can read but closes the
