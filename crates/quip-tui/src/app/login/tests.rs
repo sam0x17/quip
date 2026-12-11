@@ -855,21 +855,22 @@ fn a_codex_pipe_row_names_codexs_own_login_and_its_plan_usage() {
     });
     assert_eq!(
         status_phrase(&codex),
-        "ready: ChatGPT login (plus) via Codex pipe"
+        "ready: ChatGPT login (plus) via Codex pipe, plan 12%/40%"
     );
+    // Before Codex reports the plan's usage, the login alone.
+    if let Some(transport) = codex.transport.as_mut() {
+        transport.plan_usage = None;
+    }
     assert_eq!(
-        codex
-            .transport
-            .as_ref()
-            .and_then(|transport| transport.plan_usage.as_ref())
-            .and_then(quip_types::PlanUsage::label)
-            .as_deref(),
-        Some("plan 12%/40%")
+        status_phrase(&codex),
+        "ready: ChatGPT login (plus) via Codex pipe"
     );
 }
 
+/// The footer keeps its fixed fields: a Codex pipe model's plan usage shows
+/// on `/model`'s detail line and in `/login`, never in the footer.
 #[test]
-fn the_footer_shows_the_plan_usage_of_a_codex_pipe_model_only() {
+fn the_plan_usage_of_a_codex_pipe_model_stays_out_of_the_footer() {
     let mut app = attached();
     let mut state = model_state(&app);
     state.models.push(quip_types::ChatModel {
@@ -937,5 +938,6 @@ fn the_footer_shows_the_plan_usage_of_a_codex_pipe_model_only() {
         error: None,
     });
     let shown = footer(&mut app);
-    assert!(shown.contains("plan 12%"), "{shown}");
+    assert!(shown.contains("gpt-5.5"), "{shown}");
+    assert!(!shown.contains("plan 12%"), "{shown}");
 }

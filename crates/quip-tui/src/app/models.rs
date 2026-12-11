@@ -117,22 +117,6 @@ impl Controls {
         current_model(state).map(ChatModel::label)
     }
 
-    /// The plan usage the chat's model draws on, when it goes through the
-    /// Codex pipe and Codex reported it (CP §11.3): "plan 12%/40%".
-    pub(super) fn plan_usage(&self) -> Option<String> {
-        let state = self.state.as_ref()?;
-        let provider = current_model(state)?.external.as_ref()?.provider_id;
-        state
-            .providers
-            .iter()
-            .find(|status| status.provider_id == provider)?
-            .transport
-            .as_ref()?
-            .plan_usage
-            .as_ref()?
-            .label()
-    }
-
     pub(super) fn multiple_providers(&self) -> bool {
         self.state.as_ref().is_some_and(|state| {
             let models = model_pool(state, !state.preferences.scoped_models.is_empty());
@@ -1269,7 +1253,8 @@ impl Modal {
         rows.push(Line::raw(""));
         let detail = match panel.focus {
             Focus::List => model.map(|model| {
-                // Through the Codex pipe the login is Codex's own: say whose.
+                // Through the Codex pipe the login is Codex's own: say whose,
+                // and the plan usage it draws on once Codex reported it.
                 let login = model
                     .external
                     .as_ref()
@@ -1280,7 +1265,7 @@ impl Modal {
                             .find(|status| status.provider_id == external.provider_id)
                     })
                     .and_then(|status| status.transport.as_ref())
-                    .map(|transport| format!(", {}", transport.login))
+                    .map(|transport| format!(", {}", super::login::transport_login(transport)))
                     .unwrap_or_default();
                 let via = model
                     .external

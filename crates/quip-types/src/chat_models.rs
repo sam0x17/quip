@@ -464,8 +464,8 @@ pub struct PlanUsage {
 }
 
 impl PlanUsage {
-    /// The footer's text: `plan 12%/40%`, `plan 12%`, or `None` without a
-    /// figure.
+    /// The text `/login` and `/model` add after the login: `plan 12%/40%`,
+    /// `plan 12%`, or `None` without a figure.
     pub fn label(&self) -> Option<String> {
         match (self.primary_percent, self.secondary_percent) {
             (Some(primary), Some(secondary)) => Some(format!("plan {primary}%/{secondary}%")),

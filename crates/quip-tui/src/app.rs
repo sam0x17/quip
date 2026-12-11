@@ -2641,6 +2641,46 @@ mod tests {
         );
     }
 
+    /// Through the Codex pipe, `/model`'s detail line names Codex's own
+    /// login and, once Codex reported it, the plan usage the model draws on.
+    #[test]
+    fn a_codex_pipe_row_names_codexs_login_and_plan_usage_on_its_detail_line() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        let mut row = codex_row("gpt-5.5", "GPT-5.5", false);
+        if let Some(external) = row.external.as_mut() {
+            external.endpoint_label = "Codex pipe".into();
+            external.via = None;
+        }
+        state.models.push(row);
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Codex,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: "Codex pipe".into(),
+            transport: Some(quip_types::ProviderTransport {
+                transport: "codex-pipe".into(),
+                kind: "chatgpt".into(),
+                login: "ChatGPT login (plus)".into(),
+                plan_usage: Some(quip_types::PlanUsage {
+                    primary_percent: Some(12),
+                    secondary_percent: Some(40),
+                }),
+            }),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 140);
+        let expected = "Model Name: GPT-5.5 via Codex pipe, ChatGPT login (plus), plan 12%/40%.";
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+    }
+
     #[test]
     fn an_unusable_provider_shows_one_dim_status_line_and_no_rows() {
         let mut app = attached();

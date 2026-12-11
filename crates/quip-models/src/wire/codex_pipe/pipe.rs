@@ -13,7 +13,7 @@
 //!   connection and kept: its type and plan only (CP §3.1). An
 //!   `account/updated` notification, an unauthorized step or the
 //!   connection's end forgets it. `account/rateLimits/updated` keeps the
-//!   plan's usage for the footer (CP §11.3).
+//!   plan's usage for `/login` and `/model` (CP §11.3).
 //! - **Sweep.** Every lease of this `CODEX_HOME` that no live pipe holds,
 //!   the leftovers of a Quip that crashed or of a connection that was lost,
 //!   gets `turn/interrupt` when it names a turn, then `thread/unsubscribe`,
