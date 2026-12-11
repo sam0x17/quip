@@ -262,19 +262,27 @@ journal format or the library APIs.
 
 - The listing below the startup header is now a row that counts the loaded
   skills, prompts, extensions and context files, such as `Loaded 31 skills,
-  4 prompts, 2 extensions, 3 context files · ctrl+o to list`, and one row of
-  counts for each diagnostic section, such as `2 skill names found twice; the
-  first copy is used · ctrl+o for details`, so a long listing no longer
-  pushes the header and logo off the screen. Ctrl+O lists every section in
-  full, as before. With `quiet_startup` the count of what loaded stays
-  hidden and the diagnostic rows still show. The status line's note of
-  further extension problems now points at Ctrl+O.
+  4 prompts, 2 extensions, 3 context files`, and one row of counts for each
+  diagnostic section, such as `2 skills have differing copies; first copies
+  used` or `1 problem loading prompts`, so a long listing no longer pushes the
+  header and logo off the screen. The last row ends with `· ctrl+o for
+  details`. Ctrl+O lists every section in full, as before, from the top of
+  the screen in an empty fullscreen chat, and names a skill or extension
+  after its path when the path does not give the name. The header and listing
+  start collapsed even with `expand_tool_output` on. With `quiet_startup` the
+  count of what loaded stays hidden and the diagnostic rows still show. The
+  status line's note of further extension problems names the key that shows
+  them.
 - A skill or prompt template found again under a later root is no longer
-  reported as a name collision when its bytes match the one that loaded,
-  such as a skill kept in both `~/.codex/skills` and `~/.claude/skills`, nor
-  is a template file reached again through a link, as a skill file already
-  was not. A copy whose text differs is still reported, and the first copy
-  is still the one used.
+  reported as a name collision when it is a copy of the one that loaded, such
+  as a skill kept in both `~/.codex/skills` and `~/.claude/skills`: a template
+  with the same bytes, or a skill with the same bytes, the same files beside
+  its `SKILL.md` by path, kind and size, and the same plugin. A template file
+  reached again through a link is skipped silently too, as a skill file
+  already was. A copy that differs is still reported, and the first copy is
+  still the one used.
+- At 80 columns the startup header's intro wraps between words, and a key
+  hint that does not fit beside the logo is left out rather than cut off.
 - `/reload` asks the daemon to reload the chat: it restarts the chat's MCP
   connections, unless a turn runs, and its extension processes, then lists
   its context files, templates, skills and extensions again and rebuilds the
