@@ -36,13 +36,22 @@ fn fixture_command(prepared: &PreparedOmlx) -> Command {
     command
 }
 
+/// Written by a mock server whose port was taken before it could listen.
+const PORT_TAKEN: &str = "port-taken";
+
 pub(crate) async fn start_mock(base: &Path) -> Result<OmlxEngine, OmlxError> {
-    // Other parallel tests can claim the ephemeral port after we release it.
+    // Other parallel tests can claim the ephemeral port after we release it:
+    // before the engine checks it, or, as the mock server reports, after the
+    // check and before the server listens, when it exits like a crash. An
+    // outgoing connection's local port is one such claim.
     for _ in 0..5 {
         let prepared = prepared(base, spare_port());
         let command = fixture_command(&prepared);
         match OmlxEngine::start(&prepared, command, Duration::from_secs(5)).await {
             Err(OmlxError::AddressInUse) => continue,
+            Err(OmlxError::StartupExit) if fs::remove_file(base.join(PORT_TAKEN)).is_ok() => {
+                continue;
+            }
             result => return result,
         }
     }
@@ -55,7 +64,14 @@ fn mock_server() {
     let Ok(port) = std::env::var("QUIP_OMLX_TEST_PORT") else {
         return;
     };
-    let listen = TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap())).unwrap();
+    let listen = match TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap())) {
+        Ok(listen) => listen,
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            fs::write(PORT_TAKEN, &port).unwrap();
+            return;
+        }
+        Err(error) => panic!("mock server could not listen: {error}"),
+    };
     for stream in listen.incoming() {
         let mut stream = stream.unwrap();
         let mut reader = BufReader::new(&stream);
