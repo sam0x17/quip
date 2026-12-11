@@ -2,7 +2,7 @@
 //! `proc_pid_rusage` through `libproc`.
 //!
 //! The decoders run on every platform so their tests do; only
-//! [`SystemMac`], the reader, needs macOS. A [`MacReader`] hands over raw
+//! `SystemMac`, the reader, needs macOS. A [`MacReader`] hands over raw
 //! values, so a fake one exercises the same decoders. The workspace forbids
 //! `unsafe` code, so struct-valued sysctls arrive as bytes and are decoded
 //! with bounds checks.
@@ -15,7 +15,7 @@ pub const FREE_LEVEL_SYSCTL: &str = "kern.memorystatus_level";
 pub const SWAP_USAGE_SYSCTL: &str = "vm.swapusage";
 
 /// Raw memory readings of a Mac: `proc_pid_rusage` counters and sysctl
-/// values. [`SystemMac`] reads the running Mac; tests substitute fakes.
+/// values. `SystemMac` reads the running Mac; tests substitute fakes.
 pub trait MacReader: Send + Sync {
     /// `ri_phys_footprint`, `ri_lifetime_max_phys_footprint` and
     /// `ri_proc_start_abstime` of process `pid`, readable for the user's own
