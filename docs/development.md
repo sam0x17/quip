@@ -1070,10 +1070,12 @@ and context files...` in the editor's place, which takes every key but a double
 Ctrl+C, while the daemon reloads the chat's resources and the terminal reads
 its settings file again off the UI thread. The daemon restarts the chat's MCP
 connections, unless a turn runs in the chat, and its extension processes, and
-lists the chat's context files, templates, skills and extensions again. Nothing
-changes until both halves answer. Then, as Pi rebuilds its chat, earlier
-status, warning and error lines leave the transcript, a Show thinking choice
-saved in `/appearance` since the terminal last applied one takes effect, while
+lists the chat's context files, templates, skills and extensions again. Other
+chats keep their MCP connections and extension processes, and Lightpanda is not
+restarted; Reconnect in `/mcp` checks it again. Nothing changes until both
+halves answer. Then, as Pi rebuilds its chat, earlier status, warning and
+error lines leave the transcript, a Show thinking choice saved in
+`/appearance` since the terminal last applied one takes effect, while
 a Ctrl+T choice, which Pi saves and this terminal does not, and the Ctrl+O
 state stay, and the startup listing and the slash menu follow the new
 resources. A warning says when the MCP servers were not restarted because a
@@ -1468,6 +1470,15 @@ test at a live installation's state directory. The
 [Pi baseline](baseline-parity.md) records the fixture source and expected
 projection behavior. Its committed fixtures can be consumed without installing
 Pi; recapturing them requires the pinned Pi and Node versions recorded there.
+
+Terminal parity is checked against the installed Pi 1.8.0 in a real
+pseudo-terminal. A local script drives Pi and a Quip binary built from the
+checkout with the same keys at the same size, with fake model endpoints, fake
+MCP servers where a check needs them, and temporary HOME, state and config
+directories. It compares each screen's text and visible styles after named
+allowances, such as the logo or a settings path. The scripts and captures stay
+under the ignored `.local/verification/`, and [progress](progress.md) records
+what they showed.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.
