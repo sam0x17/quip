@@ -3486,7 +3486,7 @@ each one:
 | Flag | Effect |
 | --- | --- |
 | `-c`, `--continue` | Continue the most recent root chat in this directory |
-| `-r`, `--resume` | Open the cross-project picker |
+| `-r`, `--resume` | Open the cross-project picker (terminal only) |
 | `--session ID\|PREFIX\|FILE` | Open a chat by its ID, the start of one, or a session file, imported first |
 | `--fork ID\|PREFIX\|FILE` | Copy a chat's active path into a new chat in this directory |
 | `-n`, `--name NAME` | Name the chat the command line opens |

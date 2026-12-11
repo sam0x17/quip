@@ -408,6 +408,19 @@ fn another_subcommand_refuses_the_chat_flags_and_aliases() {
     }
 }
 
+/// `-r` opens the picker, which needs the terminal, so print mode refuses it
+/// with a prompt before the daemon is asked.
+#[test]
+fn the_picker_flag_is_refused_in_print_mode() {
+    let fixture = Fixture::new();
+    for arguments in [&["-p", "-r", "hi"][..], &["--print", "--resume", "hi"]] {
+        fixture.refused(
+            arguments,
+            "quip: the session picker needs a terminal; use --session ID for print mode\n",
+        );
+    }
+}
+
 /// `--fork` refuses every other way to choose the chat, in any spelling and
 /// also when the parser refuses those together, and an empty `--fork` or
 /// `--session`, in the reference CLI's words and before the daemon is asked.
