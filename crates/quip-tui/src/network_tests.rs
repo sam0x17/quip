@@ -3840,31 +3840,34 @@ async fn other_skill_command_failures_keep_the_draft() {
     .unwrap();
 }
 
+fn queue(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
+    move |session, branch| Action::QueueInput {
+        session_id: session.id,
+        branch_id: branch.id,
+        lease: RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        },
+        kind: QueuedInputKind::Steering,
+        text: typed.into(),
+        attachments: Vec::new(),
+    }
+}
+
+/// The typed and expanded text of the input `sent` queues.
+fn queued(sent: Option<ClientAction>) -> (String, Option<String>) {
+    let Some(ClientAction::Execute(request)) = sent else {
+        panic!("expected the input to be queued");
+    };
+    let Command::QueueInput { input, .. } = request.command else {
+        panic!("expected queued input");
+    };
+    (input.text, input.expanded)
+}
+
 #[tokio::test]
 async fn queued_skill_commands_freeze_the_block_or_the_typed_text() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let queue = |typed: &'static str| {
-            move |session: Session, branch: Branch| Action::QueueInput {
-                session_id: session.id,
-                branch_id: branch.id,
-                lease: RunLease {
-                    run_id: RunId::new(),
-                    epoch: 1,
-                },
-                kind: QueuedInputKind::Steering,
-                text: typed.into(),
-                attachments: Vec::new(),
-            }
-        };
-        let queued = |sent: Option<ClientAction>| {
-            let Some(ClientAction::Execute(request)) = sent else {
-                panic!("expected the input to be queued");
-            };
-            let Command::QueueInput { input, .. } = request.command else {
-                panic!("expected queued input");
-            };
-            (input.text, input.expanded)
-        };
         let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>";
         let (sent, _) = expand_then_send(
             queue("/skill:fixture"),
@@ -3898,6 +3901,80 @@ async fn queued_skill_commands_freeze_the_block_or_the_typed_text() {
         .await;
         assert_eq!(queued(sent), ("/skill:broken".into(), None));
         assert_eq!(load_failures(&updates), [message.as_str()]);
+    })
+    .await
+    .unwrap();
+}
+
+/// Pi's editor submits its text trimmed, so a newline or tab typed or pasted
+/// after a skill's name does not become part of the name, which no skill
+/// has. A launch prompt is expanded as given, as Pi's initial message is.
+#[tokio::test]
+async fn the_editors_commands_lose_trailing_whitespace_before_expansion() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>";
+        let (sent, _) = expand_then_send(
+            submit("/skill:fixture\n"),
+            "/skill:fixture",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), block);
+        let (sent, _) = expand_then_send(
+            submit("/skill:fixture go \u{3000}\n\t"),
+            "/skill:fixture go",
+            Ok(ServerResult::ExpandedPrompt(Some(format!("{block}\n\ngo")))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), format!("{block}\n\ngo"));
+        let (sent, _) = expand_then_send(
+            queue("/skill:fixture\t"),
+            "/skill:fixture",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(
+            queued(sent),
+            ("/skill:fixture\t".into(), Some(block.into()))
+        );
+        // Templates are trimmed the same way.
+        let (sent, _) = expand_then_send(
+            submit("/review first\n"),
+            "/review first",
+            Ok(ServerResult::ExpandedPrompt(Some("expanded".into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), "expanded");
+
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            reply(&mut stream, &request, ServerResult::ExpandedPrompt(None)).await;
+            request.action
+        });
+        let mut worker = worker(paths);
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch.clone());
+        let prompt = UserPrompt::new("/skill:fixture\n".into(), Vec::new());
+        assert_eq!(
+            worker
+                .expand_template(session.id, branch.id, &prompt, false)
+                .await
+                .unwrap(),
+            None
+        );
+        drop(worker);
+        assert!(matches!(
+            server.await.unwrap(),
+            ClientAction::ExpandPromptTemplate { input, .. } if input == "/skill:fixture\n"
+        ));
     })
     .await
     .unwrap();

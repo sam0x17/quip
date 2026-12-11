@@ -691,12 +691,18 @@ impl Worker {
         prompt
     }
 
+    /// The daemon's expansion of `prompt` as a `/skill:` command or a prompt
+    /// template, or `None` to send it as typed. `editor` marks the editor's
+    /// submitted or queued text: Pi's editor trims it before expansion, and
+    /// the listing named its template, so a daemon without one reports a
+    /// stale listing. A launch prompt is expanded as given, as Pi's initial
+    /// message is, and sent as typed when nothing has its name.
     async fn expand_template(
         &mut self,
         session_id: SessionId,
         branch_id: BranchId,
         prompt: &UserPrompt,
-        required: bool,
+        editor: bool,
     ) -> Result<Option<String>, TuiError> {
         if self
             .attached
@@ -712,6 +718,12 @@ impl Worker {
             .filter(|input| crate::prompt_template_name(input).is_some())
         else {
             return Ok(None);
+        };
+        // A trailing newline or tab would otherwise end a skill's name.
+        let input = if editor {
+            input.trim_end_matches(skill_block::is_js_whitespace)
+        } else {
+            input
         };
         // Pi sends a `/skill:` command as typed when no skill has its name,
         // and after reporting a skill it could not read. The daemon runs
@@ -747,7 +759,7 @@ impl Worker {
             ServerResult::ExpandedPrompt(Some(_)) => Err(TuiError::Message(
                 "Expanded template is empty or exceeds 4 MiB.".into(),
             )),
-            ServerResult::ExpandedPrompt(None) if !required || skill.is_some() => Ok(None),
+            ServerResult::ExpandedPrompt(None) if !editor || skill.is_some() => Ok(None),
             ServerResult::ExpandedPrompt(None) => Err(TuiError::Message(
                 "This template is no longer available. Use /reload to refresh commands.".into(),
             )),
