@@ -19,7 +19,7 @@
 //! first request after the turn ends.
 
 use crate::{
-    Result, RuntimeError, SettingsError, SettingsStore,
+    Result, RuntimeError, Settings, SettingsError, SettingsStore,
     settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
 };
 use quip_agent::executor::{

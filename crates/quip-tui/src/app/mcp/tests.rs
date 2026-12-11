@@ -746,6 +746,8 @@ fn server_messages_outlive_the_manager_but_not_the_chat() {
             branch: branch.clone(),
             nodes: Vec::new(),
             run: None,
+            names: Default::default(),
+            summaries: Default::default(),
         });
     }
     assert_eq!(reopen(&mut app, &mut messages, "off"), "");
@@ -1302,6 +1304,8 @@ fn an_unclear_reconnect_asks_with_pis_selector_in_the_editors_place() {
         branch: app.branch.clone().unwrap(),
         nodes: Vec::new(),
         run: None,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     assert!(!app.mcp.is_open());
 }
@@ -1495,6 +1499,8 @@ fn views_for_another_chat_are_dropped_and_attaching_another_chat_closes_the_mana
         branch: branch.clone(),
         nodes: Vec::new(),
         run: None,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     assert!(app.mcp.panel.is_some());
     let mut another = session;
@@ -1506,6 +1512,8 @@ fn views_for_another_chat_are_dropped_and_attaching_another_chat_closes_the_mana
         branch,
         nodes: Vec::new(),
         run: None,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     assert!(app.mcp.panel.is_none());
 }
@@ -1538,6 +1546,8 @@ fn closing_the_manager_stops_its_polling_even_with_a_full_action_queue() {
         branch: app.branch.clone().unwrap(),
         nodes: Vec::new(),
         run: None,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     assert_eq!(closed.try_recv(), Err(TryRecvError::Closed));
 }
@@ -1703,6 +1713,8 @@ fn mcp_arguments_complete_like_pi_from_the_chats_latest_view() {
         branch: app.branch.clone().unwrap(),
         nodes: Vec::new(),
         run: None,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     assert_eq!(arguments(&app, "reconnect "), None);
 }

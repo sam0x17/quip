@@ -675,6 +675,7 @@ mod tests {
             description: "Shadowed".into(),
             argument_hint: None,
             path: "fixture.md".into(),
+            scope: Default::default(),
         }]);
         menu.refresh("/env");
         assert!(!listed(&menu), "a template named env is not offered");

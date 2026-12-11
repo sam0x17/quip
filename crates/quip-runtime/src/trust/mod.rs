@@ -38,10 +38,10 @@ use std::path::{Component, Path};
 /// The daemon's answer to `GetProjectTrust` and `SetProjectTrust` until it
 /// evaluates project trust. No project resource starts in the meantime.
 pub(crate) fn not_available() -> ProtocolError {
-    ProtocolError {
-        code: ErrorCode::InvalidRequest,
-        message: "project trust is not available in this daemon yet".into(),
-    }
+    ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        "project trust is not available in this daemon yet",
+    )
 }
 
 /// What a project resource starts.

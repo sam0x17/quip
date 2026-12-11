@@ -194,7 +194,7 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
 | `immediate` | `[agents.permissions]`, `lightpanda` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback` | The next time the daemon uses it, such as before a tool call or the next mail decision; `pirate_face_fallback` at the start of the next model download |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `default_project_trust` | The next time the daemon uses it, such as before a tool call or the next mail decision; `pirate_face_fallback` at the start of the next model download, and `default_project_trust` at the next project-trust read |
 | `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |

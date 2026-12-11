@@ -1800,10 +1800,10 @@ fn serve_answers(
                                 ephemeral: answers.ephemeral,
                             })
                         }
-                        ClientAction::BindSession { session_id } => Err(ProtocolError {
-                            code: ErrorCode::NotFound,
-                            message: format!("session {session_id} was not found"),
-                        }),
+                        ClientAction::BindSession { session_id } => Err(ProtocolError::new(
+                            ErrorCode::NotFound,
+                            format!("session {session_id} was not found"),
+                        )),
                         ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
                         ClientAction::GetSessionResources { session_id } if *session_id == id => {
                             tokio::time::sleep(answers.read_delay).await;
@@ -1847,7 +1847,7 @@ fn serve_answers(
     (server, requests)
 }
 
-fn drain(requests: &mut Seen) -> Vec<(usize, ClientAction)> {
+fn drain_requests(requests: &mut Seen) -> Vec<(usize, ClientAction)> {
     let mut seen = Vec::new();
     while let Ok(request) = requests.try_recv() {
         seen.push(request);
@@ -1896,7 +1896,7 @@ async fn a_slow_inventory_arrives_on_its_own_connection_while_the_worker_keeps_a
         assert!(rx.try_recv().is_err());
         server.abort();
 
-        let seen = drain(&mut requests);
+        let seen = drain_requests(&mut requests);
         let worker_requests: Vec<_> = seen.iter().filter(|(connection, _)| *connection == 0).collect();
         assert_eq!(worker_requests.len(), 3, "{seen:?}");
         assert!(worker_requests.iter().all(
@@ -1952,7 +1952,7 @@ async fn a_slow_ephemeral_inventory_arrives_on_the_connection_that_keeps_the_cha
         server.abort();
 
         // One connection, bound once, carried everything.
-        let seen = drain(&mut requests);
+        let seen = drain_requests(&mut requests);
         let actions: Vec<_> = seen
             .iter()
             .map(|(connection, action)| {
@@ -2048,7 +2048,7 @@ async fn a_reload_runs_on_its_own_connection_while_the_worker_keeps_answering() 
         assert!(worker.ask(active_run).await.is_ok());
         server.abort();
 
-        let seen = drain(&mut requests);
+        let seen = drain_requests(&mut requests);
         assert!(
             seen.iter()
                 .filter(|(connection, _)| *connection == 0)
@@ -2114,7 +2114,7 @@ async fn a_reload_that_times_out_fails_and_leaves_the_worker_connection_open() {
         // never used for it and still answers.
         assert!(worker.ask(active_run).await.is_ok());
         server.abort();
-        let seen = drain(&mut requests);
+        let seen = drain_requests(&mut requests);
         let worker_requests: Vec<_> = seen
             .iter()
             .filter(|(connection, _)| *connection == 0)
@@ -2151,10 +2151,10 @@ async fn a_read_that_a_failed_reload_overtook_still_arrives() {
             &inventory,
             Answers {
                 read_delay: Duration::from_millis(400),
-                reload_refusal: Some(ProtocolError {
-                    code: ErrorCode::Busy,
-                    message: "busy: the daemon is stopping".into(),
-                }),
+                reload_refusal: Some(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "busy: the daemon is stopping",
+                )),
                 ..Answers::default()
             },
         );
@@ -2240,6 +2240,8 @@ fn running_run(session: &Session) -> Run {
         reason: None,
         pause_requested: false,
         pause_reason: None,
+        final_response: Default::default(),
+        model_retry: Default::default(),
     }
 }
 
@@ -2282,7 +2284,7 @@ async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_o
         ));
         server.abort();
 
-        let seen = drain(&mut requests);
+        let seen = drain_requests(&mut requests);
         let read_on = seen
             .iter()
             .find(|(_, action)| matches!(action, ClientAction::GetSessionResources { .. }))
@@ -2346,7 +2348,7 @@ async fn an_ephemeral_read_uses_the_worker_connection_when_the_turn_ended_meanwh
                 if session_id == id && received == inventory
         ));
         server.abort();
-        let seen = drain(&mut requests);
+        let seen = drain_requests(&mut requests);
         assert!(
             seen.iter().any(|(connection, action)| *connection == 0
                 && matches!(action, ClientAction::GetSessionResources { .. })),
@@ -2450,7 +2452,7 @@ async fn an_ephemeral_reload_answers_on_the_connection_that_keeps_the_chat_bound
         server.abort();
 
         // The worker's connection, bound once, carried the reload.
-        let seen = drain(&mut requests);
+        let seen = drain_requests(&mut requests);
         let worker_requests: Vec<_> = seen
             .iter()
             .filter(|(connection, _)| *connection == 0)
@@ -3573,10 +3575,10 @@ async fn the_attach_report_connects_until_a_view_succeeds_and_waits_at_most_its_
         // connecting.
         let (server, mut seen) = mcp_daemon(listener, move |index, _| {
             if index == 0 {
-                Err(ProtocolError {
-                    code: ErrorCode::Busy,
-                    message: "busy: the daemon is starting".into(),
-                })
+                Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "busy: the daemon is starting",
+                ))
             } else {
                 Ok(mcp_row(id, McpConnectionState::Connecting, 1))
             }
@@ -3658,10 +3660,10 @@ async fn mcp_subcommands_wait_for_the_attach_connects_and_reconnects_for_their_a
             1 => Ok(failed(1)),
             2 => Ok(mcp_row(id, McpConnectionState::Connecting, 2)),
             3 | 4 => Ok(mcp_row(id, McpConnectionState::Connected, 2)),
-            5 => Err(ProtocolError {
-                code: ErrorCode::Busy,
-                message: "busy: the daemon is stopping".into(),
-            }),
+            5 => Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "busy: the daemon is stopping",
+            )),
             6 => Ok(failed(3)),
             _ => Ok(mcp_row(id, McpConnectionState::Connecting, 4)),
         });
@@ -3910,10 +3912,7 @@ async fn expand_twice_then_send(
             return None;
         }
         let request: ClientRequest = serde_json::from_str(&line).unwrap();
-        let refusal = ProtocolError {
-            code: ErrorCode::Conflict,
-            message: "fixture refusal".into(),
-        };
+        let refusal = ProtocolError::new(ErrorCode::Conflict, "fixture refusal");
         reply_result(&mut stream, &request, Err(refusal)).await;
         Some(request.action)
     });
@@ -3996,10 +3995,7 @@ async fn skill_commands_send_the_daemons_block_or_the_typed_text() {
         // same error again.
         let message = skill_block::skill_load_error("broken", "skill body exceeds its byte limit");
         let unreadable = || {
-            Err(ProtocolError {
-                code: ErrorCode::InvalidRequest,
-                message: message.clone(),
-            })
+            Err(ProtocolError::new(ErrorCode::InvalidRequest, message.clone()))
         };
         for (template, sent) in [
             (
@@ -4032,24 +4028,24 @@ async fn other_skill_command_failures_keep_the_draft() {
         for (typed, error) in [
             (
                 "/skill:edit go",
-                ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: skill_block::skill_load_error("other", "reason"),
-                },
+                ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    skill_block::skill_load_error("other", "reason"),
+                ),
             ),
             (
                 "/skill:edit go",
-                ProtocolError {
-                    code: ErrorCode::Busy,
-                    message: skill_block::skill_load_error("edit", "reason"),
-                },
+                ProtocolError::new(
+                    ErrorCode::Busy,
+                    skill_block::skill_load_error("edit", "reason"),
+                ),
             ),
             (
                 "/skill:edit go",
-                ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: "expanded skill command exceeds its byte limit".into(),
-                },
+                ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "expanded skill command exceeds its byte limit",
+                ),
             ),
         ] {
             let (sent, updates) =
@@ -4068,14 +4064,14 @@ async fn other_skill_command_failures_keep_the_draft() {
             submit("/skill:edit go"),
             "/skill:edit go",
             vec![
-                Err(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: message.clone(),
-                }),
-                Err(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: "settings are invalid".into(),
-                }),
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    message.clone(),
+                )),
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "settings are invalid",
+                )),
             ],
             Duration::ZERO,
         )
@@ -4104,10 +4100,10 @@ async fn other_skill_command_failures_keep_the_draft() {
         let (sent, updates) = expand_then_send(
             submit("/review go"),
             "/review go",
-            Err(ProtocolError {
-                code: ErrorCode::InvalidRequest,
-                message: skill_block::skill_load_error("review", "reason"),
-            }),
+            Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                skill_block::skill_load_error("review", "reason"),
+            )),
             Duration::ZERO,
         )
         .await;
@@ -4182,10 +4178,7 @@ async fn queued_skill_commands_freeze_the_block_or_the_typed_text() {
                 queue("/skill:broken"),
                 "/skill:broken",
                 vec![
-                    Err(ProtocolError {
-                        code: ErrorCode::InvalidRequest,
-                        message: message.clone(),
-                    }),
+                    Err(ProtocolError::new(ErrorCode::InvalidRequest, message.clone())),
                     Ok(template),
                 ],
                 Duration::ZERO,

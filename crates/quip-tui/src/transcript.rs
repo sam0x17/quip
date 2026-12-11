@@ -2075,7 +2075,12 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section(&fragment(name), &body, Kind::Skill(SkillCard::loaded()), tone);
+                    self.section(
+                        &fragment(name),
+                        &body,
+                        Kind::Skill(SkillCard::loaded()),
+                        tone,
+                    );
                 }
             }
             if matches!(

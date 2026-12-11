@@ -1,5 +1,5 @@
 use super::*;
-use crate::{AuthReference, Settings};
+use crate::{AuthReference, RuntimePaths, Settings};
 use quip_agent::bridge::StoredArtifacts;
 use quip_store::BlobStore;
 use quip_tools::native::{ObserverFuture, ProcessObserver, ToolLimits};
@@ -121,7 +121,14 @@ impl Fixture {
             Clock(Arc::new(move || start + *elapsed.lock().unwrap()))
         };
         Self {
-            servers: McpServers::with_clock(&paths, true, clock, IDLE_TIMEOUT).unwrap(),
+            servers: McpServers::with_clock(
+                store.clone(),
+                view::settings_path(&paths),
+                true,
+                Arc::new(Notify::new()),
+                clock,
+                IDLE_TIMEOUT,
+            ),
             root,
             store,
             elapsed,
@@ -138,9 +145,7 @@ impl Fixture {
             run_id: RunId::new(),
             epoch: 1,
         };
-        self.servers
-            .turn(session, lease, &environment, false)
-            .unwrap()
+        self.servers.turn(session, lease, &environment, false)
     }
 
     fn status(&self, name: &str) -> McpServerStatus {
@@ -200,6 +205,7 @@ impl Fixture {
                 BlobStore::open(self.root.path().join("blobs")).unwrap(),
             ))),
             process_observer: Arc::new(Processes),
+            jobs: None,
         }
     }
 }
@@ -261,7 +267,7 @@ async fn a_slow_call_delays_neither_discovery_nor_calls_of_another_server() {
     let notes = fixture.settings("notes");
     let tools = timeout(
         Duration::from_secs(2),
-        second.server_definitions("notes", &notes, &cancellation),
+        second.server_definitions(second.chat().unwrap(), "notes", &notes, &cancellation),
     )
     .await
     .expect("discovery waited for another server's call")
@@ -355,7 +361,7 @@ async fn a_failed_connect_stays_until_a_connect_succeeds_or_the_settings_change(
     fixture.change("notes");
     assert_eq!(fixture.status("notes").last_error, None);
     fixture.servers.reap();
-    assert!(turn.chat.health.lock().unwrap().is_empty());
+    assert!(turn.chat.get().unwrap().health.lock().unwrap().is_empty());
     drop(turn);
     fixture.servers.shutdown().await.unwrap();
 }
@@ -444,12 +450,18 @@ async fn a_session_that_drops_during_a_turn_stops_counting_as_connected() {
     .expect("reap kept counting a closed session as connected");
     // The turn keeps the session, which is no failure until a request finds
     // it closed.
-    assert!(turn.chat.existing_slot("drops").is_some_and(|slot| {
-        slot.open.try_lock().is_ok_and(|open| {
-            open.as_ref()
-                .is_some_and(|entry| !entry.session.is_connected())
-        })
-    }));
+    assert!(
+        turn.chat
+            .get()
+            .unwrap()
+            .existing_slot("drops")
+            .is_some_and(|slot| {
+                slot.open.try_lock().is_ok_and(|open| {
+                    open.as_ref()
+                        .is_some_and(|entry| !entry.session.is_connected())
+                })
+            })
+    );
     assert_eq!(fixture.status("drops").last_error, None);
     drop(turn);
     fixture.servers.shutdown().await.unwrap();

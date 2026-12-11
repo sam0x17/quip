@@ -1125,10 +1125,10 @@ async fn skill_commands_expand_to_pis_block_before_templates() {
     let args = "a".repeat(MAX_STORED_TEXT_BYTES - 64);
     assert_eq!(
         expand(&mut client, session.id, &format!("/skill:fixture {args}")).await,
-        Err(ProtocolError {
-            code: ErrorCode::InvalidRequest,
-            message: "expanded skill command exceeds its byte limit".into(),
-        })
+        Err(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            "expanded skill command exceeds its byte limit"
+        ))
     );
     drop(client);
     daemon.stop().await;
@@ -1160,11 +1160,10 @@ async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
         .await;
     assert_eq!(
         expand(&mut client, session.id, "/skill:broken now").await,
-        Err(ProtocolError {
-            code: ErrorCode::InvalidRequest,
-            message: "Skill \"broken\" could not be loaded: skill body exceeds its byte limit"
-                .into(),
-        })
+        Err(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            "Skill \"broken\" could not be loaded: skill body exceeds its byte limit"
+        ))
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:bytes now").await,

@@ -129,17 +129,18 @@ pub fn discover_with_cancellation(
             Err(error) => walker.warn(&paths.claude.join("plugins"), error.to_string()),
         }
     }
-    if settings.builtin
-        && let Some(root) = &paths.builtin
-    {
-        if !root.is_absolute() {
-            return Err(SkillError::Configuration(
-                "the built-in skill root must be absolute",
-            ));
+    let builtin = match &paths.builtin {
+        Some(root) if settings.builtin => {
+            if !root.is_absolute() {
+                return Err(SkillError::Configuration(
+                    "the built-in skill root must be absolute",
+                ));
+            }
+            Some(Root::quip(root.clone(), SkillSource::Builtin))
         }
-        roots.push((root.clone(), SkillSource::Builtin, None));
-    }
-    if roots.len() > limits.max_roots {
+        _ => None,
+    };
+    if roots.len() + usize::from(builtin.is_some()) > limits.max_roots {
         return Err(SkillError::Configuration("too many total skill roots"));
     }
     for root in &roots {
@@ -164,6 +165,14 @@ pub fn discover_with_cancellation(
             walker.visit_root(root);
         }
         walker.project = None;
+    }
+    // The skills shipped with Quip come after every other root, so a skill of
+    // any other source with the same name replaces one.
+    if let Some(root) = &builtin {
+        super::check_cancelled(cancellation)?;
+        if !walker.exhausted {
+            walker.visit_root(root);
+        }
     }
     super::check_cancelled(cancellation)?;
     Ok(walker.catalog)

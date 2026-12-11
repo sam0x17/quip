@@ -96,6 +96,7 @@ fn kind(source: &SkillSource) -> &'static str {
         SkillSource::ClaudePlugin { .. } => "plugin",
         SkillSource::User { .. } => "user",
         SkillSource::Project { .. } => "project",
+        SkillSource::Builtin => "builtin",
     }
 }
 

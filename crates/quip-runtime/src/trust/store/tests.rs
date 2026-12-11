@@ -324,7 +324,7 @@ fn a_write_waits_for_the_store_lock() {
     });
     assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
     assert!(!store.path().exists(), "nothing was written while locked");
-    fs2::FileExt::unlock(&held).unwrap();
+    // Dropping the lock releases it.
     drop(held);
     receiver.recv_timeout(Duration::from_secs(10)).unwrap();
     writer.join().unwrap();

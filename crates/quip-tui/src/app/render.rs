@@ -609,13 +609,7 @@ impl App {
         // the terminal's scrollback, could change it.
         if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
             self.logo_frame = 0;
-            let rows = header(
-                width,
-                self.tools,
-                0,
-                &self.resources,
-                &self.extension_issues,
-            );
+            let rows = header(width, self.tools, 0);
             for (line, row) in surface.document.iter_mut().zip(rows) {
                 *line = row;
             }
@@ -851,7 +845,11 @@ impl App {
         live: &Live<'_>,
     ) -> (Vec<Line<'static>>, Option<usize>, Vec<(String, usize)>) {
         let Some(preview) = &self.preview else {
-            return (self.transcript.streaming_notice_rows(width, ..), None, Vec::new());
+            return (
+                self.transcript.streaming_notice_rows(width, ..),
+                None,
+                Vec::new(),
+            );
         };
         let mut lines = Vec::new();
         let mut calls = Vec::new();

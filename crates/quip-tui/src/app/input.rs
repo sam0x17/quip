@@ -393,21 +393,13 @@ impl App {
         false
     }
 
-    /// Pi's Ctrl+O, which its extension selector passes on as well.
-    pub(super) fn toggle_tool_output(&mut self) {
-        self.tools = !self.tools;
-        self.transcript.set_visibility(self.thinking, self.tools);
-        let state = if self.tools { "expanded" } else { "collapsed" };
-        self.transcript
-            .add_notice(format!("Tool output: {state}"), true);
-    }
-
     /// The transcript is on screen unless the standalone picker owns it.
     fn transcript_visible(&self) -> bool {
         !(self.screen == Screen::Picker && self.session.is_none())
     }
 
-    /// Ctrl+O, which Pi's questions in a chat pass on too.
+    /// Ctrl+O, which Pi's questions in a chat and its extension selector
+    /// pass on too.
     pub(super) fn toggle_tool_output(&mut self) {
         // A second Ctrl+O while the first waits for patches leaves the
         // transcript as it is.

@@ -272,10 +272,7 @@ impl From<TrustError> for quip_types::ProtocolError {
                 ErrorCode::Internal
             }
         };
-        Self {
-            code,
-            message: error.to_string(),
-        }
+        Self::new(code, error.to_string())
     }
 }
 
@@ -422,11 +419,10 @@ impl TrustStore {
     ) -> Result<T, TrustError> {
         let directory =
             Directory::create(&self.directory).map_err(|error| self.directory_error(error))?;
-        let _lock = StoreLock(
-            directory
-                .lock(LOCK)
-                .map_err(|error| self.directory_error(error))?,
-        );
+        // Dropping the lock releases it.
+        let _lock = directory
+            .lock(LOCK)
+            .map_err(|error| self.directory_error(error))?;
         let invalid = || TrustError::StoreInvalid(self.path().display().to_string());
         let mut file = match directory.read(FILE, MAX_STORE_BYTES) {
             Ok(None) => StoreFile::empty(),
@@ -540,15 +536,6 @@ impl TrustStore {
 
     fn lock_cache(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// The open store lock; dropping it releases the lock.
-struct StoreLock(fs::File);
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
     }
 }
 

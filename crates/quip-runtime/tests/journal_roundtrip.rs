@@ -908,8 +908,7 @@ async fn project_trust_requests_are_refused_until_the_daemon_evaluates_trust() {
                 &error,
                 RuntimeError::Remote(ProtocolError {
                     code: ErrorCode::InvalidRequest,
-                    message,
-                }) if message == "project trust is not available in this daemon yet"
+                    message, .. }) if message == "project trust is not available in this daemon yet"
             ),
             "{error:?}"
         );

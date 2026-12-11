@@ -476,6 +476,7 @@ impl Supervisor {
                 .transpose()?,
             mcp: McpServers::new(
                 settings.clone(),
+                crate::mcp::view::settings_path(paths),
                 config.agents_from_settings,
                 tool_signal.clone(),
             ),

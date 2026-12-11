@@ -907,6 +907,8 @@ fn a_skill_commands_chat_has_the_same_name_with_or_without_its_picker_row() {
             created_at: 1,
         }],
         run: None,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     // Without a picker row the transcript names the chat, which shows the
     // message as a skill card.

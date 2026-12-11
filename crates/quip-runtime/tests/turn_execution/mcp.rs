@@ -406,7 +406,7 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
     assert!(
         matches!(
             &refused,
-            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message }))
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. }))
                 if message == "bind the ephemeral session before sending commands"
         ),
         "{refused:?}"
@@ -465,7 +465,7 @@ async fn either_daemon_refuses_mcp_requests_for_unknown_or_deleted_chats() {
         assert!(
             matches!(
                 &result,
-                Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::NotFound, message }))
+                Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::NotFound, message, .. }))
                     if expected.is_none_or(|expected| message == expected)
             ),
             "{result:?}"

@@ -4,8 +4,8 @@
 //! still consumes model context when advertised. Loading does not execute hooks,
 //! expand permissions, or promote skill text above the user's instructions.
 
-mod command;
 mod builtin;
+mod command;
 mod discovery;
 mod files;
 mod ignores;
@@ -19,11 +19,11 @@ pub use prompt::load_skill_definition;
 #[cfg(feature = "native")]
 pub use tool::ActiveSkill;
 
-pub use command::{body, invocation_text};
 pub use builtin::{
     BUILTIN_SKILLS, BUILTIN_SKILLS_VERSION, BuiltinSkill, MaterializedSkills, builtin_root,
     materialize_builtin,
 };
+pub use command::{body, invocation_text};
 pub use discovery::{discover, discover_with_cancellation};
 use files::Fingerprint;
 use serde::{Deserialize, Serialize};
@@ -233,9 +233,6 @@ pub enum SkillSource {
     Project {
         #[serde(skip)]
         root: PathBuf,
-    },
-    ClaudePlugin {
-        plugin: String,
     },
     /// Shipped with Quip. A skill of any other source with the same name
     /// shadows it without a diagnostic.

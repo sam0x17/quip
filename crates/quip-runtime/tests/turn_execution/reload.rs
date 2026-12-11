@@ -19,7 +19,7 @@ fn refused(result: Result<ServerResult, RuntimeError>, code: ErrorCode, expected
     assert!(
         matches!(
             &result,
-            Err(RuntimeError::Remote(ProtocolError { code: found, message }))
+            Err(RuntimeError::Remote(ProtocolError { code: found, message, .. }))
                 if *found == code && expected.is_none_or(|expected| message == expected)
         ),
         "{result:?}"

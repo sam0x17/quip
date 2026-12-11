@@ -446,7 +446,7 @@ impl Inventory<'_> {
             && self.root
             && !extensions::restricted(settings, turns.agents_from_settings)
         {
-            inventory.extensions = extensions::discover(settings)
+            inventory.extensions = extensions::discover(&settings.extensions)
                 .into_iter()
                 .filter(extensions::may_launch)
                 .map(|extension| ExtensionInfo {
@@ -503,14 +503,16 @@ impl Inventory<'_> {
                 // Where discovery found it, as Pi lists a skill's file.
                 path: skill.origin().to_string_lossy().into_owned(),
                 // A project root's skill is Pi's `project` skill. Every
-                // other source is a user-wide one, which Pi lists as `user`.
+                // other source, the skills shipped with Quip included, is a
+                // user-wide one, which Pi lists as `user`.
                 scope: match &skill.source {
                     SkillSource::Project { .. } => ResourceScope::Project,
                     SkillSource::User { .. }
                     | SkillSource::Additional
                     | SkillSource::Codex
                     | SkillSource::Claude
-                    | SkillSource::ClaudePlugin { .. } => ResourceScope::User,
+                    | SkillSource::ClaudePlugin { .. }
+                    | SkillSource::Builtin => ResourceScope::User,
                 },
                 package: match &skill.source {
                     SkillSource::ClaudePlugin { plugin } => Some(format!("plugin:{plugin}")),
@@ -518,7 +520,8 @@ impl Inventory<'_> {
                     | SkillSource::Codex
                     | SkillSource::Claude
                     | SkillSource::User { .. }
-                    | SkillSource::Project { .. } => None,
+                    | SkillSource::Project { .. }
+                    | SkillSource::Builtin => None,
                 },
                 model_invocable: !skill.disable_model_invocation,
             })

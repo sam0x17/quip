@@ -19,7 +19,8 @@
 pub(crate) mod view;
 
 use crate::{
-    Result, RuntimeError, SettingsError, SettingsStore, browser::Browsers,
+    Result, RuntimeError, SettingsError, SettingsStore,
+    browser::Browsers,
     settings::{AgentsRead, McpServerSettings},
 };
 use quip_agent::executor::{Cause, ExternalToolFuture, ExternalTools, permission_refusal};

@@ -68,10 +68,10 @@ mod state;
 mod transfer;
 #[cfg(feature = "client")]
 mod transfer_client;
-#[cfg(feature = "client")]
-pub mod turn;
 #[cfg(feature = "server")]
 pub mod trust;
+#[cfg(feature = "client")]
+pub mod turn;
 #[cfg(feature = "server")]
 pub mod update_queue;
 

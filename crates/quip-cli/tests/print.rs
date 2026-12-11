@@ -1289,10 +1289,7 @@ fn skill_commands_send_the_block_the_template_or_the_typed_text_after_a_skill_th
 {
     let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>\n\nx";
     let unreadable = skill_block::skill_load_error("broken", "skill body exceeds its byte limit");
-    let refused = |message: &str| ProtocolError {
-        code: ErrorCode::InvalidRequest,
-        message: message.into(),
-    };
+    let refused = |message: &str| ProtocolError::new(ErrorCode::InvalidRequest, message);
     let expanded = |text: Option<&str>| Ok(ServerResult::ExpandedPrompt(text.map(str::to_owned)));
     // Each case is the command, the daemon's answers to its expansion and
     // then to its expansion as a template only, the text sent, if any, and

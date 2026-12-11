@@ -43,6 +43,7 @@ impl Source for Host {
                 appearance: Appearance {
                     hide_thinking: self.0.load(Ordering::SeqCst),
                     expand_tool_output: false,
+                    collapse: Default::default(),
                 },
                 ..Draft::default()
             },
@@ -65,6 +66,7 @@ impl Session for Saves {
             Ok(Applied {
                 message: "Settings saved. New turns use them.".into(),
                 profile: None,
+                retry: Default::default(),
             })
         })
     }
@@ -122,6 +124,9 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
         tools: Vec::new(),
         usage: TokenUsage::default(),
         truncated: false,
+        settings_keys: Default::default(),
+        text_offset: Default::default(),
+        thinking_offset: Default::default(),
     };
     app.update(Update::Preview(preview.clone()));
     assert!(!enter(&mut app, "/reload", &tx));
@@ -175,6 +180,8 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         branch: branch.clone(),
         nodes: vec![prompt.clone()],
         older: false,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     let run = running(&app);
     app.update(Update::Run(Some(run.clone())));
@@ -188,6 +195,9 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         tools: Vec::new(),
         usage: TokenUsage::default(),
         truncated: false,
+        settings_keys: Default::default(),
+        text_offset: Default::default(),
+        thinking_offset: Default::default(),
     }));
     assert!(!enter(&mut app, "/reload", &tx));
     let order = |app: &mut App, needles: &[&str]| {
@@ -222,6 +232,8 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         branch,
         nodes: vec![prompt, reply],
         older: false,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     order(
         &mut app,
@@ -457,6 +469,7 @@ async fn a_reload_keeps_a_ctrl_t_choice_unless_the_saved_choice_changed() {
     app.apply_appearance(Appearance {
         hide_thinking: false,
         expand_tool_output: false,
+        collapse: Default::default(),
     });
     let ctrl_t = key(KeyCode::Char('t'), KeyModifiers::CONTROL);
     app.key(ctrl_t, &tx);
@@ -531,6 +544,8 @@ fn leaving_the_chat_ends_its_reload_without_a_message() {
         branch: other.branch.clone().unwrap(),
         nodes: Vec::new(),
         run: None,
+        names: Default::default(),
+        summaries: Default::default(),
     });
     assert!(app.reload.is_none());
     app.update(Update::Reloaded {
