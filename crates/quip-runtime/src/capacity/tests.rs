@@ -367,9 +367,11 @@ fn a_context_pin_caps_a_receipt_and_applies_without_one() {
     assert_eq!(llama.resolve_lookup(ReceiptLookup::Missing).limit, 184_320);
 }
 
-/// `allow_partial_offload` measures another profile, and only with it may a
-/// context pin run past the full-offload measurement; an automatic context
-/// still follows the measurement.
+/// Only with `allow_partial_offload` may a context pin run past the
+/// full-offload measurement; an automatic context still follows the
+/// measurement. Every probe measures entirely on the GPU, so the setting
+/// leaves the profile alone, and a receipt measured under either setting
+/// applies under the other.
 #[test]
 fn partial_offload_lets_a_pin_exceed_the_full_offload_measurement() {
     let partial = |context: Option<u32>| {
@@ -381,10 +383,19 @@ fn partial_offload_lets_a_pin_exceed_the_full_offload_measurement() {
     };
     let pinned = partial(Some(262_144));
     assert!(pinned.allow_partial_offload);
-    assert_ne!(
-        pinned.profile.backend_revision,
-        llama_target(Some(262_144)).profile.backend_revision
-    );
+    assert_eq!(pinned.profile, llama_target(Some(262_144)).profile);
+    let (_root, state) = state();
+    let (full, spilling) = (llama_target(None), partial(None));
+    write_receipt(
+        &state,
+        &CapacityReceipt::new(full.profile.clone(), 184_320, MEASURED_AT, "probe"),
+    )
+    .unwrap();
+    for target in [&full, &spilling] {
+        let resolved = target.resolve(&state);
+        assert_eq!(resolved.limit, 184_320);
+        assert!(resolved.measured.is_some(), "{resolved:?}");
+    }
     let spilled = pinned.resolve_lookup(matched(&pinned, 184_320));
     assert_eq!(spilled.limit, 262_144);
     assert_eq!(

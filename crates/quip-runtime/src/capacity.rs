@@ -377,8 +377,10 @@ impl CapacityTarget {
 
     /// The managed llama.cpp target on a host with the facts `host`. `tier`
     /// is the installed quantization tier of `managed.model`. Its id names
-    /// the weights, and its files feed the preset digest, as does
-    /// `allow_partial_offload`, which changes the placement keys.
+    /// the weights, and its files feed the preset digest.
+    /// `allow_partial_offload` lets a context pin exceed the measurement but
+    /// leaves the profile alone: every probe measures the ceiling entirely
+    /// on the GPU, so a receipt applies under either setting.
     pub(crate) fn llama(
         managed: &ManagedLlamaSettings,
         tier: GgufTier,
@@ -399,9 +401,7 @@ impl CapacityTarget {
                     short_digest(&crate::engine::linux_provision::binary_identity()),
                     short_digest(&crate::engine::linux_provision::runtime_identity()),
                     short_digest(&crate::engine::llama::capacity_preset_digest(
-                        entry.id,
-                        tier.files,
-                        allow_partial_offload,
+                        entry.id, tier.files,
                     )),
                 ),
                 model: entry.id.into(),

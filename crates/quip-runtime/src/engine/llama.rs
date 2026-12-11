@@ -844,22 +844,16 @@ impl PresetText {
 /// `ctx-size` and `predict`, which the capacity receipt decides, the router's
 /// arguments, the per-image token limit, where full offload puts the
 /// installed tier's weights and projector, and the placement rules that judge
-/// a load full. `files` are that tier's files. `allow_partial_offload`
-/// changes the placement keys; without it the digest is the one receipts
-/// were measured with before the setting existed.
+/// a load full. `files` are that tier's files. The placement keys are
+/// always full offload's: every probe measures the ceiling with them,
+/// whatever `allow_partial_offload` says, so a receipt holds the same
+/// measurement under either setting and stays valid when it changes.
 pub(crate) fn capacity_preset_digest(
     model_id: &str,
     files: quip_models::catalog::LinuxModelFiles,
-    allow_partial_offload: bool,
 ) -> String {
     // The limits are placeholders; the digest leaves them out.
-    let preset = PresetText::new(
-        model_id,
-        files.weights,
-        32_768,
-        1_024,
-        Compute::of(true, allow_partial_offload),
-    );
+    let preset = PresetText::new(model_id, files.weights, 32_768, 1_024, Compute::FullOffload);
     capacity_digest(
         &preset.text(),
         WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),

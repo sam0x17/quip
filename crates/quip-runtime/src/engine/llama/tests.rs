@@ -295,14 +295,22 @@ fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
     let entry =
         quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
     let files = quip_models::catalog::linux_model_files(entry);
-    let digest = capacity_preset_digest(entry.id, files, false);
+    let digest = capacity_preset_digest(entry.id, files);
     assert!(
         digest.starts_with("sha256:") && digest.len() == 71,
         "{digest}"
     );
-    assert_eq!(digest, capacity_preset_digest(entry.id, files, false));
-    // `allow_partial_offload` measures another profile.
-    assert_ne!(digest, capacity_preset_digest(entry.id, files, true));
+    assert_eq!(digest, capacity_preset_digest(entry.id, files));
+    // Every probe measures with the full-offload keys, so the receipt's
+    // digest is theirs whatever `allow_partial_offload` says.
+    let full = PresetText::new(entry.id, files.weights, 32_768, 1_024, Compute::FullOffload);
+    assert_eq!(
+        digest,
+        capacity_digest(
+            &full.text(),
+            WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+        )
+    );
 }
 
 #[test]

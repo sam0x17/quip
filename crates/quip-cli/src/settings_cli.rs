@@ -409,6 +409,12 @@ mod tests {
                 ..Settings::default()
             })
             .unwrap();
+        let profile = |settings: &Settings| {
+            quip_runtime::capacity::CapacityTarget::for_settings(settings)
+                .unwrap()
+                .profile
+        };
+        let measured = profile(&store.load().unwrap().settings);
         let set_key = |key: &str, value: &str| {
             SettingsAction::Set(Set {
                 key: key.into(),
@@ -433,6 +439,9 @@ mod tests {
         assert!(saved.settings.capacity.allow_partial_offload);
         assert_eq!(saved.settings.system_prompt, "keep me");
         assert!(saved.toml.contains("[capacity]"), "{}", saved.toml);
+        // Neither key changes the profile a receipt is measured for, so the
+        // receipt still applies.
+        assert_eq!(profile(&saved.settings), measured);
 
         let refused = run(paths.clone(), set_key("capacity.auto_probe", "always"))
             .await
