@@ -1028,7 +1028,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
                         ));
                     }
                 }
-                Err(requirement) => prediction.error = Some(requirement),
+                Err(no_tier) => prediction.error = Some(no_tier.to_string()),
             }
             prediction.vram = Some(vram);
         }

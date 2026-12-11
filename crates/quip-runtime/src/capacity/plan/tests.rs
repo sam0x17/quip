@@ -331,12 +331,13 @@ fn too_little_vram_fails_with_the_exact_requirement_before_any_download() {
     let plan = plan_quantization(ladder(), &inputs(14_950 * MIB));
     assert_eq!(
         plan.chosen,
-        Err(
-            "needs 20,081 MiB of free GPU memory for a 32,768-token context with Q3_K_M \
-             (weights 16,363 + projector 858 + context 1,804 + reserve 1,056); this GPU has \
-             14,950 MiB free"
+        Err(NoTier::Busy {
+            tier: "Q3_K_M".into(),
+            requirement: "needs 20,081 MiB of free GPU memory for a 32,768-token context with \
+                          Q3_K_M (weights 16,363 + projector 858 + context 1,804 + reserve \
+                          1,056); this GPU has 14,950 MiB free"
                 .into()
-        )
+        })
     );
     assert!(plan.candidates.iter().all(|candidate| !candidate.eligible));
     // One MiB short of the requirement still fails; the requirement fits.
@@ -414,9 +415,10 @@ fn only_pinned_llama_tiers_are_offered_and_others_sort_without_being_chosen() {
         })
         .collect();
     let plan = plan_quantization(&unpinned, &inputs(QUALIFIED_FREE));
+    assert_eq!(plan.chosen, Err(NoTier::Unpinned));
     assert_eq!(
-        plan.chosen,
-        Err("no quantization tier of this model has download pins for llama.cpp".into())
+        NoTier::Unpinned.to_string(),
+        "no quantization tier of this model has download pins for llama.cpp"
     );
 }
 
@@ -1509,6 +1511,21 @@ fn a_split_needs_each_tiers_layer_layout() {
     // One GPU needs no layout.
     let one = plan_quantization(&pinned_ladder(), &inputs(32_000 * MIB));
     assert_eq!(one.chosen.unwrap().tier, "Q4_K_M");
+    // When the only pinned tier has no layout, no free memory helps, and
+    // the refusal reads like the other requirements, after the tier.
+    let only_q4: Vec<QuantTier> = pinned_ladder()
+        .into_iter()
+        .filter(|tier| tier.id == "Q4_K_M")
+        .collect();
+    assert_eq!(
+        plan_quantization(&only_q4, &two_gpus()).chosen,
+        Err(NoTier::Unfit {
+            tier: "Q4_K_M".into(),
+            requirement: "needs per-layer sizes for a split across 2 GPUs with Q4_K_M, which \
+                          this release does not have"
+                .into()
+        })
+    );
 
     let laid_out: Vec<QuantTier> = pinned_ladder()
         .into_iter()
@@ -1554,11 +1571,12 @@ fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
     );
     assert_eq!(
         busy.chosen,
-        Err(
-            "needs 10,862 MiB of free memory on GPU 1 (GPU-00000001…) for its share of a \
-             32,768-token context with Q3_K_M; it has 9,872 MiB free"
+        Err(NoTier::Busy {
+            tier: "Q3_K_M".into(),
+            requirement: "needs 10,862 MiB of free memory on GPU 1 (GPU-00000001…) for its \
+                          share of a 32,768-token context with Q3_K_M; it has 9,872 MiB free"
                 .into()
-        )
+        })
     );
     assert!(busy.candidates.iter().all(|candidate| !candidate.eligible));
     // With 10,862 MiB free it holds the minimum.
@@ -1578,13 +1596,15 @@ fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
         device.memory_total_mib = 8_192;
     }
     let small = plan_quantization(ladder(), &small);
+    // No free memory would help, so the refusal is not one to wait out.
     assert_eq!(
         small.chosen,
-        Err(
-            "needs 12,485 MiB of memory on GPU 0 (GPU-00000000…) for its share of a \
-             32,768-token context with Q3_K_M, more than its 8,192 MiB in total"
+        Err(NoTier::Unfit {
+            tier: "Q3_K_M".into(),
+            requirement: "needs 12,485 MiB of memory on GPU 0 (GPU-00000000…) for its share of \
+                          a 32,768-token context with Q3_K_M, more than its 8,192 MiB in total"
                 .into()
-        )
+        })
     );
 }
 

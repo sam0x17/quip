@@ -38,8 +38,8 @@ pub use memory::{
     ssd_ple_suggestion,
 };
 pub use quantization::{
-    DeviceFree, DevicePrediction, QuantizationInputs, QuantizationPlan, TierChoice, TierSplit,
-    plan_quantization,
+    DeviceFree, DevicePrediction, NoTier, QuantizationInputs, QuantizationPlan, TierChoice,
+    TierSplit, plan_quantization,
 };
 pub use report::{PROBE_PLAN_SCHEMA, PlanContext, PlanGpus, ProbePlan, probe_duration};
 pub use split::{

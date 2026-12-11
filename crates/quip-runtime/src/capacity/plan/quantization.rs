@@ -12,6 +12,7 @@ use super::{
 };
 use crate::capacity::{QuantizationCandidate, grouped};
 use quip_models::catalog::{QuantTier, TierFileRole, sort_ladder};
+use std::fmt;
 
 /// One GPU the plan may put the model on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +90,39 @@ pub struct QuantizationPlan {
     pub candidates: Vec<QuantizationCandidate>,
     /// The chosen pinned tier, or the exact requirement no pinned tier
     /// meets, which setup prints before any download.
-    pub chosen: Result<TierChoice, String>,
+    pub chosen: Result<TierChoice, NoTier>,
+}
+
+/// Why the plan chooses no tier: what the pinned tier with the smallest
+/// footprint, the one most likely to fit, lacks. Its text is the
+/// requirement, which `quip probe --plan` prints after `Cannot run:`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoTier {
+    /// The tier fits once enough GPU memory is free. `requirement` starts
+    /// with `needs` and names the tier, such as `needs 20,081 MiB of free
+    /// GPU memory for a 32,768-token context with Q3_K_M (…); this GPU has
+    /// 14,950 MiB free`.
+    Busy { tier: String, requirement: String },
+    /// No free memory would let these GPUs hold the tier: a GPU's share is
+    /// larger than its total memory, or the tier has no per-layer sizes
+    /// for a split. `requirement` has the same shape, such as `needs 12,485
+    /// MiB of memory on GPU 0 (…) for its share of a 32,768-token context
+    /// with Q3_K_M, more than its 8,192 MiB in total`.
+    Unfit { tier: String, requirement: String },
+    /// No tier of the ladder has download pins for llama.cpp.
+    Unpinned,
+}
+
+impl fmt::Display for NoTier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy { requirement, .. } | Self::Unfit { requirement, .. } => {
+                formatter.write_str(requirement)
+            }
+            Self::Unpinned => formatter
+                .write_str("no quantization tier of this model has download pins for llama.cpp"),
+        }
+    }
 }
 
 /// A tier's split across several GPUs, once its layout is known.
@@ -308,13 +341,47 @@ impl Gpus<'_> {
         }
     }
 
-    /// The exact requirement of a tier that does not fit the minimum
-    /// context.
+    /// The ladder's reason for a tier that does not fit the minimum
+    /// context: its exact requirement, or that it has no per-layer sizes
+    /// for a split.
     fn requirement(&self, tier: &Evaluated<'_>, model: &VramModel) -> String {
         match &tier.split {
             None if self.split() => no_layout(tier.tier),
-            None => requirement(tier.tier, model, self.single_free()),
-            Some(split) => self.split_requirement(tier.tier, model, split),
+            _ => self.refusal(tier, model).to_string(),
+        }
+    }
+
+    /// Why a tier that does not fit the minimum context cannot be chosen.
+    fn refusal(&self, tier: &Evaluated<'_>, model: &VramModel) -> NoTier {
+        let id = tier.tier.id.to_owned();
+        match &tier.split {
+            None if self.split() => NoTier::Unfit {
+                tier: id,
+                requirement: format!(
+                    "needs per-layer sizes for a split across {} GPUs with {}, which this \
+                     release does not have",
+                    self.inputs.devices.len(),
+                    tier.tier.id
+                ),
+            },
+            None => NoTier::Busy {
+                tier: id,
+                requirement: requirement(tier.tier, model, self.single_free()),
+            },
+            Some(split) => {
+                let requirement = self.split_requirement(tier.tier, model, split);
+                if split.plan.static_ceiling.is_some() {
+                    NoTier::Busy {
+                        tier: id,
+                        requirement,
+                    }
+                } else {
+                    NoTier::Unfit {
+                        tier: id,
+                        requirement,
+                    }
+                }
+            }
         }
     }
 
@@ -586,14 +653,11 @@ pub fn requirement(tier: &QuantTier, model: &VramModel, free_bytes: u64) -> Stri
 
 /// Why nothing can be installed: the requirement of the pinned tier with
 /// the smallest footprint, the one most likely to fit.
-fn no_pinned_tier(gpus: &Gpus<'_>, evaluated: &[Evaluated<'_>]) -> String {
+fn no_pinned_tier(gpus: &Gpus<'_>, evaluated: &[Evaluated<'_>]) -> NoTier {
     evaluated
         .iter()
         .filter(|tier| tier.tier.downloadable())
         .filter_map(|tier| tier.model.map(|model| (tier, model)))
         .min_by_key(|(_, model)| model.resident_bytes())
-        .map_or_else(
-            || "no quantization tier of this model has download pins for llama.cpp".into(),
-            |(tier, model)| gpus.requirement(tier, &model),
-        )
+        .map_or(NoTier::Unpinned, |(tier, model)| gpus.refusal(tier, &model))
 }

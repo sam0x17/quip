@@ -23,8 +23,8 @@ use quip_runtime::{
         grouped,
         host::{Eligibility, EligibilityOptions, GpuChoice, GpuInventory, HostFacts, NvidiaSmi},
         plan::{
-            DeviceFree, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement, QuantizationInputs,
-            plan_quantization,
+            DeviceFree, NoTier, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement,
+            QuantizationInputs, plan_quantization,
         },
     },
     engine::{EngineIntent, read_engine_intent, runs_managed_llama},
@@ -333,11 +333,7 @@ fn plan_linux_setup(
                         }
                         lines.push(line);
                     }
-                    Err(requirement) => notices.push(format!(
-                        "The GPU cannot hold the model now: {} {requirement}. Setup continues, \
-                         and the capacity probe waits until that memory is free.",
-                        tier.id
-                    )),
+                    Err(no_tier) => notices.push(no_tier_notice(no_tier, tier.id)),
                 }
             }
             (None, _) => notices.push(format!(
@@ -384,6 +380,32 @@ fn plan_linux_setup(
         )
     });
     Ok(LinuxSetupPlan { notices, lines })
+}
+
+/// The notice when the plan chooses no tier and setup installs `tier`
+/// without a capacity prediction. Only memory that is busy now is worth
+/// waiting for.
+fn no_tier_notice(no_tier: &NoTier, tier: &str) -> String {
+    match no_tier {
+        NoTier::Busy {
+            tier: needing,
+            requirement,
+        } => format!(
+            "The GPU cannot hold the model now: {needing} {requirement}. Setup continues, and \
+             the capacity probe waits until that memory is free."
+        ),
+        NoTier::Unfit {
+            tier: needing,
+            requirement,
+        } => format!(
+            "The GPUs cannot hold the model: {needing} {requirement}. Setup installs {tier} \
+             without a capacity prediction."
+        ),
+        NoTier::Unpinned => format!(
+            "No quantization tier of this model has download pins for llama.cpp, so setup \
+             installs {tier} without a capacity prediction."
+        ),
+    }
 }
 
 /// The selected GPU's free memory, with Quip's own worker counted as free.
@@ -1380,6 +1402,43 @@ mod preflight_tests {
         assert_eq!(
             result.unwrap().lines[1],
             "Disk: verified Q3_K_M weights in /home/u/.quip/models; nothing to download"
+        );
+    }
+
+    #[test]
+    fn only_busy_memory_is_worth_waiting_for_when_no_tier_fits() {
+        assert_eq!(
+            no_tier_notice(
+                &NoTier::Busy {
+                    tier: "Q3_K_M".into(),
+                    requirement: "needs 20,081 MiB of free GPU memory for a 32,768-token context \
+                                  with Q3_K_M (…); this GPU has 14,950 MiB free"
+                        .into(),
+                },
+                "Q3_K_M"
+            ),
+            "The GPU cannot hold the model now: Q3_K_M needs 20,081 MiB of free GPU memory for \
+             a 32,768-token context with Q3_K_M (…); this GPU has 14,950 MiB free. Setup \
+             continues, and the capacity probe waits until that memory is free."
+        );
+        assert_eq!(
+            no_tier_notice(
+                &NoTier::Unfit {
+                    tier: "Q3_K_M".into(),
+                    requirement: "needs per-layer sizes for a split across 2 GPUs with Q3_K_M, \
+                                  which this release does not have"
+                        .into(),
+                },
+                "Q3_K_M"
+            ),
+            "The GPUs cannot hold the model: Q3_K_M needs per-layer sizes for a split across 2 \
+             GPUs with Q3_K_M, which this release does not have. Setup installs Q3_K_M without \
+             a capacity prediction."
+        );
+        assert_eq!(
+            no_tier_notice(&NoTier::Unpinned, "Q3_K_M"),
+            "No quantization tier of this model has download pins for llama.cpp, so setup \
+             installs Q3_K_M without a capacity prediction."
         );
     }
 
