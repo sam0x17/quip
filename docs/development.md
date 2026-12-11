@@ -1175,7 +1175,14 @@ order, id patterns, a summary only after its boundary) and report failures by
 entry index without content. The Claude writer covers text, images, tool use
 and results, signed and redacted thinking and the compact pair; the Codex
 writer covers prompts, assistant text, function calls and their outputs, in
-Codex's legacy item shapes.
+Codex's legacy item shapes. For the claude-session model transport the Claude
+writer also writes the attachment lines that open a session (environment,
+model and date context, each with a non-empty `rendered` text, refused after
+the first message), can write a one-text user entry or tool result as a
+one-block list (`SingleText::Block`) so the file holds what the request held,
+and returns every entry's line uuid for `--resume-session-at`. It refuses an
+empty or blank text block anywhere, a tool result's included, and caps no
+line: a 28 MB line is written whole. Exports use none of this.
 
 `--json` prints one object:
 
