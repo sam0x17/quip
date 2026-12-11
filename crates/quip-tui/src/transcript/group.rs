@@ -13,7 +13,7 @@
 
 use super::{
     AgentNames, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Place, Region, Rows,
-    Section, ToolPreview, Transcript, TranscriptTheme, agent, compact,
+    Section, ToolPreview, Transcript, TranscriptTheme, TurnNotices, agent, compact,
     tool::{BoxState, render_tool},
 };
 use quip_types::{Collapse, JobId, NodeId, SessionId, ToolSummary};
@@ -95,6 +95,11 @@ pub(super) enum Piece {
     /// A label between entries for a turn that agent mail started or a
     /// one-turn answer run. Like notices, it is drawn on every assembly.
     Label(String),
+    /// The display-only security notices after an entry's calls: a
+    /// high-risk call in a turn that has read data, and a result that looks
+    /// like instructions aimed at the agent. Folding never hides them. Like
+    /// notices, they are drawn on every assembly.
+    Security(Vec<String>),
     /// Where the calls of the last message that have not settled go while
     /// a run is live, with the spawns before them that wait for their
     /// launch tree. They are drawn on every frame, not here (design 3.6).
@@ -120,7 +125,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. } => first(calls),
             Self::Mail { node, item, .. } => Some(Key::Mail(*node, *item)),
-            Self::Notices(..) | Self::Label(_) | Self::Live { .. } => None,
+            Self::Notices(..) | Self::Label(_) | Self::Security(_) | Self::Live { .. } => None,
         }
     }
 
@@ -134,7 +139,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. }
             | Self::Live { calls, .. } => calls.as_slice(),
-            Self::Notices(..) | Self::Label(_) => return false,
+            Self::Notices(..) | Self::Label(_) | Self::Security(_) => return false,
         };
         calls.iter().any(|call| {
             nodes.contains(&call.node) || call.result.is_some_and(|result| nodes.contains(&result))
@@ -826,9 +831,19 @@ impl Transcript {
             after_row: false,
         };
         let mut turns = super::Turns::new(self.earlier_history);
+        let mut turn = TurnNotices {
+            tainted: self.earlier_history,
+            ..TurnNotices::default()
+        };
         for (entry_index, entry) in self.entries.iter().enumerate() {
             for label in turns.before(&entry.turn) {
                 grouping.push(Piece::Label(label));
+            }
+            if matches!(entry.turn, super::TurnMark::User) {
+                turn = TurnNotices {
+                    request: entry.request_text(),
+                    ..TurnNotices::default()
+                };
             }
             if !consumed.contains(&entry_index) {
                 if matches!(
@@ -866,6 +881,18 @@ impl Transcript {
                         absorb: false,
                         levels: entry.levels(&display),
                     });
+                }
+                let security = self.security_notices(
+                    entry,
+                    |section| {
+                        results
+                            .get(&(entry_index, section))
+                            .map(|&index| &self.entries[index])
+                    },
+                    &mut turn,
+                );
+                if !security.is_empty() {
+                    grouping.push(Piece::Security(security));
                 }
             }
             if let Some(label) = turns.after(&entry.turn) {
@@ -1051,6 +1078,9 @@ impl Transcript {
                             });
                         }
                         Piece::Label(text) => super::turn_label(&mut notices, text, width),
+                        Piece::Security(texts) => {
+                            Transcript::render_security(&mut notices, width, texts);
+                        }
                         _ => {}
                     }
                     notices.into_rendered()
@@ -1121,7 +1151,9 @@ impl Transcript {
                     })
                     .is_some_and(|mail| mail.from().is_some_and(|from| agents.contains(&from)));
             }
-            Piece::Entry { .. } | Piece::Notices(..) | Piece::Label(_) => return false,
+            Piece::Entry { .. } | Piece::Notices(..) | Piece::Label(_) | Piece::Security(_) => {
+                return false;
+            }
         };
         calls
             .iter()
@@ -1239,7 +1271,7 @@ impl Transcript {
                     }
                 }
             }
-            Piece::Notices(..) | Piece::Label(_) | Piece::Live { .. } => {}
+            Piece::Notices(..) | Piece::Label(_) | Piece::Security(_) | Piece::Live { .. } => {}
         }
         rows.into_rendered()
     }
