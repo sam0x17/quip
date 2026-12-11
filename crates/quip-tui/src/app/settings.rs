@@ -1,8 +1,14 @@
 mod agents;
+mod theme;
 
+use super::dialog::safe_line;
 use crate::{
     editor::Editor,
     settings::{Draft, ModelSummary, SaveControl, SaveStatus, Session, Snapshot, Source},
+    theme::{
+        Appearance,
+        registry::{Registry, SYSTEM},
+    },
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -44,6 +50,48 @@ pub(super) struct Outcome {
     pub profile: Option<DisplayProfile>,
 }
 
+/// What the Appearance page shows beside the draft, which the app fills in when the panel
+/// opens.
+pub(super) struct Context {
+    /// The themes the Theme submenu offers, `system` first.
+    pub(super) themes: Vec<String>,
+    /// The terminal's appearance, which picks the theme of a `light/dark` pair.
+    pub(super) terminal: Appearance,
+    /// This run's `--use-theme`, which the terminal shows over the saved theme until a theme is
+    /// saved.
+    pub(super) run_theme: Option<String>,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self {
+            themes: Registry::default()
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            terminal: Appearance::Dark,
+            run_theme: None,
+        }
+    }
+}
+
+/// The Appearance page's rows, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppearanceRow {
+    Theme,
+    ShowThinking,
+    ExpandTools,
+    Back,
+}
+
+const APPEARANCE_ROWS: [AppearanceRow; 4] = [
+    AppearanceRow::Theme,
+    AppearanceRow::ShowThinking,
+    AppearanceRow::ExpandTools,
+    AppearanceRow::Back,
+];
+
 pub(super) struct Modal {
     path: PathBuf,
     session: Arc<dyn Session>,
@@ -60,6 +108,10 @@ pub(super) struct Modal {
     external_alias: Option<String>,
     error: Option<String>,
     result: Option<PendingSave>,
+    context: Context,
+    /// Whether a theme was chosen in the Theme submenu, even the saved one. Saving then ends
+    /// `--use-theme`, as choosing a theme in Pi's submenu does.
+    theme_chosen: bool,
 }
 
 struct PendingSave {
@@ -80,6 +132,7 @@ enum Mode {
     Instances,
     Unavailable(&'static str, &'static str),
     Appearance,
+    Theme(Box<theme::Menu>),
     Agents(agents::Page),
     Edit(Box<Edit>),
 }
@@ -150,7 +203,14 @@ impl Modal {
             external_alias: profile.map(|profile| profile.model.clone()),
             error: None,
             result: None,
+            context: Context::default(),
+            theme_chosen: false,
         })
+    }
+
+    /// Show the app's themes, terminal appearance and `--use-theme` on the Appearance page.
+    pub(super) fn set_context(&mut self, context: Context) {
+        self.context = context;
     }
 
     pub(super) fn open_appearance(&mut self) {
@@ -160,6 +220,48 @@ impl Modal {
 
     pub(super) fn changed_appearance(&self) -> Option<quip_types::Appearance> {
         (self.draft.appearance != self.original.appearance).then(|| self.draft.appearance.clone())
+    }
+
+    /// The theme setting the terminal shows while the panel is open: the Theme submenu's
+    /// highlight once it has moved, else a theme chosen in this panel and not saved yet.
+    pub(super) fn theme_preview(&self) -> Option<String> {
+        if let Mode::Theme(menu) = &self.mode
+            && let Some(preview) = menu.preview()
+        {
+            return Some(preview.to_owned());
+        }
+        self.theme_chosen.then(|| self.theme_setting().to_owned())
+    }
+
+    /// The theme setting a save wrote, and whether a theme was chosen in this panel.
+    pub(super) fn saved_theme(&self) -> (Option<String>, bool) {
+        (self.draft.appearance.theme.clone(), self.theme_chosen)
+    }
+
+    /// The draft's theme setting, `system` without one, as Pi's `getThemeSelection() ||
+    /// SYSTEM_THEME_NAME`.
+    fn theme_setting(&self) -> &str {
+        self.draft
+            .appearance
+            .theme
+            .as_deref()
+            .filter(|theme| !theme.is_empty())
+            .unwrap_or(SYSTEM)
+    }
+
+    /// `Theme: <setting>`, and ` (this run: <name>)` while `--use-theme` names another.
+    fn theme_label(&self) -> String {
+        let setting = self.theme_setting();
+        let mut label = format!("Theme: {}", safe_line(setting));
+        if let Some(run) = self
+            .context
+            .run_theme
+            .as_deref()
+            .filter(|run| *run != setting)
+        {
+            label.push_str(&format!(" (this run: {})", safe_line(run)));
+        }
+        label
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -201,10 +303,30 @@ impl Modal {
             return Effect::Stay;
         };
         if let Some(&(_, index)) = self.hit_rows.iter().find(|(y, _)| *y == relative) {
+            if self.result.is_none()
+                && let Mode::Theme(menu) = &mut self.mode
+            {
+                let outcome = menu.click(index);
+                self.theme_outcome(outcome);
+                return Effect::Stay;
+            }
             self.selected = index;
             return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         }
         Effect::Stay
+    }
+
+    /// One mouse wheel step. Pi's theme lists move without wrapping; the other pages take it
+    /// as an arrow key.
+    pub(super) fn wheel(&mut self, down: bool) -> Effect {
+        if self.result.is_none()
+            && let Mode::Theme(menu) = &mut self.mode
+        {
+            menu.wheel(down);
+            return Effect::Stay;
+        }
+        let code = if down { KeyCode::Down } else { KeyCode::Up };
+        self.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
@@ -218,6 +340,11 @@ impl Modal {
             return Effect::Stay;
         }
         self.error = None;
+        if let Mode::Theme(menu) = &mut self.mode {
+            let outcome = menu.key(key);
+            self.theme_outcome(outcome);
+            return Effect::Stay;
+        }
         if cancel {
             if matches!(self.mode, Mode::Main) {
                 return Effect::Close;
@@ -243,9 +370,9 @@ impl Modal {
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
-            Mode::Appearance => 3,
+            Mode::Appearance => APPEARANCE_ROWS.len(),
             Mode::Unavailable(..) => 1,
-            Mode::Edit(_) => unreachable!(),
+            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
         };
         self.selected = self
             .selected
@@ -256,14 +383,18 @@ impl Modal {
             if matches!(self.mode, Mode::Agents(agents::Page::Permissions)) && self.agent_toggle() {
                 return Effect::Stay;
             }
+            let appearance = &mut self.draft.appearance;
             let toggle = match (&self.mode, self.selected) {
                 (Mode::Main, 3) => self.draft.lightpanda.as_mut(),
                 (Mode::Main, 5) => Some(&mut self.draft.skills_enabled),
                 (Mode::Main, 6) => Some(&mut self.draft.codex_skills),
                 (Mode::Main, 7) => Some(&mut self.draft.claude_skills),
                 (Mode::Main, 11) => Some(&mut self.draft.auto_update),
-                (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
-                (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
+                (Mode::Appearance, row) => match APPEARANCE_ROWS[row] {
+                    AppearanceRow::ShowThinking => Some(&mut appearance.hide_thinking),
+                    AppearanceRow::ExpandTools => Some(&mut appearance.expand_tool_output),
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some(value) = toggle {
@@ -322,12 +453,43 @@ impl Modal {
                     NonZeroU32::new(self.selected as u32 + 1).unwrap();
                 self.accept_edit(candidate);
             }
-            Mode::Appearance => self.show(Mode::Main),
+            Mode::Appearance => match APPEARANCE_ROWS[self.selected] {
+                AppearanceRow::Theme => {
+                    let menu = theme::Menu::open(
+                        self.theme_setting(),
+                        self.context.themes.clone(),
+                        self.context.terminal,
+                    );
+                    self.show(Mode::Theme(Box::new(menu)));
+                }
+                AppearanceRow::Back => self.show(Mode::Main),
+                AppearanceRow::ShowThinking | AppearanceRow::ExpandTools => unreachable!(),
+            },
             Mode::Agents(page) => self.select_agent_option(page),
             Mode::Unavailable(..) => self.show(Mode::Main),
-            Mode::Edit(_) => unreachable!(),
+            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
         }
         Effect::Stay
+    }
+
+    /// Act on what the Theme submenu returned. A chosen theme goes into the draft, `system`
+    /// as no setting, and the page returns to its Theme row, as Pi's `SettingsList` does.
+    fn theme_outcome(&mut self, outcome: theme::Outcome) {
+        match outcome {
+            theme::Outcome::Stay => {}
+            theme::Outcome::Cancel => self.show(Mode::Appearance),
+            theme::Outcome::Choose(setting) => {
+                let mut candidate = self.draft.clone();
+                candidate.appearance.theme = (setting != SYSTEM).then_some(setting);
+                if let Err(error) = self.session.validate(&candidate) {
+                    self.error = Some(error);
+                    return;
+                }
+                self.draft = candidate;
+                self.theme_chosen = true;
+                self.show(Mode::Appearance);
+            }
+        }
     }
 
     pub(super) fn paste(&mut self, text: &str) {
@@ -355,6 +517,7 @@ impl Modal {
             Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_)) => {
                 Mode::Agents(agents::Page::Permissions)
             }
+            Mode::Theme(_) => Mode::Appearance,
             _ => Mode::Main,
         };
         self.show(parent);
@@ -731,14 +894,21 @@ impl Modal {
                                 width,
                                 accent.add_modifier(Modifier::BOLD),
                             );
-                            vec![
-                                checkbox("Show thinking", !self.draft.appearance.hide_thinking),
-                                checkbox(
-                                    "Expand tool output",
-                                    self.draft.appearance.expand_tool_output,
-                                ),
-                                "Back to settings".into(),
-                            ]
+                            APPEARANCE_ROWS
+                                .iter()
+                                .map(|row| match row {
+                                    AppearanceRow::Theme => self.theme_label(),
+                                    AppearanceRow::ShowThinking => checkbox(
+                                        "Show thinking",
+                                        !self.draft.appearance.hide_thinking,
+                                    ),
+                                    AppearanceRow::ExpandTools => checkbox(
+                                        "Expand tool output",
+                                        self.draft.appearance.expand_tool_output,
+                                    ),
+                                    AppearanceRow::Back => "Back to settings".into(),
+                                })
+                                .collect()
                         }
                         _ => unreachable!(),
                     };
@@ -779,6 +949,21 @@ impl Modal {
                     );
                     rows.push(Line::raw(""));
                     rows.push(footer);
+                }
+                Mode::Theme(menu) => {
+                    let error_height = self.error.as_ref().map_or(0, |error| {
+                        let mut lines = Vec::new();
+                        push_text(&mut lines, error, " ", width, muted);
+                        1 + lines.len()
+                    });
+                    let room = usize::from(height).saturating_sub(2 + error_height);
+                    let (lines, hits) = menu.rows(width, room);
+                    let start = rows.len();
+                    self.hit_rows = hits
+                        .into_iter()
+                        .map(|(row, index)| (start + row, index))
+                        .collect();
+                    rows.extend(lines);
                 }
                 Mode::Unavailable(title, explanation) => {
                     push_text(&mut rows, title, " ", width, accent);

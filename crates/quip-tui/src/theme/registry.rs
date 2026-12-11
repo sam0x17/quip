@@ -170,8 +170,6 @@ impl Registry {
 
     /// Pi's `getAvailableThemesWithPaths`: `system` first, then every other name once, sorted
     /// without regard to case and then by code point (Pi uses `localeCompare`).
-    // The settings panel's Theme submenu lists these.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = Vec::new();
         let mut seen = HashSet::from([SYSTEM]);

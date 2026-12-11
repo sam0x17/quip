@@ -215,9 +215,26 @@ prompt and skills. A daemon from before live settings still restarts to apply a
 prompt or skill change. When a daemon is listening but cannot be inspected,
 for example because it does not answer within two seconds, a prompt or skill
 change is saved and the panel reports that its application is pending.
-**Appearance** (also available as `/appearance`) sets the defaults for showing
-thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
-in the current client.
+**Appearance** (also available as `/appearance`) chooses the theme and sets the
+defaults for showing thinking blocks and expanding tool output. Ctrl-T and
+Ctrl-O toggle those views in the current client.
+
+**Theme** opens Pi's theme submenu: `system`, then **automatic**, then every
+other theme the terminal found, with the current one checked. Moving the
+highlight previews that theme across the terminal, and Esc or Ctrl-C goes back
+to the theme shown before. **automatic** opens Pi's automatic menu, which picks
+one theme for a light terminal and one for a dark one; each list previews the
+highlighted theme alone, **Apply** keeps the pair, and **Change mode** returns
+to a single theme, the one the pair shows now. These menus take Pi's keys: the
+arrows, which wrap around, Page Up, Page Down, Enter, Esc and Ctrl-C, Space in
+the automatic menu, and clicks and the mouse wheel in fullscreen; `j` and `k`
+do not move them. A chosen theme stays on screen while the panel is open and
+goes into the draft, and choosing `system` removes the setting. **Save and
+apply changes** applies it at once in this terminal; other terminals use it
+when they start. Discarding the draft returns to the saved theme. While the
+coming `--use-theme` flag selects another theme for the run, the row reads, for
+example, `Theme: dark (this run: light)`, and saving a theme chosen in the
+submenu, even the saved one, ends that override, as in Pi.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
@@ -309,8 +326,9 @@ as written, so a list copied from Pi never makes the settings unreadable. A
 relative entry starts at the config directory, not at the chat's working
 directory as `prompt_paths` does, and a leading `~` names the home directory.
 It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
-NUL. The terminal reads both keys when it starts, and the settings panel cannot
-choose a theme yet, so a change takes effect in the next terminal. Neither is
+NUL. The terminal reads both keys when it starts. A theme saved from the
+settings panel also applies at once in the terminal that saved it; a hand edit,
+or a change to `theme_paths`, takes effect in the next terminal. Neither is
 written at its default, but a `theme_paths = []` written by hand stays in the
 file, and saving it reports no change. A build from before these keys refuses a
 file that contains either key, even `theme_paths = []`, so remove them before

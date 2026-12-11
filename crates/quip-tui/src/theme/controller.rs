@@ -4,6 +4,7 @@
 //! color reports.
 
 use super::{
+    Appearance,
     registry::{Found, Registry, SYSTEM},
     setting,
 };
@@ -57,7 +58,7 @@ impl ThemeController {
     }
 
     /// The theme installed for the setting, without a preview.
-    // The Theme submenu highlights it.
+    // Only tests read it so far.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active(&self) -> &str {
         &self.active
@@ -68,6 +69,22 @@ impl ThemeController {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reports(&self) -> &Reports {
         &self.reports
+    }
+
+    /// This run's `--use-theme`, until a theme the user chose is saved.
+    pub(crate) fn run_override(&self) -> Option<&str> {
+        self.run_override.as_deref()
+    }
+
+    /// The setting the settings panel previews, if any.
+    pub(crate) fn previewing(&self) -> Option<&str> {
+        self.preview.as_deref()
+    }
+
+    /// Pi's `getTerminalTheme`: the reported background's appearance, else `COLORFGBG`'s, else
+    /// dark.
+    pub(crate) fn terminal_appearance(&self) -> Appearance {
+        palette::detect_appearance(&self.reports, self.colorfgbg.as_deref())
     }
 
     /// Whether the terminal renders 24-bit color. Takes effect at the next install.
@@ -92,8 +109,6 @@ impl ThemeController {
     /// Pi's `preview`: show a setting highlighted in the Theme submenu, resolved as a setting is.
     /// A setting Pi cannot resolve shows the active theme, and one that cannot load shows
     /// `system`, without a notice. `None` ends the preview.
-    // The settings panel's Theme submenu previews through it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn preview(&mut self, setting: Option<String>) {
         self.preview = setting;
         self.refresh(false);
@@ -103,8 +118,6 @@ impl ThemeController {
     /// picked a theme in the Theme submenu before saving, even the saved one: Pi's
     /// `onThemeChange` then calls `setThemeSetting`, which ends `--use-theme`. A save that
     /// picked no theme keeps `--use-theme`, as Pi keeps it across a reload of its settings.
-    // The settings panel's Theme row saves through it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn save(&mut self, setting: Option<String>, chosen: bool) -> Option<String> {
         if chosen {
             self.run_override = None;
@@ -115,7 +128,7 @@ impl ThemeController {
     }
 
     fn refresh(&mut self, notify: bool) -> Option<String> {
-        let appearance = palette::detect_appearance(&self.reports, self.colorfgbg.as_deref());
+        let appearance = self.terminal_appearance();
         let selected = self.run_override.as_deref().or(self.setting.as_deref());
         let wanted = selected
             .and_then(|selected| setting::resolve(selected, appearance))

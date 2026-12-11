@@ -5,6 +5,7 @@ mod compaction;
 pub(crate) mod completion;
 mod debug;
 mod delete;
+mod dialog;
 mod extensions;
 mod input;
 mod models;
@@ -272,6 +273,7 @@ pub(crate) async fn run(
                 }
             },
         }
+        dirty |= app.sync_theme_preview();
         if !app.attachments.reading {
             paste_read = None;
             while app.attachments.paste.is_none()
@@ -671,12 +673,35 @@ impl App {
         }
         if outcome.close {
             let appearance = modal.changed_appearance();
+            let (theme, chosen) = modal.saved_theme();
             self.settings = None;
             if let Some(appearance) = appearance {
                 self.apply_appearance(appearance);
             }
             self.notice(safe_text(&outcome.message));
+            // The saved theme applies at once, ending the panel's preview, and a theme chosen
+            // there ends `--use-theme`.
+            if let Some(notice) = self.theme.save(theme, chosen) {
+                self.transcript.add_error(format!("Error: {notice}"));
+            }
+            self.update_theme();
         }
+        true
+    }
+
+    /// Show the settings panel's theme preview: the Theme submenu's highlight, or a theme
+    /// chosen there and not saved yet. Once the panel closes or the preview ends, the theme the
+    /// settings name shows again. Returns whether the styles changed.
+    fn sync_theme_preview(&mut self) -> bool {
+        let wanted = self
+            .settings
+            .as_ref()
+            .and_then(settings::Modal::theme_preview);
+        if wanted.as_deref() == self.theme.previewing() {
+            return false;
+        }
+        self.theme.preview(wanted);
+        self.update_theme();
         true
     }
 
@@ -687,11 +712,28 @@ impl App {
             return;
         };
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
-            Ok(modal) => {
+            Ok(mut modal) => {
+                modal.set_context(self.settings_context());
                 self.settings = Some(modal);
                 self.status.clear();
             }
             Err(error) => self.status = safe_text(&error),
+        }
+    }
+
+    /// The themes, terminal appearance and `--use-theme` that the settings panel's Appearance
+    /// page shows.
+    fn settings_context(&self) -> settings::Context {
+        settings::Context {
+            themes: self
+                .theme
+                .registry()
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            terminal: self.theme.terminal_appearance(),
+            run_theme: self.theme.run_override().map(str::to_owned),
         }
     }
 
@@ -864,7 +906,7 @@ impl App {
         mouse: crossterm::event::MouseEvent,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+        use crossterm::event::MouseButton;
         if let Some(modal) = self
             .settings
             .as_mut()
@@ -872,14 +914,8 @@ impl App {
         {
             let effect = match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let code = if mouse.kind == MouseEventKind::ScrollUp {
-                        KeyCode::Up
-                    } else {
-                        KeyCode::Down
-                    };
-                    modal.key(KeyEvent::new(code, KeyModifiers::NONE))
-                }
+                MouseEventKind::ScrollUp => modal.wheel(false),
+                MouseEventKind::ScrollDown => modal.wheel(true),
                 _ => return false,
             };
             if effect == settings::Effect::Close {
