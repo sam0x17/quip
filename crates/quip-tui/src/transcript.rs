@@ -1,11 +1,13 @@
 //! Bounded transcript previews. The journal remains the full source of history.
 
+mod notices;
 mod session;
 mod shell;
 mod skill;
 mod tool;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
+use notices::Place;
 
 use quip_types::{
     AgentMailOrigin, ContentBlock, ConversationNode, MailKind, NodeId, NodePayload, Role,
@@ -127,7 +129,9 @@ struct Entry {
 }
 
 struct Notice {
+    /// The entry the notice follows, or `None` before the window's first.
     after: Option<NodeId>,
+    place: Place,
     content: NoticeContent,
 }
 
@@ -154,6 +158,9 @@ struct Panel {
 pub(crate) struct Transcript {
     entries: VecDeque<Entry>,
     notices: VecDeque<Notice>,
+    /// The tool calls of the reply streaming below the window, while one
+    /// streams.
+    reply: Option<usize>,
     bytes: usize,
     earlier_history: bool,
     thinking: bool,
@@ -169,6 +176,7 @@ impl Default for Transcript {
         Self {
             entries: VecDeque::new(),
             notices: VecDeque::new(),
+            reply: None,
             bytes: 0,
             earlier_history: false,
             thinking: true,
@@ -206,9 +214,11 @@ impl Transcript {
         if self.entries.is_empty() && node.parent.is_some() {
             self.earlier_history = true;
         }
+        let previous = self.latest_id();
         let entry = preview(node);
         self.bytes += entry.bytes;
         self.entries.push_back(entry);
+        self.settle_notices(previous);
         while self.entries.len() > MAX_NODES || self.bytes > MAX_WINDOW_BYTES {
             if let Some(entry) = self.entries.pop_front() {
                 self.bytes -= entry.bytes;
@@ -238,7 +248,7 @@ impl Transcript {
         builder.reasoning("", thinking, 2048, 0);
         builder.section("", text, Kind::Markdown, Color::Reset);
         let entry = builder.finish(NodeId::new(), EntryKind::Assistant);
-        entry.render(&mut rows, width, show_thinking, false, |_| None);
+        entry.render(&mut rows, width, show_thinking, false, |_| None, |_, _| {});
         rows.finish(width)
     }
 
@@ -377,11 +387,13 @@ impl Transcript {
 
     fn push_notice(&mut self, content: NoticeContent) {
         let after = self.latest_id();
+        let place = self.place(after);
         self.cached_width = None;
         if matches!(content, NoticeContent::Status(_))
             && let Some(last) = self.notices.back_mut()
             && matches!(last.content, NoticeContent::Status(_))
             && last.after == after
+            && last.place == place
         {
             last.content = content;
             return;
@@ -389,11 +401,15 @@ impl Transcript {
         if self.notices.len() == 32 {
             self.notices.pop_front();
         }
-        self.notices.push_back(Notice { after, content });
+        self.notices.push_back(Notice {
+            after,
+            place,
+            content,
+        });
     }
 
-    fn render_notices(&self, rows: &mut Rows, width: u16, after: Option<NodeId>) {
-        for notice in self.notices.iter().filter(|notice| notice.after == after) {
+    fn render_notices(&self, rows: &mut Rows, width: u16, shown: impl Fn(&Notice) -> bool) {
+        for notice in self.notices.iter().filter(|notice| shown(notice)) {
             rows.push(Line::raw(""));
             // Pi draws these with `Text`, which wraps at word boundaries, so a
             // URL or config key stays on one row when it fits.
@@ -456,10 +472,13 @@ impl Transcript {
                 rows.wrapped(HISTORY_NOTICE, width, Style::default().fg(Color::DarkGray));
             }
             if !self.earlier_history {
-                self.render_notices(&mut rows, width, None);
+                self.render_notices(&mut rows, width, |notice| {
+                    notice.after.is_none() && notice.place == Place::After
+                });
             }
             let (results, consumed_results) = self.tool_results();
             for (entry_index, entry) in self.entries.iter().enumerate() {
+                let after = Some(entry.id);
                 if !consumed_results.contains(&entry_index) {
                     entry.render(
                         &mut rows,
@@ -471,9 +490,16 @@ impl Transcript {
                                 .get(&(entry_index, section_index))
                                 .map(|&index| &self.entries[index])
                         },
+                        |rows, call| {
+                            self.render_notices(rows, width, |notice| {
+                                notice.after == after && notice.place == Place::BeforeCall(call)
+                            });
+                        },
                     );
                 }
-                self.render_notices(&mut rows, width, Some(entry.id));
+                self.render_notices(&mut rows, width, |notice| {
+                    notice.after == after && notice.place == Place::After
+                });
             }
             (self.cached_rows, self.cached_prompts) = rows.finish_with_marks(width);
             self.cached_width = Some(width);
@@ -513,6 +539,8 @@ impl Transcript {
 }
 
 impl Entry {
+    /// `before_call(rows, call)` draws what stands before the reply's tool
+    /// call with index `call` among its calls.
     fn render<'a>(
         &self,
         rows: &mut Rows,
@@ -520,6 +548,7 @@ impl Entry {
         thinking: bool,
         tools: bool,
         result: impl Fn(usize) -> Option<&'a Entry>,
+        mut before_call: impl FnMut(&mut Rows, usize),
     ) {
         if self.sections.is_empty()
             && !matches!(self.kind, EntryKind::Tool { .. } | EntryKind::Shell(_))
@@ -632,9 +661,15 @@ impl Entry {
                 // Pi renders the assistant's whole message before its tool cards,
                 // even when the provider interleaves calls and text in one response.
                 let mut tool_calls = false;
-                for (index, section) in self.sections.iter().enumerate() {
+                let calls = self
+                    .sections
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, section)| matches!(section.kind, Kind::Tool(_)));
+                for (call_index, (index, section)) in calls.enumerate() {
                     if let Kind::Tool(call) = &section.kind {
                         tool_calls = true;
+                        before_call(rows, call_index);
                         render_tool(
                             rows,
                             width,

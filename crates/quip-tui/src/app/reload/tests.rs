@@ -8,7 +8,10 @@ use crate::{
     settings::{Applied, Draft, SaveFuture, Session, Snapshot},
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
-use quip_types::{PromptTemplateInfo, ResourceInventory, RunState, TokenUsage, TurnPreview};
+use quip_types::{
+    ContentBlock, ConversationNode, Message, NodeId, NodePayload, PromptTemplateInfo,
+    ResourceInventory, Role, Run, RunState, TokenUsage, TurnPreview,
+};
 use ratatui::style::Style;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -147,6 +150,88 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
     assert!(rx.try_recv().is_err());
     assert!(app.reload.is_none());
     assert!(app.editor.is_empty());
+}
+
+#[test]
+fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved() {
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(4);
+    let branch = app.branch.clone().unwrap();
+    let node = |content: Vec<ContentBlock>, role| ConversationNode {
+        id: NodeId::new(),
+        session_id: branch.session_id,
+        branch_id: branch.id,
+        parent: None,
+        payload: NodePayload::Message(Message {
+            role,
+            content,
+            ..Message::text(role, "")
+        }),
+        created_at: 1,
+    };
+    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    let prompt = node(vec![text("Reply slowly.")], Role::User);
+    app.update(Update::History {
+        branch: branch.clone(),
+        nodes: vec![prompt.clone()],
+        older: false,
+    });
+    let run = running(&app);
+    app.update(Update::Run(Some(run.clone())));
+    app.update(Update::Preview(TurnPreview {
+        lease: run.lease(),
+        stream_id: "stream".into(),
+        revision: 1,
+        phase: TurnPhase::Generating,
+        text: String::new(),
+        thinking: "Streaming slowly.".into(),
+        tools: Vec::new(),
+        usage: TokenUsage::default(),
+        truncated: false,
+    }));
+    assert!(!enter(&mut app, "/reload", &tx));
+    let order = |app: &mut App, needles: &[&str]| {
+        let rows = screen(app);
+        let found: Vec<_> = needles
+            .iter()
+            .map(|needle| rows.iter().position(|row| row.contains(needle)))
+            .collect();
+        assert!(
+            found.iter().all(Option::is_some) && found.windows(2).all(|pair| pair[0] < pair[1]),
+            "{needles:?} in order in {rows:#?}"
+        );
+    };
+    let warning = "Warning: Wait for the current response to finish before reloading.";
+    order(&mut app, &["Reply slowly.", "Streaming slowly.", warning]);
+    // The run ends before the next history read brings the saved reply.
+    app.update(Update::Run(Some(Run {
+        state: RunState::Completed,
+        ..run
+    })));
+    order(&mut app, &["Reply slowly.", warning]);
+    let reply = node(
+        vec![
+            ContentBlock::Thinking {
+                text: "Streaming slowly.".into(),
+            },
+            text("Slow reply done."),
+        ],
+        Role::Assistant,
+    );
+    app.update(Update::History {
+        branch,
+        nodes: vec![prompt, reply],
+        older: false,
+    });
+    order(
+        &mut app,
+        &[
+            "Reply slowly.",
+            "Streaming slowly.",
+            "Slow reply done.",
+            warning,
+        ],
+    );
 }
 
 /// The transcript's warning rows.

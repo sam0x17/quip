@@ -1251,6 +1251,7 @@ impl App {
                 self.ask_import_directory(recorded, fallback);
             }
         }
+        self.transcript.set_streaming_reply(self.streaming_reply());
     }
 
     fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>) -> bool {

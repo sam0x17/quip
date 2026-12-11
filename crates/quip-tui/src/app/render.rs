@@ -586,11 +586,22 @@ impl App {
         spinner[frame]
     }
 
+    /// The tool calls of the reply streaming below the transcript, or `None`
+    /// when no reply streams. A notice that arrives meanwhile follows it.
+    pub(super) fn streaming_reply(&self) -> Option<usize> {
+        self.preview
+            .as_ref()
+            .filter(|preview| preview.phase == TurnPhase::Generating)
+            .map(|preview| preview.tools.len())
+    }
+
     /// The streaming reply, and its prompt mark: like Pi's streaming
     /// assistant message, a reply without tool calls marks its first row.
+    /// The notices that arrived while it streamed follow its text and the
+    /// tool calls it showed then, also once it stopped until it is saved.
     fn preview_rows(&self, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
         let Some(preview) = &self.preview else {
-            return (Vec::new(), None);
+            return (self.transcript.streaming_notice_rows(width, ..), None);
         };
         let mut lines = Vec::new();
         if preview.truncated {
@@ -607,12 +618,17 @@ impl App {
             width,
         ));
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
-        for tool in &preview.tools {
+        for (call, tool) in preview.tools.iter().enumerate() {
+            lines.extend(self.transcript.streaming_notice_rows(width, call..=call));
             lines.extend(
                 self.transcript
                     .tool_preview_rows(&tool.name, &tool.arguments, width),
             );
         }
+        lines.extend(
+            self.transcript
+                .streaming_notice_rows(width, preview.tools.len()..),
+        );
         (lines, mark)
     }
 
