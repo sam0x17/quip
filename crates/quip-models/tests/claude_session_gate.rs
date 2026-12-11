@@ -24,8 +24,8 @@ use quip_models::{
         claude_session::{
             Audit, CALIBRATION_FAILED, CalibrationRecord, ClaudeSessionGate, ClaudeSessionHost,
             ClaudeSessionProvider, ClaudeSessionSettings, DRIFT_BLOCKED, Drift, Finding,
-            GateNotice, RATE_LIMIT_FLOOR_MS, SIGNED_OUT, StepReport, VERSION_BLOCKED,
-            calibration_key,
+            GateNotice, RATE_LIMIT_FLOOR_MS, RateLimitInfo, SIGNED_OUT, StepObserver, StepReport,
+            VERSION_BLOCKED, calibration_key,
         },
     },
 };
@@ -973,6 +973,97 @@ async fn claude_codes_failures_map_to_their_rows() {
     assert_eq!(
         failed(run(&rig.provider("text")).await).kind,
         ErrorKind::ContextOverflow
+    );
+}
+
+/// A route's observer hears each `rate_limit_event` and a signed-out step
+/// (CT §3.1, §11.3): the notice it returns for a warning streams as the
+/// step's notice, a rejection still fails as `QuotaExhausted` with its
+/// reset, and a refused login tells it to ask `claude auth status` again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_observer_hears_rate_limits_and_a_signed_out_step() {
+    /// A heard event's status, window and reset.
+    type Heard = (Option<String>, Option<String>, Option<u64>);
+    #[derive(Default)]
+    struct Recorder {
+        limits: std::sync::Mutex<Vec<Heard>>,
+        signed_out: std::sync::atomic::AtomicUsize,
+    }
+    impl StepObserver for Recorder {
+        fn rate_limit(&self, info: &RateLimitInfo) -> Option<String> {
+            self.limits.lock().unwrap().push((
+                info.status.clone(),
+                info.window.clone(),
+                info.resets_at_ms,
+            ));
+            (info.status.as_deref() == Some("allowed_warning"))
+                .then(|| "Claude usage is high.".to_owned())
+        }
+        fn signed_out(&self) {
+            self.signed_out
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let rig = Rig::new().await;
+    let recorder = Arc::new(Recorder::default());
+    let observed = |scenario: &str| {
+        let observer: Arc<dyn StepObserver> = recorder.clone();
+        rig.provider_with(scenario, |settings| settings.observer = Some(observer))
+    };
+
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let step = run(&observed("rate_limit_warning")).await;
+    assert!(step.result.is_ok());
+    assert!(
+        step.events.iter().any(
+            |event| matches!(event, ModelEvent::Notice(text) if text == "Claude usage is high.")
+        ),
+        "{:?}",
+        step.events
+    );
+
+    rig.fake
+        .push(anthropic::error(429, "rate_limit_error", "slow down"));
+    let error = run(&observed("rate_limit_rejected"))
+        .await
+        .result
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(error.resets_at, Some(1_797_012_000_000));
+    assert_eq!(
+        *recorder.limits.lock().unwrap(),
+        [
+            (
+                Some("allowed_warning".to_owned()),
+                Some("five_hour".to_owned()),
+                Some(1_797_012_000_000)
+            ),
+            (
+                Some("rejected".to_owned()),
+                Some("five_hour".to_owned()),
+                Some(1_797_012_000_000)
+            ),
+        ]
+    );
+    assert_eq!(
+        recorder
+            .signed_out
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    rig.fake.push(anthropic::error(
+        401,
+        "authentication_error",
+        "invalid x-api-key",
+    ));
+    let error = run(&observed("text")).await.result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Authentication);
+    assert_eq!(
+        recorder
+            .signed_out
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
     );
 }
 

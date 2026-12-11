@@ -229,15 +229,22 @@ impl ModelProvider {
 
     /// The provider for a summary or a compaction, whose events reach no
     /// one: a Codex pipe step that leaves the pipe's queued notices (an
-    /// untested Codex version, the degrade path, a disabled MCP server)
-    /// queued for the next turn step to report (CP §3.4). Other providers
-    /// report no notices of their own and are unchanged.
+    /// untested Codex version, the degrade path, a disabled MCP server), or
+    /// a claude-session step that leaves its gate's (an untested Claude Code
+    /// version, drift), queued for the next turn step to report (CP §3.4,
+    /// CT §12.4). Other providers report no notices of their own and are
+    /// unchanged.
     pub fn without_notices(&self) -> Self {
         match self {
             Self::CodexPipe(provider) if provider.settings().report_notices => {
                 let mut settings = provider.settings().clone();
                 settings.report_notices = false;
                 Self::CodexPipe(provider.with_settings(settings))
+            }
+            Self::ClaudeSession(provider) if provider.settings().report_notices => {
+                let mut settings = provider.settings().clone();
+                settings.report_notices = false;
+                Self::ClaudeSession(provider.with_settings(settings))
             }
             other => other.clone(),
         }

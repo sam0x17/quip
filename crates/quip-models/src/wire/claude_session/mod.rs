@@ -107,7 +107,7 @@ pub use process::{
     StepProcess, find_claude,
 };
 pub use protocol::RateLimitInfo;
-pub use provider::{Calibrated, ClaudeSessionProvider, ClaudeSessionSettings};
+pub use provider::{Calibrated, ClaudeSessionProvider, ClaudeSessionSettings, StepObserver};
 pub use step::{
     CALIBRATION_PREFIX, CONFIG_DIR, CWD_DIR, CalibrationDirs, ClaudeSessionHost, DEBUG_FILE,
     LOCK_SUFFIX, MAX_SOCKET_PATH, OVERLAY_FILE, PID_FILE, RUN_DIR, SCRATCH_PREFIX, SESSION_DIR,

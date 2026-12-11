@@ -48,6 +48,7 @@ use super::{
         self, AssistantFrame, Control, Frame, InitLabels, McpReply, McpServer, RateLimitInfo,
         ResultFrame,
     },
+    provider::StepObserver,
 };
 use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
@@ -192,6 +193,8 @@ pub struct ClaudeSessionStream {
     /// The wire model, for the errors that name it.
     model: String,
     audit: Option<StepAudit>,
+    /// Hears the step's rate-limit events and a signed-out failure.
+    observer: Option<Arc<dyn StepObserver>>,
 }
 
 impl fmt::Debug for ClaudeSessionStream {
@@ -257,6 +260,7 @@ impl ClaudeSessionStream {
             grace,
             model: String::new(),
             audit: None,
+            observer: None,
         }
     }
 
@@ -271,6 +275,12 @@ impl ClaudeSessionStream {
     pub(crate) fn with_notices(mut self, notices: impl IntoIterator<Item = String>) -> Self {
         self.events
             .extend(notices.into_iter().map(ModelEvent::Notice));
+        self
+    }
+
+    /// Who hears the step's rate-limit events and a signed-out failure.
+    pub(crate) fn with_observer(mut self, observer: Option<Arc<dyn StepObserver>>) -> Self {
+        self.observer = observer;
         self
     }
 
@@ -401,6 +411,11 @@ impl ClaudeSessionStream {
         self.exiting = None;
         self.events.clear();
         self.held_asks.clear();
+        if error.kind == ErrorKind::Authentication
+            && let Some(observer) = &self.observer
+        {
+            observer.signed_out();
+        }
         self.failure = Some(error);
         self.phase = Phase::Done;
     }
@@ -438,7 +453,16 @@ impl ClaudeSessionStream {
             }
             Frame::Init(labels) => self.on_init(labels),
             Frame::ApiRetry => self.drift(Drift::ApiRetry),
-            Frame::RateLimit(info) => self.report.rate_limit = Some(info),
+            Frame::RateLimit(info) => {
+                if let Some(notice) = self
+                    .observer
+                    .as_ref()
+                    .and_then(|observer| observer.rate_limit(&info))
+                {
+                    self.events.push_back(ModelEvent::Notice(notice));
+                }
+                self.report.rate_limit = Some(info);
+            }
             Frame::ControlResponse | Frame::Other | Frame::Invalid => {}
         }
     }

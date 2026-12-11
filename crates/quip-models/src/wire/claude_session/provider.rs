@@ -27,7 +27,7 @@ use super::{
     context::{pinned_date, pinned_lines, utc_date},
     encode::{Encoded, SessionPlan, encode},
     gate::ClaudeSessionGate,
-    protocol::{self, McpServer},
+    protocol::{self, McpServer, RateLimitInfo},
     stream::{ClaudeSessionStream, StepAudit, step_error, step_scrub},
 };
 use crate::{
@@ -134,6 +134,21 @@ pub struct ClaudeSessionSettings {
     pub id: Option<String>,
     /// The chat's rejected seals, never replayed.
     pub seals: Option<Arc<SealMemory>>,
+    /// Hears each step's `rate_limit_event` and a step that failed because
+    /// Claude Code isn't signed in (CT §3.1, §11.3).
+    pub observer: Option<Arc<dyn StepObserver>>,
+}
+
+/// What a route hears from its steps besides their events: the daemon
+/// keeps the plan's usage for `/login` and `/model`, and runs `claude auth
+/// status` again after a signed-out step (CT §3.1, §11.3).
+pub trait StepObserver: Send + Sync {
+    /// A `rate_limit_event`, labels only. Returns the notice the step shows
+    /// for it, if any: the observer decides how often one is shown.
+    fn rate_limit(&self, info: &RateLimitInfo) -> Option<String>;
+    /// The step failed as `Authentication`: Claude Code isn't signed in for
+    /// the profile's config dir, or its login was refused.
+    fn signed_out(&self);
 }
 
 impl ClaudeSessionSettings {
@@ -176,6 +191,7 @@ impl ClaudeSessionSettings {
             post_stop_grace: POST_STOP_GRACE,
             id: None,
             seals: None,
+            observer: None,
         }
     }
 }
@@ -198,6 +214,7 @@ impl fmt::Debug for ClaudeSessionSettings {
             .field("endpoint", &self.endpoint)
             .field("step_limits", &self.step_limits)
             .field("id", &self.id)
+            .field("observer", &self.observer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -484,7 +501,8 @@ impl ClaudeSessionProvider {
             settings.post_stop_grace,
         )
         .with_audit(&settings.model, Some(audit))
-        .with_notices(notices))
+        .with_notices(notices)
+        .with_observer(settings.observer.clone()))
     }
 
     /// What the step should send (CT §12.1).
