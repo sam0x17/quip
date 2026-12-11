@@ -173,7 +173,7 @@ fn rows_section(log: &str) -> &str {
 }
 
 #[test]
-fn the_log_holds_pis_three_parts_then_the_client_state() {
+fn the_log_holds_the_upstream_three_parts_then_the_client_state() {
     let (session, branch, run) = (SessionId::new(), BranchId::new(), RunId::new());
     let lines = [
         Line::from(vec![
@@ -418,7 +418,7 @@ fn saving_replaces_the_log_with_a_private_file_in_a_private_directory() {
 }
 
 #[test]
-fn the_debug_command_records_the_screen_and_adds_pis_notice() {
+fn the_debug_command_records_the_screen_and_adds_the_upstream_notice() {
     let (mut app, state) = chat_with_state();
     let (tx, mut rx) = mpsc::channel(4);
     let expected = app.composed_lines(60, 20);

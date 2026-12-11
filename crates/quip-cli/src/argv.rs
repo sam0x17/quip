@@ -272,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_pis_multi_character_short_flags_where_the_long_flag_exists() {
+    fn rewrites_upstream_multi_character_short_flags_where_the_long_flag_exists() {
         let table: &[(&[&str], &[&str])] = &[
             (&["-nt", "hello"], &["--no-tools", "hello"]),
             (&["-nbt"], &["--no-builtin-tools"]),

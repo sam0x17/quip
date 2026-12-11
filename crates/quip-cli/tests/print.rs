@@ -1480,7 +1480,7 @@ fn override_binding(cwd_override: &std::path::Path) -> SessionBinding {
 }
 
 #[test]
-fn a_missing_stored_directory_stops_print_mode_with_pis_error() {
+fn a_missing_stored_directory_stops_print_mode_with_the_upstream_error() {
     for with_override in [false, true] {
         let mut fixture = Fixture::new();
         let state = state(&fixture);

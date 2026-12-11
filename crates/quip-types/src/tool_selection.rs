@@ -730,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_list_errors_use_pis_text() {
+    fn tool_list_errors_use_the_upstream_text() {
         let error = |entries: &[&str]| tool_list_error(&strings(entries));
         assert_eq!(error(&[]), None);
         assert_eq!(error(&["read", "mcp__github__*"]), None);
@@ -1425,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_validate_entries_and_pis_list_rules() {
+    fn flags_validate_entries_and_the_upstream_list_rules() {
         assert_eq!(ToolFlags::default().validate(), Ok(()));
         let invalid = |flags: ToolFlags| flags.validate().unwrap_err();
         assert_eq!(

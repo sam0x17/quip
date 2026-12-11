@@ -937,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_continued_without_an_environment_shows_pis_status_and_the_binding_hint() {
+    fn a_chat_continued_without_an_environment_shows_the_upstream_status_and_the_binding_hint() {
         let mut app = attached();
         let session = app.session.clone().unwrap();
         show(&mut app, session, None);

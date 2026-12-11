@@ -83,7 +83,7 @@ fn list(fixture: Fixture, flags: &[&str]) -> (std::process::Output, Fixture) {
 }
 
 #[test]
-fn the_daemons_models_are_listed_in_pis_table() {
+fn the_daemons_models_are_listed_in_the_upstream_table() {
     let (output, _) = list(Fixture::new(), &["--list-models"]);
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), TABLE);

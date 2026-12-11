@@ -942,7 +942,7 @@ fn failed_calls_take_their_tools_cap_when_collapsed() {
 /// the box shows the output alone. Ctrl+O opens a folded failed command
 /// into the same box, while its row's `⎿` line keeps the output's last line.
 #[test]
-fn command_boxes_end_with_pis_exit_status_and_say_when_nothing_was_printed() {
+fn command_boxes_end_with_the_upstream_exit_status_and_say_when_nothing_was_printed() {
     let mut chat = Chat::default();
     chat.user("Go.")
         .assistant(vec![bash("a1", "make check")])

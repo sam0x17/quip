@@ -685,7 +685,7 @@ mod tests {
 
     /// The bytes of a full render, in the upstream order.
     #[test]
-    fn a_full_render_is_one_synchronized_update_in_pis_order() {
+    fn a_full_render_is_one_synchronized_update_in_the_upstream_order() {
         let mut inline = Inline::default();
         let mut document = numbered(10, "line");
         inline

@@ -41,7 +41,7 @@ const BRANCH: &str = "01937b2e-0000-7000-8000-000000000004";
 const GOAL: &str = "01937b2e-0000-7000-8000-000000000005";
 
 #[test]
-fn responses_keep_pis_keys_in_pis_order_and_add_quips_after_them() {
+fn responses_keep_the_upstream_keys_in_the_upstream_order_and_add_quips_after_them() {
     let started = RpcResponse::success(
         Some("r1".into()),
         "prompt",
@@ -135,7 +135,7 @@ fn upstream_responses_read_as_responses_without_quip_keys() {
 }
 
 #[test]
-fn parse_failures_name_no_id_and_use_pis_prefix() {
+fn parse_failures_name_no_id_and_use_the_upstream_prefix() {
     let parse = RpcResponse::parse_failure(RpcErrorCode::ParseError, "expected value at line 1");
     assert_golden(
         &parse,
