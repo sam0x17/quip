@@ -25,6 +25,7 @@ mod tool_selection;
 mod tool_target;
 mod transfer;
 mod trust;
+pub mod untrusted;
 
 pub mod skill_block;
 

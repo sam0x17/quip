@@ -304,6 +304,7 @@ async fn the_synthetic_conversation_matches_its_golden() {
                 media_type: "image/png".into(),
                 bytes: png(800, 600),
             }],
+            image_frame: None,
         },
         RequestMessage::User {
             content: vec![

@@ -363,6 +363,7 @@ impl Supervisor {
             .chat_inference_for(&journal, &turn)
             .with_external(external);
         let system_tokens = self.config.system_tokens.clone();
+        let security = self.security_sampler();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
@@ -448,7 +449,8 @@ impl Supervisor {
                 }
             }
             let summarization_cancel = compaction::Cancellation::default();
-            let mut summarizer = ProviderSummarizer(&provider);
+            let marks = security().marks();
+            let mut summarizer = ProviderSummarizer::new(&provider).marking(marks);
             let estimator = estimator
                 .as_deref()
                 .unwrap_or(LocalEstimator::for_policy(policy));
@@ -609,13 +611,15 @@ async fn summarize_source(
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
         SummarySource::Branch(entries) => {
-            let mut result = compaction::summarize_abandoned_branch(
+            let marks = provider.marks;
+            let mut result = compaction::summarize_abandoned_branch_marked(
                 &entries.nodes,
                 blobs,
                 policy,
                 instructions,
                 provider,
                 cancellation,
+                marks,
             )
             .await?;
             if entries.omitted_older
@@ -633,7 +637,7 @@ async fn summarize_source(
                 context_costs(
                     &loaded.projection,
                     blobs,
-                    provider.0.image_tokens(),
+                    provider.provider.image_tokens(),
                     estimator,
                     &mut ImageSizes::default(),
                 )
@@ -674,8 +678,11 @@ async fn summarize_source(
             else {
                 return Ok(PreparedSummary::Compaction(None));
             };
+            let marks = provider.marks;
             let checkpoint = compaction::prepare_checkpoint(
-                plan.with_blob_store(blobs).with_instructions(instructions),
+                plan.with_blob_store(blobs)
+                    .with_instructions(instructions)
+                    .with_data_marking(marks),
                 provider,
                 cancellation,
             )

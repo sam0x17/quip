@@ -344,10 +344,13 @@ impl<'a> Items<'a> {
                     self.items.push(item);
                 }
             }
+            // Images stay in the output after its text, wrapped or not, so a
+            // frame for images sent apart is not needed here.
             RequestMessage::Tool {
                 call_id,
                 content,
                 images,
+                ..
             } => {
                 let output = if images.is_empty() {
                     json!(content)

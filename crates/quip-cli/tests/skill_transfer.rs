@@ -492,14 +492,14 @@ impl FakeModel {
     }
 
     /// The text of every tool result the model was sent, oldest first, each
-    /// once.
+    /// once, without the untrusted-data delimiters Quip encloses it in.
     fn tool_outputs(&self) -> Vec<String> {
         let requests = self.requests.lock().unwrap();
         let mut outputs: Vec<String> = Vec::new();
         for request in requests.iter() {
             for message in request["messages"].as_array().into_iter().flatten() {
                 if message["role"] == "tool" {
-                    let text = message_text(message);
+                    let text = unwrap_untrusted(message_text(message));
                     if !outputs.contains(&text) {
                         outputs.push(text);
                     }
@@ -528,6 +528,21 @@ fn message_text(message: &Value) -> String {
             .collect(),
         other => other.to_string(),
     }
+}
+
+/// The data inside `<untrusted-ID …>` and `</untrusted-ID>`, which enclose
+/// every tool result under the default `[security]` settings with one newline
+/// after the header and one before the footer.
+fn unwrap_untrusted(text: String) -> String {
+    let Some(rest) = text.strip_prefix("<untrusted-") else {
+        return text;
+    };
+    let id = &rest[..rest.find([' ', '>']).expect("delimiter header")];
+    let footer = format!("\n</untrusted-{id}>");
+    let (_, body) = rest.split_once('\n').expect("delimiter header line");
+    body.strip_suffix(&footer)
+        .unwrap_or_else(|| panic!("unclosed delimiter: {text}"))
+        .to_owned()
 }
 
 fn read_request(stream: &TcpStream) -> Value {

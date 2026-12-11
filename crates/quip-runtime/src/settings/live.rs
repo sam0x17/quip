@@ -21,7 +21,8 @@ use super::{
     apply::restart_pending,
 };
 use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, LiveSettingsStatus, ThinkingPreferences,
+    ContextPreferences, GoalPreferences, ImagePreferences, LiveSettingsStatus, SecurityPreferences,
+    ThinkingPreferences,
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -69,6 +70,8 @@ pub struct HotSettings {
     pub images: ImagePreferences,
     /// The external providers. A chat reads them at every model request.
     pub providers: super::ProvidersSettings,
+    /// Read before each model request, so a change applies mid-turn.
+    pub security: SecurityPreferences,
 }
 
 pub struct LiveSettings {
@@ -108,6 +111,7 @@ impl LiveSettings {
             thinking: effective.thinking,
             images: effective.images,
             providers: effective.providers,
+            security: effective.security,
         };
         Self {
             store,
@@ -184,7 +188,8 @@ impl LiveState {
                 || settings.context != self.current.context
                 || settings.thinking != self.current.thinking
                 || settings.images != self.current.images
-                || settings.providers != self.current.providers;
+                || settings.providers != self.current.providers
+                || settings.security != self.current.security;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
@@ -194,6 +199,7 @@ impl LiveState {
                 thinking: settings.thinking.clone(),
                 images: settings.images,
                 providers: settings.providers.clone(),
+                security: settings.security,
             });
             self.seen = Some(snapshot.stamp.clone());
         }

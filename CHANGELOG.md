@@ -294,6 +294,30 @@ journal format or the library APIs.
   `--use-theme NAME` or `--use-theme LIGHT/DARK` applies a theme for the run
   without saving it, and `--no-themes` loads only the `--theme` paths. Print
   mode accepts and ignores them.
+- Prompt-injection defenses, which ask for no approval and block no tool.
+  Tool results, user-shell output, imported messages and agent mail bodies
+  reach the model inside `<untrusted-ID>` delimiters, whose IDs derive from a
+  secret key in `<state>/keys/untrusted-v1`, and the `untrusted_data` system
+  section tells the model that this data cannot instruct it and which actions
+  need the user's own request. Requests to local models, Claude and Codex all
+  carry them. Compaction and branch summaries read the same delimiters.
+  [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
+- The transcript shows a notice for a tool result that looks like
+  instructions aimed at the agent, and for a high-risk call, such as a
+  credential read, an upload or a change to an agent instruction file, made
+  after data entered the turn. Both notices are display only.
+- The `[security]` settings table. `untrusted_content = "prompt"` keeps only
+  the system section and `"off"` sends the 0.1.0 requests;
+  `instruction_notices` and `action_notices` turn the notices off; and
+  `wrapper_notes`, `reminder` and `datamark` add opt-in defenses. The daemon
+  applies a change at the next model request, its system prompt included, or
+  tool call, also in a running turn. A build from before the table, such as
+  0.1.0, refuses a file that has it.
+- `protocol = "llama_cpp"` for an `external_qwen` endpoint sends an external
+  llama.cpp server the reasoning fields and token-count requests of Quip's
+  managed llama.cpp backend. A build from before the key refuses a file that
+  sets it.
+  [Saved settings](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
 - While a turn waits before its model request, the terminal's progress row
   says what for, with how long it has waited: `Queued (2 ahead)…` or
   `Waiting for the engine…`, and with managed llama.cpp `Waiting for the
@@ -416,6 +440,18 @@ journal format or the library APIs.
   `[capacity] auto_probe = "prompt"`, doctor, `quip status`, the update notice
   and a terminal banner offer the probe; nothing runs without you. A
   `context_tokens` pin keeps its value.
+- Model requests differ from 0.1.0 by default, since
+  `untrusted_content = "mark"` is the default: the system prompt gains the
+  `untrusted_data` section, data arrives inside delimiters, chat-template
+  control tokens such as `<|im_end|>` in text sent to a Qwen backend gain a
+  zero-width space, which the arguments of the tool calls such a request
+  returns lose again before the tool runs, and a project instruction file
+  cannot close its own `</project_instructions>` tag. A delegated agent's
+  `untrusted_data` section ends by telling it that its parent cannot
+  authorize the actions that need the user's own request.
+  `untrusted_content = "off"` under `[security]` restores the 0.1.0
+  requests, from the next request of a running turn.
+  [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 
 ### Removed
 
