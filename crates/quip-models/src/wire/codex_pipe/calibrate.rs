@@ -442,10 +442,13 @@ fn write_config(
     marker: &Path,
     canary: &str,
 ) -> io::Result<()> {
+    // The marker's path is the script's `$0`, never part of the script, and
+    // whatever Codex appends goes unread.
     let notify = json!([
         "/bin/sh",
         "-c",
-        format!("echo ran > '{}'", marker.display())
+        "echo ran > \"$0\"",
+        marker.to_string_lossy()
     ]);
     let config = format!(
         "model_provider = \"quip-loopback\"\n\
