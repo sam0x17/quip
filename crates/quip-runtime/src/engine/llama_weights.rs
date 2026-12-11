@@ -448,6 +448,9 @@ mod tests {
                 tensor_bytes: 0,
                 gpu_resident_bytes: 17_644_137_984,
                 mtp_bytes: 486_792_192,
+                block_bytes: Vec::new(),
+                attention_blocks: Vec::new(),
+                output_bytes: 0,
                 host_tensors: Vec::new(),
                 type_bytes: Default::default(),
             };

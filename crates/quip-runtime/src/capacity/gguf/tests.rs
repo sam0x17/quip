@@ -99,6 +99,42 @@ fn golden_headers_reproduce_the_qualified_accounting() {
         ]
     );
 
+    // Per block: blk.0 to blk.39, then the prediction block blk.40.
+    assert_eq!(q3.block_bytes.len(), 41);
+    assert_eq!(
+        q3.block_bytes[..10],
+        [
+            501_691_136,
+            490_582_784,
+            468_136_704,
+            496_974_848,
+            432_485_120,
+            432_485_120,
+            432_485_120,
+            496_974_848,
+            432_485_120,
+            432_485_120
+        ]
+    );
+    for (block, bytes) in q3.block_bytes.iter().enumerate().skip(10).take(30) {
+        let expected = match block {
+            31 | 35 => 427_768_832,
+            39 => 599_735_296,
+            block if block % 4 == 3 => 388_054_016,
+            _ => 390_738_688,
+        };
+        assert_eq!(*bytes, expected, "blk.{block}");
+    }
+    assert_eq!(q3.block_bytes[40], q3.mtp_bytes);
+    assert_eq!(q3.attention_blocks, [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]);
+    // The output layer: output.weight and the hyper-connection head.
+    assert_eq!(q3.output_bytes, 548_765_696);
+    assert_eq!(mib(q3.output_bytes), 523.3);
+    assert_eq!(
+        q3.block_bytes[..40].iter().sum::<u64>() + q3.output_bytes,
+        q3.gpu_resident_without_mtp()
+    );
+
     let q4 = golden(Q4_K_M);
     assert_eq!(q4.gpu_resident_bytes, 22_676_516_352);
     assert_eq!(mib(q4.gpu_resident_bytes), 21_626.0);
@@ -109,9 +145,20 @@ fn golden_headers_reproduce_the_qualified_accounting() {
         "a Q5_0 PLE table"
     );
 
+    assert_eq!(q4.block_bytes.len(), 41);
+    assert_eq!(q4.block_bytes[40], q4.mtp_bytes);
+    assert_eq!(q4.attention_blocks, q3.attention_blocks);
+    assert_eq!(q4.output_bytes, q3.output_bytes);
+    assert_eq!(
+        q4.block_bytes.iter().sum::<u64>() + q4.output_bytes,
+        q4.gpu_resident_bytes
+    );
+
     let projector = golden(PROJECTOR);
     assert_eq!(projector.architecture.as_deref(), Some("clip"));
     assert_eq!(projector.block_count, None);
+    assert!(projector.block_bytes.is_empty() && projector.attention_blocks.is_empty());
+    assert_eq!(projector.output_bytes, projector.gpu_resident_bytes);
     assert_eq!(projector.tensor_count, 334);
     assert_eq!(projector.gpu_resident_bytes, 899_263_424);
     assert_eq!(mib(projector.gpu_resident_bytes), 857.6);
@@ -247,6 +294,8 @@ fn tensors_are_placed_by_the_pinned_rules_and_the_last_blocks_are_mtp() {
     assert_eq!(layout.gpu_resident_bytes, gpu);
     assert_eq!(layout.mtp_bytes, 64 + 32, "blk.2 only, not v.blk.2");
     assert_eq!(layout.gpu_resident_without_mtp(), gpu - 96);
+    assert_eq!(layout.block_bytes, [128, 0, 96]);
+    assert_eq!(layout.output_bytes, 2 * 34 * 10 + 64, "output and v.blk.2");
 
     // Without nextn_predict_layers, or for another architecture's key, no
     // block is a prediction block.
@@ -602,4 +651,59 @@ fn a_sparse_file_reads_from_disk_without_its_data() {
         ),
         Err(GgufError::Io(_))
     ));
+}
+
+#[test]
+fn blocks_sum_their_tensors_and_attention_blocks_hold_kv() {
+    let file = GgufFile::new()
+        .with("general.architecture", Value::Str("qwen4exp".into()))
+        .with("qwen4exp.block_count", Value::U32(4))
+        .with("qwen4exp.nextn_predict_layers", Value::U32(1))
+        .tensor("output_norm.weight", GgmlType::F32, &[8])
+        .tensor("blk.0.attn_k.weight", GgmlType::F16, &[8, 4])
+        .tensor("blk.0.attn_k_norm.weight", GgmlType::F32, &[8])
+        .tensor("blk.1.attn_k_norm.weight", GgmlType::F32, &[8])
+        .tensor("blk.1.ssm_a", GgmlType::F32, &[4])
+        .tensor("blk.2.attn_k.bias", GgmlType::F32, &[4])
+        .tensor("blk.3.attn_k.weight", GgmlType::F16, &[8, 2])
+        .tensor("blk.4.attn_k.weight", GgmlType::F16, &[8])
+        .tensor("blk.x.attn_k.weight", GgmlType::F16, &[8]);
+    let layout = read(&file).unwrap();
+    assert_eq!(layout.block_bytes, [64 + 32, 32 + 16, 16, 32]);
+    // An `attn_k` tensor marks a block that holds KV cache; `attn_k_norm`
+    // alone does not, and the prediction block blk.3 holds none.
+    assert_eq!(layout.attention_blocks, [0, 2]);
+    // Tensors outside the declared blocks belong to no block.
+    assert_eq!(layout.output_bytes, 32 + 16 + 16);
+    assert_eq!(
+        layout.block_bytes.iter().sum::<u64>() + layout.output_bytes,
+        layout.gpu_resident_bytes
+    );
+
+    // Without a block count no tensor belongs to a block.
+    let mut unnamed = file.clone();
+    unnamed.metadata[1].0 = "llama.block_count".into();
+    let layout = read(&unnamed).unwrap();
+    assert!(layout.block_bytes.is_empty() && layout.attention_blocks.is_empty());
+    assert_eq!(layout.output_bytes, layout.gpu_resident_bytes);
+
+    // A block count above the tensor limit cannot describe a loadable file.
+    let limits = HeaderLimits {
+        max_tensors: 3,
+        ..HeaderLimits::DEFAULT
+    };
+    let mut few = GgufFile::new()
+        .with("general.architecture", Value::Str("qwen4exp".into()))
+        .with("qwen4exp.block_count", Value::U32(4))
+        .tensor("blk.0.attn_k.weight", GgmlType::F16, &[8, 4]);
+    assert!(matches!(
+        read_with(&few, &limits),
+        Err(GgufError::TooMany {
+            what: "blocks",
+            count: 4,
+            limit: 3
+        })
+    ));
+    few.metadata[1].1 = Value::U32(3);
+    assert_eq!(read_with(&few, &limits).unwrap().block_bytes, [64, 0, 0]);
 }
