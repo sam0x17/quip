@@ -16,12 +16,10 @@ const NEEDS_SHELL: &str = "Needs shell commands. Turn them on with /permissions 
 /// a granted `bash` call can verify work.
 async fn start(fixture: &Fixture, store: &SettingsStore) -> (Daemon, Client) {
     let helper = fixture.paths.config.with_file_name("exec-helper");
-    fs::write(
+    crate::write_executable(
         &helper,
         "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'checked\\n'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let config = store
         .load()
         .unwrap()

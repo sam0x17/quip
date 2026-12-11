@@ -34,8 +34,7 @@ const MORE_NEWS: &str = "The second directory has two fixtures.";
 /// `bash` call that may detach after 200 ms.
 fn job_config(fixture: &Fixture, endpoint: &str, (runs, slots): (usize, usize)) -> ExecutionConfig {
     let helper = fixture.paths.state.with_file_name("exec-helper");
-    fs::write(&helper, EXEC_HELPER).unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable(&helper, EXEC_HELPER);
     let mut config = ExecutionConfig::qwen(endpoint, "fixture-qwen", helper, 65_536, 4096).unwrap();
     config.max_active_runs = runs;
     config.inference_slots = slots;
