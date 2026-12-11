@@ -362,16 +362,18 @@ in the chat, and then reads the chat's inventory again, as the startup listing
 shows it, on one of its resource workers, so a slow skill tree holds up
 neither the daemon's other requests nor the chat's other connections. The
 answer carries the inventory and what happened to the connections: restarted,
-after which the chat's next view or turn connects fresh; not restarted, with
-`MCP servers were not restarted because a turn is running. Run /reload again
-after it finishes.`; or unavailable, for a child chat and for every chat of a
-daemon started without an inference endpoint, which still answers with the
-inventory. Lightpanda is not restarted; Reconnect in `/mcp` checks it again.
-A reload never changes a running turn. Unknown and deleted chats are refused
-as for the MCP request, an ephemeral chat must be bound first, and a stopping
-daemon refuses the request. The terminal's `/reload` does not send it yet: it
-still reads the inventory and restarts the chat's extensions with separate
-requests.
+after which the chat's next connecting view or turn starts a new server
+process; not restarted, with `MCP servers were not restarted because a turn is
+running. Run /reload again after it finishes.`; or unavailable, for a child
+chat and for every chat of a daemon started without an inference endpoint,
+which still answers with the inventory. A restart also stops a connect that a
+view started and that still runs, and closes the server it started, as Pi's
+reload closes connections still connecting. Lightpanda is not restarted;
+Reconnect in `/mcp` checks it again. A reload never changes a running turn.
+Unknown and deleted chats are refused as for the MCP request, an ephemeral
+chat must be bound first, and a stopping daemon refuses the request. The
+terminal's `/reload` does not send it yet: it still reads the inventory and
+restarts the chat's extensions with separate requests.
 
 The same protocol has requests to read the project trust of a chat's folder and
 to save a trust choice, for the MCP servers and extensions a project folder
@@ -788,12 +790,19 @@ Current limits:
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
   local protocol 2, and those from before the per-chat MCP and reload requests
-  use protocol 3; this build uses protocol 4. Older daemons still accept lifecycle requests
-  such as `quip restart`. A protocol-3 daemon answers every other request from
-  this client with a version mismatch and keeps the connection open. A
-  protocol-2 daemon does the same for the requests it can read but closes the
-  connection on actions it cannot read, which the client reports with a hint.
-  Run `quip restart` after updating.
+  use protocol 3; this build uses protocol 4. Older daemons still accept
+  lifecycle requests such as `quip restart`. A protocol-3 daemon answers every
+  other request from this client with a version mismatch and keeps the
+  connection open. A protocol-2 daemon does the same for the requests it can
+  read but closes the connection on actions it cannot read, which the client
+  reports with a hint. Run `quip restart` after updating.
+- The daemon lets a connection other than the one that opened an ephemeral
+  chat bind it only while the chat runs a turn. The terminal therefore reads
+  an ephemeral chat's resources on the connection that holds the chat, waiting
+  up to 30 seconds, during which it sends that chat nothing else. Extension
+  commands and the `/mcp` manager use connections of their own, so in an
+  ephemeral chat they fail, reporting that the session was not found, unless a
+  turn runs there.
 - A Pi file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip migration bind-session` while the daemon is
   stopped.
