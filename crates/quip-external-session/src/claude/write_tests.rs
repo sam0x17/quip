@@ -14,6 +14,7 @@ fn header() -> SessionHeader {
         version: Some("2.1.340".into()),
         git_branch: Some("main".into()),
         entrypoint: Entrypoint::Cli,
+        single_text: SingleText::String,
         title: Some("Quip: Retry wrapper for the fetcher".into()),
         started_at_ms: STARTED,
         ids: LineIds::Derived {
@@ -221,6 +222,79 @@ fn chain_lines_link_in_order_and_stamp_ordinal_milliseconds() {
         message["usage"],
         json!({"input_tokens": 0, "output_tokens": 0})
     );
+}
+
+fn json_lines(bytes: &[u8]) -> Vec<Value> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn one_text_is_a_block_list_when_the_header_asks() {
+    let entries = vec![
+        Entry::CompactBoundary { pre_tokens: 10 },
+        Entry::CompactSummary {
+            text: "Synthetic summary.".into(),
+        },
+        user("What is in the log?"),
+        assistant(vec![tool_use("toolu_01", "Read")]),
+        Entry::User(vec![result("toolu_01", "ok")]),
+        assistant(vec![text("Done.")]),
+    ];
+    let lines = |single_text| {
+        let header = SessionHeader {
+            single_text,
+            ..header()
+        };
+        json_lines(&render(&header, &entries).unwrap().bytes)
+    };
+    let strings = lines(SingleText::String);
+    assert_eq!(strings[3]["message"]["content"], "What is in the log?");
+    assert_eq!(strings[5]["message"]["content"][0]["content"], "ok");
+    let blocks = lines(SingleText::Block);
+    assert_eq!(
+        blocks[3]["message"]["content"],
+        json!([{"type": "text", "text": "What is in the log?"}])
+    );
+    assert_eq!(
+        blocks[5]["message"]["content"],
+        json!([{
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": [{"type": "text", "text": "ok"}],
+            "is_error": false,
+        }])
+    );
+    // Nothing else changes; the compact summary stays Claude Code's string.
+    assert_eq!(blocks[2]["message"]["content"], "Synthetic summary.");
+    for (index, (string, block)) in strings.iter().zip(&blocks).enumerate() {
+        if index != 3 && index != 5 {
+            assert_eq!(string, block, "line {index}");
+        }
+    }
+    // Several blocks, or none, are a list either way.
+    let several = vec![
+        Entry::User(vec![
+            UserBlock::Text("one".into()),
+            UserBlock::Text("two".into()),
+        ]),
+        assistant(vec![tool_use("toolu_02", "Bash")]),
+        Entry::User(vec![UserBlock::ToolResult {
+            tool_use_id: "toolu_02".into(),
+            content: Vec::new(),
+            is_error: false,
+        }]),
+    ];
+    let mut header = header();
+    for single_text in [SingleText::String, SingleText::Block] {
+        header.single_text = single_text;
+        let lines = json_lines(&render(&header, &several).unwrap().bytes);
+        assert_eq!(lines[1]["message"]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(lines[3]["message"]["content"][0]["content"], json!([]));
+    }
 }
 
 #[test]
@@ -583,6 +657,9 @@ fn written_sessions_read_back_to_the_same_entries() {
         let mut header = header();
         if rng.chance(30) {
             header.title = None;
+        }
+        if rng.chance(50) {
+            header.single_text = SingleText::Block;
         }
         let rendered = render(&header, &entries).unwrap_or_else(|error| panic!("{case}: {error}"));
         let transcript = read::read(&rendered.bytes, &ReadOptions::default()).unwrap();

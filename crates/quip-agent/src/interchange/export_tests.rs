@@ -160,6 +160,7 @@ fn claude_bytes(entries: &[cw::Entry]) -> Vec<u8> {
         version: Some("2.1.340".into()),
         git_branch: Some("main".into()),
         entrypoint: cw::Entrypoint::Cli,
+        single_text: cw::SingleText::String,
         title: Some("Quip: Retry wrapper for the fetcher".into()),
         started_at_ms: NOW as i64,
         ids: cw::LineIds::Derived {
@@ -635,6 +636,7 @@ fn notes_become_user_messages_and_a_model_is_written_only_when_named() {
                 version: None,
                 git_branch: None,
                 entrypoint: cw::Entrypoint::Cli,
+                single_text: cw::SingleText::String,
                 title: None,
                 started_at_ms: 0,
                 ids: cw::LineIds::Random,

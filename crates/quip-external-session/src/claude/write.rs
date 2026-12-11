@@ -14,8 +14,9 @@
 //! it may be either a user or an assistant entry.
 //!
 //! Interchange exports use only text blocks. The structured blocks (tool
-//! calls and results, signed thinking, images) are here so a model transport
-//! that resumes a temporary session can use the same writer.
+//! calls and results, signed thinking, images) and [`SingleText::Block`]
+//! are here so a model transport that resumes a temporary session can use
+//! the same writer.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -35,6 +36,8 @@ pub struct SessionHeader {
     pub version: Option<String>,
     pub git_branch: Option<String>,
     pub entrypoint: Entrypoint,
+    /// How a user entry or tool result holding one text is written.
+    pub single_text: SingleText,
     /// Written as a `custom-title` line.
     pub title: Option<String>,
     /// Milliseconds after the Unix epoch. Chain line `n` (from 1) is stamped
@@ -58,6 +61,21 @@ impl Entrypoint {
             Self::SdkCli => "sdk-cli",
         }
     }
+}
+
+/// How a user entry, or a tool result, that holds exactly one text is
+/// written. Any other content is a block list either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SingleText {
+    /// As a JSON string, the way Claude Code records a typed prompt.
+    #[default]
+    String,
+    /// As a list holding one text block, so every user message and every
+    /// tool result is a block list. Claude Code sends content as the file
+    /// holds it, so a transport whose requests carry block lists needs this
+    /// for a resumed request to match the one that first carried the
+    /// message.
+    Block,
 }
 
 /// Where line uuids and message ids come from.
@@ -433,7 +451,7 @@ pub fn render(header: &SessionHeader, entries: &[Entry]) -> Result<RenderedSessi
             Entry::User(blocks) => {
                 line.message = Some(Message::User {
                     role: "user",
-                    content: user_content(blocks),
+                    content: user_content(blocks, header.single_text),
                 });
             }
             Entry::Assistant {
@@ -832,8 +850,10 @@ fn image(media_type: ImageMediaType, base64: &str) -> BlockJson<'_> {
     }
 }
 
-fn user_content(blocks: &[UserBlock]) -> UserContent<'_> {
-    if let [UserBlock::Text(text)] = blocks {
+fn user_content(blocks: &[UserBlock], single_text: SingleText) -> UserContent<'_> {
+    if single_text == SingleText::String
+        && let [UserBlock::Text(text)] = blocks
+    {
         return UserContent::Text(text);
     }
     UserContent::Blocks(
@@ -849,7 +869,9 @@ fn user_content(blocks: &[UserBlock]) -> UserContent<'_> {
                 } => BlockJson::ToolResult {
                     tool_use_id,
                     content: match content.as_slice() {
-                        [ToolResultContent::Text(text)] => ResultJson::Text(text),
+                        [ToolResultContent::Text(text)] if single_text == SingleText::String => {
+                            ResultJson::Text(text)
+                        }
                         parts => ResultJson::Blocks(
                             parts
                                 .iter()
