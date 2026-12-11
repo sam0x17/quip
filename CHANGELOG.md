@@ -188,8 +188,10 @@ journal format or the library APIs.
   Anthropic profile's `ant` token. `[providers.codex] enabled` lists the
   models of the provider Codex's configuration selects, as `codex/<slug>`,
   over the OpenAI Responses API, with its `[auth]` command. Quip never signs
-  in, refuses claude.ai and ChatGPT logins and the ChatGPT backend, and
-  removes the providers' credential values from tool output. A chat reads
+  in and never sends a claude.ai or ChatGPT login itself, which only the
+  Claude-session transport and the Codex pipe below use; it refuses the
+  ChatGPT backend and removes the providers' credential values from tool
+  output. A chat reads
   `[providers]` at each model request, so turning a provider off stops a
   running turn at its next request.
   [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats),
@@ -209,6 +211,34 @@ journal format or the library APIs.
   and 9 for a rejected credential.
   [Provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
 - `quip doctor` reports Claude and Codex.
+- The Claude-session transport: a Claude subscription (a claude.ai sign-in,
+  or `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`) runs each model
+  request as one `claude -p` that resumes a temporary session file Quip
+  writes, with Quip's system prompt, tools and loop. Claude Code runs no
+  tools, keeps no history and loads no project settings. Quip calibrates each
+  Claude Code version against a loopback server inside Quip before its first
+  request and compares every request with what it asked for; either failing
+  blocks the route instead of falling back. It is on by default for those
+  logins once `[providers.claude] enabled` is `auto` or `on`, shows a
+  one-time notice on first use, and `[providers.claude.session] enabled =
+  "off"` turns it off.
+  [Claude-session transport](https://github.com/sam0x17/quip/blob/main/docs/providers/claude-session.md)
+- The Codex pipe: a login only Codex can use (a ChatGPT sign-in, an API key
+  in Codex's credential store or an access-token login) runs Quip's model
+  steps through the user's own Codex app-server daemon
+  (`codex app-server daemon start`), which Quip never starts or stops, on
+  ephemeral threads with Codex's own instructions, tools and programs off.
+  Quip calibrates a Codex version it has not tested once, against a private
+  app-server without credentials, and compares Codex's record of each
+  request with what it sent. It shows a one-time notice on first use, and
+  `[providers.codex.pipe] enabled = false` turns it off.
+  [Codex pipe](https://github.com/sam0x17/quip/blob/main/docs/providers/codex-pipe.md)
+- `/login`, `/model` and `quip provider show` name a provider's transport
+  and login, and the plan usage the Claude-session transport and the Codex
+  pipe report. `quip provider session claude` shows the Claude-session
+  transport, and `quip provider doctor codex` reports what the Codex pipe
+  leaves in Codex: its daemon, originator, `AGENTS.md` block, otel table and
+  leftover threads, which `--release` lets go.
 - `--model`, `--provider`, `--thinking` and `--list-models` cover enabled
   Claude and Codex models: `claude/<id>`, a label, Claude Code's aliases
   with `--provider claude`, `codex/<slug>` or a slug. `--thinking` and
@@ -363,10 +393,11 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 9, for turns that wait while `settings.toml`
+- The local protocol is now 10, for turns that wait while `settings.toml`
   cannot be read, for environment bindings, for the per-chat MCP view,
-  `/reload`, project trust, skill commands and the resource listing, and for
-  the Claude and Codex effort choice and `/login`'s Recheck. Run
+  `/reload`, project trust, skill commands and the resource listing, for the
+  Claude and Codex effort choice and `/login`'s Recheck, and for the Claude
+  and Codex transports' one-time notices in turn previews. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
