@@ -59,8 +59,10 @@ pub(crate) struct Choice {
 #[derive(Default)]
 pub(super) struct State {
     /// The process's `--approve` (`true`) or `--no-approve` (`false`),
-    /// applied to every chat the client opens.
+    /// applied once to each chat the client opens.
     approve: Option<bool>,
+    /// The chats the flags were applied to on this client.
+    flagged: HashSet<SessionId>,
     question: Option<Question>,
     /// Questions cancelled on this client, by chat and manifest digest,
     /// which are not asked again.
@@ -75,8 +77,20 @@ impl State {
         }
     }
 
-    pub(super) fn approve(&self) -> Option<bool> {
-        self.approve
+    /// The flags for a chat the client opens, until they applied to it or
+    /// it was shown. A chat shown again, after `/tree`, a branch summary or
+    /// an agent's chat, keeps any decision saved since, such as with
+    /// `/trust`, and resources that changed since stay waiting for review.
+    pub(super) fn approve_for(&self, session_id: SessionId) -> Option<bool> {
+        self.approve.filter(|_| !self.flagged.contains(&session_id))
+    }
+
+    /// Notes that the flags applied to a chat, or that it was shown after
+    /// they were tried, so they are not applied to it again.
+    pub(super) fn flags_applied(&mut self, session_id: SessionId) {
+        if self.approve.is_some() {
+            self.flagged.insert(session_id);
+        }
     }
 
     /// Whether an attach waits for the user's answer.

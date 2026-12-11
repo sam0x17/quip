@@ -2019,17 +2019,24 @@ impl Worker {
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
-        // `--approve` and `--no-approve` apply to every chat the client
+        // `--approve` and `--no-approve` apply once to each chat the client
         // opens, before its trust is read.
-        let setup = self.launch_setup.clone().or_else(|| {
-            self.trust.approve().map(|approve| PreparedSetup {
-                approve: Some(approve),
+        let approve = self.trust.approve_for(id);
+        let setup = match self.launch_setup.clone() {
+            Some(setup) => PreparedSetup { approve, ..setup },
+            None => PreparedSetup {
+                approve,
                 ..PreparedSetup::default()
-            })
-        });
-        let setup_error = match setup {
-            Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
-            None => None,
+            },
+        };
+        let setup_error = if setup == PreparedSetup::default() {
+            None
+        } else {
+            let applied = self.apply_launch_setup(id, &setup).await;
+            if applied.is_ok() {
+                self.trust.flags_applied(id);
+            }
+            applied.err()
         };
         let held = trust::Held {
             session,
@@ -2076,6 +2083,9 @@ impl Worker {
         let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
         self.launch_setup = None;
+        // A refusal of the flags is shown with the chat, which then keeps
+        // whatever the user decides after it.
+        self.trust.flags_applied(id);
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),

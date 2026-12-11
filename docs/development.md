@@ -1253,10 +1253,13 @@ folder without valid resources while `default_project_trust` is not
 `always`, or, for `--no-approve`, in a folder that a saved decision or the
 chat's own already keeps untrusted. The later of the two wins, also
 after `resume` or `continue`, and a child agent's chat keeps following its
-root chat. The terminal client applies them to every chat it opens, before
-it reads the chat's trust, so a chat they decide is shown without asking. In
-print mode without either flag, a folder whose valid resources will not start
-gets one line on stderr, and stdout keeps only the answer: `Project MCP
+root chat. The terminal client applies them once to each chat it opens,
+before it reads the chat's trust, so a chat they decide is shown without
+asking. A chat shown again in the same client, such as after `/tree` or an
+agent's chat, keeps a decision saved since with `/trust`, and resources
+that changed since its grant wait for review. In print mode without either
+flag, a folder whose valid resources will not start gets one line on
+stderr, and stdout keeps only the answer: `Project MCP
 servers and extensions are ignored because this project is not trusted. Use
 --approve or quip trust allow.` when the folder is not trusted, or `Project
 resources changed since they were trusted; new or changed MCP servers and

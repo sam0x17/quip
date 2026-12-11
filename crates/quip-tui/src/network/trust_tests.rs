@@ -1,6 +1,6 @@
 //! Project trust in the worker: the attach that waits at the question, the
 //! one-second reads while it waits, choices for resources that changed,
-//! `/trust`, `/reload`'s question and the launch flags for every chat.
+//! `/trust`, `/reload`'s question and the launch flags, once for each chat.
 
 use super::*;
 use crate::network::trust::{CHANGED, CHILD, Choice, Read, State, UNAVAILABLE};
@@ -492,33 +492,83 @@ async fn escape_shows_the_chat_and_the_same_resources_are_not_asked_about_again(
     .expect("the attaches must finish within the timeout");
 }
 
+/// The chat's own decision from `--approve` or `--no-approve`.
+fn granted(session_id: SessionId, approve: bool) -> ProjectTrustView {
+    let mut view = decided(session_id, approve);
+    view.saved = None;
+    view.session_grant = Some(approve);
+    view
+}
+
+/// Binds a chat that the flags decide, and shows it.
+async fn open_flagged(stream: &mut Stream, session: &Session, branch: &Branch, approve: bool) {
+    let id = session.id;
+    let grant = if approve {
+        ProjectTrustChoice::TrustSession
+    } else {
+        ProjectTrustChoice::UntrustSession
+    };
+    bind(stream, session).await;
+    let read = expect_read(stream, id).await;
+    reply(stream, &read, trust(waiting(id, "sha256:one"))).await;
+    let save = expect_save(stream, id, grant, "sha256:one").await;
+    reply(stream, &save, trust(granted(id, approve))).await;
+    let read = expect_read(stream, id).await;
+    reply(stream, &read, trust(granted(id, approve))).await;
+    answer_shown(stream, id, branch).await;
+}
+
+/// Binds a chat shown before: only the attach's own read follows, and a
+/// trust choice there would fail the attach's next request.
+async fn open_again(
+    stream: &mut Stream,
+    session: &Session,
+    branch: &Branch,
+    view: ProjectTrustView,
+) {
+    bind(stream, session).await;
+    let read = expect_read(stream, session.id).await;
+    let asks = view.prompt.is_some();
+    reply(stream, &read, trust(view)).await;
+    if !asks {
+        answer_shown(stream, session.id, branch).await;
+    }
+}
+
 #[tokio::test]
-async fn the_approve_flags_apply_to_every_chat_the_client_opens() {
+async fn the_approve_flags_apply_once_to_each_chat_the_client_opens() {
     for approve in [true, false] {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (_directory, paths, listener) = fixture();
-            let (session, branch) = session();
-            let id = session.id;
-            let grant = if approve {
-                ProjectTrustChoice::TrustSession
+            let (first, first_branch) = session();
+            let (second, second_branch) = session();
+            let (a, b) = (first.id, second.id);
+            // `/trust` in the first chat saves the other decision.
+            let other = if approve {
+                ProjectTrustChoice::Untrust
             } else {
-                ProjectTrustChoice::UntrustSession
+                ProjectTrustChoice::Trust
             };
             let server = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(socket);
-                for _ in 0..2 {
-                    bind(&mut stream, &session).await;
-                    let read = expect_read(&mut stream, id).await;
-                    reply(&mut stream, &read, trust(waiting(id, "sha256:one"))).await;
-                    let save = expect_save(&mut stream, id, grant, "sha256:one").await;
-                    let mut granted = decided(id, approve);
-                    granted.saved = None;
-                    granted.session_grant = Some(approve);
-                    reply(&mut stream, &save, trust(granted.clone())).await;
-                    let read = expect_read(&mut stream, id).await;
-                    reply(&mut stream, &read, trust(granted)).await;
-                    answer_shown(&mut stream, id, &branch).await;
+                open_flagged(&mut stream, &first, &first_branch, approve).await;
+                open_flagged(&mut stream, &second, &second_branch, approve).await;
+                // Back to the first chat, as from an agent's chat.
+                open_again(&mut stream, &first, &first_branch, granted(a, approve)).await;
+                let save = expect_save(&mut stream, a, other, "sha256:one").await;
+                reply(&mut stream, &save, trust(decided(a, !approve))).await;
+                // `/tree` shows it again: the saved decision stays.
+                open_again(&mut stream, &first, &first_branch, decided(a, !approve)).await;
+                if approve {
+                    // The second chat's resources changed since its grant:
+                    // asked about, not approved by the flag.
+                    let mut changed = waiting(b, "sha256:two");
+                    changed.prompt = Some(TrustPromptReason::Changed);
+                    changed.session_grant = Some(true);
+                    changed.effective_trusted = true;
+                    changed.resources[0].state = ResourceTrustState::Changed { parts: Vec::new() };
+                    open_again(&mut stream, &second, &second_branch, changed).await;
                 }
                 listener
             });
@@ -528,20 +578,37 @@ async fn the_approve_flags_apply_to_every_chat_the_client_opens() {
                 approve: Some(approve),
                 ..PreparedSetup::default()
             });
-            worker.attach(id).await.unwrap();
+            worker.attach(a).await.unwrap();
             assert!(worker.launch_setup.is_none());
-            worker.attach(id).await.unwrap();
+            worker.attach(b).await.unwrap();
+            worker.attach(a).await.unwrap();
+            worker.handle(choice(a, other, "sha256:one")).await.unwrap();
+            worker.attach(a).await.unwrap();
+            if approve {
+                worker.attach(b).await.unwrap();
+            }
             let _listener = server.await.unwrap();
             let updates = drain(&mut rx);
-            assert!(questions(&updates).is_empty());
-            assert_eq!(shown(&updates), 2);
+            assert_eq!(shown(&updates), 4);
             assert_eq!(
                 reads(&updates),
-                [(Read::Attached, approve), (Read::Attached, approve)]
+                [
+                    (Read::Attached, approve),
+                    (Read::Attached, approve),
+                    (Read::Attached, approve),
+                    (Read::Saved, !approve),
+                    (Read::Attached, !approve),
+                ]
             );
+            let asked: &[(&str, Option<&str>)] = if approve {
+                &[("sha256:two", None)]
+            } else {
+                &[]
+            };
+            assert_eq!(questions(&updates), asked);
         })
         .await
-        .expect("both chats must open within the timeout");
+        .expect("the chats must open within the timeout");
     }
 }
 
