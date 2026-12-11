@@ -1693,8 +1693,10 @@ control variables go last, in the environment and in the overlay's `env`.
 or idle (120 s, from the last line) watchdog, a stdout line over 32 MiB or
 more than 64 MiB of output kills the group with `SIGKILL`. Reading a line is
 cancel safe: a read dropped mid-line keeps the partial line, and the watchdogs
-do not restart. A write to stdin runs under the same watchdog, and a write
-dropped part way refuses every write after it. Dropping a running
+do not restart. A write to stdin runs under the same watchdog. Lines for stdin
+wait in the step until they are written whole (`queue`, `flush`), so a write
+dropped part way is finished by the next one, never torn or repeated, and
+closing stdin waits for them. Dropping a running
 `StepProcess` also kills the group; that is how a step is cancelled, and it
 removes the step directory at once. `finish` closes stdin, gives `claude` 3 s to exit, and kills whatever is
 left of the group before reaping the leader. Standard error is scrubbed before
@@ -1756,10 +1758,15 @@ assistant entry is stamped with the request model, only seals bound to the
 transport's endpoint key are replayed, and the calibrated context lines
 (`ClaudeSessionSettings::pinned`) open the session, so even a first message
 has a line before it to resume at. The final user message goes on stdin with
-the session's last uuid, as the file's last line holds it. The effort reaches
-Claude Code as `output_config.effort` in `CLAUDE_CODE_EXTRA_BODY` and the
-request's output limit, capped by the model's, as
-`CLAUDE_CODE_MAX_OUTPUT_TOKENS`. The endpoint key,
+the session's last uuid, as the file's last line holds it. The effort, the
+chat's, else `CLAUDE_CODE_EFFORT_LEVEL`'s (`ClaudeSessionSettings::effort_knob`,
+where `auto` sends none), else the model's default, as on the direct path,
+reaches Claude Code as `output_config.effort` in `CLAUDE_CODE_EXTRA_BODY`, and
+the request's output limit, capped by the model's, as
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS`. `[providers.claude] thinking_display` goes on
+the command line as `--thinking-display`; `summarized` reaches the request as
+on the direct path, while for `omitted` Claude Code 2.1.341 sends its own
+`updates`. The endpoint key,
 `EndpointKey::claude_session(config dir, profile, gateway host)`, hashes the
 config dir's real path, so a seal from this transport is never replayed to
 the Messages API and the reverse.
@@ -1790,6 +1797,17 @@ and keeps the first message. A step with `assistant` frames and no stream
 events, Claude Code's non-streaming fallback, is replayed through the mapper
 from those frames.
 
+`next_event` is cancel safe, since the executor races it with its progress
+flush in a `select!` and drops it routinely. Frames are handled without
+waiting: an answer is queued for stdin, which the next call writes first, and
+an ending step's exit (`StepProcess::finish`) is kept in the stream, so a
+dropped call never kills Claude Code as it exits after `result` or loses the
+exit, the step directory or the reason an early exit gives. Errors, the
+mapper's provider text and standard error are scrubbed with the snapshot's
+credentials and shapes, then with `ClaudeSessionSettings::scrub`, the
+resolution's scrubber, which knows the credentials of Claude Code's settings
+files and of credential commands; milestone T3 fills it.
+
 | Failure | Kind |
 |---|---|
 | No stdout within 20 s of the spawn | `Transport`, `Timeout` |
@@ -1816,10 +1834,19 @@ side of the protocol, labels and ids only, to `$FAKE_CLAUDE_PROTOCOL_LOG`:
 the tools listed, each ask and answer and whether it came after
 `message_stop`, each tool it ran (never, in these tests), each `tools/call`.
 More scenarios: `mcp_tools_call`, `late_asks`, `second_message_start`,
-`nonstreaming_fallback`, `api_retry` and `exit_mid_stream`. One test checks
-that the same scripted response gives the direct path's events and result.
-The ignored real-binary test runs the installed Claude Code the same way as
-the process test, through a `sandbox-exec` wrapper on macOS:
+`nonstreaming_fallback`, `api_retry` and `exit_mid_stream`;
+`FAKE_CLAUDE_EXIT_DELAY_MS` delays its exit after `result`, as Claude Code
+takes 15 to 100 ms, and `FAKE_CLAUDE_ECHO` is what `stderr_secret` prints
+instead of the key. One test checks that the same scripted response gives the
+direct path's events and result, another drains steps beside a 2 ms timer as
+the executor does. The ignored real-binary test runs the installed Claude Code
+the same way as the process test, through a `sandbox-exec` wrapper on macOS.
+It also checks the request: Quip's system prompt after Claude Code's two
+blocks, the history with the pinned lines as one system message after the
+first user message, the final user message from stdin, the effort and the
+thinking display. With `pinned()`'s uncalibrated lines 2.1.341 appends its
+own environment block after the final user message; the test pins that until
+milestone T2's calibrated lines remove it:
 
 ```sh
 QUIP_TEST_CLAUDE_BIN="$(command -v claude)" cargo test -p quip-models --all-features \

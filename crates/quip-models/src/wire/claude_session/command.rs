@@ -109,7 +109,8 @@ pub struct Controls {
     pub effort: Option<String>,
     /// EP §5.7's `request_output_tokens`, Claude Code's `max_tokens`.
     pub max_output_tokens: u32,
-    /// `[providers.claude] thinking_display`, as on the direct path.
+    /// `[providers.claude] thinking_display`. With `omitted` Claude Code
+    /// 2.1.341 sends its own display, `updates`.
     pub thinking_display: ThinkingDisplay,
 }
 

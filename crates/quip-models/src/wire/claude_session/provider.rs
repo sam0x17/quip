@@ -4,9 +4,10 @@
 //! session file, system prompt and final user message, starts `claude` in
 //! its own step directory, writes the `initialize` request and the user
 //! frame, and returns the [`ClaudeSessionStream`] that reads the response.
-//! The controls are the direct path's (CT §9): the chat's effort as
-//! `output_config.effort`, and the request's output limit capped by the
-//! model's.
+//! The controls are the direct path's (CT §9): the chat's effort, else
+//! `CLAUDE_CODE_EFFORT_LEVEL`'s, as `output_config.effort`, the request's
+//! output limit capped by the model's, and the thinking display. Errors are
+//! scrubbed with the snapshot's and the resolution's scrubbers.
 //!
 //! Nothing routes here yet: selection, the one-time notice and the settings
 //! are milestone T3's; the calibrated context lines, the version and the
@@ -55,6 +56,9 @@ pub struct ClaudeSessionSettings {
     /// `auto`, so this reaches Claude Code as `output_config.effort`.
     pub effort_knob: Option<EffortKnob>,
     /// `[providers.claude] thinking_display`, as `--thinking-display`.
+    /// `summarized` is sent as on the direct path; `omitted`, "Claude
+    /// Code's choice", leaves the display to Claude Code, and 2.1.341 then
+    /// sends its own `updates`.
     pub display: ThinkingDisplay,
     /// `CLAUDE_CODE_MAX_OUTPUT_TOKENS` from the snapshot, capping the
     /// model's maximum.
