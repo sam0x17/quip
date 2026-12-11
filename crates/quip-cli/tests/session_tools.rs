@@ -1,5 +1,6 @@
 //! `quip session tools` against a journal-only daemon, and against a fake
-//! daemon whose chat another client changes between the read and the change.
+//! daemon whose chat another client changes between the read and the change
+//! or whose chat only a bound connection reads.
 
 use quip_types::*;
 use std::{
@@ -253,26 +254,37 @@ fn a_chats_tool_selection_is_shown_replaced_and_reset() {
     // An empty exclusion is a tool option too, and saves no flags.
     assert_eq!(fixture.set(root.id, &["--exclude-tools", ""]), cleared);
 
-    // An unknown chat, and a deleted one, which is neither shown nor
-    // changed.
+    // An unknown chat.
     let unknown = SessionId::new();
     refused(
         &fixture.tools(unknown, &[]),
         7,
         &format!("quip: session {unknown} was not found\n"),
     );
+
+    // A deleted chat and its deleted child are shown, but not changed.
+    let saved = fixture.set(root.id, &["--no-mcp"]);
     let archive = fixture.quip(&["session", "archive", &root.id.to_string()]);
     assert!(archive.status.success(), "{archive:?}");
-    for options in [&[][..], &["--no-tools"]] {
-        refused(
-            &fixture.tools(root.id, options),
-            7,
-            &format!(
-                "quip: This chat was deleted. Restore it with quip session unarchive {}.\n",
-                root.id
-            ),
-        );
+    assert_eq!(fixture.show(root.id).record, saved);
+    assert_eq!(
+        fixture.show(child.id),
+        ChatToolsState {
+            session_id: child.id,
+            record: ToolFlagRecord::default(),
+            ancestors: vec![Some(saved.flags.clone())],
+        }
+    );
+    for id in [root.id, child.id] {
+        for options in [&["--no-tools"][..], &["--reset"]] {
+            refused(
+                &fixture.tools(id, options),
+                3,
+                "quip: invalid operation: chat is archived\n",
+            );
+        }
     }
+    assert_eq!(fixture.show(root.id).record, saved);
 }
 
 fn accept(listener: &UnixListener) -> BufReader<UnixStream> {
@@ -338,25 +350,15 @@ fn chat(id: SessionId) -> Session {
     }
 }
 
-/// Answers the binding and the read the command starts with, then reads
-/// each change and answers it with `results`, after a read that reports
-/// the next revision. Returns the changes' command IDs and revisions.
+/// Reads each change and answers it with `results`, after a read that
+/// reports the next revision. Returns the changes' command IDs and
+/// revisions.
 fn serve_changes(
     listener: &UnixListener,
     id: SessionId,
     results: Vec<Result<(), ProtocolError>>,
 ) -> Vec<(CommandId, Revision)> {
     let mut stream = accept(listener);
-    let request = read_request(&mut stream);
-    assert!(matches!(request.action, ClientAction::BindSession { session_id } if session_id == id));
-    answer(
-        &mut stream,
-        &request,
-        Ok(ServerResult::BoundSession {
-            session: chat(id),
-            ephemeral: false,
-        }),
-    );
     let mut changes = Vec::new();
     for (revision, result) in (4..).zip(results) {
         let request = read_request(&mut stream);
@@ -451,4 +453,90 @@ fn a_selection_changed_meanwhile_is_read_again_and_replaced_once_more() {
     });
     assert_eq!(changes.len(), 2);
     refused(&output, 3, "quip: conflict: chat tool settings changed\n");
+}
+
+/// An ephemeral chat is not in the journal a connection reads without a
+/// binding, so the command binds to a chat the journal does not know and
+/// reads it again, from the chat's memory journal.
+#[test]
+fn a_chat_the_journal_does_not_know_is_bound_and_read_again() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("state").join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let id = SessionId::new();
+    let state = ChatToolsState {
+        session_id: id,
+        record: ToolFlagRecord {
+            revision: 2,
+            flags: ToolFlags {
+                no_mcp: true,
+                ..ToolFlags::default()
+            },
+        },
+        ancestors: Vec::new(),
+    };
+
+    let output = thread::scope(|scope| {
+        let client = scope.spawn(|| fixture.tools(id, &[]));
+        let mut stream = accept(&listener);
+        let request = read_request(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetChatTools { session_id } if session_id == id)
+        );
+        answer(
+            &mut stream,
+            &request,
+            Err(ProtocolError::new(
+                ErrorCode::NotFound,
+                format!("session {id} was not found"),
+            )),
+        );
+        let request = read_request(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::BindSession { session_id } if session_id == id)
+        );
+        answer(
+            &mut stream,
+            &request,
+            Ok(ServerResult::BoundSession {
+                session: chat(id),
+                ephemeral: true,
+            }),
+        );
+        let request = read_request(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetChatTools { session_id } if session_id == id)
+        );
+        answer(
+            &mut stream,
+            &request,
+            Ok(ServerResult::ChatTools(state.clone())),
+        );
+        client.join().unwrap()
+    });
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<ChatToolsState>(&output.stdout).unwrap(),
+        state
+    );
+
+    // A chat no journal knows is refused by the binding.
+    let not_found = || {
+        Err(ProtocolError::new(
+            ErrorCode::NotFound,
+            format!("session {id} was not found"),
+        ))
+    };
+    let output = thread::scope(|scope| {
+        let client = scope.spawn(|| fixture.tools(id, &["--reset"]));
+        let mut stream = accept(&listener);
+        let request = read_request(&mut stream);
+        assert!(matches!(request.action, ClientAction::GetChatTools { .. }));
+        answer(&mut stream, &request, not_found());
+        let request = read_request(&mut stream);
+        assert!(matches!(request.action, ClientAction::BindSession { .. }));
+        answer(&mut stream, &request, not_found());
+        client.join().unwrap()
+    });
+    refused(&output, 7, &format!("quip: session {id} was not found\n"));
 }

@@ -133,27 +133,26 @@ impl ToolsArgs {
 pub async fn run(paths: &RuntimePaths, args: ToolsArgs) -> Result<()> {
     let flags = args.flags()?;
     let mut client = crate::exit::connect(paths).await?;
+    // A persistent chat is read without a binding, which would refuse a
+    // deleted chat: its selection is shown, and the journal refuses a change.
     // An ephemeral chat's selection is in its memory journal, which only a
-    // connection bound to it reads. Binding also refuses a deleted chat.
-    match client
-        .request(ClientAction::BindSession {
-            session_id: args.id,
-        })
-        .await
-    {
-        Ok(ServerResult::BoundSession { session, .. }) if session.id == args.id => {}
-        Ok(_) => return Err("daemon returned the wrong session binding".into()),
-        Err(RuntimeError::Remote(error)) => return Err(refusal(error)),
-        Err(error) => return Err(error.into()),
+    // connection bound to it reads, so a chat the journal does not know is
+    // bound and read again.
+    let mut state = read(&mut client, args.id).await?;
+    if matches!(&state, Err(error) if error.code == ErrorCode::NotFound) {
+        bind(&mut client, args.id).await?;
+        state = read(&mut client, args.id).await?;
     }
     let Some(flags) = flags else {
-        let state = read(&mut client, args.id).await?;
-        println!("{}", serde_json::to_string_pretty(&state)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&state.map_err(refusal)?)?
+        );
         return Ok(());
     };
     let mut retried = false;
     loop {
-        let expected_revision = read(&mut client, args.id).await?.record.revision;
+        let expected_revision = state.map_err(refusal)?.record.revision;
         let request = CommandRequest::new(Command::SetChatTools {
             session_id: args.id,
             expected_revision,
@@ -175,16 +174,35 @@ pub async fn run(paths: &RuntimePaths, args: ToolsArgs) -> Result<()> {
             Err(RuntimeError::Remote(error)) => return Err(refusal(error)),
             Err(error) => return Err(error.into()),
         }
+        state = read(&mut client, args.id).await?;
     }
 }
 
-async fn read(client: &mut Client, id: SessionId) -> Result<ChatToolsState> {
+/// The chat's tool state, or the daemon's refusal to read it.
+async fn read(
+    client: &mut Client,
+    id: SessionId,
+) -> Result<std::result::Result<ChatToolsState, ProtocolError>> {
     match client
         .request(ClientAction::GetChatTools { session_id: id })
         .await
     {
-        Ok(ServerResult::ChatTools(state)) if state.session_id == id => Ok(state),
+        Ok(ServerResult::ChatTools(state)) if state.session_id == id => Ok(Ok(state)),
         Ok(_) => Err("daemon returned the wrong result type".into()),
+        Err(RuntimeError::Remote(error)) => Ok(Err(error)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Binds the connection to the chat, which an active ephemeral chat needs.
+/// The daemon refuses an unknown chat and a deleted one.
+async fn bind(client: &mut Client, id: SessionId) -> Result<()> {
+    match client
+        .request(ClientAction::BindSession { session_id: id })
+        .await
+    {
+        Ok(ServerResult::BoundSession { session, .. }) if session.id == id => Ok(()),
+        Ok(_) => Err("daemon returned the wrong session binding".into()),
         Err(RuntimeError::Remote(error)) => Err(refusal(error)),
         Err(error) => Err(error.into()),
     }

@@ -815,10 +815,10 @@ reads it again and sends the change once more, and a second such change exits
 mixes names with `+name` or `-name` entries, or puts a `*` in one, exits 2
 before the daemon is asked, as `quip: --tools: tool names cannot be mixed with
 +name or -name entries`, or as `quip: -t: ...` after `-t`. An unknown chat
-exits 7, and so does a deleted one, with `quip: This chat was deleted. Restore
-it with quip session unarchive CHAT_ID.` Another client reaches an ephemeral
-chat only while a turn, `!` command or branch summary of it runs, and so does
-this command. Clients read the selection with `GetChatTools`, which a daemon
+exits 7. A deleted chat's selection is shown, but a change exits 3 with `quip:
+invalid operation: chat is archived` until the chat is restored. Another
+client reaches an ephemeral chat only while a turn, `!` command or branch
+summary of it runs, and so does this command. Clients read the selection with `GetChatTools`, which a daemon
 without a model answers too, and change it with `SetChatTools`.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
