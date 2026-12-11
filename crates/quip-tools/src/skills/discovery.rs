@@ -152,7 +152,7 @@ pub fn discover_with_cancellation(
         _ => Vec::new(),
     };
     if paths.project_first {
-        walker.visit_projects(&projects)?;
+        walker.visit_projects(&projects, true)?;
     }
     for root in &roots {
         super::check_cancelled(cancellation)?;
@@ -162,7 +162,7 @@ pub fn discover_with_cancellation(
         walker.visit_root(root);
     }
     if !paths.project_first {
-        walker.visit_projects(&projects)?;
+        walker.visit_projects(&projects, false)?;
     }
     // The skills shipped with Quip come after every other root, so a skill of
     // any other source with the same name replaces one.
@@ -301,13 +301,18 @@ fn project_roots(
 
 /// What project roots have used of their share of the walker limits: a
 /// quarter of each, so the global roots keep three quarters whatever the
-/// order.
+/// order. When the project roots come first they get a quarter of the
+/// model's skill index too; after the other roots they take what is left of
+/// it, as the index fills in search order.
 #[derive(Default)]
 struct ProjectUse {
     skills: usize,
     entries: usize,
     directories: usize,
     path_bytes: usize,
+    index_bytes: usize,
+    /// Whether the project roots come first, ahead of every other root.
+    first: bool,
     exhausted: bool,
 }
 
@@ -437,9 +442,13 @@ impl Walker<'_> {
     /// Walks the chat's project roots within their share of the limits.
     /// Reaching a limit, their share or what is left of a limit, stops only
     /// the project roots, so roots searched before or after them are not
-    /// starved, whichever comes first.
-    fn visit_projects(&mut self, roots: &[Root]) -> Result<(), SkillError> {
-        self.project = Some(ProjectUse::default());
+    /// starved, whichever comes first. `first` when they come before every
+    /// other root.
+    fn visit_projects(&mut self, roots: &[Root], first: bool) -> Result<(), SkillError> {
+        self.project = Some(ProjectUse {
+            first,
+            ..ProjectUse::default()
+        });
         for root in roots {
             super::check_cancelled(self.cancellation)?;
             if self.stopped() {
@@ -747,20 +756,6 @@ impl Walker<'_> {
             }
             return Ok(());
         }
-        // The skill limits count skills that load, so a file that is not a
-        // skill, a disabled skill or a duplicate never reports them.
-        if self.catalog.skills.len() >= self.limits.max_skills {
-            self.exhaust(origin, "skill count limit reached");
-            return Ok(());
-        }
-        if self
-            .project
-            .as_ref()
-            .is_some_and(|project| project.skills >= quarter(self.limits.max_skills))
-        {
-            self.exhaust(origin, PROJECT_LIMIT);
-            return Ok(());
-        }
         let descriptor = SkillDescriptor {
             name: metadata.name,
             description: metadata.description,
@@ -772,24 +767,68 @@ impl Walker<'_> {
             fingerprint,
             header_digest,
         };
+        // The skill limits count skills that load, so a file that is not a
+        // skill, a disabled skill or a duplicate never reports them.
+        if !self.admit(&descriptor) {
+            return Ok(());
+        }
+        self.names
+            .insert(descriptor.name.clone(), descriptor.origin.clone());
+        self.catalog.skills.push(descriptor);
+        Ok(())
+    }
+
+    /// Charges a skill about to load against the skill count and the model's
+    /// skill index, and while project roots are walked against their share of
+    /// them. `false`, once the walk is stopped, for a skill a limit leaves
+    /// out.
+    fn admit(&mut self, descriptor: &SkillDescriptor) -> bool {
+        let origin = &descriptor.origin;
+        if self.catalog.skills.len() >= self.limits.max_skills {
+            self.exhaust(origin, "skill count limit reached");
+            return false;
+        }
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| project.skills >= quarter(self.limits.max_skills))
+        {
+            self.exhaust(origin, PROJECT_LIMIT);
+            return false;
+        }
         let separator = usize::from(!self.catalog.skills.is_empty());
         let available = self
             .limits
             .max_index_bytes
             .saturating_sub(self.index_bytes)
             .saturating_sub(separator);
-        let Some(bytes) = json_size(&descriptor, available) else {
-            self.exhaust(origin, "skill metadata index byte limit reached");
-            return Ok(());
+        // Project roots that come first take at most a quarter of the index,
+        // so the roots after them keep three quarters of it.
+        let share = self
+            .project
+            .as_ref()
+            .filter(|project| project.first)
+            .map(|project| {
+                quarter(self.limits.max_index_bytes)
+                    .saturating_sub(project.index_bytes)
+                    .saturating_sub(separator)
+            });
+        let room = share.map_or(available, |share| share.min(available));
+        let Some(bytes) = json_size(descriptor, room) else {
+            let message = if room < available {
+                PROJECT_LIMIT
+            } else {
+                "skill metadata index byte limit reached"
+            };
+            self.exhaust(origin, message);
+            return false;
         };
         self.index_bytes += bytes + separator;
-        self.names
-            .insert(descriptor.name.clone(), descriptor.origin.clone());
-        self.catalog.skills.push(descriptor);
         if let Some(project) = &mut self.project {
             project.skills += 1;
+            project.index_bytes += bytes + separator;
         }
-        Ok(())
+        true
     }
 }
 

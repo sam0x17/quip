@@ -866,7 +866,8 @@ fn a_project_skill_too_large_for_the_index_stops_only_the_project_roots() {
         [(big.clone(), "skill metadata index byte limit reached")]
     );
 
-    // A trusted folder's project roots come first, and every root after them
+    // A trusted folder's project skills may take a quarter of the index, so
+    // the skill finds no room in that quarter, and every root after them
     // still loads.
     let trusted = discover(
         &paths.with_project_first(true),
@@ -875,9 +876,58 @@ fn a_project_skill_too_large_for_the_index_stops_only_the_project_roots() {
     )
     .unwrap();
     assert_eq!(listed(&trusted), global);
+    assert_eq!(warnings(&trusted), [(big, PROJECT_LIMIT)]);
+}
+
+#[test]
+fn a_trusted_folders_project_skills_take_at_most_a_quarter_of_the_index() {
+    let roots = Roots::new();
+    let builtin = roots.base.join("builtin");
+    roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
+    let project = roots.cwd.join(".agents/skills");
+    let description = "d".repeat(500);
+    for index in 0..128 {
+        write(
+            &project.join(format!("s{index:03}/SKILL.md")),
+            &format!("---\nname: p{index:03}\ndescription: {description}\n---\n"),
+        );
+    }
+    let catalog = discover(
+        &roots
+            .paths()
+            .with_builtin(&builtin)
+            .with_project_first(true),
+        &SkillSettings::default(),
+        &turn_limits(),
+    )
+    .unwrap();
+    let loaded = catalog
+        .skills
+        .iter()
+        .take_while(|skill| matches!(skill.source, SkillSource::Project { .. }))
+        .count();
+    assert!(loaded > 1, "{loaded} project skills loaded");
+    // Every project skill's entry has the same size here.
+    let entry = serde_json::to_vec(&catalog.skills[0]).unwrap().len();
+    // Each entry and the comma before every entry but the first.
+    let index_bytes = loaded * (entry + 1) - 1;
+    assert!(index_bytes <= 16 * 1024, "{index_bytes} index bytes");
+    // The next project skill would not have fitted in the quarter.
+    assert!(
+        index_bytes + 1 + entry > 16 * 1024,
+        "{index_bytes} index bytes"
+    );
     assert_eq!(
-        warnings(&trusted),
-        [(big, "skill metadata index byte limit reached")]
+        listed(&catalog)[loaded..],
+        [("review", "codex"), ("shipped", "builtin")]
+    );
+    assert_eq!(
+        warnings(&catalog),
+        [(
+            project.join(format!("s{loaded:03}/SKILL.md")),
+            PROJECT_LIMIT
+        )]
     );
 }
 
