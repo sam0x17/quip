@@ -9,7 +9,7 @@
 use crate::chat_flags::ToolOptions;
 use crate::exit::{CliExit, ExitCode, refusal};
 use clap::Args;
-use quip_runtime::{Client, RuntimeError, RuntimePaths};
+use quip_runtime::{Client, RuntimeError, RuntimePaths, chat_setup};
 use quip_types::*;
 use std::error::Error;
 
@@ -184,47 +184,13 @@ async fn ancestor_refusal(
     id: SessionId,
     unreadable: ProtocolError,
 ) -> Box<dyn Error> {
-    match unreadable_ancestor(client, id).await {
+    match chat_setup::unreadable_ancestor(client, id).await {
         Ok(Some(ancestor)) => CliExit::new(
             ExitCode::Error,
-            format!(
-                "the tool selection of chat {ancestor}, above this one, cannot be read: {}. \
-                 Clear it with quip session tools {ancestor} --reset.",
-                unreadable.message
-            ),
+            chat_setup::unreadable_tools_message(id, ancestor, &unreadable.message),
         )
         .into(),
         Ok(None) | Err(_) => refusal(unreadable),
-    }
-}
-
-/// The highest ancestor whose selection cannot be read. A chat's read
-/// fails when any chat above it has an unreadable selection, so it is the
-/// last failing read on the way up.
-async fn unreadable_ancestor(client: &mut Client, id: SessionId) -> Result<Option<SessionId>> {
-    let mut found = None;
-    let mut next = parent(client, id).await?;
-    // A chat sits at most this many levels below its root.
-    for _ in 0..AgentSettings::MAX_DEPTH {
-        let Some(ancestor) = next else { break };
-        match read(client, ancestor).await? {
-            Err(error) if error.code == ErrorCode::Internal => found = Some(ancestor),
-            _ => break,
-        }
-        next = parent(client, ancestor).await?;
-    }
-    Ok(found)
-}
-
-async fn parent(client: &mut Client, id: SessionId) -> Result<Option<SessionId>> {
-    match client
-        .request(ClientAction::GetSession { session_id: id })
-        .await
-    {
-        Ok(ServerResult::Session(session)) if session.id == id => Ok(session.parent_id),
-        Ok(_) => Err("daemon returned the wrong session".into()),
-        Err(RuntimeError::Remote(error)) => Err(refusal(error)),
-        Err(error) => Err(error.into()),
     }
 }
 

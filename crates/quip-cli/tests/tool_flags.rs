@@ -375,3 +375,95 @@ fn no_mcp_starts_no_mcp_server_and_offers_none_of_its_tools() {
     );
     assert_eq!(fixture.mcp_starts(), 1);
 }
+
+/// A saved selection this build cannot decode, as a later build or a hand
+/// edit can leave, holds the turns of its chat and of each chat below it.
+/// Opened without tool flags, a chat below it names the chat to clear in a
+/// warning, and the turn is blocked with the executor's reason. Tool flags
+/// cannot apply to it and exit 1 with the same text before a turn starts.
+/// Flags that select every tool clear the chat's own, after which both
+/// chats run again.
+#[test]
+fn an_unreadable_saved_selection_names_the_chat_to_clear() {
+    let fixture = Fixture::new();
+    let (_daemon, offers) = start(&fixture);
+    let next = || offers.recv_timeout(DEADLINE).unwrap();
+    let (_, root) = fixture.print(&["-nt"]);
+    assert_eq!(next(), Vec::<String>::new());
+    let new_child = || {
+        let output = fixture
+            .command()
+            .args(["session", "new", "--parent", &root.to_string()])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let ServerResult::Command(outcome) = serde_json::from_slice(&output.stdout).unwrap() else {
+            panic!("expected a receipt: {output:?}");
+        };
+        let CommandResult::Session(child) = outcome.result else {
+            panic!("expected a chat: {output:?}");
+        };
+        child
+    };
+    // The blocked turn stays with its chat, so the other child runs later.
+    let (blocked, child) = (new_child(), new_child());
+    rusqlite::Connection::open(fixture.root.path().join("state/journal.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE chat_tool_flags SET record = ?2 WHERE session_id = ?1",
+            [
+                root.to_string(),
+                r#"{"revision":1,"flags":{"no_tools":"all","future_field":true}}"#.into(),
+            ],
+        )
+        .unwrap();
+    let problem = "serialization error: unknown field `future_field`, expected one of `tools`, \
+                   `no_tools`, `exclude`, `no_mcp` at line 1 column 54";
+    let named = format!(
+        "the tool selection of chat {root}, above this one, cannot be read: {problem}. \
+         Clear it with quip session tools {root} --reset."
+    );
+
+    let output = fixture
+        .command()
+        .args(["--print", "--session", &blocked.id.to_string(), "Say done."])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let text = stderr(&output);
+    let (warning, rest) = text.split_once('\n').unwrap();
+    assert_eq!(warning, format!("Warning: T{}", &named[1..]));
+    assert!(
+        rest.contains("cannot read this chat's tool selection"),
+        "the executor blocks the turn: {text}"
+    );
+
+    for flags in [&["-t", "read"][..], &["-xt", ""]] {
+        let output = fixture
+            .command()
+            .args(["--print", "--session", &child.id.to_string()])
+            .args(flags)
+            .arg("Say done.")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{flags:?}: {output:?}");
+        assert_eq!(
+            stderr(&output),
+            format!("quip: Internal: {named}\n"),
+            "{flags:?}"
+        );
+    }
+
+    let (output, cleared) = fixture.print(&["--session", &root.to_string(), "-xt", ""]);
+    assert_eq!(cleared, root);
+    assert_eq!(
+        stderr(&output),
+        "Warning: Saved tool selection for this chat replaced: \
+         a selection this build cannot read \u{2192} no tool flags\n"
+    );
+    assert!(next().contains(&"read".to_owned()));
+    assert_eq!(fixture.saved(root), ToolFlags::default());
+    let (output, _) = fixture.print(&["--session", &child.id.to_string()]);
+    assert!(stderr(&output).is_empty(), "{output:?}");
+    assert!(next().contains(&"read".to_owned()));
+}

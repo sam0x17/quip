@@ -948,7 +948,15 @@ exit 1 for that chat and each chat below it, naming the decoding error.
 revision, so the chats can run again; run on a chat below it, whose own
 selection decodes, it exits 1 and names the chat to clear, as `quip: the tool
 selection of chat ROOT_ID, above this one, cannot be read: ... Clear it with
-quip session tools ROOT_ID --reset.`
+quip session tools ROOT_ID --reset.` The chat flags name it the same way. A
+chat opened without tool flags warns `Warning: The tool selection of chat
+ROOT_ID, above this one, cannot be read: ...`, or `Warning: This chat's tool
+selection cannot be read: ...` for the chat's own, and its model flags still
+apply, though its turns stay blocked. Tool flags cannot apply to such a chat
+and exit 1 with the same text after `quip: Internal: `, before any turn.
+`--exclude-tools ''`, which selects every tool, clears the chat's own
+selection as `--reset` does and warns `Saved tool selection for this chat
+replaced: a selection this build cannot read → no tool flags`.
 
 The first saved selection advances the journal to schema 18, the tool
 selection step, taking any earlier step it lacks on the way, and saves a

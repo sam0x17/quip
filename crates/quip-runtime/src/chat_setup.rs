@@ -16,8 +16,9 @@
 
 use crate::{Client, Result, RuntimeError, model_select};
 use quip_types::{
-    ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, ClientAction, Command,
-    CommandRequest, ErrorCode, PiThinkingLevel, ProtocolError, ServerResult, SessionId, ToolFlags,
+    AgentSettings, ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, ClientAction,
+    Command, CommandRequest, ErrorCode, PiThinkingLevel, ProtocolError, Revision, ServerResult,
+    SessionId, ToolFlags,
 };
 
 /// `--provider`, `--model` and `--thinking` as given.
@@ -285,10 +286,14 @@ async fn apply_tools(
     loop {
         let record = match client
             .request(ClientAction::GetChatTools { session_id })
-            .await?
+            .await
         {
-            ServerResult::ChatTools(state) if state.session_id == session_id => state.record,
-            _ => return Err(unexpected("tool selection")),
+            Ok(ServerResult::ChatTools(state)) if state.session_id == session_id => state.record,
+            Ok(_) => return Err(unexpected("tool selection")),
+            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Internal => {
+                return unreadable_tools(client, session_id, tools, error, warnings).await;
+            }
+            Err(error) => return Err(error),
         };
         let saved = &record.flags;
         let Some(flags) = tools else {
@@ -318,6 +323,133 @@ async fn apply_tools(
                 return Ok(());
             }
         }
+    }
+}
+
+/// Handles an existing chat whose tool selection the daemon cannot read,
+/// because the chat's own saved selection or an ancestor's cannot be
+/// decoded, as one a later build saved with a field this one does not know
+/// can be. The chat's turns stay blocked until that selection is cleared.
+///
+/// Flags that select every tool clear the chat's own unreadable selection,
+/// as `quip session tools --reset` does, with a warning that it was
+/// replaced. Otherwise the message names the chat whose selection to clear:
+/// without tool flags it is a warning, and the rest of the setup still
+/// applies; with tool flags it is the error, because the flags cannot apply
+/// to a selection that cannot be read.
+async fn unreadable_tools(
+    client: &mut Client,
+    session_id: SessionId,
+    tools: Option<&ToolFlags>,
+    error: ProtocolError,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<()> {
+    // When every read above the chat succeeds, the chat's own selection is
+    // the one at fault. A walk that fails leaves the chat to blame.
+    let owner = unreadable_ancestor(client, session_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(session_id);
+    if owner == session_id && tools.is_some_and(ToolFlags::is_default) {
+        // Default flags clear a selection the store cannot decode whatever
+        // revision they expect. No record holds this one, so a readable
+        // selection, which the flags must not replace unread, conflicts.
+        let command = CommandRequest::new(Command::SetChatTools {
+            session_id,
+            expected_revision: Revision::MAX,
+            flags: ToolFlags::default(),
+        });
+        match client
+            .request(ClientAction::Execute(Box::new(command)))
+            .await
+        {
+            Ok(_) => {
+                warnings.push(Diagnostic::warning(format!(
+                    "Saved tool selection for this chat replaced: a selection this build cannot read \u{2192} {}",
+                    ToolFlags::default().describe()
+                )));
+                return Ok(());
+            }
+            Err(error) if conflict(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let message = unreadable_tools_message(session_id, owner, &error.message);
+    if tools.is_none() {
+        warnings.push(Diagnostic::warning(capitalized(&message)));
+        return Ok(());
+    }
+    // `error.code` keeps the daemon's reason; a remote error leaves the
+    // connection usable for the rest of the client's work.
+    Err(RuntimeError::Remote(ProtocolError { message, ..error }))
+}
+
+/// What to tell the user about the chat `session_id`, whose tool selection
+/// cannot be read because `owner`'s cannot, which may be the chat itself:
+/// `problem`, the daemon's reason, and the command that clears it.
+pub fn unreadable_tools_message(session_id: SessionId, owner: SessionId, problem: &str) -> String {
+    if owner == session_id {
+        format!(
+            "this chat's tool selection cannot be read: {problem}. \
+             Clear it with quip session tools {owner} --reset."
+        )
+    } else {
+        format!(
+            "the tool selection of chat {owner}, above this one, cannot be read: {problem}. \
+             Clear it with quip session tools {owner} --reset."
+        )
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// The highest ancestor of `session_id` whose tool selection the daemon
+/// cannot read, if any. A chat's selection cannot be read when its own saved
+/// selection or any above it cannot be decoded, so the last failing read on
+/// the way up names the chat whose selection to clear.
+pub async fn unreadable_ancestor(
+    client: &mut Client,
+    session_id: SessionId,
+) -> Result<Option<SessionId>> {
+    let mut found = None;
+    let mut next = parent(client, session_id).await?;
+    // A chat sits at most this many levels below its root.
+    for _ in 0..AgentSettings::MAX_DEPTH {
+        let Some(ancestor) = next else { break };
+        match client
+            .request(ClientAction::GetChatTools {
+                session_id: ancestor,
+            })
+            .await
+        {
+            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Internal => {
+                found = Some(ancestor);
+            }
+            // A readable ancestor has nothing unreadable above it, and one
+            // the daemon refuses for another reason ends the search.
+            Ok(ServerResult::ChatTools(state)) if state.session_id == ancestor => break,
+            Err(RuntimeError::Remote(_)) => break,
+            Ok(_) => return Err(unexpected("tool selection")),
+            Err(error) => return Err(error),
+        }
+        next = parent(client, ancestor).await?;
+    }
+    Ok(found)
+}
+
+async fn parent(client: &mut Client, session_id: SessionId) -> Result<Option<SessionId>> {
+    match client
+        .request(ClientAction::GetSession { session_id })
+        .await?
+    {
+        ServerResult::Session(session) if session.id == session_id => Ok(session.parent_id),
+        _ => Err(unexpected("session")),
     }
 }
 

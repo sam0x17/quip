@@ -598,6 +598,240 @@ async fn a_replacement_warning_survives_a_later_failure() {
     }
 }
 
+const UNKNOWN_FIELD: &str = "serialization error: unknown field `future_field`";
+
+/// The daemon's refusal to read a selection it cannot decode.
+fn unreadable() -> Reply {
+    Err(ProtocolError::new(ErrorCode::Internal, UNKNOWN_FIELD))
+}
+
+fn chat(id: SessionId, parent: Option<SessionId>) -> Reply {
+    let branch = BranchId::new();
+    Ok(ServerResult::Session(Session {
+        id,
+        root_id: parent.unwrap_or(id),
+        parent_id: parent,
+        copied_from: None,
+        cwd: "/".into(),
+        name: "chat".into(),
+        environment: None,
+        active_branch: branch,
+        metadata_revision: 1,
+        created_at: 1,
+        updated_at: 1,
+        archived: false,
+        binding: None,
+    }))
+}
+
+/// A selection the daemon cannot read, the chat's own or an ancestor's,
+/// is named with the chat whose selection to clear. Without tool flags that
+/// is a warning, and the model flags still apply.
+#[tokio::test]
+async fn without_tool_flags_an_unreadable_selection_is_named_and_the_rest_applies() {
+    let root = SessionId::new();
+    let child = SessionId::new();
+    let mut warnings = Vec::new();
+    let seen = scripted(
+        vec![
+            unreadable(),
+            chat(root, None),
+            Ok(ServerResult::ChatModels(state(root, 4))),
+            Ok(ServerResult::ChatModels(state(root, 5))),
+        ],
+        async |client| {
+            warnings = apply(client, root, &off(), false, ChatOrigin::Existing)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            &seen[..],
+            [
+                ClientAction::GetChatTools { .. },
+                ClientAction::GetSession { .. },
+                ClientAction::GetChatModels { .. },
+                ClientAction::SetChatModels(_),
+            ]
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(
+        warnings,
+        [Diagnostic::warning(format!(
+            "This chat's tool selection cannot be read: {UNKNOWN_FIELD}. \
+             Clear it with quip session tools {root} --reset."
+        ))]
+    );
+
+    // Below a chat whose selection cannot be read, that chat is named.
+    let seen = scripted(
+        vec![
+            unreadable(),
+            chat(child, Some(root)),
+            unreadable(),
+            chat(root, None),
+        ],
+        async |client| {
+            warnings = apply(
+                client,
+                child,
+                &tools_setup(None),
+                true,
+                ChatOrigin::Existing,
+            )
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            &seen[..],
+            [
+                ClientAction::GetChatTools { session_id: a },
+                ClientAction::GetSession { session_id: b },
+                ClientAction::GetChatTools { session_id: c },
+                ClientAction::GetSession { session_id: d },
+            ] if *a == child && *b == child && *c == root && *d == root
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(
+        warnings,
+        [Diagnostic::warning(format!(
+            "The tool selection of chat {root}, above this one, cannot be read: {UNKNOWN_FIELD}. \
+             Clear it with quip session tools {root} --reset."
+        ))]
+    );
+}
+
+/// Flags that select every tool clear a chat's own selection that cannot be
+/// read, under a revision no record holds, and say they replaced it.
+#[tokio::test]
+async fn flags_that_select_every_tool_clear_an_unreadable_selection() {
+    let id = SessionId::new();
+    let mut warnings = Vec::new();
+    let seen = scripted(
+        vec![
+            unreadable(),
+            chat(id, None),
+            tools_receipt(8, ToolFlags::default()),
+        ],
+        async |client| {
+            warnings = apply(
+                client,
+                id,
+                &tools_setup(Some(ToolFlags::default())),
+                false,
+                ChatOrigin::Existing,
+            )
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    let writes: Vec<_> = seen
+        .iter()
+        .filter_map(|action| match action {
+            ClientAction::Execute(request) => Some(request.command.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        writes,
+        [Command::SetChatTools {
+            session_id: id,
+            expected_revision: Revision::MAX,
+            flags: ToolFlags::default(),
+        }]
+    );
+    assert_eq!(
+        warnings,
+        [Diagnostic::warning(
+            "Saved tool selection for this chat replaced: a selection this build cannot read \u{2192} no tool flags"
+        )]
+    );
+}
+
+/// Tool flags cannot apply to a selection that cannot be read: the error
+/// names the chat whose selection to clear, and nothing is written. Flags
+/// that select every tool do not clear an ancestor's selection either.
+#[tokio::test]
+async fn tool_flags_on_an_unreadable_selection_name_the_chat_to_clear() {
+    let root = SessionId::new();
+    let child = SessionId::new();
+    for (session_id, flags, replies, owner) in [
+        (
+            root,
+            tool_flags(Some(&["read"]), &[]),
+            vec![unreadable(), chat(root, None)],
+            root,
+        ),
+        (
+            child,
+            ToolFlags::default(),
+            vec![
+                unreadable(),
+                chat(child, Some(root)),
+                unreadable(),
+                chat(root, None),
+            ],
+            root,
+        ),
+        // The chat's own selection is readable after all: a clear under a
+        // revision no record holds conflicts, and nothing is replaced unread.
+        (
+            root,
+            ToolFlags::default(),
+            vec![
+                unreadable(),
+                chat(root, None),
+                Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "chat tool settings changed",
+                )),
+            ],
+            root,
+        ),
+    ] {
+        let count = replies.len();
+        let mut warnings = Vec::new();
+        let seen = scripted(replies, async |client| {
+            let error = chat_setup::apply(
+                client,
+                session_id,
+                &tools_setup(Some(flags.clone())),
+                false,
+                ChatOrigin::Existing,
+                &mut warnings,
+            )
+            .await
+            .unwrap_err();
+            let RuntimeError::Remote(error) = error else {
+                panic!("expected the daemon's reason, got {error}");
+            };
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert_eq!(
+                error.message,
+                chat_setup::unreadable_tools_message(session_id, owner, UNKNOWN_FIELD)
+            );
+        })
+        .await;
+        assert_eq!(seen.len(), count, "{seen:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    assert_eq!(
+        chat_setup::unreadable_tools_message(child, root, UNKNOWN_FIELD),
+        format!(
+            "the tool selection of chat {root}, above this one, cannot be read: {UNKNOWN_FIELD}. \
+             Clear it with quip session tools {root} --reset."
+        )
+    );
+}
+
 #[test]
 fn resolving_a_setup_refuses_invalid_tool_flags_without_the_daemon() {
     let setup = ChatSetup {
