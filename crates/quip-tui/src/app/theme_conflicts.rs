@@ -89,7 +89,7 @@ fn with_source(path: &Path, sources: &[ThemeSource<'_>]) -> String {
 }
 
 /// Pi's `formatDisplayPath`: a path under the home directory as `~/…`.
-pub(super) fn display(path: &Path) -> String {
+fn display(path: &Path) -> String {
     let home = std::env::var_os("HOME");
     match home.as_ref().and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),

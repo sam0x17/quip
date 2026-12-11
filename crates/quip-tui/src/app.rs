@@ -724,8 +724,8 @@ impl App {
         }
     }
 
-    /// The themes, terminal appearance, `--use-theme` and keybinding file that the settings
-    /// panel's Appearance page shows.
+    /// The themes, terminal appearance and `--use-theme` that the settings panel's Appearance
+    /// page shows.
     fn settings_context(&self) -> settings::Context {
         settings::Context {
             themes: self
@@ -737,8 +737,6 @@ impl App {
                 .collect(),
             terminal: self.theme.terminal_appearance(),
             run_theme: self.theme.run_override().map(str::to_owned),
-            keybindings: self.keybinding_file.clone(),
-            keybinding_issues: self.keybinding_issues.len(),
         }
     }
 
