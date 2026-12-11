@@ -5606,9 +5606,10 @@ that action fails with a `quip restart` hint before any chat is made. It then
 creates a new chat with the model flags and name, binds a saved chat by ID or
 continues the newest saved chat in the working directory, applies the flags,
 and only then writes one `rpc_ready` record; a failed start writes nothing to
-stdout and returns the reason. Unlike the reference agent's `--continue`, which starts a new
-session in a directory without one, continuing there fails as not found, as
-print mode's does. Each input line runs in its own task and gets
+stdout and returns the reason. As the reference agent's `--continue` does,
+continuing in a directory without a saved chat starts a new saved chat there,
+named by the name flag, where print mode's `--continue` fails as not found.
+Each input line runs in its own task and gets
 one response with its `id` when it finishes, in any order. `hello`, `ping`,
 `cancel`, `subscribe` and `abort_bash` answer at once. The read commands share at most two general daemon
 connections, closed after 45 s unused, before the daemon's 60 s idle limit,

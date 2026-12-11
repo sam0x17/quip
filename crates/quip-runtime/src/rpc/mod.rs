@@ -105,7 +105,8 @@ pub enum RpcSelection {
     New { ephemeral: bool },
     /// A saved chat by ID.
     Existing(SessionId),
-    /// The most recently updated saved chat in the working directory.
+    /// The most recently updated saved chat in the working directory, or a
+    /// new saved chat there when it has none.
     Continue,
 }
 
