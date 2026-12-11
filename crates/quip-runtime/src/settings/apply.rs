@@ -54,10 +54,10 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("external_editor", ApplyClass::Client),
     ("appearance", ApplyClass::Client),
     ("lightpanda", ApplyClass::Immediate),
-    // The longest entry wins, so the rest of `[agents]` keeps its own class.
-    ("agents.permissions", ApplyClass::Immediate),
     // Every tool call and the tool list of every model request read it.
     ("tools", ApplyClass::Immediate),
+    // The longest entry wins, so the rest of `[agents]` keeps its own class.
+    ("agents.permissions", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
