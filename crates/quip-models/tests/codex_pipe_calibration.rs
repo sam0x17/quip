@@ -372,6 +372,7 @@ fn target<'a>(catalog: &'a Path, client_version: &'a str) -> CalibrationTarget<'
         catalog,
         model: MODEL,
         lite: true,
+        original_detail: false,
         client_version,
     }
 }

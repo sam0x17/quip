@@ -19,14 +19,16 @@
 //! Codex's history metadata on every item ([`HISTORY_METADATA`]), the
 //! `null` `content` and `encrypted_content` Codex gives reasoning, a
 //! dropped image `detail`, and the images Codex re-encodes itself, which
-//! must come out in the format and at the size Codex's rules give
-//! ([`ImageFacts::as_codex_sends`]). Anything else, such as another
+//! must come out in the format and at the size Codex's rules give at the
+//! model's detail ([`ImageFacts::as_codex_sends`]). The image `detail` Quip
+//! sends is the one Codex records ([`ImageDetail`]), so any other is a
+//! change. Anything else, such as another
 //! developer or user message, another tool namespace, Codex's own
 //! `functions` namespace, a changed or missing item, or an image replaced by
 //! text, fails the step before `turn/start` with `codex.pipe_purity`, naming
 //! the item by kind, never by content.
 
-use super::encode::ImageFacts;
+use super::encode::{ImageDetail, ImageFacts};
 use serde_json::Value;
 
 /// How the global `AGENTS.md` echo starts.
@@ -57,12 +59,13 @@ impl Scaffold<'_> {
 }
 
 /// Checks the echoes of one inject: a fresh thread's scaffold, when
-/// `scaffold` is given, then `injected`. `Err` names the first difference
-/// by kind.
+/// `scaffold` is given, then `injected`, whose images Codex prepared at
+/// `detail`. `Err` names the first difference by kind.
 pub fn audit(
     echoes: &[Value],
     scaffold: Option<&Scaffold<'_>>,
     injected: &[Value],
+    detail: ImageDetail,
 ) -> Result<(), &'static str> {
     let mut rest = echoes;
     if let Some(scaffold) = scaffold {
@@ -72,10 +75,10 @@ pub fn audit(
         let Some((echo, tail)) = rest.split_first() else {
             return Err("a history item Codex didn't record");
         };
-        if let Err(what) = check_item(sent, echo) {
+        if let Err(what) = check_item(sent, echo, detail) {
             // An item Codex added before a faithful copy is an extra one.
             return Err(match tail.first() {
-                Some(next) if check_item(sent, next).is_ok() => extra_kind(echo),
+                Some(next) if check_item(sent, next, detail).is_ok() => extra_kind(echo),
                 _ => what,
             });
         }
@@ -190,8 +193,8 @@ pub fn without_ids(item: &Value) -> Value {
     item
 }
 
-/// One injected item against its echo.
-pub fn check_item(sent: &Value, echo: &Value) -> Result<(), &'static str> {
+/// One injected item against its echo, its images prepared at `detail`.
+pub fn check_item(sent: &Value, echo: &Value, detail: ImageDetail) -> Result<(), &'static str> {
     if kind(sent) != kind(echo) || role(sent) != role(echo) {
         // Not a copy of the item at all: something Codex added before it.
         return Err(extra_kind(echo));
@@ -218,7 +221,7 @@ pub fn check_item(sent: &Value, echo: &Value) -> Result<(), &'static str> {
         && sent_parts.len() == echo_parts.len()
     {
         for (sent_part, echo_part) in sent_parts.iter_mut().zip(echo_parts.iter_mut()) {
-            check_part(sent_part, echo_part)?;
+            check_part(sent_part, echo_part, detail)?;
         }
     }
     if sent == echo {
@@ -229,8 +232,8 @@ pub fn check_item(sent: &Value, echo: &Value) -> Result<(), &'static str> {
 }
 
 /// An image part against its echo, made equal when Codex's only changes
-/// are the ones it is known to make.
-fn check_part(sent: &mut Value, echo: &mut Value) -> Result<(), &'static str> {
+/// are the ones it is known to make at `detail`.
+fn check_part(sent: &mut Value, echo: &mut Value, detail: ImageDetail) -> Result<(), &'static str> {
     if kind(sent) != Some("input_image") {
         return Ok(());
     }
@@ -254,7 +257,9 @@ fn check_part(sent: &mut Value, echo: &mut Value) -> Result<(), &'static str> {
         return Ok(());
     }
     let facts = ImageFacts::of(&sent_url).ok_or("an image Codex changed")?;
-    if !facts.reencoded_by_codex() || ImageFacts::of(&echo_url) != Some(facts.as_codex_sends()) {
+    if !facts.reencoded_by_codex(detail)
+        || ImageFacts::of(&echo_url) != Some(facts.as_codex_sends(detail))
+    {
         return Err("an image Codex changed");
     }
     // Re-encoded as Codex's rules say: the same picture, in Codex's bytes.
@@ -386,17 +391,31 @@ mod tests {
             user("# AGENTS.md instructions\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>"),
             with_id(user("hi"), "msg_9"),
         ];
-        assert_eq!(audit(&echoes, Some(&scaffold(true)), &injected), Ok(()));
+        assert_eq!(
+            audit(&echoes, Some(&scaffold(true)), &injected, ImageDetail::High),
+            Ok(())
+        );
         // Without the global AGENTS.md.
         let echoes = [echoes[0].clone(), echoes[1].clone(), echoes[3].clone()];
-        assert_eq!(audit(&echoes, Some(&scaffold(true)), &injected), Ok(()));
+        assert_eq!(
+            audit(&echoes, Some(&scaffold(true)), &injected, ImageDetail::High),
+            Ok(())
+        );
         // A model that takes its tools in the request.
         assert_eq!(
-            audit(&echoes[1..], Some(&scaffold(false)), &injected),
+            audit(
+                &echoes[1..],
+                Some(&scaffold(false)),
+                &injected,
+                ImageDetail::High
+            ),
             Ok(())
         );
         // A continued thread: only the new items.
-        assert_eq!(audit(&echoes[2..], None, &injected), Ok(()));
+        assert_eq!(
+            audit(&echoes[2..], None, &injected, ImageDetail::High),
+            Ok(())
+        );
     }
 
     #[test]
@@ -467,7 +486,7 @@ mod tests {
             let mut echoes = base();
             change(&mut echoes);
             assert_eq!(
-                audit(&echoes, Some(&scaffold(true)), &injected),
+                audit(&echoes, Some(&scaffold(true)), &injected, ImageDetail::High),
                 Err(what),
                 "{what}"
             );
@@ -482,7 +501,7 @@ mod tests {
             user("hi"),
         ];
         assert_eq!(
-            audit(&echoes, Some(&scaffold(true)), &injected),
+            audit(&echoes, Some(&scaffold(true)), &injected, ImageDetail::High),
             Err("an extra user message")
         );
     }
@@ -492,14 +511,14 @@ mod tests {
         let sent = json!({"type": "reasoning", "summary": [], "encrypted_content": "gAAAA"});
         let echo = json!({"type": "reasoning", "id": "rs_1", "summary": [],
                           "encrypted_content": "gAAAA", "content": null});
-        assert_eq!(check_item(&sent, &echo), Ok(()));
+        assert_eq!(check_item(&sent, &echo, ImageDetail::High), Ok(()));
         let unsealed = json!({"type": "reasoning", "summary": []});
         let echo =
             json!({"type": "reasoning", "summary": [], "content": null, "encrypted_content": null});
-        assert_eq!(check_item(&unsealed, &echo), Ok(()));
+        assert_eq!(check_item(&unsealed, &echo, ImageDetail::High), Ok(()));
         let thought = json!({"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "x"}]});
         assert_eq!(
-            check_item(&unsealed, &thought),
+            check_item(&unsealed, &thought, ImageDetail::High),
             Err("a reasoning item Codex changed")
         );
 
@@ -512,22 +531,30 @@ mod tests {
             json!({"type": "message", "role": "user", "content": [part]})
         };
         assert_eq!(
-            check_item(&image(Some("auto"), &url), &image(None, &url)),
+            check_item(
+                &image(Some("auto"), &url),
+                &image(None, &url),
+                ImageDetail::High
+            ),
             Ok(())
         );
         assert_eq!(
-            check_item(&image(Some("auto"), &url), &image(Some("high"), &url)),
+            check_item(
+                &image(Some("auto"), &url),
+                &image(Some("high"), &url),
+                ImageDetail::High
+            ),
             Err("a user message Codex changed")
         );
         let placeholder = json!({"type": "message", "role": "user", "content": [
             {"type": "input_text", "text": "image content omitted because it could not be processed"}]});
         assert_eq!(
-            check_item(&image(Some("auto"), &url), &placeholder),
+            check_item(&image(Some("auto"), &url), &placeholder, ImageDetail::High),
             Err("an image Codex replaced with text")
         );
         let other = png_url(2, 3);
         assert_eq!(
-            check_item(&image(None, &url), &image(None, &other)),
+            check_item(&image(None, &url), &image(None, &other), ImageDetail::High),
             Err("an image Codex changed")
         );
     }
@@ -575,19 +602,90 @@ mod tests {
             }
             echo
         }));
-        assert_eq!(audit(&echoes, Some(&scaffold(true)), &injected), Ok(()));
+        let detail = ImageDetail::Original;
+        assert_eq!(
+            audit(&echoes, Some(&scaffold(true)), &injected, detail),
+            Ok(())
+        );
         // A status Codex dropped, or added, is a change.
         let mut dropped = echoes.clone();
         dropped[4].as_object_mut().unwrap().remove("status");
         assert_eq!(
-            audit(&dropped, Some(&scaffold(true)), &injected),
+            audit(&dropped, Some(&scaffold(true)), &injected, detail),
             Err("a tool call Codex changed")
         );
         let mut added = echoes.clone();
         added[2]["status"] = json!("completed");
         assert_eq!(
-            audit(&added, Some(&scaffold(true)), &injected),
+            audit(&added, Some(&scaffold(true)), &injected, detail),
             Err("a user message Codex changed")
+        );
+    }
+
+    /// For a model with Codex's unified image budget, Quip sends the
+    /// `detail` Codex records; any other detail is a change.
+    #[test]
+    fn the_image_detail_codex_records_must_be_the_one_sent() {
+        let url = png_url(3000, 40);
+        let image = |detail: &str| {
+            json!({"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": url, "detail": detail}]})
+        };
+        assert_eq!(
+            check_item(
+                &image("original"),
+                &stamped(image("original")),
+                ImageDetail::Original
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_item(&image("auto"), &image("original"), ImageDetail::Original),
+            Err("a user message Codex changed")
+        );
+        // Within original detail's limits Codex passes the bytes on; at
+        // high detail it would have resized them.
+        let resized = json!({"type": "message", "role": "user", "content": [
+            {"type": "input_image", "image_url": png_url(2048, 27), "detail": "original"}]});
+        assert_eq!(
+            check_item(&image("original"), &resized, ImageDetail::Original),
+            Err("an image Codex changed")
+        );
+        let gif = |width: u16, height: u16| {
+            let mut bytes = b"GIF89a".to_vec();
+            bytes.extend(width.to_le_bytes());
+            bytes.extend(height.to_le_bytes());
+            bytes.extend([0, 0, 0]);
+            format!("data:image/gif;base64,{}", STANDARD.encode(bytes))
+        };
+        let item = |url: String| {
+            json!({"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": url, "detail": "original"}]})
+        };
+        // A GIF between the two limits comes back as PNG at its own size.
+        assert_eq!(
+            check_item(
+                &item(gif(3000, 40)),
+                &item(png_url(3000, 40)),
+                ImageDetail::Original
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_item(
+                &item(gif(3000, 40)),
+                &item(png_url(2048, 27)),
+                ImageDetail::Original
+            ),
+            Err("an image Codex changed")
+        );
+        assert_eq!(
+            check_item(
+                &item(gif(3000, 40)),
+                &item(png_url(2048, 27)),
+                ImageDetail::High
+            ),
+            Ok(())
         );
     }
 
@@ -605,9 +703,12 @@ mod tests {
             json!({"type": "message", "role": "user", "content": [
             {"type": "input_image", "image_url": url}]})
         };
-        assert_eq!(check_item(&item(gif(10, 20)), &item(png(10, 20))), Ok(()));
         assert_eq!(
-            check_item(&item(gif(10, 20)), &item(png(20, 10))),
+            check_item(&item(gif(10, 20)), &item(png(10, 20)), ImageDetail::High),
+            Ok(())
+        );
+        assert_eq!(
+            check_item(&item(gif(10, 20)), &item(png(20, 10)), ImageDetail::High),
             Err("an image Codex changed")
         );
     }

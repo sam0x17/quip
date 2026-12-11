@@ -6,7 +6,7 @@ use super::{
     audit::{self, Scaffold},
     calibrate::CalibrationTarget,
     catalog::{CatalogFile, create_private_dir},
-    encode,
+    encode::{self, ImageDetail},
     pipe::{self, Busy, CodexPipe, Live, PipeNotice, StepGuard},
     project::{self, MAX_ITEM_BYTES, Projected},
     session::{Controls, LiveThread, Plan, Session, TurnState, plan, watch},
@@ -199,10 +199,17 @@ impl CodexPipeProvider {
         &self.endpoint
     }
 
-    /// How the model's images are charged: as on the direct path, since
-    /// Codex sends them to the same API.
+    /// How the model's images are charged: as the API charges them at the
+    /// detail Codex sends them ([`Self::image_detail`]).
     pub fn image_tokens(&self) -> ImageTokenProfile {
-        ImageTokenProfile::OpenAiResponses
+        self.image_detail().token_profile()
+    }
+
+    /// The detail Codex prepares the model's images at, by its pure catalog
+    /// entry (CP §6.4): original for a model on the Responses Lite shape or
+    /// one that supports original detail, else high.
+    pub fn image_detail(&self) -> ImageDetail {
+        self.settings.catalog.image_detail(&self.settings.model)
     }
 
     pub(crate) fn plan(&self) -> RequestPlan<'_> {
@@ -295,6 +302,7 @@ impl CodexPipeProvider {
             catalog: self.settings.catalog.path(),
             model: &self.settings.model,
             lite: self.settings.catalog.lite(&self.settings.model),
+            original_detail: self.settings.catalog.original_detail(&self.settings.model),
             client_version: self.pipe.inner.client_version(),
         }
     }
@@ -385,7 +393,7 @@ impl CodexPipeProvider {
                 seals: projected.seals.clone(),
             })
         });
-        encode::fit_images(&mut projected.items)?;
+        encode::fit_images(&mut projected.items, self.image_detail())?;
         encode::check_pairs(&projected.items)?;
         let declared: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
         if projected.items.len() > MAX_INPUT_ITEMS {
@@ -588,7 +596,8 @@ impl CodexPipeProvider {
         let mut thread = pipe::live_thread(inner, live, route, lease);
         let scaffold = self.scaffold(&step.projected, &started);
         let audit = (!degraded).then_some(&scaffold);
-        let injected = inject(&mut thread, chunks, rpc, audit, items, degraded).await;
+        let detail = self.image_detail();
+        let injected = inject(&mut thread, chunks, rpc, audit, items, detail, degraded).await;
         if let Err(Opening::Failed(error)) = &injected
             && error.provider_code.as_deref() == Some(PURITY)
         {
@@ -624,9 +633,11 @@ impl CodexPipeProvider {
             (Plan::Inject(new), TurnState::Idle) => {
                 let sent = new.clone();
                 let chunks = project::chunk(new, &sizes[held..], chunk_bytes, cap)?;
-                let (queued, echoes) = inject(&mut thread, chunks, rpc, None, &sent, step.degraded)
-                    .await
-                    .map_err(Opening::into_error)?;
+                let detail = self.image_detail();
+                let (queued, echoes) =
+                    inject(&mut thread, chunks, rpc, None, &sent, detail, step.degraded)
+                        .await
+                        .map_err(Opening::into_error)?;
                 let turn_id = start_turn(&mut thread, rpc).await?;
                 (turn_id, queued, echoes, Vec::new())
             }
@@ -763,14 +774,16 @@ impl From<ModelError> for Opening {
 }
 
 /// Injects `chunks` in order, waits for their echoes ([`preflight`]) and
-/// audits them against `sent`, after a fresh thread's `scaffold` (CP
-/// §12.1): on any difference the step fails before `turn/start`.
+/// audits them against `sent`, after a fresh thread's `scaffold`, with its
+/// images prepared at `detail` (CP §12.1): on any difference the step fails
+/// before `turn/start`.
 async fn inject(
     thread: &mut LiveThread,
     chunks: Vec<Vec<Value>>,
     rpc: Duration,
     scaffold: Option<&Scaffold<'_>>,
     sent: &[Value],
+    detail: ImageDetail,
     degraded: bool,
 ) -> std::result::Result<(VecDeque<ThreadEvent>, usize), Opening> {
     let connection = Arc::clone(thread.connection());
@@ -798,7 +811,7 @@ async fn inject(
         // Nothing was injected, so Codex echoed nothing to check.
         return Err(stream::purity("a step with no history to check").into());
     }
-    audit::audit(&echoes, scaffold, sent).map_err(stream::purity)?;
+    audit::audit(&echoes, scaffold, sent, detail).map_err(stream::purity)?;
     Ok((queued, echoes.len()))
 }
 

@@ -511,6 +511,8 @@ struct Thread {
     raw: bool,
     /// The declared dynamic tools: namespace (empty for none) and name.
     tools: Vec<(String, String)>,
+    /// Whether the catalog puts the model on the Responses Lite shape.
+    lite: bool,
     scaffold: Vec<Value>,
     scaffold_echoed: bool,
     /// `thread/inject_items` calls recorded so far: the next echo's number.
@@ -960,6 +962,7 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
                 .into_iter()
                 .map(|(namespace, name, _)| (namespace, name))
                 .collect(),
+            lite,
             scaffold,
             scaffold_echoed: false,
             injects: 0,
@@ -1387,6 +1390,29 @@ fn request_input(thread: &Thread) -> Vec<Value> {
     input
 }
 
+/// `input` as Codex sends it upstream: on a model on the Responses Lite
+/// shape without image `detail` (`client_common.rs`,
+/// `normalize_image_details`).
+fn as_sent(mut input: Vec<Value>, lite: bool) -> Vec<Value> {
+    if lite {
+        for item in &mut input {
+            for field in ["content", "output"] {
+                if let Some(Value::Array(parts)) = item.get_mut(field) {
+                    for part in parts
+                        .iter_mut()
+                        .filter(|part| part["type"] == "input_image")
+                    {
+                        if let Some(part) = part.as_object_mut() {
+                            part.remove("detail");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    input
+}
+
 /// One sampling step: records the request and plays the scenario's
 /// response, or, on a thread whose provider has a `base_url` in the home's
 /// `config.toml`, posts the request there and plays what comes back.
@@ -1409,6 +1435,7 @@ fn sample(state: &mut State, thread_id: &str) {
         .map(|(namespace, name)| json!({"namespace": namespace, "name": name}))
         .collect();
     let model = thread.model.clone();
+    let lite = thread.lite;
     let declared = thread.tools.clone();
     let provider = thread.provider.clone();
     let mut instructions = thread.instructions.clone();
@@ -1425,6 +1452,7 @@ fn sample(state: &mut State, thread_id: &str) {
             // `developer_instructions` and sends the configured ones.
             instructions = format!("{instructions}\n\n{text}");
         }
+        let input = as_sent(input, lite);
         let body = json!({"model": model, "instructions": instructions, "input": input,
                           "tools": tools, "tool_choice": "auto", "parallel_tool_calls": true,
                           "stream": true, "store": false});

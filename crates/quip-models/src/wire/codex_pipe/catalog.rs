@@ -15,6 +15,7 @@
 //! request of its own. A pipe provider therefore takes a [`CatalogFile`],
 //! which only [`PureCatalog::write`] makes, and runs only the models it lists.
 
+use super::encode::ImageDetail;
 use crate::{ErrorKind, ModelError, Result};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -72,6 +73,8 @@ pub struct PureCatalog {
     models: Arc<[String]>,
     /// The slugs of the entries on the Responses Lite shape.
     lite: Arc<[String]>,
+    /// The slugs of the entries that support original image detail.
+    original_detail: Arc<[String]>,
 }
 
 impl std::fmt::Debug for PureCatalog {
@@ -90,6 +93,7 @@ pub struct CatalogFile {
     path: PathBuf,
     models: Arc<[String]>,
     lite: Arc<[String]>,
+    original_detail: Arc<[String]>,
 }
 
 impl std::fmt::Debug for CatalogFile {
@@ -117,6 +121,16 @@ impl CatalogFile {
     /// request's `tools` (CP §12.1).
     pub fn lite(&self, slug: &str) -> bool {
         self.lite.iter().any(|model| model == slug)
+    }
+
+    /// Whether `slug`'s entry sets `supports_image_detail_original`.
+    pub fn original_detail(&self, slug: &str) -> bool {
+        self.original_detail.iter().any(|model| model == slug)
+    }
+
+    /// The detail Codex prepares `slug`'s images at (CP §6.4).
+    pub fn image_detail(&self, slug: &str) -> ImageDetail {
+        ImageDetail::for_model(self.lite(slug), self.original_detail(slug))
     }
 
     /// How many models it lists.
@@ -152,6 +166,7 @@ impl PureCatalog {
         .ok_or_else(invalid)?;
         let mut listed = Vec::new();
         let mut lite = Vec::new();
+        let mut original_detail = Vec::new();
         let entries: Vec<Value> = models
             .iter()
             .filter_map(Value::as_object)
@@ -162,8 +177,12 @@ impl PureCatalog {
             })
             .map(|(slug, entry)| {
                 listed.push(slug.to_owned());
-                if entry.get("use_responses_lite").and_then(Value::as_bool) == Some(true) {
+                let set = |key: &str| entry.get(key).and_then(Value::as_bool) == Some(true);
+                if set("use_responses_lite") {
                     lite.push(slug.to_owned());
+                }
+                if set("supports_image_detail_original") {
+                    original_detail.push(slug.to_owned());
                 }
                 Value::Object(pure_entry(entry))
             })
@@ -179,6 +198,7 @@ impl PureCatalog {
             name,
             models: listed.into(),
             lite: lite.into(),
+            original_detail: original_detail.into(),
         })
     }
 
@@ -234,6 +254,7 @@ impl PureCatalog {
             path,
             models: Arc::clone(&self.models),
             lite: Arc::clone(&self.lite),
+            original_detail: Arc::clone(&self.original_detail),
         })
     }
 }
@@ -265,6 +286,7 @@ mod tests {
                  "truncation_policy": {"mode": "tokens", "limit": 10000},
                  "use_responses_lite": true, "priority": 3},
                 {"slug": "gpt-other", "context_window": 128000},
+                {"slug": "gpt-original", "supports_image_detail_original": true},
                 {"display_name": "no slug"},
                 "not an object"
             ]
@@ -298,7 +320,7 @@ mod tests {
     #[test]
     fn every_entry_with_a_slug_is_kept_without_a_filter() {
         let catalog = PureCatalog::build(&cache(), &[]).unwrap();
-        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.len(), 3);
         let bare = serde_json::to_vec(&json!([{"slug": "gpt-test"}])).unwrap();
         assert_eq!(PureCatalog::build(&bare, &[]).unwrap().len(), 1);
         let wrapped = serde_json::to_vec(&json!({"models": [{"slug": "gpt-test"}]})).unwrap();
@@ -334,6 +356,13 @@ mod tests {
         let other = other.write(&directory).unwrap();
         assert_ne!(other.path(), path);
         assert!(other.lists("gpt-other"));
+        // Codex gives a Lite model, or one that supports original detail,
+        // original detail; any other model high.
+        assert!(other.lite("gpt-test") && !other.original_detail("gpt-test"));
+        assert_eq!(other.image_detail("gpt-test"), ImageDetail::Original);
+        assert!(!other.lite("gpt-original") && other.original_detail("gpt-original"));
+        assert_eq!(other.image_detail("gpt-original"), ImageDetail::Original);
+        assert_eq!(other.image_detail("gpt-other"), ImageDetail::High);
         let names: Vec<_> = fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

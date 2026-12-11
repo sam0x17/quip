@@ -54,17 +54,17 @@
         {
           "type": "input_image",
           "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAPklEQVR4AQEzAMz/AChQeP8oUHj/KFB4/yhQeP8AKFB4/yhQeP8oUHj/KFB4/wAoUHj/KFB4/yhQeP8oUHj/P/EXNSvJTRsAAAAASUVORK5CYII=",
-          "detail": "auto"
+          "detail": "original"
         },
         {
           "type": "input_image",
           "image_url": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==",
-          "detail": "auto"
+          "detail": "original"
         },
         {
           "type": "input_image",
-          "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAACAAAAAAHCAYAAACcTa3vAAABZklEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a8++q0/2Vx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf+bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/b8Y/hkAIAMfELpgAAAABJRU5ErkJggg==",
-          "detail": "auto"
+          "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAC7gAAAAKCAYAAAAkEBP9AAACn0lEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a8++q0/2Vx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddV/L4Krrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq67670dw1VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVV//0Irrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666r8fwVVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV/33I7jqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qr/fgRXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV13134/gqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqr/vsRXHXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111X8/gquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrvrvxz8CRhICBss66PAAAAAASUVORK5CYII=",
+          "detail": "original"
         }
       ]
     },
@@ -164,7 +164,7 @@
         {
           "type": "input_image",
           "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AChQeP8oUHj/AChQeP8oUHj/QFQHvXS6LicAAAAASUVORK5CYII=",
-          "detail": "auto"
+          "detail": "original"
         }
       ]
     },

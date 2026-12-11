@@ -69,7 +69,7 @@ pub use calibrate::{
 pub use catalog::{
     CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry,
 };
-pub use encode::{ImageFacts, ImageFormat, JPEG_QUALITY, check_pairs, fit_images};
+pub use encode::{ImageDetail, ImageFacts, ImageFormat, JPEG_QUALITY, check_pairs, fit_images};
 pub use errors::{LOGIN, LOGIN_MESSAGE, RATE_LIMIT_FLOOR_MS, retried_error, turn_error};
 pub use lease::{LEASE_DIR, LeaseRecord, has_leftovers};
 pub use loopback::{Loopback, MAX_REQUESTS, Reply};

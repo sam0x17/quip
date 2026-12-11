@@ -14,10 +14,11 @@
 //!
 //! 1. a fresh thread: the `thread/start` answer, the echoes of a fixed
 //!    history that exercises Codex's normalizations (ids, history
-//!    metadata, reasoning, images, calls and outputs) audited as the pipe
-//!    audits them, and one request equal to the echoes apart from ids and
-//!    the history metadata, which Codex clears from requests to a provider
-//!    other than OpenAI;
+//!    metadata, reasoning, images at the model's detail, calls and
+//!    outputs) audited as the pipe audits them, and one request equal to
+//!    the echoes as Codex sends them to a provider other than OpenAI: apart
+//!    from ids, without the history metadata, and on a Responses Lite model
+//!    without image `detail`;
 //! 2. two calls held and answered: one next request, equal to the first
 //!    plus the calls and their outputs, apart from ids;
 //! 3. an inject on the idle thread: the next request extends the last by
@@ -41,7 +42,7 @@
 use super::{
     audit::{self, Scaffold},
     catalog::create_private_dir,
-    encode,
+    encode::{self, ImageDetail},
     loopback::{Loopback, Reply},
     project::history_name,
 };
@@ -311,8 +312,17 @@ pub async fn find_binary(
 pub struct CalibrationTarget<'a> {
     pub catalog: &'a Path,
     pub model: &'a str,
+    /// Whether the model's catalog entry sets `use_responses_lite`.
     pub lite: bool,
+    /// Whether it sets `supports_image_detail_original`.
+    pub original_detail: bool,
     pub client_version: &'a str,
+}
+
+impl CalibrationTarget<'_> {
+    fn image_detail(&self) -> ImageDetail {
+        ImageDetail::for_model(self.lite, self.original_detail)
+    }
 }
 
 /// Runs calibration for `binary` with a scratch directory under
@@ -492,23 +502,30 @@ fn tools() -> ToolNamespace {
     .expect("the probe is a valid tool")
 }
 
-/// The fixed history: a user message with an image, a commentary message,
-/// a call and its output, sealed reasoning before a message, and a user
-/// message, as the pipe projects them.
-fn history() -> Vec<Value> {
+/// A PNG data URL of one colour.
+fn png(width: u32, height: u32) -> String {
     let mut bytes = Vec::new();
     image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-        2,
-        2,
+        width,
+        height,
         image::Rgba([10, 20, 30, 255]),
     ))
     .write_to(&mut io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-    .expect("a 2 x 2 PNG encodes");
+    .expect("a PNG encodes");
     let png = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+    format!("data:image/png;base64,{png}")
+}
+
+/// The fixed history: a user message with two images, the second within
+/// original detail's limits but over high detail's, a commentary message,
+/// a call and its output, sealed reasoning before a message, and a user
+/// message, as the pipe projects them.
+fn history() -> Vec<Value> {
     vec![
         json!({"type": "message", "role": "user", "content": [
             {"type": "input_text", "text": "Calibration: hello."},
-            {"type": "input_image", "image_url": format!("data:image/png;base64,{png}"), "detail": "auto"},
+            {"type": "input_image", "image_url": png(2, 2), "detail": "auto"},
+            {"type": "input_image", "image_url": png(3000, 40), "detail": "auto"},
         ]}),
         json!({"type": "message", "role": "assistant", "phase": "commentary",
                "content": [{"type": "output_text", "text": "Checking."}]}),
@@ -556,6 +573,30 @@ fn call(id: &str, n: u32) -> Value {
 /// echoed or was sent.
 fn without_ids(items: &[Value]) -> Vec<Value> {
     items.iter().map(audit::without_ids).collect()
+}
+
+/// What Codex sends a provider other than OpenAI for the history items
+/// `echoes`, without ids: the items without its history metadata, and for a
+/// model on the Responses Lite shape without image `detail`
+/// (`client_common.rs`, `normalize_image_details`).
+fn as_requested(echoes: &[Value], lite: bool) -> Vec<Value> {
+    let mut items = without_ids(echoes);
+    if lite {
+        for item in &mut items {
+            for field in ["content", "output"] {
+                if let Some(Value::Array(parts)) = item.get_mut(field) {
+                    for part in parts {
+                        if let Some(part) = part.as_object_mut()
+                            && part.get("type").and_then(Value::as_str) == Some("input_image")
+                        {
+                            part.remove("detail");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items
 }
 
 fn input(request: &Value) -> Vec<Value> {
@@ -626,8 +667,9 @@ impl Run<'_> {
             return Err("the thread/start answer differs");
         }
         let thread = started.thread_id.clone();
+        let detail = self.target.image_detail();
         let mut history = history();
-        encode::fit_images(&mut history).map_err(|_| "the fixed history doesn't encode")?;
+        encode::fit_images(&mut history, detail).map_err(|_| "the fixed history doesn't encode")?;
         self.connection
             .inject_items(&thread, history.clone())
             .await
@@ -640,7 +682,8 @@ impl Run<'_> {
         };
         let echoes = self.echoes(&mut events, history.len()).await?;
         if self.raw_events {
-            audit::audit(&echoes, Some(&scaffold), &history).map_err(|_| "the echoes differ")?;
+            audit::audit(&echoes, Some(&scaffold), &history, detail)
+                .map_err(|_| "the echoes differ")?;
         }
 
         // 1-2: one request, two held calls answered, one next request.
@@ -671,12 +714,12 @@ impl Run<'_> {
             return Err("no first request");
         }
         let first = input(&self.upstream.requests()[0]);
-        if self.raw_events && without_ids(&first) != without_ids(&echoes) {
+        if self.raw_events && without_ids(&first) != as_requested(&echoes, self.target.lite) {
             return Err("the first request differs from the echoes");
         }
         // Without raw events, the request itself is audited as the echoes
         // would be.
-        if !self.raw_events && audit::audit(&first, Some(&scaffold), &history).is_err() {
+        if !self.raw_events && audit::audit(&first, Some(&scaffold), &history, detail).is_err() {
             return Err("the first request differs from the history");
         }
         tokio::time::sleep(QUIET).await;
@@ -726,7 +769,7 @@ impl Run<'_> {
             .map_err(|_| "thread/inject_items failed")?;
         let echoes = self.echoes(&mut events, 1).await?;
         if self.raw_events {
-            audit::audit(&echoes, None, std::slice::from_ref(&more))
+            audit::audit(&echoes, None, std::slice::from_ref(&more), detail)
                 .map_err(|_| "the echoes of an inject on an idle thread differ")?;
         }
         self.upstream.push(Reply::Stall(vec![

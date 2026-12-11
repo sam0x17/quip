@@ -402,7 +402,9 @@ fn as_codex_records(items: &[Value]) -> Vec<Value> {
 /// and the reasoning's summary, and another endpoint neither.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_projection_and_codex_records_of_it_match_the_goldens() {
-    use quip_models::wire::codex_pipe::{Scaffold, audit, check_pairs, fit_images, history_name};
+    use quip_models::wire::codex_pipe::{
+        ImageDetail, Scaffold, audit, check_pairs, fit_images, history_name,
+    };
     use quip_models::{ImageSource, ToolCall, UserContent};
     use quip_types::{ItemReplay, ItemTag};
 
@@ -521,7 +523,9 @@ async fn the_projection_and_codex_records_of_it_match_the_goldens() {
     );
     let projected = provider.project(&history).unwrap();
     let mut sent = projected.items.clone();
-    fit_images(&mut sent).unwrap();
+    let detail = provider.image_detail();
+    assert_eq!(detail, ImageDetail::Original);
+    fit_images(&mut sent, detail).unwrap();
     check_pairs(&sent).unwrap();
     golden(
         "projection",
@@ -570,7 +574,7 @@ async fn the_projection_and_codex_records_of_it_match_the_goldens() {
     ];
     records.extend(as_codex_records(&sent));
     golden("codex_records", &json!(records));
-    audit(&records, Some(&scaffold), &sent).unwrap();
+    audit(&records, Some(&scaffold), &sent, detail).unwrap();
 
     // Anything else Codex might do is refused, by kind.
     let position = |kind: &str| {
@@ -583,7 +587,7 @@ async fn the_projection_and_codex_records_of_it_match_the_goldens() {
     let refused = |change: &dyn Fn(&mut Vec<Value>)| {
         let mut changed = records.clone();
         change(&mut changed);
-        audit(&changed, Some(&scaffold), &sent).unwrap_err()
+        audit(&changed, Some(&scaffold), &sent, detail).unwrap_err()
     };
     assert_eq!(
         refused(&|records| records[position("reasoning")]["content"] = json!([])),

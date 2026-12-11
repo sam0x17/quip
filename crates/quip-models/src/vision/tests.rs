@@ -528,3 +528,28 @@ fn openai_images_are_charged_per_patch_after_the_high_detail_fit() {
     assert_eq!(profile.unknown_image_tokens(), OPENAI_MAX_PATCHES);
     assert_eq!(tokens(0, 0), 1);
 }
+
+/// Codex 0.175's original detail fits 6000 px and 10,000 patches, the
+/// cases of its own `image_tests.rs` among them.
+#[test]
+fn openai_images_at_original_detail_fit_the_larger_limits() {
+    let profile = ImageTokenProfile::OpenAiOriginal;
+    let tokens = |width, height| profile.image_tokens(Some(ImageDimensions { width, height }));
+    let fit = |width, height| openai_size_within(width, height, OPENAI_ORIGINAL_DETAIL);
+    // Within high detail's limits and original detail's alike.
+    assert_eq!(fit(1_600, 1_600), (1_600, 1_600));
+    assert_eq!(fit(2_048, 2_048), (2_048, 2_048));
+    assert_eq!(tokens(2_048, 2_048), 4_096);
+    // 3200 x 3200 is 10,000 patches exactly.
+    assert_eq!(fit(3_200, 3_200), (3_200, 3_200));
+    assert_eq!(fit(4_000, 4_000), (3_200, 3_200));
+    // Codex's case: over the edge, then within the budget.
+    assert_eq!(fit(6_401, 100), (6_000, 94));
+    assert_eq!(fit(3_000, 40), (3_000, 40));
+    assert_eq!(openai_size(3_000, 40), (2_048, 27));
+    assert_eq!(profile.unknown_image_tokens(), 10_000);
+    assert_eq!(
+        openai_size_within(2_048, 1_536, OPENAI_HIGH_DETAIL),
+        openai_size(2_048, 1_536)
+    );
+}
