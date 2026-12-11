@@ -1834,6 +1834,7 @@ name = "quip-codex-pipe"
 version = "0.1.0-alpha.1"
 dependencies = [
  "futures-util",
+ "log",
  "quip-codex-pipe",
  "rustix",
  "serde",

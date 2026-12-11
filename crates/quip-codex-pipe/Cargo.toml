@@ -23,6 +23,12 @@ tokio.workspace = true
 rustix.workspace = true
 # The daemon's socket name: the SHA-256 of the rendezvous path.
 sha2.workspace = true
+# tokio-tungstenite logs every frame it sends and receives, payload included,
+# at trace level through `log`. These features cap `log` at debug for every
+# binary that links the pipe, in debug and release builds alike, so no log
+# backend added later can write pipe frames out. The most restrictive
+# `max_level` feature wins, so no other crate can lift the cap.
+log = { version = "0.4.35", features = ["max_level_debug", "release_max_level_debug"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 # WebSocket over the daemon's Unix socket. Pinned: the frame limits and the
 # handshake are part of what the pipe relies on. 0.30.0 needs Rust 1.85.

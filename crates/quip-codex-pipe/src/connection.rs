@@ -862,6 +862,12 @@ mod tests {
     use crate::UPGRADE_PATH;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
+    #[test]
+    fn the_websocket_library_cant_log_frames() {
+        // tokio-tungstenite logs frames, payload included, at trace level.
+        assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Debug);
+    }
+
     #[tokio::test]
     async fn a_failed_write_closes_the_connection() {
         let (client, peer) = tokio::net::UnixStream::pair().unwrap();

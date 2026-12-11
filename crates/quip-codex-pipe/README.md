@@ -55,7 +55,9 @@ attaches to the one already running for a `CODEX_HOME`.
   email and every other field are skipped while parsing. `modelProvider/list`
   keeps ids, names, base URLs (hidden from `Debug`) and kinds. A parse error
   carries its position, never the text that failed; the daemon's own error
-  messages are cut to 300 characters. The crate does no logging.
+  messages are cut to 300 characters. The crate does no logging, and caps
+  the `log` crate at debug level in every binary that links it, so
+  tokio-tungstenite's trace logs of whole frames compile to nothing.
 
 The crate depends on Tokio and a pinned `tokio-tungstenite`, and on no Quip
 crate. Only the daemon uses it: CI checks that it stays out of the runtime

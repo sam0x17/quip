@@ -29,7 +29,9 @@
 //!   thread's [`ThreadEvents`] releases the thread.
 //! - **Privacy.** `account/read` keeps the account's type and plan alone,
 //!   `modelProvider/list` keeps ids, names and kinds, and parse errors carry
-//!   positions, never the text that failed. Nothing here logs.
+//!   positions, never the text that failed. Nothing here logs, and the
+//!   `log` crate is capped at debug level wherever this crate is linked, so
+//!   tokio-tungstenite's trace logs of whole frames compile to nothing.
 //!
 //! The crate is a leaf of the daemon: the runtime client and the TUI never
 //! depend on it.
