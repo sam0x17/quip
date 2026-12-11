@@ -475,9 +475,6 @@ pub enum ClientAction {
     },
     Lifecycle(LifecycleCommand),
     Engine(EngineCommand),
-    /// Start, watch or cancel a capacity probe. Daemons from before it
-    /// answer `invalid_request`.
-    Capacity(Box<CapacityCommand>),
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
     StartTurn(Box<CommandRequest>),
@@ -690,6 +687,10 @@ pub enum ClientAction {
     /// They belong to the persistent store, so a connection bound to an
     /// ephemeral chat reaches them too.
     Environments(EnvironmentAction),
+    // auto-probe
+    /// Start, watch or cancel a capacity probe. Daemons from before it
+    /// answer `invalid_request`.
+    Capacity(Box<CapacityCommand>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -706,7 +707,6 @@ pub enum ServerResult {
     SessionResources(ResourceInventory),
     ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
     Engine(EngineStatus),
-    Capacity(Box<CapacityStatus>),
     UncertainEphemeralEffects(Vec<(RunId, ToolInvocationId)>),
     EphemeralEffectReconciled {
         run_id: RunId,
@@ -798,6 +798,8 @@ pub enum ServerResult {
     // env-robustness
     EnvironmentPurge(PurgeReport),
     EnvironmentList(EnvironmentPage),
+    // auto-probe
+    Capacity(Box<CapacityStatus>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
