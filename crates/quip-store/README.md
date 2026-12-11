@@ -189,7 +189,9 @@ revision 0 but not its ancestors', since the copy is a root chat.
 `tool_flag_chain` reads the flags of a chat and of each of its ancestors, the
 chat first, in one recursive query of at most 17 levels; a level without
 saved flags is `None`, and every level is listed even on a journal that never
-saved any.
+saved any. Agent trees stop at that depth, and creating any other chat that
+would sit more than 17 levels deep, root included, is refused, so the bound
+holds.
 
 The first non-default flags take the tool flag schema step, 18, after a
 backup, with any earlier step the journal lacks, so older builds refuse the

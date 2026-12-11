@@ -481,3 +481,36 @@ fn a_deleted_ancestor_still_caps_its_descendants() {
         vec![None, Some(no_tools())]
     );
 }
+
+/// A chat may sit at most 17 levels deep, root included: an agent tree's
+/// depth. A deeper child is refused before anything is written.
+#[test]
+fn chats_nest_at_most_17_levels_deep() {
+    let mut store = Store::in_memory().unwrap();
+    let mut leaf = create(&mut store, None, Some(excluding(&["bash"])));
+    for _ in 1..17 {
+        leaf = create(&mut store, Some(leaf.id), None);
+    }
+    let chain = store.tool_flag_chain(leaf.id).unwrap();
+    assert_eq!(chain.len(), 17);
+    assert_eq!(chain.last(), Some(&Some(excluding(&["bash"]))));
+
+    let before = store.last_event_sequence().unwrap();
+    let deeper = create_request(Some(leaf.id), None);
+    let Command::CreateSession { id, .. } = deeper.command else {
+        unreachable!();
+    };
+    assert!(matches!(
+        refusal(&mut store, &deeper),
+        StoreError::Invalid(message)
+            if message == "chats nest at most 17 levels deep, counting the root chat"
+    ));
+    assert!(matches!(
+        store.get_session(id),
+        Err(StoreError::NotFound { .. })
+    ));
+    assert_eq!(store.last_event_sequence().unwrap(), before);
+    // A sibling of the deepest chat's parent still fits.
+    let parent = store.get_session(leaf.id).unwrap().parent_id;
+    create(&mut store, parent, None);
+}

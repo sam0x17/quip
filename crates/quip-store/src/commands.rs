@@ -52,7 +52,11 @@ pub(super) fn create_session(
     check_cwd(cwd)?;
     validate_name(name, true)?;
     let root_id = match parent_id {
-        Some(parent) => writable_session(c, parent)?.root_id,
+        Some(parent) => {
+            let root_id = writable_session(c, parent)?.root_id;
+            chat_tools::check_nesting(c, parent)?;
+            root_id
+        }
         None => id,
     };
     let session = Session {

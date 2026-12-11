@@ -9,7 +9,8 @@
 use super::*;
 
 /// The deepest chat ancestry, root included: an agent tree's 16 levels
-/// below its root. A chain read is one query bounded by it.
+/// below its root. Creating a chat deeper than this is refused, so a chain
+/// read stays one bounded query and an ancestry past it is corrupt.
 pub(super) const MAX_CHAT_LEVELS: usize = AgentSettings::MAX_DEPTH as usize + 1;
 
 impl Store {
@@ -120,6 +121,17 @@ pub(super) fn copy(c: &Connection, source: SessionId, target: SessionId) -> Resu
             flags: record.flags,
         },
     )
+}
+
+/// Refuse a new child of `parent` whose ancestry would be deeper than
+/// [`MAX_CHAT_LEVELS`].
+pub(super) fn check_nesting(c: &Connection, parent: SessionId) -> Result<()> {
+    if ancestry(c, parent)?.len() >= MAX_CHAT_LEVELS {
+        return Err(StoreError::Invalid(format!(
+            "chats nest at most {MAX_CHAT_LEVELS} levels deep, counting the root chat"
+        )));
+    }
+    Ok(())
 }
 
 struct Level {
