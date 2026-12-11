@@ -936,6 +936,34 @@ fn a_manual_compaction_that_ends_without_a_checkpoint_says_why() {
 }
 
 #[test]
+fn each_of_two_manual_compactions_ends_on_its_own() {
+    let mut chat = Chat::new();
+    let (first, second) = (NodeId::new(), NodeId::new());
+    chat.translator.manual(Manual::Started(first));
+    assert_eq!(
+        records(chat.translator.manual(Manual::Started(second))),
+        [json!({"type": "compaction_start", "reason": "manual"})],
+        "a second compact writes its own start"
+    );
+    // The daemon refuses the second while the first runs.
+    let refused = Manual::Ended {
+        node: second,
+        aborted: false,
+        error: Some("active work prevents starting this summary".into()),
+    };
+    assert_eq!(
+        records(chat.translator.manual(refused))[0]["reason"],
+        "manual"
+    );
+    // The first job's checkpoint still ends it as manual.
+    let branch_id = chat.session.active_branch;
+    let ended = chat.node_at(first, branch_id, checkpoint("the first job"));
+    assert_eq!(kinds(&ended), ["compaction_end"], "{ended:?}");
+    assert_eq!(ended[0]["reason"], "manual");
+    assert_eq!(ended[0]["result"]["summary"], "the first job");
+}
+
+#[test]
 fn a_manual_checkpoint_on_another_branch_still_ends_the_job() {
     let mut chat = Chat::new();
     let node = NodeId::new();

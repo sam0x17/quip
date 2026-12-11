@@ -323,7 +323,7 @@ struct Pump {
     lost: bool,
     /// Why the stream stopped, until another chat is bound.
     parked: Option<RpcError>,
-    /// The compaction this process runs, until the translator is made.
+    /// The compactions this process runs, until the translator is made.
     manual: ManualCompaction,
 }
 

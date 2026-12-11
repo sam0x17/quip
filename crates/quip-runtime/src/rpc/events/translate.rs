@@ -37,7 +37,7 @@ use quip_types::{
     rpc::{RPC_AGENT_END_MESSAGES_BYTES, Resync, ResyncReason, RpcEvent},
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Finished or passed-over streams remembered, so their late previews are
 /// ignored.
@@ -75,16 +75,17 @@ pub(crate) enum Manual {
     },
 }
 
-/// The compaction this process started whose end is not written yet.
+/// The compactions this process started whose ends are not written yet, by
+/// their checkpoints' nodes. Each `compact` writes its own start and end,
+/// even while another runs.
 #[derive(Default)]
 pub(crate) struct ManualCompaction {
-    node: Option<NodeId>,
+    nodes: HashSet<NodeId>,
 }
 
 impl ManualCompaction {
-    /// The records a change writes: `compaction_start` when the job starts,
-    /// and `compaction_end` when the job it follows ends without a
-    /// checkpoint.
+    /// The records a change writes: `compaction_start` when a job starts,
+    /// and `compaction_end` when a job it follows ends without a checkpoint.
     pub fn change(&mut self, change: Manual) -> Vec<Out> {
         let record = |fields: Value| Out {
             family: Family::Session,
@@ -93,17 +94,19 @@ impl ManualCompaction {
         };
         match change {
             Manual::Started(node) => {
-                self.node = Some(node);
+                self.nodes.insert(node);
                 vec![record(
                     json!({"type": "compaction_start", "reason": "manual"}),
                 )]
             }
+            // A job whose checkpoint already ended it writes nothing more.
+            Manual::Ended { node, .. } if !self.nodes.contains(&node) => Vec::new(),
             Manual::Ended {
                 node,
                 aborted,
                 error,
-            } if self.node == Some(node) => {
-                self.node = None;
+            } => {
+                self.nodes.remove(&node);
                 let mut end = json!({
                     "type": "compaction_end",
                     "reason": "manual",
@@ -115,13 +118,12 @@ impl ManualCompaction {
                 }
                 vec![record(end)]
             }
-            Manual::Ended { .. } => Vec::new(),
         }
     }
 
-    /// Whether `node` is the job's checkpoint.
+    /// Whether `node` is the checkpoint of a job it follows.
     fn ends_with(&self, node: NodeId) -> bool {
-        self.node == Some(node)
+        self.nodes.contains(&node)
     }
 }
 
@@ -317,7 +319,7 @@ impl Translator {
         (translator, out)
     }
 
-    /// Follows the compaction this process started before the translator
+    /// Follows the compactions this process started before the translator
     /// was made.
     pub fn adopt(&mut self, manual: ManualCompaction) {
         self.manual = manual;
@@ -806,8 +808,7 @@ impl Translator {
             } => {
                 self.expect_stream = true;
                 // The job's start was written when it started.
-                let reason = if self.manual.ends_with(node.id) {
-                    self.manual.node = None;
+                let reason = if self.manual.nodes.remove(&node.id) {
                     "manual"
                 } else {
                     if !self.compacting {
