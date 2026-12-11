@@ -617,7 +617,23 @@ struct Streamed {
     end: u64,
     /// The byte of the raw output that `end` was decoded from, when known.
     raw: Option<u64>,
+    /// The byte of the decoded output the records have shown without a
+    /// skip since, up to `end`.
+    shown_from: u64,
+    /// A hash of that text, to check that the final output starts with it.
+    shown_hash: u64,
 }
+
+/// The FNV-1a hash of a text that starts with the one `hash` was taken of
+/// and goes on with `bytes`.
+fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The FNV-1a hash of no text.
+const EMPTY_HASH: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// What finishes the records once the command ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -635,6 +651,8 @@ impl Streamed {
         Self {
             end: 0,
             raw: Some(0),
+            shown_from: 0,
+            shown_hash: EMPTY_HASH,
         }
     }
 
@@ -643,6 +661,13 @@ impl Streamed {
     fn running(&mut self, shell: &UserShellRecord) -> Option<Update> {
         let before = self.end;
         let Delta { text, lost } = delta(&mut self.end, shell.output_offset, &shell.output);
+        if lost > 0 || self.end != before + text.len() as u64 {
+            // The records skip output here, so the check starts again.
+            self.shown_from = self.end - text.len() as u64;
+            self.shown_hash = extend_hash(EMPTY_HASH, text.as_bytes());
+        } else {
+            self.shown_hash = extend_hash(self.shown_hash, text.as_bytes());
+        }
         let stop = shell
             .output_offset
             .saturating_add(shell.output.len() as u64);
@@ -677,7 +702,10 @@ impl Streamed {
                     .ok()
                     .and_then(|bytes| shell.output.get(..bytes)),
             };
-            let Some(printed) = printed else {
+            // The daemon redacts the chat's credentials from the final
+            // output, so a credential the records showed changes the text
+            // before `end`, and what follows it no longer continues them.
+            let Some(printed) = printed.filter(|printed| self.shows(printed)) else {
                 return Rest::Lost;
             };
             let Delta { text, .. } = delta(&mut self.end, 0, printed);
@@ -694,6 +722,19 @@ impl Streamed {
             },
             _ => Rest::Lost,
         }
+    }
+
+    /// Whether `output` holds the text the records showed since their last
+    /// skip, at the same bytes.
+    fn shows(&self, output: &str) -> bool {
+        let (Ok(from), Ok(end)) = (usize::try_from(self.shown_from), usize::try_from(self.end))
+        else {
+            return false;
+        };
+        output
+            .as_bytes()
+            .get(from..end)
+            .is_some_and(|shown| extend_hash(EMPTY_HASH, shown) == self.shown_hash)
     }
 }
 
@@ -925,6 +966,39 @@ mod tests {
         assert_eq!(
             older.finished(&cancelled(None)),
             Rest::Text(text(&format!("\n{note}")))
+        );
+    }
+
+    #[test]
+    fn a_final_output_that_no_longer_starts_with_the_records_ends_them_with_a_gap() {
+        // The daemon redacted a credential the records already showed.
+        let mut shown = Streamed::new();
+        shown.running(&running("key sk-secret-value\n", 0));
+        assert_eq!(
+            shown.finished(&finished("key <redacted:API_KEY>\nmore\n", None)),
+            Rest::Lost
+        );
+        // One after what the records showed is part of the rest.
+        let mut later = Streamed::new();
+        later.running(&running("start\n", 0));
+        assert_eq!(
+            later.finished(&finished("start\nkey <redacted:API_KEY>\n", None)),
+            Rest::Text(text("key <redacted:API_KEY>\n"))
+        );
+        // After a gap only the text since it is compared.
+        let mut gapped = Streamed::new();
+        gapped.running(&running("0123", 0));
+        gapped.running(&running("89", 8));
+        assert_eq!(
+            gapped.finished(&finished("0123456789ab", None)),
+            Rest::Text(text("ab"))
+        );
+        let mut changed = Streamed::new();
+        changed.running(&running("0123", 0));
+        changed.running(&running("89", 8));
+        assert_eq!(
+            changed.finished(&finished("01234567xyab", None)),
+            Rest::Lost
         );
     }
 

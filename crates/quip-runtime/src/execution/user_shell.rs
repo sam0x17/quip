@@ -107,9 +107,19 @@ impl ShellOutcome {
         }
     }
 
-    /// Without the chat's credential values (EP §10.3).
+    /// Without the chat's credential values (EP §10.3). The printed output
+    /// and the notes after it are redacted apart, so `printed_bytes` still
+    /// ends the printed part.
     fn redacted(mut self, secrets: &quip_agent::redact::SecretRedactor) -> Self {
+        let printed = usize::try_from(self.printed_bytes)
+            .ok()
+            .filter(|&printed| self.output.is_char_boundary(printed))
+            .unwrap_or(self.output.len());
+        let mut notes = self.output.split_off(printed);
         secrets.redact_string(&mut self.output);
+        self.printed_bytes = self.output.len() as u64;
+        secrets.redact_string(&mut notes);
+        self.output.push_str(&notes);
         if let UserShellStatus::Failed(message) = &mut self.status {
             secrets.redact_string(message);
         }
