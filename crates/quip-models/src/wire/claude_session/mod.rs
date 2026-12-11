@@ -47,6 +47,7 @@
 
 mod command;
 mod encode;
+mod errors;
 mod process;
 pub mod protocol;
 mod provider;
@@ -60,11 +61,13 @@ pub use command::{
     is_removed,
 };
 pub use encode::{Encoded, SessionPlan, encode};
+pub use errors::{RATE_LIMIT_FLOOR_MS, SIGNED_OUT};
 pub use process::{
-    EXIT_GRACE, IDLE_LIMIT, KillReason, Launch, LaunchError, Limits, MAX_LINE, MAX_OUTPUT,
-    MAX_STDERR, RSS_INTERVAL, STARTUP_LIMIT, StepCommand, StepError, StepExit, StepProcess,
-    find_claude,
+    BUSY_RETRY, EXIT_GRACE, IDLE_LIMIT, KillReason, Launch, LaunchError, Limits, MAX_LINE,
+    MAX_OUTPUT, MAX_STDERR, RSS_INTERVAL, STARTUP_LIMIT, StepCommand, StepError, StepExit,
+    StepProcess, find_claude,
 };
+pub use protocol::RateLimitInfo;
 pub use provider::{ClaudeSessionProvider, ClaudeSessionSettings};
 pub use step::{
     CALIBRATION_PREFIX, CONFIG_DIR, CWD_DIR, CalibrationDirs, ClaudeSessionHost, DEBUG_FILE,

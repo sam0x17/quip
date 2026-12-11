@@ -267,6 +267,11 @@ pub struct ResultFrame {
     /// `api_error_status` and `api_error_type` of an API error.
     pub status: Option<u16>,
     pub error_type: Option<String>,
+    /// `startup_failure_reason`, such as `resume_target_not_found`: the
+    /// request never started (`CLAUDE_CODE_STARTUP_FAILURE_RESULTS`).
+    pub startup_failure: Option<String>,
+    /// `num_turns`.
+    pub num_turns: Option<u64>,
     /// `result`: the answer's text, or Claude Code's error text. Unscrubbed;
     /// never shown before an error classifier scrubs it.
     pub(crate) text: String,
@@ -281,6 +286,8 @@ impl fmt::Debug for ResultFrame {
             .field("stop_reason", &self.stop_reason)
             .field("status", &self.status)
             .field("error_type", &self.error_type)
+            .field("startup_failure", &self.startup_failure)
+            .field("num_turns", &self.num_turns)
             .field("text_bytes", &self.text.len())
             .finish()
     }
@@ -304,6 +311,8 @@ pub enum Frame {
     Init(InitLabels),
     /// `system/api_retry`, which retries at 0 should rule out.
     ApiRetry,
+    /// `rate_limit_event`: a subscription's usage (CT §11.3).
+    RateLimit(RateLimitInfo),
     /// A frame of a type or subtype the step ignores.
     Other,
     /// A line that isn't a JSON object.
@@ -337,6 +346,7 @@ impl fmt::Debug for Frame {
             Self::Result(result) => f.debug_tuple("Result").field(result).finish(),
             Self::Init(labels) => f.debug_tuple("Init").field(labels).finish(),
             Self::ApiRetry => f.write_str("ApiRetry"),
+            Self::RateLimit(info) => f.debug_tuple("RateLimit").field(info).finish(),
             Self::Other => f.write_str("Other"),
             Self::Invalid => f.write_str("Invalid"),
         }
@@ -367,6 +377,7 @@ impl Frame {
             "control_request" => control_request(&frame),
             "control_response" => Self::ControlResponse,
             "result" => Self::Result(result(&frame)),
+            "rate_limit_event" => Self::RateLimit(rate_limit(&frame)),
             "system" => match frame.get("subtype").and_then(Value::as_str) {
                 Some("init") => Self::Init(InitLabels {
                     version: frame.get("claude_code_version").and_then(code),
@@ -382,6 +393,48 @@ impl Frame {
             },
             _ => Self::Other,
         }
+    }
+}
+
+/// A `rate_limit_event`'s labels (CT §11.3): no account detail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RateLimitInfo {
+    /// `allowed`, `allowed_warning` or `rejected`.
+    pub status: Option<String>,
+    /// When the window resets, in Unix milliseconds.
+    pub resets_at_ms: Option<u64>,
+    /// `five_hour`, `seven_day`, `seven_day_opus`, …
+    pub window: Option<String>,
+    /// The share of the window used, in percent.
+    pub utilization: Option<u32>,
+}
+
+impl RateLimitInfo {
+    pub fn rejected(&self) -> bool {
+        self.status.as_deref() == Some("rejected")
+    }
+}
+
+fn rate_limit(frame: &Map<String, Value>) -> RateLimitInfo {
+    let info = frame.get("rate_limit_info").unwrap_or(&Value::Null);
+    // Seconds, as the unified headers give them; milliseconds pass as is.
+    let resets_at_ms = info["resetsAt"].as_u64().map(|at| {
+        if at < 100_000_000_000 {
+            at.saturating_mul(1_000)
+        } else {
+            at
+        }
+    });
+    RateLimitInfo {
+        status: code(&info["status"]),
+        resets_at_ms,
+        window: code(&info["rateLimitType"]),
+        // A share, 0 to 1, or a percentage.
+        utilization: info["utilization"]
+            .as_f64()
+            .filter(|used| used.is_finite() && *used >= 0.0)
+            .map(|used| if used <= 1.0 { used * 100.0 } else { used })
+            .map(|percent| percent.round().min(1_000.0) as u32),
     }
 }
 
@@ -449,6 +502,8 @@ fn result(frame: &Map<String, Value>) -> ResultFrame {
         stop_reason: code(field("stop_reason")),
         status: status(frame.get("api_error_status")),
         error_type: code(field("api_error_type")),
+        startup_failure: code(field("startup_failure_reason")),
+        num_turns: field("num_turns").as_u64(),
         text: field("result").as_str().unwrap_or_default().to_owned(),
     }
 }
@@ -629,9 +684,30 @@ mod tests {
             parse(json!({"type": "system", "subtype": "api_retry", "attempt": 1})),
             Frame::ApiRetry
         ));
+        let Frame::RateLimit(info) = parse(json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": 1_797_012_000_u64, "rateLimitType": "five_hour",
+            "utilization": 1.0, "organizationId": "PRIVATE"}}))
+        else {
+            panic!("rate_limit_event");
+        };
+        assert!(info.rejected());
+        assert_eq!(info.resets_at_ms, Some(1_797_012_000_000));
+        assert_eq!(info.window.as_deref(), Some("five_hour"));
+        assert!(!format!("{info:?}").contains("PRIVATE"));
+        let Frame::Result(result) = parse(
+            json!({"type": "result", "subtype": "error_during_execution",
+            "is_error": true, "num_turns": 0, "errors": ["No conversation found at /PRIVATE"],
+            "startup_failure_reason": "resume_target_not_found"}),
+        ) else {
+            panic!("result");
+        };
+        assert_eq!(
+            result.startup_failure.as_deref(),
+            Some("resume_target_not_found")
+        );
+        assert_eq!(result.num_turns, Some(0));
         for ignored in [
             json!({"type": "system", "subtype": "status"}),
-            json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}}),
             json!({"type": "command_lifecycle"}),
             json!({"type": "user", "message": {"role": "user", "content": []}}),
         ] {

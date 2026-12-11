@@ -40,9 +40,11 @@
 
 use super::{
     MCP_SERVER,
+    errors::{Signals, step_failure},
     process::{KillReason, StepError, StepExit, StepProcess},
     protocol::{
-        self, AssistantFrame, Control, Frame, InitLabels, McpReply, McpServer, ResultFrame,
+        self, AssistantFrame, Control, Frame, InitLabels, McpReply, McpServer, RateLimitInfo,
+        ResultFrame,
     },
 };
 use crate::{
@@ -50,7 +52,7 @@ use crate::{
     TransientCause,
     external::http::provider_code,
     wire::anthropic::{
-        error::{ApiError, ProviderScrub},
+        error::ProviderScrub,
         sse::{EventMapper, StopReason},
     },
 };
@@ -82,6 +84,8 @@ pub enum Drift {
     PostStopTimeout,
     /// stdout failed or ran over a cap after `message_stop`.
     OutputAfterStop,
+    /// An error reason Quip doesn't map (CT §11.1).
+    UnknownReason,
 }
 
 /// How a step's process ended.
@@ -114,6 +118,8 @@ pub struct StepReport {
     /// The stop reason killed the group at `message_stop` (CT §8.2).
     pub hard_stop: bool,
     pub drift: Vec<Drift>,
+    /// The last `rate_limit_event` (CT §11.3).
+    pub rate_limit: Option<RateLimitInfo>,
     /// `None` until the process ends, and for a step cancelled or failed
     /// while its process ran, whose group is killed and reaped in the
     /// background.
@@ -164,6 +170,8 @@ pub struct ClaudeSessionStream {
     resolution: Option<ProviderScrub>,
     limits: StreamLimits,
     grace: Duration,
+    /// The wire model, for the errors that name it.
+    model: String,
 }
 
 impl fmt::Debug for ClaudeSessionStream {
@@ -227,7 +235,14 @@ impl ClaudeSessionStream {
             resolution,
             limits,
             grace,
+            model: String::new(),
         }
+    }
+
+    /// The wire model the step's errors name.
+    pub(crate) fn with_model(mut self, model: &str) -> Self {
+        self.model = model.to_owned();
+        self
     }
 
     /// What streamed so far. Never executable.
@@ -390,6 +405,7 @@ impl ClaudeSessionStream {
             }
             Frame::Init(labels) => self.report.init = Some(labels),
             Frame::ApiRetry => self.drift(Drift::ApiRetry),
+            Frame::RateLimit(info) => self.report.rate_limit = Some(info),
             Frame::ControlResponse | Frame::Other | Frame::Invalid => {}
         }
     }
@@ -653,46 +669,25 @@ impl ClaudeSessionStream {
         ))
     }
 
-    /// The error a `result` or an `assistant` error frame reports, if any.
-    fn result_error(&self) -> Option<ModelError> {
-        let result = self.outcome.as_ref().filter(|result| result.is_error);
-        let frame = self.api_error.as_ref();
-        if result.is_none() && frame.is_none() {
-            return None;
-        }
-        let status = result
-            .and_then(|result| result.status)
-            .or(frame.and_then(|frame| frame.status));
-        let started = self.started();
+    /// The error a `result` or an `assistant` error frame reports, if any
+    /// (CT §11.1); a reason Quip doesn't know is drift too.
+    fn result_error(&mut self) -> Option<ModelError> {
         let scrub = self.scrub();
-        if let Some(status) = status {
-            let body = json!({"type": "error", "error": {
-                "type": result.and_then(|result| result.error_type.clone()),
-                "message": result.map(|result| result.text.as_str()).unwrap_or_default(),
-            }});
-            let api = ApiError::parse(status, body.to_string().as_bytes());
-            let mut error = api.stream_error(started, &scrub);
-            error.status = Some(status);
-            return Some(error);
+        let (error, unknown) = step_failure(
+            &Signals {
+                result: self.outcome.as_ref(),
+                frame: self.api_error.as_ref(),
+                rate_limit: self.report.rate_limit.as_ref(),
+                started: self.started(),
+                initialized: self.report.init.is_some(),
+                model: &self.model,
+            },
+            &scrub,
+        )?;
+        if unknown {
+            self.drift(Drift::UnknownReason);
         }
-        // Claude Code's own reason, with no HTTP status. Milestone T2 maps
-        // each (CT §11.1); until then it is a transport failure that is not
-        // retried, named by its reason.
-        let reason = result
-            .and_then(|result| result.terminal_reason.clone())
-            .or_else(|| frame.and_then(|frame| frame.error.clone()))
-            .unwrap_or_else(|| "unknown".into());
-        Some(ModelError {
-            provider_code: provider_code(&scrub.scrub(&reason)),
-            ..ModelError::new(
-                if started {
-                    ErrorKind::UncertainResponse
-                } else {
-                    ErrorKind::Transport
-                },
-                "Claude Code ended the request with an error",
-            )
-        })
+        Some(error)
     }
 
     /// Replays the `assistant` frames' blocks through the mapper as the

@@ -150,6 +150,22 @@ pub enum LaunchError {
     ScratchTooLong(usize),
 }
 
+/// How long a spawn that met a binary being replaced waits before its one
+/// retry (CT §11.1).
+pub const BUSY_RETRY: Duration = Duration::from_millis(200);
+
+/// Runs `spawn`, and once more after [`BUSY_RETRY`] when it fails with
+/// `ETXTBSY`: an update is replacing the `claude` binary.
+pub(crate) async fn spawn_retrying<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match spawn() {
+        Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+            tokio::time::sleep(BUSY_RETRY).await;
+            spawn()
+        }
+        other => other,
+    }
+}
+
 /// Why a stdout line couldn't be read or a stdin line written. The
 /// timeouts and caps killed the group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -440,18 +456,21 @@ impl StepProcess {
         step: StepDir,
         limits: Limits,
     ) -> Result<Self, LaunchError> {
-        let mut child = tokio::process::Command::new(&command.program)
-            .args(&command.args)
-            .env_clear()
-            .envs(command.env.iter().map(|(name, value)| (name, value)))
-            .current_dir(&command.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(false)
-            .spawn()
-            .map_err(|error| LaunchError::Start(error.kind()))?;
+        let mut child = spawn_retrying(|| {
+            tokio::process::Command::new(&command.program)
+                .args(&command.args)
+                .env_clear()
+                .envs(command.env.iter().map(|(name, value)| (name, value)))
+                .current_dir(&command.cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .kill_on_drop(false)
+                .spawn()
+        })
+        .await
+        .map_err(|error| LaunchError::Start(error.kind()))?;
         let pid = child.id().unwrap_or_default();
         let Some(group) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
             let _ = child.start_kill();
@@ -991,6 +1010,41 @@ mod tests {
     };
     use quip_external_config::scrub::REDACTED;
     use std::fs;
+
+    /// A binary being replaced gets one respawn after 200 ms; a second
+    /// `ETXTBSY`, or any other error, stands.
+    #[tokio::test]
+    async fn a_busy_binary_is_spawned_once_more() {
+        let busy = || io::Error::from(io::ErrorKind::ExecutableFileBusy);
+        let mut calls = 0;
+        let started = std::time::Instant::now();
+        let spawned = spawn_retrying(|| {
+            calls += 1;
+            if calls == 1 { Err(busy()) } else { Ok(calls) }
+        })
+        .await;
+        assert_eq!(spawned.unwrap(), 2);
+        assert!(started.elapsed() >= BUSY_RETRY);
+        let mut calls = 0;
+        let spawned: io::Result<()> = spawn_retrying(|| {
+            calls += 1;
+            Err(busy())
+        })
+        .await;
+        assert_eq!(
+            spawned.unwrap_err().kind(),
+            io::ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        let spawned: io::Result<()> = spawn_retrying(|| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .await;
+        assert_eq!(spawned.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn this_process_has_a_stable_start_identity() {

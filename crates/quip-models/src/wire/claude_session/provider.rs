@@ -334,7 +334,8 @@ impl ClaudeSessionProvider {
             (Arc::clone(&settings.snapshot), settings.scrub.clone()),
             settings.limits.clone(),
             settings.post_stop_grace,
-        ))
+        )
+        .with_model(&settings.model))
     }
 }
 
