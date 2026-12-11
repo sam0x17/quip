@@ -237,7 +237,8 @@ fn a_refusal_leaves_the_queue_queued() {
     rx.try_recv().unwrap();
     pause_accepted(&mut app, &run, &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::TakeQueuedInputs { .. })));
-    let too_large = "Queued messages stay queued; they are too large for the editor.";
+    let too_large =
+        "Queued messages stay queued: the queued messages exceed the remaining editor space.";
     app.update(Update::Error {
         message: too_large.into(),
         draft: None,

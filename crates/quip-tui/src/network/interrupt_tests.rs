@@ -1,6 +1,7 @@
-//! The take after Escape paused a turn: a queue too large for the editor
-//! stays queued with a status that says so, while Alt+Up's take keeps the
-//! daemon's text, and a queue that fits comes back for the editor.
+//! The take after Escape paused a turn: a queue the daemon refuses, as one
+//! too large for the editor, stays queued with a status that says so and
+//! why, while Alt+Up's take keeps the daemon's text, and a queue that fits
+//! comes back for the editor.
 
 use super::*;
 
@@ -52,7 +53,7 @@ async fn taken_from(
 }
 
 #[tokio::test]
-async fn a_queue_too_large_for_the_editor_stays_queued_with_its_own_status_after_a_pause() {
+async fn a_refused_take_after_a_pause_says_the_queue_stays_queued_and_why() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let refusal = |_| {
             Err(ProtocolError::new(
@@ -60,25 +61,30 @@ async fn a_queue_too_large_for_the_editor_stays_queued_with_its_own_status_after
                 format!("invalid operation: {QUEUED_INPUTS_TOO_LARGE}"),
             ))
         };
+        let too_large = "Queued messages stay queued: \
+            the queued messages exceed the remaining editor space.";
+        assert_eq!(interrupt::stays_queued(QUEUED_INPUTS_TOO_LARGE), too_large);
         assert!(matches!(
             take(true, refusal).await,
-            Update::Error { message, draft: None } if message == interrupt::TOO_LARGE
+            Update::Error { message, draft: None } if message == too_large
         ));
         // Alt+Up keeps the daemon's text.
         assert!(matches!(
             take(false, refusal).await,
             Update::Error { message, draft: None }
-                if message != interrupt::TOO_LARGE && message.contains(QUEUED_INPUTS_TOO_LARGE)
+                if !message.starts_with("Queued messages stay queued")
+                    && message.contains(QUEUED_INPUTS_TOO_LARGE)
         ));
-        // Another refusal after a pause keeps the daemon's text too.
+        // Any other refusal after a pause leaves the queue too, and says why
+        // with the daemon's text, which keeps one full stop.
         assert!(matches!(
             take(true, |_| Err(ProtocolError::new(
-                ErrorCode::InvalidRequest,
-                "invalid operation: branch belongs to another session",
+                ErrorCode::Conflict,
+                "conflict: branch belongs to another session.",
             )))
             .await,
             Update::Error { message, draft: None }
-                if message.contains("branch belongs to another session")
+                if message == "Queued messages stay queued: branch belongs to another session."
         ));
         let input = QueuedInput {
             id: NodeId::new(),
