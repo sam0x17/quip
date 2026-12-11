@@ -22,8 +22,22 @@ const EXPECTED: WeightPlacement = WeightPlacement {
 const FULL_RSS_KIB: u64 = 576_716;
 const SPILLED_RSS_KIB: u64 = 16_462_643;
 
+/// The probe's generations under the engine lease on `state`. A parallel
+/// test may fork while an engine this test dropped still had the lease
+/// open, and such a child holds it until it execs, so the lease is retried
+/// for up to a second.
 fn probe_generations(state: &Path, run: &str) -> ProbeGenerations {
-    ProbeGenerations::create(state, engine_lease(state).unwrap(), run).unwrap()
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let lease = loop {
+        match engine_lease(state) {
+            Ok(lease) => break lease,
+            Err(LlamaError::PreviousEngineAlive) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("could not take the engine lease: {error}"),
+        }
+    };
+    ProbeGenerations::create(state, lease, run).unwrap()
 }
 
 /// A new private generation directory in `probe`.
