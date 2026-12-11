@@ -48,6 +48,9 @@ mod image_execution;
 #[path = "executor_retry/mod.rs"]
 mod retry_execution;
 
+#[path = "executor_perf/mod.rs"]
+mod perf_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,

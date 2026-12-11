@@ -1,0 +1,428 @@
+//! Spans of the executor's work for the opt-in performance trace
+//! (performance design 4.10 and 4.11). This module is unstable and exists
+//! for the daemon's trace and the performance harness only.
+//!
+//! The runtime installs one process-wide [`SpanSink`] when the daemon starts
+//! with `QUIP_PERF_TRACE`. Without a sink every hook costs a [`OnceLock`]
+//! load and a branch, and nothing allocates.
+//!
+//! [`run`] makes a future one run's work: a root span covers it, and every
+//! span started within it carries the run's number, its own number in start
+//! order and the number of the innermost span that was open when it began.
+//! Work moved to another task keeps its run through a [`Handoff`]. A span is
+//! recorded when it ends; one that ends without finishing (cancelled, failed,
+//! or dropped with its future) is marked incomplete. Spans carry kinds,
+//! times, counts and sizes, never content, names or IDs.
+
+use std::{
+    future::Future,
+    pin::pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// Receives each span as it ends.
+pub trait SpanSink: Send + Sync {
+    /// Called once per span, from the task that ended it. It must return at
+    /// once: no I/O, waiting or blocking lock.
+    fn record(&self, span: &Span);
+}
+
+static SINK: OnceLock<Arc<dyn SpanSink>> = OnceLock::new();
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
+tokio::task_local! {
+    static CONTEXT: Context;
+}
+
+/// Installs the process's sink. Only the first call installs one; it
+/// returns whether this call did.
+pub fn install(sink: Arc<dyn SpanSink>) -> bool {
+    SINK.set(sink).is_ok()
+}
+
+/// Whether a sink is installed, so spans are recorded.
+pub fn installed() -> bool {
+    SINK.get().is_some()
+}
+
+#[inline]
+fn sink() -> Option<&'static dyn SpanSink> {
+    SINK.get().map(Arc::as_ref)
+}
+
+/// What a span measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    /// One execution of a run, from its start to its outcome. Every other
+    /// span of the run is inside it.
+    Run,
+    /// Reading the branch and projecting its context. `items` counts the
+    /// projected messages.
+    LoadContext,
+    /// Charging the context's fixed prompt and images.
+    ContextCosts,
+    /// Building the model request from the projection.
+    PrepareRequest,
+    /// The tokenizer's count of a request.
+    CountTokens,
+    /// Waiting for the model: the engine route, the inference gate, the
+    /// admission permit and the dispatch check.
+    Admission,
+    /// A model request, from its start to the end of its stream. It records
+    /// when the stream opened and when its first event arrived; `items`
+    /// counts events and `bytes` their text, reasoning and argument bytes.
+    Generate,
+    /// Inside a [`Generate`](Kind::Generate) span: the executor's own time in
+    /// the stream, polling it (reading, decoding and assembling) and
+    /// publishing previews. It begins with its request and lasts that total,
+    /// so it is a sum, not an interval. `items` counts the polls.
+    StreamCpu,
+    /// A model retry's backoff.
+    RetryWait,
+    /// An in-turn compaction, its summary request included.
+    Compaction,
+    /// One journal write of the run: an appended node, a tool's preparation,
+    /// start or settlement, a run state, a retry record, or an input boundary.
+    Commit,
+    /// A tool's preparation and start, up to its dispatch.
+    ToolDispatch,
+    /// A tool's execution.
+    ToolExecute,
+    /// Recording a tool's outcome.
+    ToolSettle,
+    /// A branch summary, outside any run: the runtime's root span.
+    BranchSummary,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 15] = [
+        Kind::Run,
+        Kind::LoadContext,
+        Kind::ContextCosts,
+        Kind::PrepareRequest,
+        Kind::CountTokens,
+        Kind::Admission,
+        Kind::Generate,
+        Kind::StreamCpu,
+        Kind::RetryWait,
+        Kind::Compaction,
+        Kind::Commit,
+        Kind::ToolDispatch,
+        Kind::ToolExecute,
+        Kind::ToolSettle,
+        Kind::BranchSummary,
+    ];
+
+    /// The kind's name in a trace.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Run => "run",
+            Kind::LoadContext => "load_context",
+            Kind::ContextCosts => "context_costs",
+            Kind::PrepareRequest => "prepare_request",
+            Kind::CountTokens => "count_tokens",
+            Kind::Admission => "admission",
+            Kind::Generate => "generate",
+            Kind::StreamCpu => "stream_cpu",
+            Kind::RetryWait => "retry_wait",
+            Kind::Compaction => "compaction",
+            Kind::Commit => "commit",
+            Kind::ToolDispatch => "tool_dispatch",
+            Kind::ToolExecute => "tool_execute",
+            Kind::ToolSettle => "tool_settle",
+            Kind::BranchSummary => "branch_summary",
+        }
+    }
+
+    /// The kind named `name`.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+}
+
+/// One measured piece of work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub kind: Kind,
+    /// The run's number in this process, counting from 1; 0 outside a run.
+    pub run: u64,
+    /// The span's number in its run, in start order: the root is 1. 0
+    /// outside a run.
+    pub seq: u64,
+    /// The innermost span of the run that was open when this one began.
+    pub parent: Option<u64>,
+    pub start: Instant,
+    pub end: Instant,
+    /// The span ended before its work did: it was cancelled, it failed, or
+    /// its future was dropped.
+    pub incomplete: bool,
+    /// A count, per [`Kind`].
+    pub items: u64,
+    /// A size in bytes, per [`Kind`].
+    pub bytes: u64,
+    /// A model request's stream opened (its response headers arrived).
+    pub opened: Option<Instant>,
+    /// A model request's first event arrived.
+    pub first_event: Option<Instant>,
+}
+
+impl Span {
+    pub fn duration(&self) -> Duration {
+        self.end.saturating_duration_since(self.start)
+    }
+}
+
+/// The run a task works for.
+struct Context {
+    run: u64,
+    next: Arc<AtomicU64>,
+    /// The innermost open span of this task; 0 for none.
+    open: AtomicU64,
+}
+
+/// Starts a span of `kind` in the current run. It ends when the timer is
+/// finished, or, incomplete, when it is dropped.
+pub fn span(kind: Kind) -> Timer {
+    Timer(sink().map(|sink| Open::new(sink, kind)))
+}
+
+/// Runs `work` as a span of `kind`.
+pub fn time<T>(kind: Kind, work: impl FnOnce() -> T) -> T {
+    let timer = span(kind);
+    let output = work();
+    timer.finish();
+    output
+}
+
+/// Awaits `future` as a span of `kind`. Dropped before it returns, the span
+/// is incomplete.
+pub async fn timed<T>(kind: Kind, future: impl Future<Output = T>) -> T {
+    let timer = span(kind);
+    let output = future.await;
+    timer.finish();
+    output
+}
+
+/// Awaits `future` as a new run, under a root span of `kind`: `Run` for an
+/// execution, `BranchSummary` or `Compaction` for the runtime's summaries.
+pub async fn run<T>(kind: Kind, future: impl Future<Output = T>) -> T {
+    if sink().is_none() {
+        return future.await;
+    }
+    let context = Context {
+        run: RUNS.fetch_add(1, Ordering::Relaxed) + 1,
+        next: Arc::new(AtomicU64::new(0)),
+        open: AtomicU64::new(0),
+    };
+    CONTEXT.scope(context, timed(kind, future)).await
+}
+
+/// The current task's run and open span, carried to work on another task so
+/// that its spans stay in the run, inside the span that was open here.
+#[derive(Clone, Debug, Default)]
+pub struct Handoff(Option<(u64, Arc<AtomicU64>, u64)>);
+
+impl Handoff {
+    /// The current task's run, if spans are recorded and it has one.
+    pub fn current() -> Self {
+        if sink().is_none() {
+            return Self(None);
+        }
+        Self(
+            CONTEXT
+                .try_with(|context| {
+                    (
+                        context.run,
+                        context.next.clone(),
+                        context.open.load(Ordering::Relaxed),
+                    )
+                })
+                .ok(),
+        )
+    }
+
+    /// Awaits `future` in the carried run.
+    pub async fn scope<T>(self, future: impl Future<Output = T>) -> T {
+        match self.0 {
+            None => future.await,
+            Some((run, next, open)) => {
+                let context = Context {
+                    run,
+                    next,
+                    open: AtomicU64::new(open),
+                };
+                CONTEXT.scope(context, future).await
+            }
+        }
+    }
+}
+
+/// An open span; see [`span`].
+#[must_use = "a span ends, incomplete, when its timer is dropped"]
+pub struct Timer(Option<Open>);
+
+struct Open {
+    sink: &'static dyn SpanSink,
+    span: Span,
+    /// The time and polls of a stream, for a `stream_cpu` child.
+    busy: Option<(Duration, u64)>,
+}
+
+impl Open {
+    fn new(sink: &'static dyn SpanSink, kind: Kind) -> Self {
+        let (run, seq, parent) = CONTEXT
+            .try_with(|context| {
+                let seq = context.next.fetch_add(1, Ordering::Relaxed) + 1;
+                let parent = context.open.swap(seq, Ordering::Relaxed);
+                (context.run, seq, (parent != 0).then_some(parent))
+            })
+            .unwrap_or((0, 0, None));
+        let start = Instant::now();
+        Self {
+            sink,
+            span: Span {
+                kind,
+                run,
+                seq,
+                parent,
+                start,
+                end: start,
+                incomplete: false,
+                items: 0,
+                bytes: 0,
+                opened: None,
+                first_event: None,
+            },
+            busy: None,
+        }
+    }
+
+    fn end(mut self, incomplete: bool) {
+        self.span.end = Instant::now();
+        self.span.incomplete = incomplete;
+        let seq = self.span.seq;
+        let mut busy_seq = 0;
+        if seq != 0 {
+            let _ = CONTEXT.try_with(|context| {
+                // Spans of a task end in reverse order of their starts.
+                let _ = context.open.compare_exchange(
+                    seq,
+                    self.span.parent.unwrap_or(0),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                if self.busy.is_some() {
+                    busy_seq = context.next.fetch_add(1, Ordering::Relaxed) + 1;
+                }
+            });
+        }
+        if let Some((busy, polls)) = self.busy {
+            let start = self.span.start;
+            self.sink.record(&Span {
+                kind: Kind::StreamCpu,
+                run: self.span.run,
+                seq: busy_seq,
+                parent: (seq != 0).then_some(seq),
+                start,
+                end: start + busy.min(self.span.duration()),
+                incomplete,
+                items: polls,
+                bytes: 0,
+                opened: None,
+                first_event: None,
+            });
+        }
+        self.sink.record(&self.span);
+    }
+}
+
+impl Timer {
+    /// Whether the span is recorded.
+    pub fn is_recorded(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Sets the span's count.
+    pub fn items(&mut self, items: usize) {
+        if let Some(open) = &mut self.0 {
+            open.span.items = items as u64;
+        }
+    }
+
+    /// Sets the span's size.
+    pub fn bytes(&mut self, bytes: usize) {
+        if let Some(open) = &mut self.0 {
+            open.span.bytes = bytes as u64;
+        }
+    }
+
+    /// A model request's stream opened now.
+    pub fn opened(&mut self) {
+        if let Some(open) = &mut self.0 {
+            open.span.opened = Some(Instant::now());
+        }
+    }
+
+    /// A model request's event of `bytes` arrived now.
+    pub fn event(&mut self, bytes: usize) {
+        if let Some(open) = &mut self.0 {
+            open.span.first_event.get_or_insert_with(Instant::now);
+            open.span.items += 1;
+            open.span.bytes = open.span.bytes.saturating_add(bytes as u64);
+        }
+    }
+
+    /// Awaits `future`, adding the time spent in its polls to the span's
+    /// `stream_cpu` child.
+    pub async fn poll<F: Future>(&mut self, future: F) -> F::Output {
+        let mut future = pin!(future);
+        let Some(open) = &mut self.0 else {
+            return future.await;
+        };
+        std::future::poll_fn(|context| {
+            let started = Instant::now();
+            let poll = future.as_mut().poll(context);
+            let (busy, polls) = open.busy.get_or_insert((Duration::ZERO, 0));
+            *busy += started.elapsed();
+            *polls += 1;
+            poll
+        })
+        .await
+    }
+
+    /// Runs `work`, adding its time to the span's `stream_cpu` child.
+    pub fn work<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let Some(open) = &mut self.0 else {
+            return work();
+        };
+        let started = Instant::now();
+        let output = work();
+        let (busy, _) = open.busy.get_or_insert((Duration::ZERO, 0));
+        *busy += started.elapsed();
+        output
+    }
+
+    /// Ends the span: its work finished.
+    pub fn finish(self) {
+        self.end(true);
+    }
+
+    /// Ends the span, complete or not.
+    pub fn end(mut self, complete: bool) {
+        if let Some(open) = self.0.take() {
+            open.end(!complete);
+        }
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if let Some(open) = self.0.take() {
+            open.end(true);
+        }
+    }
+}

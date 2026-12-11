@@ -1,4 +1,5 @@
 use super::*;
+use quip_models::ModelEvent;
 
 impl Executor {
     pub(super) async fn generate(
@@ -9,12 +10,13 @@ impl Executor {
         revoked: Option<&Cancellation>,
         progress: &mut Progress,
     ) -> Generation {
+        let mut span = perf::span(perf::Kind::Generate);
         progress.generation();
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return interrupted_cancel(PartialResponse::default()),
             _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(PartialResponse::default()),
-            result = provider.stream(request) => result,
+            result = span.poll(provider.stream(request)) => result,
         };
         let mut stream = match result {
             Ok(stream) => stream,
@@ -25,16 +27,20 @@ impl Executor {
                 };
             }
         };
+        span.opened();
         loop {
             let event = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return interrupted_cancel(stream.partial().clone()),
                 _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(stream.partial().clone()),
-                _ = progress.wait_for_flush() => { progress.flush(); continue; }
-                event = stream.next_event() => event,
+                _ = progress.wait_for_flush() => { span.work(|| progress.flush()); continue; }
+                event = span.poll(stream.next_event()) => event,
             };
             match event {
-                Ok(Some(event)) => progress.event(&event),
+                Ok(Some(event)) => {
+                    span.event(event_bytes(&event));
+                    span.work(|| progress.event(&event));
+                }
                 Ok(None) => break,
                 Err(error) => {
                     return Generation::Interrupted {
@@ -45,9 +51,12 @@ impl Executor {
             }
         }
         let partial = stream.partial().clone();
-        progress.flush();
+        span.work(|| progress.flush());
         match stream.into_result() {
-            Ok(response) => Generation::Complete(response),
+            Ok(response) => {
+                span.finish();
+                Generation::Complete(response)
+            }
             Err(error) => Generation::Interrupted { partial, error },
         }
     }
@@ -61,6 +70,7 @@ impl Executor {
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
+        let span = perf::span(perf::Kind::Compaction);
         // The notes follow the summary in every later request, so the plan
         // makes room for them as it does for the system prompt.
         let notes = self
@@ -87,6 +97,7 @@ impl Executor {
             error => ExecutorError::Invariant(error.to_string()),
         })?;
         let Some(plan) = plan else {
+            span.finish();
             return Ok(Compacted::Skipped);
         };
         let plan = plan.with_blob_store(&self.blobs);
@@ -130,6 +141,7 @@ impl Executor {
         }
         self.append(lease, &loaded.branch, prepared.into_payload())
             .await?;
+        span.finish();
         Ok(Compacted::Committed)
     }
 
@@ -208,6 +220,15 @@ pub(super) enum Compacted {
     Skipped,
     /// A summary request failed transiently. Nothing was appended.
     Transient(ModelFailure),
+}
+
+/// The text, reasoning or argument bytes of a model event.
+fn event_bytes(event: &ModelEvent) -> usize {
+    match event {
+        ModelEvent::Text(text) | ModelEvent::Thinking(text) => text.len(),
+        ModelEvent::ToolCallFragment { arguments, .. } => arguments.len(),
+        ModelEvent::Usage(_) | ModelEvent::Finish(_) => 0,
+    }
 }
 
 pub(super) fn is_capacity(error: &ModelError) -> bool {

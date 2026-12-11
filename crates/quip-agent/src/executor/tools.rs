@@ -21,6 +21,7 @@ impl Executor {
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
+        let dispatch_span = perf::span(perf::Kind::ToolDispatch);
         let active_skills = if name == "load_skill" {
             self.active_skills(branch.id).await?
         } else {
@@ -96,6 +97,7 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        dispatch_span.finish();
         progress.tool(&tool.call_id, &name, &arguments);
         let mut context = self.tool_context.clone();
         context.artifacts = Arc::new(StoredArtifacts(self.blobs.clone()));
@@ -109,11 +111,13 @@ impl Executor {
         let worker_cancellation = cancellation.child_token();
         let guard = ToolDropGuard(worker_cancellation.clone());
         let handle = tokio::runtime::Handle::current();
+        let handoff = perf::Handoff::current();
         // The worker owns the journal through effect cleanup AND settlement.
         // Dropping its caller cancels the token; the worker still records its
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
-            handle.block_on(async move {
+            handle.block_on(handoff.scope(async move {
+                let execute_span = perf::span(perf::Kind::ToolExecute);
                 let result = if let Some(tools) = answer
                     && !answer_permits(tools, &name, &arguments)
                 {
@@ -153,11 +157,11 @@ impl Executor {
                         .execute(&name, arguments, &context, worker_cancellation)
                         .await
                 };
-                let outcome = owner
-                    .finish_tool(lease, &mut worker_branch, tool, result)
-                    .await;
+                execute_span.finish();
+                let settle = owner.finish_tool(lease, &mut worker_branch, tool, result);
+                let outcome = perf::timed(perf::Kind::ToolSettle, settle).await;
                 (worker_branch, outcome)
-            })
+            }))
         });
         let (updated, outcome) = worker
             .await

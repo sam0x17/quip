@@ -5,17 +5,21 @@ impl Executor {
         &self,
         branch_id: BranchId,
     ) -> Result<LoadedContext, ExecutorError> {
-        load_context(self.journal.as_ref(), branch_id, &self.request_options).await
+        let mut span = perf::span(perf::Kind::LoadContext);
+        let loaded = load_context(self.journal.as_ref(), branch_id, &self.request_options).await?;
+        span.items(loaded.projection.messages.len());
+        span.finish();
+        Ok(loaded)
     }
 
     pub(super) async fn command(
         &self,
         command: Command,
     ) -> Result<CommandExecution, ExecutorError> {
-        Ok(self
+        let execution = self
             .journal
-            .execute_with_disposition(CommandRequest::new(command))
-            .await?)
+            .execute_with_disposition(CommandRequest::new(command));
+        Ok(perf::timed(perf::Kind::Commit, execution).await?)
     }
     pub(super) async fn append(
         &self,
