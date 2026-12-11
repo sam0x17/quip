@@ -28,9 +28,15 @@ const DIRECTORY_FULL: &str =
 const LOAD_FULL: &str =
     "theme files exceed 4 MiB in total; this file and the theme files after it are skipped";
 
-/// Pi's source labels for a theme file, which head the winning file of a collision.
-const LABEL_SETTINGS: &str = "user";
+// Pi's source labels (`getDisplaySourceInfo`), which head a theme's paths under
+// `[Theme conflicts]`.
+/// A `theme_paths` file, or a `--theme` file under a theme directory.
+const LABEL_USER: &str = "user";
+/// A file that a theme directory's scan found.
 const LABEL_DIRECTORY: &str = "auto (user)";
+/// A `--theme` file under the working directory's `.quip/themes` or `.pi/themes`.
+const LABEL_PROJECT: &str = "project";
+/// Any other `--theme` file.
 const LABEL_TEMPORARY: &str = "path (temp)";
 
 /// Where the registry looks for theme files.
@@ -42,7 +48,8 @@ pub(crate) struct Sources<'a> {
     pub pi_agent_dir: Option<&'a Path>,
     /// The directory a leading `~` names.
     pub home: Option<&'a Path>,
-    /// Where relative `--theme` paths start.
+    /// Where relative `--theme` paths start. A `--theme` file in its `.quip/themes` or
+    /// `.pi/themes` is labelled `project`, as Pi labels its project directory's.
     pub cwd: &'a Path,
     /// `theme_paths` from settings, as written.
     pub settings: &'a [PathBuf],
@@ -264,7 +271,9 @@ enum Report {
 /// A path to load, in precedence order.
 struct Candidate {
     path: PathBuf,
-    label: &'static str,
+    /// Pi's label for the files loaded from it, or `None` for a `--theme` path, whose files
+    /// each take the label Pi finds for them ([`Labels::flag_label`]).
+    label: Option<&'static str>,
     /// A path Pi checks before loading: missing, a directory, a `.json` file or neither. The
     /// files of a directory entry in `theme_paths` and of the theme directories are known
     /// `.json` files.
@@ -383,41 +392,57 @@ pub(crate) fn build(sources: &Sources) -> Registry {
         .collect();
 
     // Pi's resolved resources: `theme_paths` entries (rank 2), then the theme directories
-    // (rank 3), each file once.
-    let mut candidates = Vec::new();
-    if !sources.no_themes {
-        for entry in sources.settings {
-            let path = resolve(entry, sources.config, sources.home);
-            let Ok(metadata) = fs::metadata(&path) else {
-                // Pi skips settings entries that do not exist.
-                continue;
-            };
-            if metadata.is_dir() {
-                for path in loader.directory(&path, true, Report::Nothing) {
-                    candidates.push(candidate(path, LABEL_SETTINGS, false));
-                }
-            } else if metadata.is_file() {
-                candidates.push(candidate(path, LABEL_SETTINGS, true));
+    // (rank 3), each file once. Pi resolves them under `--no-themes` too, where they load
+    // nothing but still label `--theme` files.
+    let mut resolved = Vec::new();
+    for entry in sources.settings {
+        let path = resolve(entry, sources.config, sources.home);
+        let Ok(metadata) = fs::metadata(&path) else {
+            // Pi skips settings entries that do not exist.
+            continue;
+        };
+        if metadata.is_dir() {
+            for path in loader.directory(&path, true, Report::Nothing) {
+                resolved.push(candidate(path, Some(LABEL_USER), false));
             }
+        } else if metadata.is_file() {
+            resolved.push(candidate(path, Some(LABEL_USER), true));
         }
-        for dir in &theme_dirs {
-            for path in loader.directory(dir, true, Report::Cap) {
-                candidates.push(candidate(path, LABEL_DIRECTORY, false));
-            }
+    }
+    let report = if sources.no_themes {
+        Report::Nothing
+    } else {
+        Report::Cap
+    };
+    for dir in &theme_dirs {
+        for path in loader.directory(dir, true, report) {
+            resolved.push(candidate(path, Some(LABEL_DIRECTORY), false));
         }
     }
     let mut seen = HashSet::new();
-    candidates.retain(|candidate| seen.insert(identity(&candidate.path)));
+    resolved.retain(|candidate| seen.insert(identity(&candidate.path)));
+    let labels = Labels {
+        resolved: resolved
+            .iter()
+            .filter_map(|candidate| Some((candidate.path.clone(), candidate.label?)))
+            .collect(),
+        user: theme_dirs.clone(),
+        project: [".quip", ".pi"]
+            .iter()
+            .map(|dir| sources.cwd.join(dir).join("themes"))
+            .collect(),
+    };
+    let mut candidates = if sources.no_themes {
+        seen.clear();
+        Vec::new()
+    } else {
+        resolved
+    };
     // `--theme` paths load last, except one already loaded.
     for entry in sources.cli {
         let path = resolve(entry, sources.cwd, sources.home);
         if seen.insert(identity(&path)) {
-            let label = if theme_dirs.iter().any(|dir| path.starts_with(dir)) {
-                LABEL_SETTINGS
-            } else {
-                LABEL_TEMPORARY
-            };
-            candidates.push(candidate(path, label, true));
+            candidates.push(candidate(path, None, true));
         }
     }
 
@@ -443,7 +468,9 @@ pub(crate) fn build(sources: &Sources) -> Registry {
         checked,
     } in candidates
     {
+        let label_of = |file: &Path| label.unwrap_or_else(|| labels.flag_label(file));
         if !checked {
+            let label = label_of(&path);
             load(&mut loader, path, label);
             continue;
         }
@@ -454,6 +481,7 @@ pub(crate) fn build(sources: &Sources) -> Registry {
             }),
             Ok(metadata) if metadata.is_dir() => {
                 for file in loader.directory(&path, false, Report::All) {
+                    let label = label_of(&file);
                     load(&mut loader, file, label);
                 }
             }
@@ -461,6 +489,7 @@ pub(crate) fn build(sources: &Sources) -> Registry {
                 if metadata.is_file()
                     && path.as_os_str().as_encoded_bytes().ends_with(b".json") =>
             {
+                let label = label_of(&path);
                 load(&mut loader, path, label);
             }
             Ok(_) => loader.warnings.push(Warning {
@@ -542,7 +571,37 @@ impl Loader {
     }
 }
 
-fn candidate(path: PathBuf, label: &'static str, checked: bool) -> Candidate {
+/// What Pi labels a `--theme` file by.
+struct Labels {
+    /// Pi's `metadataByPath`: each resolved `theme_paths` and theme directory file with its
+    /// label, the first file at a path first.
+    resolved: Vec<(PathBuf, &'static str)>,
+    /// The theme directories, whose files are `user`.
+    user: Vec<PathBuf>,
+    /// The working directory's `themes` directories, whose files are `project`.
+    project: Vec<PathBuf>,
+}
+
+impl Labels {
+    /// Pi's label for a `--theme` file (`findSourceInfoForPath`, then
+    /// `getDefaultSourceInfoForPath`): the label of the resolved file at the same path, as
+    /// written; else `user` anywhere under a theme directory, `project` under the working
+    /// directory's, and `path (temp)` elsewhere.
+    fn flag_label(&self, path: &Path) -> &'static str {
+        if let Some((_, label)) = self.resolved.iter().find(|(known, _)| known == path) {
+            return label;
+        }
+        if self.user.iter().any(|dir| path.starts_with(dir)) {
+            LABEL_USER
+        } else if self.project.iter().any(|dir| path.starts_with(dir)) {
+            LABEL_PROJECT
+        } else {
+            LABEL_TEMPORARY
+        }
+    }
+}
+
+fn candidate(path: PathBuf, label: Option<&'static str>, checked: bool) -> Candidate {
     Candidate {
         path,
         label,
@@ -881,29 +940,65 @@ mod tests {
     }
 
     #[test]
-    fn theme_flags_inside_a_theme_directory_are_labelled_user() {
+    fn a_theme_flag_file_takes_the_label_pi_finds_for_its_path() {
         let mut fixture = Fixture::new();
-        fixture.write("cwd/x/a.json", &theme("same"));
-        fixture.write("cwd/x/b.json", &theme("same"));
-        fixture.cli = vec!["x".into(), fixture.path("pi/themes")];
-        fixture.write("pi/themes/z.json", &theme("solo-pi"));
+        let elsewhere = fixture.write("cwd/x/a.json", &theme("elsewhere"));
+        let found = fixture.write("pi/themes/z.json", &theme("found"));
+        let dot = fixture.write("pi/themes/.dot.json", &theme("dot"));
+        let nested = fixture.write("config/themes/sub/n.json", &theme("nested"));
+        let listed = fixture.write("home/set/s.json", &theme("listed"));
+        let project = fixture.write("cwd/.pi/themes/p.json", &theme("project"));
+        let quip_project = fixture.write("cwd/.quip/themes/q.json", &theme("quip-project"));
+        fixture.settings = vec!["~/set".into()];
+        fixture.cli = vec![
+            "x".into(),
+            fixture.path("pi/themes"),
+            nested.clone(),
+            "~/set/s.json".into(),
+            ".pi/themes/p.json".into(),
+            ".quip/themes".into(),
+        ];
+        // `--no-themes` loads only the flags, but Pi still resolves the other sources to label
+        // them: a file the theme directory's scan finds, or a `theme_paths` entry names.
         fixture.no_themes = true;
         let registry = fixture.build();
-        let winner = registry.collisions()[0].winner.clone();
-        assert_eq!(label(&registry, &winner), Some("path (temp)"));
+        for (path, expected) in [
+            (&elsewhere, "path (temp)"),
+            (&found, "auto (user)"),
+            // The scan skips dot files and subdirectories, which take the label of where they
+            // are.
+            (&dot, "user"),
+            (&nested, "user"),
+            (&listed, "user"),
+            (&project, "project"),
+            (&quip_project, "project"),
+        ] {
+            assert_eq!(label(&registry, path), Some(expected), "{}", path.display());
+        }
+        assert_eq!(registry.themes().len(), 7);
+        assert!(!registry.has_diagnostics(), "{:?}", registry.diagnostics());
+        // A file both listed and in a theme directory is `user`, as Pi resolves `theme_paths`
+        // first.
+        fixture.settings = vec![fixture.path("pi/themes/z.json")];
+        fixture.cli = vec![found.clone()];
+        assert_eq!(label(&fixture.build(), &found), Some("user"));
+    }
+
+    #[test]
+    fn a_theme_directory_named_by_a_flag_loads_its_files_again_under_their_own_label() {
+        let mut fixture = Fixture::new();
+        let file = fixture.write("pi/themes/z.json", &theme("twice"));
+        fixture.cli = vec![fixture.path("pi/themes")];
+        let registry = fixture.build();
         assert_eq!(
-            source(&registry, "solo-pi"),
-            Some(fixture.path("pi/themes/z.json"))
+            registry.collisions(),
+            [Collision {
+                name: "twice".into(),
+                winner: file.clone(),
+                losers: vec![file.clone()],
+            }]
         );
-        assert_eq!(
-            registry
-                .themes()
-                .iter()
-                .find(|entry| entry.name == "solo-pi")
-                .unwrap()
-                .label,
-            "user"
-        );
+        assert_eq!(label(&registry, &file), Some("auto (user)"));
     }
 
     #[test]
