@@ -246,7 +246,7 @@ impl Connection {
             outgoing,
         });
         let (sink, stream) = websocket.split();
-        tokio::spawn(write_loop(sink, outgoing_receiver));
+        tokio::spawn(write_loop(sink, outgoing_receiver, Arc::downgrade(&shared)));
         let reader = tokio::spawn(read_loop(stream, Arc::clone(&shared)));
         let mut connection = Self {
             shared,
@@ -516,9 +516,18 @@ type Sink = futures_util::stream::SplitSink<
 type Stream =
     futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>>;
 
-async fn write_loop(mut sink: Sink, mut outgoing: mpsc::UnboundedReceiver<Outgoing>) {
+/// Sends the frames in order. A failed send closes the connection, so that
+/// every later call fails at once with the reason.
+async fn write_loop(
+    mut sink: Sink,
+    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    shared: Weak<Shared>,
+) {
     while let Some(Outgoing::Frame(frame)) = outgoing.recv().await {
-        if sink.send(Message::text(frame)).await.is_err() {
+        if let Err(error) = sink.send(Message::text(frame)).await {
+            if let Some(shared) = shared.upgrade() {
+                shared.close(close_reason(&error));
+            }
             return;
         }
     }
@@ -531,16 +540,22 @@ async fn read_loop(mut stream: Stream, shared: Arc<Shared>) {
             Some(Ok(Message::Text(text))) => shared.dispatch(text.as_str()),
             Some(Ok(Message::Close(_))) | None => break CloseReason::Closed,
             Some(Ok(_)) => {}
-            Some(Err(tungstenite::Error::Capacity(_))) => break CloseReason::FrameTooLarge,
-            Some(Err(tungstenite::Error::Io(error))) => break CloseReason::Io(error.kind()),
-            Some(Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed)) => {
-                break CloseReason::Closed;
-            }
-            Some(Err(_)) => break CloseReason::Protocol,
+            Some(Err(error)) => break close_reason(&error),
         }
     };
     shared.close(reason);
     let _ = shared.outgoing.send(Outgoing::Close);
+}
+
+fn close_reason(error: &tungstenite::Error) -> CloseReason {
+    match error {
+        tungstenite::Error::Capacity(_) => CloseReason::FrameTooLarge,
+        tungstenite::Error::Io(error) => CloseReason::Io(error.kind()),
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
+            CloseReason::Closed
+        }
+        _ => CloseReason::Protocol,
+    }
 }
 
 impl Shared {
@@ -845,6 +860,39 @@ impl Shared {
 mod tests {
     use super::*;
     use crate::UPGRADE_PATH;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn a_failed_write_closes_the_connection() {
+        let (client, peer) = tokio::net::UnixStream::pair().unwrap();
+        let websocket =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let (sink, _stream) = websocket.split();
+        let (events, mut connection_events) = mpsc::unbounded_channel();
+        let (outgoing, receiver) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                next_id: 1,
+                pending: HashMap::new(),
+                threads: HashMap::new(),
+                starts_pending: 0,
+                early: Vec::new(),
+                events,
+                closed: None,
+            }),
+            outgoing,
+        });
+        drop(peer);
+        let writer = tokio::spawn(write_loop(sink, receiver, Arc::downgrade(&shared)));
+        shared.outgoing.send(Outgoing::Frame("{}".into())).unwrap();
+        writer.await.unwrap();
+        let reason = shared.lock().closed;
+        assert!(matches!(reason, Some(CloseReason::Io(_))), "{reason:?}");
+        assert_eq!(
+            connection_events.try_recv().ok(),
+            Some(ConnectionEvent::Closed(reason.unwrap()))
+        );
+    }
 
     #[test]
     fn the_upgrade_uri_has_only_the_root_path() {
