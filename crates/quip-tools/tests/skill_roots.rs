@@ -392,6 +392,45 @@ fn pi_native_roots_follow_pis_collection_rules() {
     );
 }
 
+// Pi 1.8.0's `collectSkillEntries` and `loadSkills` give the same names, in
+// the same order, for the Pi root under Node.
+#[test]
+fn a_skill_without_a_name_is_named_after_the_directory_it_was_found_in() {
+    let roots = Roots::new();
+    let elsewhere = roots.base.join("elsewhere");
+    let described = "---\ndescription: Described here\n---\nbody\n";
+    let pi_root = roots.pi.join("skills");
+    fs::create_dir_all(&pi_root).unwrap();
+    // A linked skill directory, a linked root file and a linked `SKILL.md`
+    // are named as the links name them, not as their targets do.
+    write(&elsewhere.join("realname/SKILL.md"), described);
+    symlink(elsewhere.join("realname"), pi_root.join("linkname")).unwrap();
+    write(&elsewhere.join("dir/x.md"), described);
+    symlink(elsewhere.join("dir/x.md"), pi_root.join("linked.md")).unwrap();
+    let target = elsewhere.join("file-target/SKILL.md");
+    write(&target, described);
+    fs::create_dir_all(pi_root.join("file-link")).unwrap();
+    symlink(&target, pi_root.join("file-link/SKILL.md")).unwrap();
+    // The other roots name such a skill the same way.
+    let claude = roots.home.join(".claude/skills");
+    fs::create_dir_all(&claude).unwrap();
+    write(&elsewhere.join("claude-real/SKILL.md"), described);
+    symlink(elsewhere.join("claude-real"), claude.join("alias")).unwrap();
+
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert_eq!(
+        names(&catalog),
+        ["file-link", "skills", "linkname", "alias"]
+    );
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+    let linked = &catalog.skills[2];
+    assert_eq!(linked.origin(), pi_root.join("linkname/SKILL.md"));
+    assert_eq!(linked.path, elsewhere.join("realname/SKILL.md"));
+    // `/skill:linkname` finds it, and reads the target's text.
+    let loaded = catalog.load("linkname", Invocation::User).unwrap();
+    assert_eq!(body(&loaded.markdown), "body");
+}
+
 // Pi 1.8.0's `collectSkillEntries` and `loadSkills` give the same three
 // skills for this tree under Node.
 #[test]

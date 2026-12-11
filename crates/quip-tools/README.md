@@ -308,7 +308,9 @@ Codex, Claude, Claude plugins, and last the project roots (`<cwd>/.quip/skills`,
 ancestor up to the Git root). `SkillSettings::user` and `project` turn those
 roots off. User and project roots use Pi's collection rules: Markdown files
 directly in a `skills` root, or below an `.agents/skills` root, are skills when
-they have a description; only hidden entries and `node_modules` are skipped;
+they have a description. A skill without a `name` takes the name of the
+directory discovery found it in, before symlinks are resolved, in every root;
+only hidden entries and `node_modules` are skipped;
 and `.gitignore`, `.ignore` and `.fdignore` apply as Pi applies them. Project
 roots stop at a quarter of each traversal limit. Duplicate names keep the
 earlier source;

@@ -63,19 +63,18 @@ pub(super) fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, SkillEr
     Ok(bytes)
 }
 
+/// Reads the skill file at `path`, whose name, when its frontmatter gives
+/// none, is `fallback_name`: the name of the directory discovery found it
+/// in, which `None` reports as not UTF-8.
 pub(super) fn inspect(
     path: &Path,
+    fallback_name: Option<&str>,
     limit: usize,
 ) -> Result<(metadata::Metadata, Fingerprint, String), SkillError> {
     let file = open(path)?;
     let before = Fingerprint::new(&file.metadata()?);
     let header = metadata::header(&mut BufReader::new(&file), limit)?;
-    let fallback = path
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .ok_or(SkillError::Invalid("skill directory name must be UTF-8"))?;
-    let metadata = metadata::parse(header.yaml(), fallback)?;
+    let metadata = metadata::parse(header.yaml(), fallback_name)?;
     if before != Fingerprint::new(&file.metadata()?) {
         return Err(SkillError::Changed);
     }

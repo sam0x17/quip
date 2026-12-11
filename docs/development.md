@@ -1209,8 +1209,10 @@ is one skill, and nothing below it is searched. Markdown files directly in
 the `skills` directories of Quip's config directory, the Pi agent directory,
 `.quip` and `.pi`, or anywhere below an `.agents/skills` directory, are
 skills when their frontmatter has a description, named by their `name` or
-else by their directory; other Markdown files are passed over without a
-warning. Hidden entries and `node_modules` are skipped. `.gitignore`,
+else by the directory they were found in; other Markdown files are passed
+over without a warning. In every root, the directory that names a skill is
+the one discovery found, so a skill reached through a symbolic link takes
+the link's name rather than its target's, as in Pi. Hidden entries and `node_modules` are skipped. `.gitignore`,
 `.ignore` and `.fdignore` files in the root and below it hide what they
 match, without regard to case, with each file's patterns prefixed by its
 directory's path as Pi prefixes them. An ignore file over 64 KiB, or one past

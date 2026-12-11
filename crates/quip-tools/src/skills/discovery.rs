@@ -704,8 +704,14 @@ impl Walker<'_> {
         if !self.files.insert(identity) {
             return Ok(());
         }
+        // As Pi names a skill without a `name` by the directory it found
+        // the file in, not the one a symbolic link leads to.
+        let fallback = origin
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
         let (metadata, fingerprint, header_digest) =
-            files::inspect(&path, self.limits.max_frontmatter_bytes)?;
+            files::inspect(&path, fallback, self.limits.max_frontmatter_bytes)?;
         super::check_cancelled(self.cancellation)?;
         if fs::canonicalize(origin)? != path
             || files::Fingerprint::new(&fs::metadata(&path)?) != fingerprint

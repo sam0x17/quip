@@ -108,7 +108,9 @@ fn line(
     Ok(count)
 }
 
-pub(super) fn parse(yaml: &[u8], fallback_name: &str) -> Result<Metadata, SkillError> {
+/// `fallback_name` names a skill whose frontmatter has no `name`; `None`
+/// stands for a directory name that is not UTF-8.
+pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata, SkillError> {
     let mut parser = Parser::new_from_str(utf8(yaml)?);
     let mut depth = 0usize;
     let mut documents = 0usize;
@@ -130,7 +132,12 @@ pub(super) fn parse(yaml: &[u8], fallback_name: &str) -> Result<Metadata, SkillE
                 if !root_seen || depth != 0 || documents != 1 {
                     return Err(SkillError::Invalid("skill frontmatter must be one mapping"));
                 }
-                let name = name.unwrap_or_else(|| fallback_name.to_owned());
+                let name = match name {
+                    Some(name) => name,
+                    None => fallback_name
+                        .ok_or(SkillError::Invalid("skill directory name must be UTF-8"))?
+                        .to_owned(),
+                };
                 let description: String =
                     description.ok_or(SkillError::Invalid("skill description is missing"))?;
                 if name.trim().is_empty() || name.chars().any(char::is_control) {
