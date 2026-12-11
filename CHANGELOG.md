@@ -209,8 +209,10 @@ journal format or the library APIs.
   theme across the terminal, and the chosen theme applies once it is saved.
 - While a custom theme is on screen, the terminal watches its file and
   repaints with each edit once the writes stop.
-- `/reload` also reads the theme files, the theme settings and the
-  keybinding file again, and lists their problems.
+- `/reload` also reads the theme files and the theme settings again and
+  lists theme problems under `[Theme conflicts]`. **Apply saved settings /
+  reload resources** in `/settings` applies the saved settings and then
+  reloads as `/reload` does.
 - `--theme PATH` loads more theme files for one terminal chat and can repeat,
   `--use-theme NAME` or `--use-theme LIGHT/DARK` applies a theme for the run
   without saving it, and `--no-themes` loads only the `--theme` paths. Print
