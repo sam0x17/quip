@@ -41,8 +41,8 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
-    /// The pending thinking change came from a level `/settings` saved for
-    /// the chat's model, which reports only a refusal.
+    /// The pending level or effort change came from a level `/settings`
+    /// saved for the chat's model, which reports only a refusal.
     quiet: bool,
     /// Why Ctrl+S in `/thinking` could not open `/settings`, which the
     /// receipt of the chat change it sent reports beside the chat's level.
@@ -481,7 +481,7 @@ impl App {
                 self.models.modal = None;
                 self.status = format!("Model: {}", safe_text(display_label(state)));
             }
-            Some(ChatModelChange::Thinking(_)) if quiet => {}
+            Some(ChatModelChange::Thinking(_) | ChatModelChange::Effort(_)) if quiet => {}
             Some(ChatModelChange::Thinking(_)) => {
                 self.models.modal = None;
                 let level = safe_text(&state.display.thinking);
@@ -493,7 +493,11 @@ impl App {
             }
             Some(ChatModelChange::Effort(_)) => {
                 self.models.modal = None;
-                self.status = format!("Effort: {}", safe_text(&state.display.thinking));
+                let effort = safe_text(&state.display.thinking);
+                self.status = match refused {
+                    Some(reason) => format!("Effort: {effort} · {reason}"),
+                    None => format!("Effort: {effort}"),
+                };
             }
             Some(ChatModelChange::Context(_)) => {
                 self.models.modal = None;

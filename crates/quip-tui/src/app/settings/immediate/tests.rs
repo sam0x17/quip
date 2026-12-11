@@ -791,8 +791,8 @@ async fn a_level_for_the_chats_model_applies_to_the_chat() {
 
 /// A Claude model is listed by its row label and provider and offers its
 /// efforts, saved under its full ID. An effort for the chat's model applies
-/// to the chat as `ChatModelChange::Effort`, and clearing it gives the chat
-/// the model's default effort.
+/// to the chat as `ChatModelChange::Effort` without a status, and clearing
+/// it gives the chat the model's default effort.
 #[tokio::test]
 async fn a_claude_models_page_offers_its_efforts_and_applies_them_as_effort() {
     let (mut app, host, _) = with_host(Saved::default(), false, Vec::new());
@@ -809,11 +809,13 @@ async fn a_claude_models_page_offers_its_efforts_and_applies_them_as_effort() {
         " Thinking level for claude-opus-5-5 [Claude]"
     );
     assert_eq!(options(&app), ["low", "medium", "high", "xhigh", "max"]);
+    app.status = "before".into();
     choose(&mut app, 4, &actions);
     assert_eq!(
         sent_change(&mut messages),
         ChatModelChange::Effort(Some("max".into()))
     );
+    assert_eq!(app.status, "before");
     state.preferences.effort = Some("max".into());
     state.display.thinking = "max".into();
     chat_model_update(
@@ -821,6 +823,8 @@ async fn a_claude_models_page_offers_its_efforts_and_applies_them_as_effort() {
         &state,
         Some(ChatModelChange::Effort(Some("max".into()))),
     );
+    assert_eq!(app.status, "before");
+    assert!(app.settings.is_some());
     finish_writes(&mut app, &actions).await;
     assert_eq!(
         host.writes(),
@@ -914,6 +918,58 @@ async fn a_refused_level_returns_the_chat_to_its_level() {
     chat_model_update(&mut app, &state, None);
     finish_writes(&mut app, &actions).await;
     assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(messages.try_recv().is_err());
+}
+
+/// A refused effort for the chat's Claude model returns the chat to the
+/// effort it had, quietly: the refusal stays in the status through the
+/// receipts of both the effort and its return.
+#[tokio::test]
+async fn a_refused_effort_returns_the_chat_to_its_effort() {
+    let refusals = vec![PreferenceRefusal::Changed];
+    let (mut app, _, release) = with_host(Saved::default(), true, refusals);
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::ModelThinking, &actions);
+    choose(&mut app, 0, &actions);
+    choose(&mut app, 4, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Effort(Some("max".into()))
+    );
+
+    // The refusal comes before the chat change's receipt, which the
+    // chat's return waits for.
+    release.send(true).unwrap();
+    for _ in 0..200 {
+        app.poll_settings(&actions);
+        if app.preference_writes.queue.running.is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(messages.try_recv().is_err());
+    assert!(app.preference_writes.saving());
+    state.preferences.effort = Some("max".into());
+    state.display.thinking = "max".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Effort(Some("max".into()))),
+    );
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(app.poll_settings(&actions));
+    assert_eq!(sent_change(&mut messages), ChatModelChange::Effort(None));
+    assert!(!app.preference_writes.saving());
+    state.preferences.effort = None;
+    state.display.thinking = "medium".into();
+    chat_model_update(&mut app, &state, Some(ChatModelChange::Effort(None)));
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(app.settings.is_some());
     assert!(messages.try_recv().is_err());
 }
 

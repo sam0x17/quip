@@ -224,4 +224,42 @@ async fn ctrl_s_on_an_effort_opens_the_models_own_level_in_settings() {
     let selected: Vec<_> = text.iter().filter(|row| row.contains('▸')).collect();
     assert_eq!(selected.len(), 1, "{text:#?}");
     assert!(selected[0].starts_with(" ▸ high"), "{text:#?}");
+    // The receipt reports the effort, as after Enter, and leaves the panel
+    // open.
+    state.preferences.effort = Some("high".into());
+    state.display.thinking = "high".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Effort: high");
+    assert!(app.settings.is_some());
+
+    // Without a settings source, Ctrl+S still sets the chat's effort and
+    // says why `/settings` did not open, then adds the effort once the
+    // receipt is in.
+    let mut app = attached();
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    app.command("/thinking", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(ctrl_s(), &actions);
+    assert!(app.settings.is_none());
+    assert!(app.models.modal.is_some());
+    assert_eq!(app.status, "Global settings are unavailable.");
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Effort(Some("high".into())));
+    state.preferences.effort = Some("high".into());
+    state.display.thinking = "high".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert!(app.models.modal.is_none());
+    assert_eq!(
+        app.status,
+        "Effort: high · Global settings are unavailable."
+    );
+    // A later change reports only itself.
+    app.command("/thinking", &actions);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    let change = sent_change(&mut messages);
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Effort: high");
+    assert!(messages.try_recv().is_err());
 }
