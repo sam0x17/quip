@@ -521,7 +521,7 @@ fn check_settings(
 /// What a running daemon makes of settings that do not load whole: it reads
 /// the agent permissions from their own tables but widens nothing from such
 /// a file, keeps those it last read for a newer file, and holds turns while
-/// they, or `[tools]`, cannot be read.
+/// they cannot be read.
 fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &SettingsError) {
     if let SettingsError::UnsupportedVersion(version) = error
         && *version > quip_runtime::settings::SETTINGS_SCHEMA_VERSION
@@ -533,7 +533,6 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
         );
         return;
     }
-    let tools = store.load_tools().err();
     match store.load_agents() {
         AgentsRead::Held(keys) => report.record(
             "agent_settings",
@@ -542,8 +541,7 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
                 "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
             ),
         ),
-        // While `[tools]` holds the turns, no narrowing applies either.
-        AgentsRead::Ready { unread, .. } if tools.is_none() => report.record(
+        AgentsRead::Ready { unread, .. } => report.record(
             "agent_settings",
             Status::Notice,
             format!(
@@ -551,9 +549,16 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
                 unread.unwrap_or_else(|| error.to_string())
             ),
         ),
-        AgentsRead::Ready { .. } | AgentsRead::Missing => {}
+        AgentsRead::Missing => {}
     }
-    if let Some(keys) = tools {
+    check_tool_settings(report, store);
+}
+
+/// A `[tools]` table a running daemon cannot read, which holds turns as
+/// agent tables that cannot be read do. A file a newer Quip saved keeps the
+/// table last in force instead, which `check_agent_settings` reports.
+fn check_tool_settings(report: &mut Report, store: &SettingsStore) {
+    if let Err(keys) = store.load_tools() {
         report.record(
             "tool_settings",
             Status::Failed,
@@ -864,14 +869,22 @@ mod tests {
             detail,
             "Waiting for settings.toml (tools.default is invalid). Turns, goal attempts and child turns wait until it is fixed."
         );
-        // The agent permissions then neither narrow nor widen, so their
-        // notice about a file read in part does not apply.
-        assert!(settings_check(text, "agent_settings").is_none());
+        // The agent permissions' notice about a file read in part names the
+        // refused list by key too.
+        let (status, detail) = settings_check(text, "agent_settings").unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert!(detail.contains("tools.default"), "{detail}");
+        assert!(!detail.contains("sk-not-shown"), "{detail}");
         // A table that reads is not reported.
         let unknown = text.replace("revision = 1\n", "revision = 1\nfuture = 1\n");
         let unknown = unknown.replace("default = [\"sk-not-shown\"]", "exclude = [\"bash\"]");
         assert!(settings_check(&unknown, "tool_settings").is_none());
         assert!(settings_check(&unknown, "agent_settings").is_some());
+        // A newer Quip's table holds nothing: the daemon keeps the one last
+        // in force until it restarts.
+        let newer = "schema_version = 2\nrevision = 1\n\n[tools]\nallow = [\"read\"]\n";
+        assert!(settings_check(newer, "tool_settings").is_none());
+        assert!(settings_check(newer, "agent_settings").is_some());
     }
 
     #[test]
