@@ -7,6 +7,12 @@
 //! time. The daemon's descendants are reported as excluded. `rss.idle_after_activity`
 //! first runs three turns with a tool call, opens and closes the picker and
 //! the session tree, shows `/session` and waits 5 s.
+//!
+//! An idle screen draws nothing. The client marks no frames yet (no
+//! synchronized output until PF10, no trace until PF7), so the terminal's
+//! output during the window is the redraw measure: every draw writes at
+//! least the cursor's state (ratatui hides or places it after each frame).
+//! Any output in the window counts against the case's check.
 
 use super::{
     Bench, Case, Collected, Kind, PREDICATE_TIMEOUT, Recorder,
@@ -18,7 +24,7 @@ use crate::{
     report::{CpuShare, IdleFootprint, Measurement, Report},
     screen,
 };
-use quip_test_support::pty::{Predicate, Terminal, keys};
+use quip_test_support::pty::{Activity, Predicate, Terminal, keys};
 use quip_types::RunState;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -88,11 +94,7 @@ fn idle(
         "max_mib",
         vec![window.gated_mib.iter().copied().fold(0.0, f64::max)],
     );
-    // Frames during the window; the traced pass gates zero (PF7).
-    let frames = after.frame_ends.saturating_sub(before.frame_ends) as f64;
-    let chunks = after.chunks.saturating_sub(before.chunks) as f64;
-    collected.breakdown.insert("frames", vec![frames]);
-    collected.breakdown.insert("output_chunks", vec![chunks]);
+    let (chunks, bytes) = redraws(case, before, after, collected);
     for (second, mib) in window.gated_mib.iter().enumerate() {
         collected.rows.push(json!({
             "second": second + 1,
@@ -102,8 +104,8 @@ fn idle(
     }
     collected.rows.push(json!({
         "quiet_before_window": quiet,
-        "frames_in_window": frames,
         "output_chunks_in_window": chunks,
+        "output_bytes_in_window": bytes,
     }));
     let footprint = IdleFootprint {
         daemon: window.last_daemon.memory(),
@@ -128,6 +130,33 @@ fn idle(
         report.resources.idle_after_activity = Some(footprint);
     }
     detach(&mut terminal, false)
+}
+
+/// Records the output between `before` and `after`, the redraws of an idle
+/// window (see the module's comment), and fails the case on any; returns
+/// the chunks and bytes.
+fn redraws(
+    case: &Case,
+    before: Activity,
+    after: Activity,
+    collected: &mut Collected,
+) -> (u64, u64) {
+    let chunks = after.chunks.saturating_sub(before.chunks);
+    let bytes = after.bytes.saturating_sub(before.bytes);
+    collected
+        .breakdown
+        .insert("output_chunks", vec![chunks as f64]);
+    collected
+        .breakdown
+        .insert("output_bytes", vec![bytes as f64]);
+    if chunks > 0 {
+        collected.problem(format!(
+            "{}: {bytes} bytes of output in {chunks} chunks during the {} s idle window; \
+             an idle screen draws nothing",
+            case.id, case.samples
+        ));
+    }
+    (chunks, bytes)
 }
 
 /// What one idle window measured.
@@ -257,4 +286,39 @@ fn escape_to_chat(terminal: &Terminal, title: &str) -> Result<(), Failure> {
     terminal.write(keys::ESCAPE)?;
     back.wait(PREDICATE_TIMEOUT)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_output_in_an_idle_window_fails_the_case() {
+        let case = Case::new("rss.idle_fresh", Kind::IdleFresh, 0, 30);
+        let before = Activity {
+            chunks: 40,
+            bytes: 9_000,
+            ..Activity::default()
+        };
+        let mut quiet = Collected::new("MiB");
+        assert_eq!(redraws(&case, before, before, &mut quiet), (0, 0));
+        assert!(quiet.problems.is_empty(), "{:?}", quiet.problems);
+        assert_eq!(quiet.breakdown["output_chunks"], [0.0]);
+        // One redraw writes at least the cursor's state.
+        let after = Activity {
+            chunks: 41,
+            bytes: 9_006,
+            ..before
+        };
+        let mut drawn = Collected::new("MiB");
+        assert_eq!(redraws(&case, before, after, &mut drawn), (1, 6));
+        assert_eq!(drawn.breakdown["output_bytes"], [6.0]);
+        let [problem] = drawn.problems.as_slice() else {
+            panic!("{:?}", drawn.problems);
+        };
+        assert!(
+            problem.starts_with("rss.idle_fresh: 6 bytes of output in 1 chunks during"),
+            "{problem}"
+        );
+    }
 }

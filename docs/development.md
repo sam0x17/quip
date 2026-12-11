@@ -2746,7 +2746,11 @@ Every case also reports `check.<case>`, the count of:
 - terminals not restored;
 - clients that exited badly;
 - turns that did not complete;
-- backend problems.
+- backend problems;
+- output during an idle window. The client marks no frames until PF10 and
+  traces none until PF7, and every draw writes the cursor's state, so the
+  terminal's output (`output_chunks` and `output_bytes` beside each `rss.*`
+  result) is the idle redraw measure for now.
 
 `check.*` results are deterministic, so they gate in smoke as well as in full
 mode. A `quip` binary that changes while the run measures it stops the run

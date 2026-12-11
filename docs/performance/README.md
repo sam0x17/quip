@@ -47,6 +47,10 @@ records that binary's hash and its feature digest.
 is full and scrolled to the end, so the logo is out of view, and the traced
 pass checks that the window drew no frames. A scenario where the logo is
 visible (a new or short chat) may only see frames whose cause is `logo`.
+Until the traced pass exists, the client marks no frames (it writes no
+synchronized output), so `rss.*` report the terminal's output during the
+window as `output_chunks` and `output_bytes`, and any output fails the
+case's check: every draw writes at least the cursor's state.
 
 "Nominal tokens" are UTF-8 content bytes divided by four. Live runs report
 real tokenizer counts separately.
@@ -232,7 +236,7 @@ as a missed precondition, not a pass.
 
 | Mode | Builds | Gates |
 | --- | --- | --- |
-| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: the scenarios' checks (predicates reached, terminal restored, clean exits, turns completed), allocation and IPC; with tracing, zero idle frames and a complete trace. Latency, footprint and CPU are recorded as `info` |
+| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: the scenarios' checks (predicates reached, terminal restored, clean exits, turns completed, no output in an idle window), allocation and IPC; with tracing, zero idle frames and a complete trace. Latency, footprint and CPU are recorded as `info` |
 | `full` | Release, on a qualified local host | Every budget, and the comparison with the profile's baseline |
 | `live` | Release, against a real local engine through a recording proxy | Reported only; it records engine versions and the effective context ceiling |
 
