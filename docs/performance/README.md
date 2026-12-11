@@ -271,7 +271,8 @@ they were measured with. The records are:
   route's estimator), `count_tokens` (the tokenizer's count of a request, or
   a Claude endpoint's count of one that has no usage anchor, or the
   tokenizer's count of the system prompt and tool schemas alone for a
-  compaction's plan or where their estimate leaves no room for a summary),
+  compaction's plan, where their estimate leaves no room for a summary or
+  where it is above 32,768 tokens, which the daemon then keeps),
   `generate` (from the request to the end of its stream, with the times to
   its opening and first event, its events and their text, reasoning and
   argument bytes) and three sums inside it, each beginning with the request:

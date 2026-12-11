@@ -80,9 +80,10 @@ pub enum Kind {
     PrepareRequest,
     /// A count of a request, by the local tokenizer or, for a Claude model
     /// without a usage anchor, by a Claude endpoint that counts; or the
-    /// local tokenizer's count of the system prompt and tool schemas alone
-    /// where their estimate leaves no room for a summary or a compaction
-    /// plans with them. `items` is the count when it succeeded.
+    /// local tokenizer's count of the system prompt and tool schemas alone,
+    /// where their estimate is large, leaves no room for a summary or plans
+    /// a compaction, and no earlier count of them is kept. `items` is the
+    /// count when it succeeded.
     CountTokens,
     /// Waiting for the model: the engine route, the inference gate, the
     /// admission permit and the dispatch check.

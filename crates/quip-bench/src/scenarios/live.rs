@@ -406,8 +406,8 @@ pub struct ContextCount {
 /// with a `tokenizer`, the count of the first `count_tokens` span after it
 /// (`quip_agent::perf::Kind`). A count before that request counts only the
 /// system prompt and tool schemas, which the daemon does where their
-/// estimate leaves no room for a summary. `None` when the span is missing
-/// or did not complete.
+/// estimate is large or leaves no room for a summary. `None` when the span
+/// is missing or did not complete.
 pub fn first_count(run: &[&Span], tokenizer: bool) -> Option<ContextCount> {
     let first = |kind: Kind, after: u64| {
         run.iter()
