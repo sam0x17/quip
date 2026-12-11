@@ -131,6 +131,33 @@ At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose th
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
+### Chat flags
+
+These flags open a chat or set it up, in the terminal and with `--print`. All but `-c`, `-r`, `--session`, `--fork` and `--ephemeral` also follow `quip resume` and `quip continue`. The last of a repeated flag wins.
+
+| Flag | Effect |
+| --- | --- |
+| `-c`, `--continue` | Continue the most recent chat in this directory |
+| `-r`, `--resume` | Open the cross-project picker |
+| `--session ID\|PREFIX\|FILE` | Open a chat by its ID, the start of one, or a session file, which is imported first |
+| `--fork ID\|PREFIX\|FILE` | Copy a chat's active path into a new chat in this directory |
+| `-n`, `--name NAME` | Name the chat the command opens |
+| `--ephemeral`, `--no-session` | Keep the chat in daemon memory only |
+| `--model PATTERN[:LEVEL]` | Start the chat on a model, optionally with a thinking level |
+| `--provider NAME` | Search for `--model` in one provider |
+| `--thinking LEVEL` | Set the thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
+| `--models PATTERNS` | Save the models Ctrl+P cycles in this chat, with an optional `:LEVEL` each |
+| `--list-models [SEARCH]` | Print the daemon's models and exit |
+| `-t`, `--tools LIST` | Enable only these tools, or with `+name` and `-name` entries add or remove built-in tools |
+| `-xt`, `--exclude-tools LIST` | Turn these tools off, MCP tools included |
+| `-nt`, `--no-tools` | Turn every tool off unless `--tools` names it |
+| `-nbt`, `--no-builtin-tools` | Turn the built-in tools off and keep agent, Git, MCP, browser and extension tools |
+| `--no-mcp` | Start no MCP servers and offer none of their tools |
+
+A prompt after `-c`, `-r`, `--session` or `--fork` is sent to that chat once it opens: `quip -c 'Run the tests again'`. An argument error, an unknown model or a chat that cannot be found is reported on stderr, and the command exits 1 before the terminal changes.
+
+The tool flags save a selection with the chat, so its later turns, goals and sub-agents keep it, and sub-agents cannot widen it. Opening a chat without tool flags keeps its saved selection and says so; `quip session tools ID` shows it, replaces it or, with `--reset`, clears it. `[tools]` in `settings.toml` narrows every chat: `tools.default` sets the built-in tools each root chat starts from and `tools.exclude` turns tools off everywhere. A change to either reaches running chats at their next tool call, without a restart. A tool selection never widens the agent permissions. [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
+
 ### Export and import
 
 `/export` saves the chat as a self-contained HTML page in the working directory, with every branch, a tree of entries, rendered Markdown, and the system prompt and tools. `/export chat.jsonl` writes a file that keeps every branch and attachment but not the captured environment. `/import chat.jsonl` asks for confirmation, then opens a Quip export or a Pi v3 session as a new chat bound to the current environment. If the recorded directory does not exist here, it offers to use the current one instead. Paths accept `~/` and `file://` as in Pi. Nothing in the file runs, and importing the same file again returns the same chat. From a shell, use `quip session export ID [PATH]`, `quip session import PATH`, or `quip --export FILE` to render a session file without the daemon. [Export and import](https://github.com/sam0x17/quip/blob/main/docs/development.md#export-and-import-chats)
