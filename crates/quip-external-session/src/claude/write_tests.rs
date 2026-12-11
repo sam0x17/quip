@@ -404,7 +404,7 @@ fn every_entry_has_its_line_uuid_and_attachments_open_the_chain() {
 const PURITY_CHILD: &str = "QUIP_TEST_RENDER_PURITY_OUT";
 
 #[test]
-fn render_reads_no_environment_clock_or_files() {
+fn render_gives_the_same_bytes_in_any_environment_time_or_folder() {
     let header = SessionHeader {
         ids: LineIds::Derived {
             namespace: Uuid::nil(),
@@ -417,7 +417,8 @@ fn render_reads_no_environment_clock_or_files() {
         return;
     }
     let here = render(&header, &step_session()).unwrap().bytes;
-    // The step's folder is not on this machine; nothing looked for it.
+    // The step's folder is not on this machine: rendering didn't need it
+    // and didn't make it.
     assert!(!std::path::Path::new(STEP_CWD).exists());
     // Later, on another thread: the same bytes.
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -434,7 +435,7 @@ fn render_reads_no_environment_clock_or_files() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "claude::write::tests::render_reads_no_environment_clock_or_files",
+            "claude::write::tests::render_gives_the_same_bytes_in_any_environment_time_or_folder",
             "--test-threads=1",
             "--quiet",
         ])
@@ -451,8 +452,10 @@ fn render_reads_no_environment_clock_or_files() {
         .unwrap();
     assert!(status.success());
     assert_eq!(std::fs::read(&out).unwrap(), here);
-    // The render made no file and read none: the empty folder holds only
-    // the child's output.
+    // The child made no file in its home, its Claude Code folder or the
+    // folder it ran in: the folder holds only its output. A read leaves no
+    // trace here, so this shows nothing about reads; that `render` reads no
+    // file rests on its code, which opens none.
     let names: Vec<_> = std::fs::read_dir(scratch.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
