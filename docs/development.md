@@ -3012,10 +3012,14 @@ then digits, or of digits then letters, that a name does not contain in that
 order is tried in it again with the two parts swapped, and such a match ranks
 a little lower: with templates named `o4-notes` and `4o-notes`, `/o4` offers
 both, `o4-notes` first. Whitespace, `-`, `_`, `.`, `/` and `:` start a word.
-The search fields of `/model`, `/scoped-models`, `/thinking` and
-`/permissions` rank their rows the same way, with each word of the search,
-and each part between slashes, matched on its own, so `local/qwen` finds what
-`qwen local` finds. `--list-models SEARCH` uses the same matcher.
+A name that starts with `skill:` ranks by the rest of the name, and names that
+match only with that prefix come after every other match: with templates named
+`skill:fix-slop` and `skillful`, `/k` offers `skillful` and the built-ins with
+a `k` before `skill:fix-slop`. The search fields of `/model`, `/scoped-models`,
+`/thinking` and `/permissions` use the same matcher on each row's own search
+text (a model's is its `provider/id` and its name). There each word of the
+search, and each part between slashes, must match on its own, so `local/qwen`
+finds what `qwen local` finds. `--list-models SEARCH` uses the same matcher.
 
 Transcript search follows Pi 1.8. Its panel opens at the top right of the
 fullscreen chat and shows the selected match number and the match count. Enter

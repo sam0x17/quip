@@ -108,7 +108,7 @@ impl Selector {
 
     /// A first row describes saved permissions that match no preset; the
     /// saved value has the check mark. The search keeps the rows it matches,
-    /// best first, ranked as the slash menu ranks commands.
+    /// best first, ranked by the slash menu's fuzzy matcher.
     fn items(&self) -> Vec<Item> {
         let custom = self.saved.filter(|saved| saved.preset_name().is_none());
         let items: Vec<_> = custom

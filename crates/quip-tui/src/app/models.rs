@@ -700,8 +700,8 @@ impl Modal {
         }
     }
 
-    /// The rows the search keeps, best match first, ranked as the slash menu
-    /// ranks commands.
+    /// The rows the search keeps, best match first, ranked by the slash
+    /// menu's fuzzy matcher.
     fn items(&self, state: &ChatModelState) -> Vec<Item> {
         let items: Vec<_> = match &self.mode {
             Mode::Panel(panel) => model_pool(state, panel.scoped)
