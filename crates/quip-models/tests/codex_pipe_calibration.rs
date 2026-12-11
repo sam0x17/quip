@@ -11,7 +11,7 @@ mod codex_fake;
 use codex_fake::*;
 use quip_codex_pipe::CodexVersion;
 use quip_models::{
-    ErrorKind, FinishReason, ModelError, ModelEvent, RequestMessage,
+    ErrorKind, FinishReason, ModelError, ModelEvent, ModelProvider, RequestMessage,
     wire::codex_pipe::{
         CALIBRATION_FAILED, CALIBRATION_UNFINISHED, CalibrationRecord, CalibrationStore,
         CalibrationTarget, CodexBinary, CodexPipe, CodexPipeProvider, PipeNotice, PipeOptions,
@@ -233,6 +233,42 @@ async fn a_stream_reports_the_pipes_notices_once_when_asked() {
     drop(stream);
     let record = fake.released(2).await;
     no_violations(&record);
+}
+
+/// A summary's step reports none of the pipe's notices, which stay queued
+/// for the next turn step that reports them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_step_leaves_the_pipes_notices_for_the_next_turn_step() {
+    let mut fake = Fake::start_versioned("text", UNTESTED);
+    let codex = fake.codex(UNTESTED, "text");
+    let pipe = pipe_with_codex(&fake, &codex);
+    let mut settings = fake.settings(PROVIDER);
+    settings.report_notices = true;
+    let turn = ModelProvider::from(CodexPipeProvider::new(Arc::clone(&pipe), settings));
+    let summary = turn.without_notices();
+    let ModelProvider::CodexPipe(quiet) = &summary else {
+        panic!("still the pipe");
+    };
+    assert!(!quiet.settings().report_notices);
+    let response = summary.complete(hello()).await.unwrap();
+    assert_eq!(response.text, "Hello from Codex.");
+    let mut stream = turn.stream(hello()).await.unwrap();
+    let mut reported = Vec::new();
+    while let Some(event) = stream.next_event().await.unwrap() {
+        if let ModelEvent::Notice(text) = event {
+            reported.push(text);
+        }
+    }
+    assert_eq!(
+        reported,
+        [PipeNotice::UntestedVersion {
+            version: UNTESTED.into()
+        }
+        .to_string()]
+    );
+    assert_eq!(pipe.take_notices(), []);
+    drop(stream);
+    no_violations(&fake.released(2).await);
 }
 
 /// Without a `codex` of the daemon's version, an untested version runs on

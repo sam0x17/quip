@@ -189,6 +189,22 @@ impl ModelProvider {
         }
     }
 
+    /// The provider for a summary or a compaction, whose events reach no
+    /// one: a Codex pipe step that leaves the pipe's queued notices (an
+    /// untested Codex version, the degrade path, a disabled MCP server)
+    /// queued for the next turn step to report (CP §3.4). Other providers
+    /// report no notices of their own and are unchanged.
+    pub fn without_notices(&self) -> Self {
+        match self {
+            Self::CodexPipe(provider) if provider.settings().report_notices => {
+                let mut settings = provider.settings().clone();
+                settings.report_notices = false;
+                Self::CodexPipe(provider.with_settings(settings))
+            }
+            other => other.clone(),
+        }
+    }
+
     /// The provider for a private chat: nothing the request carries is
     /// stored for later reuse where the backend would keep it durably, as
     /// oMLX's cache store does. A private Claude request is identical to any

@@ -546,6 +546,9 @@ async fn summarize(
         *failed = Some(error.clone());
         summary_failure(error)
     };
+    // A summary's events reach no one, so it leaves the provider's own
+    // notices for the next turn step.
+    let provider = provider.without_notices();
     let mut stream = provider.stream(request).await.map_err(&mut fail)?;
     loop {
         match stream.next_event().await {
