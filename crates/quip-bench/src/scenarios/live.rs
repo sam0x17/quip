@@ -402,20 +402,27 @@ pub struct ContextCount {
 }
 
 /// The daemon's count of the context of the first model request in `run`,
-/// the spans of one run: with a `tokenizer`, the first `count_tokens` span's
-/// count, and otherwise the first `prepare_request` span's estimate
-/// (`quip_agent::perf::Kind`). `None` when that span is missing or did not
-/// complete.
+/// the spans of one run: the first `prepare_request` span's estimate, or,
+/// with a `tokenizer`, the count of the first `count_tokens` span after it
+/// (`quip_agent::perf::Kind`). A count before that request counts only the
+/// system prompt and tool schemas, which the daemon does where their
+/// estimate leaves no room for a summary. `None` when the span is missing
+/// or did not complete.
 pub fn first_count(run: &[&Span], tokenizer: bool) -> Option<ContextCount> {
-    let (kind, source) = if tokenizer {
-        (Kind::CountTokens, CountSource::Tokenizer)
-    } else {
-        (Kind::PrepareRequest, CountSource::Estimate)
+    let first = |kind: Kind, after: u64| {
+        run.iter()
+            .filter(|span| span.name == kind.name() && span.seq > after)
+            .min_by_key(|span| span.seq)
     };
-    let span = run
-        .iter()
-        .filter(|span| span.name == kind.name())
-        .min_by_key(|span| span.seq)?;
+    let prepared = first(Kind::PrepareRequest, 0)?;
+    let (span, source) = if tokenizer {
+        (
+            first(Kind::CountTokens, prepared.seq)?,
+            CountSource::Tokenizer,
+        )
+    } else {
+        (prepared, CountSource::Estimate)
+    };
     (!span.incomplete && span.items > 0).then_some(ContextCount {
         tokens: span.items,
         source,
@@ -1927,12 +1934,29 @@ mod tests {
                 source: CountSource::Estimate
             })
         );
+        // A count of the system prompt and tool schemas alone, before the
+        // first request, is not the request's.
+        let fixed = counted(2, "count_tokens", 300);
+        let request = [
+            &fixed,
+            &counted(3, "prepare_request", 900),
+            &counted(4, "count_tokens", 700),
+        ];
+        assert_eq!(
+            first_count(&request, true).map(|count| count.tokens),
+            Some(700)
+        );
         // A failed count, or none, gives no count.
         let mut failed = counted(3, "count_tokens", 500);
         failed.incomplete = true;
-        assert_eq!(first_count(&[&failed, &spans[0]], true), None);
-        assert_eq!(first_count(&[&counted(3, "count_tokens", 0)], true), None);
+        assert_eq!(first_count(&[&spans[2], &failed, &spans[0]], true), None);
+        assert_eq!(
+            first_count(&[&spans[2], &counted(3, "count_tokens", 0)], true),
+            None
+        );
         assert_eq!(first_count(&[&spans[2]], true), None);
+        assert_eq!(first_count(&[&fixed, request[1]], true), None);
+        assert_eq!(first_count(&[&spans[0], &spans[1]], true), None);
         assert_eq!(CountSource::Tokenizer.as_str(), "tokenizer");
         assert_eq!(CountSource::Estimate.as_str(), "estimate");
     }

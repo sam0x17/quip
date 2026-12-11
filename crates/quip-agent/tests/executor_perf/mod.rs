@@ -241,6 +241,47 @@ async fn recorded_spans() {
         "{estimates:?}"
     );
 
+    // A system prompt whose estimate leaves no room for a summary is
+    // counted before the request is prepared, in a count span of its own.
+    let server = FakeServer::start(vec![counted(), counted(), answer("Counted.")]).await;
+    let endpoint = server
+        .endpoint
+        .clone()
+        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
+        .unwrap();
+    let mut fixture = Fixture::new(endpoint);
+    fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 1_024).unwrap();
+    fixture.executor.custom_system_prompt = "Keep this project rule in mind. ".repeat(3_000);
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(server.finish().await.len(), 3);
+    let spans = sink.take();
+    let root = check(&spans);
+    assert!(!root.incomplete);
+    assert_eq!(
+        kinds(&spans, root.seq),
+        [
+            // The new system prompt is recorded, and the context read again.
+            Kind::LoadContext,
+            Kind::Commit,
+            Kind::LoadContext,
+            Kind::Admission,
+            Kind::ContextCosts,
+            Kind::CountTokens,
+            Kind::PrepareRequest,
+            Kind::CountTokens,
+            Kind::Generate,
+            Kind::Commit,
+            Kind::Commit,
+        ],
+        "{spans:#?}"
+    );
+    assert!(
+        of(&spans, Kind::CountTokens)
+            .iter()
+            .all(|span| span.items == 3 && !span.incomplete),
+        "{spans:#?}"
+    );
+
     // A transient failure waits out a retry backoff; the failed request's
     // span is incomplete.
     let server = FakeServer::start(vec![unavailable(), answer("Recovered.")]).await;

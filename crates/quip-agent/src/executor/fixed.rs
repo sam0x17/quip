@@ -123,7 +123,11 @@ impl Executor {
             biased;
             _ = cancellation.cancelled() => return FixedCount::Cancelled,
             _ = wait_for_engine_revoke(revoked) => return FixedCount::Revoked,
-            count = provider.count_tokens(&prompt.request) => count,
+            count = perf::timed_with(
+                perf::Kind::CountTokens,
+                || provider.count_tokens(&prompt.request),
+                |count| count.input_tokens,
+            ) => count,
         };
         match count {
             Ok(count) => {

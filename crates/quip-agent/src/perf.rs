@@ -77,8 +77,9 @@ pub enum Kind {
     /// request's conservative token estimate, which the executor compares
     /// with the compaction trigger when it cannot count tokens.
     PrepareRequest,
-    /// The tokenizer's count of a request. `items` is the count when it
-    /// succeeded.
+    /// The tokenizer's count of a request, or of the system prompt and tool
+    /// schemas alone where their estimate leaves no room for a summary or a
+    /// compaction plans with them. `items` is the count when it succeeded.
     CountTokens,
     /// Waiting for the model: the engine route, the inference gate, the
     /// admission permit and the dispatch check.
@@ -110,7 +111,13 @@ pub enum Kind {
     /// One journal write of the run: an appended node, a tool's preparation,
     /// start or settlement, a run state, a retry record, or an input boundary.
     Commit,
-    /// A tool's preparation and start, up to its dispatch.
+    /// A tool's preparation, its dispatch check and its start, up to its
+    /// dispatch. A wait for settings that cannot be read lies outside it,
+    /// as a model request's does: the span ends when the wait begins, and
+    /// another begins after it. A call that settles without starting
+    /// (refused, or settled already) and a turn that pauses or blocks
+    /// before the start end the span incomplete; a refused call's
+    /// settlement is inside it.
     ToolDispatch,
     /// A tool's execution.
     ToolExecute,

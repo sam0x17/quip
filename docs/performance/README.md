@@ -264,15 +264,19 @@ timeline:
   requested compaction one under a `branch_summary` or `compaction` span.
   Inside a run: `load_context` (projected messages), `admission` (engine
   route, inference gate, admission permit and dispatch check),
-  `context_costs`, `prepare_request`, `count_tokens`, `generate` (from the
-  request to the end of its stream, with the times to its opening and first
-  event, its events and their text, reasoning and argument bytes) and three
-  sums inside it, each beginning with the request: `request_send` (the
-  executor's own time in the polls that serialize and write the request),
-  `stream_cpu` (its own time in the polls of the open stream: reading,
-  decoding and assembling) and `preview` (updating and publishing the turn's
-  preview from the events), `retry_wait`, `compaction`, `commit` (one
-  journal write), `tool_dispatch`, `tool_execute` and `tool_settle`.
+  `context_costs`, `prepare_request`, `count_tokens` (the tokenizer's count
+  of a request, or of the system prompt and tool schemas alone for a
+  compaction's plan or where their estimate leaves no room for a summary),
+  `generate` (from the request to the end of its stream, with the times to
+  its opening and first event, its events and their text, reasoning and
+  argument bytes) and three sums inside it, each beginning with the request:
+  `request_send` (the executor's own time in the polls that serialize and
+  write the request), `stream_cpu` (its own time in the polls of the open
+  stream: reading, decoding and assembling) and `preview` (updating and
+  publishing the turn's preview from the events), `retry_wait`, `compaction`,
+  `commit` (one journal write), `tool_dispatch` (a tool's preparation,
+  dispatch check and start, without a wait for settings that cannot be read),
+  `tool_execute` and `tool_settle`.
 
 The action is the request's tag, so a new request needs no trace change.
 Records carry sizes, times, counts and those fixed names, never content,
@@ -312,18 +316,20 @@ figures. From the traces it reports:
   request of the attach window;
 - the timing turn's breakdown (design 4.10), the report's
   `turn.<fixture>` timing row: `turn.tail` in smoke, from its streaming
-  turn, and `turn.long-active` in full mode. The spans directly inside each `run` span
-  follow one another and divide its wall time: backend is `generate` less
-  its `request_send` and `preview`, `count_tokens` and the part of a
-  `compaction` the fake backend spent serving its summary request; harness
-  is `load_context`, `context_costs`, `prepare_request`, `request_send`,
-  `preview`, `commit`, `tool_dispatch`, `tool_settle` and the rest of a
+  turn, and `turn.long-active` in full mode. The spans directly inside each
+  `run` span follow one another and divide its wall time: backend is
+  `generate` less its `request_send` and `preview`, `count_tokens` and the
+  part of a `compaction` the fake backend spent serving its summary
+  request; harness is `load_context`, `context_costs`, `prepare_request`,
+  `request_send`, `preview`, `commit`, `tool_dispatch` (the tool's
+  preparation, dispatch check and start), `tool_settle` and the rest of a
   compaction; queue is `admission`, retry `retry_wait` and tool
   `tool_execute`. `stream_cpu` lies within `generate` and is shown beside
   the categories, not added; the report's notes say what backend time still
-  holds. The residual is the wall time no span covers;
-  a span that overlaps the one before it or reaches outside its run counts
-  only where it lies inside the run and after the one before.
+  holds. The residual is the wall time no span covers, including any wait
+  for settings that cannot be read, before a model request or a tool's
+  start; a span that overlaps the one before it or reaches outside its run
+  counts only where it lies inside the run and after the one before.
   The daemon runs no model retries yet, so the turn has no retry time;
   `quip-agent`'s tests cover `retry_wait`;
 - `timing.residual_pct`, the largest run's residual share of its wall time

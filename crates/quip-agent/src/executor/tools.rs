@@ -22,7 +22,7 @@ impl Executor {
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
-        let dispatch_span = perf::span(perf::Kind::ToolDispatch);
+        let mut dispatch_span = perf::span(perf::Kind::ToolDispatch);
         let active_skills = if name == "load_skill" {
             self.active_skills(branch.id).await?
         } else {
@@ -113,13 +113,18 @@ impl Executor {
                     return Ok(None);
                 }
                 // Nothing has started, so a boundary pause ends the wait.
+                // The wait is not dispatch work: it lies outside the span,
+                // as a model request's wait for the settings does, and the
+                // dispatch goes on in a new span.
                 Dispatch::Hold { keys, .. } => {
+                    dispatch_span.finish();
                     if let Some(outcome) = self
                         .hold(lease, keys, (&cancellation, Some(stop), None), progress)
                         .await?
                     {
                         return Ok(Some(outcome));
                     }
+                    dispatch_span = perf::span(perf::Kind::ToolDispatch);
                 }
             }
         }

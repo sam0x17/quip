@@ -10,15 +10,16 @@
 //! - harness: `load_context`, `context_costs`, `prepare_request`, each
 //!   request's `request_send` (the executor serializing and writing it) and
 //!   `preview` (its preview updates and flushes), `commit`, `tool_dispatch`
-//!   and `tool_settle` (their journal writes included), and the rest of a
-//!   compaction;
+//!   (with the tool's dispatch check) and `tool_settle`, their journal
+//!   writes included, and the rest of a compaction;
 //! - queue: `admission`; retry: `retry_wait`; tool: `tool_execute`.
 //!
 //! `stream_cpu`, the executor's own time reading, decoding and assembling
 //! its open streams, lies within the backend's `generate` time, so it is
 //! shown beside the categories and not added to them. [`OVERLAP`] says so
 //! in the report's notes. The residual is the wall time no span covers: the
-//! executor's decisions between spans and the journal reads outside them.
+//! executor's decisions between spans, the journal reads outside them, and
+//! any wait for settings that cannot be read.
 //!
 //! Each `generate` span, from the end of its `request_send` sum, which
 //! stands for the request written, is set against the request the fake
