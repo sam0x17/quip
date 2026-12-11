@@ -10,7 +10,8 @@ fn text_of(request: &Value) -> String {
 /// input, then a turn that replaces the paused one. The daemon answers Busy
 /// while the paused turn's executor is still finishing, and the same command
 /// then cancels that turn with the reason and runs the new one, with the
-/// queue empty and the partial answer kept in history.
+/// queue empty and the partial answer kept in history but not sent to the
+/// model.
 #[tokio::test]
 async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
     let (listener, endpoint) = listener().await;
@@ -232,6 +233,9 @@ async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
     let second = text_of(&requests[1]);
     assert!(second.contains("start over"), "{second}");
     assert!(!second.contains("queued thought"), "{second}");
+    // The interrupted output stays in history but not in the model's
+    // context, as the reference agent skips an aborted response.
+    assert!(!second.contains("Partial answer"), "{second}");
     // A retry after the turn finished returns its receipt.
     assert_eq!(
         command(ask(&mut client, ClientAction::StartTurn(Box::new(replace))).await),
