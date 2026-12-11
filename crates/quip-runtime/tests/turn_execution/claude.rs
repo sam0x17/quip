@@ -1147,3 +1147,138 @@ async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
     assert_eq!(asked(), 2, "the answer is reused");
     daemon.stop().await;
 }
+
+/// The Claude-session transport's one-time notice reaches a client through
+/// the turn's preview (CT §3.3): the route of a subscription chat's first
+/// turn carries `claude.session_notice`, the executor puts it on the
+/// preview before the request, and once a client has fetched that preview
+/// routing the chat again, as resuming the turn does, no longer carries it.
+/// The fake `claude` answers only `--version` and `auth status`, so each
+/// step fails at calibration, which the notice doesn't wait for.
+#[tokio::test]
+async fn the_claude_session_notice_reaches_the_first_turns_preview_only() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let home = home(&fixture, "session home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let program = bin.join("claude");
+        fs::write(
+            &program,
+            include_str!("../../../../fixtures/fake-cli/claude"),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let auth = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/claude-2.1.340/auth-status/claude-ai.json");
+    let variables: Vec<(OsString, OsString)> = [
+        ("SHELL", "/bin/sh".to_owned()),
+        ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+        ("HOME", home.display().to_string()),
+        ("FAKE_CLAUDE_AUTH", auth.display().to_string()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+    .collect();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(&mut client, variables)
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let status = &initial.providers[0];
+    assert_eq!(status.state, ProviderState::Ready, "{}", status.guidance);
+    assert_eq!(
+        status
+            .transport
+            .as_ref()
+            .map(|transport| transport.kind.as_str()),
+        Some("subscription")
+    );
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+
+    let preview = async |client: &mut Client, run_id: RunId| {
+        let ServerResult::TurnPreview(preview) = ask(
+            client,
+            ClientAction::GetTurnPreview {
+                run_id,
+                after: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected preview");
+        };
+        preview
+    };
+
+    let first = turn(&mut client, &session, "hello").await;
+    let first = finished_run(&mut client, first.id).await;
+    assert_eq!(first.state, RunState::Blocked, "{:?}", first.reason);
+    assert!(
+        first
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("couldn't check Claude Code")),
+        "{:?}",
+        first.reason
+    );
+    let shown = preview(&mut client, first.id)
+        .await
+        .expect("the turn's preview");
+    let lease = shown.lease;
+    let shown = shown.notices;
+    let session_notices: Vec<_> = shown
+        .iter()
+        .filter(|notice| notice.starts_with("Quip is using your Claude Code login"))
+        .collect();
+    assert_eq!(session_notices.len(), 1, "{shown:?}");
+    assert!(
+        session_notices[0].contains("(Claude subscription, ")
+            && session_notices[0].contains("[providers.claude.session] enabled = \"off\""),
+        "{}",
+        session_notices[0]
+    );
+
+    // A client has it: routing the chat again, as resuming the blocked turn
+    // does, doesn't carry it again.
+    let resumed = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+                run_id: first.id,
+                expected_epoch: first.epoch,
+            }))),
+        )
+        .await,
+    ));
+    let second = bounded(async {
+        loop {
+            let run = get_run(&mut client, resumed.id).await;
+            if run.epoch > first.epoch && run.state == RunState::Blocked {
+                break run;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let again = preview(&mut client, second.id)
+        .await
+        .expect("the resumed turn's preview");
+    assert!(again.lease.epoch > lease.epoch, "{again:?}");
+    assert!(
+        !again
+            .notices
+            .iter()
+            .any(|notice| notice.starts_with("Quip is using your Claude Code login")),
+        "{:?}",
+        again.notices
+    );
+    daemon.stop().await;
+}

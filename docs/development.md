@@ -2476,7 +2476,10 @@ audit = "records"             # records | debug-log
   `quip-runtime` (`claude_session.rs`) against the fake `claude` with a
   temporary `HOME`, `CLAUDE_CONFIG_DIR` and state; the observer is in
   `crates/quip-models/tests/claude_session_gate.rs`; the CLI's lines and the
-  print and JSON notice are tested in `quip-cli` with temporary dirs.
+  print and JSON notice are tested in `quip-cli` with temporary dirs. A
+  daemon test (`turn_execution/claude.rs`) takes the notice from a
+  subscription chat's route through the executor to the turn's preview and
+  `notices_delivered`, against the fake `claude` with a claude.ai answer.
 
 ### Provider commands
 
