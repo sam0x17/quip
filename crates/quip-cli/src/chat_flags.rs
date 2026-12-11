@@ -4,6 +4,7 @@
 use clap::{ArgAction, Args};
 use quip_runtime::chat_setup::{ChatSetup, Diagnostic, ModelRequest};
 use quip_types::PiThinkingLevel;
+use std::path::PathBuf;
 
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatFlags {
@@ -47,6 +48,42 @@ pub struct ChatFlags {
         overrides_with = "list_models"
     )]
     pub list_models: Option<Option<String>>,
+    /// Load a theme file or directory (can be used multiple times)
+    ///
+    /// These load after the theme_paths setting and the themes directories
+    /// under the config directory and Pi's agent directory, so a theme whose
+    /// name one of those already defines keeps that definition, as in Pi. A
+    /// relative path starts at the working directory.
+    // Pi takes the next argument as the path, whatever it is.
+    #[arg(
+        long = "theme",
+        value_name = "PATH",
+        allow_hyphen_values = true,
+        action = ArgAction::Append
+    )]
+    pub theme_paths: Vec<PathBuf>,
+    /// Set the initial interactive theme for this run
+    ///
+    /// A theme name, or light/dark to follow the terminal's appearance. It
+    /// is not saved, and saving a theme in /settings ends it. Print mode
+    /// ignores it.
+    // A missing value is kept as an empty one, so each occurrence without a
+    // theme name gets Pi's error, as each does in Pi.
+    #[arg(
+        long,
+        value_name = "NAME[/NAME]",
+        num_args = 0..=1,
+        default_missing_value = "",
+        action = ArgAction::Append
+    )]
+    pub use_theme: Vec<String>,
+    /// Disable theme discovery and loading
+    ///
+    /// The theme_paths setting and the themes directories load nothing.
+    /// --theme paths still load, and a theme in a themes directory can still
+    /// be chosen by name, as in Pi.
+    #[arg(long, overrides_with = "no_themes")]
+    pub no_themes: bool,
 }
 
 impl ChatFlags {
@@ -55,18 +92,27 @@ impl ChatFlags {
     }
 
     /// These flags followed by `later`'s, such as a subcommand's after the
-    /// top-level ones: each value `later` gives wins.
+    /// top-level ones: each value `later` gives wins, and `--theme` paths
+    /// add up.
     pub fn then(self, later: Self) -> Self {
         Self {
             provider: later.provider.or(self.provider),
             model: later.model.or(self.model),
             thinking: self.thinking.into_iter().chain(later.thinking).collect(),
             list_models: later.list_models.or(self.list_models),
+            theme_paths: self
+                .theme_paths
+                .into_iter()
+                .chain(later.theme_paths)
+                .collect(),
+            use_theme: self.use_theme.into_iter().chain(later.use_theme).collect(),
+            no_themes: self.no_themes || later.no_themes,
         }
     }
 
     /// The chat setup the flags ask for, with Pi's argument diagnostics: an
-    /// unknown thinking level is a warning, and that occurrence is ignored.
+    /// unknown thinking level is a warning, and that occurrence is ignored,
+    /// and each `--use-theme` without a theme name is an error.
     pub fn setup(&self) -> (ChatSetup, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
         let mut thinking = None;
@@ -76,6 +122,12 @@ impl ChatFlags {
                 Err(error) => diagnostics.push(Diagnostic::warning(error.to_string())),
             }
         }
+        diagnostics.extend(
+            self.use_theme
+                .iter()
+                .filter_map(|name| quip_tui::parse_use_theme(name).err())
+                .map(Diagnostic::error),
+        );
         let setup = ChatSetup {
             models: ModelRequest {
                 provider: self.provider.clone(),
@@ -172,5 +224,82 @@ mod tests {
         );
         assert_eq!(top.clone().then(ChatFlags::default()), top);
         assert!(ChatFlags::default().is_empty() && !top.is_empty());
+    }
+
+    fn errors(flags: &ChatFlags) -> Vec<String> {
+        flags.setup().1.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn each_use_theme_without_a_theme_name_is_pis_error() {
+        const ERROR: &str = "Error: --use-theme requires a theme name";
+        for argv in [
+            &["--use-theme"][..],
+            &["--use-theme", ""],
+            &["--use-theme", "-"],
+            &["--use-theme=-x"],
+            &["--use-theme", "dark", "--use-theme"],
+        ] {
+            assert_eq!(errors(&parse(argv)), [ERROR], "{argv:?}");
+        }
+        // A following flag is not the theme name, as in Pi, and still applies.
+        let flags = parse(&["--use-theme", "--no-themes"]);
+        assert_eq!(errors(&flags), [ERROR]);
+        assert!(flags.no_themes);
+        // Each occurrence is reported, after the thinking warnings.
+        assert_eq!(
+            errors(&parse(&[
+                "--use-theme",
+                "",
+                "--thinking",
+                "bogus",
+                "--use-theme"
+            ])),
+            [
+                "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max",
+                ERROR,
+                ERROR,
+            ]
+        );
+    }
+
+    #[test]
+    fn theme_flags_repeat_as_pi_reads_them() {
+        // Pi takes any next argument as --theme's path, and --no-themes may
+        // be given more than once.
+        let flags = parse(&[
+            "--theme",
+            "a.json",
+            "--theme",
+            "--no-themes",
+            "--no-themes",
+            "--no-themes",
+            "--use-theme",
+            "light/dark",
+            "hello",
+        ]);
+        assert!(errors(&flags).is_empty());
+        assert_eq!(
+            flags.theme_paths,
+            [PathBuf::from("a.json"), "--no-themes".into()]
+        );
+        assert_eq!(flags.use_theme, ["light/dark"]);
+        assert!(flags.no_themes);
+    }
+
+    #[test]
+    fn theme_flags_after_resume_follow_the_top_level_ones() {
+        let top = parse(&["--theme", "a.json", "--use-theme", "dark"]);
+        let later = parse(&["--theme", "b.json", "--use-theme", "light", "--no-themes"]);
+        let merged = top.clone().then(later);
+        assert_eq!(
+            merged.theme_paths,
+            [PathBuf::from("a.json"), "b.json".into()]
+        );
+        assert_eq!(merged.use_theme, ["dark", "light"]);
+        assert!(merged.no_themes);
+        assert!(!top.clone().then(ChatFlags::default()).no_themes);
+        assert!(parse(&["--no-themes"]).then(top).no_themes);
+        assert!(!parse(&["--no-themes"]).is_empty() && !parse(&["--use-theme"]).is_empty());
     }
 }

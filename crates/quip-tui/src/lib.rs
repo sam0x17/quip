@@ -22,6 +22,7 @@ mod transcript;
 pub mod update_prompt;
 
 pub use agent_lines::resume_badges;
+pub use theme::setting::parse_use_theme;
 
 use quip_runtime::{RuntimePaths, chat_setup::PreparedSetup};
 use quip_types::SessionId;

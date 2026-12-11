@@ -1186,6 +1186,9 @@ mod pty;
 #[path = "print/list_models.rs"]
 mod list_models;
 
+#[path = "print/theme_flags.rs"]
+mod theme_flags;
+
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {
     for (input, query, expansion) in [
