@@ -405,6 +405,26 @@ mod tests {
         Ok(lease)
     }
 
+    /// [`take_lease`] after this test dropped a holder of the lease. A
+    /// parallel test may fork while that descriptor is open, and such a
+    /// child holds the lease until it execs, so the lease is retried for up
+    /// to a second.
+    fn retake_lease(parent: &Path) -> File {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match take_lease(parent) {
+                Ok(lease) => return lease,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not take the engine lease again: {error}"),
+            }
+        }
+    }
+
     fn private(path: &Path) -> PathBuf {
         DirBuilder::new().mode(0o700).create(path).unwrap();
         path.to_owned()
@@ -463,7 +483,7 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         drop(inherited);
-        drop(take_lease(&parent).unwrap());
+        drop(retake_lease(&parent));
         assert!(next_production.exists());
     }
 
@@ -492,7 +512,7 @@ mod tests {
         fs::create_dir(probe.next_generation()).unwrap();
         drop(probe);
         assert!(!directory.exists());
-        drop(take_lease(&parent).unwrap());
+        drop(retake_lease(&parent));
     }
 
     /// A probe runs one engine at a time: a second claim is refused until the
@@ -544,8 +564,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let parent = private(&root.path().join("state"));
         for run in ["", "../escape", "a/b", "run id", &"x".repeat(65)] {
-            let error =
-                ProbeGenerations::create(&parent, take_lease(&parent).unwrap(), run).unwrap_err();
+            let error = ProbeGenerations::create(&parent, retake_lease(&parent), run).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{run:?}");
         }
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
