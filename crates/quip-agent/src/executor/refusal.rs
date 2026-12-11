@@ -88,33 +88,40 @@ fn not_started(text: String, denied: Value) -> ToolResult {
 /// when it selects the tool. It names the chat's tool selection, its own or
 /// an ancestor's saved flags, when they leave the tool out whatever the
 /// settings say, since the settings never widen them. Otherwise it names
-/// the settings key that does: `tools.exclude` when the tool would be
-/// selected without it, else `tools.default`.
+/// every settings key that leaves the tool out, so changing what it names
+/// is enough: `tools.exclude` or `tools.default` when only that one does,
+/// both when each does, or when only the two together do.
 pub(super) fn tool_selection_refusal(tool: &str, filter: &ToolFilter) -> Option<ToolResult> {
     if filter.enables(tool) {
         return None;
     }
-    let (text, source) =
-        if !ToolFilter::resolve(&ToolSettings::default(), filter.chain()).enables(tool) {
-            (
-                format!("{tool} is not in this chat's tool selection (--tools)."),
-                "chat",
-            )
-        } else {
-            let unexcluded = ToolSettings {
-                exclude: Vec::new(),
-                ..filter.settings().clone()
-            };
-            let key = if ToolFilter::resolve(&unexcluded, filter.chain()).enables(tool) {
-                "tools.exclude"
-            } else {
-                "tools.default"
-            };
-            (
-                format!("{tool} is turned off by {key} in Quip settings."),
-                "settings",
-            )
+    let settings = filter.settings();
+    let leaves_out =
+        |settings: ToolSettings| !ToolFilter::resolve(&settings, filter.chain()).enables(tool);
+    let (text, source) = if leaves_out(ToolSettings::default()) {
+        (
+            format!("{tool} is not in this chat's tool selection (--tools)."),
+            "chat",
+        )
+    } else {
+        let by_exclude = leaves_out(ToolSettings {
+            default: None,
+            ..settings.clone()
+        });
+        let by_default = leaves_out(ToolSettings {
+            exclude: Vec::new(),
+            ..settings.clone()
+        });
+        let keys = match (by_exclude, by_default) {
+            (true, false) => "tools.exclude",
+            (false, true) => "tools.default",
+            _ => "tools.default and tools.exclude",
         };
+        (
+            format!("{tool} is turned off by {keys} in Quip settings."),
+            "settings",
+        )
+    };
     let mut result = ToolResult::text(text);
     result.is_error = true;
     result.structured_content = json!({
@@ -531,6 +538,26 @@ mod tests {
         assert_eq!(
             refusal(&only_grep, &[], "load_skill"),
             by("load_skill", "tools.default")
+        );
+        // Both keys leave bash out, so turning on one alone would not be
+        // enough: both are named.
+        let read_without_bash = settings(Some(&["read"]), &["bash"]);
+        assert_eq!(
+            refusal(&read_without_bash, &[], "bash"),
+            by("bash", "tools.default and tools.exclude")
+        );
+        // Only together do they leave load_skill out (default keeps bash,
+        // exclude removes it); changing either one is enough.
+        let bash_excluded = settings(Some(&["bash"]), &["bash"]);
+        assert_eq!(
+            refusal(&bash_excluded, &[], "load_skill"),
+            by("load_skill", "tools.default and tools.exclude")
+        );
+        // The default alone leaves grep out; the exclusion of bash is beside
+        // the point.
+        assert_eq!(
+            refusal(&read_without_bash, &[], "grep"),
+            by("grep", "tools.default")
         );
     }
 

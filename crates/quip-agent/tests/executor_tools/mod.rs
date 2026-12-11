@@ -427,6 +427,19 @@ async fn refusals_name_the_selection_or_the_settings_key_in_precedence_order() {
             text: "bash is turned off by tools.default in Quip settings.",
             content: selection("settings"),
         },
+        // Both keys leave it out: both are named.
+        Case {
+            flags: &[],
+            settings: ToolSettings {
+                default: Some(strings(&["read"])),
+                exclude: strings(&["bash"]),
+            },
+            cap: None,
+            ceiling: None,
+            call: "bash",
+            text: "bash is turned off by tools.default and tools.exclude in Quip settings.",
+            content: selection("settings"),
+        },
         // Both leave it out: the chat's selection is named.
         Case {
             flags: &["-xt", "bash"],
