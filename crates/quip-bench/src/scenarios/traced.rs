@@ -19,7 +19,10 @@
 //!   session by design, so its record bytes are only reported.
 //! - `check.trace`: traces that are missing or incomplete, including any
 //!   with dropped records, traces holding a path, a fixture's content
-//!   marker or the chat's ID, and steps that failed.
+//!   marker or the chat's ID, steps that failed, and record bytes that
+//!   cannot be trusted: none for `bind_session` or `read_branch`, under half
+//!   of `read_branch`'s page, or a journal job tagged `executor` that was
+//!   queued and ran while the daemon handled an attach request.
 //!
 //! Each fixture's run attaches with `quip resume <target>`, waits until the
 //! screen has been quiet for 2 s (which covers B4i's 2 s), samples the idle
@@ -58,6 +61,13 @@ pub const FRAME_BUDGET_MS: f64 = 50.0;
 pub const PI_FRAME_MS: f64 = 16.0;
 /// Record bytes reported but not compared.
 const WHOLE_SESSION_READS: &[&str] = &["get_session_stats"];
+/// Attach actions the daemon answers from stored records. A traced attach
+/// that counts no record bytes for them has lost the attribution that
+/// `ipc.record_independence` compares.
+const RECORD_READS: &[&str] = &["bind_session", "read_branch"];
+/// The attach action whose response is a page of stored nodes, so its
+/// records make up at least half of its largest response.
+const PAGE_READ: &str = "read_branch";
 /// Quiet before the idle window, as the untraced idle cases wait.
 const IDLE_QUIET: Duration = Duration::from_secs(2);
 const QUIET_LIMIT: Duration = Duration::from_secs(15);
@@ -368,7 +378,10 @@ fn analyze(files: &[TraceFile], steps: &Steps, run: &mut Run) -> Result<Vec<Fram
         .map(|frame| (steps.of(frame.t_us, done), frame.clone()))
         .collect();
     match trace_read::attach_ipc(client, daemon, AFTER_ATTACH.as_micros() as u64) {
-        Ok(attach) => run.attach = Some(attach),
+        Ok(attach) => {
+            problems.extend(attribution(&attach));
+            run.attach = Some(attach);
+        }
         Err(problem) => problems.push(problem),
     }
     let idle = match steps.idle {
@@ -383,6 +396,40 @@ fn analyze(files: &[TraceFile], steps: &Steps, run: &mut Run) -> Result<Vec<Fram
     } else {
         Err(problems)
     }
+}
+
+/// Why `attach`'s record bytes do not measure what its requests read.
+fn attribution(attach: &AttachIpc) -> Vec<String> {
+    let mut problems = Vec::new();
+    for &action in RECORD_READS {
+        let Some(counts) = attach.actions.get(action) else {
+            problems.push(format!(
+                "the attach sent no {action}, whose record bytes B4i compares"
+            ));
+            continue;
+        };
+        match counts.record_bytes {
+            None | Some(0) => problems.push(format!(
+                "the daemon counted no record bytes for {action}, which reads stored records"
+            )),
+            Some(bytes)
+                if action == PAGE_READ && bytes.saturating_mul(2) < counts.largest_response =>
+            {
+                problems.push(format!(
+                    "the daemon counted {bytes} record bytes for a {} byte {action} page, under half of it",
+                    counts.largest_response
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for (action, jobs) in &attach.untagged_jobs {
+        problems.push(format!(
+            "{jobs} journal jobs tagged executor were queued and ran while the daemon handled \
+             {action}, so its record bytes leave them out"
+        ));
+    }
+    problems
 }
 
 /// B2f over every frame of the pass, and per cause.
@@ -597,6 +644,7 @@ mod tests {
                 ),
             ]
             .into(),
+            ..AttachIpc::default()
         }
     }
 
@@ -674,6 +722,54 @@ mod tests {
         let max = |id: &str| report.results.iter().find(|r| r.id == id).unwrap().max;
         assert_eq!(max("ipc.attach_independence"), Some(50.0));
         assert_eq!(max("ipc.record_independence"), Some(0.0));
+    }
+
+    #[test]
+    fn record_bytes_must_measure_the_reads_of_the_attach() {
+        let reads = |bind_session: Option<u64>, read_branch: Option<u64>| AttachIpc {
+            actions: [("bind_session", bind_session), ("read_branch", read_branch)]
+                .into_iter()
+                .map(|(action, record_bytes)| {
+                    (
+                        action.to_owned(),
+                        ActionIpc {
+                            requests: 1,
+                            largest_response: 74_000,
+                            record_bytes,
+                        },
+                    )
+                })
+                .collect(),
+            ..AttachIpc::default()
+        };
+        assert_eq!(
+            attribution(&reads(Some(454), Some(73_000))),
+            Vec::<String>::new()
+        );
+        // A daemon that lost a request's slot counts nothing for it.
+        let lost = attribution(&reads(Some(0), None));
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        assert!(
+            lost[0].contains("no record bytes for bind_session"),
+            "{lost:?}"
+        );
+        assert!(
+            lost[1].contains("no record bytes for read_branch"),
+            "{lost:?}"
+        );
+        // A page whose records are under half of it was partly read
+        // elsewhere.
+        let partial = attribution(&reads(Some(454), Some(30_000)));
+        assert_eq!(partial.len(), 1, "{partial:?}");
+        assert!(partial[0].contains("under half"), "{partial:?}");
+        let mut missing = reads(Some(454), Some(73_000));
+        missing.actions.remove("bind_session");
+        missing.untagged_jobs.insert("get_chat_models".into(), 2);
+        let found = attribution(&missing);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("sent no bind_session"), "{found:?}");
+        assert!(found[1].contains("2 journal jobs"), "{found:?}");
+        assert!(found[1].contains("get_chat_models"), "{found:?}");
     }
 
     #[test]

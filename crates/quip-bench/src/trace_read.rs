@@ -9,7 +9,7 @@
 //! too, so windows the harness timed select records from any process.
 
 use crate::Error;
-use quip_runtime::perf_trace::{Frame, Ipc, JournalJob, Record};
+use quip_runtime::perf_trace::{self, Frame, Ipc, JournalJob, Record};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -202,6 +202,11 @@ pub struct AttachIpc {
     pub attach_actions: BTreeSet<String>,
     /// Every action in the window.
     pub actions: BTreeMap<String, ActionIpc>,
+    /// Journal jobs tagged `executor` that were queued and ran while the
+    /// daemon handled a request in the window, by the request's action:
+    /// reads the request waited for that its record bytes leave out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub untagged_jobs: BTreeMap<String, u64>,
 }
 
 /// The B4i figures of the client trace's first attach against the daemon's
@@ -227,6 +232,10 @@ pub fn attach_ipc(
         action.requests += 1;
         action.largest_response = action.largest_response.max(ipc.resp_bytes);
     }
+    let untagged: Vec<&JournalJob> = daemon
+        .jobs()
+        .filter(|job| job.action == perf_trace::EXECUTOR)
+        .collect();
     for ipc in daemon.ipc().filter(|ipc| (from..=to).contains(&ipc.t_us)) {
         let Some(bytes) = ipc.record_bytes else {
             continue;
@@ -234,8 +243,28 @@ pub fn attach_ipc(
         if let Some(action) = attach.actions.get_mut(&ipc.action) {
             action.record_bytes = Some(action.record_bytes.unwrap_or(0).max(bytes));
         }
+        let Some(handled) = handled(ipc) else {
+            continue;
+        };
+        let during = untagged
+            .iter()
+            .filter(|job| {
+                let queued = job.t_us.saturating_sub(job.queue_us);
+                handled.contains(&queued) && handled.contains(&job.t_us.saturating_add(job.run_us))
+            })
+            .count() as u64;
+        if during > 0 {
+            *attach.untagged_jobs.entry(ipc.action.clone()).or_default() += during;
+        }
     }
     Ok(attach)
+}
+
+/// When the daemon handled a request it recorded: from its decoding to its
+/// response being ready.
+fn handled(ipc: &Ipc) -> Option<std::ops::RangeInclusive<u64>> {
+    let from = ipc.t_us.checked_add(ipc.decode_us?)?;
+    Some(from..=from.checked_add(ipc.handle_us?)?)
 }
 
 /// How far `large` exceeds `small`, per action of `large` that `include`
@@ -307,6 +336,16 @@ mod tests {
             record_bytes: Some(record_bytes),
             jobs: Some(1),
             ..Ipc::default()
+        })
+    }
+
+    fn job(t_us: u64, action: &str, queue_us: u64, run_us: u64) -> Record {
+        Record::Journal(JournalJob {
+            t_us,
+            action: action.into(),
+            queue_us,
+            run_us,
+            record_bytes: 454,
         })
     }
 
@@ -445,8 +484,17 @@ mod tests {
                 served(900, "read_branch", 9_999_999),
                 served(1_210, "bind_session", 300),
                 served(1_310, "read_branch", 60_000),
+                // Handled from 1_311 to 1_313: queued and run then, a job
+                // tagged `executor` was work the request left out.
+                job(1_312, "executor", 1, 1),
+                job(1_312, "read_branch", 1, 1),
+                // Queued before the request was decoded, or still running
+                // after its response was ready: not the request's.
+                job(1_312, "executor", 5, 1),
+                job(1_312, "executor", 1, 5),
                 served(1_510, "get_session", 300),
                 served(1_520, "get_session", 310),
+                job(1_600, "executor", 1, 1),
                 END,
             ],
             "",
@@ -473,6 +521,10 @@ mod tests {
         );
         assert_eq!(attach.actions["get_session"].record_bytes, Some(310));
         assert_eq!(attach.actions["get_display_profile"].record_bytes, None);
+        assert_eq!(
+            attach.untagged_jobs,
+            BTreeMap::from([("read_branch".to_owned(), 1)])
+        );
 
         let mut larger = attach.clone();
         larger.actions.get_mut("read_branch").unwrap().record_bytes = Some(130_000);
