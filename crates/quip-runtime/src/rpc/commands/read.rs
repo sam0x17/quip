@@ -467,7 +467,8 @@ pub(super) async fn get_last_assistant_text(shared: &Arc<Shared>) -> Outcome {
 }
 
 /// `get_commands`: extension commands, then prompt templates. Quip loads
-/// skills with its `load_skill` tool, so there are no `skill:` entries.
+/// skills with its `load_skill` tool, so there are no `skill:` entries. The
+/// extension commands are kept for the check of a `/` message.
 pub(super) async fn get_commands(shared: &Arc<Shared>) -> Outcome {
     let pool = shared.pool();
     let session_id = pool.binding.session_id;
@@ -488,6 +489,10 @@ pub(super) async fn get_commands(shared: &Arc<Shared>) -> Outcome {
     else {
         return Err(unexpected("extension commands"));
     };
+    // A `/` message is checked against this list.
+    shared
+        .command_list
+        .keep(pool.binding.generation, &extensions);
     let mut commands = Vec::new();
     for command in extensions.commands {
         commands.push(json!({

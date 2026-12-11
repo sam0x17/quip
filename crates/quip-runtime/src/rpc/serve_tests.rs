@@ -596,3 +596,114 @@ async fn abort_bash_cancels_the_running_shell_and_succeeds_without_one() {
     );
     serving.abort();
 }
+
+fn extension_command(name: &str) -> quip_types::ExtensionCommandInfo {
+    quip_types::ExtensionCommandInfo {
+        extension: "hello".into(),
+        name: name.into(),
+        description: String::new(),
+        argument_hint: None,
+    }
+}
+
+#[tokio::test]
+async fn a_slash_message_lists_the_commands_once_without_holding_up_later_changes() {
+    let fixture = fixture();
+    fixture
+        .daemon
+        .extension_commands
+        .lock()
+        .unwrap()
+        .push(extension_command("hello"));
+    // An extension that hangs at startup holds the first listing.
+    fixture.daemon.hold_listings.store(true, Ordering::SeqCst);
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    let (mut stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (_signals, receiver) = mpsc::channel(1);
+    let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+    let mut lines = BufReader::new(stdout).lines();
+    lines.next_line().await.unwrap();
+    send(
+        &mut stdin,
+        &[json!({"id": "slow", "type": "prompt", "message": "/hello Ada"})],
+    )
+    .await;
+    tokio::time::timeout(LIMIT, async {
+        while fixture.daemon.listings.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the prompt must list the commands");
+    // A read waits for the changes read before it, which the listing does
+    // not hold up.
+    send(
+        &mut stdin,
+        &[json!({"id": "mode", "type": "set_steering_mode", "mode": "all"})],
+    )
+    .await;
+    let mode = answers(&mut lines, 1).await;
+    assert_eq!(mode[0].0, "mode", "{mode:?}");
+    send(
+        &mut stdin,
+        &[json!({"id": "stop", "type": "cancel", "targetId": "slow"})],
+    )
+    .await;
+    let stopped: HashMap<_, _> = answers(&mut lines, 2).await.into_iter().collect();
+    assert_eq!(stopped["slow"]["code"], "cancelled", "{}", stopped["slow"]);
+
+    // The next lookup lists them, and later ones check that list.
+    fixture.daemon.hold_listings.store(false, Ordering::SeqCst);
+    send(
+        &mut stdin,
+        &[
+            json!({"id": "other", "type": "prompt", "message": "/goodbye"}),
+            json!({"id": "steer", "type": "steer", "message": "/goodbye"}),
+            json!({"id": "queued", "type": "follow_up", "message": "/hello Ada"}),
+        ],
+    )
+    .await;
+    let looked: HashMap<_, _> = answers(&mut lines, 3).await.into_iter().collect();
+    assert_eq!(
+        looked["other"]["code"], "unsupported",
+        "{}",
+        looked["other"]
+    );
+    assert_eq!(
+        looked["steer"]["code"], "unsupported",
+        "{}",
+        looked["steer"]
+    );
+    assert_eq!(
+        looked["queued"]["error"],
+        "Extension command \"/hello\" cannot be queued. Use prompt() or execute the command when not streaming."
+    );
+    assert_eq!(fixture.daemon.listings.load(Ordering::SeqCst), 2);
+
+    // get_commands lists them again, and messages check its list.
+    fixture
+        .daemon
+        .extension_commands
+        .lock()
+        .unwrap()
+        .push(extension_command("goodbye"));
+    send(&mut stdin, &[json!({"id": "list", "type": "get_commands"})]).await;
+    let listed = answers(&mut lines, 1).await;
+    let names: Vec<_> = listed[0].1["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("hello"), json!("goodbye")]);
+    send(
+        &mut stdin,
+        &[json!({"id": "steer", "type": "steer", "message": "/goodbye"})],
+    )
+    .await;
+    let refused = answers(&mut lines, 1).await;
+    assert_eq!(refused[0].1["code"], "invalid_request", "{:?}", refused[0]);
+    assert_eq!(fixture.daemon.listings.load(Ordering::SeqCst), 3);
+    serving.abort();
+}

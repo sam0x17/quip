@@ -10,6 +10,7 @@ mod read;
 mod session;
 mod transfers;
 
+pub(crate) use extensions::CommandList;
 pub(crate) use jobs::Jobs;
 
 use super::{
@@ -152,7 +153,7 @@ pub(crate) async fn run(
         "compact" => return jobs::compact(shared, ticket, slot, record).await,
         "bash" => return jobs::bash(shared, request, slot, record).await,
         "prompt" => return extensions::prompt(shared, slot, record).await,
-        "steer" | "follow_up" => extensions::queue(shared, command, record).await?,
+        "steer" | "follow_up" => extensions::queue(shared, slot, command, record).await?,
         _ => read(shared, command, record).await?,
     };
     Ok(data.into())

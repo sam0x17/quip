@@ -235,6 +235,8 @@ pub(crate) struct Shared {
     pub context: Context,
     /// The compactions this process runs.
     pub jobs: commands::Jobs,
+    /// The bound chat's extension commands, as last listed.
+    pub command_list: commands::CommandList,
     /// The generation of the newest binding.
     generation: AtomicU64,
 }
@@ -290,6 +292,7 @@ impl Shared {
             tuning,
             context,
             jobs: commands::Jobs::default(),
+            command_list: commands::CommandList::default(),
             generation,
         }
     }

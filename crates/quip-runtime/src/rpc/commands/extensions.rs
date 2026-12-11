@@ -13,17 +13,30 @@
 //!
 //! An extension command never waits in the queue: `steer` and `follow_up`
 //! refuse one. Prompts that start or steer a turn are not served yet.
+//!
+//! A message is checked against the chat's commands as `get_commands` last
+//! listed them. Listing starts every enabled extension, so only the first
+//! `/` message of a binding before any `get_commands` lists them itself,
+//! and it gives up its place in the order of the changes first.
 
 use super::{Answer, Data, Outcome, fields};
-use crate::rpc::{Shared, daemon_error, pool::Lease, requests::Slot, unexpected};
+use crate::rpc::{
+    Shared, daemon_error,
+    pool::{Lease, Pool},
+    requests::Slot,
+    unexpected,
+};
 use quip_types::{
-    ClientAction, CommandId, ExtensionCommandInfo, ExtensionCommandOutcome,
-    ExtensionCommandRequest, MAX_EXTENSION_COMMAND_ARGUMENT_BYTES, ServerResult, SessionId,
+    ClientAction, CommandId, ExtensionCommandInfo, ExtensionCommandList, ExtensionCommandOutcome,
+    ExtensionCommandRequest, MAX_EXTENSION_COMMAND_ARGUMENT_BYTES, ServerResult,
     rpc::{RpcError, RpcErrorCode},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// The daemon bounds each call by the extension's own timeout (at most ten
 /// minutes) plus startup and cancellation grace. Listing starts every
@@ -67,23 +80,103 @@ async fn ask(lease: &mut Lease, action: ClientAction) -> Result<ServerResult, Rp
         .map_err(daemon_error)
 }
 
-/// The chat's extension command called `name`, if any.
+/// The bound chat's extension commands as the daemon last listed them.
+#[derive(Default)]
+pub(crate) struct CommandList {
+    listed: Mutex<Option<Listed>>,
+    /// Held by the message that lists them, so messages sent together list
+    /// them once.
+    listing: tokio::sync::Mutex<()>,
+}
+
+struct Listed {
+    /// The binding whose chat was listed.
+    generation: u64,
+    commands: Arc<[ExtensionCommandInfo]>,
+}
+
+impl CommandList {
+    /// Keeps the commands listed for the `generation`th binding. A listing
+    /// that reports a diagnostic, as when an extension could not start or
+    /// the daemon was too busy to start one, is not kept, so the next
+    /// message lists them again.
+    pub fn keep(&self, generation: u64, list: &ExtensionCommandList) {
+        if !list.diagnostics.is_empty() {
+            return self.forget(generation);
+        }
+        let mut listed = self.listed.lock().expect("command list lock");
+        if listed
+            .as_ref()
+            .is_none_or(|listed| listed.generation <= generation)
+        {
+            *listed = Some(Listed {
+                generation,
+                commands: list.commands.clone().into(),
+            });
+        }
+    }
+
+    /// Forgets the commands of the `generation`th binding.
+    fn forget(&self, generation: u64) {
+        let mut listed = self.listed.lock().expect("command list lock");
+        if listed
+            .as_ref()
+            .is_some_and(|listed| listed.generation == generation)
+        {
+            *listed = None;
+        }
+    }
+
+    fn get(&self, generation: u64) -> Option<Arc<[ExtensionCommandInfo]>> {
+        let listed = self.listed.lock().expect("command list lock");
+        listed
+            .as_ref()
+            .filter(|listed| listed.generation == generation)
+            .map(|listed| listed.commands.clone())
+    }
+}
+
+/// The chat's extension command called `name`, if any, from the commands
+/// last listed, else from a listing on `lease`, opened when needed.
 async fn find(
-    lease: &mut Lease,
-    session_id: SessionId,
+    shared: &Shared,
+    pool: &Arc<Pool>,
+    lease: &mut Option<Lease>,
     name: &str,
 ) -> Result<Option<ExtensionCommandInfo>, RpcError> {
-    let list = ClientAction::ListExtensionCommands {
-        session_id,
-        reload: false,
+    let generation = pool.binding.generation;
+    let list = &shared.command_list;
+    let mut commands = list.get(generation);
+    let _listing = match commands {
+        Some(_) => None,
+        None => {
+            let listing = list.listing.lock().await;
+            commands = list.get(generation);
+            Some(listing)
+        }
     };
-    let ServerResult::ExtensionCommands(list) = ask(lease, list).await? else {
-        return Err(unexpected("extension commands"));
+    let commands = match commands {
+        Some(commands) => commands,
+        None => {
+            let list = ClientAction::ListExtensionCommands {
+                session_id: pool.binding.session_id,
+                reload: false,
+            };
+            let lease = match lease {
+                Some(lease) => lease,
+                None => lease.insert(pool.dedicated().await?),
+            };
+            let ServerResult::ExtensionCommands(list) = ask(lease, list).await? else {
+                return Err(unexpected("extension commands"));
+            };
+            shared.command_list.keep(generation, &list);
+            list.commands.into()
+        }
     };
-    Ok(list
-        .commands
-        .into_iter()
-        .find(|command| command.name == name))
+    Ok(commands
+        .iter()
+        .find(|command| command.name == name)
+        .cloned())
 }
 
 fn not_served(command: &str) -> RpcError {
@@ -104,9 +197,11 @@ pub(super) async fn prompt(
         return Err(not_served("prompt"));
     };
     let pool = shared.pool();
-    let session_id = pool.binding.session_id;
-    let mut lease = pool.dedicated().await?;
-    let Some(command) = find(&mut lease, session_id, invocation.name).await? else {
+    // The command changes nothing in the chat, so neither its lookup nor
+    // the command holds up the changes read after it.
+    slot.leave();
+    let mut lease = None;
+    let Some(command) = find(shared, &pool, &mut lease, invocation.name).await? else {
         return Err(not_served("prompt"));
     };
     if invocation.arguments.len() > MAX_EXTENSION_COMMAND_ARGUMENT_BYTES {
@@ -114,20 +209,25 @@ pub(super) async fn prompt(
             "Extension command arguments exceed 16 KiB.",
         ));
     }
-    // The command runs beside the changes read after it.
-    slot.leave();
+    let mut lease = match lease {
+        Some(lease) => lease,
+        None => pool.dedicated().await?,
+    };
     let run = ExtensionCommandRequest {
-        session_id,
+        session_id: pool.binding.session_id,
         extension: command.extension,
         command: command.name,
         arguments: invocation.arguments.to_owned(),
     };
-    let ServerResult::ExtensionCommand(outcome) =
-        ask(&mut lease, ClientAction::RunExtensionCommand(Box::new(run))).await?
+    let ran = ask(&mut lease, ClientAction::RunExtensionCommand(Box::new(run))).await;
+    drop(lease);
+    let ServerResult::ExtensionCommand(outcome) = ran.inspect_err(|_| {
+        // The list may name a command the chat no longer has.
+        shared.command_list.forget(pool.binding.generation);
+    })?
     else {
         return Err(unexpected("extension command"));
     };
-    drop(lease);
     for record in records(&outcome) {
         let line = serde_json::to_vec(&record).expect("records serialize");
         shared.output.event(line).await;
@@ -174,12 +274,18 @@ fn records(outcome: &ExtensionCommandOutcome) -> Vec<Value> {
 }
 
 /// `steer` and `follow_up`: an extension command cannot wait in the queue.
-pub(super) async fn queue(shared: &Arc<Shared>, command: &str, record: Value) -> Outcome {
+pub(super) async fn queue(
+    shared: &Arc<Shared>,
+    slot: &mut Slot,
+    command: &str,
+    record: Value,
+) -> Outcome {
     let Message { message } = fields(command, record)?;
     if let Some(invocation) = Invocation::parse(&message) {
         let pool = shared.pool();
-        let mut lease = pool.dedicated().await?;
-        if find(&mut lease, pool.binding.session_id, invocation.name)
+        // Nothing is queued yet, so the lookup holds up no change.
+        slot.leave();
+        if find(shared, &pool, &mut None, invocation.name)
             .await?
             .is_some()
         {
@@ -199,6 +305,46 @@ pub(super) async fn queue(shared: &Arc<Shared>, command: &str, record: Value) ->
 mod tests {
     use super::*;
     use quip_types::ExtensionPanel;
+
+    #[test]
+    fn the_list_kept_is_the_newest_binding_s_without_diagnostics() {
+        let list = CommandList::default();
+        let listing = |names: &[&str], diagnostics: &[&str]| ExtensionCommandList {
+            commands: names
+                .iter()
+                .map(|name| ExtensionCommandInfo {
+                    extension: "hello".into(),
+                    name: (*name).into(),
+                    description: String::new(),
+                    argument_hint: None,
+                })
+                .collect(),
+            diagnostics: diagnostics.iter().map(|text| (*text).into()).collect(),
+        };
+        let names = |generation| {
+            list.get(generation).map(|commands| {
+                commands
+                    .iter()
+                    .map(|command| command.name.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(names(0), None);
+        list.keep(1, &listing(&["hello"], &[]));
+        assert_eq!(names(1), Some(vec!["hello".to_owned()]));
+        assert_eq!(names(0), None, "another binding's chat has its own");
+        // A command still running on the last binding lists that chat.
+        list.keep(0, &listing(&["old"], &[]));
+        assert_eq!(names(1), Some(vec!["hello".to_owned()]));
+        // A listing an extension failed is listed again next time.
+        list.keep(1, &listing(&[], &["too many chats are using extensions"]));
+        assert_eq!(names(1), None);
+        list.keep(2, &listing(&["bye"], &[]));
+        list.forget(1);
+        assert_eq!(names(2), Some(vec!["bye".to_owned()]));
+        list.forget(2);
+        assert_eq!(names(2), None);
+    }
 
     #[test]
     fn a_command_is_named_up_to_the_first_space() {

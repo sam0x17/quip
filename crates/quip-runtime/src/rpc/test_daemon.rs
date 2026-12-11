@@ -3,16 +3,17 @@
 //! when it binds, `WaitEvents` from a list of events, an export that sends
 //! its first chunk and never the second, durable commands once the test
 //! releases them, a shell command's records from a script, and reads of the
-//! blobs it holds, refuses anything else as not found, and counts
-//! connections and requests.
+//! blobs it holds, the chat's extension commands from a list, refuses
+//! anything else as not found, and counts connections and requests.
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
     Branch, BranchId, ChatModelPreferences, ChatModelState, ClientAction, ClientRequest, Command,
     CommandOutcome, CommandResult, ConversationNode, DisplayProfile, ErrorCode, EventWait,
-    JournalEvent, PROTOCOL_VERSION, ProtocolError, SESSION_TRANSFER_CHUNK_BYTES, ServerResponse,
-    ServerResult, Session, SessionId, SessionTransferAction, SessionTransferResult,
-    UserShellAction, UserShellRecord, UserShellRequest, UserShellStatus,
+    ExtensionCommandInfo, ExtensionCommandList, JournalEvent, PROTOCOL_VERSION, ProtocolError,
+    ResourceInventory, SESSION_TRANSFER_CHUNK_BYTES, ServerResponse, ServerResult, Session,
+    SessionId, SessionTransferAction, SessionTransferResult, UserShellAction, UserShellRecord,
+    UserShellRequest, UserShellStatus,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -70,6 +71,13 @@ pub(crate) struct FakeDaemon {
     /// and no events, once `release` is notified.
     pub commands: Arc<AtomicUsize>,
     pub release: Arc<Notify>,
+    /// The chat's extension commands, which a listing answers.
+    pub extension_commands: Arc<Mutex<Vec<ExtensionCommandInfo>>>,
+    /// Listings of the extension commands asked for.
+    pub listings: Arc<AtomicUsize>,
+    /// While set, a listing is never answered, as with an extension that
+    /// hangs at startup.
+    pub hold_listings: Arc<AtomicBool>,
 }
 
 pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
@@ -308,6 +316,19 @@ impl FakeDaemon {
                     last_event: 0,
                     result: CommandResult::Session(session(session_id, 0)),
                 })))
+            }
+            ClientAction::ListExtensionCommands { .. } => {
+                self.listings.fetch_add(1, Ordering::SeqCst);
+                if self.hold_listings.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(ServerResult::ExtensionCommands(ExtensionCommandList {
+                    commands: self.extension_commands.lock().unwrap().clone(),
+                    diagnostics: Vec::new(),
+                }))
+            }
+            ClientAction::GetSessionResources { .. } => {
+                Ok(ServerResult::SessionResources(ResourceInventory::default()))
             }
             ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
             ClientAction::GetGoalCard { .. } => Ok(ServerResult::GoalCard(None)),
