@@ -2,6 +2,7 @@
 //! `Warning: <msg>` in yellow on stderr, one per line. Any error ends the
 //! process with exit code 1 before a chat opens or the terminal changes.
 
+use crate::argv::Refused;
 use quip_runtime::chat_setup::{Diagnostic, DiagnosticKind};
 use std::{
     error::Error,
@@ -84,6 +85,59 @@ pub fn defer(diagnostics: Vec<Diagnostic>) -> Result<Deferred, CliDiagnostics> {
         return Err(CliDiagnostics(diagnostics));
     }
     Ok(Deferred(diagnostics))
+}
+
+/// The diagnostics of a chat command line from which clap refused the
+/// options in `refused`, as the reference CLI reports such options, after
+/// the chat flags' own diagnostics in `flags`.
+///
+/// A short option the command does not define, or one without its value,
+/// gives `Unknown option: -x` each time. `--name` without its value gives
+/// `--name requires a value`, and `--tui-mode` without a value or with
+/// another gives its own error. These follow `flags`. Long options the
+/// command does not define, or that lack their value, give one error that
+/// names each once, `Unknown option: --a` or `Unknown options: --a, --b`,
+/// last, and only when nothing before it is an error, as the reference
+/// checks them only once the rest of the command line passed.
+pub fn with_refused(mut flags: Vec<Diagnostic>, refused: Vec<Refused>) -> Vec<Diagnostic> {
+    let mut long = Vec::new();
+    for option in refused {
+        let message = match option {
+            Refused::MissingValue(flag) if flag == "--name" || flag == "-n" => {
+                "--name requires a value".to_owned()
+            }
+            Refused::MissingValue(flag) if flag == "--tui-mode" => {
+                "--tui-mode requires regular or fullscreen".to_owned()
+            }
+            Refused::InvalidValue { flag, value } if flag == "--tui-mode" => {
+                format!("Invalid TUI mode \"{value}\". Valid values: regular, fullscreen")
+            }
+            Refused::InvalidValue { flag, value } => {
+                format!("Invalid value \"{value}\" for {flag}")
+            }
+            Refused::Unknown(flag) | Refused::MissingValue(flag) => {
+                if flag.starts_with("--") {
+                    if !long.contains(&flag) {
+                        long.push(flag);
+                    }
+                    continue;
+                }
+                format!("Unknown option: {flag}")
+            }
+        };
+        flags.push(Diagnostic::error(message));
+    }
+    let stopped = flags
+        .iter()
+        .any(|diagnostic| diagnostic.kind == DiagnosticKind::Error);
+    if !stopped && !long.is_empty() {
+        let plural = if long.len() == 1 { "" } else { "s" };
+        flags.push(Diagnostic::error(format!(
+            "Unknown option{plural}: {}",
+            long.join(", ")
+        )));
+    }
+    flags
 }
 
 /// Writes each diagnostic to stderr, colored as Pi colors it when stderr is
@@ -198,6 +252,71 @@ mod tests {
         assert!(report(vec![Diagnostic::warning("w")]).is_ok());
         let stopped = report(vec![Diagnostic::warning("w"), Diagnostic::error("e")]).unwrap_err();
         assert_eq!(stopped.to_string(), "Warning: w\nError: e");
+    }
+
+    fn texts(diagnostics: Vec<Diagnostic>) -> Vec<String> {
+        diagnostics.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn refused_options_read_as_the_reference_reports_them() {
+        let unknown = |flag: &str| Refused::Unknown(flag.into());
+        let missing = |flag: &str| Refused::MissingValue(flag.into());
+        assert_eq!(
+            texts(with_refused(Vec::new(), vec![unknown("--foo")])),
+            ["Error: Unknown option: --foo"]
+        );
+        // Long options together, each once, after the other errors' check.
+        assert_eq!(
+            texts(with_refused(
+                vec![Diagnostic::warning("w")],
+                vec![unknown("--foo"), missing("--model"), unknown("--foo")],
+            )),
+            ["Warning: w", "Error: Unknown options: --foo, --model"]
+        );
+        // Short options each, in order, and then no long ones.
+        assert_eq!(
+            texts(with_refused(
+                Vec::new(),
+                vec![
+                    unknown("-x"),
+                    unknown("--foo"),
+                    missing("-t"),
+                    unknown("-x")
+                ],
+            )),
+            [
+                "Error: Unknown option: -x",
+                "Error: Unknown option: -t",
+                "Error: Unknown option: -x",
+            ]
+        );
+        assert_eq!(
+            texts(with_refused(
+                vec![Diagnostic::error("--tools: bad")],
+                vec![unknown("--foo")],
+            )),
+            ["Error: --tools: bad"]
+        );
+        assert_eq!(
+            texts(with_refused(
+                Vec::new(),
+                vec![
+                    missing("--name"),
+                    missing("--tui-mode"),
+                    Refused::InvalidValue {
+                        flag: "--tui-mode".into(),
+                        value: "wide".into(),
+                    },
+                ],
+            )),
+            [
+                "Error: --name requires a value",
+                "Error: --tui-mode requires regular or fullscreen",
+                "Error: Invalid TUI mode \"wide\". Valid values: regular, fullscreen",
+            ]
+        );
+        assert!(with_refused(Vec::new(), Vec::new()).is_empty());
     }
 
     #[test]

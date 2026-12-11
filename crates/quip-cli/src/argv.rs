@@ -8,9 +8,19 @@
 //! subcommand and after `resume` or `continue`. Nothing after `--` and no flag
 //! value changes, and how many values a flag takes comes from the clap
 //! definition itself.
+//!
+//! [`read_leniently`] reads a command line clap refused once more without
+//! each option it refused, so that a chat command line can report them all
+//! in the reference CLI's words along with its other flags' diagnostics.
 
-use clap::{Arg, Command};
-use std::ffi::{OsStr, OsString};
+use clap::{
+    Arg, ArgMatches, Command,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
+use std::{
+    ffi::{OsStr, OsString},
+    ops::Range,
+};
 
 /// Pi's multi-character short flags and the long flags they stand for. Each
 /// is rewritten only when its long flag exists, so the table can name flags
@@ -166,6 +176,148 @@ fn skip_values(
     }
 }
 
+/// An option clap refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// An option the command does not define, as clap names it: `--name`
+    /// for `--name=value`, and `-x` for the `x` of a cluster such as `-px`.
+    Unknown(String),
+    /// An option without the value it takes, by its long spelling, or by
+    /// its short one when it has no long one.
+    MissingValue(String),
+    /// An option with a fixed set of values given another one.
+    InvalidValue { flag: String, value: String },
+}
+
+/// Reads `args`, the program name first, with `command`, leaving out each
+/// option it refuses as unknown, as missing its value or, for an option
+/// with a fixed set of values, as given another one, with that value.
+/// Returns what it read and the options it left out, in command-line order,
+/// or `None` when another error remains, which then stands as clap reports
+/// it.
+pub fn read_leniently(
+    args: &[OsString],
+    mut command: Command,
+) -> Option<(ArgMatches, Vec<Refused>)> {
+    let mut args = args.to_vec();
+    // Where each argument left stood on the command line, since clap can
+    // refuse a later argument before an earlier option's missing value.
+    let mut positions: Vec<usize> = (0..args.len()).collect();
+    let mut refused = Vec::new();
+    // Each pass leaves out at least one argument after the program name.
+    for _ in 0..args.len() {
+        let error = match command.try_get_matches_from_mut(&args) {
+            Ok(matches) => {
+                refused.sort_by_key(|(position, _)| *position);
+                return Some((
+                    matches,
+                    refused.into_iter().map(|(_, option)| option).collect(),
+                ));
+            }
+            Err(error) => error,
+        };
+        let failure = Failure::of(&error);
+        let at = stopped_at(&mut command, &args, &failure);
+        let (problem, range) = classify(&error, &args, at)?;
+        refused.push((positions[range.start], problem));
+        args.drain(range.clone());
+        positions.drain(range);
+    }
+    None
+}
+
+/// What identifies a parse error: its kind, the argument it names and the
+/// value it names.
+#[derive(Debug, PartialEq, Eq)]
+struct Failure {
+    kind: ErrorKind,
+    argument: Option<String>,
+    value: Option<String>,
+}
+
+impl Failure {
+    fn of(error: &clap::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            argument: context(error, ContextKind::InvalidArg),
+            value: context(error, ContextKind::InvalidValue),
+        }
+    }
+}
+
+fn context(error: &clap::Error, kind: ContextKind) -> Option<String> {
+    match error.get(kind)? {
+        ContextValue::String(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// The index of the argument clap stopped at in `args`, which fail as
+/// `failure` says. Clap reads arguments in order and stops at the first it
+/// refuses, so every prefix that holds that argument fails the same way. A
+/// shorter prefix can fail the same way only by cutting an option off from
+/// its value, so the argument is the first of the last run of prefixes
+/// that fail as the whole line does.
+fn stopped_at(command: &mut Command, args: &[OsString], failure: &Failure) -> usize {
+    let mut at = args.len().saturating_sub(1);
+    while at > 1
+        && command
+            .try_get_matches_from_mut(&args[..at])
+            .is_err_and(|error| Failure::of(&error) == *failure)
+    {
+        at -= 1;
+    }
+    at
+}
+
+/// What clap refused at the argument `at`, and the arguments to leave out
+/// for it: the option, with its value when it has one.
+fn classify(error: &clap::Error, args: &[OsString], at: usize) -> Option<(Refused, Range<usize>)> {
+    let named = context(error, ContextKind::InvalidArg)?;
+    // A value of an option, such as `--tui-mode <TUI_MODE>`, is named with
+    // its value names.
+    let flag = named.split_whitespace().next()?.to_owned();
+    if !flag.starts_with('-') || flag == "-" {
+        return None;
+    }
+    match error.kind() {
+        ErrorKind::UnknownArgument => Some((Refused::Unknown(flag), at..at + 1)),
+        ErrorKind::InvalidValue => {
+            let value = context(error, ContextKind::InvalidValue).unwrap_or_default();
+            let token = args.get(at)?.to_string_lossy();
+            let is_option = token.starts_with('-') && token != "-";
+            let (given, range) = if !is_option {
+                // Clap stopped at the value, which follows its option.
+                (Some(value.clone()), at.checked_sub(1)?..at + 1)
+            } else if let Some((_, attached)) = token
+                .strip_prefix("--")
+                .and_then(|long| long.split_once('='))
+            {
+                (Some(attached.to_owned()), at..at + 1)
+            } else {
+                match args.get(at + 1).map(|next| next.to_string_lossy()) {
+                    // A shorter prefix that cut the option off from its value
+                    // failed the same way.
+                    Some(next) if next == value && (!next.starts_with('-') || next == "-") => {
+                        (Some(value.clone()), at..at + 2)
+                    }
+                    _ => (None, at..at + 1),
+                }
+            };
+            let fixed = matches!(
+                error.get(ContextKind::ValidValue),
+                Some(ContextValue::Strings(values)) if !values.is_empty()
+            );
+            match given {
+                None if value.is_empty() => Some((Refused::MissingValue(flag), range)),
+                Some(value) if fixed => Some((Refused::InvalidValue { flag, value }, range)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +468,115 @@ mod tests {
             run(command(), &["-ne", "-nt", "-na"]),
             ["-ne", "--no-tools", "-na"]
         );
+    }
+
+    /// Reads `argv` leniently with Quip's command, as its arguments and the
+    /// options left out.
+    fn lenient(argv: &[&str]) -> Option<(crate::Arguments, Vec<Refused>)> {
+        use clap::FromArgMatches;
+        let args: Vec<OsString> = std::iter::once("quip")
+            .chain(argv.iter().copied())
+            .map(OsString::from)
+            .collect();
+        let (mut matches, refused) = read_leniently(&args, crate::Arguments::command())?;
+        Some((
+            crate::Arguments::from_arg_matches_mut(&mut matches).unwrap(),
+            refused,
+        ))
+    }
+
+    fn unknown(flag: &str) -> Refused {
+        Refused::Unknown(flag.into())
+    }
+
+    fn missing(flag: &str) -> Refused {
+        Refused::MissingValue(flag.into())
+    }
+
+    fn invalid(value: &str) -> Refused {
+        Refused::InvalidValue {
+            flag: "--tui-mode".into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn a_lenient_read_leaves_out_each_refused_option_in_command_line_order() {
+        for (argv, expected, prompt) in [
+            (
+                &["--foo", "hello"][..],
+                vec![unknown("--foo")],
+                &["hello"][..],
+            ),
+            (&["--foo=bar", "hi"], vec![unknown("--foo")], &["hi"]),
+            (
+                &["hi", "-x", "-y"],
+                vec![unknown("-x"), unknown("-y")],
+                &["hi"],
+            ),
+            // A cluster is left out whole and named by its refused letter.
+            (&["-pz", "hi"], vec![unknown("-z")], &["hi"]),
+            // Only the last `--model` lacks its value.
+            (&["--model", "a", "--model"], vec![missing("--model")], &[]),
+            (&["hi", "-t"], vec![missing("-t")], &["hi"]),
+            (&["-n"], vec![missing("--name")], &[]),
+            (&["--session"], vec![missing("--session")], &[]),
+            // A fixed set of values: missing, empty, or another.
+            (&["--tui-mode"], vec![missing("--tui-mode")], &[]),
+            (&["--tui-mode", "", "hi"], vec![invalid("")], &["hi"]),
+            (
+                &["--tui-mode", "wide", "hi"],
+                vec![invalid("wide")],
+                &["hi"],
+            ),
+            (&["--tui-mode=wide", "hi"], vec![invalid("wide")], &["hi"]),
+            // Clap refuses `-x` before the missing value it follows.
+            (
+                &["-y", "--tui-mode", "-x", "--foo"],
+                vec![
+                    unknown("-y"),
+                    missing("--tui-mode"),
+                    unknown("-x"),
+                    unknown("--foo"),
+                ],
+                &[],
+            ),
+        ] {
+            let (arguments, refused) = lenient(argv).unwrap_or_else(|| panic!("{argv:?}"));
+            assert_eq!(refused, expected, "{argv:?}");
+            assert_eq!(arguments.prompt, prompt, "{argv:?}");
+        }
+        let (arguments, refused) = lenient(&["--model", "a", "--model"]).unwrap();
+        assert_eq!(arguments.chat.model.as_deref(), Some("a"));
+        assert_eq!(refused.len(), 1);
+        // A subcommand's options too; the caller decides what to report.
+        let (arguments, refused) = lenient(&["resume", "--foo", "-t"]).unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(crate::Action::Resume { .. })
+        ));
+        assert_eq!(refused, [unknown("--foo"), missing("-t")]);
+        let (arguments, refused) = lenient(&["status", "--foo"]).unwrap();
+        assert!(matches!(arguments.command, Some(crate::Action::Status)));
+        assert_eq!(refused, [unknown("--foo")]);
+        let (_, refused) = lenient(&["--model", "a"]).unwrap();
+        assert!(refused.is_empty());
+    }
+
+    /// Any other error stands, as clap reports it.
+    #[test]
+    fn a_lenient_read_gives_up_on_other_errors() {
+        for argv in [
+            &["--resume", "--continue"][..],
+            &["--foo", "--resume", "--continue"],
+            &["--state-dir", ""],
+            &["--state-dir="],
+            &["resume", "a", "b"],
+            &["--session", "not-an-id"],
+            &["--help"],
+        ] {
+            assert!(lenient(argv).is_none(), "{argv:?}");
+        }
     }
 
     #[test]

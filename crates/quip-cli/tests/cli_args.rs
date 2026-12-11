@@ -144,3 +144,168 @@ fn a_name_that_cannot_be_used_exits_1() {
         fixture.refused(arguments, stderr);
     }
 }
+
+/// An option a chat command line does not define, or one without its
+/// value, is reported as the reference CLI reports it, after the chat flags'
+/// own diagnostics, and exits 1, before the help or the version too.
+#[test]
+fn an_unknown_option_or_a_missing_value_exits_1_in_the_reference_words() {
+    let fixture = Fixture::new();
+    let thinking = "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max\n";
+    for (arguments, stderr) in [
+        (&["--foo"][..], "Error: Unknown option: --foo\n".to_owned()),
+        // The next argument is not taken for the option's value.
+        (
+            &["--foo=1", "--foo", "bar", "hello"],
+            "Error: Unknown option: --foo\n".to_owned(),
+        ),
+        (
+            &["-p", "--foo", "--bar", "hi"],
+            "Error: Unknown options: --foo, --bar\n".to_owned(),
+        ),
+        (
+            &["hello", "-x", "-y"],
+            "Error: Unknown option: -x\nError: Unknown option: -y\n".to_owned(),
+        ),
+        (&["-pz", "hi"], "Error: Unknown option: -z\n".to_owned()),
+        (&["-5"], "Error: Unknown option: -5\n".to_owned()),
+        // An option at the end without its value.
+        (&["--model"], "Error: Unknown option: --model\n".to_owned()),
+        (
+            &["--session"],
+            "Error: Unknown option: --session\n".to_owned(),
+        ),
+        (
+            &["-p", "hi", "-t"],
+            "Error: Unknown option: -t\n".to_owned(),
+        ),
+        (&["--name"], "Error: --name requires a value\n".to_owned()),
+        (&["hi", "-n"], "Error: --name requires a value\n".to_owned()),
+        (
+            &["--tui-mode"],
+            "Error: --tui-mode requires regular or fullscreen\n".to_owned(),
+        ),
+        (
+            &["--tui-mode", "wide"],
+            "Error: Invalid TUI mode \"wide\". Valid values: regular, fullscreen\n".to_owned(),
+        ),
+        // After `resume` and `continue`.
+        (
+            &["resume", "--foo"],
+            "Error: Unknown option: --foo\n".to_owned(),
+        ),
+        (
+            &["continue", "-x"],
+            "Error: Unknown option: -x\n".to_owned(),
+        ),
+        (
+            &["resume", "--model"],
+            "Error: Unknown option: --model\n".to_owned(),
+        ),
+        // The flags' own diagnostics come first. A long option is reported
+        // only when nothing before it is an error.
+        (
+            &["--thinking", "bogus", "--foo"],
+            format!("{thinking}Error: Unknown option: --foo\n"),
+        ),
+        (
+            &["-t", "read,+grep", "--foo"],
+            "Error: -t: tool names cannot be mixed with +name or -name entries\n".to_owned(),
+        ),
+        (&["-x", "--foo"], "Error: Unknown option: -x\n".to_owned()),
+        (
+            &["--offline", "-x"],
+            "Error: --offline is not supported yet\nError: Unknown option: -x\n".to_owned(),
+        ),
+        // Before the help and the version.
+        (
+            &["--help", "--foo"],
+            "Error: Unknown option: --foo\n".to_owned(),
+        ),
+        (&["-x", "-h"], "Error: Unknown option: -x\n".to_owned()),
+        (
+            &["--version", "-n"],
+            "Error: --name requires a value\n".to_owned(),
+        ),
+    ] {
+        fixture.refused(arguments, &stderr);
+    }
+}
+
+/// Other commands keep clap's own error and its exit code 2, and so do the
+/// chat options' conflicts.
+#[test]
+fn other_commands_and_conflicts_keep_the_parsers_error() {
+    let fixture = Fixture::new();
+    for (arguments, error) in [
+        (&["status", "--foo"][..], "unexpected argument '--foo'"),
+        (&["session", "list", "-x"], "unexpected argument '-x'"),
+        (
+            &["session", "rename"],
+            "required arguments were not provided",
+        ),
+        (
+            &["--resume", "--continue"],
+            "'--resume' cannot be used with '--continue'",
+        ),
+        (
+            &["--no-session", "-c"],
+            "'--ephemeral' cannot be used with '--continue'",
+        ),
+        (&["resume", "not-an-id"], "invalid value 'not-an-id'"),
+    ] {
+        let output = fixture.run(arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("error: "), "{arguments:?}: {stderr}");
+        assert!(stderr.contains(error), "{arguments:?}: {stderr}");
+        assert_eq!(
+            fixture.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{arguments:?}"
+        );
+    }
+}
+
+/// The help and the version still print when the chat flags are valid.
+#[test]
+fn the_help_and_the_version_print_without_a_refused_option() {
+    let fixture = Fixture::new();
+    for arguments in [&["--help"][..], &["-n", "x", "-h"], &["--version"]] {
+        let output = fixture.run(arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
+        assert!(!output.stdout.is_empty(), "{arguments:?}");
+    }
+    let help = String::from_utf8(fixture.run(&["--help"]).stdout).unwrap();
+    for line in [
+        "-n, --name <NAME>",
+        "-r, --resume",
+        "-c, --continue",
+        "[alias: --no-session]",
+    ] {
+        assert!(help.contains(line), "{line}: {help}");
+    }
+}
+
+/// Another subcommand refuses the chat flags, and a chat alias.
+#[test]
+fn another_subcommand_refuses_the_chat_flags_and_aliases() {
+    let fixture = Fixture::new();
+    for (arguments, stderr) in [
+        (
+            &["-n", "x", "status"][..],
+            "quip: chat flags apply to chat commands only\n",
+        ),
+        (
+            &["-c", "status"],
+            "quip: choose a chat alias or a subcommand, not both\n",
+        ),
+        (
+            &["--no-session", "status"],
+            "quip: choose a chat alias or a subcommand, not both\n",
+        ),
+    ] {
+        fixture.refused(arguments, stderr);
+    }
+}

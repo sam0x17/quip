@@ -542,14 +542,13 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = match Arguments::try_parse_from(&argv) {
         Ok(arguments) => arguments,
         Err(error) => {
-            // The chat flags are checked before the help or the version is
-            // printed, and an error among them exits 1 instead.
-            if matches!(
-                error.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) && let Some(flag_diagnostics) = diagnostics_beside_help(&argv)
-            {
-                diagnostics::report(flag_diagnostics)?;
+            // A chat command line reports the options clap refused in the
+            // reference CLI's words, after its chat flags' diagnostics, and
+            // exits 1. Its flags are checked before the help or the version
+            // is printed too, and an error among them exits 1 instead. Other
+            // command lines keep clap's error.
+            if let Some(found) = chat_line_diagnostics(&argv) {
+                diagnostics::report(found)?;
             }
             error.exit()
         }
@@ -589,12 +588,14 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(run(arguments))
 }
 
-/// The chat flag diagnostics of a chat command line that asks for help or
-/// the version, which clap answers as soon as it reads `--help` or
-/// `--version`. The command line is read again with those as plain
-/// switches, so every chat flag is checked wherever it stands. A command
-/// line for another command, or one that still does not parse, has none.
-fn diagnostics_beside_help(argv: &[std::ffi::OsString]) -> Option<Vec<chat_setup::Diagnostic>> {
+/// The diagnostics of a chat command line clap refused, or that asks for
+/// the help or the version, which clap answers as soon as it reads `--help`
+/// or `--version`. The command line is read again with those as plain
+/// switches and without each option clap refused as unknown or missing its
+/// value, so every chat flag is checked wherever it stands, and the refused
+/// options are reported after them. A command line for another command, or
+/// one that still does not parse, has none, and clap's error stands.
+fn chat_line_diagnostics(argv: &[std::ffi::OsString]) -> Option<Vec<chat_setup::Diagnostic>> {
     use clap::{Arg, ArgAction, FromArgMatches};
     let plain = |command: clap::Command| {
         command
@@ -616,13 +617,13 @@ fn diagnostics_beside_help(argv: &[std::ffi::OsString]) -> Option<Vec<chat_setup
     let command = plain(Arguments::command())
         .mut_subcommand("resume", plain)
         .mut_subcommand("continue", plain);
-    let mut matches = command.try_get_matches_from(argv).ok()?;
+    let (mut matches, refused) = argv::read_leniently(argv, command)?;
     let arguments = Arguments::from_arg_matches_mut(&mut matches).ok()?;
     matches!(
         arguments.command,
         None | Some(Action::Resume { .. } | Action::Continue { .. })
     )
-    .then(|| arguments.chat_flags().setup().1)
+    .then(|| diagnostics::with_refused(arguments.chat_flags().setup().1, refused))
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
