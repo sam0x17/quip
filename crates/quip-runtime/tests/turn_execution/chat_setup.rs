@@ -37,6 +37,19 @@ async fn session(client: &mut Client, session_id: SessionId) -> Session {
     session
 }
 
+/// [`chat_setup::apply`], returning the warnings it reported.
+async fn apply(
+    client: &mut Client,
+    session_id: SessionId,
+    setup: &chat_setup::PreparedSetup,
+    first: bool,
+    origin: ChatOrigin,
+) -> quip_runtime::Result<Vec<Diagnostic>> {
+    let mut warnings = Vec::new();
+    chat_setup::apply(client, session_id, setup, first, origin, &mut warnings).await?;
+    Ok(warnings)
+}
+
 fn setup(model: Option<&str>, thinking: Option<PiThinkingLevel>, name: Option<&str>) -> ChatSetup {
     ChatSetup {
         models: ModelRequest {
@@ -72,7 +85,7 @@ async fn a_prepared_setup_reaches_each_chat_once_and_names_only_the_first() {
     let first = fixture.session(&mut client).await;
     let second = fixture.session(&mut client).await;
     let before = models(&mut client, first.id).await;
-    bounded(chat_setup::apply(
+    bounded(apply(
         &mut client,
         first.id,
         &prepared,
@@ -97,7 +110,7 @@ async fn a_prepared_setup_reaches_each_chat_once_and_names_only_the_first() {
     let renamed = session(&mut client, first.id).await;
     assert_eq!(renamed.name, "Named by flag");
     // Applying again changes nothing.
-    bounded(chat_setup::apply(
+    bounded(apply(
         &mut client,
         first.id,
         &prepared,
@@ -109,7 +122,7 @@ async fn a_prepared_setup_reaches_each_chat_once_and_names_only_the_first() {
     assert_eq!(models(&mut client, first.id).await, applied);
     assert_eq!(session(&mut client, first.id).await, renamed);
 
-    bounded(chat_setup::apply(
+    bounded(apply(
         &mut client,
         second.id,
         &prepared,
@@ -212,7 +225,7 @@ async fn a_new_chat_takes_its_reserved_id_and_name_in_the_creating_command() {
     ))
     .await
     .unwrap();
-    bounded(chat_setup::apply(
+    bounded(apply(
         &mut client,
         chat.id,
         &prepared,
@@ -287,7 +300,7 @@ async fn tool_flags_reach_a_new_chat_at_creation_and_replace_or_keep_a_saved_one
         tools: Some(no_tools.clone()),
         ..Default::default()
     };
-    let warnings = bounded(chat_setup::apply(
+    let warnings = bounded(apply(
         &mut client,
         chat.id,
         &replace,
@@ -310,7 +323,7 @@ async fn tool_flags_reach_a_new_chat_at_creation_and_replace_or_keep_a_saved_one
         }
     );
     // The same flags again change nothing and say nothing.
-    let again = bounded(chat_setup::apply(
+    let again = bounded(apply(
         &mut client,
         chat.id,
         &replace,
@@ -322,7 +335,7 @@ async fn tool_flags_reach_a_new_chat_at_creation_and_replace_or_keep_a_saved_one
     assert!(again.is_empty());
     assert_eq!(saved_tools(&mut client, chat.id).await.revision, 1);
 
-    let kept = bounded(chat_setup::apply(
+    let kept = bounded(apply(
         &mut client,
         chat.id,
         &Default::default(),

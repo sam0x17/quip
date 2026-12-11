@@ -187,6 +187,61 @@ fn tool_flags_replace_an_existing_chats_selection_and_name_both_on_stderr() {
     }
 }
 
+/// A selection the flags replaced is named on stderr when a later flag is
+/// refused, before the refusal, and print mode exits 1 without a turn.
+#[test]
+fn a_replaced_selection_is_named_before_a_later_refusal() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "--session",
+        &fixture.session.id.to_string(),
+        "-nt",
+        "--thinking",
+        "high",
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        let saved = flags(None, &["foo"], None);
+        fixture.saved_tools(&mut stream, saved.clone());
+        expect_tools_write(
+            &fixture,
+            &mut stream,
+            &saved,
+            &flags(None, &[], Some(NoTools::All)),
+        );
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::GetChatModels { .. }));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::ChatModels(super::model_flags::chat_models(
+                fixture.session.id,
+                ChatModelPreferences::default(),
+            )),
+        );
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::SetChatModels(_)));
+        refuse(
+            &mut stream,
+            &request,
+            ProtocolError::new(ErrorCode::InvalidRequest, "fixture refusal"),
+        );
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "Warning: Saved tool selection for this chat replaced: --exclude-tools foo \u{2192} --no-tools\n\
+         quip: InvalidRequest: fixture refusal\n"
+    );
+}
+
 /// The same selection is read and left alone, without a write or a word.
 #[test]
 fn the_selection_a_chat_already_has_is_left_alone() {

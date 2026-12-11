@@ -104,17 +104,20 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     // Selecting it refuses a chat whose stored directory is missing, and
     // clears an override the stored directory no longer needs, before the
     // flags change the chat.
-    let turn::SelectedSession {
-        session,
-        ephemeral,
-        warnings,
-    } = tokio::select! {
-        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result.map_err(|error| selection_error(&paths, error))?,
-        _ = interrupts.recv() => return Err(before_turn_interrupt()),
+    let mut warnings = Vec::new();
+    let selected = tokio::select! {
+        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true, &mut warnings) => Some(result),
+        _ = interrupts.recv() => None,
     };
     // A saved tool selection the flags replaced or the chat keeps is told on
-    // stderr, which leaves stdout to the answer or the records.
+    // stderr, which leaves stdout to the answer or the records. A selection
+    // replaced before a later step failed, or before an interrupt, is told
+    // too, ahead of the error.
     crate::diagnostics::print(&warnings);
+    let turn::SelectedSession { session, ephemeral } = match selected {
+        Some(result) => result.map_err(|error| selection_error(&paths, error))?,
+        None => return Err(before_turn_interrupt()),
+    };
     // Pi cannot record such a choice, so this case has no Pi text.
     if !ephemeral && let turn::Directory::Override(cwd_override) = turn::directory(&session) {
         eprintln!(

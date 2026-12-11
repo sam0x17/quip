@@ -238,10 +238,14 @@ pub fn resolve(setup: &ChatSetup, catalog: &[ChatModel]) -> (PreparedSetup, Vec<
     )
 }
 
-/// Applies a prepared setup to one chat and returns the warnings to show.
-/// `first` marks the chat the process opened first, which alone gets the
-/// name. Each write is retried once when another client changed the chat in
-/// between.
+/// Applies a prepared setup to one chat. `first` marks the chat the process
+/// opened first, which alone gets the name. Each write is retried once when
+/// another client changed the chat in between.
+///
+/// The warnings to show go to `warnings` as each step makes them, so a
+/// later step that fails, or a caller's timeout that drops this future,
+/// never loses the warning for a change already made: the caller shows
+/// them with the error.
 ///
 /// The tool selection comes first, so the chat is never left with wider
 /// tools than the process asked for when a later step fails. An existing
@@ -254,10 +258,10 @@ pub async fn apply(
     setup: &PreparedSetup,
     first: bool,
     origin: ChatOrigin,
-) -> Result<Vec<Diagnostic>> {
-    let mut warnings = Vec::new();
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<()> {
     if origin == ChatOrigin::Existing {
-        warnings.extend(apply_tools(client, session_id, setup.tools.as_ref()).await?);
+        apply_tools(client, session_id, setup.tools.as_ref(), warnings).await?;
     }
     if setup.models != ModelChoice::default() {
         apply_models(client, session_id, &setup.models).await?;
@@ -265,17 +269,18 @@ pub async fn apply(
     if first && let Some(name) = &setup.name {
         rename(client, session_id, name).await?;
     }
-    Ok(warnings)
+    Ok(())
 }
 
 /// Gives an existing chat the selection `tools` asks for, or keeps its own
-/// without tool flags, and returns the warning that change or that saved
-/// selection calls for.
+/// without tool flags, and adds the warning that change or that saved
+/// selection calls for to `warnings`.
 async fn apply_tools(
     client: &mut Client,
     session_id: SessionId,
     tools: Option<&ToolFlags>,
-) -> Result<Option<Diagnostic>> {
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<()> {
     let mut retried = false;
     loop {
         let record = match client
@@ -287,10 +292,13 @@ async fn apply_tools(
         };
         let saved = &record.flags;
         let Some(flags) = tools else {
-            return Ok((!saved.is_default()).then(|| kept_tools_warning(session_id, saved)));
+            if !saved.is_default() {
+                warnings.push(kept_tools_warning(session_id, saved));
+            }
+            return Ok(());
         };
         if saved == flags {
-            return Ok(None);
+            return Ok(());
         }
         let command = CommandRequest::new(Command::SetChatTools {
             session_id,
@@ -304,7 +312,10 @@ async fn apply_tools(
             Err(error) if !retried && conflict(&error) => retried = true,
             Err(error) => return Err(error),
             Ok(_) => {
-                return Ok((!saved.is_default()).then(|| replaced_tools_warning(saved, flags)));
+                if !saved.is_default() {
+                    warnings.push(replaced_tools_warning(saved, flags));
+                }
+                return Ok(());
             }
         }
     }

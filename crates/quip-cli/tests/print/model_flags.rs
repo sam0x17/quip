@@ -30,7 +30,10 @@ fn catalog() -> Vec<ChatModel> {
     ]
 }
 
-fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
+pub(super) fn chat_models(
+    session_id: SessionId,
+    preferences: ChatModelPreferences,
+) -> ChatModelState {
     ChatModelState {
         session_id,
         display: DisplayProfile {

@@ -496,6 +496,7 @@ pub(crate) async fn work(
     let mut worker = Worker {
         paths,
         launch_setup: (setup != PreparedSetup::default()).then_some(setup),
+        launch_warnings: None,
         ephemeral_launch: matches!(
             mode,
             LaunchMode::New {
@@ -588,6 +589,11 @@ struct Worker {
     /// The launch flags, until the first chat the client attaches to is
     /// shown with them, or with the error that refused them.
     launch_setup: Option<PreparedSetup>,
+    /// What applying the launch flags reported for the chat with this ID
+    /// that it has not shown yet. A bind that fails after the flags applied
+    /// applies them again when it is retried, and finds nothing more to
+    /// report, so the warnings wait here until the chat is shown.
+    launch_warnings: Option<(SessionId, Vec<chat_setup::Diagnostic>)>,
     ephemeral_launch: bool,
     private_scope: Option<SessionId>,
     client: Option<Client>,
@@ -1834,12 +1840,9 @@ impl Worker {
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
-        let (setup_error, setup_warnings) = match self.launch_setup.clone() {
-            Some(setup) => match self.apply_launch_setup(id, &setup).await {
-                Ok(warnings) => (None, warnings),
-                Err(error) => (Some(error), Vec::new()),
-            },
-            None => (None, Vec::new()),
+        let setup_error = match self.launch_setup.clone() {
+            Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
+            None => None,
         };
         self.leave_extension_command(Some(id));
         let branch = self.branch(session.active_branch).await?;
@@ -1874,8 +1877,15 @@ impl Worker {
         {
             self.emit(Update::Status(warning.into())).await;
         }
-        // After the restored history and before any launch prompt is sent.
-        for warning in setup_warnings {
+        // After the restored history and before any launch prompt is sent,
+        // with the error of a later step when one failed.
+        let warnings = self
+            .launch_warnings
+            .take()
+            .filter(|(owner, _)| *owner == id)
+            .map(|(_, warnings)| warnings)
+            .unwrap_or_default();
+        for warning in warnings {
             self.emit(Update::Warning(warning.message)).await;
         }
         if let Some(error) = setup_error {
@@ -1955,26 +1965,36 @@ impl Worker {
     }
 
     /// Gives a just-bound chat the launch flags' tool selection, and their
-    /// model and level as one revision, on the connection that bound it, and
-    /// returns the warnings to show, such as a saved tool selection the flags
-    /// replaced.
+    /// model and level as one revision, on the connection that bound it. The
+    /// warnings to show, such as a saved tool selection the flags replaced,
+    /// wait in `launch_warnings` until the chat is shown, also when a later
+    /// step fails.
     async fn apply_launch_setup(
         &mut self,
         session_id: SessionId,
         setup: &PreparedSetup,
-    ) -> Result<Vec<chat_setup::Diagnostic>, TuiError> {
+    ) -> Result<(), TuiError> {
         let Some(client) = self.client.as_mut() else {
             return Err(TuiError::Message(
                 "the daemon connection closed before the launch flags applied".into(),
             ));
         };
+        let mut warnings = Vec::new();
         let applied = tokio::time::timeout(
             LAUNCH_SETUP_TIMEOUT,
-            chat_setup::apply(client, session_id, setup, true, ChatOrigin::Existing),
+            chat_setup::apply(
+                client,
+                session_id,
+                setup,
+                true,
+                ChatOrigin::Existing,
+                &mut warnings,
+            ),
         )
         .await
         .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))
         .and_then(|result| result.map_err(TuiError::from));
+        self.hold_launch_warnings(session_id, warnings);
         if applied
             .as_ref()
             .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))
@@ -1982,6 +2002,26 @@ impl Worker {
             self.client = None;
         }
         applied
+    }
+
+    /// Keeps `warnings` for the chat `session_id` until it is shown, after
+    /// those an earlier attempt to show it kept, each text once. Warnings
+    /// kept for another chat are dropped: the launch flags apply to one chat.
+    fn hold_launch_warnings(
+        &mut self,
+        session_id: SessionId,
+        warnings: Vec<chat_setup::Diagnostic>,
+    ) {
+        let mut held = match self.launch_warnings.take() {
+            Some((owner, held)) if owner == session_id => held,
+            _ => Vec::new(),
+        };
+        for warning in warnings {
+            if !held.contains(&warning) {
+                held.push(warning);
+            }
+        }
+        self.launch_warnings = (!held.is_empty()).then_some((session_id, held));
     }
 
     async fn refresh_runs(&mut self) -> Result<(), TuiError> {

@@ -41,6 +41,7 @@ fn worker(paths: RuntimePaths) -> Worker {
     Worker {
         paths,
         launch_setup: None,
+        launch_warnings: None,
         ephemeral_launch: false,
         private_scope: None,
         client: None,
@@ -3878,6 +3879,212 @@ async fn launch_tool_flags_replace_a_saved_selection_with_a_warning_after_the_ch
     })
     .await
     .expect("the launch tool flags must apply within the timeout");
+}
+
+/// Answers the write that replaces the chat's tool selection with `flags`
+/// under `expected_revision`.
+async fn answer_tools_write(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    expected_revision: Revision,
+    flags: ToolFlags,
+) {
+    let write = read_request(stream).await;
+    let ClientAction::Execute(command) = &write.action else {
+        panic!("expected the tool selection write, got {:?}", write.action);
+    };
+    assert_eq!(
+        command.command,
+        Command::SetChatTools {
+            session_id: id,
+            expected_revision,
+            flags: flags.clone(),
+        }
+    );
+    reply(
+        stream,
+        &write,
+        ServerResult::Command(Box::new(CommandOutcome {
+            command_id: command.id,
+            first_event: 2,
+            last_event: 2,
+            result: CommandResult::ChatTools(ToolFlagRecord {
+                revision: expected_revision + 1,
+                flags,
+            }),
+        })),
+    )
+    .await;
+}
+
+const REPLACED_FOO: &str =
+    "Saved tool selection for this chat replaced: --exclude-tools foo \u{2192} --no-tools";
+
+fn exclude_foo() -> ToolFlags {
+    ToolFlags {
+        exclude: vec!["foo".into()],
+        ..ToolFlags::default()
+    }
+}
+
+fn no_tools() -> ToolFlags {
+    ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    }
+}
+
+/// A selection the launch flags replaced is still named when a later launch
+/// flag is refused: the chat opens with the new selection, and the warning
+/// comes before the refusal.
+#[tokio::test]
+async fn a_replaced_selection_is_named_when_a_later_launch_flag_is_refused() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, exclude_foo()).await;
+            answer_tools_write(&mut stream, id, 1, no_tools()).await;
+            let read = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &read,
+                ServerResult::ChatModels(launch_chat_models(id, 3)),
+            )
+            .await;
+            let write = read_request(&mut stream).await;
+            assert!(matches!(write.action, ClientAction::SetChatModels(_)));
+            reply_result(
+                &mut stream,
+                &write,
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "fixture refusal",
+                )),
+            )
+            .await;
+            for _ in 0..3 {
+                let request = read_request(&mut stream).await;
+                let result = match &request.action {
+                    ClientAction::GetBranch { .. } => ServerResult::Branch(branch.clone()),
+                    ClientAction::ReadBranch { .. } => ServerResult::Nodes(Vec::new()),
+                    ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
+                    other => panic!("unexpected attach request {other:?}"),
+                };
+                reply(&mut stream, &request, result).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.launch_setup = Some(PreparedSetup {
+            tools: Some(no_tools()),
+            ..launch_model_setup()
+        });
+        // The fixture stops answering after the chat is shown.
+        let _ = worker.attach(id).await;
+        server.await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        assert!(
+            matches!(rx.recv().await, Some(Update::Status(status)) if status == environment::NOT_BOUND)
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Warning(message)) if message == REPLACED_FOO
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Error { message, draft: None }) if message.contains("fixture refusal")
+        ));
+        assert!(worker.launch_setup.is_none() && worker.launch_warnings.is_none());
+    })
+    .await
+    .expect("a refused launch flag must not hide the replaced selection");
+}
+
+/// When the chat is not shown after the launch flags replaced its
+/// selection, the retried bind finds the new selection saved and writes
+/// nothing, and the warning still comes, once, when the chat is shown.
+#[tokio::test]
+async fn a_replaced_selection_is_named_after_a_retried_bind() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session: session.clone(),
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, exclude_foo()).await;
+            answer_tools_write(&mut stream, id, 1, no_tools()).await;
+            // The connection closes while the history is read.
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GetBranch { .. }));
+            drop(stream);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, no_tools()).await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.launch_setup = Some(launch_tools_setup(no_tools()));
+        assert!(worker.attach(id).await.is_err());
+        assert_eq!(worker.pending_attach, Some(id));
+        worker.refresh().await.unwrap();
+        server.await.unwrap();
+        assert!(worker.launch_setup.is_none() && worker.launch_warnings.is_none());
+        drop(worker);
+        let mut warnings = Vec::new();
+        let mut attached = false;
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Attached { .. } => attached = true,
+                Update::Warning(message) => {
+                    assert!(attached, "the warning comes after the chat");
+                    warnings.push(message);
+                }
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(warnings, [REPLACED_FOO]);
+    })
+    .await
+    .expect("the retried bind must show the chat within the timeout");
 }
 
 #[tokio::test]

@@ -46,9 +46,6 @@ pub async fn request(client: &mut Client, action: ClientAction) -> Result<Server
 pub struct SelectedSession {
     pub session: Session,
     pub ephemeral: bool,
-    /// What applying the flags reported, such as a saved tool selection the
-    /// chat keeps, for the client to show before the turn.
-    pub warnings: Vec<Diagnostic>,
 }
 
 /// Creates the selected chat or finds it, binding the connection to a chat
@@ -57,6 +54,12 @@ pub struct SelectedSession {
 /// selection in the command that creates it; an existing one keeps its saved
 /// selection without tool flags, and a warning says so when it restricts the
 /// chat.
+///
+/// What applying the flags reports, such as a saved tool selection the
+/// flags replaced or the chat keeps, goes to `warnings` as it happens, for
+/// the client to show before the turn. A warning for a change already made
+/// stays there when a later step fails or the caller stops waiting, so the
+/// client shows it with the error.
 ///
 /// `first` marks the chat the process opened first, which alone gets the
 /// flags' name, as in [`chat_setup::apply`]. Print mode opens one chat, its
@@ -83,6 +86,7 @@ pub async fn select_session(
     selection: SessionSelection,
     setup: &PreparedSetup,
     first: bool,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<SelectedSession> {
     let origin = match selection {
         SessionSelection::New { .. } => ChatOrigin::Created,
@@ -106,19 +110,15 @@ pub async fn select_session(
             }
         }
     }
-    let warnings = tokio::time::timeout(
+    tokio::time::timeout(
         REQUEST_TIMEOUT,
-        chat_setup::apply(client, session.id, setup, first, origin),
+        chat_setup::apply(client, session.id, setup, first, origin, warnings),
     )
     .await
     .map_err(|_| {
         RuntimeError::State("daemon request timed out while applying the chat flags".into())
     })??;
-    Ok(SelectedSession {
-        session,
-        ephemeral,
-        warnings,
-    })
+    Ok(SelectedSession { session, ephemeral })
 }
 
 async fn find_session(

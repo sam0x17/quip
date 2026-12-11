@@ -121,11 +121,7 @@ fn tools(chat: &Session, flags: ToolFlags) -> Reply {
 }
 
 fn selected(session: Session, ephemeral: bool) -> SelectedSession {
-    SelectedSession {
-        session,
-        ephemeral,
-        warnings: Vec::new(),
-    }
+    SelectedSession { session, ephemeral }
 }
 
 fn only_text(message: &Message) -> &str {
@@ -264,6 +260,7 @@ async fn continue_pages_to_the_newest_root_chat_in_the_directory() {
                 },
                 &PreparedSetup::default(),
                 true,
+                &mut Vec::new(),
             )
             .await
             .unwrap(),
@@ -297,6 +294,7 @@ async fn continue_without_a_chat_in_the_directory_says_so() {
                 },
                 &PreparedSetup::default(),
                 true,
+                &mut Vec::new(),
             )
             .await
             .err();
@@ -333,6 +331,7 @@ async fn only_the_first_chat_a_process_opens_takes_the_flags_name() {
                 SessionSelection::Existing(chat.id),
                 setup,
                 first,
+                &mut Vec::new(),
             )
             .await
             .unwrap();
@@ -408,6 +407,7 @@ async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
             SessionSelection::Existing(missing),
             &setup,
             true,
+            &mut Vec::new(),
         )
         .await
         .err();
@@ -471,6 +471,7 @@ async fn a_chat_whose_stored_directory_is_missing_is_refused_before_the_flags() 
                     SessionSelection::Existing(chat.id),
                     &setup,
                     true,
+                    &mut Vec::new(),
                 )
                 .await
                 .err();
@@ -509,6 +510,7 @@ async fn a_chat_whose_stored_directory_is_missing_is_refused_before_the_flags() 
                     SessionSelection::Existing(chat.id),
                     &PreparedSetup::default(),
                     true,
+                    &mut Vec::new(),
                 )
                 .await
                 .unwrap();
@@ -574,6 +576,7 @@ async fn an_override_the_stored_directory_no_longer_needs_is_cleared_first() {
             SessionSelection::Existing(chat.id),
             &setup,
             true,
+            &mut Vec::new(),
         )
         .await
         .unwrap();
@@ -637,6 +640,7 @@ async fn a_new_chat_is_created_with_the_tool_flags() {
             },
             &setup,
             true,
+            &mut Vec::new(),
         )
         .await
         .unwrap();
@@ -669,24 +673,23 @@ async fn an_existing_chat_keeps_its_saved_selection_with_a_warning() {
         }),
         tools(&chat, saved),
     ];
-    let mut chosen = None;
+    let mut warnings = Vec::new();
     scripted(replies, async |client| {
         let paths = RuntimePaths::new(Path::new("/tmp"), Path::new("/tmp/config")).unwrap();
-        chosen = Some(
-            turn::select_session(
-                client,
-                &paths,
-                SessionSelection::Existing(chat.id),
-                &PreparedSetup::default(),
-                true,
-            )
-            .await
-            .unwrap(),
-        );
+        turn::select_session(
+            client,
+            &paths,
+            SessionSelection::Existing(chat.id),
+            &PreparedSetup::default(),
+            true,
+            &mut warnings,
+        )
+        .await
+        .unwrap();
     })
     .await;
     assert_eq!(
-        chosen.unwrap().warnings,
+        warnings,
         [Diagnostic::warning(format!(
             "This chat keeps its saved tool selection: --no-tools. Run quip session tools {} --reset to clear it.",
             chat.id

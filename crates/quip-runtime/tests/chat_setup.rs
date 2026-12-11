@@ -90,6 +90,19 @@ fn state(session_id: SessionId, revision: Revision) -> ChatModelState {
     }
 }
 
+/// [`chat_setup::apply`], returning the warnings it reported.
+async fn apply(
+    client: &mut Client,
+    session_id: SessionId,
+    setup: &PreparedSetup,
+    first: bool,
+    origin: ChatOrigin,
+) -> Result<Vec<Diagnostic>, RuntimeError> {
+    let mut warnings = Vec::new();
+    chat_setup::apply(client, session_id, setup, first, origin, &mut warnings).await?;
+    Ok(warnings)
+}
+
 fn conflict() -> Reply {
     Err(ProtocolError::new(
         ErrorCode::Conflict,
@@ -139,7 +152,7 @@ async fn a_conflicting_write_is_reread_and_retried_once() {
         ],
         // A chat this process created already has the setup's tool flags.
         async |client| {
-            let warnings = chat_setup::apply(client, id, &off(), false, ChatOrigin::Created)
+            let warnings = apply(client, id, &off(), false, ChatOrigin::Created)
                 .await
                 .unwrap();
             assert!(warnings.is_empty());
@@ -177,7 +190,7 @@ async fn a_second_conflict_is_reported() {
             conflict(),
         ],
         async |client| {
-            let error = chat_setup::apply(client, id, &off(), false, ChatOrigin::Created)
+            let error = apply(client, id, &off(), false, ChatOrigin::Created)
                 .await
                 .unwrap_err();
             assert!(
@@ -256,7 +269,7 @@ async fn tool_flags_replace_a_different_saved_selection_and_say_so() {
     let seen = scripted(
         vec![saved_tools(id, 2, saved), tools_receipt(3, flags.clone())],
         async |client| {
-            warnings = chat_setup::apply(
+            warnings = apply(
                 client,
                 id,
                 &tools_setup(Some(flags.clone())),
@@ -289,7 +302,7 @@ async fn tool_flags_set_a_chat_without_a_selection_silently_and_leave_an_equal_o
         ],
         async |client| {
             warnings = Some(
-                chat_setup::apply(
+                apply(
                     client,
                     id,
                     &tools_setup(Some(flags.clone())),
@@ -307,7 +320,7 @@ async fn tool_flags_set_a_chat_without_a_selection_silently_and_leave_an_equal_o
 
     // The same selection again: one read, no write and no warning.
     let seen = scripted(vec![saved_tools(id, 1, flags.clone())], async |client| {
-        let warnings = chat_setup::apply(
+        let warnings = apply(
             client,
             id,
             &tools_setup(Some(flags.clone())),
@@ -328,7 +341,7 @@ async fn without_tool_flags_a_saved_selection_is_kept_and_named() {
     let saved = tool_flags(Some(&["read"]), &["mcp__*"]);
     let mut warnings = Vec::new();
     let seen = scripted(vec![saved_tools(id, 4, saved)], async |client| {
-        warnings = chat_setup::apply(client, id, &tools_setup(None), true, ChatOrigin::Existing)
+        warnings = apply(client, id, &tools_setup(None), true, ChatOrigin::Existing)
             .await
             .unwrap();
     })
@@ -346,10 +359,9 @@ async fn without_tool_flags_a_saved_selection_is_kept_and_named() {
     let seen = scripted(
         vec![saved_tools(id, 0, ToolFlags::default())],
         async |client| {
-            let warnings =
-                chat_setup::apply(client, id, &tools_setup(None), true, ChatOrigin::Existing)
-                    .await
-                    .unwrap();
+            let warnings = apply(client, id, &tools_setup(None), true, ChatOrigin::Existing)
+                .await
+                .unwrap();
             assert!(warnings.is_empty());
         },
     )
@@ -373,7 +385,7 @@ async fn flags_that_select_every_tool_still_replace_a_saved_selection() {
             tools_receipt(6, ToolFlags::default()),
         ],
         async |client| {
-            warnings = chat_setup::apply(
+            warnings = apply(
                 client,
                 id,
                 &tools_setup(Some(ToolFlags::default())),
@@ -417,7 +429,7 @@ async fn a_conflicting_tool_write_is_reread_and_retried_once_then_reported() {
             tools_receipt(2, flags.clone()),
         ],
         async |client| {
-            warnings = chat_setup::apply(
+            warnings = apply(
                 client,
                 id,
                 &tools_setup(Some(flags.clone())),
@@ -450,7 +462,7 @@ async fn a_conflicting_tool_write_is_reread_and_retried_once_then_reported() {
             changed(),
         ],
         async |client| {
-            let error = chat_setup::apply(
+            let error = apply(
                 client,
                 id,
                 &tools_setup(Some(flags.clone())),
@@ -488,7 +500,7 @@ async fn the_tool_selection_applies_before_the_model_and_not_to_a_created_chat()
             Ok(ServerResult::ChatModels(state(id, 5))),
         ],
         async |client| {
-            chat_setup::apply(client, id, &setup, false, ChatOrigin::Existing)
+            apply(client, id, &setup, false, ChatOrigin::Existing)
                 .await
                 .unwrap();
         },
@@ -513,7 +525,7 @@ async fn the_tool_selection_applies_before_the_model_and_not_to_a_created_chat()
             Ok(ServerResult::ChatModels(state(id, 5))),
         ],
         async |client| {
-            chat_setup::apply(client, id, &setup, false, ChatOrigin::Created)
+            apply(client, id, &setup, false, ChatOrigin::Created)
                 .await
                 .unwrap();
         },
@@ -529,6 +541,61 @@ async fn the_tool_selection_applies_before_the_model_and_not_to_a_created_chat()
         ),
         "{seen:?}"
     );
+}
+
+/// The warning for a selection already replaced stays with the caller when
+/// a later step fails, whether the daemon refuses it or the connection
+/// closes, so the client shows it with the error.
+#[tokio::test]
+async fn a_replacement_warning_survives_a_later_failure() {
+    let id = SessionId::new();
+    let saved = tool_flags(None, &["foo"]);
+    let flags = ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    };
+    let setup = PreparedSetup {
+        tools: Some(flags.clone()),
+        ..off()
+    };
+    let replaced = [Diagnostic::warning(
+        "Saved tool selection for this chat replaced: --exclude-tools foo \u{2192} --no-tools",
+    )];
+    let refused = Err(ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        "fixture refusal",
+    ));
+    for refusal in [Some(refused), None] {
+        let mut replies = vec![
+            saved_tools(id, 1, saved.clone()),
+            tools_receipt(2, flags.clone()),
+            Ok(ServerResult::ChatModels(state(id, 4))),
+        ];
+        // Without a refusal, the daemon closes the connection instead of
+        // answering the model change.
+        let refuses = refusal.is_some();
+        replies.extend(refusal);
+        let mut warnings = Vec::new();
+        scripted(replies, async |client| {
+            let error = chat_setup::apply(
+                client,
+                id,
+                &setup,
+                false,
+                ChatOrigin::Existing,
+                &mut warnings,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                matches!(&error, RuntimeError::Remote(error) if error.code == ErrorCode::InvalidRequest),
+                refuses,
+                "{error}"
+            );
+        })
+        .await;
+        assert_eq!(warnings, replaced);
+    }
 }
 
 #[test]
