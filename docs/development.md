@@ -3655,7 +3655,11 @@ Esc meanwhile cancels it with `Settings save cancelled.`
 **Thinking per model** opens the page `Thinking level per model`, which lists
 the chat's models as `<id> [<provider>]: <level>`, with `default` for a model
 without a level, the chat's model first, then the daemon's default model,
-then by provider. A model opens its levels, or `off` alone for a model
+then by provider. Typing filters the list by model ID and provider, best
+match first, and selects the first match; Backspace edits the filter, which
+the page shows, and a model's page returns to the filtered list. Up and Down
+wrap around, and Page Up and Page Down move by ten rows and stop at the ends.
+A model opens its levels, or `off` alone for a model
 without reasoning, with `(current)` on the saved level and the selection on
 it, and **Use the default (LEVEL)** when a level is saved, which names the
 default it reverts to. Choosing a level saves `[thinking.models]` and returns

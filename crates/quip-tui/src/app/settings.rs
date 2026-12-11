@@ -524,6 +524,9 @@ impl Modal {
             }
             return Effect::Stay;
         }
+        if matches!(self.mode, Mode::Models) && self.models_key(key) {
+            return Effect::Stay;
+        }
 
         let choose = matches!(key.code, KeyCode::Enter | KeyCode::Char('\n'));
         let step = match key.code {
@@ -540,7 +543,7 @@ impl Modal {
             Mode::Interface => Setting::INTERFACE.len() + 1,
             Mode::Context => context::ROWS,
             Mode::Thinking => self.thinking_choices().len() + 1,
-            Mode::Models => self.levels.as_ref().map_or(0, levels::Models::len) + 1,
+            Mode::Models => self.levels.as_ref().map_or(1, levels::Models::rows),
             Mode::ModelLevel(model) => self.level_rows(model),
             Mode::Info(page) => self.info_entries(page).len() + 1,
             Mode::Unavailable(..) => 1,
@@ -1227,6 +1230,16 @@ impl Modal {
                     } else if self.preference_row().is_some() {
                         hint(
                             &[("↑↓", "move"), ("space/enter", "change"), ("esc", escape)],
+                            muted,
+                        )
+                    } else if self.filters_models() {
+                        hint(
+                            &[
+                                ("type", "filter"),
+                                ("↑↓", "move"),
+                                ("enter", "select"),
+                                ("esc", escape),
+                            ],
                             muted,
                         )
                     } else {

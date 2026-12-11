@@ -863,6 +863,81 @@ async fn a_refused_level_returns_the_chat_to_its_level() {
     assert!(messages.try_recv().is_err());
 }
 
+/// Typing filters the first page by model ID and provider and selects the
+/// first match, Backspace edits the filter, and a model's page returns to
+/// the filtered list. Up and Down wrap around, and Page Up and Page Down
+/// move by ten rows and stop at the ends.
+#[tokio::test]
+async fn the_models_page_filters_and_pages_through_the_models() {
+    let (mut app, _) = levels_open(None);
+    let (actions, _) = mpsc::channel(4);
+    let context = |app: &App| modal(app).list_page().unwrap().context;
+    assert_eq!(context(&app)[2], "Type to filter the models.");
+    let text = screen(&mut app, 100);
+    assert!(
+        text.contains(&" type filter  ↑↓ move  enter select  esc back".to_owned()),
+        "{text:#?}"
+    );
+    press(&mut app, KeyCode::Down, &actions);
+    for character in "std".chars() {
+        press(&mut app, KeyCode::Char(character), &actions);
+    }
+    assert_eq!(context(&app)[2], "Filter: std");
+    assert_eq!(
+        options(&app),
+        ["qwen-standard [local]: default", "Back to settings"]
+    );
+    assert_eq!(modal(&app).selected, 0);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(matches!(modal(&app).mode, Mode::ModelLevel(2)));
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(matches!(modal(&app).mode, Mode::Models));
+    assert_eq!(options(&app).len(), 2);
+    // The provider matches too, and the filter keeps typed letters such as j
+    // and k that move the selection on other pages.
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Backspace, &actions);
+    }
+    assert_eq!(context(&app)[2], "Type to filter the models.");
+    assert_eq!(options(&app).len(), 4);
+    for character in "external".chars() {
+        press(&mut app, KeyCode::Char(character), &actions);
+    }
+    assert_eq!(
+        options(&app),
+        ["non-reasoning [external]: default", "Back to settings"]
+    );
+    for _ in 0.."external".len() {
+        press(&mut app, KeyCode::Backspace, &actions);
+    }
+    press(&mut app, KeyCode::Char('j'), &actions);
+    press(&mut app, KeyCode::Char('k'), &actions);
+    assert_eq!(context(&app)[2], "Filter: jk · no models match");
+    assert_eq!(options(&app), ["Back to settings"]);
+    press(&mut app, KeyCode::Backspace, &actions);
+    press(&mut app, KeyCode::Backspace, &actions);
+
+    // Up from the first row goes to the last, Down from the last to the
+    // first, and the page keys stop at the ends.
+    press(&mut app, KeyCode::Up, &actions);
+    assert_eq!(modal(&app).selected, 3);
+    press(&mut app, KeyCode::Down, &actions);
+    assert_eq!(modal(&app).selected, 0);
+    press(&mut app, KeyCode::PageDown, &actions);
+    assert_eq!(modal(&app).selected, 3);
+    press(&mut app, KeyCode::PageUp, &actions);
+    assert_eq!(modal(&app).selected, 0);
+
+    // A filter that keeps nothing leaves the row that goes back.
+    press(&mut app, KeyCode::Char('z'), &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(matches!(modal(&app).mode, Mode::Main));
+    // The filter starts empty when the page opens again.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(matches!(modal(&app).mode, Mode::Models));
+    assert_eq!(context(&app)[2], "Type to filter the models.");
+}
+
 /// Without the chat's models, the first page says how to get one, and Esc
 /// on a model's page returns to the first page.
 #[tokio::test]

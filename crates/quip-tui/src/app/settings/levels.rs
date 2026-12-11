@@ -1,14 +1,18 @@
 //! The thinking level per model pages: `[thinking.models]`, the level a
 //! chat on a model starts at when it has none of its own. The first page
-//! lists the chat's models with their levels, the second the levels of one
-//! model. Each choice saves at once and returns to the first page.
+//! lists the chat's models with their levels, which typing filters by ID and
+//! provider, and the second the levels of one model. Each choice saves at
+//! once and returns to the first page.
 
 use super::{Effect, ListPage, Modal, Mode};
 use crate::{app::models::level_description, transcript::safe_text};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::model_select::locale_compare;
 use quip_types::{ChatModelState, ReasoningLevel};
 
 const TITLE: &str = "Thinking level per model";
+/// Rows Page Up and Page Down move the first page's selection by.
+const PAGE: usize = 10;
 
 /// A model the first page lists.
 struct Model {
@@ -37,8 +41,12 @@ impl Model {
 }
 
 /// The chat's models, as the daemon last reported them: the chat's model
-/// first, then the daemon's default model, then by provider.
-pub(super) struct Models(Vec<Model>);
+/// first, then the daemon's default model, then by provider; and the first
+/// page's filter.
+pub(super) struct Models {
+    models: Vec<Model>,
+    filter: String,
+}
 
 impl Models {
     pub(super) fn new(state: Option<&ChatModelState>) -> Self {
@@ -76,11 +84,25 @@ impl Models {
                     _ => std::cmp::Ordering::Equal,
                 })
         });
-        Self(models)
+        Self {
+            models,
+            filter: String::new(),
+        }
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.0.len()
+    /// The positions of the models the filter keeps, best match first, or
+    /// every model in order without a filter.
+    fn shown(&self) -> Vec<usize> {
+        quip_types::fuzzy::fuzzy_filter((0..self.models.len()).collect(), &self.filter, |&index| {
+            let model = &self.models[index];
+            format!("{} [{}]", model.id, model.provider)
+        })
+    }
+
+    /// The first page's rows: the models the filter keeps, then the row
+    /// that goes back.
+    pub(super) fn rows(&self) -> usize {
+        self.shown().len() + 1
     }
 }
 
@@ -100,7 +122,50 @@ impl Modal {
     }
 
     fn level_models(&self) -> &[Model] {
-        self.levels.as_ref().map_or(&[], |models| &models.0)
+        self.levels.as_ref().map_or(&[], |models| &models.models)
+    }
+
+    /// The positions of the models the first page lists.
+    fn shown_models(&self) -> Vec<usize> {
+        self.levels.as_ref().map_or_else(Vec::new, Models::shown)
+    }
+
+    /// Whether the first page lists models to filter.
+    pub(super) fn filters_models(&self) -> bool {
+        matches!(self.mode, Mode::Models) && !self.level_models().is_empty()
+    }
+
+    /// A key on the first page that filters or moves through the models:
+    /// typing and Backspace edit the filter and select the first match, Up
+    /// and Down wrap around, and Page Up and Page Down move by ten rows and
+    /// stop at the ends. Returns `false` for the keys the panel handles.
+    pub(super) fn models_key(&mut self, key: KeyEvent) -> bool {
+        let rows = self.levels.as_ref().map_or(1, Models::rows);
+        let Some(models) = self.levels.as_mut() else {
+            return false;
+        };
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up if plain => self.selected = (self.selected + rows - 1) % rows,
+            KeyCode::Down if plain => self.selected = (self.selected + 1) % rows,
+            KeyCode::PageUp => self.selected = self.selected.saturating_sub(PAGE),
+            KeyCode::PageDown => self.selected = (self.selected + PAGE).min(rows - 1),
+            KeyCode::Backspace if models.models.is_empty() => return false,
+            KeyCode::Backspace => {
+                models.filter.pop();
+                self.selected = 0;
+            }
+            KeyCode::Char(character)
+                if plain && !character.is_control() && !models.models.is_empty() =>
+            {
+                models.filter.push(character);
+                self.selected = 0;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// The level a model without one of its own uses, which clearing a
@@ -117,21 +182,32 @@ impl Modal {
 
     pub(super) fn models_page(&self) -> ListPage {
         let models = self.level_models();
+        let shown = self.shown_models();
         let context = if models.is_empty() {
             vec![
                 "No models available.".to_owned(),
                 "Start the daemon or run quip setup to configure a model.".to_owned(),
             ]
         } else {
+            let filter = self
+                .levels
+                .as_ref()
+                .map_or("", |models| models.filter.as_str());
             vec![
                 "A model's level replaces the default thinking level for chats on that model."
                     .to_owned(),
                 "Each choice saves at once.".to_owned(),
+                match (filter.is_empty(), shown.is_empty()) {
+                    (true, _) => "Type to filter the models.".to_owned(),
+                    (false, false) => format!("Filter: {}", safe_text(filter)),
+                    (false, true) => format!("Filter: {} · no models match", safe_text(filter)),
+                },
             ]
         };
-        let mut options: Vec<String> = models
+        let mut options: Vec<String> = shown
             .iter()
-            .map(|model| {
+            .map(|&index| {
+                let model = &models[index];
                 let level = self
                     .shown
                     .levels
@@ -219,10 +295,9 @@ impl Modal {
     /// Enter on the first page: a model opens its page, and the last row
     /// goes back.
     pub(super) fn select_model(&mut self) {
-        if self.selected < self.level_models().len() {
-            self.show(Mode::ModelLevel(self.selected));
-        } else {
-            self.show(Mode::Main);
+        match self.shown_models().get(self.selected) {
+            Some(&model) => self.show(Mode::ModelLevel(model)),
+            None => self.show(Mode::Main),
         }
     }
 
