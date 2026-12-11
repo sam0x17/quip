@@ -443,6 +443,109 @@ async fn a_refused_flag_is_shown_once_for_each_chat() {
     .unwrap();
 }
 
+/// A chat whose tool selection the flags could not set, because the daemon
+/// refused to read or to write it, is not shown, since it could run with
+/// tools they exclude, and no later flag applies to it. Its bind is tried
+/// again, as after a failed bind, and it is shown once its selection is set,
+/// with the warning for the one the flags replaced.
+#[tokio::test]
+async fn a_later_chat_whose_tool_selection_was_not_set_is_not_shown_until_it_is() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let busy = || ProtocolError::new(ErrorCode::Busy, "journal busy");
+        let other = root("/", "other");
+        let id = other.0.id;
+        let mut case = flags_case(
+            flags(Some(no_tools()), None),
+            &[other],
+            &[(id, exclude_foo())],
+        )
+        .await;
+        let launch = case.launch.id;
+        case.daemon.lock().unwrap().tools_refusal = Some(busy());
+        let error = case.worker.handle(Action::Attach(id)).await.unwrap_err();
+        assert!(error.to_string().contains("journal busy"), "{error}");
+        // The retry reads the selection, and its write is refused.
+        case.daemon.lock().unwrap().refusals.push_back(busy());
+        let error = case.worker.refresh().await.unwrap_err();
+        assert!(error.to_string().contains("journal busy"), "{error}");
+        assert!(shown(&drain(&mut case.updates)).is_none());
+        assert_eq!(
+            case.worker.attached.as_ref().map(|chat| chat.id),
+            Some(launch)
+        );
+        assert_eq!(case.worker.pending_attach, Some(id));
+        {
+            let daemon = case.daemon.lock().unwrap();
+            assert!(daemon.tools.contains(&(id, exclude_foo())));
+            assert!(daemon.model_changes.iter().all(|(chat, _)| *chat != id));
+        }
+        let seen = drain_seen(&mut case.seen);
+        assert_eq!(
+            flag_requests(&seen, id),
+            [
+                "GetChatTools".to_owned(),
+                "GetChatTools".to_owned(),
+                "SetChatTools --no-tools".to_owned()
+            ]
+        );
+
+        case.worker.refresh().await.unwrap();
+        let (updates, seen) = (drain(&mut case.updates), drain_seen(&mut case.seen));
+        assert_eq!(warnings_after(&updates, id), [REPLACED_FOO]);
+        assert_eq!(
+            flag_requests(&seen, id),
+            [
+                "GetChatTools".to_owned(),
+                "SetChatTools --no-tools".to_owned(),
+                model_write()
+            ]
+        );
+        assert!(case.worker.pending_attach.is_none());
+    })
+    .await
+    .unwrap();
+}
+
+/// The launch chat, too, is shown only once its tool selection is set, and
+/// it gets its model and name then.
+#[tokio::test]
+async fn the_launch_chat_is_not_shown_until_its_tool_selection_is_set() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (launch, branch) = root("/", "launch");
+        let id = launch.id;
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats.push((launch, branch));
+            daemon.tools.push((id, exclude_foo()));
+            daemon.tools_refusal = Some(ProtocolError::new(ErrorCode::Busy, "journal busy"));
+        }
+        let _seen = serve_directory(listener, daemon.clone());
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.chat_flags =
+            chat_flags::ChatFlags::launch(flags(Some(no_tools()), Some("launch name")), Vec::new());
+        assert!(worker.attach(id).await.is_err());
+        assert!(shown(&drain(&mut rx)).is_none());
+        assert_eq!(worker.pending_attach, Some(id));
+        {
+            let daemon = daemon.lock().unwrap();
+            assert!(daemon.renames.is_empty() && daemon.model_changes.is_empty());
+        }
+
+        worker.refresh().await.unwrap();
+        assert_eq!(warnings_after(&drain(&mut rx), id), [REPLACED_FOO]);
+        let daemon = daemon.lock().unwrap();
+        assert!(daemon.tools.contains(&(id, no_tools())));
+        assert_eq!(daemon.renames, [(id, "launch name".to_owned())]);
+        assert_eq!(daemon.model_changes.len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
 /// A chat chosen with `/resume` whose directory is gone gets no flags; the
 /// fork the user's answer makes in another directory gets them instead.
 #[tokio::test]

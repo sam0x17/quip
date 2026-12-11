@@ -261,9 +261,37 @@ pub async fn apply(
     origin: ChatOrigin,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<()> {
+    apply_tool_flags(client, session_id, setup, origin, warnings).await?;
+    apply_model_and_name(client, session_id, setup, first).await
+}
+
+/// The first step of [`apply`]: an existing chat gets the setup's tool
+/// selection, or keeps its own without tool flags, and the warning that
+/// change or that saved selection calls for goes to `warnings`. A chat the
+/// process created with the selection needs nothing. A caller that must not
+/// show a chat whose selection the flags did not set runs this step on its
+/// own first, and [`apply_model_and_name`] after it.
+pub async fn apply_tool_flags(
+    client: &mut Client,
+    session_id: SessionId,
+    setup: &PreparedSetup,
+    origin: ChatOrigin,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<()> {
     if origin == ChatOrigin::Existing {
         apply_tools(client, session_id, setup.tools.as_ref(), warnings).await?;
     }
+    Ok(())
+}
+
+/// The steps of [`apply`] after the tool selection: the model and level as
+/// one revision, then the name, for the chat the process opened first.
+pub async fn apply_model_and_name(
+    client: &mut Client,
+    session_id: SessionId,
+    setup: &PreparedSetup,
+    first: bool,
+) -> Result<()> {
     if setup.models != ModelChoice::default() {
         apply_models(client, session_id, &setup.models).await?;
     }

@@ -14,6 +14,11 @@
 //! keeps its saved tool selection and says so when that selection restricts
 //! it.
 //!
+//! A chat whose tool selection the flags could not set is not shown, because
+//! it could run with tools they exclude: its bind is tried again, as one
+//! that fails is. A model, level or name that does not apply leaves the chat
+//! shown with its selection set.
+//!
 //! What applying the flags reports waits with its chat until the chat is
 //! shown, and then appears as warning lines after the history. Each line is
 //! shown once per process, as the reference reports each diagnostic once: a
@@ -78,6 +83,15 @@ pub(super) enum Target {
     /// A chat the user chose to open after the launch chat. Only a root
     /// chat gets the flags.
     Chosen(SessionId),
+}
+
+/// The part of the flags that did not apply to a chat.
+#[derive(Debug)]
+pub(super) enum FlagsFailure {
+    /// The tool selection, so the chat must not be shown.
+    Tools(TuiError),
+    /// The model, level or name, after the tool selection applied.
+    Later(TuiError),
 }
 
 /// How the flags apply to a bound chat.
@@ -204,41 +218,56 @@ impl ChatFlags {
 
 impl Worker {
     /// Applies the flags to the just-bound chat `session_id` as
-    /// `application` says, on the connection that bound it. The warnings to
-    /// show, such as a saved tool selection the flags replaced or the chat
-    /// keeps, wait until the chat is shown, also when a later step fails.
+    /// `application` says, on the connection that bound it, the tool
+    /// selection first. The warnings to show, such as a saved tool selection
+    /// the flags replaced or the chat keeps, wait until the chat is shown,
+    /// also when a later step fails.
     pub(super) async fn apply_chat_flags(
         &mut self,
         session_id: SessionId,
         application: Application,
-    ) -> Result<(), TuiError> {
+    ) -> Result<(), FlagsFailure> {
         let Some(client) = self.client.as_mut() else {
-            return Err(TuiError::Message(
+            return Err(FlagsFailure::Tools(TuiError::Message(
                 "the daemon connection closed before the chat flags applied".into(),
-            ));
+            )));
         };
+        let setup = &self.chat_flags.setup;
+        let deadline = tokio::time::Instant::now() + APPLY_TIMEOUT;
         let mut warnings = Vec::new();
-        let applied = tokio::time::timeout(
-            APPLY_TIMEOUT,
-            chat_setup::apply(
-                client,
-                session_id,
-                &self.chat_flags.setup,
-                application.launch,
-                application.origin,
-                &mut warnings,
-            ),
-        )
-        .await
-        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))
-        .and_then(|result| result.map_err(TuiError::from));
+        let tools = chat_setup::apply_tool_flags(
+            client,
+            session_id,
+            setup,
+            application.origin,
+            &mut warnings,
+        );
+        let applied = match within(deadline, tools).await {
+            Ok(()) => within(
+                deadline,
+                chat_setup::apply_model_and_name(client, session_id, setup, application.launch),
+            )
+            .await
+            .map_err(FlagsFailure::Later),
+            Err(error) => Err(FlagsFailure::Tools(error)),
+        };
         self.chat_flags.hold(session_id, warnings);
-        if applied
-            .as_ref()
-            .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))
+        if let Err(FlagsFailure::Tools(error) | FlagsFailure::Later(error)) = &applied
+            && !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
         {
             self.client = None;
         }
         applied
     }
+}
+
+/// Runs one step of applying the flags, which must end by `deadline`.
+async fn within(
+    deadline: tokio::time::Instant,
+    step: impl Future<Output = quip_runtime::Result<()>>,
+) -> Result<(), TuiError> {
+    tokio::time::timeout_at(deadline, step)
+        .await
+        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))?
+        .map_err(TuiError::from)
 }

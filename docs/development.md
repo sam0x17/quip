@@ -883,9 +883,13 @@ gets the same warnings, each shown once for that chat: reopening a restricted
 chat names its selection once, while every chat whose saved selection the
 flags replace names the replacement, even when another chat's read the same.
 A sub-agent chat chosen in the picker, and any chat the agents panel or a
-`/tree` move opens, keeps its own selection and model. When a flag does not
-apply to such a chat, the chat stays open with the flags that did, and an
-`Error:` line in the error color says why, once for that chat.
+`/tree` move opens, keeps its own selection and model. A chat whose tool
+selection the flags could not set, the launch chat included, is not shown,
+because it could run with tools they exclude: the status line says why, and
+the client binds the chat again, as after a failed bind, until its selection
+is set. When the model, level or name does not apply to a chat opened after
+the launch chat, the chat stays open with its selection set, and an `Error:`
+line in the error color says why, once for that chat.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip

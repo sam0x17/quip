@@ -48,8 +48,9 @@ journal format or the library APIs.
   after the chat, also when no chat flag is given, each once per chat. The
   terminal applies the chat flags, all but `--name`, to each root chat that
   `/new`, `/fork`, `/clone`, `/resume`, the picker or `/import` opens after
-  the launch chat. A `--tools` list that mixes names with `+name` or `-name`
-  entries exits 1 before any chat opens.
+  the launch chat, and shows no chat until its tool selection is set. A
+  `--tools` list that mixes names with `+name` or `-name` entries exits 1
+  before any chat opens.
   [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 - `quip session tools CHAT_ID` prints a chat's saved tool selection as JSON,
   with the selections of the ancestors that cap it. `--tools`,

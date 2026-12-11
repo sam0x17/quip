@@ -1845,11 +1845,15 @@ impl Worker {
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
         let flags_error = match self.chat_flags.application(&session) {
-            Some(application) => self
-                .apply_chat_flags(id, application)
-                .await
-                .err()
-                .map(|error| (application, error)),
+            Some(application) => match self.apply_chat_flags(id, application).await {
+                Ok(()) => None,
+                // Shown without the flags' tool selection, the chat could
+                // run with tools they exclude. So it waits, and the bind is
+                // tried again, as after a failed bind, with the reason in
+                // the status meanwhile.
+                Err(chat_flags::FlagsFailure::Tools(error)) => return Err(error),
+                Err(chat_flags::FlagsFailure::Later(error)) => Some((application, error)),
+            },
             None => None,
         };
         self.leave_extension_command(Some(id));
