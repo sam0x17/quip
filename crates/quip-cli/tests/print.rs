@@ -484,40 +484,49 @@ fn serve_notice(fixture: Fixture, notice: &'static str) {
     reply(&mut stream, &request, ServerResult::TurnPreview(None));
 }
 
+/// A provider's one-time notice, the Codex pipe's or the Claude-session
+/// transport's (CP §3.4, CT §3.3), is one `Warning:` line on stderr in
+/// print mode and one `notice` record in JSON mode, however many previews
+/// carry it, and the run goes on: it never waits for an answer.
 #[test]
 fn a_provider_notice_is_a_warning_on_stderr_once_in_print_mode_and_a_record_in_json() {
-    const NOTICE: &str = "Quip is using your Codex login through the Codex pipe";
-    let fixture = Fixture::new();
-    let mut command = fixture.command(false);
-    let server = std::thread::spawn(move || serve_notice(fixture, NOTICE));
-    let output = command.output().unwrap();
-    server.join().unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"final\n");
-    assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
-        format!("Warning: {NOTICE}\n")
-    );
+    for notice in [
+        "Quip is using your Codex login through the Codex pipe",
+        "Quip is using your Claude Code login (Claude subscription, ~/.claude) through the \
+         Claude-session transport",
+    ] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(false);
+        let server = std::thread::spawn(move || serve_notice(fixture, notice));
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"final\n");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("Warning: {notice}\n")
+        );
 
-    let fixture = Fixture::new();
-    let mut command = fixture.command(true);
-    let server = std::thread::spawn(move || serve_notice(fixture, NOTICE));
-    let output = command.output().unwrap();
-    server.join().unwrap();
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-    let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let notices: Vec<_> = records
-        .iter()
-        .filter(|record| record["type"] == "notice")
-        .collect();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0]["text"], NOTICE);
-    assert_eq!(records.last().unwrap()["type"], "run_end");
+        let fixture = Fixture::new();
+        let mut command = fixture.command(true);
+        let server = std::thread::spawn(move || serve_notice(fixture, notice));
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let notices: Vec<_> = records
+            .iter()
+            .filter(|record| record["type"] == "notice")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["text"], notice);
+        assert_eq!(records.last().unwrap()["type"], "run_end");
+    }
 }
 
 /// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
