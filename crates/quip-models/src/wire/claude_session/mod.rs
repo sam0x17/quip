@@ -30,6 +30,7 @@
 //! of milestone T1; the projection, calibration and audit are T2.
 
 mod command;
+mod encode;
 mod process;
 mod step;
 mod sweep;
@@ -39,6 +40,7 @@ pub use command::{
     Profile, REMOVED_PREFIXES, REMOVED_VARIABLES, StepArgs, args, control_variables, environment,
     is_removed,
 };
+pub use encode::{Encoded, SessionPlan, encode};
 pub use process::{
     EXIT_GRACE, IDLE_LIMIT, KillReason, Launch, LaunchError, Limits, MAX_LINE, MAX_OUTPUT,
     MAX_STDERR, RSS_INTERVAL, STARTUP_LIMIT, StepCommand, StepError, StepExit, StepProcess,
