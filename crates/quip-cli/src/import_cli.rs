@@ -153,7 +153,11 @@ pub async fn run(paths: &RuntimePaths, args: ImportArgs) -> Result<(), Box<dyn E
                 let receipt =
                     quip_runtime::import_session(&mut client, paths, path, args.cwd.as_deref())
                         .await?;
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
+                // The receipt names the format as clients show it, not by its
+                // wire name.
+                let mut shown = serde_json::to_value(&receipt)?;
+                shown["format"] = receipt.format.name().into();
+                println!("{}", serde_json::to_string_pretty(&shown)?);
                 return Ok(());
             }
         },

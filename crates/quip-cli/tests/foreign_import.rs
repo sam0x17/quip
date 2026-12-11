@@ -302,10 +302,7 @@ fn files_are_sniffed_and_quip_and_legacy_imports_are_unchanged() {
         .join("../../fixtures/baseline/branches-v3.input.jsonl");
     std::fs::copy(&legacy, work.join("branches.jsonl")).unwrap();
     let imported = fixture.json(&["session", "import", "branches.jsonl"]);
-    assert_eq!(
-        imported["format"],
-        serde_json::to_value(quip_types::SessionImportFormat::LegacyV3).unwrap()
-    );
+    assert_eq!(imported["format"], "v3_session");
     assert_eq!(imported["applied"], true);
     // ... and refuses options that only apply to Claude Code and Codex.
     let output = fixture.run(&["session", "import", "branches.jsonl", "--dry-run"]);

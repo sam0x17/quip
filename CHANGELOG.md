@@ -127,8 +127,13 @@ journal format or the library APIs.
   `invalid_session`; the import review names preferences `launcher.KEY` and
   `agent.KEY`; `quip migration rollback` reports `restored_previous_setup`;
   and `quip daemon status` shows a rollback in progress as
-  `rolling_back_previous_setup`. Journals, export files and the daemon
-  protocol are unchanged.
+  `rolling_back_previous_setup`. `quip session import` names a version 3
+  session file's format `v3_session`, and `quip migration` and
+  `quip setup --import-legacy --review-import` show a source identity as
+  `legacy:DIGEST`, or `file:DIGEST` for a file a client sent, which
+  `quip migration branches` and `export-original` take as they take the
+  stored form. Journals, export files and the daemon protocol are
+  unchanged.
 - Verified downloads (models, Lightpanda and backend files) retry DNS
   failures once and connection failures, timeouts, cut transfers and HTTP 5xx
   up to three times, and a transport error names its cause and host. Download

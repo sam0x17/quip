@@ -3,7 +3,8 @@ use quip_runtime::{
     RuntimePaths,
     migration::{
         ImportSessionRequest, InventoryLimits, LegacySource, bind_imported_session,
-        list_imported_branches, reconvert_imported_session, write_imported_jsonl,
+        list_imported_branches, reconvert_imported_session, shown_source_identity,
+        stored_source_identity, write_imported_jsonl,
     },
 };
 use quip_types::{CommandId, Revision, SessionId};
@@ -52,6 +53,7 @@ pub enum MigrationAction {
     },
     /// List branch IDs for an import revision while the daemon is stopped.
     Branches {
+        /// The source identity from the inventory or an import receipt.
         source_identity: String,
         revision: Revision,
         #[arg(long)]
@@ -61,6 +63,7 @@ pub enum MigrationAction {
     },
     /// Write an import revision's original session JSONL to standard output.
     ExportOriginal {
+        /// The source identity from the inventory or an import receipt.
         source_identity: String,
         revision: Revision,
     },
@@ -108,7 +111,7 @@ pub async fn run(
             expected_revision,
             cwd,
             command_id,
-        } => serde_json::to_value(source.resolve()?.import_session(
+        } => shown_receipt(serde_json::to_value(source.resolve()?.import_session(
             &paths,
             &ImportSessionRequest {
                 path: &path,
@@ -117,10 +120,10 @@ pub async fn run(
                 expected_revision,
                 cwd_override: cwd.as_deref(),
             },
-        )?)?,
-        MigrationAction::ReconvertSession { id } => {
-            serde_json::to_value(reconvert_imported_session(&paths, id)?)?
-        }
+        )?)?),
+        MigrationAction::ReconvertSession { id } => shown_receipt(serde_json::to_value(
+            reconvert_imported_session(&paths, id)?,
+        )?),
         MigrationAction::BindSession {
             id,
             expected_revision,
@@ -133,7 +136,7 @@ pub async fn run(
             limit,
         } => serde_json::to_value(list_imported_branches(
             &paths,
-            &source_identity,
+            &stored_source_identity(&source_identity),
             revision,
             after,
             limit,
@@ -144,13 +147,24 @@ pub async fn run(
         } => {
             write_imported_jsonl(
                 &paths,
-                &source_identity,
+                &stored_source_identity(&source_identity),
                 revision,
                 &mut std::io::stdout().lock(),
             )?;
             return Ok(());
         }
     })
+}
+
+/// An import receipt with its source identity as Quip shows it, which
+/// `branches` and `export-original` take.
+fn shown_receipt(mut receipt: Value) -> Value {
+    if let Some(identity) = receipt.pointer_mut("/revision/source_identity")
+        && let Some(stored) = identity.as_str()
+    {
+        *identity = shown_source_identity(stored).into();
+    }
+    receipt
 }
 
 fn output(value: Value) -> Result<(), Box<dyn std::error::Error>> {

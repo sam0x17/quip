@@ -245,6 +245,10 @@ fn cli_imports_binds_and_exports_a_reviewed_session() {
     source_args(&mut inventory);
     let report: Value = serde_json::from_slice(&checked(&mut inventory)).unwrap();
     let expected = report["sessions"][0]["sha256"].as_str().unwrap();
+    // The inventory shows the source identity with Quip's prefix, not the
+    // stored one.
+    let listed = report["sessions"][0]["source_identity"].as_str().unwrap();
+    assert!(listed.starts_with("legacy:"), "{listed}");
 
     let mut import = cli();
     import.args(["import-session", "fixture.jsonl", "--sha256", expected]);
@@ -256,6 +260,7 @@ fn cli_imports_binds_and_exports_a_reviewed_session() {
     let imported = &receipt["revision"];
     let session = imported["session_id"].as_str().unwrap();
     let identity = imported["source_identity"].as_str().unwrap();
+    assert_eq!(identity, listed);
 
     let private = "test-only-env-value-6d88b981";
     let binding = checked(
@@ -282,13 +287,18 @@ fn cli_imports_binds_and_exports_a_reviewed_session() {
             .any(|(key, value)| key == "QUIP_MIGRATION_TEST_SECRET" && value == private)
     );
 
-    let branches: Value =
-        serde_json::from_slice(&checked(cli().args(["branches", identity, "1"]))).unwrap();
-    assert_eq!(branches[0]["branch_id"], imported["reopened_branch"]);
-    assert_eq!(
-        checked(cli().args(["export-original", identity, "1"])),
-        original.as_bytes()
-    );
+    // Both commands take the identity as shown and as journals keep it.
+    let stored = quip_runtime::migration::stored_source_identity(identity);
+    assert_ne!(stored, identity);
+    for identity in [identity, stored.as_str()] {
+        let branches: Value =
+            serde_json::from_slice(&checked(cli().args(["branches", identity, "1"]))).unwrap();
+        assert_eq!(branches[0]["branch_id"], imported["reopened_branch"]);
+        assert_eq!(
+            checked(cli().args(["export-original", identity, "1"])),
+            original.as_bytes()
+        );
+    }
     assert_eq!(fs::read(source_path).unwrap(), original.as_bytes());
 }
 

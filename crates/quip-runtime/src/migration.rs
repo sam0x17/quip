@@ -34,7 +34,9 @@ use std::{
 const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
 
 // Names the earlier install wrote, and identities that journals keep. Inventory
-// and import read them as they are, and nothing shows them.
+// and import read them as they are. Quip shows a source identity with another
+// prefix (`shown_source_identity`), and reports paths under the earlier
+// install's directories as they are on disk, since they name the user's files.
 /// The earlier install's runtime directory, under the home directory.
 const RUNTIME_DIR: &str = ".local/share/qwen-pi";
 /// The earlier install's configuration directory, under the home directory.
@@ -55,6 +57,42 @@ pub(crate) const SOURCE_PREFIX: &str = "qwen-pi:";
 const SOURCE_DOMAIN: &[u8] = b"strapon:qwen-pi-source:v1\0";
 /// The start of the source identity of a session file that a client sent.
 pub(crate) const FILE_PREFIX: &str = "pi-file:";
+/// The prefixes journals keep, each with the prefix Quip shows in its place.
+const SHOWN_PREFIXES: [(&str, &str); 2] = [(SOURCE_PREFIX, "legacy:"), (FILE_PREFIX, "file:")];
+
+/// A source identity as Quip shows it, with the stored prefix replaced.
+/// Journals keep the stored identity, which [`stored_source_identity`]
+/// gives back.
+pub fn shown_source_identity(identity: &str) -> String {
+    SHOWN_PREFIXES
+        .iter()
+        .find_map(|(stored, shown)| {
+            identity
+                .strip_prefix(stored)
+                .map(|rest| format!("{shown}{rest}"))
+        })
+        .unwrap_or_else(|| identity.to_owned())
+}
+
+/// The stored source identity for one given as Quip shows it, or for one
+/// already in its stored form.
+pub fn stored_source_identity(identity: &str) -> String {
+    SHOWN_PREFIXES
+        .iter()
+        .find_map(|(stored, shown)| {
+            identity
+                .strip_prefix(shown)
+                .map(|rest| format!("{stored}{rest}"))
+        })
+        .unwrap_or_else(|| identity.to_owned())
+}
+
+fn serialize_source_identity<S: serde::Serializer>(
+    identity: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&shown_source_identity(identity))
+}
 
 /// Location hints. Inventory follows a source root alias once, then opens
 /// each session directory and file relative to that pinned root.
@@ -111,6 +149,7 @@ pub struct SessionSource {
     pub path: PathBuf,
     #[serde(serialize_with = "serialize_paths")]
     pub aliases: Vec<PathBuf>,
+    #[serde(serialize_with = "serialize_source_identity")]
     pub source_identity: String,
     pub original_session_id: String,
     pub format_version: u32,
@@ -125,6 +164,7 @@ pub struct SessionSource {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceConflict {
+    #[serde(serialize_with = "serialize_source_identity")]
     pub source_identity: String,
     #[serde(serialize_with = "serialize_paths")]
     pub paths: Vec<PathBuf>,
@@ -845,6 +885,26 @@ fn existing_models(root: &Path) -> Result<Vec<ExistingModel>, InventoryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source identity shows with another prefix, and either form gives
+    /// back the stored identity journals keep; any other text stays.
+    #[test]
+    fn source_identities_show_another_prefix_and_take_either_form() {
+        let digest = "ab".repeat(32);
+        for (stored, shown) in [
+            (
+                format!("{SOURCE_PREFIX}{digest}"),
+                format!("legacy:{digest}"),
+            ),
+            (format!("{FILE_PREFIX}{digest}"), format!("file:{digest}")),
+        ] {
+            assert_eq!(shown_source_identity(&stored), shown);
+            assert_eq!(stored_source_identity(&shown), stored);
+            assert_eq!(stored_source_identity(&stored), stored);
+        }
+        assert_eq!(shown_source_identity("other:1"), "other:1");
+        assert_eq!(stored_source_identity("other:1"), "other:1");
+    }
 
     #[test]
     fn migration_record_paths_round_trip_non_utf8_and_reject_malformed_hex() {

@@ -1620,7 +1620,11 @@ the current branch and its native edits. Use `quip migration branches
 SOURCE_IDENTITY REVISION` while the daemon is stopped to find imported branch
 IDs, then `quip session select-branch SESSION_ID BRANCH_ID` after starting it.
 `quip migration export-original SOURCE_IDENTITY REVISION` writes the original JSONL
-bytes to standard output while the daemon is stopped.
+bytes to standard output while the daemon is stopped. The inventory and import
+receipts show a source identity as `legacy:DIGEST`, or `file:DIGEST` for a
+session file that `quip session import` sent; journals keep the identity
+with the prefix the legacy harness used, and both commands accept either
+form.
 
 The first import advances the destination journal to schema 2 and saves a
 verified private schema 1 backup for an existing journal. Service rollback

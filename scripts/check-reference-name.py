@@ -45,8 +45,8 @@ RUST_SITE = re.compile(
 ALLOWED = {
     "crates/quip-types/src/compat.rs": {
         _(NAME.upper(), "_CODING_AGENT_DIR"): (1, "Variable another coding agent reads for its configuration directory; Quip reads it to find that directory."),
-        _(".", NAME, "/agent"): (1, "That agent's default configuration directory under the home directory."),
-        _('"', ".", NAME, '"'): (1, "That agent's project configuration directory, read for prompts and system files."),
+        _(".", NAME, "/agent"): (1, "That agent's default configuration directory under the home directory; a diagnostic about a file in it gives the file's path as it is on disk."),
+        _('"', ".", NAME, '"'): (1, "That agent's project configuration directory, read for prompts and system files; a diagnostic about a file in it gives the file's path as it is on disk."),
     },
     "crates/quip-types/src/message.rs": {
         _(NAME, "-v3"): (1, "The source_format journals keep for entries imported from version 3 session files."),
@@ -55,7 +55,7 @@ ALLOWED = {
         _(NAME, "_import_published"): (1, "The journal event's serialized name; existing journals hold it."),
     },
     "crates/quip-types/src/transfer.rs": {
-        _(NAME, "_v3"): (1, "The SessionImportFormat value on the daemon wire."),
+        _(NAME, "_v3"): (1, "The SessionImportFormat value on the daemon wire; clients show SessionImportFormat::name."),
     },
     "crates/quip-store/src/transfer.rs": {
         _(NAME, "_revisions"): (1, "Count field name in written export files."),
@@ -78,14 +78,14 @@ ALLOWED = {
         _("'", NAME.capitalize(), " import "): (2, "Shipped migration: trigger messages stored in existing journals' schema."),
     },
     "crates/quip-runtime/src/migration.rs": {
-        _(".local/share/qwen-", NAME): (1, "Runtime directory the earlier install wrote."),
-        _('".qwen-', NAME, '"'): (1, "Configuration directory the earlier install wrote."),
+        _(".local/share/qwen-", NAME): (1, "Runtime directory the earlier install wrote; the inventory reports the user's paths under it as they are on disk."),
+        _('".qwen-', NAME, '"'): (1, "Configuration directory the earlier install wrote; the inventory reports the user's paths under it as they are on disk."),
         _("QWEN_", NAME.upper(), "_HOME"): (1, "Variable the earlier launcher read for its runtime directory."),
         _("QWEN_", NAME.upper(), "_CONFIG_HOME"): (1, "Variable the earlier launcher read for its configuration directory."),
-        _('"', NAME, '"'): (1, "Agent folder inside the earlier install's runtime directory."),
-        _("qwen-", NAME, ":"): (1, "Source identity prefix that import journals hold."),
+        _('"', NAME, '"'): (1, "Agent folder inside the earlier install's runtime directory; the inventory reports the user's paths under it as they are on disk."),
+        _("qwen-", NAME, ":"): (1, "Source identity prefix that import journals hold; shown_source_identity replaces it before anything shows an identity."),
         _("strapon:qwen-", NAME, "-source:v1"): (1, "Hash domain of stored source identities."),
-        _(NAME, "-file:"): (1, "Source identity prefix of client-sent session files that journals hold."),
+        _(NAME, "-file:"): (1, "Source identity prefix of client-sent session files that journals hold; shown_source_identity replaces it before anything shows an identity."),
     },
     "crates/quip-runtime/src/service/legacy/mod.rs": {
         _("dev.qwen-", NAME, ".omlx"): (1, "Launch agent label the earlier install registered with launchd."),

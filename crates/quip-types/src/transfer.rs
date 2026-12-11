@@ -69,6 +69,18 @@ impl SessionImportFormat {
     pub fn is_foreign(self) -> bool {
         matches!(self, Self::ClaudeCode | Self::Codex)
     }
+
+    /// The name clients show for the format, such as in `quip session
+    /// import`'s receipt. It is the wire name except for version 3 session
+    /// files, whose wire name clients never show.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Quip => "quip",
+            Self::LegacyV3 => "v3_session",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+        }
+    }
 }
 
 /// A verified import file, described before any chat is created.
@@ -170,5 +182,26 @@ mod tests {
         ] {
             assert_eq!(SessionExportFormat::for_path(Path::new(path)), format);
         }
+    }
+
+    /// Clients show each import format by its wire name, except version 3
+    /// session files, which keep their first name on the wire only.
+    #[test]
+    fn clients_name_import_formats_by_the_wire_name_except_version_3() {
+        for format in [
+            SessionImportFormat::Quip,
+            SessionImportFormat::ClaudeCode,
+            SessionImportFormat::Codex,
+        ] {
+            assert_eq!(serde_json::to_value(format).unwrap(), format.name());
+        }
+        let legacy = SessionImportFormat::LegacyV3;
+        assert_eq!(legacy.name(), "v3_session");
+        assert_ne!(serde_json::to_value(legacy).unwrap(), legacy.name());
+        assert_eq!(
+            serde_json::from_value::<SessionImportFormat>(serde_json::to_value(legacy).unwrap())
+                .unwrap(),
+            legacy
+        );
     }
 }
