@@ -1,5 +1,12 @@
 use super::*;
-use crate::{RuntimePaths, Settings};
+use crate::{
+    RuntimePaths, Settings,
+    test_support::write_executable,
+    trust::{
+        ApprovedManifest, ChatPresence, DecidedBy, IdentityCache, ScanInput, TrustStore,
+        scan_directory,
+    },
+};
 use quip_types::{AgentPermissions, RunId};
 
 /// A shell extension that speaks just enough of the wire format.
@@ -59,6 +66,17 @@ impl Fixture {
     }
 
     fn with_script(permissions: AgentPermissions, script: &str) -> Self {
+        Self::build(permissions, Some(script))
+    }
+
+    /// A fixture whose global settings define no extension.
+    fn without_global(permissions: AgentPermissions) -> Self {
+        Self::build(permissions, None)
+    }
+
+    /// A fixture whose global settings enable the extension `fake`, which
+    /// runs `script`, unless `script` is `None`.
+    fn build(permissions: AgentPermissions, script: Option<&str>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(
             directory.path().join("state"),
@@ -70,12 +88,14 @@ impl Fixture {
                 .create(path)
                 .unwrap();
         }
-        let mut extension = ExtensionSettings::new("/bin/sh");
-        extension.enabled = true;
-        extension.args = vec!["-c".into(), script.into()];
         let mut settings = Settings::default();
         settings.agents.permissions = permissions;
-        settings.extensions.insert("fake", extension);
+        if let Some(script) = script {
+            let mut extension = ExtensionSettings::new("/bin/sh");
+            extension.enabled = true;
+            extension.args = vec!["-c".into(), script.into()];
+            settings.extensions.insert("fake", extension);
+        }
         SettingsStore::open(&paths.config)
             .unwrap()
             .initialize(settings)
@@ -85,6 +105,7 @@ impl Fixture {
                 SettingsStore::open(&paths.config).unwrap(),
                 true,
                 Arc::default(),
+                Arc::new(ProjectTrust::new(&paths)),
             ),
             directory,
         }
@@ -93,9 +114,7 @@ impl Fixture {
     fn scope(&mut self, session: SessionId) -> ChatScope {
         let cwd = self.directory.path().canonicalize().unwrap();
         let environment = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
-        self.extensions
-            .scope(session, &cwd, &environment, false)
-            .unwrap()
+        self.extensions.scope(session, &cwd, &environment, None)
     }
 
     /// A scope whose processes see `label` as `QUIP_LABEL`.
@@ -105,9 +124,7 @@ impl Fixture {
             (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
             (OsString::from("QUIP_LABEL"), OsString::from(label)),
         ];
-        self.extensions
-            .scope(session, &cwd, &environment, false)
-            .unwrap()
+        self.extensions.scope(session, &cwd, &environment, None)
     }
 
     fn running(&self) -> u32 {
@@ -122,6 +139,41 @@ impl Fixture {
 
     fn set_permissions(&self, permissions: AgentPermissions) {
         self.update(|settings| settings.agents.permissions = permissions);
+    }
+
+    /// Writes `script` as the folder's extension `name`, renaming it into
+    /// place as an editor saves a file, so a running copy keeps its own.
+    fn write_project(&self, name: &str, script: &str) {
+        let directory = self.directory.path().join(".quip/extensions");
+        std::fs::create_dir_all(&directory).unwrap();
+        // A hidden file is no extension.
+        let staged = directory.join(format!(".{name}.new"));
+        write_executable(&staged, script);
+        std::fs::rename(staged, directory.join(name)).unwrap();
+    }
+
+    /// Saves a decision for the folder as the CLI would: trusted with the
+    /// resources it holds now, or untrusted.
+    fn decide(&self, trusted: bool) {
+        let cwd = self.directory.path().canonicalize().unwrap();
+        let config = self.directory.path().join("config");
+        let scan = scan_directory(
+            &ScanInput {
+                cwd: &cwd,
+                environment: &[],
+                config_dir: &config,
+            },
+            &IdentityCache::new(),
+        )
+        .unwrap();
+        let root = scan.discovery_root.to_str().unwrap().to_owned();
+        let approved = trusted.then(|| ApprovedManifest::of(&scan));
+        TrustStore::new(&self.directory.path().join("state"))
+            .update(&|_| ChatPresence::Unknown, |change| {
+                change.set_record(&root, trusted, DecidedBy::Cli, approved);
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn update(&self, change: impl FnOnce(&mut Settings)) {
@@ -170,8 +222,9 @@ async fn status_stays_visible_during_a_long_turn_and_idle_processes_stop_after_i
     let scope = fixture.scope(SessionId::new());
     let cancellation = Cancellation::new();
     let lease = lease();
+    // The turn counts in its chat once its first request has added it.
     let turn = TurnExtensions::new(scope.clone(), lease);
-    let definitions = scope.definitions(lease, &cancellation).await;
+    let definitions = turn.definitions(&cancellation).await;
     assert_eq!(definitions.len(), 1);
     assert_eq!(definitions[0].name, "ext__fake__echo");
     assert_eq!(fixture.running(), 1);
@@ -205,9 +258,9 @@ async fn restricted_agent_permissions_explain_why_commands_are_missing() {
     let outcome = scope.run_command("fake", "show", "", &cancellation).await;
     assert_eq!(outcome.failure.as_deref(), Some(RESTRICTED));
     assert!(scope.definitions(lease(), &cancellation).await.is_empty());
-    // Nothing was started.
+    // Nothing was started, and the chat never needed an entry.
     assert_eq!(fixture.running(), 0);
-    assert!(scope.chat.get().unwrap().slots.lock().unwrap().is_empty());
+    assert!(scope.existing_chat().is_none());
 }
 
 /// T26: once `/permissions` or `quip settings permissions` widens the
@@ -356,7 +409,7 @@ async fn the_startup_backoff_reaches_the_next_turn() {
     let turn = || {
         fixture
             .extensions
-            .for_turn(session, lease(), &cwd, &environment, false)
+            .for_turn(session, lease(), &cwd, &environment, None)
     };
     let first = turn();
     assert!(first.definitions(&cancellation).await.is_empty());
@@ -407,6 +460,234 @@ async fn the_tool_revision_changes_only_with_what_the_tools_depend_on() {
     assert_eq!(turn.revision(), None);
     assert_eq!(fixture.running(), 0);
     assert!(fixture.extensions.status().unwrap()[0].last_error.is_none());
+}
+
+/// The reporter as a folder's executable: it reports the label `project`
+/// and records its starts and calls in files of its own.
+fn project_reporter() -> String {
+    format!(
+        "#!/bin/sh\nQUIP_LABEL=project\n{}",
+        REPORTER
+            .replace(">> starts", ">> project-starts")
+            .replace(">> calls", ">> project-calls")
+    )
+}
+
+fn names(definitions: &[ToolDefinition]) -> Vec<&str> {
+    definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_project_extension_starts_only_while_a_decision_admits_it() {
+    let mut fixture = Fixture::without_global(AgentPermissions::FULL);
+    fixture.write_project("fake", &project_reporter());
+    let scope = fixture.scope(SessionId::new());
+    let cancellation = Cancellation::new();
+    let arguments = serde_json::json!({});
+
+    // Undecided, it is not offered, lists no command, starts nothing and
+    // refuses a guessed call and a typed command.
+    assert!(scope.definitions(lease(), &cancellation).await.is_empty());
+    assert_eq!(
+        scope.list_commands(false, &cancellation).await,
+        ExtensionCommandList::default()
+    );
+    let refused = scope
+        .call(lease(), REPORT, &arguments, &cancellation)
+        .await
+        .unwrap();
+    assert!(refused.is_error);
+    assert_eq!(text(&refused), ACCESS_CHANGED);
+    let outcome = scope.run_command("fake", "report", "", &cancellation).await;
+    assert_eq!(outcome.failure.as_deref(), Some(NOT_TRUSTED));
+    assert_eq!(fixture.lines("project-starts"), 0);
+    // A chat with nothing to start has no entry, so status has no row.
+    assert!(scope.existing_chat().is_none());
+    assert!(fixture.extensions.status().unwrap().is_empty());
+
+    // Trusted, its tool and command reach one process in the chat's folder.
+    fixture.decide(true);
+    let lease = lease();
+    assert_eq!(
+        names(&scope.definitions(lease, &cancellation).await),
+        [REPORT]
+    );
+    let answered = text(
+        &scope
+            .call(lease, REPORT, &arguments, &cancellation)
+            .await
+            .unwrap(),
+    );
+    assert!(answered.starts_with("label=project pid="), "{answered}");
+    let command = scope.run_command("fake", "report", "", &cancellation).await;
+    assert_eq!(command.failure, None);
+    assert_eq!(command.output, answered);
+    let listed = scope.list_commands(false, &cancellation).await;
+    assert_eq!(listed.commands.len(), 1);
+    assert_eq!(listed.commands[0].extension, "fake");
+    assert_eq!(fixture.lines("project-starts"), 1);
+    let [status] = &fixture.extensions.status().unwrap()[..] else {
+        panic!("expected the project extension's row");
+    };
+    assert_eq!(status.source, ResourceSource::Project);
+    let cwd = fixture.directory.path().canonicalize().unwrap();
+    assert_eq!(status.project_root.as_deref(), cwd.to_str());
+    assert!(status.enabled);
+    assert_eq!(status.running_sessions, 1);
+    assert_eq!(status.identity.as_deref(), Some("fake 1"));
+    assert_eq!(status.tools, [REPORT]);
+
+    // A decision saved elsewhere refuses the next call before dispatch,
+    // drops the tool from the next request and stops the process.
+    fixture.decide(false);
+    let refused = scope
+        .call(lease, REPORT, &arguments, &cancellation)
+        .await
+        .unwrap();
+    assert!(refused.is_error);
+    assert_eq!(text(&refused), ACCESS_CHANGED);
+    assert_eq!(fixture.lines("project-calls"), 1);
+    assert!(scope.definitions(lease, &cancellation).await.is_empty());
+    fixture.extensions.reap();
+    let [status] = &fixture.extensions.status().unwrap()[..] else {
+        panic!("expected the project extension's row");
+    };
+    assert!(!status.enabled);
+    assert_eq!(status.running_sessions, 0);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_admitted_project_extension_replaces_a_global_one_of_its_name() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+    fixture.write_project("fake", &project_reporter());
+    let scope = fixture.labelled(SessionId::new(), "global");
+    let cancellation = Cancellation::new();
+    let arguments = serde_json::json!({});
+
+    // Pending, it leaves the global extension serving.
+    let first = lease();
+    assert_eq!(
+        names(&scope.definitions(first, &cancellation).await),
+        [REPORT]
+    );
+    let global = text(
+        &scope
+            .call(first, REPORT, &arguments, &cancellation)
+            .await
+            .unwrap(),
+    );
+    assert!(global.starts_with("label=global pid="), "{global}");
+
+    // Admitted, it takes the global one's place in this chat.
+    fixture.decide(true);
+    let lease = lease();
+    assert_eq!(
+        names(&scope.definitions(lease, &cancellation).await),
+        [REPORT]
+    );
+    let project = text(
+        &scope
+            .call(lease, REPORT, &arguments, &cancellation)
+            .await
+            .unwrap(),
+    );
+    assert!(project.starts_with("label=project pid="), "{project}");
+    assert_eq!(fixture.lines("calls"), 1);
+    assert_eq!(fixture.lines("project-calls"), 1);
+    let statuses = fixture.extensions.status().unwrap();
+    let [global_row, project_row] = &statuses[..] else {
+        panic!(
+            "expected a global and a project row, got {}",
+            statuses.len()
+        );
+    };
+    assert_eq!(global_row.source, ResourceSource::Global);
+    assert!(global_row.enabled);
+    assert_eq!(global_row.running_sessions, 0);
+    assert_eq!(project_row.source, ResourceSource::Project);
+    assert_eq!(project_row.running_sessions, 1);
+
+    // A call the run was offered by the project extension is refused once
+    // a revocation hands the name back to the global one.
+    fixture.decide(false);
+    let refused = scope
+        .call(lease, REPORT, &arguments, &cancellation)
+        .await
+        .unwrap();
+    assert_eq!(text(&refused), ACCESS_CHANGED);
+    assert_eq!(fixture.lines("calls"), 1);
+    assert_eq!(fixture.lines("project-calls"), 1);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_project_executable_never_starts() {
+    let mut fixture = Fixture::without_global(AgentPermissions::FULL);
+    fixture.write_project("fake", &project_reporter());
+    fixture.decide(true);
+    let scope = fixture.scope(SessionId::new());
+    let cancellation = Cancellation::new();
+    assert_eq!(scope.definitions(lease(), &cancellation).await.len(), 1);
+    assert_eq!(fixture.lines("project-starts"), 1);
+    let admitted = scope.launchable("fake").unwrap();
+
+    // Edited after the decision, it leaves the next request, and the reap
+    // tick stops the process that runs the old file.
+    fixture.write_project("fake", &format!("{}# edited\n", project_reporter()));
+    assert!(scope.definitions(lease(), &cancellation).await.is_empty());
+    fixture.extensions.reap();
+    let [status] = &fixture.extensions.status().unwrap()[..] else {
+        panic!("expected the project extension's row");
+    };
+    assert!(!status.enabled);
+    assert_eq!(status.running_sessions, 0);
+
+    // A start with the decision's identity checks the file again and
+    // refuses before the process runs.
+    let slot = scope.slot("fake").unwrap();
+    let refused = scope.open(&slot, &admitted, &cancellation).await.err();
+    assert_eq!(
+        refused.as_deref(),
+        Some("extension was not started: executable changed since it was trusted")
+    );
+    assert_eq!(fixture.lines("project-starts"), 1);
+
+    // Trusting the edited file starts it again.
+    fixture.decide(true);
+    assert_eq!(scope.definitions(lease(), &cancellation).await.len(), 1);
+    assert_eq!(fixture.lines("project-starts"), 2);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_linked_project_extension_starts_from_the_file_it_leads_to() {
+    let mut fixture = Fixture::without_global(AgentPermissions::FULL);
+    let tools = fixture.directory.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let target = tools.join("fake.sh");
+    write_executable(
+        &target,
+        &project_reporter().replacen('\n', "\nprintf '%s\\n' \"$0\" >> started-as\n", 1),
+    );
+    let extensions = fixture.directory.path().join(".quip/extensions");
+    std::fs::create_dir_all(&extensions).unwrap();
+    std::os::unix::fs::symlink("../../tools/fake.sh", extensions.join("fake")).unwrap();
+    fixture.decide(true);
+    let scope = fixture.scope(SessionId::new());
+    assert_eq!(
+        names(&scope.definitions(lease(), &Cancellation::new()).await),
+        [REPORT]
+    );
+    let started = std::fs::read_to_string(fixture.directory.path().join("started-as")).unwrap();
+    assert_eq!(
+        started.trim_end(),
+        target.canonicalize().unwrap().to_str().unwrap()
+    );
+    fixture.extensions.shutdown().await.unwrap();
 }
 
 /// The process ID in a report.
@@ -590,10 +871,7 @@ async fn a_turn_keeps_a_process_another_scope_started_with_the_same_launch() {
         (OsString::from("QUIP_LABEL"), OsString::from("same")),
     ];
     let lease = lease();
-    let scope = fixture
-        .extensions
-        .scope(session, &cwd, &environment, false)
-        .unwrap();
+    let scope = fixture.extensions.scope(session, &cwd, &environment, None);
     let turn = TurnExtensions::new(scope, lease);
     assert_eq!(turn.scope.definitions(lease, &cancellation).await.len(), 1);
     let answered = turn

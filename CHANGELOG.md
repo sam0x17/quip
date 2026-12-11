@@ -106,9 +106,17 @@ journal format or the library APIs.
   or `"never"`) for folders no decision covers. A server whose definition or
   files change, or whose folder loses its trust, stops offering tools at the
   next model request and refuses the next call. A new chat under a trusted
-  parent folder admits the resources its folder has when it is made. Project
-  extensions do not start yet.
+  parent folder admits the resources its folder has when it is made.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- Project extensions, the executable files in a chat folder's
+  `.quip/extensions/`, start once a trust decision admits them, and then take
+  the place of a global extension of the same name in that chat. A pending
+  one lists no commands and starts no process, and an executable that changes
+  after the decision stops offering tools at the next model request and is
+  not started again until a new decision covers it. The startup listing
+  names admitted project extensions under `project`, and `quip extension
+  status` lists those found in the folders of chats that use extensions.
+  [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
   global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the

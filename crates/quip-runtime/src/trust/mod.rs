@@ -8,8 +8,8 @@
 //! launch opens. This module records those
 //! identities, saves decisions in `<state>/trust/projects.json` and resolves
 //! them for a chat. The daemon serves the protocol's trust requests, records
-//! a new chat's baseline and starts the project MCP servers a decision
-//! admits; it does not start project extensions yet.
+//! a new chat's baseline and starts the project MCP servers and extensions a
+//! decision admits.
 
 mod evaluate;
 mod identity;

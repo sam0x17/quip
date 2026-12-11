@@ -676,7 +676,7 @@ done
         fixture
             .supervisor
             .extensions
-            .for_turn(session, lease, &cwd, &environment, false);
+            .for_turn(session, lease, &cwd, &environment, None);
     for tools in [&mcp, &extensions] {
         assert!(tools.definitions(&cancellation).await.is_empty());
         assert_eq!(tools.revision(), None);

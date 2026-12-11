@@ -1170,8 +1170,8 @@ decision, and a folder with only those has nothing to decide.
 A daemon of the same protocol version from before project trust refuses both
 requests with `InvalidRequest`; a client learns from that refusal, not from
 the protocol version, whether its daemon serves project trust.
-`quip extension status` prints rows from the global settings file as before,
-and project extensions never start yet.
+[Native extensions](#native-extensions) describes how project extensions start
+once a decision admits them.
 
 When a root chat is created in a folder whose nearest saved decision trusts a
 parent folder, the daemon records the folder's current resources as approved
@@ -1271,9 +1271,28 @@ refuses while one runs. The extension receives `cancel` and has up to 2
 seconds to answer before Quip stops its process. `quip daemon stop` refuses while a command runs, and
 `quip daemon stop --force` cancels it.
 
-Only definitions in the global settings file are read. Project-scoped
-extensions are not discovered yet; they will need the project trust decision
-described in the plan before they can start.
+A chat's folder can hold extensions too: each executable file directly in
+`.quip/extensions/`, named after the file, which takes no arguments and runs
+with the chat's working directory and captured environment and the 60-second
+call limit. Hidden files are not extensions. A project extension starts only
+while a [trust decision](#project-trust) admits that exact file, and then takes
+the place of a global extension of the same name in that chat; while it is
+pending, the global one serves, and its commands are left out of the `/` menu.
+Running one of its commands fails with `project extension is ignored until
+trusted (/trust)`. Before each model request, command listing and command, the
+daemon scans the chat's folder again, and before each call it reads the saved
+decisions again. An executable that changed since the decision leaves the next
+request's tools, its process stops within seconds, and nothing starts it again
+until a new decision covers it. A decision saved elsewhere, such as by another
+terminal or the CLI, refuses the next call with `MCP tool configuration
+changed or access was disabled.` and drops the tools from the next request.
+Each start checks the executable against the decision once more and starts it
+from its canonical path, so a symlink cannot be pointed at another file in
+between. The startup listing's `[Extensions]` names admitted project
+extensions under `project`. `quip extension status` also lists the project
+extensions found in the folders of chats that use extensions, each with
+`"source": "project"` and its `project_root`, enabled while a decision admits
+it for one of those chats. Child chats still get no extensions.
 
 Write an extension with the `quip-tools` SDK feature and default features
 disabled. The [hello example](../examples/hello-extension) has one tool, one
@@ -4775,8 +4794,9 @@ Below the startup header, the terminal lists the chat's resources. `[Context]`
 names the instruction files in the order they are read, relative to the
 working directory when they are inside it. `[Skills]` names the skills the
 chat's next turn offers the model, `[Prompts]` the template commands, and
-`[Extensions]` the enabled extensions its turns may start, by their names in
-settings, each in sorted order. Extensions start only in root chats and only
+`[Extensions]` the extensions its turns may start, the enabled global ones by
+their names in settings and the admitted project ones by their file names,
+each in sorted order. Extensions start only in root chats and only
 while the agent permissions are full, so a child chat, a chat under restricted
 permissions and a daemon without inference list none. Ctrl+O expands
 `[Context]` to one path per line, with `~` for the home directory, and groups

@@ -610,3 +610,244 @@ async fn a_first_turn_sent_at_once_offers_what_the_new_chats_folder_had() {
     drop(owner);
     daemon.stop().await;
 }
+
+/// The project's own extension, `.quip/extensions/reporter`: the reporter
+/// labelled `project`, which records each start in `extension-ids` in the
+/// folder it runs in.
+fn project_extension() -> String {
+    format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> extension-ids\nQUIP_LABEL=project\n{}",
+        super::extensions::REPORTER
+    )
+}
+
+/// Writes the folder's extension as an editor saving it would, so a
+/// running copy keeps the file it started from.
+fn write_extension(folder: &Path, script: &str) {
+    let directory = folder.join(".quip/extensions");
+    fs::create_dir_all(&directory).unwrap();
+    // A hidden file is no extension.
+    let staged = directory.join(".reporter.saving");
+    write_executable(&staged, script);
+    fs::rename(staged, directory.join("reporter")).unwrap();
+}
+
+fn offers_report(request: &Value) -> bool {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == super::extensions::REPORT)
+}
+
+/// Serves one turn in which the model calls the reporter and then
+/// finishes, and returns what the model saw after the call.
+async fn call_report(listener: &TcpListener, client: &mut Client, session: &Session) -> Value {
+    let run = turn(client, session).await;
+    let (mut stream, first) = request(listener).await;
+    assert!(offers_report(&first));
+    reply(
+        &mut stream,
+        &tool("report", super::extensions::REPORT, json!({})),
+    )
+    .await;
+    let (mut stream, second) = request(listener).await;
+    reply(&mut stream, &done()).await;
+    completed(client, &run).await;
+    second
+}
+
+async fn extension_commands(client: &mut Client, session: &Session) -> ExtensionCommandList {
+    let listing = ClientAction::ListExtensionCommands {
+        session_id: session.id,
+        reload: false,
+    };
+    match ask(client, listing).await {
+        ServerResult::ExtensionCommands(list) => list,
+        other => panic!("expected extension commands, got {other:?}"),
+    }
+}
+
+async fn run_report(client: &mut Client, session: &Session) -> ExtensionCommandOutcome {
+    match ask(client, super::extensions::report_command(session)).await {
+        ServerResult::ExtensionCommand(outcome) => *outcome,
+        other => panic!("expected an extension command outcome, got {other:?}"),
+    }
+}
+
+async fn extension_statuses(client: &mut Client) -> Vec<ExtensionStatus> {
+    match ask(client, ClientAction::GetExtensionStatus).await {
+        ServerResult::ExtensionStatuses(statuses) => statuses,
+        other => panic!("expected extension status, got {other:?}"),
+    }
+}
+
+async fn inventory_extensions(client: &mut Client, session: &Session) -> Vec<ExtensionInfo> {
+    let session_id = session.id;
+    match ask(client, ClientAction::GetSessionResources { session_id }).await {
+        ServerResult::SessionResources(inventory) => inventory.extensions,
+        other => panic!("expected the chat's resources, got {other:?}"),
+    }
+}
+
+fn project_extension_info(folder: &Path) -> ExtensionInfo {
+    ExtensionInfo {
+        name: "reporter".into(),
+        path: folder
+            .join(".quip/extensions/reporter")
+            .to_str()
+            .unwrap()
+            .into(),
+        scope: ResourceScope::Project,
+    }
+}
+
+#[tokio::test]
+async fn a_project_extension_waits_for_trust_and_stops_once_its_file_changes() {
+    let fixture = Fixture::new();
+    write_extension(&fixture.cwd, &project_extension());
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+    let ids = fixture.cwd.join("extension-ids");
+
+    // Pending, it lists no command, refuses a typed one, is not offered or
+    // listed, and never starts.
+    let view = trust_view(&mut client, session.id).await;
+    let reporter = resource(&view, "reporter");
+    assert_eq!(reporter.kind, ProjectResourceKind::Extension);
+    assert_eq!(reporter.state, ResourceTrustState::New);
+    assert!(!reporter.admitted);
+    assert!(
+        extension_commands(&mut client, &session)
+            .await
+            .commands
+            .is_empty()
+    );
+    let refused = run_report(&mut client, &session).await;
+    assert_eq!(
+        refused.failure.as_deref(),
+        Some("project extension is ignored until trusted (/trust)")
+    );
+    assert!(!offers_report(
+        &quiet_turn(&listener, &mut client, &session).await
+    ));
+    assert!(inventory_extensions(&mut client, &session).await.is_empty());
+    assert!(extension_statuses(&mut client).await.is_empty());
+    assert!(!ids.exists());
+
+    // Trusted, its tool and its command reach one process in the folder.
+    choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+    let after = call_report(&listener, &mut client, &session).await;
+    let cwd = format!("cwd={}", fixture.cwd.display());
+    assert!(model_saw(&after, "label=project"));
+    assert!(model_saw(&after, &cwd));
+    let [pid] = lines(&ids).try_into().unwrap();
+    let listed = extension_commands(&mut client, &session).await;
+    assert_eq!(
+        listed
+            .commands
+            .iter()
+            .map(|command| (command.extension.as_str(), command.name.as_str()))
+            .collect::<Vec<_>>(),
+        [("reporter", "report")]
+    );
+    let answered = run_report(&mut client, &session).await;
+    assert_eq!(answered.failure, None, "{answered:?}");
+    assert_eq!(super::extensions::reported_pid(&answered.output), pid);
+    let [status] = extension_statuses(&mut client).await.try_into().unwrap();
+    assert_eq!(status.name, "reporter");
+    assert_eq!(status.source, ResourceSource::Project);
+    assert_eq!(status.project_root.as_deref(), fixture.cwd.to_str());
+    assert!(status.enabled);
+    assert_eq!(status.running_sessions, 1);
+    assert_eq!(
+        inventory_extensions(&mut client, &session).await,
+        [project_extension_info(&fixture.cwd)]
+    );
+
+    // Edited, it leaves the next request, its process stops, and nothing
+    // starts the new file until it is trusted.
+    write_extension(&fixture.cwd, &format!("{}# edited\n", project_extension()));
+    assert!(!offers_report(
+        &quiet_turn(&listener, &mut client, &session).await
+    ));
+    super::mcp::exited(&pid).await;
+    let changed = trust_view(&mut client, session.id).await;
+    assert_eq!(changed.prompt, Some(TrustPromptReason::Changed));
+    assert_eq!(
+        resource(&changed, "reporter").state,
+        ResourceTrustState::Changed {
+            parts: vec![ChangedPart::Executable]
+        }
+    );
+    let refused = run_report(&mut client, &session).await;
+    assert_eq!(
+        refused.failure.as_deref(),
+        Some("project extension is ignored until trusted (/trust)")
+    );
+    assert!(
+        extension_commands(&mut client, &session)
+            .await
+            .commands
+            .is_empty()
+    );
+    assert!(inventory_extensions(&mut client, &session).await.is_empty());
+    assert_eq!(lines(&ids), [pid]);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_admitted_project_extension_replaces_the_global_one() {
+    let fixture = Fixture::new();
+    super::extensions::configure_reporter(&fixture);
+    write_extension(&fixture.cwd, &project_extension());
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture
+        .session_with_environment(&mut client, super::extensions::labelled("global"))
+        .await;
+
+    // Pending, the project extension leaves the global one in place.
+    assert!(model_saw(
+        &call_report(&listener, &mut client, &session).await,
+        "label=global"
+    ));
+    let global = run_report(&mut client, &session).await;
+    assert!(global.output.starts_with("label=global"), "{global:?}");
+    let global = super::extensions::reported_pid(&global.output).to_owned();
+    assert_eq!(
+        inventory_extensions(&mut client, &session).await,
+        [ExtensionInfo {
+            name: "reporter".into(),
+            path: "/bin/sh".into(),
+            scope: ResourceScope::User,
+        }]
+    );
+    assert!(!fixture.cwd.join("extension-ids").exists());
+
+    // Admitted, it takes the name in this chat, and the global process
+    // stops.
+    let view = trust_view(&mut client, session.id).await;
+    choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+    assert!(model_saw(
+        &call_report(&listener, &mut client, &session).await,
+        "label=project"
+    ));
+    let command = run_report(&mut client, &session).await;
+    assert!(command.output.starts_with("label=project"), "{command:?}");
+    assert_eq!(
+        inventory_extensions(&mut client, &session).await,
+        [project_extension_info(&fixture.cwd)]
+    );
+    super::mcp::exited(&global).await;
+    let statuses = extension_statuses(&mut client).await;
+    let [global_row, project_row] = statuses.as_slice() else {
+        panic!("{statuses:?}");
+    };
+    assert_eq!(global_row.source, ResourceSource::Global);
+    assert_eq!(global_row.running_sessions, 0);
+    assert_eq!(project_row.source, ResourceSource::Project);
+    assert_eq!(project_row.running_sessions, 1);
+    daemon.stop().await;
+}

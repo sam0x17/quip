@@ -10,7 +10,7 @@ use crate::{
     journal::JournalHandle,
     preparation,
     settings::LiveSettings,
-    trust::ProjectTrust,
+    trust::{GrantCell, ProjectTrust},
 };
 use budget::Omitted;
 use quip_tools::{
@@ -334,6 +334,12 @@ impl SessionResources {
         let store = self.settings.clone();
         let root = session.parent_id.is_none();
         let environment = chat.map(|chat| chat.environment.clone());
+        let grant = chat.map(|chat| chat.trust_grant.clone());
+        // The listing names the project extensions the chat's next turn
+        // starts, which a new chat's baseline can admit.
+        if root && turns.is_some() && !matches!(request, Request::Expand { .. }) {
+            self.trust.settle_baseline(id, &Cancellation::new()).await;
+        }
         preparation::readonly(
             self.admission.clone(),
             &Cancellation::new(),
@@ -354,9 +360,11 @@ impl SessionResources {
                 };
                 let inventory = |settings| {
                     Inventory {
+                        session_id: id,
                         cwd,
                         paths: &paths,
                         environment: &environment,
+                        grant: grant.clone(),
                         settings,
                         root,
                         turns: turns.as_deref(),
@@ -501,9 +509,12 @@ fn expand_skill(
 
 /// One inventory query, on a resource worker.
 struct Inventory<'a> {
+    session_id: SessionId,
     cwd: &'a Path,
     paths: &'a RuntimePaths,
     environment: &'a [(OsString, OsString)],
+    /// An ephemeral chat's trust grant.
+    grant: Option<GrantCell>,
     /// The global settings, `None` without a file, or why they could not be
     /// read.
     settings: Result<Option<Settings>, String>,
@@ -549,18 +560,29 @@ impl Inventory<'_> {
         // agent permissions in settings allow them, so a daemon without
         // inference, a child chat and a restricted root list none. The
         // extension command list names the restriction under
-        // `[Extension issues]`.
-        if let (Some(settings), Some(turns)) = (valid, self.turns)
+        // `[Extension issues]`. A project extension is listed while a trust
+        // decision admits it, in place of a global one of the same name.
+        // Without a settings file nothing restricts them and none is global.
+        let global = match &self.settings {
+            Ok(Some(settings)) => self
+                .turns
+                .filter(|turns| !extensions::restricted(settings, turns.agents_from_settings))
+                .map(|_| extensions::discover(&settings.extensions)),
+            Ok(None) => Some(Vec::new()),
+            Err(_) => None,
+        };
+        if let (Some(global), Some(turns)) = (global, self.turns)
             && self.root
-            && !extensions::restricted(settings, turns.agents_from_settings)
         {
-            inventory.extensions = extensions::discover(&settings.extensions)
+            let project = self.project_extensions(turns);
+            inventory.extensions = extensions::visible(global, project)
                 .into_iter()
                 .filter(extensions::may_launch)
                 .map(|extension| ExtensionInfo {
                     path: extension.settings.command.to_string_lossy().into_owned(),
                     scope: match extension.source {
                         ExtensionSource::GlobalSettings => ResourceScope::User,
+                        ExtensionSource::Project(_) => ResourceScope::Project,
                     },
                     name: extension.name,
                 })
@@ -568,6 +590,23 @@ impl Inventory<'_> {
         }
         budget::fit(&mut inventory, omitted);
         Ok(inventory)
+    }
+
+    /// The project extensions a trust decision admits now in the chat's
+    /// folder, scanned as the chat's next turn scans it. A folder that cannot
+    /// be scanned admits none.
+    fn project_extensions(&self, turns: &TurnResources) -> Vec<extensions::DiscoveredExtension> {
+        let context = turns.trust.context(
+            self.session_id,
+            self.cwd,
+            self.environment.to_vec(),
+            self.grant.clone(),
+        );
+        turns
+            .trust
+            .evaluate_now(&context)
+            .map(|(scan, evaluation)| extensions::admitted(&scan, &evaluation))
+            .unwrap_or_default()
     }
 
     /// Lists the skills a turn would offer and returns how many of their

@@ -179,6 +179,34 @@ impl ProjectTrust {
         self.evaluate_scan(context, scan).admits(id, entry_digest)
     }
 
+    /// The context a root chat's turn evaluates with, for the chat's
+    /// directory `cwd` and captured `environment`, which gains the variables
+    /// the chat's tools see. `ephemeral` is an ephemeral chat's grant.
+    pub(crate) fn context(
+        &self,
+        session_id: SessionId,
+        cwd: &Path,
+        environment: Vec<(OsString, OsString)>,
+        ephemeral: Option<GrantCell>,
+    ) -> TrustContext {
+        TrustContext {
+            session_id,
+            cwd: cwd.to_path_buf(),
+            environment: tool_environment(environment, session_id, &self.paths),
+            ephemeral,
+        }
+    }
+
+    /// Scans a root chat's folder and evaluates it now, for a caller that
+    /// already runs on a blocking worker and has waited for the chat's
+    /// baseline. `None` when the folder cannot be scanned, which admits
+    /// nothing. It blocks.
+    pub(crate) fn evaluate_now(&self, context: &TrustContext) -> Option<(ProjectScan, Evaluation)> {
+        let scan = self.scan(context).ok()?;
+        let evaluation = self.evaluate_scan(context, &scan);
+        Some((scan, evaluation))
+    }
+
     /// Scans a root chat's folder for a model request, after the chat's
     /// baseline, if one still runs.
     pub(crate) async fn scan_for_turn(
@@ -414,7 +442,7 @@ impl ProjectTrust {
 
     /// Waits for the chat's baseline, if one still runs, for up to 10
     /// seconds.
-    async fn settle_baseline(&self, session_id: SessionId, cancellation: &Cancellation) {
+    pub(crate) async fn settle_baseline(&self, session_id: SessionId, cancellation: &Cancellation) {
         let Some(mut wait) = lock(&self.baselines).get(&session_id).cloned() else {
             return;
         };

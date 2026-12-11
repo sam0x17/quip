@@ -486,7 +486,12 @@ impl Supervisor {
                 tool_signal.clone(),
                 trust.clone(),
             ),
-            extensions: Extensions::new(settings, config.agents_from_settings, tool_signal.clone()),
+            extensions: Extensions::new(
+                settings,
+                config.agents_from_settings,
+                tool_signal.clone(),
+                trust.clone(),
+            ),
             trust,
             tool_signal,
             config,
@@ -1204,7 +1209,7 @@ impl Supervisor {
                     lease,
                     &tool_context.cwd,
                     &tool_context.environment,
-                    ephemeral.is_some(),
+                    ephemeral.as_ref().map(|chat| chat.trust_grant.clone()),
                 )),
             )
         } else {
