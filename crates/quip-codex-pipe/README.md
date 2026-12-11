@@ -55,11 +55,15 @@ attaches to the one already running for a `CODEX_HOME`.
 - **Privacy.** `account/read` keeps the account's type and plan alone; the
   email and every other field are skipped while parsing. `modelProvider/list`
   keeps ids, names, base URLs (hidden from `Debug`) and kinds. A parse error
-  carries its position, never the text that failed; the daemon's own error
-  messages are cut to 300 characters. The crate does no logging, and caps
+  carries its position, never the text that failed. The daemon's own text
+  in errors and turn errors (`daemon_text`) loses the source lines it quotes,
+  such as the `config.toml` line a TOML parse error shows, and anything
+  shaped like a credential (EP §10.3), and error messages are then cut to
+  300 characters. The crate does no logging, and caps
   the `log` crate at debug level in every binary that links it, so
   tokio-tungstenite's trace logs of whole frames compile to nothing.
 
-The crate depends on Tokio and a pinned `tokio-tungstenite`, and on no Quip
-crate. Only the daemon uses it: CI checks that it stays out of the runtime
+The crate depends on Tokio and a pinned `tokio-tungstenite`, and of Quip's
+crates only on `quip-external-config`, without its `credentials` feature,
+for the scrub. Only the daemon uses it: CI checks that it stays out of the runtime
 client's and the TUI's dependency trees.

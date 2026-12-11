@@ -1,8 +1,36 @@
 //! The client's errors. None of them carries text from a message body: a
-//! parse failure keeps its position, and the daemon's own error messages are
-//! cut short and stripped of control characters.
+//! parse failure keeps its position, and the daemon's own error messages
+//! ([`daemon_text`]) lose the source lines they quote and anything shaped
+//! like a credential, then are stripped of control characters and cut short.
 
+use quip_external_config::scrub;
 use std::io;
+
+/// The daemon's own text, such as an error message, made fit to show: lines
+/// that quote source (`5 | key = "value"`, as a TOML parse error quotes the
+/// offending line of the user's Codex configuration, which can be a token's)
+/// are dropped, credential shapes are replaced (EP §10.3: bearer tokens,
+/// `sk-` keys, JWTs, and `key`, `token`, `api-key` and `sig` query values,
+/// such as in the request URL Codex puts in an unexpected-status error), and
+/// control characters become spaces. The text isn't cut.
+pub fn daemon_text(message: &str) -> String {
+    let kept: Vec<&str> = message
+        .lines()
+        .filter(|line| !quotes_source(line))
+        .collect();
+    scrub::scrub(&kept.join("\n"), &[])
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Whether `line` is a source excerpt's: a gutter of an optional line
+/// number and `|`.
+fn quotes_source(line: &str) -> bool {
+    let line = line.trim_start();
+    let line = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    line.trim_start().starts_with('|')
+}
 
 /// Why the control socket isn't trusted (CP §16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -105,13 +133,13 @@ impl Error {
         matches!(self, Self::Rpc { code, .. } if *code == Self::OVERLOADED)
     }
 
+    /// The daemon's JSON-RPC error: its message made fit to show
+    /// ([`daemon_text`]) before it is cut to 300 characters, so no cut
+    /// leaves part of a credential.
     pub(crate) fn rpc(method: &'static str, code: i64, message: &str) -> Self {
         const LIMIT: usize = 300;
-        let mut text: String = message
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(LIMIT)
-            .collect();
+        let message = daemon_text(message);
+        let mut text: String = message.chars().take(LIMIT).collect();
         if message.chars().count() > LIMIT {
             text.push('…');
         }
@@ -135,5 +163,84 @@ impl Error {
             method,
             detail: format!("{class} at {}:{}", error.line(), error.column()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BEARER: &str = "FAKE-SENTINEL-TOKEN-0123456789";
+    const KEY: &str = "sk-FAKESENTINEL0123456789abcdef";
+    const JWT: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.ZmFrZS1zaWc";
+    const QUERY: &str = "FAKE-QUERY-SENTINEL-0123";
+    const OPAQUE: &str = "opaque-fake-gateway-token-0123";
+
+    fn assert_clean(text: &str) {
+        for sentinel in [
+            BEARER,
+            KEY,
+            JWT,
+            QUERY,
+            OPAQUE,
+            "FAKESENTINEL",
+            "SENTINEL-TOKEN",
+        ] {
+            assert!(!text.contains(sentinel), "{sentinel} in {text}");
+        }
+    }
+
+    #[test]
+    fn daemon_errors_lose_credential_shapes_and_quoted_source() {
+        // Codex's unexpected-status error carries the upstream body and the
+        // request URL with its query.
+        let status = format!(
+            "unexpected status 401 Unauthorized: {{\"error\":\"Bearer {BEARER} is invalid\",\
+             \"key\":\"{KEY}\",\"jwt\":\"{JWT}\"}}, url: https://gw.example/v1/responses?api-key={QUERY}&x=1"
+        );
+        // A configuration error quotes the offending line of config.toml.
+        let config = format!(
+            "failed to load configuration: TOML parse error at line 5, column 30\n  |\n5 | \
+             experimental_bearer_token = \"{OPAQUE}\n  |                              ^\n\
+             invalid basic string\n"
+        );
+        for message in [status.as_str(), config.as_str()] {
+            let error = Error::rpc("thread/start", -32600, message);
+            let text = error.to_string();
+            assert_clean(&text);
+            assert!(!text.contains('\n'), "{text}");
+            assert_clean(&daemon_text(message));
+        }
+        let text = Error::rpc("thread/start", -32600, &config).to_string();
+        assert!(
+            text.contains("failed to load configuration: TOML parse error at line 5, column 30"),
+            "{text}"
+        );
+        assert!(text.contains("invalid basic string"), "{text}");
+        let text = Error::rpc("turn/start", -32600, &status).to_string();
+        assert!(text.contains("unexpected status 401"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
+
+    /// The scrub runs before the cut: a key that straddles the 300th
+    /// character leaves no part of itself behind.
+    #[test]
+    fn no_cut_leaves_part_of_a_credential() {
+        let message = format!("{} {KEY} tail", "x".repeat(290));
+        let text = Error::rpc("thread/start", -32600, &message).to_string();
+        assert!(!text.contains("sk-FAKE"), "{text}");
+        assert!(text.ends_with('…'), "{text}");
+    }
+
+    #[test]
+    fn ordinary_text_is_kept() {
+        for message in [
+            "model gpt-test is not available | try another",
+            "thread not found",
+            "a | b",
+        ] {
+            assert_eq!(daemon_text(message), message);
+        }
+        assert_eq!(daemon_text("first\nsecond\tthird"), "first second third");
     }
 }

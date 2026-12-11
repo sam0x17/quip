@@ -610,6 +610,61 @@ async fn an_item_over_twelve_mib_fails_before_anything_reaches_codex() {
     assert_eq!(len(&record, "frames"), 0);
 }
 
+/// The fake credentials the error scenarios put in Codex's text, as the
+/// fake's `scenario::FAKE_SECRETS` lists them.
+const FAKE_SECRETS: [&str; 5] = [
+    "FAKE-SENTINEL-TOKEN-0123456789",
+    "sk-FAKESENTINEL0123456789abcdef",
+    "eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.ZmFrZS1zaWc",
+    "FAKE-QUERY-SENTINEL-0123",
+    "opaque-fake-gateway-token-0123",
+];
+
+fn assert_no_fake_secrets(error: &ModelError) {
+    for secret in FAKE_SECRETS {
+        assert!(!error.message.contains(secret), "{}", error.message);
+    }
+    assert!(!format!("{error:?}").contains("FAKE"), "{error:?}");
+}
+
+/// Codex's error for a failed upstream request quotes the response body
+/// and the request URL; neither's credentials reach the step's error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_error_reaches_quip_without_credentials() {
+    let mut fake = Fake::start("upstream_unauthorized");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    let error = error.expect("the turn failed");
+    assert_eq!(error.provider_code.as_deref(), Some("unauthorized"));
+    assert!(error.message.contains("401"), "{}", error.message);
+    assert_no_fake_secrets(&error);
+    let record = fake.released(1).await;
+    no_violations(&record);
+    assert_eq!(len(&record, "requests"), 1);
+}
+
+/// A configuration error quotes the offending line of the user's
+/// `config.toml`, which can be a token's; the line doesn't reach Quip.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_error_reaches_quip_without_the_quoted_line() {
+    let mut fake = Fake::start("config_error");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let error = provider.stream(hello()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Backend);
+    assert!(
+        error
+            .message
+            .contains("failed to load configuration: TOML parse error at line 7"),
+        "{}",
+        error.message
+    );
+    assert_no_fake_secrets(&error);
+    let record = fake.record();
+    no_violations(&record);
+    assert!(frames(&record, "turn/start").is_empty());
+}
+
 /// A model the pure catalog lacks would run on Codex's own catalog, with
 /// its code mode, agent tools, truncation and compaction: nothing is sent.
 #[tokio::test(flavor = "multi_thread")]

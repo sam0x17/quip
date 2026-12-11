@@ -20,7 +20,7 @@ use crate::{
 };
 use quip_codex_pipe::{
     ConnectOptions, Connection, Error as PipeError, ServiceTier, ThreadConfig, ThreadEvent,
-    ThreadNotification, ThreadStart, ThreadStarted, socket::TrustedSocket,
+    ThreadNotification, ThreadStart, ThreadStarted, daemon_text, socket::TrustedSocket,
 };
 use std::{
     collections::VecDeque,
@@ -501,10 +501,12 @@ fn real_path(path: &Path) -> PathBuf {
 }
 
 /// The client's errors as model errors. Milestone C2 refines the classes
-/// (CP §11.1).
+/// (CP §11.1). The daemon's own text in them is scrubbed of credential
+/// shapes (EP §10.3); the client already does so, and this keeps it so for
+/// an error built anywhere else.
 fn pipe_error(error: PipeError) -> ModelError {
     let code = error.code().map(str::to_owned);
-    let message = error.to_string();
+    let message = daemon_text(&error.to_string());
     let error_kind = match &error {
         PipeError::SocketUntrusted(_) | PipeError::HomeMismatch => {
             return ModelError {
@@ -686,6 +688,46 @@ mod tests {
         });
         assert_eq!(refused.kind, ErrorKind::Backend);
         assert!(!refused.is_transient());
+    }
+
+    /// A configuration error from `thread/start` can quote the user's
+    /// config, token lines included; neither its credential shapes nor its
+    /// quoted source reach the model error (EP §10.3).
+    #[test]
+    fn daemon_error_text_loses_credentials() {
+        let sentinels = [
+            "sk-FAKESENTINEL0123456789abcdef",
+            "FAKE-SENTINEL-TOKEN-0123456789",
+            "eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.ZmFrZS1zaWc",
+            "FAKE-QUERY-SENTINEL-0123",
+            "opaque-fake-gateway-token",
+        ];
+        let message = format!(
+            "failed to load configuration: TOML parse error at line 3, column 1\n  |\n\
+             3 | experimental_bearer_token = \"{}\n  | ^\nBearer {} jwt {} \
+             url https://gw.example/r?token={} next\n4 | other = \"{}\"",
+            sentinels[0], sentinels[1], sentinels[2], sentinels[3], sentinels[4]
+        );
+        // Built here, as a caller outside the client could build it, and as
+        // the client builds it.
+        let errors = [
+            pipe_error(PipeError::Rpc {
+                method: "thread/start",
+                code: -32600,
+                message: message.clone(),
+            }),
+            pipe_error(PipeError::Invalid(message)),
+        ];
+        for error in errors {
+            for sentinel in sentinels {
+                assert!(!error.message.contains(sentinel), "{}", error.message);
+            }
+            assert!(
+                error.message.contains("failed to load configuration"),
+                "{}",
+                error.message
+            );
+        }
     }
 
     fn catalog(directory: &Path, slugs: &[&str]) -> CatalogFile {

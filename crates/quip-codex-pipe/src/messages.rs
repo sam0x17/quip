@@ -316,6 +316,8 @@ pub enum TurnStatus {
 /// A turn's or an error notification's error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnError {
+    /// Codex's message, made fit to show ([`crate::daemon_text`]) but
+    /// not cut: it can carry the upstream body and the request URL.
     pub message: String,
     pub info: Option<ErrorInfo>,
 }
@@ -503,7 +505,7 @@ struct WireTurnError {
 impl From<WireTurnError> for TurnError {
     fn from(error: WireTurnError) -> Self {
         Self {
-            message: error.message,
+            message: crate::error::daemon_text(&error.message),
             info: error.codex_error_info.as_ref().and_then(error_info),
         }
     }

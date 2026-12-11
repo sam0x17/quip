@@ -25,6 +25,13 @@ pub enum Scenario {
     /// A text answer that ends with `end_turn: false`, so Codex samples
     /// again within the turn without asking anyone.
     FollowUp,
+    /// The upstream answers 401: the turn fails with Codex's
+    /// unexpected-status error, which carries the body and the request URL,
+    /// here with fake credentials in both ([`FAKE_SECRETS`]).
+    UpstreamUnauthorized,
+    /// `thread/start` fails to load the configuration, quoting the
+    /// offending line of `config.toml`, a fake token's.
+    ConfigError,
     /// `thread/start` answers with a writable sandbox.
     ThreadStartDrift,
     /// An MCP server reports starting for the thread right after
@@ -42,6 +49,8 @@ impl Scenario {
             "undeclared_tool" => Self::UndeclaredTool,
             "mixed_undeclared_tool" => Self::MixedUndeclaredTool,
             "follow_up" => Self::FollowUp,
+            "upstream_unauthorized" => Self::UpstreamUnauthorized,
+            "config_error" => Self::ConfigError,
             "thread_start_drift" => Self::ThreadStartDrift,
             "mcp_startup_status" => Self::McpStartupStatus,
             _ => return None,
@@ -140,6 +149,37 @@ impl Scenario {
         }
         response
     }
+}
+
+/// Fake credentials in the error scenarios' text: a bearer token, an `sk-`
+/// key, a JWT, an `api-key` query value and an opaque token in a quoted
+/// config line. None may reach a Quip error.
+pub const FAKE_SECRETS: [&str; 5] = [
+    "FAKE-SENTINEL-TOKEN-0123456789",
+    "sk-FAKESENTINEL0123456789abcdef",
+    "eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.ZmFrZS1zaWc",
+    "FAKE-QUERY-SENTINEL-0123",
+    "opaque-fake-gateway-token-0123",
+];
+
+/// Codex's unexpected-status error for a 401 (`protocol/src/error.rs`).
+pub fn unauthorized_message() -> String {
+    let [bearer, key, jwt, query, _] = FAKE_SECRETS;
+    format!(
+        "unexpected status 401 Unauthorized: {{\"error\":{{\"message\":\"Bearer {bearer} is not valid\",\
+         \"key\":\"{key}\",\"session\":\"{jwt}\"}}}}, url: http://gw.invalid/v1/responses?api-key={query}"
+    )
+}
+
+/// Codex's configuration error (`app-server/src/request_processors/config_errors.rs`)
+/// for a TOML parse error, which quotes the offending line.
+pub fn config_error_message() -> String {
+    let opaque = FAKE_SECRETS[4];
+    format!(
+        "failed to load configuration: TOML parse error at line 7, column 29\n  |\n\
+         7 | experimental_bearer_token = \"{opaque}\n  |                             ^\n\
+         invalid basic string\n"
+    )
 }
 
 /// One response: what streams, then the usage.

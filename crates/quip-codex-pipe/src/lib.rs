@@ -51,7 +51,7 @@ pub use account::{
 pub use connection::{
     CONNECTION_EVENTS, ConnectOptions, Connection, ConnectionEvents, ThreadEvents,
 };
-pub use error::{CloseReason, Error, Untrusted};
+pub use error::{CloseReason, Error, Untrusted, daemon_text};
 pub use messages::{
     CodexVersion, ConnectionEvent, ErrorInfo, ServerInfo, ThreadEvent, ThreadNotification,
     ThreadStarted, TokenUsage, ToolCall, TurnError, TurnStatus, UnsubscribeStatus,

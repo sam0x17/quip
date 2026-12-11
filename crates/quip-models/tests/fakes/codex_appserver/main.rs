@@ -590,6 +590,10 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
     let model = params["model"].as_str().unwrap_or_default().to_owned();
     let provider = params["modelProvider"].as_str().unwrap_or_default();
     let config = params["config"].as_object().cloned().unwrap_or_default();
+    if state.scenario == Scenario::ConfigError {
+        state.refuse(client, id, -32600, &scenario::config_error_message());
+        return;
+    }
     if let Err(message) = check_config(state, &config, &model, provider) {
         state.refuse(client, id, -32600, &message);
         return;
@@ -990,6 +994,30 @@ fn sample(state: &mut State, thread_id: &str) {
         json!({"thread": thread_id, "turn": turn_id, "model": model, "tools": tools,
                "input": input}),
     );
+    if state.scenario == Scenario::UpstreamUnauthorized {
+        // The request failed upstream: Codex reports the final error, then
+        // fails the turn with it.
+        let error = json!({"message": scenario::unauthorized_message(),
+                           "codexErrorInfo": "unauthorized", "additionalDetails": null});
+        state.notify_thread(
+            thread_id,
+            "error",
+            json!({"turnId": turn_id, "willRetry": false, "error": error}),
+        );
+        if let Some(turn) = state
+            .threads
+            .get_mut(thread_id)
+            .and_then(|thread| thread.turn.take())
+        {
+            state.notify_thread(
+                thread_id,
+                "turn/completed",
+                json!({"turn": {"id": turn.id, "items": [], "status": "failed", "error": error}}),
+            );
+        }
+        state.unload_if_idle(thread_id);
+        return;
+    }
     let response = state.scenario.respond(number, &declared, state.next_turn);
     let follow_up = response.follow_up;
     let mut calls = Vec::new();

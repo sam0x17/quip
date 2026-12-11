@@ -50,11 +50,12 @@
 use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
     TransientCause,
+    external::http::{MAX_ERROR_MESSAGE_CHARS, bound_chars, provider_code},
     wire::{ids::wire_tool_name, responses::sse::EventMapper},
 };
 use quip_codex_pipe::{
     CloseReason, Connection, RequestId, ThreadEvent, ThreadEvents, ThreadId, ThreadNotification,
-    TokenUsage, ToolCall as HandleCall, TurnError, TurnId, TurnStatus,
+    TokenUsage, ToolCall as HandleCall, TurnError, TurnId, TurnStatus, daemon_text,
     tools::{NAMESPACE, decode_name},
 };
 use serde_json::{Map, Value, json};
@@ -792,15 +793,13 @@ pub(crate) fn connection_lost(reason: CloseReason, started: bool) -> ModelError 
 }
 
 /// A turn's error. Milestone C2 maps `codexErrorInfo` onto EP's classes
-/// (CP §11.1); until then the class is only reported as the code.
+/// (CP §11.1); until then the class is only reported as the code. The
+/// message, which can carry the upstream body and the request URL, is
+/// scrubbed of credential shapes before it is cut, as on the direct path
+/// (EP §10.3).
 fn turn_error(error: &TurnError, started: bool) -> ModelError {
-    let message: String = error
-        .message
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(crate::external::http::MAX_ERROR_MESSAGE_CHARS)
-        .collect();
-    let message = if message.trim().is_empty() {
+    let message = bound_chars(&daemon_text(&error.message), MAX_ERROR_MESSAGE_CHARS);
+    let message = if message.is_empty() {
         "Codex reported an error for the turn".to_owned()
     } else {
         format!("Codex reported an error for the turn: {message}")
@@ -809,7 +808,7 @@ fn turn_error(error: &TurnError, started: bool) -> ModelError {
         provider_code: error
             .info
             .as_ref()
-            .and_then(|info| crate::external::http::provider_code(&info.kind)),
+            .and_then(|info| provider_code(&info.kind)),
         ..ModelError::new(
             if started {
                 ErrorKind::UncertainResponse
@@ -1100,5 +1099,38 @@ mod tests {
         let purity = purity("the thread's sandbox");
         assert_eq!(purity.kind, ErrorKind::Refused);
         assert_eq!(purity.provider_code.as_deref(), Some(PURITY));
+    }
+
+    /// Codex's unexpected-status error carries the upstream body and the
+    /// request URL; credential shapes leave it before the cut (EP §10.3).
+    #[test]
+    fn turn_errors_lose_credential_shapes() {
+        let sentinels = [
+            "FAKE-SENTINEL-TOKEN-0123456789",
+            "sk-FAKESENTINEL0123456789abcdef",
+            "eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.ZmFrZS1zaWc",
+            "FAKE-QUERY-SENTINEL-0123",
+        ];
+        let message = format!(
+            "unexpected status 401 Unauthorized: Bearer {} rejected; key {} jwt {}, \
+             url: https://gw.example/v1/responses?api-key={}",
+            sentinels[0], sentinels[1], sentinels[2], sentinels[3]
+        );
+        // At the start and straddling the cut.
+        let long = format!("{}{message}", "x".repeat(MAX_ERROR_MESSAGE_CHARS - 70));
+        for message in [message, long] {
+            let error = turn_error(
+                &TurnError {
+                    message,
+                    info: None,
+                },
+                true,
+            );
+            for sentinel in sentinels {
+                assert!(!error.message.contains(sentinel), "{}", error.message);
+            }
+            assert!(!error.message.contains("FAKE"), "{}", error.message);
+            assert_eq!(error.kind, ErrorKind::UncertainResponse);
+        }
     }
 }

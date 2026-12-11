@@ -1836,6 +1836,7 @@ dependencies = [
  "futures-util",
  "log",
  "quip-codex-pipe",
+ "quip-external-config",
  "rustix",
  "serde",
  "serde_json",

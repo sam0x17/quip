@@ -23,6 +23,9 @@ tokio.workspace = true
 rustix.workspace = true
 # The daemon's socket name: the SHA-256 of the rendezvous path.
 sha2.workspace = true
+# EP's credential-shape scrub for the daemon's error text (EP §10.3); no
+# credential selection, so without the `credentials` feature.
+quip-external-config.workspace = true
 # tokio-tungstenite logs every frame it sends and receives, payload included,
 # at trace level through `log`. These features cap `log` at debug for every
 # binary that links the pipe, in debug and release builds alike, so no log

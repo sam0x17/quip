@@ -1756,7 +1756,10 @@ such as its token refresh, to every connection and takes the first answer;
 it declines the rest on Quip's threads, and interrupts the turn of a tool
 call nobody can take instead of answering it. Dropping a thread's events
 interrupts its turn and unsubscribes it. Quip's `mcp__` tool names, which
-Codex reserves, travel as `mcp-` in a `quip` namespace. The crate caps the
+Codex reserves, travel as `mcp-` in a `quip` namespace. The daemon's own
+text in errors and turn errors loses the source lines it quotes and
+anything shaped like a credential, through `quip-external-config`'s scrub,
+before any cut. The crate caps the
 `log` crate at debug level, so tokio-tungstenite's trace logs of whole
 frames compile out of every binary that links it. Its tests
 (`crates/quip-codex-pipe/tests/`) run a fake daemon under a temporary
