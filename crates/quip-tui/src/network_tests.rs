@@ -2946,6 +2946,61 @@ async fn attaching_a_chat_connects_its_servers_reports_once_they_settle_and_keep
 }
 
 #[tokio::test]
+async fn a_reload_connects_the_chats_servers_again_and_reports_once_they_settle() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        // A connect finds the server connecting; it has failed by the poll.
+        let (server, mut seen) = mcp_daemon(listener, move |_, action| {
+            Ok(mcp_row(
+                id,
+                if *action == CONNECT {
+                    McpConnectionState::Connecting
+                } else {
+                    McpConnectionState::Failed {
+                        error: "spawn ENOENT".into(),
+                    }
+                },
+                1,
+            ))
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.mcp_attached(id);
+        for round in 0..2 {
+            for expected in [CONNECT, POLL] {
+                assert_eq!(seen.recv().await.unwrap().unwrap().0, expected);
+            }
+            assert!(matches!(
+                mcp_next(&mut rx, id).await,
+                McpUpdate::View(Ok(_))
+            ));
+            let McpUpdate::View(Ok(failed)) = mcp_next(&mut rx, id).await else {
+                panic!("expected a view");
+            };
+            assert_eq!(mcp_next(&mut rx, id).await, McpUpdate::Settled(failed));
+            if round == 0 {
+                // A reload starts the attach sequence again, also while a
+                // chat command waits for its receipt.
+                worker.pending = Some(Pending {
+                    action: ClientAction::GetDisplayProfile,
+                    after: After::RunControl,
+                });
+                worker.handle(Action::McpReloaded(id)).await.unwrap();
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        worker.leave_mcp(None);
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn the_attach_report_connects_until_a_view_succeeds_and_waits_at_most_its_bound() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (_directory, paths, listener) = fixture();

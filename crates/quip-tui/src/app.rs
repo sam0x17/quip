@@ -3014,6 +3014,7 @@ mod tests {
         });
         assert!(app.poll_reload(&tx));
         assert!(matches!(rx.try_recv().unwrap(), Action::ReadChatModels(s) if s == id));
+        assert!(matches!(rx.try_recv().unwrap(), Action::McpReloaded(s) if s == id));
         app.editor.set_text("/review now").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(app.status.contains("Unknown command"));

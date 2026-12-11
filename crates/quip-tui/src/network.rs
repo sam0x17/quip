@@ -68,6 +68,10 @@ pub(crate) enum Action {
     /// `/mcp reconnect`'s server; the view after its attempt settled
     /// arrives as an update.
     McpReconnect(McpReconnect),
+    /// The chat's resources were reloaded: connect its servers again and
+    /// report on them once they settle, as Pi's reload starts its session
+    /// again.
+    McpReloaded(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
     ReadTree {
@@ -849,6 +853,10 @@ impl Worker {
             self.mcp_reconnect(request);
             return Ok(());
         }
+        if let Action::McpReloaded(session_id) = action {
+            self.mcp_reloaded(session_id);
+            return Ok(());
+        }
         // So do a chat's inventory reads and reloads, except an ephemeral
         // chat's, which use the worker's connection.
         if let Action::ReadResources(session_id) = action {
@@ -1020,6 +1028,7 @@ impl Worker {
             | Action::McpSwitch(_)
             | Action::McpCommand { .. }
             | Action::McpReconnect(_)
+            | Action::McpReloaded(_)
             | Action::ReadResources(_)
             | Action::Reload(_) => {
                 unreachable!("handled before action admission")

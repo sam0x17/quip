@@ -6,7 +6,8 @@
 //!
 //! - Attaching a chat connects its enabled servers, asks for the view every
 //!   250 ms until none connects or 30 seconds pass, and reports that view
-//!   once, for Pi's startup warning about servers that need attention.
+//!   once, for Pi's startup warning about servers that need attention. A
+//!   `/reload` of the chat does the same again.
 //! - While the chat stays attached, a view every 20 seconds marks its
 //!   sessions used, so the daemon keeps them open as a Pi session keeps its
 //!   connections.
@@ -214,6 +215,16 @@ impl Worker {
         if let Some(task) = self.mcp_task(session_id)
             && !std::mem::replace(&mut task.attached, true)
         {
+            let _ = task.commands.send(Command::Attach);
+        }
+    }
+
+    /// After `/reload`, connects the chat's enabled servers again, reports
+    /// on them once they settle and keeps them open, as attaching the chat
+    /// did, since Pi's reload starts its session and its connections again.
+    pub(super) fn mcp_reloaded(&mut self, session_id: SessionId) {
+        if let Some(task) = self.mcp_task(session_id) {
+            task.attached = true;
             let _ = task.commands.send(Command::Attach);
         }
     }

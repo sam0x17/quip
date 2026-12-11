@@ -277,8 +277,10 @@ async fn a_reload_applies_in_pis_order_once_both_halves_arrive_and_keeps_ctrl_o(
     assert!(warning < status);
     // The box is gone and the editor is back.
     assert!(!rows.iter().any(|row| row.contains("Reloading keybindings")));
-    // The daemon's models are read again.
+    // The daemon's models are read again, and the chat's MCP servers
+    // connect again for the attention report.
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
+    assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
     assert!(rx.try_recv().is_err());
 }
 

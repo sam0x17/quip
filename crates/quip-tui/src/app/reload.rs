@@ -239,13 +239,17 @@ impl App {
         }
         self.transcript.add_notice(RELOADED.into(), true);
         self.scroll.scroll_to_end();
-        // The daemon may list other models now.
-        if let Some(session_id) = reload.session_id
-            && actions
-                .try_send(Action::ReadChatModels(session_id))
-                .is_err()
-        {
-            self.status = QUEUE_BUSY.into();
+        // The daemon may list other models now, and the chat's MCP servers
+        // connect again, which warns about the ones that need attention.
+        if let Some(session_id) = reload.session_id {
+            for action in [
+                Action::ReadChatModels(session_id),
+                Action::McpReloaded(session_id),
+            ] {
+                if actions.try_send(action).is_err() {
+                    self.status = QUEUE_BUSY.into();
+                }
+            }
         }
     }
 
