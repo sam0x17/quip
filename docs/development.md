@@ -234,8 +234,8 @@ do not move them. A chosen theme stays on screen while the panel is open and
 goes into the draft, and choosing `system` removes the setting. **Save and
 apply changes** applies it at once in this terminal; other terminals use it
 when they start. Discarding the draft returns to the theme shown before. While
-this terminal shows another theme than the file names, because the coming
-`--use-theme` flag selects one for the run or the file was edited since the
+this terminal shows another theme than the file names, because
+`--use-theme` selects one for the run or the file was edited since the
 terminal started or last ran `/reload`, the row reads, for example,
 `Theme: dark (this run: light)`.
 Opening the panel keeps the theme shown rather than previewing the file's, so
@@ -2279,7 +2279,35 @@ first file to claim a name keeps it:
 2. the `.json` files in `themes` under the config directory, `~/.quip/themes`
    by default;
 3. the `.json` files in `themes` under Pi's agent directory
-   (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`).
+   (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`);
+4. each `--theme PATH`, in the order given. A path that does not exist gets
+   the note `theme path does not exist`, and one that is neither a directory
+   nor a `.json` file gets `theme path is not a json file`.
+
+Pi's three theme flags apply to the terminal chat that `quip`, `resume`,
+`continue` or `--session` opens, and only for that run:
+
+```sh
+"$QUIP_DEV_BIN" --theme ~/themes/solarized.json --use-theme solarized
+"$QUIP_DEV_BIN" --use-theme light/dark
+"$QUIP_DEV_BIN" resume --no-themes --theme ./work-theme
+```
+
+`--theme PATH` loads a theme file or directory and can repeat. Because these
+paths load last, a theme whose name the earlier sources already claim keeps
+their file, as in Pi. A relative path starts at the working directory, and a
+leading `~` and a `file://` URL expand. `--use-theme NAME` or
+`--use-theme LIGHT/DARK` replaces the saved theme setting for the run without
+saving it; a theme that cannot load falls back to `system` with Pi's notice,
+and saving a theme in `/settings` ends it. `--no-themes` loads neither the
+`theme_paths` setting nor the two `themes` directories, while `--theme` paths
+still load, and a name can still be found in a `themes` directory, as Pi
+finds one in its own. A `--use-theme` without a theme name, or followed by an
+argument that starts with `-`, prints Pi's `Error: --use-theme requires a
+theme name` and exits 1 before anything starts. Print mode accepts the flags
+and ignores them, as Pi applies them only to its terminal. Like the model
+flags, they may also follow `resume` or `continue`, the last `--use-theme`
+wins, `--theme` paths add up, and other subcommands refuse them.
 
 A directory loads its `.json` files in name order. It follows symlinks to
 files and skips subdirectories and names that start with a dot. A `themes`
@@ -2307,7 +2335,7 @@ shortened to `~`:
 A path that is a loaded theme's file starts with Pi's label for where it came
 from: `user` for a `theme_paths` file and `auto (user)` for a file found in
 either `themes` directory. Other paths, such as a skipped copy, have no label.
-The files of the coming `--theme` flag take the label of the `theme_paths` or
+A `--theme` file takes the label of the `theme_paths` or
 `themes` file at the same path, even when `--no-themes` keeps those from
 loading. Otherwise they are `user` under either `themes` directory, `project`
 under the working directory's `.quip/themes` or `.pi/themes`, and
@@ -2772,6 +2800,13 @@ It differs in these ways:
   4 MiB of theme files. Past either limit the rest are skipped, with a note
   under `[Theme conflicts]` that Pi has no counterpart for. A file over 256 KiB
   is skipped with the note `theme file exceeds 256 KiB`.
+- `--use-theme ""` gets Pi's `--use-theme requires a theme name` error. Pi
+  starts instead, tries to load a theme named `""` and falls back to `system`
+  with its notice.
+- The theme flags also take clap's `--theme=PATH` and `--use-theme=NAME`
+  forms, which Pi reads as unknown flags. `--use-theme resume` and
+  `--use-theme continue` read the word as Quip's subcommand, so the flag has
+  no name.
 
 The terminal's key bindings follow Pi 1.8.0's keybinding code, recorded in
 `crates/quip-tui/tests/fixtures/pi-keys.json` by the `pi-keys.mjs` script next
