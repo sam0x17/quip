@@ -519,15 +519,54 @@ fn events() -> Vec<(RpcEvent, String)> {
             RpcEvent::ConnectionState {
                 state: ConnectionState::Lost,
                 daemon_pid: None,
+                daemon: None,
+                revision: None,
             },
             r#"{"type":"connection_state","state":"lost"}"#.into(),
         ),
         (
             RpcEvent::ConnectionState {
+                state: ConnectionState::Lost,
+                daemon_pid: None,
+                daemon: Some(DaemonActivity::Updating),
+                revision: Some("1e0240e8".into()),
+            },
+            r#"{"type":"connection_state","state":"lost","daemon":"updating","revision":"1e0240e8"}"#
+                .into(),
+        ),
+        (
+            RpcEvent::ConnectionState {
+                state: ConnectionState::Lost,
+                daemon_pid: None,
+                daemon: Some(DaemonActivity::Restarting),
+                revision: None,
+            },
+            r#"{"type":"connection_state","state":"lost","daemon":"restarting"}"#.into(),
+        ),
+        (
+            RpcEvent::ConnectionState {
                 state: ConnectionState::Restored,
                 daemon_pid: Some(4242),
+                daemon: None,
+                revision: None,
             },
             r#"{"type":"connection_state","state":"restored","daemonPid":4242}"#.into(),
+        ),
+        (
+            RpcEvent::RunWait {
+                run_id: id(RUN),
+                wait: Some(TurnWait::Queued { ahead: 2 }),
+            },
+            format!(
+                r#"{{"type":"run_wait","runId":"{RUN}","wait":{{"kind":"queued","ahead":2}}}}"#
+            ),
+        ),
+        (
+            RpcEvent::RunWait {
+                run_id: id(RUN),
+                wait: None,
+            },
+            format!(r#"{{"type":"run_wait","runId":"{RUN}","wait":null}}"#),
         ),
         (
             RpcEvent::Notice {
@@ -676,9 +715,33 @@ fn values_added_later_read_as_unknown_and_are_never_written() {
         state,
         RpcEvent::ConnectionState {
             state: ConnectionState::Unknown,
-            daemon_pid: None
+            daemon_pid: None,
+            daemon: None,
+            revision: None,
         }
     );
+    let state: RpcEvent = serde_json::from_value(
+        json!({"type": "connection_state", "state": "lost", "daemon": "migrating"}),
+    )
+    .unwrap();
+    assert!(matches!(
+        state,
+        RpcEvent::ConnectionState {
+            daemon: Some(DaemonActivity::Unknown),
+            ..
+        }
+    ));
+    let wait: RpcEvent = serde_json::from_value(
+        json!({"type": "run_wait", "runId": RUN, "wait": {"kind": "swapping"}}),
+    )
+    .unwrap();
+    assert!(matches!(
+        wait,
+        RpcEvent::RunWait {
+            wait: Some(TurnWait::Unknown),
+            ..
+        }
+    ));
     let notice: RpcEvent =
         serde_json::from_value(json!({"type": "notice", "level": "debug", "text": "t"})).unwrap();
     assert_eq!(

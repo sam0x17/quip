@@ -13,9 +13,12 @@
 //! client asked for them. A record larger than the record limit is written
 //! without its content and followed by `resync {reason: "record_omitted"}`.
 //!
-//! A lost daemon connection writes `connection_state {state: "lost"}`; the
-//! pump connects again with backoff and continues from its cursor, writing
-//! `connection_state {state: "restored"}`, and `resync {reason:
+//! A lost daemon connection writes `connection_state {state: "lost"}`, with
+//! `daemon` naming what the daemon's user service is doing when its records
+//! say (`updating`, `restarting`, `starting` or `stopped`), and again each
+//! time that changes. The pump connects again with backoff and continues
+//! from its cursor, writing `connection_state {state: "restored"}`, and
+//! `resync {reason:
 //! "reconnected"}` when a reply was streaming. An ephemeral chat gone with
 //! its daemon writes `resync {reason: "session_lost"}` and stops the stream
 //! until another chat is bound. A daemon that comes back speaking another
@@ -40,13 +43,13 @@ use super::{
     pool::Pool,
     session_unavailable, unexpected,
 };
-use crate::Client;
+use crate::{Client, daemon_state::daemon_transition};
 use quip_types::{
     ClientAction, Event, EventSequence, EventWait, PreviewCursor, PreviewWatch, RunId,
     ServerResult,
     rpc::{
-        ConnectionState, RPC_EVENT_PAGE_LIMIT, RPC_EVENT_WAIT_MS, Resync, ResyncReason, RpcError,
-        RpcErrorCode, RpcEvent, RpcSession,
+        ConnectionState, DaemonActivity, RPC_EVENT_PAGE_LIMIT, RPC_EVENT_WAIT_MS, Resync,
+        ResyncReason, RpcError, RpcErrorCode, RpcEvent, RpcSession,
     },
 };
 use serde_json::{Value, json};
@@ -173,6 +176,7 @@ impl EventStream {
             cursor,
             translator: None,
             connection: None,
+            activity: (None, None),
             watch: None,
             lost: false,
             parked: None,
@@ -321,6 +325,9 @@ struct Pump {
     watch: Option<Watch>,
     /// `connection_state {state: "lost"}` was written without a restore.
     lost: bool,
+    /// What the daemon's user service was doing, as the last lost record
+    /// said: a change writes another.
+    activity: (Option<DaemonActivity>, Option<String>),
     /// Why the stream stopped, until another chat is bound.
     parked: Option<RpcError>,
     /// The compactions this process runs, until the translator is made.
@@ -402,12 +409,19 @@ impl Pump {
         }
     }
 
+    /// Writes `connection_state {state: "lost"}` with what the daemon's
+    /// user service is doing, once, and again each time that changes.
     async fn lose(&mut self) {
-        if !self.lost {
+        let activity = daemon_transition(&self.pool.paths).rpc_activity();
+        if !self.lost || activity != self.activity {
             self.lost = true;
+            self.activity.clone_from(&activity);
+            let (daemon, revision) = activity;
             self.quip(RpcEvent::ConnectionState {
                 state: ConnectionState::Lost,
                 daemon_pid: None,
+                daemon,
+                revision,
             })
             .await;
         }
@@ -513,9 +527,12 @@ impl Pump {
             });
             if self.lost {
                 self.lost = false;
+                self.activity = (None, None);
                 self.quip(RpcEvent::ConnectionState {
                     state: ConnectionState::Restored,
                     daemon_pid: Some(daemon_pid),
+                    daemon: None,
+                    revision: None,
                 })
                 .await;
                 if self.translator.as_ref().is_some_and(Translator::streaming) {

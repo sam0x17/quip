@@ -4,6 +4,7 @@ use quip_types::{
     BlobRef, ChatModelPreferences, ChatModelState, GoalCard, GoalCheckpoint, GoalRecord,
     GoalRevision, GoalRevisionKind, ModelRetry, NodeId, PreviewToolCall, QueuedInputPreview,
     ReasoningLevel, RunLease, Session, SystemPatch, TokenUsage, ToolInvocationId, ToolOutcome,
+    TurnWait,
 };
 use serde_json::json;
 
@@ -218,7 +219,7 @@ impl Chat {
             text_offset: preview.text_offset,
             thinking_offset: 0,
             settings_keys: None,
-            wait: None,
+            wait: preview.wait,
         };
         records(self.translator.preview(&preview, self.seq))
     }
@@ -231,6 +232,7 @@ struct Preview {
     text_offset: u64,
     thinking: &'static str,
     tools: Vec<PreviewToolCall>,
+    wait: Option<TurnWait>,
 }
 
 fn text(stream: &'static str, text: &'static str, text_offset: u64) -> Preview {
@@ -241,6 +243,7 @@ fn text(stream: &'static str, text: &'static str, text_offset: u64) -> Preview {
         text_offset,
         thinking: "",
         tools: Vec::new(),
+        wait: None,
     }
 }
 
@@ -682,6 +685,48 @@ fn waiting_without_a_retry_writes_the_run_state_and_does_not_end_the_agent() {
     let running = chat.run(RunState::Running);
     assert_eq!(running[0]["state"], "running");
     assert_eq!(kinds(&running), ["run_state"]);
+}
+
+#[test]
+fn a_waiting_turn_writes_each_change_of_its_wait_and_the_end_of_it() {
+    let mut chat = Chat::new();
+    chat.start();
+    let waiting = |wait| Preview {
+        phase: TurnPhase::WaitingForModel,
+        wait,
+        ..text("s1", "", 0)
+    };
+    let run_id = chat.run.id;
+    let queued = chat.preview(waiting(Some(TurnWait::Queued { ahead: 2 })));
+    assert_eq!(
+        queued,
+        [json!({"type": "run_wait", "runId": run_id, "wait": {"kind": "queued", "ahead": 2}})]
+    );
+    // The same wait again writes nothing; a wait a newer daemon names is
+    // no wait here.
+    assert!(
+        chat.preview(waiting(Some(TurnWait::Queued { ahead: 2 })))
+            .is_empty()
+    );
+    assert_eq!(
+        chat.preview(waiting(Some(TurnWait::Queued { ahead: 1 })))[0]["wait"]["ahead"],
+        1
+    );
+    assert_eq!(
+        chat.preview(waiting(Some(TurnWait::Unknown))),
+        [json!({"type": "run_wait", "runId": run_id, "wait": null})]
+    );
+    assert_eq!(
+        chat.preview(waiting(Some(TurnWait::Model)))[0]["wait"],
+        json!({"kind": "model"})
+    );
+    // Generating ends the wait before the reply's first record.
+    let generating = chat.preview(text("s1", "Hi", 0));
+    assert_eq!(
+        generating[0],
+        json!({"type": "run_wait", "runId": run_id, "wait": null})
+    );
+    assert_eq!(kinds(&generating)[1], "message_start");
 }
 
 #[test]
