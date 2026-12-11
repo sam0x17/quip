@@ -2421,7 +2421,7 @@ and at most two of `get_messages`, `get_entries`, `get_tree`,
 follow-up modes, which accept only `one-at-a-time`. As in Pi 1.8,
 `get_fork_messages` lists the user messages of every branch in the order they
 were written, and `get_last_assistant_text` passes over replies that only
-call tools and stopped or failed replies without text. Other commands answer Pi's
+call tools and stopped or failed replies without text. Other commands answer
 `Unknown command` until they are served. At most 32 requests are in flight
 beside `hello`, `ping`, `cancel` and `subscribe`; `cancel` drops a read's daemon request,
 which closes that connection. Results have Pi's shapes: `AgentMessage` values,
@@ -2493,7 +2493,54 @@ back speaking another protocol ends the process with `RpcExit::DaemonIncompatibl
 exit code 3. After each page the writer publishes the cursor it has written
 through, so a response can wait, for at most 10 s, until the event records
 its command caused are written, and is otherwise written with
-`eventsPending`; the commands that change the chat will use it.
+`eventsPending`; the commands that change the chat use it.
+The commands that change the chat run one at a time in the order they were
+read, each answered before the next starts: `new_session`, `switch_session`,
+`fork`, `clone`, `set_session_name`, `delete_session`, `set_model`,
+`cycle_model`, `set_thinking_level`, `cycle_thinking_level` and
+`set_context_tokens`. `cancel` stops one until it sends its durable command;
+after that it answers `too_late` and the command completes. Renames, deletion
+and model changes read the chat's revision just before they send and, when
+another client changed the chat in between, read it and send once more, so the
+last writer wins; with `expectedRevision`, the `sessionRevision` or
+`modelRevision` that `get_state` reports, a change is compare-and-set and a
+stale revision fails `conflict`. A change's response carries `commandId` and
+`events` when the daemon journaled a command, and follows the event records of
+what it changed. `set_session_name` trims the name. `delete_session` archives
+the bound chat, which stays bound, as when another client archives it:
+`session_archived` is written, reads keep working and changes fail `conflict`
+with the daemon's `session is archived`. `set_model` takes a model the daemon
+routes by provider and ID. `cycle_model` moves to the next model of the chat's
+scope, or of every model, giving it the scope's level for it or the chat's
+level clamped to it in the same revision, and answers `null` when there is no
+other model. `set_thinking_level` takes one of `off`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max` and clamps it to the model's levels: that
+level, else the nearest above, else the nearest below. `cycle_thinking_level`
+moves to the model's next level and answers `null` for a model without
+thinking. `set_context_tokens` takes one of the sizes the daemon offers, or
+`null` for automatic sizing.
+Binding another chat opens a new control connection first, so a daemon at its
+connection cap fails the command before anything changes. `new_session`
+creates a chat in the working directory, ephemeral when the process started
+with one. `switch_session` binds a chat named by ID, in `sessionPath` or
+`sessionId`; any other `sessionPath` is a file, relative to the working
+directory, which it imports first: a Quip export or session file, or a Claude
+Code or Codex transcript through the interchange importer. Importing the same
+file again binds the chat the first import created. `fork` copies the history
+before a user message and answers that message's text, and `clone` copies the
+active path; both refuse an ephemeral chat as `unsupported`. The new chat gets
+the process's model flags but not its name. Commands already running finish on
+the chat and connections they took, and the last chat's connections close when
+they finish, which ends an ephemeral chat nothing else holds. The event stream
+drops what it knew, writes `resync {reason: "session_changed"}` and
+`session_bound`, and streams the new chat from its head; the switch's response
+follows them, and a `subscribe {after}` read before the switch fails
+`conflict`. `export_html` and `export_jsonl` wait for the changes read before
+them, then write the bound chat to `outputPath`, relative to the working
+directory, or to `quip-session-<chat ID>.html` or `.jsonl` there, over a
+general connection of their own. Cancelling one closes that connection, which
+discards what the daemon staged, and removes the partial file. An ephemeral
+chat cannot be exported.
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview
 of a watched run, answered as soon as either has something new and otherwise
