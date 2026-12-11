@@ -63,7 +63,8 @@ as `output_chunks` and `output_bytes`, and any output fails the case's
 check: every draw writes at least the cursor's state.
 
 "Nominal tokens" are UTF-8 content bytes divided by four. Live runs report
-real tokenizer counts separately.
+the daemon's own count of each turn's context, the engine's tokenizer count
+with `--upstream-tokenizer`, beside the nominal tokens.
 
 Total allocation is not a CI gate. The requirement is "no full-transcript
 allocation", which is about live memory: bounded streaming work such as
@@ -493,27 +494,47 @@ a `quip-perf` at least as new as the one that published them.
 engine that already listens on this machine, an OpenAI-compatible
 chat-completions URL on a loopback host (`--upstream-tokenizer` adds its
 tokenizer, `--model` names its model, and `--auth-env` or `--auth-file`
-gives the daemon its credential):
+gives the daemon its credential). Pass `--upstream-tokenizer` whenever the
+engine has a tokenizer the daemon can count with: without one the daemon
+compares its byte estimate, 9 tokens for every 8 bytes, with the compaction
+trigger, so the fixture is sized to that estimate and the report holds no
+real token counts.
 
 1. It starts the recording proxy in front of the engine and an isolated
    daemon of the measured `quip` against the proxy, on a copy of `tail`,
    and reads the chat's effective context ceiling and its reason from
    `GetChatModels`. The ceiling is the daemon's: `--context-tokens`, or its
    default, which the isolated state holds no capacity receipt to change.
-2. It builds `active@N` at 90% of the ceiling, kept 2% below that ceiling's
+2. It counts `tail`'s context as the daemon does. It starts a turn while
+   the proxy answers every completion request with `503` and never forwards
+   it, so the daemon counts its first request, with the tokenizer or its
+   estimate, and nothing reaches the engine's model. The daemon records the
+   count on its `count_tokens` span (the estimate on `prepare_request`);
+   the harness stops the daemon and reads it from the trace. Over the
+   context's nominal tokens (the chat, the system prompt and tool schemas
+   as the admission check estimates them, and the prompt) the count gives
+   the daemon's density.
+3. It builds `active@N` at 90% of the ceiling, kept 2% below that ceiling's
    compaction trigger with the system prompt and tool schemas counted,
    less 1% for the generator, and rounded down to a thousand, so the
-   fixture passes the admission check at the ceiling. A ceiling that holds
-   less than the smallest `active@N` (32,000 tokens, as Linux's default
-   32,768 does, whose trigger is 24,576) runs the turns in a new chat with
-   no history instead, and the notes say why.
-3. It starts a traced daemon on a copy of that fixture, reads the engine's
+   fixture passes the admission check at the ceiling. At the daemon's
+   density the count must also stay a reserve below the trigger: each
+   measured turn's `--output-tokens` and 64 tokens for each prompt. It
+   counts the built fixture's context the same way, and a count that leaves
+   less than the reserve sizes the fixture again, smaller, at its own
+   density, up to three sizes. A ceiling that holds less than the smallest
+   `active@N` (32,000 tokens, as Linux's default 32,768 does, whose trigger
+   is 24,576), or a density that leaves less, runs the turns in a new chat
+   with no history instead, and the notes say why. A tokenizer the daemon
+   cannot count with stops the run here.
+4. It starts a traced daemon on a copy of that fixture, reads the engine's
    version from its read-only status endpoints (llama.cpp's `/props`,
-   oMLX's `/api/status`, sent the `--auth-env` credential if there is one),
-   and runs one warm-up turn and `--turns` measured turns (5) of one short
-   prompt that asks for no tools, each until it ends (`--turn-timeout`,
-   30 minutes). The daemon's output limit is `--output-tokens` (4,096).
-4. It stops the daemon and divides each turn as the traced pass does, with
+   oMLX's `/api/status`, sent the `--auth-env` or `--auth-file` credential
+   if there is one), and runs one warm-up turn and `--turns` measured turns
+   (5) of one short prompt that asks for no tools, each until it ends,
+   blocks or pauses (`--turn-timeout`, 30 minutes). The daemon's output
+   limit is `--output-tokens` (4,096).
+5. It stops the daemon and divides each turn as the traced pass does, with
    the proxy's timestamps in place of the fake backend's.
 
 A measured turn whose time to first delta exceeds 5 times the median of the
@@ -523,19 +544,27 @@ left out of the results and counted in the live section. The results are
 (the harness spans' share of each turn), `live.time_to_first_delta`,
 `live.request` (each completion request's arrival at the proxy to the end of
 its reply) and, from llama.cpp's `timings`, `live.prompt_tokens_per_s` and
-`live.decode_tokens_per_s`; the timing row `turn.active-<N>` and its
-residual and request agreement; `check.live` (turns that did not complete,
-exchanges that failed or got an error status, a run count that differs from
-the turns') and `check.trace`. The live section records the engine
-versions, the ceiling and its reason, and the cold samples. Nothing is gated
-or compared with a baseline; `--check` exits 1 when a check counted a
-problem. The engine is never started, stopped or reconfigured. On Linux the
-command needs `--allow-shared-host` (the qualification host is shared, so
-run it in a coordinated window), lowers its own priority, and that of the
-daemons it starts, to niceness 10, and keeps `N` within a quarter of the
-available memory at 1 KiB per token. `--fake-engine` puts the harness's
-fake backend behind the proxy in place of an engine, which is how the tests
-run the mode without a model.
+`live.decode_tokens_per_s`; `live.input_tokens`, the daemon's count of each
+turn's context; the timing row `turn.active-<N>` and its residual and
+request agreement; `check.live` (turns that did not complete, exchanges
+that failed or got an error status, a run count that differs from the
+turns', any compaction, a turn the daemon did not count, and a turn whose
+count fell below the turn's before it) and `check.trace`. A compaction or a
+falling count means the turns did not run on the fixture's context.
+`samples/live.jsonl` holds each turn's `input_tokens` and `input_source`
+(`tokenizer` or `estimate`). The live section records the engine versions,
+the ceiling and its reason, the cold samples, and the count before the
+warm-up: its source, the nominal and counted tokens and their ratio. The
+credential is read as the daemon reads `--auth-file`, a private regular file
+of this user, and is redacted from everything the run keeps; the traces are
+checked for it. Nothing is gated or compared with a baseline; `--check`
+exits 1 when a check counted a problem. The engine is never started,
+stopped or reconfigured. On Linux the command needs `--allow-shared-host`
+(the qualification host is shared, so run it in a coordinated window),
+lowers its own priority, and that of the daemons it starts, to niceness 10,
+and keeps `N` within a quarter of the available memory at 1 KiB per token.
+`--fake-engine` puts the harness's fake backend behind the proxy in place of
+an engine, which is how the tests run the mode without a model.
 
 `quip-perf baseline --accept <REPORT>` writes `<baselines>/<profile-id>.json`
 from a qualified full run (`--force` accepts an unqualified one, leaves out

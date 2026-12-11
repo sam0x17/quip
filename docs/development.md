@@ -2612,9 +2612,9 @@ cargo build -p quip-cli --locked
 QUIP_PERF_REQUIRE_QUIP=1 cargo test -p quip-bench --all-targets --locked
 ```
 
-The live-mode test runs the `quip` built beside `quip-perf`. Without it the
-test prints `skipped` and passes, unless `QUIP_PERF_REQUIRE_QUIP` is set, as
-CI's workspace test step sets it, which makes it fail instead.
+The live-mode tests run the `quip` built beside `quip-perf`. Without it each
+prints `skipped` and passes, unless `QUIP_PERF_REQUIRE_QUIP` is set, as CI's
+workspace test step sets it, which makes them fail instead.
 
 ### Performance reports
 
@@ -2646,8 +2646,9 @@ that is renamed, edited, unredacted or missing from the index. `fixtures`
 builds or verifies cached fixture stores. `smoke` and `run` measure (see
 [Terminal scenarios](#terminal-scenarios)). `live` times turns against a
 real engine on this machine through the recording proxy, on an `active@N`
-sized from the isolated daemon's context ceiling, and reports backend time
-apart from harness time without gating anything (see
+sized from the isolated daemon's context ceiling and its own count of the
+fixture's context, so the daemon never compacts during the turns, and
+reports backend time apart from harness time without gating anything (see
 [Commands](performance/README.md#commands)). Its tests and
 `quip-perf live --fake-engine` put the fake backend behind the proxy in
 place of an engine; a run against a real engine needs the owner's window.
@@ -2680,13 +2681,17 @@ the report's feature digest still describes `quip-cli` alone. On the shared
 Linux host, pin the run to two idle cores with `taskset` (see
 [Commands](performance/README.md#commands)). The live runs need the owner's
 window, with the engine already serving: oMLX on the Mac, and llama.cpp on
-Linux with `--allow-shared-host`:
+Linux with `--allow-shared-host`. Pass the engine's tokenizer, so the
+daemon counts real tokens and the run sizes the fixture and records each
+turn's context from them; a run whose daemon cannot count with it stops
+before the warm-up and says so, and then runs without the flag on the
+daemon's byte estimate:
 
 ```sh
 target/perf/release/quip-perf live --quip-bin target/release/quip \
   --upstream http://127.0.0.1:<port>/v1/chat/completions --model <model> \
-  --context-tokens <window> [--upstream-tokenizer <URL>] \
-  [--auth-env <VARIABLE>] --profile-id <profile-id>
+  --context-tokens <window> --upstream-tokenizer <URL> \
+  [--auth-env <VARIABLE> | --auth-file <PATH>] --profile-id <profile-id> --check
 target/perf/release/quip-perf report --publish .local/perf/<run> docs/performance/reports
 ```
 
