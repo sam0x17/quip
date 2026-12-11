@@ -4,6 +4,7 @@
 //! it, and no later chat does.
 
 use super::*;
+use launch_prompt::{LAUNCH_PROMPT_WHILE_UNFINISHED, LAUNCH_PROMPT_WHILE_WORKING};
 
 const MODEL: &str = "qwen4-standard";
 

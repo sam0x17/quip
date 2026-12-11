@@ -9,6 +9,7 @@ mod environment;
 mod extensions;
 mod goals;
 mod images;
+mod launch_prompt;
 mod names;
 mod patches;
 mod picker;
@@ -33,13 +34,6 @@ use tokio::sync::mpsc;
 
 const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
-/// The status when the command line's prompt finds its chat paused or
-/// blocked mid-turn, as when the same prompt is typed there.
-const LAUNCH_PROMPT_WHILE_UNFINISHED: &str =
-    "Use /run-resume to continue the unfinished turn. Your draft is preserved.";
-/// The status when the command line's prompt finds its chat working on a
-/// turn that another client or a goal started.
-const LAUNCH_PROMPT_WHILE_WORKING: &str = "This chat is still working on a turn. Your prompt is in the editor: send it to steer the turn, or queue it as a follow-up.";
 
 pub(crate) enum Action {
     New {
@@ -2000,53 +1994,6 @@ impl Worker {
         {
             self.stage_launch_prompt(id, &prompt).await;
             self.send_launch_prompt(session, prompt).await?;
-        }
-        Ok(())
-    }
-
-    /// Sends the command line's prompt to the chat just shown, as if it was
-    /// typed there: to a sub-agent's chat as guidance, and to any other
-    /// chat as a new turn. A chat with a turn it has not finished cannot
-    /// start one, so the prompt waits in the editor, with the reason in the
-    /// status.
-    async fn send_launch_prompt(
-        &mut self,
-        session: Session,
-        prompt: UserPrompt,
-    ) -> Result<(), TuiError> {
-        let agent = self.agent_card.is_some();
-        if !agent && let Some(run) = self.run.as_ref().filter(|run| !run.state.is_terminal()) {
-            let working = matches!(run.state, RunState::Running | RunState::Waiting);
-            let message = if working && !run.pause_requested {
-                LAUNCH_PROMPT_WHILE_WORKING
-            } else {
-                LAUNCH_PROMPT_WHILE_UNFINISHED
-            };
-            self.emit(Update::Error {
-                message: message.into(),
-                draft: Some(prompt.text),
-            })
-            .await;
-            return Ok(());
-        }
-        let expanded = match self
-            .expand_template(session.id, session.active_branch, &prompt, false)
-            .await
-        {
-            Ok(expanded) => expanded,
-            Err(error) => {
-                self.error(error, Some(prompt.text)).await;
-                return Ok(());
-            }
-        };
-        if agent {
-            // Sending guidance finishes its command, which can attach again.
-            return Box::pin(self.attach_agent_guidance(&session, prompt, expanded)).await;
-        }
-        let branch = self.branch.clone().expect("attached branch");
-        match prompt_pending(session, branch, &prompt, expanded.as_deref()) {
-            Ok(pending) => self.pending = Some(pending),
-            Err(error) => self.error(error, Some(prompt.text)).await,
         }
         Ok(())
     }
