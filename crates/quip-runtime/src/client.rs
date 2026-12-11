@@ -112,6 +112,16 @@ impl Client {
     }
 
     pub async fn exchange(&mut self, request: ClientRequest) -> Result<ServerResponse> {
+        self.exchange_traced(request, crate::perf_trace::get())
+            .await
+    }
+
+    /// [`exchange`](Self::exchange), recording the round trip in `trace`.
+    pub(crate) async fn exchange_traced(
+        &mut self,
+        request: ClientRequest,
+        trace: Option<&crate::perf_trace::Trace>,
+    ) -> Result<ServerResponse> {
         // Taking ownership makes cancellation close the stream. A partial reply
         // must never be interpreted as the next request's response.
         let mut stream = self.stream.take().ok_or_else(|| {
@@ -119,7 +129,9 @@ impl Client {
                 "connection was interrupted; reconnect and retry the same command ID".into(),
             )
         })?;
-        framing::write_frame(stream.get_mut(), &request).await?;
+        let encoded = framing::encode_frame(&request)?;
+        let started = trace.map(|_| (crate::perf_trace::now_us(), std::time::Instant::now()));
+        framing::write_encoded(stream.get_mut(), &encoded).await?;
         // A daemon older than this client cannot decode requests it does not
         // know and closes the connection without a reply.
         let frame = framing::read_frame(&mut stream).await?.ok_or_else(|| {
@@ -128,6 +140,9 @@ impl Client {
                 "daemon closed the connection without a reply; if Quip was updated, run `quip restart` so the daemon matches this client",
             )
         })?;
+        if let (Some(trace), Some((t_us, started))) = (trace, started) {
+            trace.client_ipc(t_us, &encoded, started.elapsed(), frame.len());
+        }
         let response: ServerResponse = serde_json::from_slice(&frame)?;
         let version_mismatch = response
             .result

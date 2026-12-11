@@ -68,6 +68,9 @@ mirror = ["dep:sha1", "dep:librqbit", "dep:librqbit-core", "dep:anyhow"]
 # in-process seeder and a fetch that uses them instead of the public site and
 # swarm. Only quip-cli's dev-dependency enables it; no release build has it.
 test-fixtures = ["mirror", "dep:tempfile"]
+# The hidden `bench` module: the stream and request stages one at a time,
+# for the workspace's performance harness.
+bench = []
 
 [dev-dependencies]
 tempfile.workspace = true

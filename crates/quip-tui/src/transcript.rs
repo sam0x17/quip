@@ -532,6 +532,8 @@ pub(crate) struct Transcript {
     reading_images: HashSet<String>,
     /// Whether the window may hold images whose dimensions are unknown and not being read.
     unread_images: bool,
+    /// Rebuilds of the row cache so far, for the performance trace's frames.
+    renders: u64,
 }
 
 /// The live calls as last drawn into the rows: where, how many rows, and
@@ -576,6 +578,7 @@ impl Default for Transcript {
             image_sizes: HashMap::new(),
             reading_images: HashSet::new(),
             unread_images: false,
+            renders: 0,
         }
     }
 }
@@ -1299,8 +1302,21 @@ impl Transcript {
             self.cached_regions = finished.regions;
             self.cached_live = finished.live;
             self.cached_width = Some(width);
+            self.renders = self.renders.wrapping_add(1);
         }
         &self.cached_rows
+    }
+
+    /// How many times `rows` rebuilt its row cache (grouping again and
+    /// drawing only the pieces that changed), for the performance trace's
+    /// frames.
+    pub(crate) fn renders(&self) -> u64 {
+        self.renders
+    }
+
+    /// The rows of the last `rows` call.
+    pub(crate) fn cached_row_count(&self) -> usize {
+        self.cached_rows.len()
     }
 
     /// The items in the rows from the last `rows` call, in row order.

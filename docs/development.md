@@ -49,7 +49,9 @@ and this document.
 ## Development chats
 
 From the repository root, build the CLI with `cargo build -p quip-cli --locked`.
-The foreground daemon can
+Run that build again after a workspace test build, which replaces
+`target/debug/quip` with a test build that has fault points (see
+[Fault injection](#fault-injection)). The foreground daemon can
 use an existing Qwen-compatible endpoint without installing or controlling its
 backend. The following example uses an existing local endpoint; adjust its URL
 and model name to match your backend. Create sibling state and config directories
@@ -612,8 +614,11 @@ commit shortened to 12 characters. A packager can set `QUIP_BUILD_COMMIT`
 when building; a build outside a Git checkout without it says `unknown`. The
 JSON report carries the same value in `commit`. A crates.io install's update
 check accepts a new build that prints this form or the bare `quip 0.1.0` of
-the first release, so the parenthesized detail must stay the line's only
-addition (see [the update check](update-check.md)). With a managed backend, the
+the first release, so the parenthesized detail must stay a release build's
+only addition (see [the update check](update-check.md)). In a test build with
+fault points, which no crates.io install builds, `quip --version` appends
+` (fault-injection)` and the doctor does not (see
+[Fault injection](#fault-injection)). With a managed backend, the
 `engine` check reads the `inference-engine` intent file with the parser the
 daemon uses when it starts, so the two cannot disagree: `inhibited-v1`, which
 `quip engine stop` writes, is a warning (`warn`) that names `quip engine
@@ -6725,14 +6730,23 @@ x86_64 with Rust 1.100.0 and 1.89.0. It verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
 example extension with only the SDK, builds the TUI in isolation with its
 normal/build/development dependency boundary enforced, and runs the reference
-name check. On Linux it also mounts
-a 64 KiB tmpfs and checks that writing a Claude Code or Codex session file
-there reports the full file system and leaves nothing behind
-(`QUIP_TEST_TINY_FS`).
+name check. It also runs the `quip-types` tests without fault injection and
+checks that no ordinary build enables it (see
+[Fault injection](#fault-injection)). On Linux it mounts a 64 KiB tmpfs and
+checks that writing a Claude Code or Codex session file there reports the full
+file system and leaves nothing behind (`QUIP_TEST_TINY_FS`). It fails when a
+Rust file in a package's `src`, `tests`, `benches` or `examples` directory is
+loaded by no target and no `mod` declaration: such a file is never compiled,
+so a merge that keeps a module's `tests.rs` but drops its `mod tests;` would
+otherwise stop those tests without an error.
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors and the reference name check use the hosted runner's
 Python 3 standard library.
+A second job, `perf-smoke`, runs on both platforms with Rust 1.100.0. It
+builds `quip` and `quip-perf` in debug and runs `quip-perf smoke --check`,
+then uploads the run directory even when the job fails (see
+[Performance](#performance)).
 
 The Pirate Face swarm client (`librqbit` with `rust-tls`) brings `aws-lc-rs`,
 whose `aws-lc-sys` 0.47.0 compiles AWS-LC from C. It picks its `cc` builder
@@ -6748,18 +6762,26 @@ build that calls it. A cold
 of 132 s, and the `quip-models` tests run about 75 s longer, mostly the swarm
 tests one after another.
 
-Every crate under `crates/` is published to crates.io; the example under
-`examples/` sets `publish = false`. [Releasing](releasing.md) describes the
+Every crate under `crates/` is published to crates.io except the test
+harnesses `quip-test-support` and `quip-bench`; they and the example under
+`examples/` set `publish = false`. [Releasing](releasing.md) describes the
 procedure. CI inspects resolved package metadata, including the crates.io
 description, documentation link, keywords and categories, checks version
 requirements on local path dependencies, and refuses a published crate that
 depends on an unpublished one. It lists each package's files, requires the
 library and binary sources, README, and the MIT license, rejects files outside
 the declared source/test and package-metadata paths, and requires every
-`include_str!` and `include_bytes!` in a packaged file to name a file in the
-same package. It also requires every `quip-*` dependency snippet in the
-Markdown documentation to name the workspace version. `quip-cli` packages the
-repository README as its own. To inspect the same inputs locally:
+`include_str!`, `include_bytes!` and `#[path]` module in a packaged file to
+name a file in the same package. It also requires every `quip-*` dependency
+snippet in the Markdown documentation to name the workspace version.
+`quip-cli` packages the repository README as its own.
+
+`quip-test-support` and `quip-bench` are workspace-only test harnesses.
+A product crate may list a harness only as a development dependency with a path
+and no version, which Cargo strips when it packages the crate. CI rejects a
+normal, build, or versioned dependency on a harness. Harnesses are never
+packaged, so one harness may depend on another through a path of any kind,
+with no version or the other harness's own. To inspect the same inputs locally:
 
 ```sh
 cargo metadata --locked --no-deps --format-version 1
@@ -6767,13 +6789,18 @@ cargo package --workspace --list --locked --allow-dirty
 ```
 
 Packages leave out the integration tests that need the workspace: those that
-read the shared `fixtures/` directory, build the example extension or share
-another crate's test support, as the Claude and Codex tests share `quip-models`'
-fake providers and `quip-external-config`'s privacy sentinels. Each such test
-file has a `!tests/...` entry in its crate's `include` list, and Cargo drops its
-target from the packaged manifest with an "ignoring test" warning. Add one when
-a new integration test reads outside its crate. A unit test that reads a shared
-fixture returns early when the fixture is missing outside a Git checkout, as
+read the shared `fixtures/` directory, build the example extension, share
+another crate's test support through `#[path]`, as the Claude and Codex tests
+share `quip-models`' fake providers and `quip-external-config`'s privacy
+sentinels, or use a test harness. Each such test file has a `!tests/...` entry
+in its crate's `include` list, and Cargo drops its target from the packaged
+manifest with an "ignoring test" warning. Add one when a new integration test
+reads outside its crate. Cargo also strips the harness from the packaged
+manifest, so a test that uses one must be such an integration test: CI refuses
+a packaged source file of a published crate that names `quip_test_support` or
+`quip_bench`. Unit tests in `src/` therefore do without the harnesses. A unit
+test that reads a shared fixture returns early when the fixture is missing
+outside a Git checkout, as
 `packaged_pins_match_the_repository_evidence` in `quip-models` does.
 
 To build, test and install from the archives, run the package rehearsal with
@@ -6789,16 +6816,19 @@ RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
 Cargo reads the workspace lock and fetches any missing dependencies into its
 usual cache. The script verifies their SHA-256 digests and copies them to a
 temporary local registry. It then runs Cargo offline with a fresh build
-directory and Cargo home. Cargo packages and builds each workspace member in
-dependency order. The script checks each archive's lockfile against the staged
-digests before adding the archive to the registry. It then unpacks each
-published archive and runs its tests with all features against the registry.
-Finally it installs `quip-cli` from the registry, checks that `quip --version`
-names the release and the commit as `unknown`, or as the `QUIP_BUILD_COMMIT` a
-packager set, since a crate from the registry has no Git checkout, and
-verifies that `quip path` reports the supplied state and config directories.
-The script removes the temporary directory on exit. It builds and tests every
-crate from scratch in that directory; set `TMPDIR` to put it on another disk.
+directory and Cargo home. Cargo packages and builds each workspace member
+except the test harnesses, `quip-test-support` and `quip-bench`, in dependency
+order; the run fails if a crate depends on a harness other than through a
+path-only development dependency. The script checks each archive's lockfile
+against the staged digests before adding the archive to the registry. It then
+unpacks each published archive and runs its tests with all features against the
+registry. Finally it installs `quip-cli` from the registry, checks that
+`quip --version` names the release and the commit as `unknown`, or as the
+`QUIP_BUILD_COMMIT` a packager set, since a crate from the registry has no Git
+checkout, and with no ` (fault-injection)` suffix, and verifies that
+`quip path` reports the supplied state and config directories. The script
+removes the temporary directory on exit. It builds and tests every crate from
+scratch in that directory; set `TMPDIR` to put it on another disk.
 
 ## Terminal screen tests
 
@@ -7122,3 +7152,643 @@ Passing CPU-only CI makes no claim about the Mac's 1M-token profile or Linux
 inference support. Record hardware, versions, commands, and measured results for
 those gates as the plan requires. Keep credentials, private chats, connection
 details, model weights, and runtime databases out of Git and crate contents.
+
+### Test support
+
+`crates/quip-test-support` holds the fakes and checks that Quip's own tests
+share. Depend on it only through a path development dependency, and use it
+only from integration tests that the crate's package leaves out (see
+[CI and packaging](#ci-and-packaging)):
+
+```toml
+[dev-dependencies]
+quip-test-support = { path = "../quip-test-support" }
+```
+
+Its default features depend on no Quip crate other than `quip-types`, so the
+terminal client can use them without breaking its dependency boundary. The
+package's own development dependencies on `quip-models` and `quip-tools`,
+which check the stream fakes against the real client and the extension fake
+against the protocol codec, do not reach crates that use it.
+
+- `bounded` and `dirs`: every fixture wait is bounded, and runtime state,
+  config and working directories are private temporary directories that refuse
+  to resolve inside your home directory or a live installation.
+- `http`, `sse` and `provider`: a scripted loopback HTTP server, OpenAI stream
+  builders, and a fake model endpoint whose request bodies are the model
+  context. A reply can hold, delay, truncate or reset the connection, and a
+  schedule paces its body pieces. `finish` fails on an unexpected, oversized
+  or unrequested exchange. A fake of a stateful protocol computes each reply
+  with `FakeHttp::respond_with`. Each reply records when its request arrived
+  and when its headers, each body piece and its last byte were written
+  (`FakeHttp::timings`).
+- `process`: `ChildGuard` kills and reaps a child, and the process group it
+  leads, when a test ends or panics. `helper!` declares an ignored test whose
+  body runs only in a copy of the test binary that `reexec!` starts for it,
+  for crash tests that need a process to kill. `PidHolder` keeps a PID a test
+  can record, and `sigkill`, `sigkill_group` and `assert_gone` signal and
+  check processes, refusing to signal the test itself.
+- `mcp` and `extension`: fake MCP servers and a fake native extension.
+  `StdioScript` and `ExtensionScript` generate POSIX shell programs, because
+  libtest writes to standard output before a re-executed helper runs, which
+  would corrupt a line protocol. Each tool answers its calls with scripted
+  behaviors in turn, including exits, hangs that keep reading, stalls that
+  stop reading, truncated, non-JSON and oversized lines, and, for the
+  extension, a reply to the wrong request. The fakes can keep an effect
+  ledger tagged with an environment variable, record their process IDs and
+  `env -0` environment (read them with `script::pids` and
+  `script::environment`), and refuse to start unless their arguments and
+  variables arrive as given.
+  `FakeMcpHttp` is a Streamable HTTP server for protocol 2026-07-28, or
+  2025-11-25 with sessions, that checks each request's protocol headers,
+  pages tool lists, answers with JSON or an event stream, expires a session
+  on cue and can require a bearer token. Quip's settings limit each MCP
+  server argument to 4096 bytes, which a script with many tools can exceed.
+- `fault`: fault plans (below), and waits for the process that reached a
+  point.
+- `oracle`, `ledger` and `canary`: byte-exact document checks, a hidden
+  temporary-file rule, directory snapshots, an effect ledger that counts side
+  effects, and canary secrets with a scan over files, trees and captured
+  output for every common encoding of them. SQLite can split a stored value
+  across pages where a byte scan cannot see it, so the scan will not call a
+  canary absent from a SQLite database or log; exclude those files and check
+  their rows.
+
+`fixture_bin(package, name)` returns a binary from any workspace package. The
+first call in a test process runs `cargo build --offline --locked` into
+`<target>/quip-test-fixtures`, a separate target directory that avoids the
+outer build's lock. Set `QUIP_TEST_BIN_<NAME>` (the binary name in upper case,
+`-` as `_`) to use a prebuilt copy instead. The package's `quip-pty-exec`
+binary starts a program in a new session with its pseudo-terminal standard
+input as the controlling terminal, for terminal tests.
+
+The `pty` feature adds a harness for terminal programs: `pty::Terminal` runs
+a program on a new pseudo-terminal through that trampoline, keeps a `vt100`
+screen of its output, answers the queries a real terminal answers (cursor
+position, device attributes, the kitty keyboard protocol and OSC colors) and
+counts synchronized-output frames. A reader thread only stamps output with
+its arrival time; a parser thread evaluates the `Predicate`s a test waits
+for, and a predicate is satisfied when the first chunk after which it holds
+arrived. A reaper thread waits for the program to exit and closes the
+harness's descriptor of its terminal, because Linux does not hang up a
+pseudo-terminal when its session leader exits; a wait the exit ends reports
+the exit status. `finish` reports when the program exited and whether it left
+line editing and echo as it found them. `pty::keys` encodes keys, including
+`CSI u` with modifiers.
+
+Run the package's self-tests, including those of the `pty` feature, with:
+
+```sh
+cargo test -p quip-test-support --all-targets --all-features --locked
+```
+
+### Performance
+
+[Performance](performance/README.md) is the reference: the budgets, how they
+are measured and judged, the modes, the commands and the published reports.
+The harness is `crates/quip-bench`; its `quip-perf` binary runs the terminal
+scenarios, writes and checks reports and builds fixtures. It measures a `quip`
+built from `quip-cli` alone, so the measured binary carries none of the
+harness's features, and builds into its own target directory. CI's
+`perf-smoke` job runs the smoke scenarios on macOS 15 ARM64 and Ubuntu 24.04
+x86_64 with debug builds; run them locally the same way:
+
+```sh
+cargo build -p quip-cli --locked
+cargo build -p quip-bench --locked --target-dir target/perf
+target/perf/debug/quip-perf smoke --check --quip-bin target/debug/quip
+```
+
+A run goes under `.local/perf/` unless `--out` names another directory, and
+the first one builds its fixtures into `.local/perf/fixtures`. Smoke gates
+only deterministic results: every scenario's predicates, the terminal left as
+it was found, the client's exit and the turn's completion. Latency, footprint
+and CPU are recorded, and CI keeps each run directory as a job artifact. A
+full run measures release builds on a qualified host and gates every budget
+(see [Modes](performance/README.md#modes)):
+
+```sh
+cargo build --release --locked -p quip-cli
+cargo build --release --locked -p quip-bench --target-dir target/perf
+target/perf/release/quip-perf run --mode full --quip-bin target/release/quip \
+  --profile-id <profile-id>
+```
+
+The sections below cover the fixtures, reports, terminal scenarios and
+microbenchmarks.
+
+### Synthetic performance fixtures
+
+`crates/quip-bench` is the performance harness. Like `quip-test-support` it is
+never packaged, and it depends on that package by path for the OpenAI stream
+builders. Its `synth` module generates deterministic histories from a profile
+and a seed with no model or network: `tail` (the shared 320-node, 25K-token
+tail), `tiny`, `small`, `medium`, `long`, `long-active`, `active@N`, `xl`,
+`host-heavy` and `host@N` (the `long` target among N sessions). Sizes are nominal tokens, a quarter of the UTF-8 bytes. Every
+history profile ends with the same tail, whose last answer carries
+`⟦quip-tail-<SYNTH_VERSION>⟧`, and each active window holds at most 12 images
+and 75% of the request's image bytes. The same profile and seed give the same digest on every
+platform and compiler; `tests/synth_determinism.rs` pins `tiny` and `tail`, and
+a change that alters them on purpose bumps `SYNTH_VERSION`. Histories go to
+memory (`MemorySink`), to OpenAI stream scripts for a fake backend
+(`SseScriptSink`), or into a journal through `Store::execute` (`StoreSink`),
+which uses only the session, append, fork, mail, archive and run commands, plus
+one agent spawn and one cleared directory override that together take a
+fixture's journal through every schema step, and checks that every node and
+blob lands as generated.
+
+`fixtures::FixtureCache` builds a profile into a journal with its blobs,
+environment snapshots and a Git project template, keyed by
+`<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`, so a generator, timing,
+location, template, schema or `StoreSink` change builds a new fixture; a
+change to the commands `StoreSink` issues bumps `SINK_VERSION`. Builders take a per-key lock
+and rename a finished build into place. A run copies the state into its own
+directory with `Fixture::copy_state` and resets the project with
+`Fixture::reset_cwd`; the fixture itself is never opened by a daemon and never
+holds `binding.json`. A fixture that turn scenarios run on (`tail`, `small`,
+`long`, `long-active`, `active@N`) is admitted before its manifest is written:
+the daemon's own journal worker (`quip_runtime::bench::journal`, behind
+`quip-runtime`'s `bench` feature) loads the target branch, the request is
+prepared, and the context plus fixed costs must stay 2% below the compaction
+trigger of the window the scenario passes, or the build fails naming the
+profile, seed, check and shortfall. The fixed profiles default to the synthetic
+model's 1,048,576 tokens; `active@N` runs at a live chat's ceiling, so it needs
+`FixtureCache::fixture_at` with that window, which is part of the key. The
+default cache is `.local/perf/fixtures` in the
+checkout, which Git ignores; tests build fixtures in temporary directories
+instead. `guard::Guard` refuses every live and legacy state and config
+directory (`~/.local/share/quip`, `~/.quip`, the `strapon` directories, the
+previous install's directories and their environment overrides), anything with a
+`service/owner.json`, a `binding.json` the harness did not create and a socket
+a live daemon answers on. Run the harness's tests with:
+
+```sh
+cargo build -p quip-cli --locked
+QUIP_PERF_REQUIRE_QUIP=1 cargo test -p quip-bench --all-targets --locked
+```
+
+The live-mode tests run the `quip` built beside `quip-perf`. Without it each
+prints `skipped` and passes, unless `QUIP_PERF_REQUIRE_QUIP` is set, as CI's
+workspace test step sets it, which makes them fail instead.
+
+### Performance reports
+
+[Performance](performance/README.md) holds the budgets, how they are measured,
+the threshold policy, the calibration table, the hardware requirements and the
+index of published reports. `quip-bench` writes reports in the
+`quip-perf-report/1` format: each metric's sample statistics and status,
+the build (commit, compiler, Cargo profile, binary and feature hashes) and the
+host (OS, CPU, memory, storage, power, thermal state and a fingerprint of its
+hardware without GPU UUIDs, never its name), with home paths, host and user
+names, remote endpoints and addresses redacted. Build the `quip-perf` binary
+into its own target directory:
+
+```sh
+cargo build --release --locked -p quip-bench --target-dir target/perf
+target/perf/release/quip-perf report --ingest-criterion target/perf/criterion \
+  --publish .local/perf/<run> docs/performance/reports
+target/perf/release/quip-perf baseline --accept .local/perf/<run>
+target/perf/release/quip-perf report --check docs/performance
+target/perf/release/quip-perf fixtures tiny tail small
+```
+
+`report` settles each result against its budget, compares a qualified full run
+with `docs/performance/baselines/<profile-id>.json`, and with `--publish`
+writes the dated Markdown page and JSON sidecar and refreshes the index.
+`baseline --accept` takes only a full run, and an unqualified one only with
+`--force`; commit the new baseline in a reviewed change. `report --check` fails on a publication
+that is renamed, edited, unredacted or missing from the index. `fixtures`
+builds or verifies cached fixture stores. `smoke` and `run` measure (see
+[Terminal scenarios](#terminal-scenarios)). `live` times turns against a
+real engine on this machine through the recording proxy, on an `active@N`
+sized from the isolated daemon's context ceiling and its own count of the
+fixture's context, so the daemon never compacts during the turns, and
+reports backend time apart from harness time without gating anything (see
+[Commands](performance/README.md#commands)). Its tests and
+`quip-perf live --fake-engine` put the fake backend behind the proxy in
+place of an engine; a run against a real engine needs the owner's window.
+`quip-perf help __daemon` and `quip-perf help __alloc-probe` describe the
+internal commands below.
+
+Milestone 0 needs a qualified full run on each hardware profile, a Linux
+harness-only run and live runs, each published, with the full runs accepted
+as baselines. The first publication, an unqualified full run on the M5 Max
+Mac, is in the [reports index](performance/README.md#reports-index); its
+figures are kept apart as provisional evidence beside the calibration table
+and hardware requirements, which stay empty until a qualified run fills
+them. On a quiet host on AC power, with nothing else building:
+
+```sh
+cargo build --release --locked -p quip-cli
+cargo build --release --locked -p quip-bench --target-dir target/perf
+target/perf/release/quip-perf run --mode full --check \
+  --quip-bin target/release/quip --profile-id <profile-id>
+cargo bench -p quip-bench --bench micro --locked --target-dir target/perf
+target/perf/release/quip-perf report --ingest-criterion target/perf/criterion \
+  --publish .local/perf/<run> docs/performance/reports
+target/perf/release/quip-perf baseline --accept .local/perf/<run>
+```
+
+Build `quip-cli` in a Cargo invocation of its own, even into a shared target
+directory: `cargo build -p quip-cli -p quip-bench` unifies their features,
+and the `quip` it writes then carries the harness's `bench` features while
+the report's feature digest still describes `quip-cli` alone. On the shared
+Linux host, pin the run to two idle cores with `taskset` (see
+[Commands](performance/README.md#commands)). The live runs need the owner's
+window, with the engine already serving: oMLX on the Mac, and llama.cpp on
+Linux with `--allow-shared-host`. Pass the engine's tokenizer, so the
+daemon counts real tokens and the run sizes the fixture and records each
+turn's context from them; a run whose daemon cannot count with it stops
+before the warm-up and says so, and then runs without the flag on the
+daemon's byte estimate:
+
+```sh
+target/perf/release/quip-perf live --quip-bin target/release/quip \
+  --upstream http://127.0.0.1:<port>/v1/chat/completions --model <model> \
+  --context-tokens <window> --upstream-tokenizer <URL> \
+  [--auth-env <VARIABLE> | --auth-file <PATH>] --profile-id <profile-id> --check
+target/perf/release/quip-perf report --publish .local/perf/<run> docs/performance/reports
+```
+
+Their parts are in `quip-bench`. `fake_backend::FakeBackend` streams scripted
+chat completions at a set time to first token and token rate, answers
+`/v1/tokenize` with nominal counts, and records when each request arrived and
+when each delta and its last byte were written. `proxy::RecordingProxy`
+forwards a live run's requests to a loopback engine byte for byte and keeps
+only sizes, timestamps and llama.cpp's `timings`, never a body or a header.
+`metrics` reads a process's footprint, PSS, peak and CPU time through
+`proc_pid_rusage` on macOS and `/proc` on Linux, and finds its descendants.
+`hostinfo::ScenarioSampler` measures the CPU used outside the measured
+processes and the memory pressure during each gated scenario, and
+`hostinfo::neighbor_processes` records engines and other Quip processes
+without stopping them. Their tests use loopback fakes, captured `/proc` text
+and the test process itself, never a live installation or a real model.
+
+Scenarios start two internal commands as processes of their own, so a
+measured client is not mixed with its daemon. `quip-perf __daemon --state-dir
+<DIR> --config-dir <DIR>` serves a fixture copy's journal with no model
+endpoint, as `quip_runtime::serve` does; a daemon binds only an empty state
+directory, so it binds the copy first (`daemon::adopt`: the copy moves aside,
+a daemon binds the empty directory, and the copy moves back beside its
+`binding.json`). It creates a missing config directory with mode 0700 and
+checks that both directories are private, as the daemon requires, before the
+copy moves; if binding fails anyway, what the daemon wrote goes and the copy
+moves back unbound. It refuses live directories, prints `ready` once it accepts
+clients, and with `--until-stdin-closes` stops when its standard input closes.
+`daemon::DaemonProcess` starts it on a copy under `/tmp`, without the
+environment's `QUIP_*`, `STRAPON_*` and `QWEN*` variables
+(`daemon::harness_command`). The directories that `QUIP_HOME` and the other
+overrides name stay protected: the harness passes their values on as
+`QUIP_PERF_PROTECT_0`, `QUIP_PERF_PROTECT_1` and so on, and the child's guard
+refuses them as its parent's does. The client is
+`quip-tui`'s hidden `bench` feature: `quip_tui::bench::HeadlessChat` is the
+terminal client's own state and drawing over ratatui's `TestBackend`, and
+`attach_headless` runs the client's real network worker against a daemon,
+drawing a frame for each update and calling hooks just before the worker
+binds the chat and after each frame. It handles an update and draws a frame
+through the same two `App` methods as the terminal client's run loop
+(`worker_update` and `draw_tick`, in `app/steps.rs`), so a step added there
+reaches the benchmarks too; in regular mode it writes each frame to a
+terminal state that discards the output and keeps the last document. The feature adds no dependency, so the TUI
+boundary is unchanged; only `quip-bench` turns it on.
+
+`quip-perf __alloc-probe <SCENARIO> --state-dir <DIR> --config-dir <DIR>
+--session <ID>` counts its own allocations with `cap`'s allocator (the
+binary's `#[global_allocator]`) and runs one scenario with the headless client:
+`attach`, `render_append`, `render_resize`, `render_preview`, `tree_open`,
+`picker_open`, `export_html` and `load_context`. It prints the window's
+counters as JSON. The allocator's peak cannot be reset, so a window that does
+not raise the peak that setup reached prints `"masked": true` and exits 1.
+`render_append` commits an answer through the daemon, so a scenario that needs
+one runs only on a state directory holding the harness's `quip-perf-state`
+marker and the `binding.json` that a `__daemon` wrote beside it;
+`load_context` needs the marker and no daemon. `alloc::run_probe` checks the
+same before it starts the probe. `tests/alloc_scaling.rs` runs each probe against a `__daemon` of its own:
+`attach`, `render_append` and `render_resize` on `small` may peak at most
+1 MiB above `tail` (budgets B4 and B4a), and their client may receive no more
+history nodes than `tail`'s and at most 1 KiB more of them as JSON
+(`Marks::nodes` and `node_bytes` of the headless client), with the totals
+printed, and the other scenarios must each raise the peak on `tail`. A
+full run's allocation pass (`scenarios::allocation`, below) reports the
+same comparisons on `medium`, `long` and `xl`, and the test runs that pass
+on `tail` and `small` through `scenarios::run`:
+
+```sh
+cargo test -p quip-bench --test alloc_scaling --locked -- --nocapture
+```
+
+### Terminal scenarios
+
+`quip-perf smoke` and `quip-perf run` (`scenarios::run`) start the real
+`quip` as a user would and read its screen. A plan lists the cases for each
+fixture: smoke uses `tail`, a 20-session host and a 200-session host
+(`host@20`, `host@200`). Full mode uses `long`, `host@20` and `host-heavy`,
+with 40x12 variants named `narrow.*` that are only reported. For each
+fixture, `scenarios::Bench` copies the cached state into a private directory
+under `/tmp` whose path holds a space, binds the copy with `daemon::adopt`,
+starts the fake backend and runs `quip daemon run` against it in its own
+process group. The daemon gets a private config and home directory, and an
+environment of only `PATH`, `SHELL` and `HOME`. One smoke daemon runs without
+`HOME`. A case that runs turns (the streaming keystroke cases,
+`rss.idle_after_activity` and `mail.wake_claim`) lengthens the target chat,
+pushing its tail marker out of view, or adds chats, so the case after it
+starts on a new copy and daemon (`Group::benches`), and every case sees the
+fixture as it was built.
+
+Each terminal case runs `quip` on a new 120x40 pseudo-terminal with
+`TERM=xterm-256color`, through `quip-perf __pty-exec`, the same trampoline as
+`quip-pty-exec`. It waits for predicates on the screen (`screen`):
+
+- the target's tail marker above the editor's border;
+- the editor line reading the expected draft, with the cursor after it;
+- the picker's title and its selected first chat;
+- the progress row.
+
+A latency runs from just before the harness spawns or writes to the arrival
+of the chunk after which the predicate held. An attach's latency includes the
+trampoline, so every run also times `quip-perf __pty-exec /usr/bin/true` from
+spawn to exit and reports it as `pty.exec_calibration`. A predicate that takes more
+than 10 s counts as a timeout (+inf). Setup that is not measured, such as
+loading a large picker before typing into it, may take 60 s. After each
+attach the harness detaches with Ctrl-D, or Esc in the picker. It then checks
+that `quip` exited successfully and left line editing and echo as it found
+them. Streaming cases send a turn whose scripted answer lasts as long as the
+keys need, and wait after detaching until the daemon completes it.
+
+`mail.wake_claim` (`scenarios::mail`) is the one case without a terminal.
+Over the socket it creates a root chat with the target's captured
+environment and spawns a coordinated child, which the fake backend's short
+answers finish. Each sample sends the child an update from the user and runs
+from the daemon's reply, which must report the `wake` decision, to the first
+`GetActiveRun` reply that shows the child's run, polled about every
+millisecond on a connection opened before the send; the case then waits
+until no run has been active for 500 ms. It is informational and reports
+agent-comms §1.4's 200 ms bound beside it, with the send's round trip as
+`send_ms`.
+
+Every case also reports `check.<case>`, the count of:
+
+- predicates that timed out;
+- terminals not restored;
+- clients that exited badly;
+- turns that did not complete;
+- backend problems;
+- mail that was not set to wake its recipient (`mail.wake_claim`);
+- output during an idle window. The client marks no frames until PF10, and
+  every draw writes the cursor's state, so the terminal's output
+  (`output_chunks` and `output_bytes` beside each `rss.*` result) is the
+  untraced cases' idle redraw measure. The traced pass below counts frames.
+
+After the cases, a full run's allocation pass (`scenarios::allocation`)
+runs every `__alloc-probe` scenario once on `medium`, `long` and `xl`
+(`export_html` on `long` only), each against a `__daemon` of its own on a
+fresh copy (`alloc::measure`). It reports each scenario's window peak as
+`alloc.attach_client_peak.<fixture>` (B4),
+`alloc.render_scaling.<append|resize|preview>.<fixture>` (B4a) or
+`alloc.<scenario>_peak.<fixture>`, with the window's total, retained bytes,
+frames and history nodes beside it; `alloc.attach_client_total.<fixture>`;
+and for `long` and `xl`, `alloc.attach_client_total_ratio.<fixture>` (B4t,
+at most 1.10). `long`'s and `xl`'s B4 and B4a peaks have a budget of
+`medium`'s plus 1 MiB. `check.alloc` counts probes that failed or were
+masked and a longer history whose client received more history than
+`medium`'s. The probes write `samples/alloc.jsonl`.
+
+Then a traced pass (`scenarios::traced`) runs a daemon and one
+terminal per fixture (smoke: `tail` and `small`; full: `medium`, `long` and
+`xl`) with `QUIP_PERF_TRACE` naming `trace/<fixture>/` in the run directory.
+Each attaches with `quip resume`, waits for 2 s of quiet, sits through an
+idle window, types keys, and on `tail` (full: `long`) types more while a
+turn streams. Full mode then runs one more traced daemon and terminal on
+`long-active`, which only start a turn. `trace_read` checks each trace and
+reads B2f (`frame.build[.<cause>]`), B4i (`ipc.attach_requests`,
+`ipc.attach_response_bytes`, `ipc.attach_independence`,
+`ipc.record_independence`), `check.trace.idle_frames` and `check.trace` from
+them. From the timing turn's daemon spans (smoke: `tail`'s streaming turn;
+full: `long-active`'s), `scenarios::timing` builds the report's
+`turn.<fixture>` timing row, the validation results `timing.residual_pct`
+and `timing.generate_agreement` (each `generate` span against the request
+the fake backend served during it), and `check.trace.timing`;
+[Tracing](performance/README.md#methodology) describes the records and
+figures.
+
+`check.*` results are deterministic, so they gate in smoke as well as in full
+mode, and so do B4i's. A `quip` binary that changes while the run measures it
+stops the run before the next scenario, fails `check.quip_binary` and
+disqualifies the run, and the command exits 1.
+
+A run's directory, `<out>/<report id>/`, holds:
+
+- `report.json` and `report.md`;
+- `samples/<case>.jsonl`, with every sample;
+- the screen of each failed sample, in `samples/<case>-<sample>.screen.txt`
+  (`--keep-screens` keeps every sample's screen);
+- a redacted tail of each daemon's log, under `logs/`;
+- the allocation pass's probes, in `samples/alloc.jsonl`;
+- the traced pass's trace files, under `trace/<fixture>/`, and its frames,
+  idle frames, attach figures and turn timing in `samples/trace.jsonl`.
+
+`--only <ID>,...` runs only the named cases, or every case under an ID
+prefix (`attach`, `keystroke.idle_burst`), the allocation pass only when it
+names `alloc`, and the traced pass only when it names `trace` (`--only
+trace` runs only that pass). `run --samples <N>` caps
+each case's samples and the traced pass's keys. Either option makes a full
+run unqualified.
+`quip-perf help smoke` and `quip-perf help run` list the options. The unit
+tests check the predicates against recorded escape sequences. The `quip-perf`
+tests check the commands and the `__pty-exec` self-test: a program started
+through it sees a 120x40 terminal and leads its own session. A smoke run
+against a fake `quip` that rewrites itself checks the refusal of a changed
+binary. The scenarios themselves need a built `quip`, so only
+`quip-perf smoke` runs them:
+
+```sh
+cargo test -p quip-bench --lib --test quip_perf --locked
+```
+
+### Performance traces
+
+`quip_runtime::perf_trace` is the opt-in trace the traced pass reads
+(performance design 4.11). `quip daemon run` and the terminal client trace
+only when they start with `QUIP_PERF_TRACE` naming an absolute directory that
+the user owns, that is not a symbolic link and that not everyone can write.
+Each creates `<role>-<pid>-<8 random hex>.jsonl` there (`daemon` or `tui`)
+with `O_EXCL` and mode 0600. With any other value the process runs untraced;
+the daemon prints why to standard error, and the terminal client, whose
+screen that would garble, says nothing. Other commands never trace. Records
+reach a writer thread through a bounded channel of 4,096; a full channel
+drops the record and counts it, so tracing never blocks the work it
+measures. The writer appends an `end` record with that count when the
+process finishes, and a trace without one, or with drops, is incomplete.
+[Tracing](performance/README.md#methodology) lists the records.
+
+The hooks are `Client::exchange` and the server's connection loop for
+requests, `JournalHandle::call` and the connection's own journal calls for
+journal jobs, `quip_store::record_bytes_read`, a per-thread count of the
+stored record bytes that `check_record` validated, for record bytes, and
+`app::run`'s event sources and draws and `Worker::attach` in the terminal
+client. A request that the supervisor answers carries the connection's
+`perf_trace::daemon::Caller` in its `Control`, so the supervisor's journal
+jobs for it count as the request's. `app::run` notes each event with
+`Frames::receive` before it handles it, so a frame's latency includes the
+handling; the event that first made a frame due names it. Without the
+variable a hook costs a `OnceLock` load and a branch; the record-bytes count
+is always kept. Tracing changes no output: a `quip-tui` test draws the same
+frames traced and untraced and compares the buffers. A `quip-runtime` test
+runs a traced daemon with an executor in a child process, binds a chat of 40
+messages, reads its branch and asks for its chat models, and checks that
+each request counts the record bytes its jobs read and that no job was left
+untagged while a request waited. The variable stays out
+of environment snapshots, so tools, servers and extensions that a traced
+client's chat starts do not trace.
+
+The daemon's executor reports spans through `quip_agent::perf`, a hidden,
+unstable module (design 4.11). When the daemon's trace opens,
+`perf_trace::start` installs the process's one `SpanSink`, which writes each
+span as a `span` record; without it every hook is a `OnceLock` load and a
+branch and allocates nothing. `Executor::execute_with` makes each execution
+a run with a root `run` span (`perf::run`), and the runtime gives each
+branch summary and requested compaction a run of its own (`branch_summary`
+or `compaction`). A task-local context numbers a run's spans in start order
+and names the innermost open span as each new span's parent; `perf::Handoff`
+carries it to the blocking thread a tool runs on. The hooks are narrow on
+purpose: a `perf::span` timer, or `perf::time` and `perf::timed` around one
+call, in `executor/{mod,journal,model,retry,tools}.rs`. `generate` polls the
+provider's request and stream through its timer, which sums the executor's
+own time into three children: `request_send` (the polls that serialize and
+write the request), `stream_cpu` (the polls of the open stream) and
+`preview` (updating and publishing the preview). A span is incomplete when
+its work did not succeed: `perf::timed` and `perf::run` mark an `Err`
+result, and a timer dropped before it finishes, by a cancelled request, an
+early return from a failure or a dropped future, marks its span too. The
+wrappers that await work (`perf::timed`, `perf::run`, `Handoff::scope`,
+`Timer::send` and `Timer::poll`) take a closure that starts it, so they hold
+the future it returns once, in place: a wrapper that took the future itself
+would hold it twice, and a test in `perf.rs` bounds what each adds to 10 KiB
+of work. A new executor stage that spends time the timing breakdown should
+see needs a span kind, a `Kind::name`, a category in `quip-bench`'s
+`scenarios/timing.rs`, and, if a tool round always records it, a place in
+`TURN_KINDS`.
+
+The units run with the crates' tests. `perf_execution::spans_follow_each_run`
+reruns the executor test binary for one ignored test, which installs a
+recording sink and runs a tool round with token counting, a retried 503, a
+capacity compaction, a cancelled and a dropped stream and a failed commit,
+and checks each run's kinds, order, nesting and incomplete spans.
+`span_allocations` counts
+allocations around every hook with no sink installed:
+
+```sh
+cargo test -p quip-runtime --features server --lib perf_trace --locked
+cargo test -p quip-store --test record_bytes --locked
+cargo test -p quip-tui --lib frame_trace --locked
+cargo test -p quip-agent --test executor perf_execution --locked
+cargo test -p quip-agent --lib perf --locked
+cargo test -p quip-bench --test span_allocations --locked
+cargo test -p quip-bench --lib trace --locked
+cargo test -p quip-bench --lib timing --locked
+```
+
+### Microbenchmarks
+
+`quip-bench`'s criterion target `micro` (`src/benches/micro.rs`) measures the
+`projection`, `stream`, `search`, `mail`, `ipc`, `store` and `tui` groups of
+[Performance](performance/README.md#microbenchmarks). It reaches private
+stages through hidden, unstable modules behind features that only the harness
+turns on: `quip-runtime`'s `bench` (`bench::journal`, the daemon's journal
+worker on its own thread), `quip-models`' `bench` (`decode_sse`,
+`assemble` and `request_body`, the provider's stream and request stages; a
+test checks them against `OpenAiProvider::stream` on a recorded stream) and
+`quip-tui`'s `bench` (the headless client, its transcript search, picker and
+`/tree`). `poll_load_daemon_cpu` starts `quip-perf __daemon`, which the target
+finds through `CARGO_BIN_EXE_quip-perf`.
+`cargo test` runs every case once on the `tail` fixture in a temporary cache,
+so the workspace tests cover the target; `cargo bench` measures on the cached
+full fixtures:
+
+```sh
+cargo test -p quip-bench --bench micro --locked
+cargo bench -p quip-bench --bench micro --locked --target-dir target/perf
+```
+
+### Fault injection
+
+`quip_types::fault` marks places in production code where a test may pause,
+kill, slow or fail a process, so a crash test can stop the daemon at an exact
+step instead of racing it. The points exist in every build, but without the
+`quip-types` feature `fault-injection` they are inline no-ops that never read
+the environment. No product crate enables the feature. A crate whose tests
+inject faults enables it as a development dependency:
+
+```toml
+[dev-dependencies]
+quip-types = { workspace = true, features = ["fault-injection"] }
+```
+
+Cargo then turns it on for every artifact of a build that includes such a
+crate's tests, and for no ordinary build: `cargo build`, `cargo build -p
+quip-cli`, `cargo build --release`, `cargo install` and the package rehearsal
+never see development dependencies. Any workspace build of test targets turns
+it on, such as `cargo test --workspace` or `cargo build --workspace
+--all-targets`, with or without `--all-features`, and so does `cargo build
+--workspace --all-features`. Each of these also writes `target/debug/quip`
+with the feature, replacing what `cargo build -p quip-cli` left there.
+`quip --version` prints `quip <version> (<commit>) (fault-injection)` when the
+feature is on. Before you install that binary, stage it with `quip update --from-binary`
+or run it as a development daemon, check that its version has no such suffix,
+or rebuild it with `cargo build -p quip-cli --locked`. CI runs `cargo test -p
+quip-types` without the feature and checks that the normal dependency trees of
+`quip-cli` and the workspace build `quip-types` without it.
+
+`quip_types::fault::KNOWN_POINTS` lists the points; each accepts only the
+actions its call site can perform. No production code calls them yet: the
+journal, settings, blob, environment, setup, executor and workspace sites land
+with the failure-matrix rows that use them.
+
+A `quip` process reads its plan once, from `QUIP_FAULTS`, after the hidden
+`__exec-gate`, `__shell-guard` and clipboard helpers have returned, so those
+never act on one. Entries are separated by `;`:
+
+```text
+role:point[/qualifier]=action[@hit][~scope]
+```
+
+- `role` is `daemon` for `quip daemon run` and the service's managed daemon,
+  and `cli` for every other command. A process applies only its own role's
+  entries, but checks all of them: an unknown point or an action the point
+  cannot perform makes it exit with `quip: QUIP_FAULTS: ...`.
+- `qualifier` narrows a point: the journal commit points take the command
+  kind, the settings write points the file name, and `setup.activate` and
+  `setup.restore` one of their fixed steps. The other points take none, and a
+  qualifier that a point's call sites never pass is refused like an unknown
+  point. Without one, the entry matches every qualifier.
+- `action` is `pause` (create `<QUIP_FAULT_MARKERS>/<point>.<pid>.reached`
+  and park the thread until the test kills the process), `exit[:code]` (exit
+  at once, without running destructors, with a code from 1 to 255 that
+  defaults to 86), one of
+  `error:ENOSPC`, `error:EIO`, `error:EDQUOT` and `error:EACCES`,
+  `delay:<ms>`, `hang` (create the marker and never finish an asynchronous
+  step) or `param:<n>`.
+- `@hit` fires on that matching call only, counting from 1; otherwise every
+  matching call fires.
+- `~scope` limits the entry to call sites whose path lies under that absolute
+  path, as written or with symbolic links and `..` resolved. A site path that
+  climbs with `..` counts only by where it resolves.
+
+Build plans with `FaultPlan` rather than by hand: `to_env()` gives the
+variables for a child process, and `quip_test_support::fault::wait_reached`
+returns the PID of the process that paused, ready for `process::sigkill`.
+It returns each process once per point, so a restarted daemon can reuse the
+markers directory: the next wait finds the new process, not the killed one's
+marker. Give a fresh directory to a process that follows one killed without
+such a wait.
+Environment snapshots never capture `QUIP_FAULTS` or `QUIP_FAULT_MARKERS`, so
+a plan never reaches the tools, MCP servers and extensions a chat launches, or
+a `quip` command one of them runs.
+
+In-process tests call `FaultPlan::install`, which keeps the plan until the
+returned guard is dropped. Each entry must be scoped to the test's own
+temporary directory, so tests running in parallel cannot trigger each other's
+faults. `install_exclusive` also accepts unscoped entries while it holds a
+process-wide lock; use it only in a test target whose fault tests all take
+that lock. Without the feature, `install` and `to_env` panic instead of letting
+a test pass without its fault.

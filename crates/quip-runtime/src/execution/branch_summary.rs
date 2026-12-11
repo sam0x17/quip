@@ -39,6 +39,14 @@ pub(crate) enum SummaryRequest {
 }
 
 impl SummaryRequest {
+    /// The root span of the summary's work in the performance trace.
+    fn span_kind(&self) -> quip_agent::perf::Kind {
+        match self {
+            Self::Branch(_) => quip_agent::perf::Kind::BranchSummary,
+            Self::Compaction(_) => quip_agent::perf::Kind::Compaction,
+        }
+    }
+
     fn id(&self) -> CommandId {
         match self {
             Self::Branch(request) => request.id,
@@ -358,7 +366,8 @@ impl Supervisor {
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
-        let task = self.branch_summaries.tasks.spawn(async move {
+        let kind = request.span_kind();
+        let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
             // Summaries respect the generation's and the chat's own context
             // ceilings, like its turns.
             let base = policy;
@@ -470,7 +479,7 @@ impl Supervisor {
                 result = &mut summary => result,
             };
             result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))
-        });
+        }));
         if let Some(chat) = &ephemeral {
             chat.set_active(true);
         }

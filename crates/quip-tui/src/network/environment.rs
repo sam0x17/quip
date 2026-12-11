@@ -140,7 +140,7 @@ impl Worker {
         let session = self.session(id).await?;
         let (state, environment) = (self.paths.state.clone(), session.environment);
         let snapshot = tokio::task::spawn_blocking(move || {
-            compare(&state, environment, std::env::vars_os().collect())
+            compare(&state, environment, EnvironmentStore::current_variables())
         })
         .await
         .map_err(|_| TuiError::Message("the environment comparison stopped".into()))?;

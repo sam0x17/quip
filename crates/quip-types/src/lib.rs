@@ -28,6 +28,7 @@ mod trust;
 
 pub mod skill_block;
 
+pub mod fault;
 pub mod image;
 pub mod rpc;
 

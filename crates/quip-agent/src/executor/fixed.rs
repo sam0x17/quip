@@ -91,9 +91,16 @@ impl FixedPrompt {
     }
 
     /// Count this prompt with `provider` and keep the count in `cache`, or
-    /// remember that counting it failed.
+    /// remember that counting it failed. The count is a
+    /// [`CountTokens`](perf::Kind::CountTokens) span.
     async fn count(&self, cache: &SystemTokenCache, provider: &ModelProvider) -> Option<u64> {
-        match provider.count_tokens(&self.request).await {
+        let counted = perf::timed_with(
+            perf::Kind::CountTokens,
+            || provider.count_tokens(&self.request),
+            |count| count.input_tokens,
+        )
+        .await;
+        match counted {
             Ok(count) => {
                 cache.insert(self.key.clone(), self.configured, count.input_tokens);
                 Some(count.input_tokens)
