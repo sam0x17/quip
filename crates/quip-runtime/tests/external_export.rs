@@ -311,6 +311,7 @@ async fn chat(fixture: &Fixture, client: &mut Client) -> Chat {
             cwd: fixture.work.to_str().unwrap().into(),
             name: format!("Export check {SENTINEL}"),
             environment: Some(environment),
+            tools: None,
         },
     )
     .await
@@ -712,6 +713,7 @@ async fn unnamed_chat(
             cwd: fixture.work.to_str().unwrap().into(),
             name: String::new(),
             environment: Some(environment),
+            tools: None,
         },
     )
     .await
@@ -894,6 +896,7 @@ async fn small_targets_ephemeral_chats_and_empty_chats_are_refused() {
             cwd: fixture.work.to_str().unwrap().into(),
             name: "Empty".into(),
             environment: None,
+            tools: None,
         },
     )
     .await

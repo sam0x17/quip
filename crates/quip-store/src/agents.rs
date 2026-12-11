@@ -725,6 +725,7 @@ fn spawn(
             cwd,
             name: spec.name.clone(),
             environment: parent.environment,
+            tools: None,
         },
         now,
     )?;

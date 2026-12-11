@@ -483,6 +483,7 @@ fn the_migration_waits_for_the_first_import() {
                 cwd: "/synthetic/project".into(),
                 name: "native".into(),
                 environment: Some(EnvironmentId::new()),
+                tools: None,
             }),
             1_000,
         )

@@ -9,6 +9,7 @@ mod archive;
 mod blobs;
 mod branch_summary;
 mod chat_models;
+mod chat_tools;
 mod commands;
 mod compact;
 mod environment_binding;
@@ -758,6 +759,8 @@ fn execute_command(
                 request.command,
                 Command::NavigateTree { .. }
                     | Command::TakeQueuedInputs { .. }
+                    // Unchanged tool flags are returned as they are.
+                    | Command::SetChatTools { .. }
                     // Success without a retry record changes nothing.
                     | Command::RecordModelRetry {
                         update: ModelRetryUpdate::Succeeded,

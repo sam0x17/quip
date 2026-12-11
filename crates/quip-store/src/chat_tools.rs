@@ -1,0 +1,283 @@
+//! Each chat's saved tool flags: Pi's `--tools`, `--exclude-tools`,
+//! `--no-tools`, `--no-builtin-tools` and `--no-mcp` intent, which caps the
+//! tools the chat and its descendants may use.
+//!
+//! The table comes with a schema step that the first non-default flags take,
+//! so a journal whose chats never saved any stays readable by older builds.
+//! Below that step every chat reads default flags at revision 0.
+
+use super::*;
+
+/// The deepest chat ancestry, root included: an agent tree's 16 levels
+/// below its root. A chain read is one query bounded by it.
+pub(super) const MAX_CHAT_LEVELS: usize = AgentSettings::MAX_DEPTH as usize + 1;
+
+impl Store {
+    /// A chat's saved tool flags and their revision. A chat that never saved
+    /// any reads default flags at revision 0.
+    pub fn chat_tool_flags(&self, id: SessionId) -> Result<ToolFlagRecord> {
+        session(&self.connection, id)?;
+        load(&self.connection, id)
+    }
+
+    /// The saved tool flags of a chat and of each of its ancestors, the chat
+    /// first and its root last, as [`ToolFilter::resolve`] takes them. A
+    /// level whose flags are default is `None`. Every level is listed, also
+    /// on a journal below the tool flag step, because whether a chat is a
+    /// child and which level is its root depend on its ancestry.
+    pub fn tool_flag_chain(&self, id: SessionId) -> Result<Vec<Option<ToolFlags>>> {
+        let mut chain = Vec::new();
+        for level in ancestry(&self.connection, id)? {
+            let flags = match level.record {
+                Some(record) => Some(decode(&record)?.flags),
+                None => None,
+            };
+            chain.push(flags.filter(|flags| !flags.is_default()));
+        }
+        Ok(chain)
+    }
+}
+
+/// Replace a chat's flags under its record's revision. An unchanged record
+/// is returned without a write or an event. The first non-default flags take
+/// the schema step, after every check has passed.
+pub(super) fn set(
+    c: &Connection,
+    steps: Option<schema::Steps<'_>>,
+    id: SessionId,
+    expected: Revision,
+    flags: &ToolFlags,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    if session(c, id)?.archived {
+        return Err(StoreError::Invalid("chat is archived".into()));
+    }
+    flags.validate().map_err(StoreError::Invalid)?;
+    let current = load(c, id)?;
+    if current.revision != expected {
+        return Err(StoreError::Conflict("chat tool settings changed".into()));
+    }
+    if current.flags == *flags {
+        return Ok(CommandResult::ChatTools(current));
+    }
+    // Clearing saved flags needs no step: saving them took it.
+    if !flags.is_default() {
+        commands::request_steps(steps)?.chat_tools()?;
+    }
+    // Default flags keep the row, so the revision never goes back and a
+    // writer holding an older revision cannot succeed by coincidence.
+    let record = ToolFlagRecord {
+        revision: increment(current.revision)?,
+        flags: flags.clone(),
+    };
+    write(c, id, &record)?;
+    emit(
+        c,
+        id,
+        Event::ChatToolsChanged {
+            record: record.clone(),
+        },
+        now,
+    )?;
+    Ok(CommandResult::ChatTools(record))
+}
+
+/// Save a new chat's flags at revision 0 in the command that creates it.
+/// Default flags save nothing and take no step.
+pub(super) fn write_initial(
+    c: &Connection,
+    steps: Option<schema::Steps<'_>>,
+    id: SessionId,
+    flags: &ToolFlags,
+) -> Result<()> {
+    if flags.is_default() {
+        return Ok(());
+    }
+    commands::request_steps(steps)?.chat_tools()?;
+    write(
+        c,
+        id,
+        &ToolFlagRecord {
+            revision: 0,
+            flags: flags.clone(),
+        },
+    )
+}
+
+/// Give a fork or clone the source chat's own flags at revision 0. An
+/// ancestor's flags are not copied: the copy is a root chat.
+pub(super) fn copy(c: &Connection, source: SessionId, target: SessionId) -> Result<()> {
+    let record = load(c, source)?;
+    if record.flags.is_default() {
+        return Ok(());
+    }
+    // Non-default flags were saved after the step, so the table exists.
+    write(
+        c,
+        target,
+        &ToolFlagRecord {
+            revision: 0,
+            flags: record.flags,
+        },
+    )
+}
+
+struct Level {
+    parent: Option<String>,
+    record: Option<String>,
+}
+
+/// The chat and its ancestors, the chat first, each with its saved record.
+/// One recursive query reads at most one level beyond the limit, which is
+/// then refused as a corrupt ancestry.
+fn ancestry(c: &Connection, id: SessionId) -> Result<Vec<Level>> {
+    let records = if schema::version(c)? >= schema::CHAT_TOOLS_SCHEMA_VERSION {
+        "SELECT chain.parent_id, flags.record FROM chain
+         LEFT JOIN chat_tool_flags flags ON flags.session_id = chain.id
+         ORDER BY chain.depth"
+    } else {
+        "SELECT chain.parent_id, NULL FROM chain ORDER BY chain.depth"
+    };
+    let sql = format!(
+        "WITH RECURSIVE chain(id, parent_id, depth) AS (
+             SELECT id, parent_id, 0 FROM sessions WHERE id = ?1
+             UNION ALL
+             SELECT sessions.id, sessions.parent_id, chain.depth + 1
+             FROM chain JOIN sessions ON sessions.id = chain.parent_id
+             WHERE chain.depth < ?2
+         )
+         {records}"
+    );
+    let levels = c
+        .prepare(&sql)?
+        .query_map(params![id.to_string(), MAX_CHAT_LEVELS as i64], |row| {
+            Ok(Level {
+                parent: row.get(0)?,
+                record: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let Some(last) = levels.last() else {
+        return Err(StoreError::NotFound {
+            kind: "session",
+            id: id.to_string(),
+        });
+    };
+    if levels.len() > MAX_CHAT_LEVELS {
+        return Err(StoreError::Corrupt(format!(
+            "chat {id} has more than {MAX_CHAT_LEVELS} levels of ancestry"
+        )));
+    }
+    if let Some(parent) = &last.parent {
+        return Err(StoreError::NotFound {
+            kind: "session",
+            id: parent.clone(),
+        });
+    }
+    Ok(levels)
+}
+
+fn load(c: &Connection, id: SessionId) -> Result<ToolFlagRecord> {
+    if schema::version(c)? < schema::CHAT_TOOLS_SCHEMA_VERSION {
+        return Ok(ToolFlagRecord::default());
+    }
+    let stored = c
+        .query_row(
+            "SELECT record FROM chat_tool_flags WHERE session_id = ?1",
+            [id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(stored
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn decode(record: &str) -> Result<ToolFlagRecord> {
+    check_record(record)?;
+    Ok(serde_json::from_str(record)?)
+}
+
+fn write(c: &Connection, id: SessionId, record: &ToolFlagRecord) -> Result<()> {
+    c.execute(
+        "INSERT INTO chat_tool_flags(session_id, record) VALUES (?1, ?2)
+         ON CONFLICT(session_id) DO UPDATE SET record = excluded.record",
+        params![id.to_string(), json(record)?],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create(store: &mut Store, parent_id: Option<SessionId>) -> SessionId {
+        let id = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id,
+                    branch_id: BranchId::new(),
+                    parent_id,
+                    cwd: "/project".into(),
+                    name: String::new(),
+                    environment: None,
+                    tools: None,
+                }),
+                1,
+            )
+            .unwrap();
+        id
+    }
+
+    fn reparent(store: &Store, id: SessionId, parent: &str) {
+        store
+            .connection
+            .execute(
+                "UPDATE sessions SET parent_id = ?2 WHERE id = ?1",
+                params![id.to_string(), parent],
+            )
+            .unwrap();
+    }
+
+    /// One query reads at most one level past the limit, and an ancestry
+    /// past it or with a missing parent is refused rather than cut short.
+    #[test]
+    fn an_ancestry_past_the_limit_or_with_a_missing_parent_is_refused() {
+        let mut store = Store::in_memory().unwrap();
+        let mut leaf = create(&mut store, None);
+        for _ in 1..MAX_CHAT_LEVELS {
+            leaf = create(&mut store, Some(leaf));
+        }
+        assert_eq!(MAX_CHAT_LEVELS, 17);
+        assert_eq!(
+            store.tool_flag_chain(leaf).unwrap(),
+            vec![None; MAX_CHAT_LEVELS]
+        );
+
+        let deeper = create(&mut store, None);
+        reparent(&store, deeper, &leaf.to_string());
+        assert!(matches!(
+            store.tool_flag_chain(deeper),
+            Err(StoreError::Corrupt(message)) if message.contains("more than 17 levels")
+        ));
+
+        let orphan = create(&mut store, None);
+        let missing = SessionId::new();
+        store
+            .connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        reparent(&store, orphan, &missing.to_string());
+        store
+            .connection
+            .pragma_update(None, "foreign_keys", true)
+            .unwrap();
+        assert!(matches!(
+            store.tool_flag_chain(orphan),
+            Err(StoreError::NotFound { kind: "session", id }) if id == missing.to_string()
+        ));
+    }
+}

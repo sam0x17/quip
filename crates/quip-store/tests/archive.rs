@@ -27,6 +27,7 @@ fn create(store: &mut Store, parent: Option<SessionId>, name: &str) -> Session {
             cwd: "/synthetic/project".into(),
             name: name.into(),
             environment: Some(EnvironmentId::new()),
+            tools: None,
         },
     ) {
         CommandResult::Session(session) => session,
@@ -337,6 +338,7 @@ fn archived_chats_reject_mutation_and_execution() {
                 cwd: "/synthetic/project".into(),
                 name: "child".into(),
                 environment: None,
+                tools: None,
             },
         ),
         Err(StoreError::Conflict(_))

@@ -96,6 +96,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
             cwd: directory.path().to_str().unwrap().into(),
             name: "queued".into(),
             environment: None,
+            tools: None,
         }))),
     };
     framing::write_frame(&mut client, &request).await.unwrap();

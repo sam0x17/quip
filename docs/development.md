@@ -772,6 +772,25 @@ allows, and reopening a cancelled goal does the same. `/goal resume` also
 retries a goal that waits for a permission as it is, once.
 Goals that stopped on `NoProgress` before this Quip still need `/goal resume`.
 
+#### Saved tool selections
+
+The journal keeps each chat's tool selection: Pi's `--tools`,
+`--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp` intent,
+with its own revision. A chat can be created with one, a fork or clone keeps
+the source chat's own selection but not its ancestors', and the daemon reads a
+chat's selection together with those of its ancestors, which will cap what
+the chat may use. No command-line flag sets a selection yet, and tool calls do
+not consult them yet.
+
+The first saved selection advances the journal to schema 18, the tool
+selection step, taking any earlier step it lacks on the way, and saves a
+verified backup of the previous schema; a refused, unchanged or empty
+selection takes no step. A build from before tool selections refuses the
+journal by its schema version, so roll back past them only by restoring that
+backup. Saved selections use local protocol 8, so a client or daemon from
+before them gets a version mismatch: an older daemon would otherwise create a
+chat without the selection it was asked to keep.
+
 ### Lightpanda browser tools
 
 Set `lightpanda_executable` at the top level of `~/.quip/settings.toml` to the
@@ -1560,11 +1579,12 @@ Current limits:
   local protocol 2, those from before the chat model catalog and Claude Code
   and Codex transfers use protocol 3, those from before status mail and
   background jobs use protocol 4, those from before turns held for
-  unreadable settings use protocol 5, and those from before environment
-  bindings use protocol 6; this build uses protocol 7. A protocol 3, 4, 5 or
-  6 daemon answers every request from this client, new actions included, with
-  a version mismatch, which the client reports with a hint to run
-  `quip restart`. Only daemons from before protocol 3 close the connection
+  unreadable settings use protocol 5, those from before environment bindings
+  use protocol 6, and those from before saved tool selections use protocol
+  7; this build uses protocol 8. A protocol 3, 4, 5, 6 or 7 daemon answers
+  every request from this client, new actions included, with a version
+  mismatch, which the client reports with a hint to run `quip restart`.
+  Only daemons from before protocol 3 close the connection
   on a request they cannot read; the client reports that with the same hint. A
   terminal still open from an older build gets a mismatch from an updated
   daemon; open it again. Run `quip restart` after updating.
@@ -1727,9 +1747,9 @@ restarted daemon needs a new upload. Without a TTY an import needs `--yes`
 The first foreign import migrates the journal to version 12 (after a backup,
 as other migrations do), through any earlier versions it has not reached;
 journals that never import one keep their current schema, at most 11, unless
-their first agent or background job took them to schema 16, or their first
-environment refresh or directory override to schema 17, both of which include
-this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
+their first agent or background job took them to schema 16, their first
+environment refresh or directory override to schema 17, or their first saved
+tool selection to schema 18, each of which includes this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
 statement. The transaction holds the journal, so an import is capped at

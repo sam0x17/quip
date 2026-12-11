@@ -27,6 +27,10 @@ pub enum Command {
         cwd: String,
         name: String,
         environment: Option<EnvironmentId>,
+        /// The chat's tool flags, saved with it at revision 0. Absent or
+        /// default flags save nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<ToolFlags>,
     },
     RenameSession {
         session_id: SessionId,
@@ -45,6 +49,14 @@ pub enum Command {
     UnarchiveSession {
         session_id: SessionId,
         expected_revision: Revision,
+    },
+    /// Replace a chat's saved tool flags, which cap the tools it and its
+    /// descendants may use. `expected_revision` is the revision of the
+    /// chat's tool flag record, not its metadata revision.
+    SetChatTools {
+        session_id: SessionId,
+        expected_revision: Revision,
+        flags: ToolFlags,
     },
     AppendNode {
         session_id: SessionId,
@@ -300,4 +312,6 @@ pub enum CommandResult {
         descendants: Vec<SessionId>,
         live_run: bool,
     },
+    /// The chat's tool flag record after `SetChatTools`.
+    ChatTools(ToolFlagRecord),
 }

@@ -13,6 +13,7 @@ fn create(store: &mut Store, number: u128, updated_at: TimestampMs, cwd: &str) -
                 cwd: cwd.into(),
                 name: format!("session {number}"),
                 environment: None,
+                tools: None,
             }),
             updated_at,
         )

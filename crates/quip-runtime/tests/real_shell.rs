@@ -243,6 +243,7 @@ async fn start() -> (Daemon, TcpListener, Client, Session) {
             cwd: cwd.to_str().unwrap().into(),
             name: "real shell fixture".into(),
             environment: Some(environment),
+            tools: None,
         }))),
     )
     .await

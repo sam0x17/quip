@@ -249,6 +249,7 @@ pub(super) async fn chat_in(
                 cwd: directory.to_str().unwrap().into(),
                 name: String::new(),
                 environment: template.environment,
+                tools: None,
             }))),
         )
         .await,
@@ -649,6 +650,7 @@ async fn a_refresh_lets_a_descendants_goal_blocked_on_the_shared_snapshot_run_ag
                 cwd: fixture.cwd.to_str().unwrap().into(),
                 name: String::new(),
                 environment: parent.environment,
+                tools: None,
             }))),
         )
         .await,

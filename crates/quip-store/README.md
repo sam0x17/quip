@@ -176,6 +176,26 @@ takes the source's effective directory, override included, and its snapshot.
 Naming a snapshot lets an imported chat that was never bound be copied. A fork
 writes no binding and takes no schema step.
 
+`SetChatTools` saves a chat's tool flags (`ToolFlags`: Pi's `--tools`,
+`--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`) under
+the revision of its tool flag record, which starts at 0 and is separate from
+the metadata revision. It refuses deleted chats, invalid flags and a stale
+revision. Unchanged flags are returned without a write or an event. Changed
+flags advance the revision and record `ChatToolsChanged`, also when they are
+cleared, so the revision never goes back. `CreateSession` can carry flags,
+saved at revision 0 in the same transaction; without them its request keeps
+its earlier shape and hash. A fork or clone copies the source's own flags at
+revision 0 but not its ancestors', since the copy is a root chat.
+`tool_flag_chain` reads the flags of a chat and of each of its ancestors, the
+chat first, in one recursive query of at most 17 levels; a level without
+saved flags is `None`, and every level is listed even on a journal that never
+saved any.
+
+The first non-default flags take the tool flag schema step, 18, after a
+backup, with any earlier step the journal lacks, so older builds refuse the
+journal instead of ignoring the flags. Refused, unchanged and default flags
+take no step.
+
 `environment_references` counts the live and deleted chats that name each
 snapshot, and the root chats among the live ones. Runs, tools and goals hold no
 snapshot ID, so a snapshot that no chat names is referenced by nothing the

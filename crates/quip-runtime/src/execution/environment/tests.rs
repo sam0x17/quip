@@ -21,6 +21,7 @@ async fn blocked_goal(fixture: &mut Fixture, name: &str) -> (std::path::PathBuf,
             cwd: directory.to_str().unwrap().into(),
             name: "binding recheck".into(),
             environment: Some(environment),
+            tools: None,
         })
         .await
     else {

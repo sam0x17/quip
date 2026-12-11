@@ -176,6 +176,7 @@ impl Fixture {
                 cwd: self.cwd.to_string_lossy().into_owned(),
                 name: String::new(),
                 environment: None,
+                tools: None,
             })),
             environment: InlineEnvironment(String::new()),
         }
@@ -214,6 +215,7 @@ impl Fixture {
                 cwd: self.cwd.to_str().unwrap().into(),
                 name: "daemon turn fixture".into(),
                 environment: Some(environment),
+                tools: None,
             }))),
         )
         .await;

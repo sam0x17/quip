@@ -143,6 +143,7 @@ fn chat_batch_recovers_an_acknowledgement_without_rereading_the_committed_source
                 cwd: fixture.root.path().to_string_lossy().into_owned(),
                 name: "existing Quip chat".into(),
                 environment: None,
+                tools: None,
             }),
             1,
         )

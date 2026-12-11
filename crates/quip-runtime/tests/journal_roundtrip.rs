@@ -55,6 +55,7 @@ impl Fixture {
             cwd: self.directory.path().to_str().unwrap().into(),
             name: "initial chat".into(),
             environment,
+            tools: None,
         })
     }
 
@@ -543,16 +544,18 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 }
 
 /// Protocol 4 added the chat model catalog, protocol 5 agent comms,
-/// protocol 6 the turn phase of a turn held for its settings and protocol 7
-/// environment bindings. A protocol 3 to 6 client is refused with a
-/// mismatch, even for a request every version knows, and a current client
-/// reads the catalog, which is empty without an inference backend.
+/// protocol 6 the turn phase of a turn held for its settings, protocol 7
+/// environment bindings and protocol 8 per-chat tool flags. A client of any
+/// protocol from 3 up to the current one is refused with a mismatch, even
+/// for a request every version knows, and a current client reads the
+/// catalog, which is empty without an inference backend. The range follows
+/// `PROTOCOL_VERSION`, so a renumbering at merge changes only the constant.
 #[tokio::test]
-async fn protocol_7_serves_the_catalog_and_refuses_protocol_3_to_6_clients() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
+    const { assert!(PROTOCOL_VERSION >= 8) };
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
-    for version in [3, 4, 5, 6] {
+    for version in 3..PROTOCOL_VERSION {
         for action in [ClientAction::Status, ClientAction::ListChatModels] {
             let request_id = CommandId::new();
             let response = bounded(client.exchange(ClientRequest {
@@ -569,7 +572,7 @@ async fn protocol_7_serves_the_catalog_and_refuses_protocol_3_to_6_clients() {
             assert_eq!(
                 error.message,
                 format!(
-                    "protocol {version} is unsupported; daemon uses 7; upgrade client/daemon together"
+                    "protocol {version} is unsupported; daemon uses {PROTOCOL_VERSION}; upgrade client/daemon together"
                 )
             );
         }
@@ -919,5 +922,132 @@ async fn deleted_chats_leave_listings_refuse_binding_and_can_be_restored() {
         ask(&mut client, ClientAction::BindSession { session_id: chat.id }).await,
         ServerResult::BoundSession { session, ephemeral: false } if session.id == chat.id
     ));
+    daemon.stop().await;
+}
+
+fn tool_flags(tools: &[&str]) -> ToolFlags {
+    ToolFlags {
+        tools: Some(tools.iter().map(|tool| (*tool).to_owned()).collect()),
+        ..ToolFlags::default()
+    }
+}
+
+fn set_tools(
+    session_id: SessionId,
+    expected_revision: Revision,
+    flags: ToolFlags,
+) -> CommandRequest {
+    CommandRequest::new(Command::SetChatTools {
+        session_id,
+        expected_revision,
+        flags,
+    })
+}
+
+fn tools_record(outcome: &CommandOutcome) -> ToolFlagRecord {
+    match &outcome.result {
+        CommandResult::ChatTools(record) => record.clone(),
+        other => panic!("expected a tool flag record, got {other:?}"),
+    }
+}
+
+/// A journal-only daemon saves a chat's tool flags, with the creating
+/// command or later under the record's revision, replays a repeated command
+/// and refuses a stale one. A temporary chat's flags change only on the
+/// connection bound to it.
+#[tokio::test]
+async fn a_chats_tool_flags_are_saved_through_the_journal() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let mut create = fixture.create(None);
+    if let Command::CreateSession { tools, .. } = &mut create.command {
+        *tools = Some(tool_flags(&["read"]));
+    }
+    let chat = session(&execute(&mut client, &create).await);
+    let after = last_event(&mut client).await;
+    let change = set_tools(chat.id, 0, tool_flags(&["read", "grep"]));
+    let receipt = execute(&mut client, &change).await;
+    let saved = tools_record(&receipt);
+    assert_eq!(
+        saved,
+        ToolFlagRecord {
+            revision: 1,
+            flags: tool_flags(&["read", "grep"]),
+        }
+    );
+    assert_eq!(execute(&mut client, &change).await, receipt);
+    let changes = events(&mut client, after).await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].session_id, chat.id);
+    assert_eq!(
+        changes[0].event,
+        Event::ChatToolsChanged {
+            record: saved.clone(),
+        }
+    );
+    conflict(&mut client, set_tools(chat.id, 0, ToolFlags::default())).await;
+
+    let request = CommandRequest::new(Command::CreateSession {
+        id: SessionId::new(),
+        branch_id: BranchId::new(),
+        parent_id: None,
+        cwd: fixture.directory.path().to_str().unwrap().into(),
+        name: String::new(),
+        environment: None,
+        tools: Some(ToolFlags {
+            no_tools: Some(NoTools::All),
+            ..ToolFlags::default()
+        }),
+    });
+    let temporary = match ask(
+        &mut client,
+        ClientAction::OpenEphemeral {
+            request: Box::new(request),
+            environment: InlineEnvironment(String::new()),
+        },
+    )
+    .await
+    {
+        ServerResult::Command(outcome) => session(&outcome),
+        other => panic!("expected a temporary chat, got {other:?}"),
+    };
+    let mut other = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let error = bounded(other.request(ClientAction::Execute(Box::new(set_tools(
+        temporary.id,
+        0,
+        ToolFlags::default(),
+    )))))
+    .await
+    .unwrap_err();
+    let RuntimeError::Remote(error) = error else {
+        panic!("expected a protocol error, got {error:?}");
+    };
+    assert_eq!(
+        error.message,
+        "bind the ephemeral session before sending commands"
+    );
+    // On its own connection the temporary chat's journal saved the flags
+    // it was created with, at revision 0.
+    let cleared = tools_record(
+        &execute(
+            &mut client,
+            &set_tools(temporary.id, 0, ToolFlags::default()),
+        )
+        .await,
+    );
+    assert_eq!(cleared.revision, 1);
+    // The durable chat is not on this connection's journal.
+    let error = bounded(client.request(ClientAction::Execute(Box::new(set_tools(
+        chat.id,
+        1,
+        ToolFlags::default(),
+    )))))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, RuntimeError::Remote(error) if error.code == ErrorCode::NotFound),
+        "{error:?}"
+    );
+    drop((client, other));
     daemon.stop().await;
 }

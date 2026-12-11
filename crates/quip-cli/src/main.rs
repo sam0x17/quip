@@ -1176,6 +1176,7 @@ async fn session_action(
                     .to_owned(),
                 name,
                 environment: Some(environment),
+                tools: None,
             })))
         }
         SessionAction::List {

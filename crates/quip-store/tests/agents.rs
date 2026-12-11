@@ -55,6 +55,7 @@ impl Fixture {
                     cwd: "/tmp".into(),
                     name: "Parent chat".into(),
                     environment: Some(environment),
+                    tools: None,
                 }),
                 1,
             )
@@ -3509,6 +3510,7 @@ fn final_boundary_check_is_atomic() {
                     cwd: "/tmp".into(),
                     name: "Racing parent".into(),
                     environment: Some(fixture.environment),
+                    tools: None,
                 }),
                 3,
             )

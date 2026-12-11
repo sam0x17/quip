@@ -303,6 +303,7 @@ fn create_session() -> (SessionId, CommandRequest) {
         cwd: "/tmp".into(),
         name: "WAL receipt".into(),
         environment: None,
+        tools: None,
     });
     (id, request)
 }

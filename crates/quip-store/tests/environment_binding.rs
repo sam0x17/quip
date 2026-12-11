@@ -46,6 +46,7 @@ impl Fixture {
                     cwd: PROJECT.into(),
                     name: "Root chat".into(),
                     environment: Some(environment),
+                    tools: None,
                 }),
                 1,
             )
@@ -644,6 +645,7 @@ fn refresh_rebinds_the_descendants_that_share_the_previous_snapshot() {
                 cwd: PROJECT.into(),
                 name: "Unrelated".into(),
                 environment: Some(fixture.environment),
+                tools: None,
             }),
             4,
         )
@@ -1145,6 +1147,7 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
                 cwd: PROJECT.into(),
                 name: "Deleted".into(),
                 environment: Some(deleted_snapshot),
+                tools: None,
             }),
             3,
         )
@@ -1259,6 +1262,7 @@ fn the_chats_to_refresh_for_a_snapshot_leave_out_agents_below_a_chat_that_names_
                 cwd: PROJECT.into(),
                 name: "Same snapshot".into(),
                 environment: Some(snapshot),
+                tools: None,
             }),
             3,
         )
@@ -1472,6 +1476,7 @@ fn chat_in(store: &mut Store, cwd: &str, now: TimestampMs) -> Session {
                 cwd: cwd.into(),
                 name: "Chat".into(),
                 environment: Some(EnvironmentId::new()),
+                tools: None,
             }),
             now,
         )

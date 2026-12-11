@@ -17,7 +17,7 @@ pub(super) fn apply_request(
 
 /// The steps of a command that writes records older builds cannot read. An
 /// internal caller has no journal path, so it cannot apply such a command.
-fn request_steps(steps: Option<schema::Steps<'_>>) -> Result<schema::Steps<'_>> {
+pub(super) fn request_steps(steps: Option<schema::Steps<'_>>) -> Result<schema::Steps<'_>> {
     steps.ok_or_else(|| {
         StoreError::Invalid("this command takes a schema step and must be a journal request".into())
     })
@@ -103,19 +103,29 @@ fn apply_with_waiting(
             cwd,
             name,
             environment,
-        } => create_session(
-            c,
-            SessionCreation {
-                id: *id,
-                branch_id: *branch_id,
-                parent_id: *parent_id,
-                cwd,
-                name,
-                environment: *environment,
-                copied_from: None,
-            },
-            now,
-        ),
+            tools,
+        } => {
+            if let Some(tools) = tools {
+                tools.validate().map_err(StoreError::Invalid)?;
+            }
+            let result = create_session(
+                c,
+                SessionCreation {
+                    id: *id,
+                    branch_id: *branch_id,
+                    parent_id: *parent_id,
+                    cwd,
+                    name,
+                    environment: *environment,
+                    copied_from: None,
+                },
+                now,
+            )?;
+            if let Some(tools) = tools {
+                chat_tools::write_initial(c, steps, *id, tools)?;
+            }
+            Ok(result)
+        }
         Command::RenameSession {
             session_id,
             expected_revision,
@@ -159,6 +169,11 @@ fn apply_with_waiting(
             *expected_revision,
             now,
         ),
+        Command::SetChatTools {
+            session_id,
+            expected_revision,
+            flags,
+        } => chat_tools::set(c, steps, *session_id, *expected_revision, flags, now),
         Command::AppendNode {
             session_id,
             branch_id,

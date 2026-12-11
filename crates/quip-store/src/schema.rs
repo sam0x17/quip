@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("agents/jobs.sql"),
     include_str!("agents/owed.sql"),
     include_str!("environment_binding.sql"),
+    include_str!("chat_tools.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -46,6 +47,8 @@ pub(super) const AGENT_OWED_TURN_SCHEMA_VERSION: u32 = 16;
 /// Each chat's environment binding: its snapshot's revision and source and
 /// its directory override.
 pub(super) const ENVIRONMENT_BINDING_SCHEMA_VERSION: u32 = 17;
+/// Each chat's saved tool flags.
+pub(super) const CHAT_TOOLS_SCHEMA_VERSION: u32 = 18;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -243,6 +246,16 @@ impl<'a> Steps<'a> {
 
     pub(super) fn environment_binding(self) -> Result<()> {
         activate_environment_binding(self.tx, self.path)
+    }
+
+    pub(super) fn chat_tools(self) -> Result<()> {
+        apply_steps(
+            self.tx,
+            self.path,
+            validate(self.tx, SCHEMA_VERSION)?,
+            CHAT_TOOLS_SCHEMA_VERSION,
+            MIGRATIONS,
+        )
     }
 }
 
@@ -534,6 +547,7 @@ mod tests {
                     cwd: "/project".into(),
                     name: "Legacy shell chat".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )
@@ -618,6 +632,7 @@ mod tests {
                         cwd: "/project".into(),
                         name: name.into(),
                         environment: Some(EnvironmentId::new()),
+                        tools: None,
                     }),
                     1,
                 )
@@ -741,6 +756,7 @@ mod tests {
                             cwd: "/project".into(),
                             name: "Chat".into(),
                             environment: None,
+                            tools: None,
                         }),
                         1,
                     )
@@ -925,6 +941,7 @@ mod tests {
                         cwd: "/project".into(),
                         name: "Chat".into(),
                         environment: None,
+                        tools: None,
                     }),
                     1,
                 )
@@ -1078,6 +1095,7 @@ mod tests {
                         cwd: "/project".into(),
                         name: "Chat".into(),
                         environment: None,
+                        tools: None,
                     }),
                     1,
                 )
@@ -1233,6 +1251,7 @@ mod tests {
                     cwd: "/project".into(),
                     name: "Chat".into(),
                     environment: Some(EnvironmentId::new()),
+                    tools: None,
                 }),
                 1,
             )
@@ -1401,6 +1420,7 @@ mod tests {
                     cwd: "/project".into(),
                     name: "Chat".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )
@@ -1427,5 +1447,250 @@ mod tests {
             .filter(|name| name.to_string_lossy().contains(".pre-v"))
             .collect();
         assert!(backups.is_empty(), "{backups:?}");
+    }
+
+    fn tool_flags(tools: &[&str]) -> ToolFlags {
+        ToolFlags {
+            tools: Some(tools.iter().map(|tool| (*tool).to_owned()).collect()),
+            ..ToolFlags::default()
+        }
+    }
+
+    /// A private directory holding a journal at a released schema version,
+    /// with the backups that later steps write beside it.
+    struct Released {
+        directory: tempfile::TempDir,
+        path: std::path::PathBuf,
+    }
+
+    impl Released {
+        fn at(version: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let path = directory.path().join("journal.sqlite3");
+            let mut connection = Connection::open(&path).unwrap();
+            let steps = (version - BASE_SCHEMA_VERSION) as usize;
+            initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..steps]).unwrap();
+            Self { directory, path }
+        }
+
+        fn backups(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".pre-v"))
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// Every table, index and trigger, as a journal created by this build
+    /// has them.
+    fn schema_objects(connection: &Connection) -> Vec<(String, String)> {
+        connection
+            .prepare("SELECT type, name FROM sqlite_schema ORDER BY type, name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn current_schema_objects() -> Vec<(String, String)> {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_with_migrations(&mut connection, None, MIGRATIONS).unwrap();
+        schema_objects(&connection)
+    }
+
+    #[test]
+    fn the_tool_flag_step_is_the_chat_tools_migration() {
+        const {
+            assert!(SCHEMA_VERSION >= CHAT_TOOLS_SCHEMA_VERSION);
+            assert!(CHAT_TOOLS_SCHEMA_VERSION > ENVIRONMENT_BINDING_SCHEMA_VERSION);
+        }
+        assert_eq!(
+            MIGRATIONS[(CHAT_TOOLS_SCHEMA_VERSION - BASE_SCHEMA_VERSION - 1) as usize],
+            include_str!("chat_tools.sql")
+        );
+    }
+
+    /// The step before the tool flag step is the newest one every earlier
+    /// table belongs to. Only the first non-default flags take the new step,
+    /// once, after a backup; nothing refused, unchanged or default does. A
+    /// build from before the step refuses the journal without changing it.
+    #[test]
+    fn the_first_saved_tool_flags_upgrade_the_previous_journal_once() {
+        let released = Released::at(ENVIRONMENT_BINDING_SCHEMA_VERSION);
+        let mut store = Store::open(&released.path).unwrap();
+        let earlier = ENVIRONMENT_BINDING_SCHEMA_VERSION;
+        assert_eq!(version(&store.connection).unwrap(), earlier);
+        let create = |tools: Option<ToolFlags>| {
+            CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: "/project".into(),
+                name: "Chat".into(),
+                environment: Some(EnvironmentId::new()),
+                tools,
+            })
+        };
+        let CommandResult::Session(chat) = store.execute(&create(None), 1).unwrap().result else {
+            panic!("expected a chat");
+        };
+        let CommandResult::Session(deleted) = store
+            .execute(&create(Some(ToolFlags::default())), 1)
+            .unwrap()
+            .result
+        else {
+            panic!("expected a chat");
+        };
+        store
+            .execute(
+                &CommandRequest::new(Command::ArchiveSession {
+                    session_id: deleted.id,
+                    expected_revision: 0,
+                }),
+                1,
+            )
+            .unwrap();
+        let set = |id, expected_revision, flags| {
+            CommandRequest::new(Command::SetChatTools {
+                session_id: id,
+                expected_revision,
+                flags,
+            })
+        };
+        // Reads, default flags and refused changes stay below the step.
+        assert_eq!(
+            store.chat_tool_flags(chat.id).unwrap(),
+            ToolFlagRecord::default()
+        );
+        assert_eq!(store.tool_flag_chain(chat.id).unwrap(), vec![None]);
+        store
+            .execute(&set(chat.id, 0, ToolFlags::default()), 2)
+            .unwrap();
+        for refused in [
+            set(chat.id, 1, tool_flags(&["read"])),
+            set(chat.id, 0, tool_flags(&["read", "-bash"])),
+            set(deleted.id, 0, tool_flags(&["read"])),
+            set(SessionId::new(), 0, tool_flags(&["read"])),
+        ] {
+            assert!(store.execute(&refused, 2).is_err());
+        }
+        let duplicate = Command::CreateSession {
+            id: chat.id,
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: "/project".into(),
+            name: "Chat".into(),
+            environment: None,
+            tools: Some(tool_flags(&["read"])),
+        };
+        assert!(store.execute(&CommandRequest::new(duplicate), 2).is_err());
+        assert_eq!(version(&store.connection).unwrap(), earlier);
+        assert!(released.backups().is_empty());
+
+        let saved = store
+            .execute(&set(chat.id, 0, tool_flags(&["read"])), 3)
+            .unwrap();
+        assert_eq!(
+            saved.result,
+            CommandResult::ChatTools(ToolFlagRecord {
+                revision: 1,
+                flags: tool_flags(&["read"]),
+            })
+        );
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            CHAT_TOOLS_SCHEMA_VERSION
+        );
+        assert_eq!(schema_objects(&store.connection), current_schema_objects());
+        store
+            .execute(&set(chat.id, 1, ToolFlags::default()), 4)
+            .unwrap();
+        store
+            .execute(&set(chat.id, 2, tool_flags(&["bash"])), 4)
+            .unwrap();
+        let saved = released.backups();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(
+            saved[0].starts_with(&format!("journal.sqlite3.pre-v{earlier}-")),
+            "{saved:?}"
+        );
+        let backup = read_only(&released.directory.path().join(&saved[0])).unwrap();
+        assert_eq!(version(&backup).unwrap(), earlier);
+        drop(backup);
+
+        // The previous build checks the version read-only before it writes
+        // anything, and its full initialization refuses the journal too.
+        drop(store);
+        let bytes = std::fs::read(&released.path).unwrap();
+        assert!(matches!(
+            validate(&read_only(&released.path).unwrap(), earlier),
+            Err(StoreError::UnsupportedSchema { found, supported })
+                if found == CHAT_TOOLS_SCHEMA_VERSION && supported == earlier
+        ));
+        assert_eq!(std::fs::read(&released.path).unwrap(), bytes);
+        let mut connection = Connection::open(&released.path).unwrap();
+        let steps = (earlier - BASE_SCHEMA_VERSION) as usize;
+        assert!(matches!(
+            initialize_with_migrations(&mut connection, Some(&released.path), &MIGRATIONS[..steps]),
+            Err(StoreError::UnsupportedSchema { found, .. }) if found == CHAT_TOOLS_SCHEMA_VERSION
+        ));
+        drop(connection);
+        assert_eq!(released.backups(), saved);
+        let store = Store::open(&released.path).unwrap();
+        assert_eq!(
+            store.chat_tool_flags(chat.id).unwrap(),
+            ToolFlagRecord {
+                revision: 3,
+                flags: tool_flags(&["bash"]),
+            }
+        );
+    }
+
+    /// A new chat with tool flags takes every step a journal lacks, from a
+    /// release before most of them, in the command that creates it.
+    #[test]
+    fn a_new_chat_with_tool_flags_takes_every_missing_step() {
+        let released = Released::at(ARCHIVE_SCHEMA_VERSION);
+        let mut store = Store::open(&released.path).unwrap();
+        let id = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/project".into(),
+                    name: "Chat".into(),
+                    environment: None,
+                    tools: Some(ToolFlags {
+                        no_tools: Some(NoTools::Builtin),
+                        ..ToolFlags::default()
+                    }),
+                }),
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            CHAT_TOOLS_SCHEMA_VERSION
+        );
+        assert_eq!(schema_objects(&store.connection), current_schema_objects());
+        assert_eq!(
+            store.chat_tool_flags(id).unwrap().flags.no_tools,
+            Some(NoTools::Builtin)
+        );
+        let saved = released.backups();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(
+            saved[0].starts_with(&format!("journal.sqlite3.pre-v{ARCHIVE_SCHEMA_VERSION}-")),
+            "{saved:?}"
+        );
     }
 }

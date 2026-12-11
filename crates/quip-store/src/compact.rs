@@ -176,6 +176,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     name: String::new(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )

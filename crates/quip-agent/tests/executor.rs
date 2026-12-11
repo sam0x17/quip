@@ -404,6 +404,7 @@ impl Fixture {
                 cwd: cwd.to_string_lossy().into_owned(),
                 name: "Executor fixture".into(),
                 environment: None,
+                tools: None,
             },
         );
         let mut payloads = Vec::new();

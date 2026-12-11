@@ -39,6 +39,7 @@ impl Fixture {
                     cwd: "/tmp".into(),
                     name: "Goal fixture".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )

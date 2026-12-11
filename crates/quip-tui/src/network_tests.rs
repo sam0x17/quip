@@ -917,6 +917,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
         let command = CommandRequest::new(Command::CreateSession {
             id, branch_id: branch.id, parent_id: None, cwd: session.cwd.clone(),
             name: session.name.clone(), environment: None,
+            tools: None,
         });
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();

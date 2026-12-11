@@ -58,12 +58,15 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// `MailEvent::JobExited` and `MailEvent::JobLost`. Version 6 added the
 /// `WaitingForSettings` turn phase of a turn held while `settings.toml`
 /// cannot be read, which earlier clients cannot decode in a preview.
-/// Version 7 adds environment bindings: the `SessionDirectoryChanged`
+/// Version 7 added environment bindings: the `SessionDirectoryChanged`
 /// journal event, which an offline rebind writes when it moves chats
 /// (env-robustness ER11), the `SessionEnvironment` refresh and override
 /// action with typed error details (ER2), and the `Environments` snapshot
-/// purge (ER8) and listing (ER9).
-pub const PROTOCOL_VERSION: u32 = 7;
+/// purge (ER8) and listing (ER9). Version 8 adds per-chat tool flags: the
+/// `SetChatTools` command, its `ChatTools` result, the `ChatToolsChanged`
+/// journal event and `CreateSession.tools`, which an older daemon would drop
+/// and so create a restricted chat unrestricted (cli-flags CF2).
+pub const PROTOCOL_VERSION: u32 = 8;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

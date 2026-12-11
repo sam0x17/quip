@@ -499,6 +499,7 @@ impl Worker {
                     cwd: fallback,
                     name: source.name.clone(),
                     environment: Some(snapshot),
+                    tools: None,
                 })))
             }
         };

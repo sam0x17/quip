@@ -206,6 +206,7 @@ impl EnvironmentStore {
             cwd,
             name: creation.name,
             environment,
+            tools: None,
         }));
         if ephemeral {
             Ok(ClientAction::OpenEphemeral {

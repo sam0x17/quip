@@ -100,6 +100,7 @@ fn only_a_committed_first_import_advances_an_existing_v1_journal() {
                 cwd: "/tmp".into(),
                 name: "v1 chat".into(),
                 environment: None,
+                tools: None,
             }),
             1,
         )

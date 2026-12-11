@@ -34,6 +34,7 @@ impl Fixture {
                     cwd: directory.path().to_str().unwrap().into(),
                     name: "Engine test".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )
