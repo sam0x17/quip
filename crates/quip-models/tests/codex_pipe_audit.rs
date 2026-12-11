@@ -7,9 +7,13 @@ mod codex_fake;
 
 use codex_fake::*;
 use quip_models::{
-    ErrorKind, RequestMessage, TransientCause,
-    wire::codex_pipe::{CodexPipeSettings, PURITY, PureCatalog, RATE_LIMIT_FLOOR_MS},
+    AssistantPart, ErrorKind, RequestMessage, TransientCause,
+    wire::{
+        codex_pipe::{CodexPipeSettings, PURITY, PureCatalog, RATE_LIMIT_FLOOR_MS},
+        seals::SealMemory,
+    },
 };
+use quip_types::{ReasoningSeal, SealFamily, SealKind};
 
 /// A usage limit stops the run with Codex's message, which names the reset
 /// time; nothing retries it.
@@ -245,4 +249,65 @@ async fn a_tool_result_codex_records_changed_fails_the_step_after_the_fact() {
     assert!(!second.parked());
     drop(second);
     no_violations(&fake.released(1).await);
+}
+
+/// A bad request about replayed reasoning is retried once, on a fresh
+/// thread, with every seal stripped; the chat's seal memory retires the
+/// seals and the stream says so (CP §6.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_request_about_seals_is_retried_once_without_them() {
+    let mut fake = Fake::start("bad_request_seals");
+    let memory = std::sync::Arc::new(SealMemory::default());
+    let mut settings = fake.settings(PROVIDER);
+    settings.seals = Some(std::sync::Arc::clone(&memory));
+    let provider = fake.provider(settings);
+    let seal = ReasoningSeal {
+        family: SealFamily::OpenAiResponses,
+        model: MODEL.into(),
+        endpoint: provider.endpoint_key().as_str().into(),
+        kind: SealKind::Encrypted,
+        payload: "gAAAA-earlier-sealed".into(),
+        item_id: Some("rs_earlier".into()),
+        summary: vec!["Earlier.".into()],
+    };
+    let history = request(
+        vec![
+            RequestMessage::system("You are Quip."),
+            RequestMessage::user("hi"),
+            RequestMessage::Assistant {
+                parts: vec![
+                    AssistantPart::Thinking {
+                        text: "Earlier.".into(),
+                        seal: Some(Box::new(seal)),
+                    },
+                    AssistantPart::text("Hello."),
+                ],
+            },
+            RequestMessage::user("again"),
+        ],
+        &["read"],
+    );
+    assert!(provider.project(&history).unwrap().carries_seals);
+    let mut stream = provider.stream(history).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert_eq!(texts(&events), ["Hello", " from Codex."]);
+    assert!(stream.seals_stripped());
+    assert!(memory.is_stale("gAAAA-earlier-sealed"));
+    assert_eq!(memory.epoch(), 1);
+    drop(stream);
+    let record = fake.released(2).await;
+    no_violations(&record);
+    assert_eq!(record["threads_started"], 2);
+    let requests = record["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    let reasoning = |request: &serde_json::Value| {
+        request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning")
+    };
+    assert!(reasoning(&requests[0]));
+    assert!(!reasoning(&requests[1]));
 }

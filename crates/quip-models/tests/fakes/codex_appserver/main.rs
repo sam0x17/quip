@@ -1164,6 +1164,9 @@ fn sample(state: &mut State, thread_id: &str) {
     let number = thread.responses;
     thread.responses += 1;
     let input = request_input(thread);
+    let replays_seals = input
+        .iter()
+        .any(|item| item["type"] == "reasoning" && item["encrypted_content"].is_string());
     let tools: Vec<Value> = thread
         .tools
         .iter()
@@ -1177,6 +1180,9 @@ fn sample(state: &mut State, thread_id: &str) {
                "input": input}),
     );
     let failure = match state.scenario {
+        Scenario::BadRequestSeals if replays_seals => Some(json!({
+            "message": "unexpected status 400 Bad Request: {\"error\":{\"message\":\"The encrypted content could not be verified.\",\"code\":\"invalid_encrypted_content\"}}",
+            "codexErrorInfo": "badRequest", "additionalDetails": null})),
         Scenario::UpstreamUnauthorized => Some(json!({
             "message": scenario::unauthorized_message(),
             "codexErrorInfo": "unauthorized", "additionalDetails": null})),

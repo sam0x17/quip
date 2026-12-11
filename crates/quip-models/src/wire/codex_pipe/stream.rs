@@ -375,6 +375,15 @@ pub(crate) struct Park {
     pub(crate) history: Vec<Value>,
 }
 
+/// What a step that replayed seals needs to retry once without them (CP
+/// §6.3).
+pub(crate) struct StripRetry {
+    pub(crate) provider: CodexPipeProvider,
+    pub(crate) request: crate::CompletionRequest,
+    /// The `seal_key` of each seal the step replayed, retired on the retry.
+    pub(crate) seals: Vec<u64>,
+}
+
 /// What a step's stream starts from.
 pub(crate) struct StepSetup {
     pub(crate) thread: LiveThread,
@@ -396,6 +405,7 @@ pub(crate) struct StepSetup {
     pub(crate) ending: Ending,
     pub(crate) step: StepGuard,
     pub(crate) used: ThreadUse,
+    pub(crate) retry: Option<Box<StripRetry>>,
 }
 
 /// One pipe step. Partial output stays readable after a failure; only
@@ -436,6 +446,11 @@ pub struct CodexPipeStream {
     ending: Ending,
     used: ThreadUse,
     parked: bool,
+    retry: Option<Box<StripRetry>>,
+    /// The step failed with a bad request about its seals: the next read
+    /// retries it without them.
+    restart: bool,
+    seals_stripped: bool,
     _step: StepGuard,
 }
 
@@ -469,6 +484,7 @@ impl CodexPipeStream {
             ending,
             step,
             used,
+            retry,
         } = setup;
         Self {
             thread_id: thread.thread_id().clone(),
@@ -499,6 +515,9 @@ impl CodexPipeStream {
             ending,
             used,
             parked: false,
+            retry,
+            restart: false,
+            seals_stripped: false,
             _step: step,
         }
     }
@@ -586,9 +605,12 @@ impl CodexPipeStream {
         self.failure.as_ref()
     }
 
-    /// Never: the pipe has no strip-and-retry yet (milestone C2).
+    /// Whether the step is the retry, on a fresh thread with every seal
+    /// stripped, of a step Codex's backend refused as a bad request about
+    /// its replayed reasoning (CP §6.3). The retry isn't a model-retry
+    /// attempt; the chat records a seal epoch.
     pub fn seals_stripped(&self) -> bool {
-        false
+        self.seals_stripped
     }
 
     pub fn into_result(self) -> Result<AssistantResponse> {
@@ -721,6 +743,29 @@ impl CodexPipeStream {
 
     pub async fn next_event(&mut self) -> Result<Option<ModelEvent>> {
         loop {
+            if std::mem::take(&mut self.restart)
+                && let Some(retry) = self.retry.take()
+            {
+                let StripRetry {
+                    provider,
+                    request,
+                    seals,
+                } = *retry;
+                if let Some(memory) = &provider.settings().seals {
+                    memory.retire(&seals);
+                }
+                match provider.stream_with(request, true).await {
+                    Ok(mut next) => {
+                        next.seals_stripped = true;
+                        *self = next;
+                    }
+                    Err(error) => {
+                        self.failure = Some(error);
+                        self.error_reported = false;
+                    }
+                }
+                continue;
+            }
             if let Some(error) = &self.failure {
                 if !self.error_reported {
                     self.error_reported = true;
@@ -919,6 +964,7 @@ impl CodexPipeStream {
                     self.codex_retried = true;
                     errors::retried_error(&error, started)
                 } else {
+                    self.restart = self.strips(&error, started);
                     turn_error(&error, started)
                 };
                 self.fail(failure);
@@ -1018,10 +1064,20 @@ impl CodexPipeStream {
         Ok(())
     }
 
+    /// Whether a failure with `error` is retried without seals: a bad
+    /// request about them, before any output, on a step that replayed
+    /// some.
+    fn strips(&self, error: &TurnError, started: bool) -> bool {
+        !started && self.retry.is_some() && errors::rejects_seals(error)
+    }
+
     fn turn_completed(&mut self, status: TurnStatus, error: Option<TurnError>) {
         let started = self.mapper.has_output();
         let failure = match (status, error) {
-            (_, Some(error)) => turn_error(&error, started),
+            (_, Some(error)) => {
+                self.restart = self.strips(&error, started);
+                turn_error(&error, started)
+            }
             (TurnStatus::Interrupted, None) => ModelError::transient(
                 ErrorKind::UncertainResponse,
                 "Codex interrupted the turn before its response completed",

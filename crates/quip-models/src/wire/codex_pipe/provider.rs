@@ -9,7 +9,9 @@ use super::{
     pipe::{self, Busy, CodexPipe, Live, StepGuard},
     project::{self, MAX_ITEM_BYTES, Projected},
     session::{Controls, EchoKey, LiveThread, Plan, Session, TurnState, echo_key, plan, watch},
-    stream::{self, CodexPipeStream, Ending, PURITY, Park, StepSetup, ThreadUse, is_echo_turn},
+    stream::{
+        self, CodexPipeStream, Ending, PURITY, Park, StepSetup, StripRetry, ThreadUse, is_echo_turn,
+    },
 };
 use crate::{
     CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TransientCause,
@@ -158,6 +160,7 @@ struct Step {
     controls: Controls,
     live: Live,
     guard: StepGuard,
+    retry: Option<Box<StripRetry>>,
 }
 
 impl CodexPipeProvider {
@@ -199,6 +202,11 @@ impl CodexPipeProvider {
     }
 
     pub(crate) fn plan(&self) -> RequestPlan<'_> {
+        self.plan_stripped(false)
+    }
+
+    /// The plan, with every seal left out when `strip_seals`.
+    fn plan_stripped(&self, strip_seals: bool) -> RequestPlan<'_> {
         let settings = &self.settings;
         RequestPlan {
             model: &settings.model,
@@ -207,7 +215,7 @@ impl CodexPipeProvider {
             summary: settings.summary.as_deref(),
             verbosity: settings.verbosity.as_deref(),
             prompt_cache_key: None,
-            strip_seals: false,
+            strip_seals,
             seals: settings.seals.as_deref(),
             images: settings.images,
             limits: &settings.limits,
@@ -319,10 +327,29 @@ impl CodexPipeProvider {
     /// Dropping this future releases whatever it started: a thread whose
     /// start is answered later, and a turn whose start is.
     pub async fn stream(&self, request: CompletionRequest) -> Result<CodexPipeStream> {
+        self.stream_with(request, false).await
+    }
+
+    /// [`Self::stream`], with every seal left out when `strip_seals`: the
+    /// retry of a bad request about replayed reasoning (CP §6.3).
+    pub(crate) async fn stream_with(
+        &self,
+        request: CompletionRequest,
+        strip_seals: bool,
+    ) -> Result<CodexPipeStream> {
         if !self.settings.catalog.lists(&self.settings.model) {
             return Err(unlisted(&self.settings.model));
         }
-        let mut projected = self.project(&request)?;
+        let mut projected = project::project(&request, &self.plan_stripped(strip_seals))?;
+        // A step that replays seals keeps its request, to retry it once
+        // without them on a bad request about them.
+        let retry = (projected.carries_seals && !strip_seals).then(|| {
+            Box::new(StripRetry {
+                provider: self.clone(),
+                request: request.clone(),
+                seals: projected.seals.clone(),
+            })
+        });
         encode::fit_images(&mut projected.items)?;
         encode::check_pairs(&projected.items)?;
         let declared: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
@@ -359,6 +386,7 @@ impl CodexPipeProvider {
             controls,
             live,
             guard,
+            retry,
         };
         let key = self
             .settings
@@ -605,6 +633,7 @@ impl CodexPipeProvider {
             ending,
             step: step.guard,
             used,
+            retry: step.retry,
         })
     }
 }

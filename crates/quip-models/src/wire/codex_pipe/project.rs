@@ -47,12 +47,18 @@ pub struct Projected {
     pub items: Vec<Value>,
     /// Quip's tools, as the `quip` namespace.
     pub tools: ToolNamespace,
+    /// Whether the history replays at least one reasoning seal, which a bad
+    /// request strips and retries without (CP §6.3).
+    pub carries_seals: bool,
+    /// The `seal_key` of each seal the history replays.
+    pub seals: Vec<u64>,
 }
 
 /// Projects `request` for the pipe. `plan` decides which reasoning seals are
 /// replayed: those from this pipe endpoint and model only (CP §6.3).
 pub fn project(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Projected> {
     let built = build(request, plan)?;
+    let (carries_seals, seals) = (built.carries_seals, built.seals);
     let mut body = match built.body {
         Value::Object(body) => body,
         _ => unreachable!("a Responses body is an object"),
@@ -76,6 +82,8 @@ pub fn project(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Pr
         base_instructions,
         items,
         tools,
+        carries_seals,
+        seals,
     })
 }
 

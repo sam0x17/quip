@@ -40,6 +40,10 @@ pub enum Scenario {
     /// first declared tool whose arguments keep the model's spacing; after
     /// its answer, a text answer.
     RawItems,
+    /// A request that replays encrypted reasoning is refused as a bad
+    /// request about it (`invalid_encrypted_content`); one without gets a
+    /// text answer.
+    BadRequestSeals,
     /// The upstream refuses the request for the plan's usage limit: the
     /// turn fails with `usageLimitExceeded` and a message naming the reset.
     UsageLimit,
@@ -124,6 +128,7 @@ impl Scenario {
             "upstream_unauthorized" => Self::UpstreamUnauthorized,
             "config_error" => Self::ConfigError,
             "raw_items" => Self::RawItems,
+            "bad_request_seals" => Self::BadRequestSeals,
             "usage_limit" => Self::UsageLimit,
             "rate_limited" => Self::RateLimited,
             "stream_retry" => Self::StreamRetry,

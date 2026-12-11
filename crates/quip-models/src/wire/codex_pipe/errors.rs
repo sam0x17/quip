@@ -138,6 +138,22 @@ pub fn turn_error(error: &TurnError, started: bool) -> ModelError {
     }
 }
 
+/// Whether a turn's error is a bad request about replayed reasoning, which
+/// a step that carried seals retries once without them (CP §6.3): Codex's
+/// `badRequest` whose message, which quotes the upstream body, names the
+/// encrypted content or a reasoning item, as the direct path's
+/// `ApiError::rejects_seals` reads a 400. A bad request about anything
+/// else is final at once instead of costing a second request.
+pub fn rejects_seals(error: &TurnError) -> bool {
+    let message = error.message.to_ascii_lowercase();
+    error
+        .info
+        .as_ref()
+        .is_some_and(|info| info.kind == "badRequest")
+        && (message.contains("encrypted")
+            || (message.contains("reasoning") && message.contains("item")))
+}
+
 /// The error a step fails with at Codex's first visible retry (CP §11.2):
 /// the error's own class, made transient when Codex's retry says it can
 /// pass, so that Quip's model-retry decides.
@@ -411,6 +427,23 @@ mod tests {
             (unknown.kind, unknown.transient),
             (ErrorKind::UncertainResponse, None)
         );
+    }
+
+    #[test]
+    fn only_a_bad_request_about_reasoning_strips_seals() {
+        let bad = |message: &str| error("badRequest", Some(400), message);
+        assert!(rejects_seals(&bad(
+            "unexpected status 400: {\"error\":{\"code\":\"invalid_encrypted_content\"}}"
+        )));
+        assert!(rejects_seals(&bad(
+            "Item 'rs_1' of type 'reasoning' was provided without its required following item"
+        )));
+        assert!(!rejects_seals(&bad("Invalid image")));
+        assert!(!rejects_seals(&error(
+            "internalServerError",
+            None,
+            "encrypted"
+        )));
     }
 
     #[test]
