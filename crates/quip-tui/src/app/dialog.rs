@@ -1,10 +1,10 @@
-//! Pi 1.8.0 dialog widgets: the MCP manager's framed menu (`extensions/mcp/ui.js`),
-//! pi-tui's `SelectList`, and the extension `Selector`
-//! (`modes/interactive/components/extension-selector.js`), which Pi uses for
-//! its own questions too: `/import`'s confirmation, the missing working
-//! directory choice and `/mcp reconnect`'s server choice. Rendering is pure;
-//! the caller owns the dock and routes keys here.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! Dialog widgets after the reference agent 1.8.0's: the MCP manager's framed
+//! menu (`extensions/mcp/ui.js`), the reference TUI's `SelectList`, and the
+//! extension `Selector` (`modes/interactive/components/extension-selector.js`),
+//! which also asks Quip's own questions: `/import`'s confirmation, the missing
+//! working directory choice and `/mcp reconnect`'s server choice. Rendering is
+//! pure; the caller owns the dock and routes keys here. The upstream MIT
+//! notice is the license file in this crate's `src` directory.
 
 use crate::{
     palette::role,
@@ -33,7 +33,8 @@ const SELECTOR_ROWS: usize = 10;
 const COLUMN_GAP: usize = 2;
 const MIN_DESCRIPTION_WIDTH: usize = 10;
 
-/// Pi's `keyHint`: the key in `dim`, then a space and the label in `muted`.
+/// The reference agent's `keyHint`: the key in `dim`, then a space and the
+/// label in `muted`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hint {
     pub(crate) key: String,
@@ -57,8 +58,8 @@ impl Hint {
     }
 }
 
-/// Hints joined by `separator`. Pi wraps the hints of a frame footer in
-/// `dim`, but each hint resets the foreground, so separators keep the
+/// Hints joined by `separator`. The reference agent wraps the hints of a frame
+/// footer in `dim`, but each hint resets the foreground, so separators keep the
 /// default color.
 fn hint_spans(hints: &[Hint], separator: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
@@ -72,8 +73,8 @@ fn hint_spans(hints: &[Hint], separator: &str) -> Vec<Span<'static>> {
     spans
 }
 
-/// Text cut to `width` terminal columns without an ellipsis, as pi-tui's
-/// `truncateToWidth(text, width, "")`. A wide character that would cross
+/// Text cut to `width` terminal columns without an ellipsis, as the reference
+/// TUI's `truncateToWidth(text, width, "")`. A wide character that would cross
 /// the edge is dropped.
 pub(crate) fn truncate(text: &str, width: usize) -> String {
     let mut cells = 0;
@@ -85,15 +86,15 @@ pub(crate) fn truncate(text: &str, width: usize) -> String {
         .collect()
 }
 
-/// Terminal-safe text on one line: pi-tui's `normalizeToSingleLine`, which
-/// joins lines with a space and trims the result.
+/// Terminal-safe text on one line: the reference TUI's `normalizeToSingleLine`,
+/// which joins lines with a space and trims the result.
 fn single_line(text: &str) -> String {
     joined_lines(text).trim().to_owned()
 }
 
-/// Terminal-safe text with each run of line breaks replaced by a space.
-/// pi-tui shows a label as given, leading spaces included; Quip keeps it on
-/// its row.
+/// Terminal-safe text with each run of line breaks replaced by a space. The
+/// reference TUI shows a label as given, leading spaces included; Quip keeps it
+/// on its row.
 fn joined_lines(text: &str) -> String {
     safe_text(text)
         .split('\n')
@@ -102,8 +103,9 @@ fn joined_lines(text: &str) -> String {
         .join(" ")
 }
 
-/// One row of a [`SelectList`], pi-tui's `SelectItem`. The list shows the
-/// label, or the value when the label is empty, and the description after it.
+/// One row of a [`SelectList`], the reference TUI's `SelectItem`. The list
+/// shows the label, or the value when the label is empty, and the description
+/// after it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectItem {
     pub(crate) value: String,
@@ -116,9 +118,9 @@ pub(crate) struct SelectItem {
 impl SelectItem {
     /// Value, label and description may be untrusted, such as names and tool
     /// descriptions from an MCP server: what the list shows of them becomes
-    /// terminal-safe single lines. The value itself is kept as given. As in
-    /// pi-tui, a label keeps its leading and trailing spaces and only the
-    /// description is trimmed.
+    /// terminal-safe single lines. The value itself is kept as given. As in The
+    /// reference TUI, a label keeps its leading and trailing spaces and only
+    /// the description is trimmed.
     pub(crate) fn new(
         value: impl Into<String>,
         label: impl AsRef<str>,
@@ -144,8 +146,8 @@ impl SelectItem {
     }
 }
 
-/// pi-tui `SelectList` bounds for the primary column, which is as wide as
-/// the widest label plus a two-column gap within these bounds.
+/// The reference TUI `SelectList` bounds for the primary column, which is as
+/// wide as the widest label plus a two-column gap within these bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Columns {
     pub(crate) min: usize,
@@ -175,8 +177,8 @@ pub(crate) struct ListView {
 }
 
 impl ListView {
-    /// pi-tui's `getVisibleRange`: the window centered on the selection and
-    /// clamped to the list.
+    /// The reference TUI's `getVisibleRange`: the window centered on the
+    /// selection and clamped to the list.
     pub(crate) fn visible(&self) -> Range<usize> {
         let start = self
             .selected
@@ -185,10 +187,10 @@ impl ListView {
         start..(start + self.max_visible).min(self.count)
     }
 
-    /// pi-tui's `SelectList.render`. `item(row)` returns the row's display
-    /// text and its description, already on one terminal-safe line; an
-    /// empty description shows none. The selected row is drawn in
-    /// `selected`, other descriptions and the `(i/n)` line in `muted`.
+    /// The reference TUI's `SelectList.render`. `item(row)` returns the row's
+    /// display text and its description, already on one terminal-safe line; an
+    /// empty description shows none. The selected row is drawn in `selected`,
+    /// other descriptions and the `(i/n)` line in `muted`.
     pub(crate) fn rows<'a>(
         &self,
         width: u16,
@@ -235,7 +237,7 @@ impl ListView {
     }
 }
 
-/// pi-tui's `SelectList.renderItem`.
+/// The reference TUI's `SelectList.renderItem`.
 fn list_row(
     label: &str,
     description: &str,
@@ -285,11 +287,11 @@ pub(crate) enum ListKey {
     Cancel,
 }
 
-/// pi-tui's `SelectList` with its keys: Up and Down wrap around, Page Up and
-/// Page Down move by the visible count and stop at the ends, and the mouse
-/// wheel moves one row without wrapping. Pi's row clicks (a press selects
-/// the row, a click confirms it) are not handled yet; the first dialog that
-/// takes clicks adds them here.
+/// The reference TUI's `SelectList` with its keys: Up and Down wrap around,
+/// Page Up and Page Down move by the visible count and stop at the ends, and
+/// the mouse wheel moves one row without wrapping. The reference agent's row
+/// clicks (a press selects the row, a click confirms it) are not handled yet;
+/// the first dialog that takes clicks adds them here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectList {
     items: Vec<SelectItem>,
@@ -345,7 +347,7 @@ impl SelectList {
         self.items.get(self.selected)
     }
 
-    /// Clamped to the list, as pi-tui's `setSelectedIndex`.
+    /// Clamped to the list, as the reference TUI's `setSelectedIndex`.
     #[cfg_attr(
         not(test),
         expect(
@@ -357,9 +359,9 @@ impl SelectList {
         self.selected = index.min(self.items.len().saturating_sub(1));
     }
 
-    /// Select the item with this value, as Pi's menus keep their selection
-    /// across rebuilds. Returns false, leaving the selection, when no item
-    /// has it.
+    /// Select the item with this value, as the reference agent's menus keep
+    /// their selection across rebuilds. Returns false, leaving the selection,
+    /// when no item has it.
     pub(crate) fn select_value(&mut self, value: &str) -> bool {
         match self.items.iter().position(|item| item.value == value) {
             Some(index) => {
@@ -414,7 +416,7 @@ impl SelectList {
         not(test),
         expect(
             dead_code,
-            reason = "Pi's MCP manager leaves the wheel to the transcript; dialogs that forward it come later"
+            reason = "the MCP manager leaves the wheel to the transcript; dialogs that forward it come later"
         )
     )]
     pub(crate) fn wheel(&mut self, down: bool) -> bool {
@@ -465,7 +467,8 @@ impl SelectList {
 /// The part of a [`Frame`] between its header and its footer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Body<'a> {
-    /// Pi's first manager screen: muted `Loading…` with a blank row after it.
+    /// The reference agent's first manager screen: muted `Loading…` with a
+    /// blank row after it.
     Loading,
     /// Muted text, as a menu's empty text and a status screen's message.
     Text(&'a str),
@@ -473,10 +476,10 @@ pub(crate) enum Body<'a> {
     List(&'a SelectList),
 }
 
-/// Pi's `frame()` from the MCP manager: an `accent` rule, the `accent` bold
-/// title, muted details and the `error` line, a blank row, the body, then a
-/// blank row and the key hints when there are any, and a closing rule. Text
-/// wraps at word boundaries with one column of padding.
+/// The reference agent's `frame()` from the MCP manager: an `accent` rule, the
+/// `accent` bold title, muted details and the `error` line, a blank row, the
+/// body, then a blank row and the key hints when there are any, and a closing
+/// rule. Text wraps at word boundaries with one column of padding.
 #[derive(Clone, Debug)]
 pub(crate) struct Frame<'a> {
     pub(crate) title: String,
@@ -502,8 +505,9 @@ impl<'a> Frame<'a> {
         Self::new(title, Body::Loading)
     }
 
-    /// Pi's `menu()`: the list with `confirm` and `cancel` hints, or with no
-    /// items the muted `empty` text and only the `cancel` hint.
+    /// The reference agent's `menu()`: the list with `confirm` and `cancel`
+    /// hints, or with no items the muted `empty` text and only the `cancel`
+    /// hint.
     pub(crate) fn menu(
         title: impl Into<String>,
         list: &'a SelectList,
@@ -597,18 +601,19 @@ pub(crate) enum SelectorKey {
     Confirm,
     /// Escape or Ctrl+C.
     Cancel,
-    /// Ctrl+O, which Pi passes on to expand or collapse tool output.
+    /// Ctrl+O, which the reference agent passes on to expand or collapse tool
+    /// output.
     ToggleTools,
 }
 
-/// Pi's extension selector, used for questions such as `/mcp reconnect`'s
-/// server choice: a `border` rule, the `accent` bold title, an optional
-/// description in `text`, up to ten options with `→ ` in `accent` before
-/// the selected one, the navigation hints and a closing rule. Up/`k` and
-/// Down/`j` stop at the ends. Long titles and options wrap as pi-tui's
-/// `Text` wraps them, at word boundaries with one column of padding,
+/// The reference agent's extension selector, used for questions such as `/mcp
+/// reconnect`'s server choice: a `border` rule, the `accent` bold title, an
+/// optional description in `text`, up to ten options with `→ ` in `accent`
+/// before the selected one, the navigation hints and a closing rule. Up/`k` and
+/// Down/`j` stop at the ends. Long titles and options wrap as the reference
+/// TUI's `Text` wraps them, at word boundaries with one column of padding,
 /// continuing at the padding column; a line break in the title starts a new
-/// row, as in Pi's confirmations.
+/// row's confirmations.
 ///
 /// mcp-reload §3.9 specifies this selector with "no wrap", but Pi 1.8.0
 /// wraps both, as `.local/verification/env-missing-cwd-*.py` show at 50
@@ -631,8 +636,9 @@ impl Selector {
         }
     }
 
-    /// Pi's `opts.description`: a blank row and this text, wrapped, between
-    /// the title and the options. An empty description shows nothing.
+    /// The reference agent's `opts.description`: a blank row and this text,
+    /// wrapped, between the title and the options. An empty description shows
+    /// nothing.
     #[cfg_attr(
         not(test),
         expect(

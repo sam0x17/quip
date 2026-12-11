@@ -1,10 +1,11 @@
-//! Pi 1.8.0's `/reload` (`interactive-mode.js` `handleReloadCommand`): the
-//! refusals while a response streams or compaction runs, the box that takes
-//! the editor's place, and the effects in Pi's order once both halves are
-//! read. The daemon's half runs on the network worker; the terminal's own
-//! files are read off the UI thread. Nothing changes until both arrive, and
-//! a failed daemon half changes nothing at all, as in Pi.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! `/reload`, after the reference agent 1.8.0's (`interactive-mode.js`
+//! `handleReloadCommand`): the refusals while a response streams or compaction
+//! runs, the box that takes the editor's place, and the effects in their
+//! order once both halves are read. The daemon's half runs on the network
+//! worker; the terminal's own files are read off the UI thread. Nothing
+//! changes until both arrive, and a failed daemon half changes nothing at all.
+//! The upstream MIT notice is the license file in this crate's `src`
+//! directory.
 
 use super::{App, Screen, listing::ClientResources};
 use crate::{network::Action, palette::role, settings::Source, transcript::text_rows};
@@ -20,10 +21,10 @@ use tokio::sync::{
 #[cfg(test)]
 mod tests;
 
-/// Pi's text in the reload box.
+/// The reference agent's text in the reload box.
 const RELOADING: &str =
     "Reloading keybindings, extensions, skills, prompts, themes, and context files...";
-/// Pi's status after a reload.
+/// The reference agent's status after a reload.
 const RELOADED: &str =
     "Reloaded keybindings, extensions, skills, prompts, themes, and context files";
 const WAIT_FOR_RESPONSE: &str = "Wait for the current response to finish before reloading.";
@@ -53,9 +54,10 @@ pub(crate) fn load_client(paths: &RuntimePaths, source: Option<&dyn Source>) -> 
     }
 }
 
-/// Pi's warnings after a reload, in its order: the settings file's error in
-/// the place of Pi's `models.json error`, the saved settings that apply only
-/// when the daemon restarts, then why the chat's MCP servers kept running.
+/// The reference agent's warnings after a reload, in its order: the settings
+/// file's error in the place of the reference agent's `models.json error`, the
+/// saved settings that apply only when the daemon restarts, then why the chat's
+/// MCP servers kept running.
 fn reload_warnings(
     settings_error: Option<&str>,
     restart_pending: &[String],
@@ -94,10 +96,10 @@ enum Client {
 }
 
 impl App {
-    /// `/reload`: Pi's refusals, then the box in the editor's place while the
-    /// daemon reloads the chat's resources and the terminal reads its own
-    /// files. Without a chat, only the terminal's files are read. Returns
-    /// false when the request could not be sent, which keeps the draft.
+    /// `/reload`: the reference agent's refusals, then the box in the editor's
+    /// place while the daemon reloads the chat's resources and the terminal
+    /// reads its own files. Without a chat, only the terminal's files are read.
+    /// Returns false when the request could not be sent, which keeps the draft.
     pub(super) fn start_reload(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if let Some(warning) = self.reload_refusal() {
             self.status.clear();
@@ -114,7 +116,7 @@ impl App {
         {
             return false;
         }
-        // Pi's `resetExtensionUI`.
+        // The reference agent's `resetExtensionUI`.
         self.close_mcp_dialogs();
         self.input.menu.close();
         self.status.clear();
@@ -130,18 +132,18 @@ impl App {
         true
     }
 
-    /// `/reload` while a command's receipt is pending. Pi's refusals need no
-    /// receipt, so they answer at once and clear the editor; any other
-    /// `/reload` waits for the receipt with the draft kept, as other input
-    /// does, which `None` says.
+    /// `/reload` while a command's receipt is pending. The reference agent's
+    /// refusals need no receipt, so they answer at once and clear the editor;
+    /// any other `/reload` waits for the receipt with the draft kept, as other
+    /// input does, which `None` says.
     pub(super) fn reload_while_pending(&mut self, actions: &mpsc::Sender<Action>) -> Option<bool> {
         (self.editor.text().trim() == "/reload" && self.reload_refusal().is_some())
             .then(|| self.command("/reload", actions))
     }
 
-    /// Pi's refusal while compaction runs, manual or automatic, or a branch
-    /// summary, which Pi's `isCompacting` includes, or while a response
-    /// streams.
+    /// The reference agent's refusal while compaction runs, manual or
+    /// automatic, or a branch summary, which the reference agent's
+    /// `isCompacting` includes, or while a response streams.
     fn reload_refusal(&self) -> Option<&'static str> {
         let compacting = self.is_working()
             && self
@@ -187,9 +189,9 @@ impl App {
         self.reload.is_some()
     }
 
-    /// Finishes the reload once both halves arrived. A reload whose chat is
-    /// no longer the attached one ends without a message, as Pi's ends with
-    /// its session. Returns whether the screen changed.
+    /// Finishes the reload once both halves arrived. A reload whose chat is no
+    /// longer the attached one ends without a message, as the reference agent's
+    /// ends with its session. Returns whether the screen changed.
     pub(super) fn poll_reload(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         let attached = self.session.as_ref().map(|session| session.id);
         let Some(reload) = self.reload.as_mut() else {
@@ -215,7 +217,7 @@ impl App {
         true
     }
 
-    /// Pi's effects after `session.reload()`, in its order.
+    /// The reference agent's effects after `session.reload()`, in its order.
     fn finish_reload(&mut self, reload: Reload, actions: &mpsc::Sender<Action>) {
         let Client::Read(client) = reload.client else {
             unreachable!("the terminal's half was read");
@@ -229,9 +231,10 @@ impl App {
             }
             daemon => daemon.and_then(Result::ok),
         };
-        // Pi rebuilds the chat from its session, which drops earlier status,
-        // warning and error lines, and reads `hideThinkingBlock` again; the
-        // Ctrl+O state stays. Pi's Ctrl+T saves its choice, so Pi reads that
+        // The reference agent rebuilds the chat from its session, which drops
+        // earlier status, warning and error lines, and reads
+        // `hideThinkingBlock` again; the Ctrl+O state stays. The reference
+        // agent's Ctrl+T saves its choice, so the reference agent reads that
         // choice back; this terminal's Ctrl+T does not save, so its choice
         // stays unless the saved one changed since it was last applied.
         self.transcript.clear_notices();
@@ -279,10 +282,10 @@ impl App {
         }
     }
 
-    /// Whether the reload box is the dock on screen, which takes every key
-    /// and pasted text, as Pi's focused box does. The `/mcp` dialogs, the
-    /// picker, the dialogs, the model and settings panels and the tree draw
-    /// before it.
+    /// Whether the reload box is the dock on screen, which takes every key and
+    /// pasted text, as the reference agent's focused box does. The `/mcp`
+    /// dialogs, the picker, the dialogs, the model and settings panels and the
+    /// tree draw before it.
     pub(super) fn reload_shown(&self) -> bool {
         self.reload.is_some()
             && !self.mcp.is_open()
@@ -295,8 +298,9 @@ impl App {
             && (self.tree.is_none() || self.branch_summary_working())
     }
 
-    /// Pi's reload box under the dock's blank line, or `None` when no reload
-    /// runs; [`App::reload_shown`] says when these rows are on screen.
+    /// The reference agent's reload box under the dock's blank line, or `None`
+    /// when no reload runs; [`App::reload_shown`] says when these rows are on
+    /// screen.
     pub(super) fn reload_rows(&self, width: u16) -> Option<Vec<Line<'static>>> {
         self.reload.as_ref()?;
         let border = role("border");

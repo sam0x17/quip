@@ -1,6 +1,7 @@
-//! The `.gitignore`, `.ignore` and `.fdignore` rules that Pi 1.8.0 applies
-//! while it collects a skill root (`addIgnoreRules` and
-//! `prefixIgnorePattern` in `dist/core/package-manager.js`).
+//! The `.gitignore`, `.ignore` and `.fdignore` rules that apply while a skill
+//! root is collected, as version 1.8.0 of the reference agent applies them
+//! (`addIgnoreRules` and `prefixIgnorePattern` in
+//! `dist/core/package-manager.js`).
 
 use super::files;
 use ignore::{
@@ -17,10 +18,10 @@ const MAX_IGNORE_FILE_BYTES: usize = 64 * 1024;
 /// Patterns one walk of a root keeps, across all of its ignore files.
 const MAX_PATTERNS: usize = 4096;
 
-/// The rules a walk of one root has read so far. As in Pi, the rules of each
-/// directory the walk enters stay for the rest of the walk, each prefixed
-/// with that directory's path relative to the root, and they match without
-/// regard to case, as Pi's `ignore` package does by default.
+/// The rules a walk of one root has read so far. The rules of each directory
+/// the walk enters stay for the rest of the walk, each prefixed with that
+/// directory's path relative to the root, and they match without regard to
+/// case, as the `ignore` package does by default.
 pub(super) struct IgnoreRules {
     root: PathBuf,
     /// One matcher per directory whose files held patterns, in the order the
@@ -39,8 +40,8 @@ impl IgnoreRules {
     }
 
     /// Adds the rules in `directory`'s ignore files. An invalid pattern is
-    /// skipped with a warning, and a file that cannot be read adds no rules,
-    /// as in Pi. `Err` names a file whose rules could not all be kept: one
+    /// skipped with a warning, and a file that cannot be read adds no rules.
+    /// `Err` names a file whose rules could not all be kept: one
     /// over 64 KiB, or one that would pass the walk's 4096 patterns. The
     /// caller then leaves the directory out rather than collect what its
     /// rules may hide.
@@ -99,8 +100,8 @@ impl IgnoreRules {
     }
 
     /// Whether the rules hide `directory` or a directory between it and the
-    /// root, and so everything in it. Pi's `ignore` tests each of a path's
-    /// parent directories before the path, with the rules it holds then, so
+    /// root, and so everything in it. The `ignore` package tests each of a
+    /// path's parent directories before the path, with the rules it holds then, so
     /// a rule from a directory's own ignore files, such as `/`, which
     /// becomes the directory's path, hides all of its contents.
     pub fn hides(&self, directory: &Path) -> bool {
@@ -112,7 +113,7 @@ impl IgnoreRules {
         })
     }
 
-    /// The last rule that matches `relative` decides, as in Pi.
+    /// The last rule that matches `relative` decides.
     fn matched(&self, relative: &Path, is_dir: bool) -> bool {
         for layer in self.layers.iter().rev() {
             match layer.matched(relative, is_dir) {
@@ -127,7 +128,7 @@ impl IgnoreRules {
 
 /// An ignore file's text, as Node's UTF-8 decoder reads it. `None` when there
 /// is no such file, it is not a regular file or it cannot be read, all of
-/// which Pi's `addIgnoreRules` passes over without a diagnostic.
+/// which `addIgnoreRules` passes over without a diagnostic.
 fn read(path: &Path) -> Result<Option<String>, String> {
     let Ok(file) = files::open(path) else {
         return Ok(None);
@@ -146,10 +147,10 @@ fn read(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Pi's `prefixIgnorePattern`: `None` for a blank line or a comment, and
+/// `prefixIgnorePattern`: `None` for a blank line or a comment, and
 /// otherwise the line with its negation kept in front, a leading slash
-/// dropped and `prefix` put before the rest. As in Pi, a leading `\!` loses
-/// its backslash, and blank and comment lines are judged after JavaScript's
+/// dropped and `prefix` put before the rest. A leading `\!` loses its
+/// backslash, and blank and comment lines are judged after JavaScript's
 /// `trim`, while the pattern keeps the untrimmed line.
 fn prefix_pattern(line: &str, prefix: &str) -> Option<String> {
     let trimmed = line.trim_matches(crate::js_whitespace);
@@ -178,9 +179,10 @@ fn prefix_pattern(line: &str, prefix: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    // Each expectation is what Pi 1.8.0's `prefixIgnorePattern` returns.
+    // Each expectation is what the reference agent 1.8.0's
+    // `prefixIgnorePattern` returns.
     #[test]
-    fn patterns_are_prefixed_as_pi_prefixes_them() {
+    fn patterns_are_prefixed_as_the_reference_prefixes_them() {
         let cases = [
             ("", "sub/", None),
             ("   ", "sub/", None),

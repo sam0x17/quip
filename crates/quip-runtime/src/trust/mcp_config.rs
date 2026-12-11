@@ -1,6 +1,7 @@
-//! Project MCP server definitions in the `mcpServers` format that Pi, Claude
-//! and Cursor share. Checks follow Pi 1.8.0's `validateMcpServerConfig` in
-//! its order, and Quip's narrower rules for project files come after them:
+//! Project MCP server definitions in the `mcpServers` format that the
+//! reference agent, Claude and Cursor share. Checks follow the reference
+//! agent 1.8.0's `validateMcpServerConfig` in its order, and Quip's narrower
+//! rules for project files come after them:
 //! no credentials, no command-valued settings, no overrides of global
 //! servers, and a 60 s call timeout.
 
@@ -24,7 +25,7 @@ const MAX_VALUE_BYTES: usize = 4096;
 /// Longest name a server keeps when it is reported; longer names are only
 /// counted in a diagnostic.
 const MAX_NAME_BYTES: usize = 128;
-/// Pi's stateless MCP revision, which its `protocol` field may name.
+/// The stateless MCP revision, which an entry's `protocol` field may name.
 const STATELESS_PROTOCOL: &str = "2026-07-28";
 
 pub(super) const NAME_REASON: &str = "invalid or reserved server name (use up to 32 letters, digits, \"_\" and \"-\", without \"__\" or a trailing \"_\")";
@@ -43,8 +44,8 @@ pub(super) struct Server {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Definition {
     /// `"enabled": false` on an entry that is otherwise valid: left out of
-    /// the manifest, but it still hides a `.pi/mcp.json` server of the same
-    /// name.
+    /// the manifest, but it still hides a server of the same name in the
+    /// legacy project directory's `mcp.json`.
     Disabled,
     /// An entry that can never start, with the reason. `kind` follows its
     /// `url`, so a broken HTTP entry still reads as one.
@@ -78,7 +79,7 @@ pub(super) struct Parsed {
 /// Reads the servers of one `mcp.json`. A file that is not a JSON object
 /// with an object `mcpServers`, or that defines more than 16 servers, gives
 /// an error and no servers. A file without `mcpServers` defines none. One
-/// leading UTF-8 byte order mark is dropped, as Pi's `stripBom` drops it.
+/// leading UTF-8 byte order mark is dropped, as `stripBom` drops it.
 pub(super) fn parse(bytes: &[u8]) -> Result<Parsed, String> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let value: Value = serde_json::from_slice(bytes).map_err(|error| {
@@ -125,15 +126,15 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Parsed, String> {
 /// One `mcpServers` entry, or `None` for an override of a global server,
 /// which this design does not support. `"enabled": false` leaves out only
 /// an entry that would otherwise be valid, so a disabled entry with a
-/// mistake is reported, as Pi reports it.
+/// mistake is reported.
 fn server(name: &str, raw: &Value, notes: &mut Vec<String>) -> Option<Definition> {
     let kind = if raw.get("url").is_some_and(Value::is_string) {
         ResourceKind::McpHttp
     } else {
         ResourceKind::McpStdio
     };
-    // Pi's readConfigFile takes a project entry without `command`, `url` or
-    // `type` for an override before it validates anything else.
+    // An entry without `command`, `url` or `type` is taken for an override
+    // before anything else is validated, as `readConfigFile` takes it.
     if raw.as_object().is_some_and(|entry| {
         ["command", "url", "type"]
             .iter()
@@ -162,10 +163,11 @@ fn server(name: &str, raw: &Value, notes: &mut Vec<String>) -> Option<Definition
     Some(definition)
 }
 
-/// Pi's `validateMcpServerConfig` checks in its order: the name, an object,
+/// The `validateMcpServerConfig` checks in their order: the name, an object,
 /// the fields both transports share, SSE, then the transport's own fields.
 /// Each transport's own checks end with Quip's rules for project files, and
-/// credentials, which Pi accepts in a project file, are refused last.
+/// credentials, which the reference agent accepts in a project file, are
+/// refused last.
 fn definition(name: &str, raw: &Value) -> Result<Definition, &'static str> {
     if McpSession::check_name(name).is_err() {
         return Err(NAME_REASON);
@@ -184,8 +186,8 @@ fn definition(name: &str, raw: &Value) -> Result<Definition, &'static str> {
         {
             Some(transport.as_str())
         }
-        // Pi reports an unknown type as an entry that needs a command or a
-        // URL, at this point in its order.
+        // An unknown type is reported as an entry that needs a command or a
+        // URL, at this point in the order.
         Some(_) => return Err(TYPE_REASON),
     };
     let definition = match (entry.get("url"), entry.get("command"), transport) {
@@ -206,7 +208,7 @@ fn definition(name: &str, raw: &Value) -> Result<Definition, &'static str> {
     Ok(definition)
 }
 
-/// Pi's checks of the fields both transports share, in Pi's order.
+/// The checks of the fields both transports share, in the reference order.
 fn base_fields(entry: &Map<String, Value>) -> Result<(), &'static str> {
     if entry
         .get("enabled")
@@ -265,7 +267,7 @@ fn ignored_fields(name: &str, entry: &Map<String, Value>, notes: &mut Vec<String
     }
 }
 
-/// Pi's URL check, then Quip's length limit and its rule that a project's
+/// The reference URL check, then Quip's length limit and its rule that a project's
 /// server uses HTTPS unless it is on the machine.
 fn http(url: &str) -> Result<String, &'static str> {
     let parsed = reqwest::Url::parse(url)
@@ -289,7 +291,7 @@ fn http(url: &str) -> Result<String, &'static str> {
     Ok(url.to_owned())
 }
 
-/// Pi's checks of `args`, `env` and `cwd`, then Quip's: a command, the
+/// The reference checks of `args`, `env` and `cwd`, then Quip's: a command, the
 /// limits of `settings.toml`, no NUL, `env` names a process accepts and no
 /// command-valued settings.
 fn stdio(command: &str, entry: &Map<String, Value>) -> Result<Stdio, &'static str> {
@@ -351,7 +353,7 @@ fn stdio(command: &str, entry: &Map<String, Value>) -> Result<Stdio, &'static st
     })
 }
 
-/// Expands an `env` value as Pi's `resolveConfigValue` expands a template:
+/// Expands an `env` value as `resolveConfigValue` expands a template:
 /// `$NAME` and `${NAME}` name a variable of `lookup`, `$$` is `$` and `$!`
 /// is `!`, and any other `$` stays as written, as does `${…}` around
 /// something that is not a variable name. A variable that `lookup` lacks,
@@ -424,8 +426,8 @@ fn variable_name_length(text: &str) -> usize {
         .count()
 }
 
-/// Expands a leading `~` or `~/` with `home`, as Pi does in `command`, each
-/// argument and `cwd`. `None` means the value needs a home directory that
+/// Expands a leading `~` or `~/` with `home` in `command`, each argument
+/// and `cwd`. `None` means the value needs a home directory that
 /// the chat's environment does not name.
 pub(super) fn expand_home(value: &str, home: Option<&Path>) -> Option<OsString> {
     if value == "~" {

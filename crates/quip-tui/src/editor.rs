@@ -126,8 +126,8 @@ impl Editor {
     }
 
     /// Apply completion to the characters before the caret and retain its
-    /// suffix. As in pi-tui, a value that ends in a space keeps a space that
-    /// follows the caret.
+    /// suffix. As in the reference TUI, a value that ends in a space keeps a
+    /// space that follows the caret.
     pub fn complete(
         &mut self,
         start: usize,

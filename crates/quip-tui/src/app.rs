@@ -431,8 +431,9 @@ struct App {
     /// The `/reload` waiting for the daemon and the terminal's own files.
     reload: Option<reload::Reload>,
     /// The saved Show thinking choice last applied, at startup or by a
-    /// `/settings` save. Ctrl+T, which Pi saves, changes only `thinking`, so
-    /// `/reload` applies the saved choice only when the file changed it.
+    /// `/settings` save. Ctrl+T, which the reference agent saves, changes only
+    /// `thinking`, so `/reload` applies the saved choice only when the file
+    /// changed it.
     saved_hide_thinking: Option<bool>,
     models: models::Controls,
     permissions: permissions::Permissions,
@@ -1900,8 +1901,8 @@ impl App {
             if let Some((extension, command, arguments)) = self.extension_command(input) {
                 return self.run_extension_command(extension, command, arguments, actions);
             }
-            // Pi sends every `/skill:` command for expansion, also one for a
-            // skill the listing does not have.
+            // The reference agent sends every `/skill:` command for expansion,
+            // also one for a skill the listing does not have.
             let template = crate::prompt_template_name(input).is_some_and(|name| {
                 name.starts_with("skill:")
                     || self
@@ -3623,8 +3624,8 @@ mod tests {
     fn skill_commands_go_to_the_daemon_without_a_listed_skill() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(2);
-        // The listing has no skills, and Pi still expands or sends the
-        // command, while a turn runs too.
+        // The listing has no skills, and the reference agent still expands or
+        // sends the command, while a turn runs too.
         app.editor.set_text("/skill:fixture go").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(
@@ -3637,8 +3638,8 @@ mod tests {
         assert!(
             matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/skill:")
         );
-        // Pi's error line for a skill that could not be read stays in the
-        // transcript after the command is accepted.
+        // The reference agent's error line for a skill that could not be read
+        // stays in the transcript after the command is accepted.
         let message = "Skill \"fixture\" could not be loaded: skill body exceeds its byte limit";
         app.update(Update::SkillLoadFailed(message.into()));
         app.update(Update::Accepted);

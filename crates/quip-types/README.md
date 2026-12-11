@@ -83,10 +83,11 @@ settings that name Pi levels, such as an external model's efforts. The tests
 compare the matcher and both clamps with outputs captured from Pi 1.8; the
 generators under `tests/fixtures` record the source files and hashes they ran.
 
-`skill_block` recognizes the text that Pi's `/skill:name` command sends, so
-clients and exports can show it as a skill block. It follows Pi 1.8.0, whose
-license is retained in [src/PI-LICENSE](src/PI-LICENSE). Its
-`is_js_whitespace` is the whitespace JavaScript's `trim` removes, which
+`skill_block` recognizes the text that a `/skill:name` command sends, so
+clients and exports can show it as a skill block. It follows version 1.8.0
+of the reference agent, whose license is retained in
+[src/UPSTREAM-LICENSE](src/UPSTREAM-LICENSE). It trims with
+`fuzzy::is_js_whitespace`, the whitespace JavaScript's `trim` removes, which
 `quip-tools` also trims skill bodies and prompt templates with.
 
 Project trust messages describe the executables a chat's folder defines, its

@@ -29,16 +29,17 @@ impl Header {
     }
 }
 
-/// Read up to the line that closes the frontmatter where Pi 1.8.0's
-/// `extractFrontmatter` (`dist/utils/frontmatter.js`) closes it, so the
+/// Read up to the line that closes the frontmatter where the reference agent
+/// 1.8.0's `extractFrontmatter` (`dist/utils/frontmatter.js`) closes it, so the
 /// frontmatter [`body`](super::body) strips is the one discovery read.
 ///
 /// After at most one byte order mark, the first line must be `---`, and only
 /// whitespace may follow the dashes. The frontmatter ends at the next line
 /// that starts with `---`, whatever follows the dashes there; a YAML `...`
 /// line does not end it. A carriage return ends a line as a line feed does.
-/// Pi also opens frontmatter on a first line such as `----` or `--- # note`.
-/// Discovery refuses such a file, as it refuses some YAML that Pi reads.
+/// The reference agent also opens frontmatter on a first line such as `----`
+/// or `--- # note`. Discovery refuses such a file, as it refuses some YAML
+/// that the reference agent reads.
 ///
 /// Stop at the closing line. Buffered filesystem reads may read ahead, but no
 /// instruction body is parsed, retained, or included in the catalog.
@@ -48,7 +49,7 @@ pub(super) fn header(reader: &mut impl BufRead, limit: usize) -> Result<Header, 
     let text = utf8(&source)?;
     let yaml_start = after_lone_returns(text).next().unwrap_or(count);
     let first = &text[..yaml_start];
-    // Pi drops one mark. After a second, the text does not start with dashes.
+    // One mark is dropped. After a second, the text does not start with dashes.
     if first.strip_prefix('\u{feff}').unwrap_or(first).trim_end() != "---" {
         return Err(SkillError::Invalid("skill needs YAML frontmatter"));
     }
@@ -82,7 +83,7 @@ fn utf8(bytes: &[u8]) -> Result<&str, SkillError> {
 }
 
 /// Where a line starts after each carriage return in `text` that is not part
-/// of a CRLF, which Pi reads as a line feed.
+/// of a CRLF, which is read as a line feed.
 fn after_lone_returns(text: &str) -> impl Iterator<Item = usize> + '_ {
     let bytes = text.as_bytes();
     bytes.iter().enumerate().filter_map(move |(at, &byte)| {

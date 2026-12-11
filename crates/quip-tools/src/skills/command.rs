@@ -1,14 +1,15 @@
-//! The text Pi 1.8.0's `/skill:name` command sends in place of the command
-//! (`_expandSkillCommand` in `dist/core/agent-session.js`, `stripFrontmatter`
-//! in `dist/utils/frontmatter.js`). See ../resources/PI-LICENSE for the
-//! upstream MIT notice.
+//! The text a `/skill:name` command sends in place of the command, as version
+//! 1.8.0 of the reference agent writes it (`_expandSkillCommand` in
+//! `dist/core/agent-session.js`, `stripFrontmatter` in
+//! `dist/utils/frontmatter.js`). The upstream MIT notice is the license file
+//! in the `resources` module's directory.
 
 use super::SkillError;
 use crate::js_whitespace;
 use std::{borrow::Cow, ops::Range, path::Path};
 
-/// A skill file's instructions as Pi sends them: `stripFrontmatter(content)`
-/// and then `trim()`.
+/// A skill file's instructions as a skill command sends them:
+/// `stripFrontmatter(content)` and then `trim()`.
 ///
 /// A leading byte order mark is dropped and CRLF and CR line endings become
 /// LF. The result borrows from `markdown` unless line endings had to change.
@@ -19,8 +20,7 @@ use std::{borrow::Cow, ops::Range, path::Path};
 ///
 /// The frontmatter's YAML is not read here. Discovery ends the frontmatter at
 /// the same line and refuses a file whose YAML is invalid, and loading refuses
-/// a file changed since discovery, which is where Pi's YAML error would
-/// surface.
+/// a file changed since discovery, which is where a YAML error surfaces.
 pub fn body(markdown: &str) -> Cow<'_, str> {
     let text = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     if !text.contains('\r') {
@@ -34,7 +34,7 @@ pub fn body(markdown: &str) -> Cow<'_, str> {
 }
 
 fn body_range(text: &str) -> Range<usize> {
-    // Pi searches for the closing line from index 3, after the opening dashes.
+    // The closing line is searched for from index 3, after the opening dashes.
     let start = text.strip_prefix("---").map_or(0, |after| {
         after
             .find("\n---")
@@ -46,7 +46,7 @@ fn body_range(text: &str) -> Range<usize> {
     start..start + trimmed.trim_end_matches(js_whitespace).len()
 }
 
-/// The skill block Pi's `/skill:name args` sends, byte for byte:
+/// The skill block `/skill:name args` sends, byte for byte:
 ///
 /// ```text
 /// <skill name="NAME" location="LOCATION">
@@ -59,13 +59,13 @@ fn body_range(text: &str) -> Range<usize> {
 /// followed by a blank line and `args` when `args`, trimmed as JavaScript
 /// trims, is not empty. `location` is the skill file's path as discovery found
 /// it ([`SkillDescriptor::origin`](super::SkillDescriptor::origin)) and
-/// `base_dir` its parent, as Pi uses `filePath` and `baseDir`; `body` is what
-/// [`body`] returns.
+/// `base_dir` its parent, the reference agent's `filePath` and `baseDir`;
+/// `body` is what [`body`] returns.
 ///
-/// Pi writes the attributes verbatim. Here a `"` in `location` becomes
-/// `&quot;`, so the block still parses as a skill block; every other path
-/// gives Pi's bytes. A name keeps a quote, as in Pi, whose block then reads as
-/// plain text. A name or location that is empty or has a newline, or a path
+/// The reference agent writes the attributes verbatim. Here a `"` in
+/// `location` becomes `&quot;`, so the block still parses as a skill block;
+/// every other path gives the same bytes. A name keeps a quote, and its block
+/// then reads as plain text. A name or location that is empty or has a newline, or a path
 /// that is not UTF-8, cannot be written in a block and is refused.
 pub fn invocation_text(
     name: &str,
@@ -99,43 +99,49 @@ mod tests {
     use super::*;
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-    fn pi_body(markdown: &str) -> String {
+    fn oracle_body(markdown: &str) -> String {
         body(markdown).into_owned()
     }
 
-    // Each expectation is what Pi 1.8.0's `stripFrontmatter(text).trim()`
-    // returned for the same text under Node.
+    // Each expectation is what the reference agent 1.8.0's
+    // `stripFrontmatter(text).trim()` returned for the same text under Node.
     #[test]
-    fn bodies_match_pi_for_line_endings_marks_and_unclosed_frontmatter() {
+    fn bodies_match_the_reference_for_line_endings_marks_and_unclosed_frontmatter() {
         assert_eq!(
-            pi_body("---\r\nname: a\r\ndescription: d\r\n---\r\n\r\nLine one\r\nLine two\r\n"),
+            oracle_body("---\r\nname: a\r\ndescription: d\r\n---\r\n\r\nLine one\r\nLine two\r\n"),
             "Line one\nLine two"
         );
-        assert_eq!(pi_body("---\rname: a\rdescription: d\r---\rBody\r"), "Body");
-        assert_eq!(pi_body("\u{feff}---\nname: a\n---\n Body \n"), "Body");
-        assert_eq!(pi_body("  # Title\n\nText\n"), "# Title\n\nText");
         assert_eq!(
-            pi_body("---\nname: a\ndescription: d\nBody\n"),
+            oracle_body("---\rname: a\rdescription: d\r---\rBody\r"),
+            "Body"
+        );
+        assert_eq!(oracle_body("\u{feff}---\nname: a\n---\n Body \n"), "Body");
+        assert_eq!(oracle_body("  # Title\n\nText\n"), "# Title\n\nText");
+        assert_eq!(
+            oracle_body("---\nname: a\ndescription: d\nBody\n"),
             "---\nname: a\ndescription: d\nBody"
         );
-        assert_eq!(pi_body("---\na: b\n...\nBody"), "---\na: b\n...\nBody");
-        assert_eq!(pi_body("---\na: b\n---"), "");
-        assert_eq!(pi_body(""), "");
+        assert_eq!(oracle_body("---\na: b\n...\nBody"), "---\na: b\n...\nBody");
+        assert_eq!(oracle_body("---\na: b\n---"), "");
+        assert_eq!(oracle_body(""), "");
     }
 
     #[test]
-    fn bodies_match_pi_where_its_closing_search_differs_from_yaml() {
-        assert_eq!(pi_body("---\na: b\n---trailing\nBody"), "trailing\nBody");
-        assert_eq!(pi_body("---\n---\nBody"), "Body");
-        assert_eq!(pi_body("----\nBody\n---\nRest"), "Rest");
+    fn bodies_match_the_reference_where_its_closing_search_differs_from_yaml() {
+        assert_eq!(
+            oracle_body("---\na: b\n---trailing\nBody"),
+            "trailing\nBody"
+        );
+        assert_eq!(oracle_body("---\n---\nBody"), "Body");
+        assert_eq!(oracle_body("----\nBody\n---\nRest"), "Rest");
         // Only one mark is dropped before the frontmatter check; trimming then
         // drops the second.
         assert_eq!(
-            pi_body("\u{feff}\u{feff}---\na: b\n---\nBody"),
+            oracle_body("\u{feff}\u{feff}---\na: b\n---\nBody"),
             "---\na: b\n---\nBody"
         );
         assert_eq!(
-            pi_body("---\na: b\n---\n\u{0085}Body\u{3000}\u{feff}"),
+            oracle_body("---\na: b\n---\n\u{0085}Body\u{3000}\u{feff}"),
             "\u{0085}Body"
         );
     }
@@ -149,10 +155,11 @@ mod tests {
         assert!(matches!(body("Body\r\n"), Cow::Owned(text) if text == "Body"));
     }
 
-    // Pi 1.8.0's `_expandSkillCommand` returned these for `/skill:fixture` and
-    // `/skill:fixture   do it now \n` with this file at this path under Node.
+    // The reference agent 1.8.0's `_expandSkillCommand` returned these for
+    // `/skill:fixture` and `/skill:fixture   do it now \n` with this file at
+    // this path under Node.
     #[test]
-    fn invocation_text_matches_pi_byte_for_byte() {
+    fn invocation_text_matches_the_reference_byte_for_byte() {
         let markdown = "---\r\nname: fixture\r\ndescription: Fixture skill\r\n---\r\n\r\n# Fixture\r\n\r\nRead `notes.md`.\r\n\r\n";
         let location = Path::new("/tmp/quip-px1-oracle/skills/fixture/SKILL.md");
         let base_dir = location.parent().unwrap();
@@ -179,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn a_quote_is_escaped_in_the_location_but_kept_in_the_name_as_pi_keeps_it() {
+    fn a_quote_is_escaped_in_the_location_but_kept_in_the_name() {
         let location = Path::new("/tmp/say \"hi\"/SKILL.md");
         let text =
             invocation_text("hi", location, location.parent().unwrap(), "Body", "now").unwrap();

@@ -4,6 +4,11 @@ use quip_runtime::{
     settings::ExtensionSettings,
 };
 
+/// The legacy harness's agent and project skill directories, paths another
+/// tool writes.
+const COMPAT_AGENT_SKILLS: &str = ".pi/agent/skills";
+const COMPAT_PROJECT_SKILLS: &str = ".pi/skills";
+
 fn write(path: &std::path::Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, body).unwrap();
@@ -602,8 +607,9 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
         ]}})
         .to_string(),
     );
-    // Pi's user roots, Quip's config directory's in `pi` mode, and the
-    // chat's project roots, where a project skill cannot shadow a user's.
+    // The user roots, with Markdown files directly in Quip's config
+    // directory's, and the chat's project roots, where a project skill
+    // cannot shadow a user's.
     write(
         &f.paths.config.join("skills/notes.md"),
         "---\nname: notes\ndescription: Take notes\n---\nbody",
@@ -620,7 +626,7 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
     );
     skill(
         &f.cwd,
-        ".pi/skills/review",
+        &format!("{COMPAT_PROJECT_SKILLS}/review"),
         "name: review\ndescription: Project",
     );
     fs::create_dir(f.cwd.join(".git")).unwrap();
@@ -676,7 +682,7 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
     assert_eq!(invocable, offered);
     // Each user source is offered, in discovery's order, then the project
     // roots, ahead of any source that turns search last. The index names a
-    // Pi root's kind only.
+    // user root's kind only.
     let names: Vec<_> = offered.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
         names[..6],
@@ -712,12 +718,12 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
     daemon.stop().await;
 }
 
-/// Pi's user roots and the chat's project roots, an `.agents/skills` in the
+/// The user roots and the chat's project roots, an `.agents/skills` in the
 /// working directory and in each ancestor up to the Git root: the inventory
 /// lists a project skill as `project`, a project skill a user skill shadows
-/// as Pi's collision, and `/skill:` sends either.
+/// as a collision, and `/skill:` sends either.
 #[tokio::test]
-async fn project_and_pi_user_skills_are_listed_with_their_scope_and_expand() {
+async fn project_and_legacy_user_skills_are_listed_with_their_scope_and_expand() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
     let repo = f.cwd.parent().unwrap();
@@ -727,15 +733,15 @@ async fn project_and_pi_user_skills_are_listed_with_their_scope_and_expand() {
         &notes,
         "---\nname: notes\ndescription: Take notes\n---\nNote it.",
     );
-    let pi = skill(
+    let legacy = skill(
         &home,
-        ".pi/agent/skills/pi",
-        "name: pi\ndescription: From Pi's agent directory",
+        &format!("{COMPAT_AGENT_SKILLS}/legacy"),
+        "name: legacy\ndescription: From the legacy agent directory",
     );
     let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
     let shadowed = skill(
         &f.cwd,
-        ".pi/skills/edit",
+        &format!("{COMPAT_PROJECT_SKILLS}/edit"),
         "name: edit\ndescription: Project edit",
     );
     let local = skill(
@@ -766,7 +772,7 @@ async fn project_and_pi_user_skills_are_listed_with_their_scope_and_expand() {
             .collect::<Vec<_>>(),
         [
             ("notes", notes.as_str(), ResourceScope::User),
-            ("pi", pi.as_str(), ResourceScope::User),
+            ("legacy", legacy.as_str(), ResourceScope::User),
             ("edit", edit.as_str(), ResourceScope::User),
             ("local", local.as_str(), ResourceScope::Project),
             ("ancestor", ancestor.as_str(), ResourceScope::Project),
@@ -787,15 +793,15 @@ async fn project_and_pi_user_skills_are_listed_with_their_scope_and_expand() {
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:local go").await,
-        Ok(Some(pi_block("local", &local, "body", "go")))
+        Ok(Some(expected_block("local", &local, "body", "go")))
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:notes").await,
-        Ok(Some(pi_block("notes", &notes, "Note it.", "")))
+        Ok(Some(expected_block("notes", &notes, "Note it.", "")))
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:edit").await,
-        Ok(Some(pi_block("edit", &edit, "body", "")))
+        Ok(Some(expected_block("edit", &edit, "body", "")))
     );
     drop(client);
     daemon.stop().await;
@@ -1055,9 +1061,9 @@ async fn expansion(
     }
 }
 
-/// Pi's block for `/skill:<name> <args>`, naming the file where discovery
+/// The block for `/skill:<name> <args>`, naming the file where discovery
 /// found it and that file's directory.
-fn pi_block(name: &str, location: &str, body: &str, args: &str) -> String {
+fn expected_block(name: &str, location: &str, body: &str, args: &str) -> String {
     let directory = std::path::Path::new(location).parent().unwrap().display();
     let block = format!(
         "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {directory}.\n\n{body}\n</skill>"
@@ -1070,7 +1076,7 @@ fn pi_block(name: &str, location: &str, body: &str, args: &str) -> String {
 }
 
 #[tokio::test]
-async fn skill_commands_expand_to_pis_block_before_templates() {
+async fn skill_commands_expand_to_their_block_before_templates() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
     let fixture = home.join(".codex/skills/fixture/SKILL.md");
@@ -1101,19 +1107,19 @@ async fn skill_commands_expand_to_pis_block_before_templates() {
     let body = "Use the fixture.\nThen stop.";
     assert_eq!(
         expand(&mut client, session.id, "/skill:fixture do it").await,
-        Ok(Some(pi_block("fixture", &fixture, body, "do it")))
+        Ok(Some(expected_block("fixture", &fixture, body, "do it")))
     );
     // Arguments are trimmed as JavaScript trims.
     assert_eq!(
         expand(&mut client, session.id, "/skill:fixture \u{3000}do\n it\t").await,
-        Ok(Some(pi_block("fixture", &fixture, body, "do\n it")))
+        Ok(Some(expected_block("fixture", &fixture, body, "do\n it")))
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:fixture").await,
-        Ok(Some(pi_block("fixture", &fixture, body, "")))
+        Ok(Some(expected_block("fixture", &fixture, body, "")))
     );
     // A tab stays part of the name, which no skill has, and the templates
-    // split at any whitespace, as Pi's do.
+    // split at any whitespace.
     assert_eq!(
         expand(&mut client, session.id, "/skill:fixture\tdo it").await,
         Ok(Some("template body".into()))
@@ -1121,7 +1127,7 @@ async fn skill_commands_expand_to_pis_block_before_templates() {
     // A skill the model may not load is still the user's to send.
     assert_eq!(
         expand(&mut client, session.id, "/skill:manual").await,
-        Ok(Some(pi_block("manual", &manual, "body", "")))
+        Ok(Some(expected_block("manual", &manual, "body", "")))
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:other first").await,
@@ -1155,8 +1161,8 @@ async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
         &home.join(".codex/skills/broken/SKILL.md"),
         &format!("{header}{}", "x".repeat(2 * 1024 * 1024)),
     );
-    // Pi reads a body that is not UTF-8 with U+FFFD in place of each
-    // invalid byte here, and sends the block.
+    // A body that is not UTF-8 is read with U+FFFD in place of each invalid
+    // byte here, and the block is sent.
     let bytes = home.join(".codex/skills/bytes/SKILL.md");
     fs::create_dir_all(bytes.parent().unwrap()).unwrap();
     fs::write(
@@ -1177,7 +1183,7 @@ async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:bytes now").await,
-        Ok(Some(pi_block(
+        Ok(Some(expected_block(
             "bytes",
             &bytes.to_string_lossy(),
             "\u{fffd}\u{fffd} body",
@@ -1191,7 +1197,7 @@ async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
             .unwrap_err()
             .message
     ));
-    // Pi then expands the command as a template, which a client asks for
+    // The command then expands as a template, which a client asks for
     // with `templates_only`. A template named after the skill expands only
     // then, and a skill that can be read does not expand at all.
     write(
@@ -1254,11 +1260,11 @@ async fn skill_commands_find_only_the_skills_the_chats_turns_would() {
     store.update(&snapshot.stamp, settings).unwrap();
     assert_eq!(
         expand(&mut client, session.id, "/skill:edit").await,
-        Ok(Some(pi_block("edit", &edit, "body", "")))
+        Ok(Some(expected_block("edit", &edit, "body", "")))
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:review").await,
-        Ok(Some(pi_block("review", &review, "body", "")))
+        Ok(Some(expected_block("review", &review, "body", "")))
     );
     // A chat without a captured HOME has no global skills.
     let homeless = f.session(&mut client).await;
@@ -1291,7 +1297,7 @@ async fn skill_commands_find_only_the_skills_the_chats_turns_would() {
     break_settings(&f);
     assert_eq!(
         expand(&mut client, session.id, "/skill:edit").await,
-        Ok(Some(pi_block("edit", &edit, "body", "")))
+        Ok(Some(expected_block("edit", &edit, "body", "")))
     );
     assert!(matches!(
         expand(&mut client, session.id, "/skill:review").await,

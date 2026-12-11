@@ -1,8 +1,10 @@
-//! Expected rows come from Pi 1.8.0: `InteractiveMode.showLoadedResources`
-//! run with Node over the same resources, with `HOME=/home/u`, and drawn by
-//! pi-tui's `Container` at the same width. Pi's sources are local (`user`,
-//! `project`), `cli` for Quip's `path` scope, and `plugin:x` drawn as Pi
-//! draws an npm or git package. Each row is its style runs, with trailing
+//! Expected rows come from the reference agent 1.8.0:
+//! `InteractiveMode.showLoadedResources` run with Node over the same resources,
+//! with `HOME=/home/u`, and drawn by the reference TUI's `Container` at the
+//! same width. The reference agent's sources are local (`user`, `project`),
+//! `cli` for Quip's `path` scope, and `plugin:x` drawn as the reference agent
+//! draws an npm or git package. The fixture's hidden directories are renamed
+//! to others of the same length. Each row is its style runs, with trailing
 //! spaces trimmed.
 
 use super::*;
@@ -88,19 +90,22 @@ fn diagnostic(
     }
 }
 
-/// The resources the Pi fixture loads.
+/// The resources the reference fixture loads.
 fn fixture() -> ResourceInventory {
     use ResourceScope::{Path, Project, User};
     ResourceInventory {
         instructions: vec![
-            "/home/u/.pi/agent/AGENTS.md".into(),
+            "/home/u/.ag/agent/AGENTS.md".into(),
             "/home/u/AGENTS.md".into(),
             "/home/u/proj/AGENTS.md".into(),
             "/home/u/proj/sub/CLAUDE.md".into(),
         ],
         templates: vec![
-            template("review", "/home/u/proj/.pi/prompts/review.md"),
-            template("fix", "/home/u/.pi/agent/prompts/fix.md"),
+            template(
+                "review",
+                &format!("/home/u/proj/{COMPAT_PROJECT_PROMPTS}/review.md"),
+            ),
+            template("fix", "/home/u/.ag/agent/prompts/fix.md"),
             template("draft", "/home/u/proj/.quip/prompts/draft.md"),
             template("extra", "/home/u/more/extra.md"),
         ],
@@ -108,7 +113,7 @@ fn fixture() -> ResourceInventory {
             skill("zeta", "/home/u/.quip/skills/zeta/SKILL.md", User, None),
             skill(
                 "alpha",
-                "/home/u/proj/.pi/skills/alpha/SKILL.md",
+                "/home/u/proj/.ag/skills/alpha/SKILL.md",
                 Project,
                 None,
             ),
@@ -125,7 +130,7 @@ fn fixture() -> ResourceInventory {
             collision(
                 "zeta",
                 "/home/u/.quip/skills/zeta/SKILL.md",
-                "/home/u/.pi/agent/skills/zeta/SKILL.md",
+                "/home/u/.ag/agent/skills/zeta/SKILL.md",
             ),
             diagnostic(
                 DiagnosticSeverity::Warning,
@@ -146,7 +151,7 @@ fn fixture() -> ResourceInventory {
         ],
         prompt_diagnostics: vec![collision(
             "fix",
-            "/home/u/.pi/agent/prompts/fix.md",
+            "/home/u/.ag/agent/prompts/fix.md",
             "/home/u/more/fix.md",
         )],
         extensions: vec![ExtensionInfo {
@@ -244,22 +249,22 @@ fn fixture_rows(width: u16, expanded: bool) -> Vec<Line<'static>> {
 }
 
 #[test]
-fn collapsed_listing_matches_pi() {
+fn collapsed_listing_matches_the_reference() {
     assert_rows(&fixture_rows(60, false), COLLAPSED_60);
 }
 
 #[test]
-fn expanded_listing_matches_pi() {
+fn expanded_listing_matches_the_reference() {
     assert_rows(&fixture_rows(60, true), EXPANDED_60);
 }
 
 #[test]
-fn narrow_listing_wraps_as_pi() {
+fn narrow_listing_wraps_as_the_reference() {
     assert_rows(&fixture_rows(30, true), EXPANDED_30);
 }
 
 #[test]
-fn wrapping_keeps_pi_empty_rows_and_breaks_around_cjk() {
+fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
     let inventory = ResourceInventory {
         instructions: vec![
             "/w/資料/日本語のメモ.md".into(),
@@ -283,9 +288,9 @@ fn wrapping_keeps_pi_empty_rows_and_breaks_around_cjk() {
     };
     assert_rows(&rows(&inventory), CJK_20);
 
-    // A colored row broken at a space keeps Pi's escape codes, so the word
-    // wider than a row after it leaves an empty row; the default-colored
-    // path after a collision mark does not.
+    // A colored row broken at a space keeps the reference agent's escape codes,
+    // so the word wider than a row after it leaves an empty row; the
+    // default-colored path after a collision mark does not.
     let inventory = ResourceInventory {
         instructions: vec![
             format!("/w/{}", "a".repeat(27)),
@@ -311,9 +316,9 @@ fn wrapping_keeps_pi_empty_rows_and_breaks_around_cjk() {
 
 #[test]
 fn trailing_spaces_leave_an_empty_row_only_while_the_color_stays_open() {
-    // Pi's color closes with a line's trailing spaces, so dropping them at a
-    // break leaves no escape codes for another row. Before a newline the
-    // color is still open, and the next row starts with its codes.
+    // The reference agent's color closes with a line's trailing spaces, so
+    // dropping them at a break leaves no escape codes for another row. Before a
+    // newline the color is still open, and the next row starts with its codes.
     let issues = vec!["0I2to 料국料の中 어のメ킬本メ   ".to_owned()];
     let inventory = ResourceInventory {
         skill_diagnostics: vec![
@@ -329,7 +334,7 @@ fn trailing_spaces_leave_an_empty_row_only_while_the_color_stays_open() {
 }
 
 #[test]
-fn quip_sections_follow_pi_diagnostics_in_order() {
+fn quip_sections_follow_the_daemon_diagnostics_in_order() {
     let inventory = ResourceInventory {
         context_diagnostics: vec![diagnostic(
             DiagnosticSeverity::Warning,
@@ -340,8 +345,8 @@ fn quip_sections_follow_pi_diagnostics_in_order() {
         ..fixture()
     };
     let issues = vec!["Extension commands are unavailable: timed out".to_owned()];
-    // The loaded theme carries its source, as Pi's loaded themes do; the
-    // skipped one does not.
+    // The loaded theme carries its source, as the reference agent's loaded
+    // themes do; the skipped one does not.
     let client = ClientResources {
         sources: vec![
             ClientSource {
@@ -349,7 +354,7 @@ fn quip_sections_follow_pi_diagnostics_in_order() {
                 scope: ResourceScope::User,
             },
             ClientSource {
-                path: "/home/u/proj/.pi/themes/dark.json".into(),
+                path: "/home/u/proj/.ag/themes/dark.json".into(),
                 scope: ResourceScope::Project,
             },
         ],
@@ -367,7 +372,7 @@ fn quip_sections_follow_pi_diagnostics_in_order() {
                 diagnostic: collision(
                     "solarized",
                     "/home/u/.quip/themes/solarized.json",
-                    "/home/u/.pi/agent/themes/solarized.json",
+                    "/home/u/.ag/agent/themes/solarized.json",
                 ),
             },
         ],
@@ -386,7 +391,7 @@ fn quip_sections_follow_pi_diagnostics_in_order() {
             "[Theme conflicts]",
             "  \"solarized\" collision:",
             "    ✓ user ~/.quip/themes/solarized.json",
-            "    ✗ ~/.pi/agent/themes/solarized.json (skipped)",
+            "    ✗ ~/.ag/agent/themes/solarized.json (skipped)",
             "",
             "[Keybinding issues]",
             "  ~/.quip/keybindings.toml",
@@ -412,7 +417,7 @@ fn quip_sections_follow_pi_diagnostics_in_order() {
 fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
     let legacy = ResourceInventory {
         diagnostics: vec![
-            "/home/u/proj/.pi/prompts/fix.md: prompt /fix already loaded from /home/u/a.md".into(),
+            "/home/u/proj/.ag/prompts/fix.md: prompt /fix already loaded from /home/u/a.md".into(),
         ],
         ..Default::default()
     };
@@ -421,7 +426,7 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
         text(&rows),
         [
             "[Resource diagnostics]",
-            "  /home/u/proj/.pi/prompts/fix.md: prompt /fix already loaded from /home/u/a.md",
+            "  /home/u/proj/.ag/prompts/fix.md: prompt /fix already loaded from /home/u/a.md",
             "",
         ]
     );
@@ -475,7 +480,10 @@ fn a_template_lists_in_the_group_the_daemon_sends() {
                 ResourceScope::Project,
             ),
             // From a daemon that predates the field.
-            template("guessed", "/home/u/proj/.pi/prompts/guessed.md"),
+            template(
+                "guessed",
+                &format!("/home/u/proj/{COMPAT_PROJECT_PROMPTS}/guessed.md"),
+            ),
         ],
         prompt_diagnostics: vec![diagnostic(
             DiagnosticSeverity::Warning,
@@ -538,28 +546,35 @@ fn extensions_list_by_name_collapsed_and_by_path_expanded() {
 fn working_directory_templates_are_project_templates() {
     let inventory = ResourceInventory::default();
     let listing = listing(&inventory, &[], &NO_CLIENT);
+    let legacy = |rest: &str| format!("/home/u/proj/{COMPAT_PROJECT_PROMPTS}/{rest}");
     for (path, scope) in [
-        ("/home/u/proj/.quip/prompts/a.md", ResourceScope::Project),
-        ("/home/u/proj/.pi/prompts/a.md", ResourceScope::Project),
-        ("/home/u/proj/.pi/prompts/nested/a.md", ResourceScope::User),
-        ("/home/u/proj/prompts/a.md", ResourceScope::User),
-        ("/home/u/.quip/prompts/a.md", ResourceScope::User),
-        ("/home/u/.pi/agent/prompts/a.md", ResourceScope::User),
+        (
+            "/home/u/proj/.quip/prompts/a.md".to_owned(),
+            ResourceScope::Project,
+        ),
+        (legacy("a.md"), ResourceScope::Project),
+        (legacy("nested/a.md"), ResourceScope::User),
+        ("/home/u/proj/prompts/a.md".to_owned(), ResourceScope::User),
+        ("/home/u/.quip/prompts/a.md".to_owned(), ResourceScope::User),
+        (
+            "/home/u/.ag/agent/prompts/a.md".to_owned(),
+            ResourceScope::User,
+        ),
     ] {
-        assert_eq!(listing.guessed_template_scope(path), scope, "{path}");
+        assert_eq!(listing.guessed_template_scope(&path), scope, "{path}");
     }
     let unknown = Listing {
         cwd: None,
         ..listing
     };
     assert_eq!(
-        unknown.guessed_template_scope("/home/u/proj/.pi/prompts/a.md"),
+        unknown.guessed_template_scope(&legacy("a.md")),
         ResourceScope::User
     );
 }
 
 #[test]
-fn paths_shorten_as_pi_shortens_them() {
+fn paths_shorten_under_the_home_directory() {
     let inventory = ResourceInventory::default();
     let listing = listing(&inventory, &[], &NO_CLIENT);
     assert_eq!(listing.display("/home/u"), "~");
@@ -624,7 +639,7 @@ fn listing_text_is_terminal_safe() {
 }
 
 #[test]
-fn tabs_are_three_spaces_as_in_pi() {
+fn tabs_are_three_spaces() {
     let inventory = ResourceInventory {
         instructions: vec!["/home/u/proj/a\tb.md".into()],
         skill_diagnostics: vec![diagnostic(
@@ -672,7 +687,7 @@ fn the_listing_is_drawn_again_only_when_an_input_changes() {
     // The listing reads each of these fields, and changes with each.
     app.resources.templates = vec![template(
         "review",
-        "/project with spaces/.pi/prompts/review.md",
+        "/project with spaces/.quip/prompts/review.md",
     )];
     assert_eq!(
         draw(&mut app, 60),
@@ -734,7 +749,7 @@ fn listing_follows_the_header_and_ctrl_o() {
             instructions: vec!["/project with spaces/AGENTS.md".into()],
             templates: vec![template(
                 "review",
-                "/project with spaces/.pi/prompts/review.md",
+                "/project with spaces/.quip/prompts/review.md",
             )],
             ..Default::default()
         },
@@ -747,7 +762,8 @@ fn listing_follows_the_header_and_ctrl_o() {
         .iter()
         .position(|row| row.contains("Quip can explain its own features"))
         .unwrap();
-    // The header ends with a blank row, and Pi adds one before `[Context]`.
+    // The header ends with a blank row, and the reference agent adds one before
+    // `[Context]`.
     assert_eq!(
         collapsed[intro + 1..intro + 12],
         [
@@ -809,7 +825,7 @@ fn listing_follows_the_header_and_ctrl_o() {
 const COLLAPSED_60: Expected = &[
     &[],
     &[("mdHeading", "[Context]")],
-    &[("dim", "  ~/.pi/agent/AGENTS.md, ~/AGENTS.md, AGENTS.md,")],
+    &[("dim", "  ~/.ag/agent/AGENTS.md, ~/AGENTS.md, AGENTS.md,")],
     &[("dim", "sub/CLAUDE.md")],
     &[],
     &[("mdHeading", "[Skills]")],
@@ -831,7 +847,7 @@ const COLLAPSED_60: Expected = &[
     &[
         ("dim", "    "),
         ("warning", "✗"),
-        ("default", " ~/.pi/agent/skills/zeta/SKILL.md (skipped)"),
+        ("default", " ~/.ag/agent/skills/zeta/SKILL.md (skipped)"),
     ],
     &[
         ("dim", "    "),
@@ -859,7 +875,7 @@ const COLLAPSED_60: Expected = &[
     &[
         ("dim", "    "),
         ("success", "✓"),
-        ("default", " user ~/.pi/agent/prompts/fix.md"),
+        ("default", " user ~/.ag/agent/prompts/fix.md"),
     ],
     &[
         ("dim", "    "),
@@ -878,14 +894,14 @@ const COLLAPSED_60: Expected = &[
 const EXPANDED_60: Expected = &[
     &[],
     &[("mdHeading", "[Context]")],
-    &[("dim", "  ~/.pi/agent/AGENTS.md")],
+    &[("dim", "  ~/.ag/agent/AGENTS.md")],
     &[("dim", "  ~/AGENTS.md")],
     &[("dim", "  ~/proj/AGENTS.md")],
     &[("dim", "  ~/proj/sub/CLAUDE.md")],
     &[],
     &[("mdHeading", "[Skills]")],
     &[("default", "  "), ("accent", "project")],
-    &[("dim", "    ~/proj/.pi/skills/alpha/SKILL.md")],
+    &[("dim", "    ~/proj/.ag/skills/alpha/SKILL.md")],
     &[("default", "  "), ("accent", "user")],
     &[("dim", "    ~/.quip/skills/zeta/SKILL.md")],
     &[("dim", "    /opt/skills/beta/SKILL.md")],
@@ -919,7 +935,7 @@ const EXPANDED_60: Expected = &[
     &[
         ("dim", "    "),
         ("warning", "✗"),
-        ("default", " ~/.pi/agent/skills/zeta/SKILL.md (skipped)"),
+        ("default", " ~/.ag/agent/skills/zeta/SKILL.md (skipped)"),
     ],
     &[
         ("dim", "    "),
@@ -947,7 +963,7 @@ const EXPANDED_60: Expected = &[
     &[
         ("dim", "    "),
         ("success", "✓"),
-        ("default", " user ~/.pi/agent/prompts/fix.md"),
+        ("default", " user ~/.ag/agent/prompts/fix.md"),
     ],
     &[
         ("dim", "    "),
@@ -966,7 +982,7 @@ const EXPANDED_60: Expected = &[
 const EXPANDED_30: Expected = &[
     &[],
     &[("mdHeading", "[Context]")],
-    &[("dim", "  ~/.pi/agent/AGENTS.md")],
+    &[("dim", "  ~/.ag/agent/AGENTS.md")],
     &[("dim", "  ~/AGENTS.md")],
     &[("dim", "  ~/proj/AGENTS.md")],
     &[("dim", "  ~/proj/sub/CLAUDE.md")],
@@ -974,7 +990,7 @@ const EXPANDED_30: Expected = &[
     &[("mdHeading", "[Skills]")],
     &[("default", "  "), ("accent", "project")],
     &[],
-    &[("dim", "~/proj/.pi/skills/alpha/SKILL.")],
+    &[("dim", "~/proj/.ag/skills/alpha/SKILL.")],
     &[("dim", "md")],
     &[("default", "  "), ("accent", "user")],
     &[],
@@ -1004,7 +1020,7 @@ const EXPANDED_30: Expected = &[
     &[("dim", "    "), ("success", "✓"), ("default", " user")],
     &[("default", "~/.quip/skills/zeta/SKILL.md")],
     &[("dim", "    "), ("warning", "✗")],
-    &[("default", "~/.pi/agent/skills/zeta/SKILL.")],
+    &[("default", "~/.ag/agent/skills/zeta/SKILL.")],
     &[("default", "md (skipped)")],
     &[("dim", "    "), ("warning", "✗")],
     &[("default", "~/.claude/skills/zeta/SKILL.md")],
@@ -1029,7 +1045,7 @@ const EXPANDED_30: Expected = &[
     &[("warning", "[Prompt conflicts]")],
     &[("warning", "  \"fix\" collision:")],
     &[("dim", "    "), ("success", "✓"), ("default", " user")],
-    &[("default", "~/.pi/agent/prompts/fix.md")],
+    &[("default", "~/.ag/agent/prompts/fix.md")],
     &[
         ("dim", "    "),
         ("warning", "✗"),
@@ -1092,9 +1108,9 @@ const WRAPPED_30: Expected = &[
 ];
 
 /// The rows for the extensions of
-/// `extensions_list_by_name_collapsed_and_by_path_expanded`: their sorted
-/// names collapsed, so two that run one interpreter stay apart, and Pi's
-/// display paths in scope groups expanded.
+/// `extensions_list_by_name_collapsed_and_by_path_expanded`: their sorted names
+/// collapsed, so two that run one interpreter stay apart, and the reference
+/// agent's display paths in scope groups expanded.
 const EXTENSIONS_COLLAPSED: Expected = &[
     &[("mdHeading", "[Extensions]")],
     &[(

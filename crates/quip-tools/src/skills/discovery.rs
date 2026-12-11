@@ -15,6 +15,8 @@ const PROJECT_LIMIT: &str = "project skill limit reached; later project skills w
 /// Directories, from the working directory up, whose `.agents/skills` can be
 /// project roots.
 const MAX_PROJECT_ANCESTORS: usize = 128;
+/// The legacy project directory's skill root, a path another tool writes.
+const COMPAT_PROJECT_SKILLS: &str = ".pi/skills";
 
 /// Extra paths take precedence, then the user roots, then Codex, Claude,
 /// installed Claude plugins, then the chat's project roots, so a project
@@ -43,7 +45,7 @@ pub fn discover_with_cancellation(
     if !paths.home.is_absolute()
         || !paths.codex.is_absolute()
         || !paths.claude.is_absolute()
-        || [&paths.cwd, &paths.quip_config, &paths.pi_agent]
+        || [&paths.cwd, &paths.quip_config, &paths.compat_agent]
             .into_iter()
             .flatten()
             .any(|path| !path.is_absolute())
@@ -184,10 +186,10 @@ enum Collection {
     /// Quip's walker: each `SKILL.md`, skipping hidden directories other than
     /// `.system`, and dependency and build trees.
     Quip,
-    /// Pi's `collectSkillEntries` in `pi` mode, for a root of its own: also
-    /// Markdown files directly in the root.
-    Pi,
-    /// Pi's `collectSkillEntries` in `agents` mode, for an `.agents/skills`
+    /// The reference agent's `collectSkillEntries` for a root of its own:
+    /// also Markdown files directly in the root.
+    Direct,
+    /// The reference agent's `collectSkillEntries` for an `.agents/skills`
     /// root: also Markdown files below the root.
     Agents,
 }
@@ -210,7 +212,7 @@ impl Root {
         }
     }
 
-    fn pi(path: PathBuf, collection: Collection, project: bool) -> Self {
+    fn listed(path: PathBuf, collection: Collection, project: bool) -> Self {
         let root = path.clone();
         Self {
             path,
@@ -225,17 +227,18 @@ impl Root {
     }
 }
 
-/// Pi's user roots, in Pi's order after Quip's own: Quip's and Pi's
-/// `skills` directories in `pi` mode, then `~/.agents/skills` in `agents`
-/// mode.
+/// The user roots after Quip's own: the `skills` directories of Quip's
+/// config directory and the legacy agent directory as [`Collection::Direct`]
+/// roots, then `~/.agents/skills` as an [`Collection::Agents`] root.
 fn user_roots(paths: &SkillPaths) -> Vec<Root> {
-    let skills = |directory: &PathBuf| Root::pi(directory.join("skills"), Collection::Pi, false);
+    let skills =
+        |directory: &PathBuf| Root::listed(directory.join("skills"), Collection::Direct, false);
     paths
         .quip_config
         .iter()
         .map(skills)
-        .chain(paths.pi_agent.iter().map(skills))
-        .chain([Root::pi(
+        .chain(paths.compat_agent.iter().map(skills))
+        .chain([Root::listed(
             paths.home.join(".agents/skills"),
             Collection::Agents,
             false,
@@ -243,12 +246,14 @@ fn user_roots(paths: &SkillPaths) -> Vec<Root> {
         .collect()
 }
 
-/// The chat's project roots: `.quip/skills` and `.pi/skills` in `cwd` in
-/// `pi` mode, then `.agents/skills` in `cwd` and each ancestor up to the
-/// directory that holds `.git`, or the filesystem root outside a repository,
-/// in `agents` mode. As Pi leaves `~/.agents/skills` out of the ancestors, a
-/// root that is also a user root is left out, whether or not user roots are
-/// searched, so `skills.project = false` never turns off a user's skills.
+/// The chat's project roots: `.quip/skills` and the legacy project
+/// directory's `skills` in `cwd` as [`Collection::Direct`] roots, then
+/// `.agents/skills` in `cwd` and each ancestor up to the directory that holds
+/// `.git`, or the filesystem root outside a repository, as
+/// [`Collection::Agents`] roots. As `~/.agents/skills` is left out of the
+/// ancestors, a root that is also a user root is left out, whether or not
+/// user roots are searched, so `skills.project = false` never turns off a
+/// user's skills.
 fn project_roots(
     cwd: &Path,
     user: &[Root],
@@ -258,18 +263,18 @@ fn project_roots(
     let mut git_root = None;
     for directory in &ancestors {
         super::check_cancelled(cancellation)?;
-        // Pi's `existsSync`, which follows a symbolic link and reads any error as absent.
+        // Like `existsSync`, this follows a symbolic link and reads any error as absent.
         if directory.join(".git").try_exists().unwrap_or(false) {
             git_root = Some(*directory);
             break;
         }
     }
     let mut roots = vec![
-        Root::pi(cwd.join(".quip/skills"), Collection::Pi, true),
-        Root::pi(cwd.join(".pi/skills"), Collection::Pi, true),
+        Root::listed(cwd.join(".quip/skills"), Collection::Direct, true),
+        Root::listed(cwd.join(COMPAT_PROJECT_SKILLS), Collection::Direct, true),
     ];
     for directory in ancestors {
-        roots.push(Root::pi(
+        roots.push(Root::listed(
             directory.join(".agents/skills"),
             Collection::Agents,
             true,
@@ -435,26 +440,26 @@ impl Walker<'_> {
             Collection::Quip => {
                 self.visit(&root.path, &root.source, root.plugin_root.as_deref(), 0);
             }
-            Collection::Pi | Collection::Agents => {
+            Collection::Direct | Collection::Agents => {
                 let mut rules = IgnoreRules::new(&root.path);
                 self.collect(&root.path, root, &mut rules, 0);
             }
         }
     }
 
-    /// Pi's `collectSkillEntries` for `directory`, `depth` levels below
-    /// `root`. A `SKILL.md` that the ignore rules leave in makes the
-    /// directory one skill. Otherwise Markdown files directly in a `pi`-mode
-    /// root, or below an `agents`-mode root, are skills when they have a
-    /// description, and every other directory is walked, except hidden ones
-    /// and `node_modules`. As in Pi, a directory that cannot be read and a
-    /// symbolic link that cannot be followed, whether broken, looping or
-    /// barred, are passed over without a diagnostic.
+    /// The reference agent's `collectSkillEntries` for `directory`, `depth`
+    /// levels below `root`. A `SKILL.md` that the ignore rules leave in makes
+    /// the directory one skill. Otherwise Markdown files directly in a
+    /// [`Collection::Direct`] root, or below an [`Collection::Agents`] root,
+    /// are skills when they have a description, and every other directory is
+    /// walked, except hidden ones and `node_modules`. A directory that cannot
+    /// be read and a symbolic link that cannot be followed, whether broken,
+    /// looping or barred, are passed over without a diagnostic.
     fn collect(&mut self, directory: &Path, root: &Root, rules: &mut IgnoreRules, depth: usize) {
         if self.stopped() {
             return;
         }
-        // Pi's `existsSync`, false for any error, also below a file such as
+        // Like `existsSync`, false for any error, also below a file such as
         // `.agents`.
         let Ok(meta) = fs::metadata(directory) else {
             return;
@@ -483,8 +488,8 @@ impl Walker<'_> {
         if rules.hides(directory) {
             return;
         }
-        // Pi's `readdirSync` either lists the whole directory or fails, and
-        // Pi then passes the directory over.
+        // Like `readdirSync`, this lists the whole directory or fails, and a
+        // directory that fails is passed over.
         let Ok(children) = fs::read_dir(directory) else {
             return;
         };
@@ -501,7 +506,7 @@ impl Walker<'_> {
             if !self.charge_path(&path) {
                 return;
             }
-            // The listing's own type for the entry, as Pi's `Dirent` gives it.
+            // The listing's own type for the entry, as a `Dirent` gives it.
             if let Ok(kind) = entry.file_type() {
                 entries.push((path, kind));
             }
@@ -516,7 +521,7 @@ impl Walker<'_> {
             return;
         }
         let markdown_here = match root.collection {
-            Collection::Pi => depth == 0,
+            Collection::Direct => depth == 0,
             Collection::Agents => depth > 0,
             Collection::Quip => false,
         };
@@ -656,8 +661,8 @@ impl Walker<'_> {
 
     /// Reads the skill at `origin`. A Markdown file other than `SKILL.md`
     /// that cannot be read as a skill, such as one without frontmatter or a
-    /// description, is passed over without a diagnostic, as Pi passes over
-    /// such files; one it cannot open is still reported.
+    /// description, is passed over without a diagnostic; one it cannot open
+    /// is still reported.
     fn add(&mut self, origin: &Path, source: &SkillSource, plugin_root: Option<&Path>) {
         if super::check_cancelled(self.cancellation).is_err() {
             return;
@@ -694,8 +699,8 @@ impl Walker<'_> {
         if !self.files.insert(identity) {
             return Ok(());
         }
-        // As Pi names a skill without a `name` by the directory it found
-        // the file in, not the one a symbolic link leads to.
+        // A skill without a `name` is named by the directory it was found
+        // in, not the one a symbolic link leads to.
         let fallback = origin
             .parent()
             .and_then(Path::file_name)
@@ -779,9 +784,9 @@ enum EntryKind {
     Other,
 }
 
-/// What a listed entry is to Pi's `collectSkillEntries`: the listing's type,
-/// or a symbolic link's target's, and `None` for a link that cannot be
-/// followed, which Pi passes over.
+/// What a listed entry is to `collectSkillEntries`: the listing's type, or
+/// a symbolic link's target's, and `None` for a link that cannot be
+/// followed, which is passed over.
 fn entry_kind(path: &Path, kind: fs::FileType) -> Option<EntryKind> {
     let kind = if kind.is_symlink() {
         fs::metadata(path).ok()?.file_type()

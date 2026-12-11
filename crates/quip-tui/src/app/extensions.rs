@@ -43,7 +43,8 @@ impl App {
         if menu_open {
             self.refresh_completion();
         }
-        // A tab becomes three spaces, as Pi's listing draws it.
+        // A tab becomes three spaces, as the reference agent's listing draws
+        // it.
         self.extension_issues = diagnostics
             .iter()
             .map(|issue| safe_text(&issue.replace('\t', "   ")))

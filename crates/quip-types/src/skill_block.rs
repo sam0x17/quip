@@ -1,13 +1,14 @@
-//! Recognize the user text that Pi 1.8.0's `/skill:name` command sends, so
-//! clients and exports can show it as a skill block. The command's split and
+//! Recognize the user text that a `/skill:name` command sends, as version
+//! 1.8.0 of the reference agent writes it, so clients and exports can show it
+//! as a skill block. The command's split and
 //! the error for a skill that could not be read are here too, so the daemon
 //! that expands the command and the clients that send it agree on both.
 //!
-//! [`parse_skill_block`] ports Pi's `parseSkillBlock`
+//! [`parse_skill_block`] ports the reference agent's `parseSkillBlock`
 //! (`dist/core/agent-session.js`) and its regular expression
 //! `^<skill name="([^"]+)" location="([^"]+)">\n([\s\S]*?)\n<\/skill>(?:\n\n([\s\S]+))?$`
-//! without a regex engine. See PI-LICENSE in this directory for the upstream
-//! MIT notice.
+//! without a regex engine. See UPSTREAM-LICENSE in this directory for the
+//! upstream MIT notice.
 
 /// The parts of a message that a `/skill:name` command expanded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +19,7 @@ pub struct SkillBlock<'a> {
     /// Everything between the opening line and the closing `</skill>`: the
     /// base-directory line, a blank line and the skill's instructions.
     pub content: &'a str,
-    /// The command's arguments, which Pi shows as a separate user message.
+    /// The command's arguments, which clients show as a separate user message.
     /// Trimmed as JavaScript trims; `None` when nothing is left.
     pub args: Option<&'a str>,
 }
@@ -32,7 +33,7 @@ pub struct SkillHeader<'a> {
 
 const CLOSE: &str = "\n</skill>";
 
-/// Split `/skill:name args` as Pi's `_expandSkillCommand` does: `None` unless
+/// Split `/skill:name args` as `_expandSkillCommand` does: `None` unless
 /// `input` starts with `/skill:`. The name runs to the first space, U+0020
 /// only, so a tab or a newline stays part of it, and the arguments are the
 /// rest, untrimmed.
@@ -45,10 +46,10 @@ const LOAD_ERROR_NAME: &str = "Skill \"";
 const LOAD_ERROR_REASON: &str = "\" could not be loaded: ";
 
 /// The error a daemon answers `/skill:name` with when the skill exists but
-/// its file could not be read. Pi reports such an error and then expands
-/// the command as a prompt template, or sends it as typed when no template
-/// has its name, so a client that recognizes it with [`is_skill_load_error`]
-/// does the same, asking for the template with `templates_only`.
+/// its file could not be read. A client that recognizes it with
+/// [`is_skill_load_error`] reports it and then expands the command as a
+/// prompt template, asking for the template with `templates_only`, or sends
+/// it as typed when no template has its name.
 pub fn skill_load_error(name: &str, reason: &str) -> String {
     format!("{LOAD_ERROR_NAME}{name}{LOAD_ERROR_REASON}{reason}")
 }
@@ -61,7 +62,7 @@ pub fn is_skill_load_error(name: &str, message: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(LOAD_ERROR_REASON))
 }
 
-/// Match the whole of `text` as Pi's skill-block pattern does.
+/// Match the whole of `text` as the skill-block pattern does.
 ///
 /// The content ends at the first `\n</skill>` that is followed by the end of
 /// the text, or by a blank line and at least one more character, which become
@@ -97,7 +98,7 @@ pub fn parse_skill_block(text: &str) -> Option<SkillBlock<'_>> {
 }
 
 /// Match only the first line of `text`, up to its first `\n` or the end of a
-/// preview cut short there, against the opening of Pi's pattern. A name or
+/// preview cut short there, against the opening of the pattern. A name or
 /// location that continues onto another line does not match.
 pub fn parse_skill_header(text: &str) -> Option<SkillHeader<'_>> {
     let line = text.split_once('\n').map_or(text, |(line, _)| line);
@@ -142,10 +143,11 @@ mod tests {
         })
     }
 
-    // Each expectation is what Pi 1.8.0's own `parseSkillBlock` returned for
-    // the same text under Node, with `userMessage` as `args`.
+    // Each expectation is what the reference agent 1.8.0's own
+    // `parseSkillBlock` returned for the same text under Node, with
+    // `userMessage` as `args`.
     #[test]
-    fn blocks_match_pi_with_and_without_args() {
+    fn blocks_match_the_reference_with_and_without_args() {
         assert_eq!(
             parse_skill_block(
                 "<skill name=\"fixture\" location=\"/p/SKILL.md\">\nReferences are relative to /p.\n\nBody\n</skill>"
@@ -239,8 +241,8 @@ mod tests {
         }
     }
 
-    // Each expectation is the `skillName` and `args` that Pi 1.8.0's
-    // `_expandSkillCommand` computes for the same text, before it trims the
+    // Each expectation is the `skillName` and `args` that the reference agent
+    // 1.8.0's `_expandSkillCommand` computes for the same text, before it trims the
     // arguments.
     #[test]
     fn skill_commands_split_at_the_first_ascii_space() {

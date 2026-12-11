@@ -1,5 +1,5 @@
 use super::*;
-use crate::trust::{ProjectEntry, discovery_root};
+use crate::trust::{ProjectEntry, discovery_root, scan::COMPAT_SETTINGS};
 use serde_json::{Value, json};
 use std::{cell::Cell, ffi::OsString, fs, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
@@ -1655,7 +1655,7 @@ fn the_view_carries_the_evaluation() {
     let fixture = Fixture::with_project();
     let session = SessionId::new();
     fixture.choose(session, ProjectTrustChoice::Trust);
-    write(&fixture.root.join(".pi/settings.json"), "{}");
+    write(&fixture.root.join(COMPAT_SETTINGS), "{}");
     let scan = fixture.scan();
     let evaluation = fixture.ask();
     let view = evaluation.view(session);
@@ -1672,7 +1672,9 @@ fn the_view_carries_the_evaluation() {
     assert_eq!(view.omitted_resources, 0);
     assert_eq!(
         view.diagnostics,
-        [".pi/settings.json: Pi project settings are not used"]
+        [format!(
+            "{COMPAT_SETTINGS}: legacy project settings are not used"
+        )]
     );
     assert_eq!(view.store_problem, None);
     assert_eq!(

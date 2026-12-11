@@ -86,11 +86,11 @@ fn metadata_only_discovery_and_explicit_body_load() {
     assert_eq!(loaded.skill, catalog.skills[0]);
 }
 
-// Pi reads the skill a `/skill:` command names with Node's UTF-8 decoder.
-// Each expectation is what Node 26's `readFileSync(path, "utf-8")` returns
+// The reference agent reads the skill a `/skill:` command names with Node's
+// UTF-8 decoder. Each expectation is what Node 26's `readFileSync(path, "utf-8")` returns
 // for the same bytes. The model's `load_skill` still needs UTF-8.
 #[test]
-fn a_user_reads_a_body_that_is_not_utf8_as_pi_does() {
+fn a_user_reads_a_body_that_is_not_utf8_as_node_does() {
     let fixture = Fixture::new();
     let header = "---\nname: bytes\ndescription: Bytes\n---\n";
     let path = fixture.raw(".codex/skills/bytes", header);
@@ -261,7 +261,7 @@ fn skill_blocks_name_the_discovered_path_through_a_symlinked_directory() {
             .contains("linked-skill-dir")
     );
 
-    // As Pi uses the path it found and its parent, not the link's target.
+    // The path it found and its parent are used, not the link's target.
     let loaded = catalog.load("fixture", Invocation::User).unwrap();
     let skill = &loaded.skill;
     let text = invocation_text(
@@ -431,15 +431,15 @@ fn bom_crlf_quoted_and_folded_yaml_and_nested_metadata_work() {
     assert_eq!(catalog.skills[1].description, "true");
 }
 
-// Discovery ends the frontmatter where Pi 1.8.0's extractFrontmatter does, so
-// `body` strips exactly the frontmatter discovery read. Which files load, and
-// their bodies, are what Pi's own loadSkillsFromDir and stripFrontmatter gave
-// for the same files under Node.
+// Discovery ends the frontmatter where the reference agent 1.8.0's
+// extractFrontmatter does, so `body` strips exactly the frontmatter discovery
+// read. Which files load, and their bodies, are what its own
+// loadSkillsFromDir and stripFrontmatter gave for the same files under Node.
 #[test]
-fn frontmatter_ends_at_the_line_where_pi_ends_it() {
+fn frontmatter_ends_at_the_line_where_the_reference_ends_it() {
     let fixture = Fixture::new();
     let cases = [
-        // A YAML document end does not close Pi's frontmatter, and nor does
+        // A YAML document end does not close the frontmatter, and nor does
         // anything after a second byte order mark.
         (
             "dots",
@@ -503,9 +503,10 @@ fn frontmatter_ends_at_the_line_where_pi_ends_it() {
             "---\r\nname: mixed-returns\r\ndescription: d\r\r---\r\nBody\r\n",
             Ok("Body"),
         ),
-        // Pi also opens frontmatter on a first line that only starts with
-        // three dashes and reads the rest of that line as YAML. Discovery
-        // refuses it, as it refuses YAML that Pi accepts.
+        // The reference agent also opens frontmatter on a first line that
+        // only starts with three dashes and reads the rest of that line as
+        // YAML. Discovery refuses it, as it refuses YAML the reference agent
+        // accepts.
         (
             "four-dash-opening",
             "----\nname: four-dash-opening\ndescription: d\n---\nBody\n",

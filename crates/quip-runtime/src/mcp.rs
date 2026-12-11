@@ -1050,8 +1050,8 @@ impl McpServers {
     /// the chat. The chat forgets its sessions, statuses and failures, and a
     /// task closes the sessions after any call they are answering. A connect
     /// or rediscovery a client started that still runs stops at once, closes
-    /// the server it started and records nothing, as Pi's reload closes
-    /// connections still connecting. Lightpanda is left alone.
+    /// the server it started and records nothing, so no connection still
+    /// connecting outlives the reload. Lightpanda is left alone.
     pub(crate) fn reload_chat(&mut self, session: SessionId) -> ChatReload {
         let Some(chat) = self.chats().get(&session).cloned() else {
             return ChatReload::Restarted;

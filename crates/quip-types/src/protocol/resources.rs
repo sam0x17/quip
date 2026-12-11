@@ -48,15 +48,16 @@ pub struct PromptTemplateInfo {
     pub argument_hint: Option<String>,
     pub path: String,
     /// The template's listing group: `project` for the working directory's
-    /// `.quip/prompts` and `.pi/prompts`, `user` for the Quip config and Pi
-    /// agent directories and the global `prompt_paths`, as Pi files global
-    /// settings, and `path` for a path given on the command line. A daemon
+    /// `.quip/prompts` and the legacy project directory's `prompts`, `user`
+    /// for the Quip config and legacy agent directories and the global
+    /// `prompt_paths`, which hold global settings, and `path` for a path
+    /// given on the command line. A daemon
     /// that predates it leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ResourceScope>,
 }
 
-/// Pi's three listing groups. Entries from global settings are `user`;
+/// The three listing groups. Entries from global settings are `user`;
 /// `path` is for paths given on the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,10 +73,10 @@ pub struct SkillInfo {
     /// One line, at most [`MAX_SKILL_DESCRIPTION_BYTES`].
     pub description: String,
     /// Lossy display of the `SKILL.md` path as discovery found it, before
-    /// symlinks are resolved, as Pi lists a skill's file.
+    /// symlinks are resolved.
     pub path: String,
     pub scope: ResourceScope,
-    /// `plugin:<name>` for a Claude plugin skill, drawn like a Pi package group.
+    /// `plugin:<name>` for a Claude plugin skill, drawn as a package group.
     pub package: Option<String>,
     /// False when the skill sets `disable-model-invocation`.
     pub model_invocable: bool,
@@ -93,7 +94,7 @@ pub struct ResourceDiagnostic {
     pub severity: DiagnosticSeverity,
     pub path: Option<String>,
     pub message: String,
-    /// Set for a name collision, so the client can draw Pi's ✓/✗ group.
+    /// Set for a name collision, so the client can draw its ✓/✗ group.
     pub collision: Option<ResourceCollision>,
 }
 

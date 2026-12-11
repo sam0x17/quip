@@ -918,7 +918,8 @@ fn a_skill_commands_chat_has_the_same_name_with_or_without_its_picker_row() {
     open(&mut app, &tx);
     let screen = screen(&mut app, 100, 30);
     assert!(screen.contains(&format!("Name  {label}")), "{screen}");
-    // The store gives the row the message's text, as Pi's picker shows it.
+    // The store gives the row the message's text, as the reference agent's
+    // picker shows it.
     let mut picker_row = row(session.clone());
     picker_row.first_prompt = Some(text.into());
     app.rows = vec![picker_row];

@@ -1,9 +1,9 @@
 //! Discovery of the executable resources a chat's folder defines.
 //!
 //! A scan reads fixed paths below the discovery root, never recursing:
-//! `.quip/mcp.json`, then `.pi/mcp.json`, then the executables directly in
-//! `.quip/extensions/`. It resolves each valid definition
-//! to the files its launch would open, with the chat's captured environment
+//! `.quip/mcp.json`, then the legacy project directory's `mcp.json`, then the
+//! executables directly in `.quip/extensions/`. It resolves each valid
+//! definition to the files its launch would open, with the chat's captured environment
 //! and never the daemon's, and records their identities. It starts nothing
 //! and writes nothing.
 
@@ -50,7 +50,13 @@ const MAX_DIAGNOSTIC_BYTES: usize = 512;
 const MAX_REASON_BYTES: usize = 512;
 const MAX_SUMMARY_BYTES: usize = 128;
 
-const MCP_SOURCES: [&str; 2] = [".quip/mcp.json", ".pi/mcp.json"];
+/// The legacy project directory's files, paths another tool writes: its
+/// MCP servers, which a scan reads, and its settings and extensions, which
+/// it only notes.
+const COMPAT_MCP: &str = ".pi/mcp.json";
+pub(super) const COMPAT_SETTINGS: &str = ".pi/settings.json";
+const COMPAT_EXTENSIONS: &str = ".pi/extensions";
+const MCP_SOURCES: [&str; 2] = [".quip/mcp.json", COMPAT_MCP];
 const EXTENSIONS: &str = ".quip/extensions";
 const EXTENSION_NAME_REASON: &str = "extension file names use 1 to 32 lowercase letters, digits, or hyphens and start with a letter or digit";
 
@@ -293,7 +299,7 @@ pub fn scan_directory(
     if quip {
         scanner.extensions();
     }
-    scanner.pi_notes();
+    scanner.compat_notes();
     let Scanner {
         mut entries,
         diagnostics,
@@ -344,8 +350,8 @@ impl Scanner<'_> {
     }
 
     /// Servers of `.quip/mcp.json`, unless `.quip` is Quip's own
-    /// configuration directory, then of `.pi/mcp.json`. A `.quip` server
-    /// hides a `.pi` server of the same name.
+    /// configuration directory, then of the legacy project directory's
+    /// `mcp.json`. A `.quip` server hides a legacy server of the same name.
     fn mcp(&mut self, quip: bool) {
         let mut names = BTreeSet::new();
         for source in MCP_SOURCES {
@@ -427,7 +433,7 @@ impl Scanner<'_> {
                 .ok_or_else(|| "captured environment has no HOME".to_owned())
         };
         // Relative to the discovery root, with `.` and `..` resolved as
-        // Pi's `path.resolve` resolves them.
+        // `path.resolve` resolves them.
         let cwd = match &stdio.cwd {
             None => self.root.to_path_buf(),
             Some(cwd) => lexical(&self.root.join(tilde(cwd)?)),
@@ -590,7 +596,7 @@ impl Scanner<'_> {
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
             // A `.quip` that is a file holds no extensions and is passed
-            // over in silence, as Pi passes over a `.pi` that is a file.
+            // over in silence, as a legacy project directory that is a file is.
             Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
                 if fs::metadata(&directory).is_ok() {
                     self.diagnose(EXTENSIONS, "is not a directory");
@@ -687,11 +693,11 @@ impl Scanner<'_> {
         }
     }
 
-    /// Notes for Pi project files that Quip does not use.
-    fn pi_notes(&mut self) {
+    /// Notes for legacy project files that Quip does not use.
+    fn compat_notes(&mut self) {
         for (source, message) in [
-            (".pi/settings.json", "Pi project settings are not used"),
-            (".pi/extensions", "TypeScript extensions are not supported"),
+            (COMPAT_SETTINGS, "legacy project settings are not used"),
+            (COMPAT_EXTENSIONS, "TypeScript extensions are not supported"),
         ] {
             if fs::symlink_metadata(self.root.join(source)).is_ok() {
                 self.diagnose(source, message);
@@ -729,8 +735,8 @@ fn resolved(
 }
 
 /// Reads at most `max` bytes of a regular file; `None` when it is missing,
-/// also because a folder on its path is a file, which Pi's `existsSync`
-/// takes for a missing file.
+/// also because a folder on its path is a file, which `existsSync` takes for
+/// a missing file.
 fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     let file = match OpenOptions::new()
         .read(true)

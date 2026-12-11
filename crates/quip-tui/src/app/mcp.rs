@@ -1,11 +1,11 @@
-//! Pi 1.8.0's `/mcp` manager and subcommands (`extensions/mcp/index.js`
-//! and `ui.js`) over a chat's MCP view from the daemon. The manager replaces
-//! the editor in the dock while the network worker polls the view; its
-//! controls go to the daemon on the same side connection and never wait for
-//! a chat command. `/mcp login`, `logout` and `reconnect` pick a server from
-//! a view as Pi's `pickServer` does, asking with Pi's selector when it is
-//! not clear which.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! The `/mcp` manager and subcommands over a chat's MCP view from the daemon,
+//! after the reference agent 1.8.0's (`extensions/mcp/index.js` and `ui.js`).
+//! The manager replaces the editor in the dock while the network worker polls
+//! the view; its controls go to the daemon on the same side connection and
+//! never wait for a chat command. `/mcp login`, `logout` and `reconnect` pick
+//! a server from a view as `pickServer` does, asking with a selector when it
+//! is not clear which. The upstream MIT notice is the license file in this
+//! crate's `src` directory.
 
 use super::{
     App,
@@ -26,10 +26,10 @@ use tokio::sync::{mpsc, oneshot};
 mod tests;
 
 const TITLE: &str = "MCP servers";
-/// Pi's `MCP_USAGE`.
+/// The reference agent's `MCP_USAGE`.
 pub(super) const USAGE: &str =
     "Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]";
-/// Pi's `EXPOSURE_DESCRIPTIONS`, in its order.
+/// The reference agent's `EXPOSURE_DESCRIPTIONS`, in its order.
 const EXPOSURES: [(&str, &str); 3] = [
     (
         "codemode",
@@ -45,22 +45,23 @@ const EXPOSURES: [(&str, &str); 3] = [
 const EXPOSURE: &str = "direct";
 const SAVED_GLOBAL: &str = "saved to the global settings.toml";
 const REMOVED: &str = "This server is no longer configured.";
-/// Pi's `menu()` text for an empty list that names none, as a disabled
-/// server's menu is without a settings host.
+/// The reference agent's `menu()` text for an empty list that names none, as a
+/// disabled server's menu is without a settings host.
 const NOTHING: &str = "Nothing to show.";
 const NO_TOOLS: &str = "The server offers no tools.";
-/// Pi's `oauthPick.none` and sign-in refusal in one: Quip's servers sign in
-/// with a bearer credential from the settings, never with OAuth.
+/// The reference agent's `oauthPick.none` and sign-in refusal in one: Quip's
+/// servers sign in with a bearer credential from the settings, never with
+/// OAuth.
 const NO_SIGN_IN: &str =
     "MCP sign-in is not supported. Configure a bearer credential with auth in settings.toml.";
-/// Pi's `none` text for `/mcp reconnect`.
+/// The reference agent's `none` text for `/mcp reconnect`.
 const NONE_TO_RECONNECT: &str = "No enabled MCP server to reconnect.";
-/// Pi's title for `/mcp reconnect`'s question.
+/// The reference agent's title for `/mcp reconnect`'s question.
 const CHOOSE: &str = "MCP server";
 /// [`App::send`]'s status when the worker's queue is full.
 const QUEUE_BUSY: &str = "Client queue is busy; try again shortly.";
 
-/// The first line of an error, as Pi's `firstLine`.
+/// The first line of an error, as the reference agent's `firstLine`.
 fn first_line(text: &str) -> &str {
     text.lines()
         .next()
@@ -68,8 +69,9 @@ fn first_line(text: &str) -> &str {
         .unwrap_or("unknown error")
 }
 
-/// Pi's `describeState` for a view row, with Quip's `unavailable` rows.
-/// `with_error` adds the first line of a failure or of the reason.
+/// The reference agent's `describeState` for a view row, with Quip's
+/// `unavailable` rows. `with_error` adds the first line of a failure or of the
+/// reason.
 pub(super) fn state_text(row: &McpServerView, with_error: bool) -> String {
     match &row.state {
         McpConnectionState::Disabled => "disabled".into(),
@@ -94,9 +96,10 @@ pub(super) fn state_text(row: &McpServerView, with_error: bool) -> String {
     }
 }
 
-/// Pi's `reportProblems` once a chat's servers settled: its settings
-/// errors, then each failed server, or nothing when none needs the user. A
-/// chat that may not use MCP servers starts none, so it reports nothing.
+/// The reference agent's `reportProblems` once a chat's servers settled: its
+/// settings errors, then each failed server, or nothing when none needs the
+/// user. A chat that may not use MCP servers starts none, so it reports
+/// nothing.
 pub(super) fn attention(view: &McpSessionView) -> Option<String> {
     if view.restriction.is_some() {
         return None;
@@ -122,8 +125,9 @@ pub(super) fn attention(view: &McpSessionView) -> Option<String> {
     })
 }
 
-/// Whether `/mcp reconnect` can reconnect the server: Pi's servers with a
-/// connection, which are enabled and have had a connect attempt here.
+/// Whether `/mcp reconnect` can reconnect the server: the reference agent's
+/// servers with a connection, which are enabled and have had a connect attempt
+/// here.
 fn reconnectable(row: &McpServerView) -> bool {
     matches!(
         row.state,
@@ -137,18 +141,19 @@ fn reconnectable(row: &McpServerView) -> bool {
 /// What a subcommand does once it has the chat's view.
 #[derive(Debug, PartialEq, Eq)]
 enum Picked {
-    /// Pi's info notice, a status line.
+    /// The reference agent's info notice, a status line.
     Status(String),
     Error(String),
     Reconnect(McpReconnect),
-    /// Ask which server, as Pi's `ui.select("MCP server", names)` does.
+    /// Ask which server, as the reference agent's `ui.select("MCP server",
+    /// names)` does.
     Choose(Vec<McpReconnect>),
 }
 
-/// Pi's `pickServer` for a subcommand. A named server must exist and be
-/// eligible; without a name, the only eligible server, or the only one that
-/// failed or disconnected, is picked, and otherwise the user chooses. No
-/// server is eligible to sign in or out.
+/// The reference agent's `pickServer` for a subcommand. A named server must
+/// exist and be eligible; without a name, the only eligible server, or the only
+/// one that failed or disconnected, is picked, and otherwise the user chooses.
+/// No server is eligible to sign in or out.
 fn pick(session_id: SessionId, command: &McpCommand, view: &McpSessionView) -> Picked {
     let (name, reconnect) = match command {
         McpCommand::Login(name) | McpCommand::Logout(name) => (name, false),
@@ -193,8 +198,8 @@ fn pick(session_id: SessionId, command: &McpCommand, view: &McpSessionView) -> P
     }
 }
 
-/// Pi's report once `/mcp reconnect`'s attempt settled: a status line with
-/// the server's state, or the error.
+/// The reference agent's report once `/mcp reconnect`'s attempt settled: a
+/// status line with the server's state, or the error.
 fn reconnected(
     name: &str,
     server: &McpServerRef,
@@ -222,7 +227,7 @@ fn reconnected(
     }
 }
 
-/// Pi's `attentionRank`: servers that need the user first.
+/// The reference agent's `attentionRank`: servers that need the user first.
 fn rank(state: &McpConnectionState) -> u8 {
     match state {
         McpConnectionState::Failed { .. } => 1,
@@ -235,8 +240,8 @@ fn rank(state: &McpConnectionState) -> u8 {
     }
 }
 
-/// The scope in a list description: Pi's `global, project override`, or
-/// the entry's scope.
+/// The scope in a list description: the reference agent's `global, project
+/// override`, or the entry's scope.
 fn scope_text(scope: McpServerScope) -> &'static str {
     match scope {
         McpServerScope::Global => "global",
@@ -269,8 +274,8 @@ pub(super) enum Effect {
 }
 
 /// One open `/mcp` manager. Each screen keeps its selection by value while
-/// views arrive, and starts on its first item when it opens, as each of Pi's
-/// `menu()` calls does.
+/// views arrive, and starts on its first item when it opens, as each of the
+/// reference agent's `menu()` calls does.
 pub(super) struct Panel {
     session_id: SessionId,
     screen: Screen,
@@ -278,7 +283,8 @@ pub(super) struct Panel {
     /// The last request failure, shown until a view arrives.
     failure: Option<String>,
     list: SelectList,
-    /// Each server's last action message, by name (Pi's `server.message`).
+    /// Each server's last action message, by name (the reference agent's
+    /// `server.message`).
     messages: BTreeMap<String, String>,
     /// Whether Enable and Disable can save settings.
     writable: bool,
@@ -327,9 +333,9 @@ impl Panel {
         self.rebuild(None);
     }
 
-    /// Rebuild the screen's list, selecting `keep`, or the first item when
-    /// it is gone, as Pi's menus do. A screen that just opened selects its
-    /// default instead.
+    /// Rebuild the screen's list, selecting `keep`, or the first item when it
+    /// is gone, as the reference agent's menus do. A screen that just opened
+    /// selects its default instead.
     fn rebuild(&mut self, keep: Option<String>) {
         let (items, default) = self.items();
         let mut list = SelectList::menu(items);
@@ -399,8 +405,9 @@ impl Panel {
         }
     }
 
-    /// Pi's `serverMenu` items. Enable and Disable save the global settings
-    /// file, so they need the settings host and a server defined there.
+    /// The reference agent's `serverMenu` items. Enable and Disable save the
+    /// global settings file, so they need the settings host and a server
+    /// defined there.
     fn server_items(&self, row: &McpServerView) -> Vec<SelectItem> {
         let switch = self.writable && row.scope == McpServerScope::Global;
         let mut items = Vec::new();
@@ -436,8 +443,8 @@ impl Panel {
     pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
         let result = self.list.key(key);
         if self.view.is_none() {
-            // Pi's first screen is replaced at once; Quip's waits for the
-            // daemon, so it can be closed meanwhile.
+            // The reference agent's first screen is replaced at once; Quip's
+            // waits for the daemon, so it can be closed meanwhile.
             return if result == ListKey::Cancel {
                 Effect::Close
             } else {
@@ -455,8 +462,8 @@ impl Panel {
         match std::mem::replace(&mut self.screen, Screen::List) {
             Screen::List => return Effect::Close,
             Screen::Server(_) => self.rebuild(None),
-            // Pi records each action's result as the server's message, and
-            // these two return none.
+            // The reference agent records each action's result as the server's
+            // message, and these two return none.
             Screen::Tools(name) | Screen::Exposure(name) => {
                 self.messages.remove(&name);
                 self.show(Screen::Server(name));
@@ -493,10 +500,10 @@ impl Panel {
         Effect::Stay
     }
 
-    /// Pi's `runAction`. Reconnect, Enable and Disable return at once and
-    /// report through the server's state, and the menu opens again on its
-    /// first item. They wait for a view after a failed request, which would
-    /// otherwise act on what may be an old state.
+    /// The reference agent's `runAction`. Reconnect, Enable and Disable return
+    /// at once and report through the server's state, and the menu opens again
+    /// on its first item. They wait for a view after a failed request, which
+    /// would otherwise act on what may be an old state.
     fn act(&mut self, name: String, action: &str) -> Effect {
         let Some(row) = self.row(&name) else {
             return Effect::Stay;
@@ -640,18 +647,18 @@ impl Panel {
 #[derive(Default)]
 pub(super) struct Manager {
     pub(super) panel: Option<Panel>,
-    /// Each server's message while the manager is closed. Pi keeps a
-    /// server's message with the server for the session, so the manager
+    /// Each server's message while the manager is closed. The reference agent
+    /// keeps a server's message with the server for the session, so the manager
     /// shows it again when it reopens.
     kept: Option<(SessionId, BTreeMap<String, String>)>,
-    /// `/mcp reconnect`'s question, which Pi's selector asks in the
-    /// editor's place, over the manager when it is open.
+    /// `/mcp reconnect`'s question, which the reference agent's selector asks
+    /// in the editor's place, over the manager when it is open.
     choice: Option<Choice>,
     /// Reconnects that subcommands picked from an update, which the app
     /// sends after it.
     reconnects: Vec<McpReconnect>,
     /// The attached chat's latest view, which completes `/mcp reconnect`'s
-    /// server as Pi completes it from its live servers.
+    /// server as the reference agent completes it from its live servers.
     view: Option<McpSessionView>,
 }
 
@@ -670,10 +677,10 @@ struct Choice {
 }
 
 impl App {
-    /// `/mcp` opens the manager for the attached chat, also while a turn
-    /// runs. `login`, `logout` and `reconnect` with at most a server name
-    /// ask the worker for the chat's view; other arguments get Pi's usage
-    /// warning. Returns false when the command did not run.
+    /// `/mcp` opens the manager for the attached chat, also while a turn runs.
+    /// `login`, `logout` and `reconnect` with at most a server name ask the
+    /// worker for the chat's view; other arguments get the reference agent's
+    /// usage warning. Returns false when the command did not run.
     pub(super) fn open_mcp(&mut self, argument: &str, actions: &mpsc::Sender<Action>) -> bool {
         let mut words = argument.split_whitespace();
         let (action, name, extra) = (words.next(), words.next(), words.next());
@@ -726,8 +733,8 @@ impl App {
         true
     }
 
-    /// A subcommand's outcome: Pi's info notice as a status line, or an
-    /// error.
+    /// A subcommand's outcome: the reference agent's info notice as a status
+    /// line, or an error.
     fn mcp_said(&mut self, said: Result<String, String>) {
         match said {
             Ok(status) => self.transcript.add_notice(status, true),
@@ -764,12 +771,12 @@ impl App {
     }
 
     /// The rows of the server question or the manager for the dock, under
-    /// `above` rows of blank line and loader, or `None` while both are
-    /// closed. The question shows over an open manager, as Pi shows its
-    /// newest dialog. The manager's dock leaves at least five rows for the
-    /// transcript, unless the list is down to one row. Every other dock
-    /// draws first, and a tree draws only while it writes no branch
-    /// summary; [`App::mcp_shown`] says when these rows are on screen.
+    /// `above` rows of blank line and loader, or `None` while both are closed.
+    /// The question shows over an open manager, as the reference agent shows
+    /// its newest dialog. The manager's dock leaves at least five rows for the
+    /// transcript, unless the list is down to one row. Every other dock draws
+    /// first, and a tree draws only while it writes no branch summary;
+    /// [`App::mcp_shown`] says when these rows are on screen.
     pub(super) fn mcp_rows(
         &self,
         width: u16,
@@ -784,8 +791,8 @@ impl App {
     }
 
     /// Whether the manager or the server question is on screen and ignores
-    /// pasted text, as Pi's do, so the editor behind them does not take it
-    /// either.
+    /// pasted text, as the reference agent's do, so the editor behind them does
+    /// not take it either.
     pub(super) fn mcp_takes_paste(&self) -> bool {
         self.mcp_shown()
     }
@@ -797,7 +804,7 @@ impl App {
         }
     }
 
-    /// Closes the manager and the server question, as Pi's
+    /// Closes the manager and the server question, as the reference agent's
     /// `resetExtensionUI` closes extension dialogs before a reload.
     pub(super) fn close_mcp_dialogs(&mut self) {
         self.close_mcp();
@@ -863,10 +870,10 @@ impl App {
         }
     }
 
-    /// Pi's `getArgumentCompletions` for `/mcp` over the chat's latest view:
-    /// the subcommands for the first word, and after `reconnect ` the
-    /// servers with a connection whose names start with the second word.
-    /// Nothing completes a server to sign in to or a third word.
+    /// The reference agent's `getArgumentCompletions` for `/mcp` over the
+    /// chat's latest view: the subcommands for the first word, and after
+    /// `reconnect ` the servers with a connection whose names start with the
+    /// second word. Nothing completes a server to sign in to or a third word.
     pub(super) fn mcp_arguments(&self, text: &str) -> Option<Vec<SelectItem>> {
         // JavaScript's `trimStart().split(/\s+/)`, which ends with an empty
         // word after a space.
@@ -936,8 +943,8 @@ impl App {
             match choice.selector.key(key) {
                 SelectorKey::Ignored | SelectorKey::Moved => {}
                 SelectorKey::ToggleTools => self.toggle_tool_output(),
-                // Pi's `pickServer` does nothing when the question is
-                // cancelled.
+                // The reference agent's `pickServer` does nothing when the
+                // question is cancelled.
                 SelectorKey::Cancel => self.mcp.choice = None,
                 SelectorKey::Confirm => {
                     let Choice { selector, servers } =

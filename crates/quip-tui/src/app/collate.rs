@@ -1,17 +1,17 @@
-//! JavaScript's `localeCompare`, which Pi 1.8.0 uses to sort server names,
-//! resource names and paths.
+//! JavaScript's `localeCompare`, which the reference agent 1.8.0 uses to sort
+//! server names, resource names and paths.
 
 use std::cmp::Ordering;
 
-/// ICU's root collation for the text Pi sorts. Characters compare first
-/// without case: tab, line feed, vertical tab, form feed and carriage
-/// return, then the next-line and line and paragraph separators, then
-/// spaces, then ASCII punctuation in ICU's order (`_` and `-` before `.`,
-/// `.` before `/`), then digits, then letters. Only when that ties does
-/// lowercase come before uppercase, from the first difference. Other control
-/// characters are ignored, as ICU ignores them. Other characters sort after
-/// the ASCII letters by code point, where ICU would place accented letters
-/// beside their base letter.
+/// ICU's root collation for the text the reference agent sorts. Characters
+/// compare first without case: tab, line feed, vertical tab, form feed and
+/// carriage return, then the next-line and line and paragraph separators, then
+/// spaces, then ASCII punctuation in ICU's order (`_` and `-` before `.`, `.`
+/// before `/`), then digits, then letters. Only when that ties does lowercase
+/// come before uppercase, from the first difference. Other control characters
+/// are ignored, as ICU ignores them. Other characters sort after the ASCII
+/// letters by code point, where ICU would place accented letters beside their
+/// base letter.
 pub(super) fn locale_compare(left: &str, right: &str) -> Ordering {
     /// The whitespace ICU sorts before the space, in its order.
     const BREAKS: [char; 8] = [

@@ -1,4 +1,4 @@
-//! Expected screens come from Pi 1.8.0: its MCP manager menus
+//! Expected screens come from the reference agent 1.8.0: its MCP manager menus
 //! (`extensions/mcp/index.js` `serversMenu`, `serverMenu`, `showTools` and
 //! `chooseExposure`) run with Node over the same servers and drawn by its
 //! `McpManagerView`, with `settings.toml` in place of `mcp.json`. Trailing
@@ -108,7 +108,7 @@ fn open(panel: &mut Panel, name: &str) {
 }
 
 #[test]
-fn the_server_list_sorts_and_describes_servers_like_pi() {
+fn the_server_list_sorts_and_describes_servers_like_the_reference() {
     let panel = panel(true);
     assert_eq!(
         screen(&panel, 100),
@@ -127,7 +127,7 @@ fn the_server_list_sorts_and_describes_servers_like_pi() {
             rule(100).as_str(),
         ]
     );
-    // Descriptions go at 40 columns, as in pi-tui.
+    // Descriptions go at 40 columns, as in the reference TUI.
     assert_eq!(
         screen(&panel, 40)[3..9],
         [
@@ -142,7 +142,7 @@ fn the_server_list_sorts_and_describes_servers_like_pi() {
 }
 
 #[test]
-fn server_menus_offer_pi_items_for_each_state() {
+fn server_menus_offer_the_reference_items_for_each_state() {
     let mut panel = panel(true);
     open(&mut panel, "notes");
     assert_eq!(
@@ -228,7 +228,7 @@ fn unavailable_rows_show_their_reason_and_offer_what_a_starting_server_does() {
     )];
     let mut panel = Panel::new(id, true);
     panel.update(Ok(view));
-    // pi-tui cuts the description at the width less 36 columns.
+    // The reference TUI cuts the description at the width less 36 columns.
     let description = format!("unavailable: {reason} · direct · global");
     assert_eq!(
         screen(&panel, 100)[1..6],
@@ -385,7 +385,7 @@ fn views_keep_the_selection_by_value_and_a_removed_server_says_so() {
     panel.update(Ok(next.clone()));
     assert_eq!(panel.list.selected_item().unwrap().value, "zed-2");
     assert_eq!(panel.list.selected_index(), 4);
-    // Back from a server's menu, the list starts at the top, as in Pi.
+    // Back from a server's menu, the list starts at the top.
     press(&mut panel, KeyCode::Enter);
     press(&mut panel, KeyCode::Down);
     panel.update(Ok(next.clone()));
@@ -723,16 +723,16 @@ fn server_messages_outlive_the_manager_but_not_the_chat() {
     assert!(app.mcp.panel.is_none());
     // A switch that fails while the manager is closed is kept as well.
     app.update(failed(session_id));
-    // Pi keeps a server's message with the server, so the manager shows it
-    // again when it reopens.
+    // The reference agent keeps a server's message with the server, so the
+    // manager shows it again when it reopens.
     assert_eq!(reopen(&mut app, &mut messages, "notes"), exposure);
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     assert_eq!(reopen(&mut app, &mut messages, "off"), failure);
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
-    // Another chat's failure is dropped, and attaching another chat drops
-    // this chat's messages, as a new Pi session starts its servers afresh.
+    // Another chat's failure is dropped, and attaching another chat drops this
+    // chat's messages, as a newly opened chat starts its servers afresh.
     app.update(failed(SessionId::new()));
     let session = app.session.clone().unwrap();
     let branch = app.branch.clone().unwrap();
@@ -785,7 +785,7 @@ fn mcp_entered_during_a_turn_takes_the_editors_place_and_leaves_the_turn_alone()
             .map(|line| line.to_string().trim_end().to_owned())
             .collect()
     };
-    // Pi replaces the editor and keeps the loader above it.
+    // The reference agent replaces the editor and keeps the loader above it.
     let screen = rows(&mut app);
     let dock = &screen[screen.len() - 11..];
     assert_eq!(
@@ -858,9 +858,9 @@ fn the_dock_leaves_the_transcript_five_rows_and_the_wheel_scrolls_the_transcript
             &rule(40),
         ]
     );
-    // Pi's manager has no mouse handler, so the wheel scrolls the transcript
-    // wherever the pointer is, over the transcript or over the list, and the
-    // selection stays.
+    // The reference agent's manager has no mouse handler, so the wheel scrolls
+    // the transcript wherever the pointer is, over the transcript or over the
+    // list, and the selection stays.
     app.scroll = super::super::scroll::Scroll::laid_out(100, 10);
     let wheel = |kind, row| {
         Event::Mouse(MouseEvent {
@@ -883,7 +883,7 @@ fn the_dock_leaves_the_transcript_five_rows_and_the_wheel_scrolls_the_transcript
 }
 
 #[test]
-fn mcp_needs_a_chat_and_answers_other_arguments_with_pi_usage() {
+fn mcp_needs_a_chat_and_answers_other_arguments_with_its_usage() {
     let mut app = App::default();
     let (actions, mut messages) = mpsc::channel(8);
     for draft in ["/mcp", "/mcp reconnect notes"] {
@@ -896,7 +896,8 @@ fn mcp_needs_a_chat_and_answers_other_arguments_with_pi_usage() {
 
     let usage =
         " Warning: Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]";
-    // Pi's handler: an unknown action, or a word after the server.
+    // The reference agent's handler: an unknown action, or a word after the
+    // server.
     for draft in [
         "/mcp foo",
         "/mcp foo bar",
@@ -966,7 +967,7 @@ fn target(view: &McpSessionView, name: &str) -> McpReconnect {
 }
 
 #[test]
-fn subcommands_pick_servers_as_pi_does() {
+fn subcommands_pick_servers_as_the_reference_does() {
     let id = SessionId::new();
     let all = view(id);
     let reconnect = |name: Option<&str>| McpCommand::Reconnect(name.map(Into::into));
@@ -1076,7 +1077,8 @@ fn a_picked_server_is_reconnected_and_its_outcome_reported() {
     }
     assert!(messages.try_recv().is_err());
     assert!(!app.mcp.is_open());
-    // Pi's status with the server's state, or the failure's first line.
+    // The reference agent's status with the server's state, or the failure's
+    // first line.
     let reconnected = |state, view: Result<McpSessionView, String>| Update::McpSession {
         session_id,
         update: McpUpdate::Reconnected {
@@ -1151,7 +1153,7 @@ fn a_picked_server_is_reconnected_and_its_outcome_reported() {
 }
 
 #[test]
-fn subcommand_answers_show_as_pi_notices() {
+fn subcommand_answers_show_as_notices() {
     let mut app = attached();
     let session_id = app.session.as_ref().unwrap().id;
     let (actions, mut messages) = mpsc::channel(8);
@@ -1204,7 +1206,7 @@ fn dock(app: &mut App, width: u16, rows: usize) -> Vec<String> {
 }
 
 #[test]
-fn an_unclear_reconnect_asks_with_pis_selector_in_the_editors_place() {
+fn an_unclear_reconnect_asks_with_a_selector_in_the_editors_place() {
     let (mut app, _root) = hosted();
     let session_id = app.session.as_ref().unwrap().id;
     let (actions, mut messages) = mpsc::channel(8);
@@ -1218,7 +1220,8 @@ fn an_unclear_reconnect_asks_with_pis_selector_in_the_editors_place() {
     app.send_mcp_reconnects(&actions);
     assert!(messages.try_recv().is_err());
     assert!(app.mcp.is_open());
-    // Pi's extension selector replaces the editor; the footer stays.
+    // The reference agent's extension selector replaces the editor; the footer
+    // stays.
     let rows = dock(&mut app, 60, 20);
     let footer = rows.len() - rows.iter().rposition(|row| row == &rule(60)).unwrap() - 1;
     assert_eq!(
@@ -1393,7 +1396,7 @@ fn a_question_that_arrives_under_a_dialog_waits_and_takes_none_of_its_keys() {
     assert!(!app.mcp.is_open());
     assert!(messages.try_recv().is_err());
 
-    // Pi's import question keeps its keys too.
+    // The reference agent's import question keeps its keys too.
     let mut app = attached();
     let (actions, mut messages) = mpsc::channel(8);
     app.command("/import saved.jsonl", &actions);
@@ -1589,7 +1592,7 @@ fn a_settled_chat_warns_about_settings_errors_and_failed_servers() {
         )
     );
     app.update(settled(session_id, problems.clone()));
-    // Pi's warning, in the order of the view's servers.
+    // The reference agent's warning, in the order of the view's servers.
     assert_eq!(
         transcript(&mut app, 100),
         [
@@ -1625,10 +1628,10 @@ fn a_settled_chat_warns_about_settings_errors_and_failed_servers() {
         app.update(settled(session_id, view));
     }
     assert!(transcript(&mut app, 100).is_empty());
-    // Only settings errors are reported among the notices, as in Pi.
+    // Only settings errors are reported among the notices.
     let mut overridden = view(session_id);
     overridden.servers.clear();
-    overridden.notices = vec!["overridden: notes by /project/.pi/mcp.json".into()];
+    overridden.notices = vec!["overridden: notes by /project/.quip/mcp.json".into()];
     assert_eq!(attention(&overridden), None);
 }
 
@@ -1647,7 +1650,7 @@ fn item(value: &str, label: &str, description: &str) -> (String, String, String)
 }
 
 #[test]
-fn mcp_arguments_complete_like_pi_from_the_chats_latest_view() {
+fn mcp_arguments_complete_from_the_chats_latest_view() {
     let mut app = attached();
     let session_id = app.session.as_ref().unwrap().id;
     let subcommands = [
@@ -1674,7 +1677,8 @@ fn mcp_arguments_complete_like_pi_from_the_chats_latest_view() {
             item("reconnect zed-2", "zed-2", "disconnected"),
         ]
     );
-    // Pi's `startsWith`, which minds case, after any run of spaces.
+    // The reference agent's `startsWith`, which minds case, after any run of
+    // spaces.
     assert_eq!(
         arguments(&app, "reconnect  z").unwrap(),
         [item("reconnect zed-2", "zed-2", "disconnected")]
@@ -1720,7 +1724,7 @@ fn mcp_arguments_complete_like_pi_from_the_chats_latest_view() {
 }
 
 #[test]
-fn typing_mcp_arguments_opens_pis_menu_and_tab_completes_them() {
+fn typing_mcp_arguments_opens_a_menu_and_tab_completes_them() {
     let mut app = attached();
     let session_id = app.session.as_ref().unwrap().id;
     app.update(viewed(session_id));

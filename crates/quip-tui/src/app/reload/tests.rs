@@ -1,5 +1,5 @@
-//! Expected strings and order come from Pi 1.8.0's `handleReloadCommand`
-//! (`interactive-mode.js:5614-5687`).
+//! Expected strings and order come from the reference agent 1.8.0's
+//! `handleReloadCommand` (`interactive-mode.js:5614-5687`).
 
 use super::*;
 use crate::{
@@ -136,7 +136,8 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
     assert!(!enter(&mut app, "/reload", &tx));
     preview.phase = TurnPhase::Generating;
     app.update(Update::Preview(preview));
-    // A manual compaction waits for its receipt; Pi still answers.
+    // A manual compaction waits for its receipt; the reference agent still
+    // answers.
     app.run.as_mut().unwrap().state = RunState::Completed;
     assert!(!app.command("/compact", &tx));
     assert!(matches!(rx.try_recv(), Ok(Action::Compact(_))));
@@ -155,7 +156,7 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
             " Warning: Wait for compaction to finish before reloading.",
         ]
     );
-    // Nothing reloads, and the editor clears as Pi's does.
+    // Nothing reloads, and the editor clears as the reference agent's does.
     assert!(rx.try_recv().is_err());
     assert!(app.reload.is_none());
     assert!(app.editor.is_empty());
@@ -265,8 +266,8 @@ fn reload_refuses_at_once_while_a_receipt_is_pending_but_otherwise_waits_for_it(
     let mut app = attached();
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(4);
-    // A branch summary waits for its receipt; Pi's `isCompacting` covers
-    // it.
+    // A branch summary waits for its receipt; the reference agent's
+    // `isCompacting` covers it.
     app.tree = Some(crate::app::tree::Picker::summarizing(id));
     app.pending = true;
     assert!(!enter(&mut app, "/reload", &tx));
@@ -308,13 +309,13 @@ fn the_reload_box_takes_the_editors_place_and_every_key_but_a_double_ctrl_c() {
     assert!(app.open_mcp("", &tx));
     assert!(matches!(rx.try_recv(), Ok(Action::McpPanel { .. })));
     app.status = "Attached.".into();
-    // The manager takes the editor's keys, so the reload comes from
-    // elsewhere, as Pi's extensions can start one.
+    // The manager takes the editor's keys, so the reload comes from elsewhere,
+    // as the reference agent's extensions can start one.
     app.editor.set_text("draft").unwrap();
     assert!(!app.command("/reload", &tx));
     app.editor.take();
     assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
-    // Pi's `resetExtensionUI` closes the manager.
+    // The reference agent's `resetExtensionUI` closes the manager.
     assert!(!app.mcp.is_open());
     assert!(app.status.is_empty());
     let rows = screen(&mut app);
@@ -365,7 +366,7 @@ fn the_reload_box_takes_the_editors_place_and_every_key_but_a_double_ctrl_c() {
 }
 
 #[tokio::test]
-async fn a_reload_applies_in_pis_order_once_both_halves_arrive_and_keeps_ctrl_o() {
+async fn a_reload_applies_in_order_once_both_halves_arrive_and_keeps_ctrl_o() {
     let (mut app, _root) = hosted();
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(4);
@@ -387,7 +388,7 @@ async fn a_reload_applies_in_pis_order_once_both_halves_arrive_and_keeps_ctrl_o(
             name: "review".into(),
             description: "Review changes".into(),
             argument_hint: None,
-            path: "/project/.pi/prompts/review.md".into(),
+            path: "/project/.quip/prompts/review.md".into(),
             scope: None,
         }],
         ..Default::default()
@@ -422,7 +423,8 @@ async fn a_reload_applies_in_pis_order_once_both_halves_arrive_and_keeps_ctrl_o(
     );
     app.editor.take();
     app.input.menu.close();
-    // Earlier lines are gone; the warning precedes Pi's status.
+    // Earlier lines are gone; the warning precedes the reference agent's
+    // status.
     let rows = screen(&mut app);
     assert!(!rows.iter().any(|row| row.contains("earlier")), "{rows:#?}");
     let warning = rows
@@ -524,7 +526,8 @@ async fn a_reload_keeps_a_ctrl_t_choice_unless_the_saved_choice_changed() {
     let ctrl_t = key(KeyCode::Char('t'), KeyModifiers::CONTROL);
     app.key(ctrl_t, &tx);
     assert!(!app.thinking);
-    // Pi's Ctrl+T saves the choice, so its reload reads it back.
+    // The reference agent's Ctrl+T saves the choice, so its reload reads it
+    // back.
     reload_succeeds(&mut app, &tx, &mut rx).await;
     assert!(!app.thinking);
     app.key(ctrl_t, &tx);
@@ -632,7 +635,7 @@ fn without_a_chat_reload_reads_only_the_terminals_files() {
 }
 
 #[test]
-fn reload_warnings_follow_pis_order() {
+fn reload_warnings_follow_their_order() {
     assert_eq!(
         reload_warnings(
             Some("invalid TOML at `skills.additional_dirs`"),

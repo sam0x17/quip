@@ -1,9 +1,10 @@
-//! Pi 1.8.0's loaded-resources listing (`interactive-mode.js`
-//! `showLoadedResources`, `formatScopeGroups` and `formatDiagnostics`),
-//! drawn between the startup header and the transcript. `[Context]`,
-//! `[Skills]`, `[Prompts]` and `[Extensions]` list compactly and expand
-//! with Ctrl+O as the header does; the diagnostic sections show either way.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! The loaded-resources listing, drawn between the startup header and the
+//! transcript as the reference agent 1.8.0 draws it (`interactive-mode.js`
+//! `showLoadedResources`, `formatScopeGroups` and `formatDiagnostics`).
+//! `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` list compactly and
+//! expand with Ctrl+O as the header does; the diagnostic sections show either
+//! way. The upstream MIT notice is the license file in this crate's `src`
+//! directory.
 
 use super::{App, collate::locale_compare};
 use crate::transcript::safe_text;
@@ -33,6 +34,10 @@ use tests::role;
 mod tests;
 
 /// The roles the listing draws with.
+/// The legacy project directory's template directory, a path another tool
+/// writes.
+const COMPAT_PROJECT_PROMPTS: &str = ".pi/prompts";
+
 const ROLES: [&str; 7] = [
     "accent",
     "dim",
@@ -47,23 +52,23 @@ const ROLES: [&str; 7] = [
 /// daemon's sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientSection {
-    /// Pi's `[Theme conflicts]`.
+    /// The reference agent's `[Theme conflicts]`.
     ThemeConflicts,
-    /// Quip's `[Keybinding issues]`, for keybinding problems Pi ignores.
+    /// Quip's `[Keybinding issues]`, for keybinding problems the reference
+    /// agent ignores.
     KeybindingIssues,
 }
 
-/// A diagnostic from a client-side load, drawn as Pi draws resource
-/// diagnostics. themes-keybindings fills these from its loads.
+/// A diagnostic from a client-side load, drawn as the reference agent draws
+/// resource diagnostics. themes-keybindings fills these from its loads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClientDiagnostic {
     pub(crate) section: ClientSection,
     pub(crate) diagnostic: ResourceDiagnostic,
 }
 
-/// A file the terminal loaded itself, such as a theme. As in Pi, a
-/// diagnostic path at or under it shows its source, such as
-/// `user ~/.quip/themes/solarized.json`.
+/// A file the terminal loaded itself, such as a theme. A diagnostic path at or
+/// under it shows its source, such as `user ~/.quip/themes/solarized.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClientSource {
     pub(crate) path: String,
@@ -74,7 +79,8 @@ pub(crate) struct ClientSource {
 /// fills it from its theme and keybinding loads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClientResources {
-    /// Every loaded theme, as Pi adds each loaded theme to `sourceInfos`.
+    /// Every loaded theme, as the reference agent adds each loaded theme to
+    /// `sourceInfos`.
     pub(crate) sources: Vec<ClientSource>,
     pub(crate) diagnostics: Vec<ClientDiagnostic>,
 }
@@ -167,17 +173,19 @@ struct Listing<'a> {
     client: &'a ClientResources,
     /// The chat's working directory: `[Context]` shows paths relative to it,
     /// and from a daemon that sends no template groups, templates under its
-    /// `.quip/prompts` or `.pi/prompts` are `project`.
+    /// `.quip/prompts` or the legacy project directory's `prompts` are
+    /// `project`.
     cwd: Option<&'a Path>,
-    /// Paths under it show as `~/…`, as Pi's `shortenHomePath` shows them.
+    /// Paths under it show as `~/…`, as the reference agent's `shortenHomePath`
+    /// shows them.
     home: Option<&'a Path>,
 }
 
 /// One logical line of a section: spans whose text may hold newlines, which
-/// start new rows as they do in Pi's `Text`.
+/// start new rows as they do in the reference agent's `Text`.
 type Spans = Vec<Span<'static>>;
 
-/// An entry of Pi's `buildScopeGroups`.
+/// An entry of the reference agent's `buildScopeGroups`.
 struct Entry<'a> {
     path: &'a str,
     scope: ResourceScope,
@@ -192,8 +200,9 @@ impl Listing<'_> {
             width: usize::from(width.max(1)),
             rows: Vec::new(),
         };
-        // Pi's `showListing`. Quip does not read `[ui].quiet_startup` yet,
-        // so the listing always shows, as with Pi's default.
+        // The reference agent's `showListing`. Quip does not read
+        // `[ui].quiet_startup` yet, so the listing always shows, as with the
+        // reference agent's default.
         if !inventory.instructions.is_empty() {
             out.blank();
             let body = if expanded {
@@ -275,10 +284,10 @@ impl Listing<'_> {
                         .collect(),
                 )
             } else {
-                // Pi labels an extension by the end of its file's path, which
-                // names it. A Quip extension is named in settings, and its
-                // command may be an interpreter that others share, so the
-                // collapsed list names it.
+                // The reference agent labels an extension by the end of its
+                // file's path, which names it. A Quip extension is named in
+                // settings, and its command may be an interpreter that others
+                // share, so the collapsed list names it.
                 vec![compact(
                     inventory
                         .extensions
@@ -290,7 +299,8 @@ impl Listing<'_> {
             out.section("[Extensions]", role("mdHeading"), body);
         }
 
-        // Pi shows its diagnostics even when the listing is quiet.
+        // The reference agent shows its diagnostics even when the listing is
+        // quiet.
         let sources = self.sources();
         let client = |section| {
             self.client
@@ -338,7 +348,8 @@ impl Listing<'_> {
         out.rows
     }
 
-    /// Pi's `formatDisplayPath`: a path under the home directory as `~/…`.
+    /// The reference agent's `formatDisplayPath`: a path under the home
+    /// directory as `~/…`.
     fn display(&self, path: &str) -> String {
         let candidate = Path::new(path);
         let Some(home) = self.home.filter(|_| candidate.is_absolute()) else {
@@ -351,8 +362,8 @@ impl Listing<'_> {
         }
     }
 
-    /// Pi's `formatExtensionDisplayPath`: the path as [`Self::display`]
-    /// shows it, without a final `/index.ts` or `/index.js`.
+    /// The reference agent's `formatExtensionDisplayPath`: the path as
+    /// [`Self::display`] shows it, without a final `/index.ts` or `/index.js`.
     fn extension_display(&self, path: &str) -> String {
         let display = self.display(path);
         let display = display.strip_suffix("/index.ts").unwrap_or(&display);
@@ -362,8 +373,9 @@ impl Listing<'_> {
             .to_owned()
     }
 
-    /// Pi's `formatContextPath`: relative to the working directory when the
-    /// file is inside it, otherwise as [`Self::display`] shows it.
+    /// The reference agent's `formatContextPath`: relative to the working
+    /// directory when the file is inside it, otherwise as [`Self::display`]
+    /// shows it.
     fn context_path(&self, path: &str) -> String {
         let Some(cwd) = self.cwd else {
             return self.display(path);
@@ -385,16 +397,16 @@ impl Listing<'_> {
             .unwrap_or_else(|| self.guessed_template_scope(&template.path))
     }
 
-    /// Templates from the working directory's `.quip/prompts` and
-    /// `.pi/prompts` are `project`, as Pi's project prompts are. The others,
-    /// from the Quip config and Pi agent directories and from global
-    /// `prompt_paths`, are `user`. A `prompt_paths` entry inside the
+    /// Templates from the working directory's `.quip/prompts` and the legacy
+    /// project directory's `prompts` are `project`. The others, from the Quip
+    /// config and legacy agent directories and from global `prompt_paths`,
+    /// are `user`. A `prompt_paths` entry inside the
     /// project's prompt directories counts as `project` here, which is why a
     /// daemon sends each template's group.
     fn guessed_template_scope(&self, path: &str) -> ResourceScope {
         let parent = Path::new(path).parent();
         let project = self.cwd.is_some_and(|cwd| {
-            [".quip/prompts", ".pi/prompts"]
+            [".quip/prompts", COMPAT_PROJECT_PROMPTS]
                 .iter()
                 .any(|directory| parent == Some(cwd.join(directory).as_path()))
         });
@@ -405,10 +417,10 @@ impl Listing<'_> {
         }
     }
 
-    /// Pi's `sourceInfos`: where each loaded resource came from, by path.
-    /// A later entry for the same path replaces an earlier one, in Pi's
-    /// order: extensions, skills, templates, then the terminal's own
-    /// themes.
+    /// The reference agent's `sourceInfos`: where each loaded resource came
+    /// from, by path. A later entry for the same path replaces an earlier one,
+    /// in the reference agent's order: extensions, skills, templates, then the
+    /// terminal's own themes.
     fn sources(&self) -> Sources<'_> {
         let inventory = self.inventory;
         let mut map = HashMap::new();
@@ -437,9 +449,9 @@ struct Sources<'a> {
 }
 
 impl Sources<'_> {
-    /// Pi's `formatPathWithSource`: the path, after the label of the loaded
-    /// resource at it or at its nearest ancestor, such as `user` or
-    /// `plugin:docs (user)`.
+    /// The reference agent's `formatPathWithSource`: the path, after the label
+    /// of the loaded resource at it or at its nearest ancestor, such as `user`
+    /// or `plugin:docs (user)`.
     fn path(&self, path: &str) -> String {
         let mut current = path;
         let mut source = self.map.get(current);
@@ -465,9 +477,9 @@ impl Sources<'_> {
         }
     }
 
-    /// Pi's `formatDiagnostics`: collisions grouped by name, with the winner
-    /// marked `✓` and each skipped copy `✗`, then the other diagnostics as a
-    /// path and an indented message, or the message alone.
+    /// The reference agent's `formatDiagnostics`: collisions grouped by name,
+    /// with the winner marked `✓` and each skipped copy `✗`, then the other
+    /// diagnostics as a path and an indented message, or the message alone.
     fn diagnostics<'d>(
         &self,
         diagnostics: impl Iterator<Item = &'d ResourceDiagnostic>,
@@ -528,8 +540,8 @@ impl Sources<'_> {
     }
 }
 
-/// Diagnostics that are plain strings, as Pi draws a diagnostic without a
-/// path.
+/// Diagnostics that are plain strings, as the reference agent draws a
+/// diagnostic without a path.
 fn plain(diagnostics: &[String]) -> Vec<Spans> {
     diagnostics
         .iter()
@@ -541,8 +553,8 @@ fn styled(text: String, style: Style) -> Span<'static> {
     Span::styled(safe(&text), style)
 }
 
-/// Terminal-safe text with each tab as three spaces, as Pi's `Text` draws a
-/// tab.
+/// Terminal-safe text with each tab as three spaces, as the reference agent's
+/// `Text` draws a tab.
 fn safe(text: &str) -> String {
     safe_text(&text.replace('\t', "   "))
 }
@@ -551,8 +563,8 @@ fn dim(text: String) -> Spans {
     vec![styled(text, role("dim"))]
 }
 
-/// Pi's `formatCompactList`: trimmed, non-empty labels, sorted unless
-/// `sort` is false, joined with commas on one dim, indented line.
+/// The reference agent's `formatCompactList`: trimmed, non-empty labels, sorted
+/// unless `sort` is false, joined with commas on one dim, indented line.
 fn compact(labels: impl Iterator<Item = String>, sort: bool) -> Spans {
     let mut labels: Vec<String> = labels
         .map(|label| label.trim().to_owned())
@@ -569,8 +581,9 @@ fn compact(labels: impl Iterator<Item = String>, sort: bool) -> Spans {
     )]
 }
 
-/// Pi's `formatScopeGroups`: `project`, `user` and `path` in turn, each with
-/// its entries sorted by path, then its packages by name with their entries.
+/// The reference agent's `formatScopeGroups`: `project`, `user` and `path` in
+/// turn, each with its entries sorted by path, then its packages by name with
+/// their entries.
 fn scope_groups(entries: Vec<Entry<'_>>) -> Vec<Spans> {
     let mut lines = Vec::new();
     for (scope, name) in [
@@ -635,8 +648,8 @@ fn normalize(path: &Path) -> PathBuf {
     normal
 }
 
-/// The listing's rows, each section a Pi `Text` with no padding followed by
-/// one blank row.
+/// The listing's rows, each section a `Text` with no padding followed by one
+/// blank row.
 struct Rows {
     width: usize,
     rows: Vec<Line<'static>>,
@@ -665,32 +678,33 @@ impl Rows {
             }
             for part in parts {
                 let line = std::mem::take(&mut logical);
-                // Pi's color for this span closes after its last part, so
-                // the part before a newline ends with it still open.
+                // The reference agent's color for this span closes after its
+                // last part, so the part before a newline ends with it still
+                // open.
                 self.rows.extend(wrap(&line, self.width, span.style));
                 if !part.is_empty() {
                     logical.push(Span::styled(part.to_owned(), span.style));
                 }
             }
         }
-        // Pi closes every color at the end of a line.
+        // The reference agent closes every color at the end of a line.
         self.rows
             .extend(wrap(&logical, self.width, Style::default()));
     }
 }
 
-/// pi-tui's `wrapTextWithAnsi` for one line of terminal-safe spans. Runs of
-/// spaces and runs of other text are tokens, and so is each CJK grapheme. A
-/// token that does not fit starts the next row, a space run where a row
-/// breaks is dropped, and a word wider than a row is broken by grapheme.
-/// Leading spaces are a token too, so indented text whose first word does
-/// not fit beside them leaves an empty row, as in Pi. Where colored text
-/// breaks at spaces, Pi's next row starts with the color's escape codes, so
-/// a word wider than a row that follows leaves an empty row as well, unless
-/// the color closed with those spaces at the end of the line. `end` is the
-/// style still open where the line ends: the default when every color
-/// closes there, or a span's style when the line ends at a newline inside
-/// it. Rows lose their trailing spaces.
+/// The reference TUI's `wrapTextWithAnsi` for one line of terminal-safe spans.
+/// Runs of spaces and runs of other text are tokens, and so is each CJK
+/// grapheme. A token that does not fit starts the next row, a space run where a
+/// row breaks is dropped, and a word wider than a row is broken by grapheme.
+/// Leading spaces are a token too, so indented text whose first word does not
+/// fit beside them leaves an empty row. Where colored text breaks at spaces,
+/// the reference agent's next row starts with the color's escape codes, so a
+/// word wider than a row that follows leaves an empty row as well, unless the
+/// color closed with those spaces at the end of the line. `end` is the style
+/// still open where the line ends: the default when every color closes there,
+/// or a span's style when the line ends at a newline inside it. Rows lose their
+/// trailing spaces.
 fn wrap(spans: &[Span<'static>], width: usize, end: Style) -> Vec<Line<'static>> {
     let graphemes: Vec<(&str, usize, Style)> = spans
         .iter()
@@ -724,7 +738,7 @@ fn wrap(spans: &[Span<'static>], width: usize, end: Style) -> Vec<Line<'static>>
         return vec![row(&(0..graphemes.len()).collect::<Vec<_>>())];
     }
 
-    // Pi's `splitIntoTokensWithAnsi`.
+    // The reference agent's `splitIntoTokensWithAnsi`.
     let mut tokens: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = 0;
     for index in 0..graphemes.len() {
@@ -744,21 +758,21 @@ fn wrap(spans: &[Span<'static>], width: usize, end: Style) -> Vec<Line<'static>>
     if start < graphemes.len() {
         tokens.push(start..graphemes.len());
     }
-    // Whether Pi's text has escape codes where a grapheme starts: its style
-    // differs from the one before.
+    // Whether the reference agent's text has escape codes where a grapheme
+    // starts: its style differs from the one before.
     let codes_at = |index: usize| {
         let before = index
             .checked_sub(1)
             .map_or(Style::default(), |before| graphemes[before].2);
         graphemes[index].2 != before
     };
-    // Pi attaches the codes after the last grapheme, such as the reset that
-    // closes its color, to the last token.
+    // The reference agent attaches the codes after the last grapheme, such as
+    // the reset that closes its color, to the last token.
     let last = graphemes.len();
     let codes_in = |token: &std::ops::Range<usize>| {
         token.clone().any(codes_at) || (token.end == last && graphemes[last - 1].2 != end)
     };
-    // The style Pi's text leaves open after a token.
+    // The style the reference agent's text leaves open after a token.
     let open_after = |token: &std::ops::Range<usize>| {
         if token.end == last {
             end
@@ -819,8 +833,9 @@ fn wrap(spans: &[Span<'static>], width: usize, end: Style) -> Vec<Line<'static>>
     rows.iter().map(|indices| row(indices)).collect()
 }
 
-/// Pi breaks text before and after each Han, Hiragana, Katakana, Hangul or
-/// Bopomofo character. These are the main blocks of those scripts.
+/// The reference agent breaks text before and after each Han, Hiragana,
+/// Katakana, Hangul or Bopomofo character. These are the main blocks of those
+/// scripts.
 fn cjk(grapheme: &str) -> bool {
     grapheme.chars().any(|character| {
         matches!(

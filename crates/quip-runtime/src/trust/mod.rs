@@ -1,10 +1,11 @@
 //! Project resource trust.
 //!
 //! A project folder can define executables that Quip would start for a chat:
-//! MCP servers in `.quip/mcp.json` or `.pi/mcp.json`, and native extensions in
-//! `.quip/extensions/`. None of them may start until a trust decision admits
-//! that exact resource, so a decision binds to each definition as written and
-//! to the identity of every file the launch opens. This module records those
+//! MCP servers in `.quip/mcp.json` or the legacy project directory's
+//! `mcp.json`, and native extensions in `.quip/extensions/`. None of them may
+//! start until a trust decision admits that exact resource, so a decision
+//! binds to each definition as written and to the identity of every file the
+//! launch opens. This module records those
 //! identities, saves decisions in `<state>/trust/projects.json` and resolves
 //! them for a chat. The daemon does not read project definitions or saved
 //! decisions yet, and it refuses the protocol's trust requests.

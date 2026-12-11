@@ -559,7 +559,7 @@ fn parsing_errors_do_not_disclose_the_input_document() {
     }
 }
 
-/// Pi's `defaultProjectTrust` as a top-level key: `ask`, the default, is left
+/// `default_project_trust` as a top-level key: `ask`, the default, is left
 /// out of the file, so a file that never sets it stays readable by older
 /// builds.
 #[test]
@@ -613,7 +613,7 @@ fn default_project_trust_round_trips_and_is_omitted_at_ask() {
     assert_eq!(ask.settings.default_project_trust, Ask);
 }
 
-/// `[skills]` `user` and `project`, which turn Pi's user and project skill
+/// `[skills]` `user` and `project`, which turn the user and project skill
 /// roots off, are written only when off, so a file that leaves both on stays
 /// readable by older builds, and a file without them, as older builds write
 /// it, searches both.

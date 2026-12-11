@@ -422,9 +422,9 @@ pub enum ClientAction {
         #[serde(with = "prompt_text")]
         input: String,
         /// Expand `input` as a prompt template only, never as a `/skill:`
-        /// command. Pi expands a `/skill:` command as a template after it
-        /// reports that the named skill could not be loaded, so a client asks
-        /// again with this set. A daemon from before the field ignores it and
+        /// command. A `/skill:` command expands as a template after the
+        /// client reports that the named skill could not be loaded, so the
+        /// client asks again with this set. A daemon from before the field ignores it and
         /// answers with the same error.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         templates_only: bool,

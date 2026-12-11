@@ -1,5 +1,5 @@
 #![cfg(feature = "skills")]
-//! Pi's user and project skill roots: their order, Pi's collection rules and
+//! The user and project skill roots: their order, their collection rules and
 //! ignore files, and the project roots' share of the discovery limits.
 
 use quip_tools::skills::{
@@ -14,15 +14,18 @@ use std::{
 use tempfile::TempDir;
 
 const PROJECT_LIMIT: &str = "project skill limit reached; later project skills were not loaded";
+/// The legacy project directory, a path another tool writes. In the home
+/// directory it holds the legacy agent directory, `agent`.
+const COMPAT_PROJECT: &str = ".pi";
 
-/// A home with Quip's config directory and Pi's agent directory in it, and a
-/// Git repository whose `packages/app` is the chat's working directory.
+/// A home with Quip's config directory and the legacy agent directory in it,
+/// and a Git repository whose `packages/app` is the chat's working directory.
 struct Roots {
     _directory: TempDir,
     base: PathBuf,
     home: PathBuf,
     config: PathBuf,
-    pi: PathBuf,
+    legacy: PathBuf,
     repo: PathBuf,
     cwd: PathBuf,
 }
@@ -44,7 +47,7 @@ impl Roots {
         Self {
             _directory: directory,
             config: home.join(".quip"),
-            pi: home.join(".pi/agent"),
+            legacy: home.join(COMPAT_PROJECT).join("agent"),
             base,
             home,
             repo,
@@ -56,7 +59,7 @@ impl Roots {
         SkillPaths::from_home(&self.home).with_session(
             &self.cwd,
             &self.config,
-            Some(self.pi.clone()),
+            Some(self.legacy.clone()),
         )
     }
 
@@ -104,7 +107,7 @@ fn kind(source: &SkillSource) -> &'static str {
 fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
     let roots = Roots::new();
     let quip = roots.skill(roots.config.join("skills/quip/SKILL.md"), "quip-user");
-    roots.skill(roots.pi.join("skills/pi/SKILL.md"), "pi-user");
+    roots.skill(roots.legacy.join("skills/legacy/SKILL.md"), "legacy-user");
     roots.skill(
         roots.home.join(".agents/skills/agents/SKILL.md"),
         "agents-user",
@@ -112,7 +115,10 @@ fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
     let codex = roots.skill(roots.home.join(".codex/skills/codex/SKILL.md"), "codex");
     roots.skill(roots.home.join(".claude/skills/claude/SKILL.md"), "claude");
     roots.skill(roots.cwd.join(".quip/skills/a/SKILL.md"), "quip-project");
-    roots.skill(roots.cwd.join(".pi/skills/b/SKILL.md"), "pi-project");
+    roots.skill(
+        roots.cwd.join(COMPAT_PROJECT).join("skills/b/SKILL.md"),
+        "legacy-project",
+    );
     roots.skill(roots.cwd.join(".agents/skills/c/SKILL.md"), "near");
     roots.skill(
         roots.repo.join("packages/.agents/skills/d/SKILL.md"),
@@ -129,12 +135,12 @@ fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
         names(&catalog),
         [
             "quip-user",
-            "pi-user",
+            "legacy-user",
             "agents-user",
             "codex",
             "claude",
             "quip-project",
-            "pi-project",
+            "legacy-project",
             "near",
             "middle",
             "far",
@@ -164,10 +170,10 @@ fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
         source_roots,
         [
             roots.config.join("skills"),
-            roots.pi.join("skills"),
+            roots.legacy.join("skills"),
             roots.home.join(".agents/skills"),
             roots.cwd.join(".quip/skills"),
-            roots.cwd.join(".pi/skills"),
+            roots.cwd.join(COMPAT_PROJECT).join("skills"),
             roots.cwd.join(".agents/skills"),
             roots.repo.join("packages/.agents/skills"),
             roots.repo.join(".agents/skills"),
@@ -207,8 +213,8 @@ fn the_ancestor_walk_stops_at_the_git_root_and_otherwise_reaches_the_filesystem_
         roots.base.join(".agents/skills/outside/SKILL.md"),
         "outside",
     );
-    // An ancestor whose `.agents` is a file is passed over, as Pi's
-    // `existsSync` passes over it.
+    // An ancestor whose `.agents` is a file is passed over, as `existsSync`
+    // passes over it.
     write(&roots.repo.join("packages/.agents"), "not a directory");
     let settings = SkillSettings::default();
     let catalog = roots.catalog(&settings);
@@ -233,16 +239,16 @@ fn the_ancestor_walk_stops_at_the_git_root_and_otherwise_reaches_the_filesystem_
 #[test]
 fn a_user_root_is_never_a_project_root() {
     let mut roots = Roots::new();
-    // The chat runs in the home directory, and Pi's agent directory is the
-    // working directory's `.pi`.
+    // The chat runs in the home directory, and the legacy agent directory is
+    // the working directory's legacy project directory.
     roots.cwd = roots.home.clone();
-    roots.pi = roots.home.join(".pi");
+    roots.legacy = roots.home.join(COMPAT_PROJECT);
     fs::create_dir(roots.home.join(".git")).unwrap();
     roots.skill(roots.home.join(".agents/skills/agents/SKILL.md"), "agents");
     roots.skill(roots.config.join("skills/quip/SKILL.md"), "quip");
-    roots.skill(roots.pi.join("skills/pi/SKILL.md"), "pi");
+    roots.skill(roots.legacy.join("skills/legacy/SKILL.md"), "legacy");
     let all = roots.catalog(&SkillSettings::default());
-    assert_eq!(names(&all), ["quip", "pi", "agents"]);
+    assert_eq!(names(&all), ["quip", "legacy", "agents"]);
     assert!(
         all.skills
             .iter()
@@ -255,7 +261,10 @@ fn a_user_root_is_never_a_project_root() {
         project: false,
         ..SkillSettings::default()
     };
-    assert_eq!(names(&roots.catalog(&user_only)), ["quip", "pi", "agents"]);
+    assert_eq!(
+        names(&roots.catalog(&user_only)),
+        ["quip", "legacy", "agents"]
+    );
     let project_only = SkillSettings {
         user: false,
         ..SkillSettings::default()
@@ -311,41 +320,44 @@ fn user_and_project_settings_turn_their_roots_off() {
     assert_eq!(names(&catalog), ["agents", "codex"]);
 }
 
-// The skills and the warning are the ones Pi 1.8.0's `collectSkillEntries`
-// and `loadSkills` give for the same trees under Node, except that Pi names
-// the root file after its own directory.
+// The skills and the warning are the ones the reference agent 1.8.0's
+// `collectSkillEntries` and `loadSkills` give for the same trees under Node,
+// except that it names the root file after its own directory.
 #[test]
-fn pi_native_roots_follow_pis_collection_rules() {
+fn direct_roots_follow_their_collection_rules() {
     let roots = Roots::new();
-    let pi_root = roots.config.join("skills");
+    let direct_root = roots.config.join("skills");
     let described = "---\ndescription: Described here\n---\nRoot file body\n";
-    // `pi` mode: Markdown files directly in the root are skills when they
+    // A direct root: Markdown files directly in the root are skills when they
     // have a description, named after their directory unless they say.
-    let root_file = pi_root.join("root-file.md");
+    let root_file = direct_root.join("root-file.md");
     write(&root_file, described);
-    roots.skill(pi_root.join("named.md"), "named");
+    roots.skill(direct_root.join("named.md"), "named");
     write(
-        &pi_root.join("no-description.md"),
+        &direct_root.join("no-description.md"),
         "---\nname: quiet\n---\nbody\n",
     );
-    write(&pi_root.join("no-frontmatter.md"), "# Notes\n");
-    write(&pi_root.join("bad-yaml.md"), "---\ndescription: [\n---\n");
-    write(&pi_root.join("notes.txt"), described);
-    // Nested Markdown is not collected in `pi` mode, a `SKILL.md` is.
-    write(&pi_root.join("nested/deep.md"), described);
-    roots.skill(pi_root.join("nested/inner/SKILL.md"), "inner");
+    write(&direct_root.join("no-frontmatter.md"), "# Notes\n");
+    write(
+        &direct_root.join("bad-yaml.md"),
+        "---\ndescription: [\n---\n",
+    );
+    write(&direct_root.join("notes.txt"), described);
+    // Nested Markdown is not collected in a direct root, a `SKILL.md` is.
+    write(&direct_root.join("nested/deep.md"), described);
+    roots.skill(direct_root.join("nested/inner/SKILL.md"), "inner");
     // A directory with a `SKILL.md` is one skill, with nothing below it.
-    roots.skill(pi_root.join("whole/SKILL.md"), "whole");
-    roots.skill(pi_root.join("whole/extra.md"), "extra");
-    roots.skill(pi_root.join("whole/sub/SKILL.md"), "below-whole");
+    roots.skill(direct_root.join("whole/SKILL.md"), "whole");
+    roots.skill(direct_root.join("whole/extra.md"), "extra");
+    roots.skill(direct_root.join("whole/sub/SKILL.md"), "below-whole");
     // Hidden entries and `node_modules` are skipped; `target` is not.
-    roots.skill(pi_root.join(".hidden/SKILL.md"), "hidden");
-    roots.skill(pi_root.join("node_modules/dep/SKILL.md"), "dependency");
-    roots.skill(pi_root.join("target/built/SKILL.md"), "built");
+    roots.skill(direct_root.join(".hidden/SKILL.md"), "hidden");
+    roots.skill(direct_root.join("node_modules/dep/SKILL.md"), "dependency");
+    roots.skill(direct_root.join("target/built/SKILL.md"), "built");
     // A broken link is passed over.
-    symlink(pi_root.join("missing"), pi_root.join("broken")).unwrap();
+    symlink(direct_root.join("missing"), direct_root.join("broken")).unwrap();
     // A declared skill without a description is still reported.
-    let undescribed = pi_root.join("undescribed/SKILL.md");
+    let undescribed = direct_root.join("undescribed/SKILL.md");
     write(&undescribed, "---\nname: undescribed\n---\nbody\n");
 
     // `agents` mode: Markdown files below the root, not in it.
@@ -372,7 +384,7 @@ fn pi_native_roots_follow_pis_collection_rules() {
         [(undescribed.as_path(), "skill description is missing")]
     );
 
-    // A skill file of either kind sends Pi's block, which names the file
+    // A skill file of either kind sends its block, which names the file
     // and its directory.
     let loaded = catalog.load("group", Invocation::User).unwrap();
     let text = invocation_text(
@@ -393,25 +405,26 @@ fn pi_native_roots_follow_pis_collection_rules() {
     );
 }
 
-// Pi 1.8.0's `collectSkillEntries` and `loadSkills` give the same names, in
-// the same order, for the Pi root under Node.
+// The reference agent 1.8.0's `collectSkillEntries` and `loadSkills` give the
+// same names, in the same order, for the legacy agent directory's root under
+// Node.
 #[test]
 fn a_skill_without_a_name_is_named_after_the_directory_it_was_found_in() {
     let roots = Roots::new();
     let elsewhere = roots.base.join("elsewhere");
     let described = "---\ndescription: Described here\n---\nbody\n";
-    let pi_root = roots.pi.join("skills");
-    fs::create_dir_all(&pi_root).unwrap();
+    let direct_root = roots.legacy.join("skills");
+    fs::create_dir_all(&direct_root).unwrap();
     // A linked skill directory, a linked root file and a linked `SKILL.md`
     // are named as the links name them, not as their targets do.
     write(&elsewhere.join("realname/SKILL.md"), described);
-    symlink(elsewhere.join("realname"), pi_root.join("linkname")).unwrap();
+    symlink(elsewhere.join("realname"), direct_root.join("linkname")).unwrap();
     write(&elsewhere.join("dir/x.md"), described);
-    symlink(elsewhere.join("dir/x.md"), pi_root.join("linked.md")).unwrap();
+    symlink(elsewhere.join("dir/x.md"), direct_root.join("linked.md")).unwrap();
     let target = elsewhere.join("file-target/SKILL.md");
     write(&target, described);
-    fs::create_dir_all(pi_root.join("file-link")).unwrap();
-    symlink(&target, pi_root.join("file-link/SKILL.md")).unwrap();
+    fs::create_dir_all(direct_root.join("file-link")).unwrap();
+    symlink(&target, direct_root.join("file-link/SKILL.md")).unwrap();
     // The other roots name such a skill the same way.
     let claude = roots.home.join(".claude/skills");
     fs::create_dir_all(&claude).unwrap();
@@ -425,17 +438,17 @@ fn a_skill_without_a_name_is_named_after_the_directory_it_was_found_in() {
     );
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
     let linked = &catalog.skills[2];
-    assert_eq!(linked.origin(), pi_root.join("linkname/SKILL.md"));
+    assert_eq!(linked.origin(), direct_root.join("linkname/SKILL.md"));
     assert_eq!(linked.path, elsewhere.join("realname/SKILL.md"));
     // `/skill:linkname` finds it, and reads the target's text.
     let loaded = catalog.load("linkname", Invocation::User).unwrap();
     assert_eq!(body(&loaded.markdown), "body");
 }
 
-// Pi 1.8.0's `collectSkillEntries` and `loadSkills` give the same three
-// skills for this tree under Node.
+// The reference agent 1.8.0's `collectSkillEntries` and `loadSkills` give the
+// same three skills for this tree under Node.
 #[test]
-fn ignore_files_hide_skills_as_pi_reads_them() {
+fn ignore_files_hide_skills_as_the_reference_reads_them() {
     let roots = Roots::new();
     let root = roots.cwd.join(".agents/skills");
     write(&root.join(".gitignore"), "hidden/\n*.draft.md\n# comment\n");
@@ -452,8 +465,8 @@ fn ignore_files_hide_skills_as_pi_reads_them() {
     // An ignored `SKILL.md` leaves its directory an ordinary one.
     roots.skill(root.join("masked/SKILL.md"), "masked");
     roots.skill(root.join("masked/inner/SKILL.md"), "masked-inner");
-    // A nested file's rules are prefixed with its directory, as Pi prefixes
-    // them, so they hold only below it.
+    // A nested file's rules are prefixed with its directory, so they hold
+    // only below it.
     write(&root.join("team/.gitignore"), "local.md\n");
     roots.skill(root.join("team/local.md"), "team-local");
     roots.skill(root.join("other/local.md"), "other-local");
@@ -466,13 +479,13 @@ fn ignore_files_hide_skills_as_pi_reads_them() {
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
 }
 
-// Pi 1.8.0's `collectSkillEntries` and `loadSkills` find only `deeper-kept`
-// for this tree under Node.
+// The reference agent 1.8.0's `collectSkillEntries` and `loadSkills` find
+// only `deeper-kept` for this tree under Node.
 #[test]
 fn rules_that_hide_their_own_directory_hide_everything_in_it() {
     let roots = Roots::new();
     let root = roots.cwd.join(".agents/skills");
-    // Pi's `ignore` tests a path's parent directories first, so a nested
+    // The `ignore` package tests a path's parent directories first, so a nested
     // `/`, which becomes the directory's own path, hides all of it, a
     // `SKILL.md` that a later rule re-includes too.
     roots.skill(root.join("slash-sub/x/SKILL.md"), "slash-sub-x");
@@ -489,10 +502,10 @@ fn rules_that_hide_their_own_directory_hide_everything_in_it() {
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
 }
 
-// Pi 1.8.0's `collectSkillEntries` and `loadSkills` find `team-a` with no
-// diagnostic for this tree under Node.
+// The reference agent 1.8.0's `collectSkillEntries` and `loadSkills` find
+// `team-a` with no diagnostic for this tree under Node.
 #[test]
-fn an_ignore_file_that_cannot_be_read_is_passed_over_as_pi_passes_over_it() {
+fn an_ignore_file_that_cannot_be_read_is_passed_over() {
     use std::os::unix::fs::PermissionsExt;
     let roots = Roots::new();
     let root = roots.home.join(".agents/skills");
@@ -509,13 +522,13 @@ fn an_ignore_file_that_cannot_be_read_is_passed_over_as_pi_passes_over_it() {
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
 }
 
-// Pi 1.8.0's `collectSkillEntries` and `loadSkills` find only `zz` here, with
-// no diagnostic, under Node.
+// The reference agent 1.8.0's `collectSkillEntries` and `loadSkills` find
+// only `zz` here, with no diagnostic, under Node.
 #[test]
 fn links_and_directories_that_cannot_be_followed_are_passed_over_without_a_warning() {
     use std::os::unix::fs::PermissionsExt;
     let roots = Roots::new();
-    let root = roots.pi.join("skills");
+    let root = roots.legacy.join("skills");
     fs::create_dir_all(&root).unwrap();
     // A link to itself, and a link into it.
     symlink("loop", root.join("loop")).unwrap();
@@ -749,7 +762,7 @@ fn session_paths_must_be_absolute() {
     let relative = SkillPaths::from_home(&roots.home).with_session(
         &roots.cwd,
         &roots.config,
-        Some(PathBuf::from("relative/pi")),
+        Some(PathBuf::from("relative/legacy")),
     );
     assert!(
         discover(

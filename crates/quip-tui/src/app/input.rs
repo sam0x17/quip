@@ -161,15 +161,15 @@ impl App {
             self.import_prompt_key(key, actions);
             return false;
         }
-        // Pi's manager and selector replace the editor and take every key
-        // while they are on screen, also over a branch summary's progress;
-        // Ctrl+C goes back or closes them, as Escape does.
+        // The reference agent's manager and selector replace the editor and
+        // take every key while they are on screen, also over a branch summary's
+        // progress; Ctrl+C goes back or closes them, as Escape does.
         if self.mcp_shown() {
             self.mcp_key(key, actions);
             return false;
         }
-        // Pi's reload box takes the editor's place and every key until the
-        // reload ends; a double Ctrl+C still exits.
+        // The reference agent's reload box takes the editor's place and every
+        // key until the reload ends; a double Ctrl+C still exits.
         if self.reload_shown() {
             return ctrl_c && self.input.press_ctrl_c(Instant::now());
         }
@@ -380,8 +380,9 @@ impl App {
             }
             _ => {}
         }
-        // pi-tui's editor reopens a closed menu after deleting one character
-        // either way (Backspace, Delete, Ctrl+D), but not after deleting a word.
+        // The reference TUI's editor reopens a closed menu after deleting one
+        // character either way (Backspace, Delete, Ctrl+D), but not after
+        // deleting a word.
         let deleted_character = match key.code {
             KeyCode::Backspace | KeyCode::Delete => !alt,
             KeyCode::Char('d') => control && !alt,
@@ -398,8 +399,8 @@ impl App {
         !(self.screen == Screen::Picker && self.session.is_none())
     }
 
-    /// Ctrl+O, which Pi's questions in a chat and its extension selector
-    /// pass on too.
+    /// Ctrl+O, which the reference agent's questions in a chat and its
+    /// extension selector pass on too.
     pub(super) fn toggle_tool_output(&mut self) {
         // A second Ctrl+O while the first waits for patches leaves the
         // transcript as it is.
@@ -475,8 +476,8 @@ impl App {
         self.refresh_completion_mode(false, true);
     }
 
-    /// Tab forces path completion, as in Pi. A slash command's argument
-    /// menu opens when `arguments` allows it.
+    /// Tab forces path completion. A slash command's argument menu opens when
+    /// `arguments` allows it.
     fn refresh_completion_mode(&mut self, explicit_tab: bool, arguments: bool) {
         let before = &self.editor.text()[..self.editor.cursor()];
         let forced = explicit_tab || self.input.menu.forced_paths();

@@ -116,8 +116,9 @@ pub(super) fn load(
     let sha256 = digest(&bytes);
     let markdown = match String::from_utf8(bytes) {
         Ok(markdown) => markdown,
-        // Pi reads the file with Node's UTF-8 decoder, which writes U+FFFD
-        // for each invalid sequence where `from_utf8_lossy` does.
+        // Node's UTF-8 decoder, which the reference agent reads the file
+        // with, writes U+FFFD for each invalid sequence where
+        // `from_utf8_lossy` does.
         Err(error) if invocation == Invocation::User => {
             String::from_utf8_lossy(error.as_bytes()).into_owned()
         }

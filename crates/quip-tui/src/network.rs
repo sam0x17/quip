@@ -85,9 +85,9 @@ pub(crate) enum Action {
     /// `/mcp reconnect`'s server; the view after its attempt settled
     /// arrives as an update.
     McpReconnect(McpReconnect),
-    /// The chat's resources were reloaded: connect its servers again and
-    /// report on them once they settle, as Pi's reload starts its session
-    /// again.
+    /// The chat's resources were reloaded: connect its servers again and report
+    /// on them once they settle, as the reference agent's reload starts its
+    /// session again.
     McpReloaded(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
@@ -389,8 +389,9 @@ pub(crate) enum Update {
         recorded: String,
         fallback: String,
     },
-    /// A `/skill:` command names a skill the daemon could not read. Pi
-    /// reports it as an error line and then sends the command as typed.
+    /// A `/skill:` command names a skill the daemon could not read. The
+    /// reference agent reports it as an error line and then sends the command
+    /// as typed.
     SkillLoadFailed(String),
     /// Image dimensions by SHA-256. `None` means the header named none, the
     /// daemon refused the read, or the read lost its connection three times in
@@ -844,10 +845,11 @@ impl Worker {
 
     /// The daemon's expansion of `prompt` as a `/skill:` command or a prompt
     /// template, or `None` to send it as typed. `editor` marks the editor's
-    /// submitted or queued text: Pi's editor trims it before expansion, and
-    /// the listing named its template, so a daemon without one reports a
-    /// stale listing. A launch prompt is expanded as given, as Pi's initial
-    /// message is, and sent as typed when nothing has its name.
+    /// submitted or queued text: the reference agent's editor trims it before
+    /// expansion, and the listing named its template, so a daemon without one
+    /// reports a stale listing. A launch prompt is expanded as given, as the
+    /// reference agent's initial message is, and sent as typed when nothing has
+    /// its name.
     async fn expand_template(
         &mut self,
         session_id: SessionId,
@@ -876,9 +878,9 @@ impl Worker {
         } else {
             input
         };
-        // Pi sends a `/skill:` command as typed when neither a skill nor a
-        // template has its name. The daemon runs skill discovery for the
-        // command, which can take as long as an inventory read.
+        // The reference agent sends a `/skill:` command as typed when neither a
+        // skill nor a template has its name. The daemon runs skill discovery
+        // for the command, which can take as long as an inventory read.
         let skill = skill_block::split_skill_command(input).map(|(name, _)| name);
         let ask = |templates_only| ClientAction::ExpandPromptTemplate {
             session_id,
@@ -889,8 +891,8 @@ impl Worker {
             Some(_) => self.ask_within(ask(false), resources::REPLY_TIMEOUT).await,
             None => self.ask(ask(false)).await,
         };
-        // Pi reports a skill it could not read, and then expands the command
-        // as a template.
+        // The reference agent reports a skill it could not read, and then
+        // expands the command as a template.
         if let Some(name) = skill
             && let Err(error) = &result
             && let Some(message) = skill_load_error(name, error)

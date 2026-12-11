@@ -48,7 +48,7 @@ pub struct Evaluation {
     /// Every scanned resource in id order.
     pub entries: Vec<EvaluatedEntry>,
     pub prompt: Option<TrustPromptReason>,
-    /// Pi's "Current session".
+    /// Whether the folder counts as trusted for this chat.
     pub effective_trusted: bool,
     /// For a child agent's chat, the root chat whose trust it follows.
     pub child_of: Option<SessionId>,

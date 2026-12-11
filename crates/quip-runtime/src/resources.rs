@@ -210,9 +210,9 @@ struct ChatPaths<'a> {
 /// The skill paths of a chat's turns, which its inventory and `/skill:`
 /// commands share: `configured`, which overrides the chat's captured
 /// `HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, or those variables, with
-/// the chat's working directory, Quip's `config` directory and the Pi agent
-/// directory that the chat's `PI_CODING_AGENT_DIR` or `HOME` gives. `None`
-/// without a captured `HOME`.
+/// the chat's working directory, Quip's `config` directory and the legacy
+/// agent directory that the chat's captured variable for it or `HOME` gives.
+/// `None` without a captured `HOME`.
 pub(crate) fn skill_paths(
     configured: Option<&SkillPaths>,
     environment: &[(OsString, OsString)],
@@ -226,8 +226,8 @@ pub(crate) fn skill_paths(
             None => return Ok(None),
         },
     };
-    let pi_agent = ResourceRoots::new(environment).pi_agent(cwd);
-    Ok(Some(paths.with_session(cwd, config, pi_agent)))
+    let compat_agent = ResourceRoots::new(environment).compat_agent(cwd);
+    Ok(Some(paths.with_session(cwd, config, compat_agent)))
 }
 
 #[derive(Clone)]
@@ -271,9 +271,9 @@ impl SessionResources {
         self.run(journal, chat, id, request).await
     }
 
-    /// The expansion of `input` as a prompt template only, as Pi expands a
-    /// `/skill:` command after reporting that the named skill could not be
-    /// loaded.
+    /// The expansion of `input` as a prompt template only, which a client
+    /// asks for after reporting that the skill a `/skill:` command names could
+    /// not be loaded.
     pub async fn expand_template(
         &self,
         journal: &JournalHandle,
@@ -351,7 +351,7 @@ impl SessionResources {
                         input,
                         templates_only,
                     } => {
-                        // Pi expands `/skill:name` before templates, and a
+                        // `/skill:name` expands before templates, and a
                         // name no skill has reaches them unchanged, so a
                         // template named `skill:x` still expands. Skills are
                         // found as the inventory finds them, so with
@@ -436,14 +436,14 @@ fn load(
         .map_err(|e| e.to_string())
 }
 
-/// The text Pi's `/skill:name args` sends in place of the command: the
+/// The text `/skill:name args` sends in place of the command: the
 /// skill's block, as [`skills::invocation_text`] writes it, for a skill the
 /// chat's next turn would find. `None` when no such skill has the name,
 /// which includes every skill while skills are off or disabled by name, so
 /// the command reaches templates and then the model as typed. A skill that is
 /// found but cannot be read, for example because its file changed since
 /// discovery, is [`skill_block::skill_load_error`]. Clients report it and
-/// then, as Pi does, ask for the command's expansion as a template only,
+/// then ask for the command's expansion as a template only,
 /// sending it as typed when no template has its name.
 fn expand_skill(
     turn: &TurnSkills,
@@ -590,11 +590,11 @@ impl Inventory<'_> {
             .map(|skill| SkillInfo {
                 name: skill.name.clone(),
                 description: one_line(&skill.description),
-                // Where discovery found it, as Pi lists a skill's file.
+                // Where discovery found it.
                 path: skill.origin().to_string_lossy().into_owned(),
-                // A project root's skill is Pi's `project` skill. Every
-                // other source, the skills shipped with Quip included, is a
-                // user-wide one, which Pi lists as `user`.
+                // A project root's skill is a `project` skill. Every other
+                // source, the skills shipped with Quip included, is a
+                // user-wide one, listed as `user`.
                 scope: match &skill.source {
                     SkillSource::Project { .. } => ResourceScope::Project,
                     SkillSource::User { .. }
@@ -650,8 +650,8 @@ fn slow_discovery(environment: &[(OsString, OsString)], cancelled: &AtomicBool) 
     }
 }
 
-/// A discovery warning as the listing draws it. A duplicate name becomes
-/// Pi's collision, `name "<name>" collision`, so the copies group.
+/// A discovery warning as the listing draws it. A duplicate name becomes a
+/// collision, `name "<name>" collision`, so the copies group.
 fn skill_diagnostic(diagnostic: &SkillDiagnostic) -> ResourceDiagnostic {
     let path = diagnostic.path.to_string_lossy().into_owned();
     match &diagnostic.collision {
@@ -681,8 +681,8 @@ fn one_line(description: &str) -> String {
 }
 
 pub(crate) struct ResourceRoots {
-    /// Pi's agent directory, which may be relative to the chat's working
-    /// directory.
+    /// The legacy agent directory, which may be relative to the chat's
+    /// working directory.
     pi: Option<PathBuf>,
     home: Option<PathBuf>,
 }
@@ -704,10 +704,10 @@ impl ResourceRoots {
         roots
     }
 
-    /// Pi's agent directory for a chat in `cwd`, as instruction discovery
-    /// resolves it.
-    fn pi_agent(&self, cwd: &Path) -> Option<PathBuf> {
-        self.pi.as_ref().map(|pi| cwd.join(pi))
+    /// The legacy agent directory for a chat in `cwd`, as instruction
+    /// discovery resolves it.
+    fn compat_agent(&self, cwd: &Path) -> Option<PathBuf> {
+        self.pi.as_ref().map(|directory| cwd.join(directory))
     }
 
     fn expand(&self, path: &Path) -> PathBuf {

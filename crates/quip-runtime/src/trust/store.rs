@@ -671,7 +671,7 @@ impl StoreFile {
     /// An explicit record always does. A derived one applies while its
     /// parent folder's own record is trusted and applies, and no folder
     /// between the two has an explicit untrusted record: the closest
-    /// decision wins, as in Pi. A parent whose record now follows a folder
+    /// decision wins. A parent whose record now follows a folder
     /// further up, after Trust parent folder was chosen there, keeps the
     /// records that follow it applying while its own record does.
     pub fn applies(&self, path: &str, record: &Record) -> bool {

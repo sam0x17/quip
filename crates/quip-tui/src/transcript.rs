@@ -269,7 +269,7 @@ enum Kind {
     Plain,
     Markdown,
     Reasoning,
-    /// Pi's skill card, titled with the skill's name.
+    /// The reference agent's skill card, titled with the skill's name.
     Skill(SkillCard),
     Tool(ToolPreview),
 }
@@ -1322,8 +1322,9 @@ impl Entry {
         let base = crate::palette::role("text");
         match &self.kind {
             EntryKind::User => {
-                // Pi draws a `/skill:` command's block as a skill card, and
-                // the command's arguments after it as a user message.
+                // The reference agent draws a `/skill:` command's block as a
+                // skill card, and the command's arguments after it as a user
+                // message.
                 let mut sections = self.sections.as_slice();
                 if let [
                     skill @ Section {

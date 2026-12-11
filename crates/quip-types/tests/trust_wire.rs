@@ -73,7 +73,7 @@ fn view(session_id: SessionId) -> ProjectTrustView {
             },
         ],
         omitted_resources: 0,
-        diagnostics: vec![".pi/settings.json: Pi project settings are not used".into()],
+        diagnostics: vec![".quip/settings.json: legacy project settings are not used".into()],
         store_problem: None,
     }
 }
@@ -287,7 +287,7 @@ fn trust_requests_and_views_keep_their_wire_tags() {
                     },
                 ],
                 "omitted_resources": 0,
-                "diagnostics": [".pi/settings.json: Pi project settings are not used"],
+                "diagnostics": [".quip/settings.json: legacy project settings are not used"],
                 "store_problem": null,
             },
         })

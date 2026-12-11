@@ -3420,7 +3420,7 @@ const CONNECT: McpSessionAction = McpSessionAction::View {
 };
 
 #[test]
-fn the_mcp_watch_keeps_pi_cadences() {
+fn the_mcp_watch_keeps_its_cadences() {
     assert_eq!(
         mcp::Cadence::default(),
         mcp::Cadence {
@@ -3694,8 +3694,8 @@ async fn mcp_subcommands_wait_for_the_attach_connects_and_reconnects_for_their_a
             _ => panic!("expected a view"),
         };
 
-        // A subcommand right after attaching waits for its connects, as
-        // Pi's commands wait for the startup connections.
+        // A subcommand right after attaching waits for its connects, as The
+        // reference agent's commands wait for the startup connections.
         worker.mcp_attached(id);
         worker.mcp_command(id, McpCommand::Reconnect(None));
         assert_eq!(seen.recv().await.unwrap().unwrap().0, CONNECT);
@@ -3980,7 +3980,8 @@ async fn skill_commands_send_the_daemons_block_or_the_typed_text() {
         assert_eq!(turn_text(sent), block);
         assert!(load_failures(&updates).is_empty());
 
-        // No skill has the name: Pi sends the command as typed.
+        // No skill has the name: the reference agent sends the command as
+        // typed.
         let (sent, updates) = expand_then_send(
             submit("/skill:missing go"),
             "/skill:missing go",
@@ -4026,7 +4027,7 @@ async fn skill_commands_send_the_daemons_block_or_the_typed_text() {
 async fn other_skill_command_failures_keep_the_draft() {
     tokio::time::timeout(Duration::from_secs(10), async {
         // A load error for another skill, an error of another kind, and an
-        // oversized block are not Pi's read error.
+        // oversized block are not the reference agent's read error.
         for (typed, error) in [
             (
                 "/skill:edit go",
@@ -4194,9 +4195,10 @@ async fn queued_skill_commands_freeze_the_block_or_the_typed_text() {
     .unwrap();
 }
 
-/// Pi's editor submits its text trimmed, so a newline or tab typed or pasted
-/// after a skill's name does not become part of the name, which no skill
-/// has. A launch prompt is expanded as given, as Pi's initial message is.
+/// The reference agent's editor submits its text trimmed, so a newline or tab
+/// typed or pasted after a skill's name does not become part of the name, which
+/// no skill has. A launch prompt is expanded as given, as the reference agent's
+/// initial message is.
 #[tokio::test]
 async fn the_editors_commands_lose_trailing_whitespace_before_expansion() {
     tokio::time::timeout(Duration::from_secs(10), async {

@@ -1,9 +1,10 @@
 //! Project resource trust as the daemon reports it to clients.
 //!
 //! A chat's folder can define executables that Quip would start for the
-//! chat: MCP servers in `.quip/mcp.json` or `.pi/mcp.json`, and native
-//! extensions in `.quip/extensions/`. The daemon starts none of them until a
-//! trust decision admits that exact resource, and it enforces that itself.
+//! chat: MCP servers in `.quip/mcp.json` or the legacy project directory's
+//! `mcp.json`, and native extensions in `.quip/extensions/`. The daemon
+//! starts none of them until a trust decision admits that exact resource, and
+//! it enforces that itself.
 //! Clients only show the decision and the resources under review, and send
 //! the user's choice.
 //!
@@ -22,8 +23,8 @@ pub const MAX_PROJECT_TRUST_DIAGNOSTICS: usize = 64;
 /// A resource's summary is one line of at most this many bytes.
 pub const MAX_PROJECT_RESOURCE_SUMMARY_BYTES: usize = 128;
 
-/// Pi's `defaultProjectTrust`: what applies to a folder when neither the
-/// chat's own grant nor a saved decision does.
+/// What applies to a folder when neither the chat's own grant nor a saved
+/// decision does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultProjectTrust {
@@ -130,7 +131,7 @@ pub struct ProjectResourceInfo {
     pub admitted: bool,
 }
 
-/// The saved decision that governs a folder, as Pi's `/trust` shows it:
+/// The saved decision that governs a folder, as `/trust` shows it:
 /// `trusted (<path>)`, or `trusted (inherited from <path>)` for a decision
 /// that follows a parent folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,8 +196,7 @@ pub struct ProjectTrustView {
     /// The chat's own grant, trusted or not, if it has one.
     pub session_grant: Option<bool>,
     pub folder: FolderDecision,
-    /// Pi's "Current session": whether the folder counts as trusted for this
-    /// chat.
+    /// Whether the folder counts as trusted for this chat.
     pub effective_trusted: bool,
     /// For a child agent's chat, the root chat whose trust it follows. A
     /// child cannot save a decision.
@@ -218,7 +218,7 @@ pub struct ProjectTrustView {
     pub store_problem: Option<String>,
 }
 
-/// A trust choice, labeled as Pi's dialogs label it.
+/// A trust choice, labeled as the trust dialogs label it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectTrustChoice {

@@ -21,11 +21,11 @@ pub struct Draft {
     pub skills_enabled: bool,
     pub codex_skills: bool,
     pub claude_skills: bool,
-    /// Pi's user roots: `~/.quip/skills`, the Pi agent directory's `skills`
-    /// and `~/.agents/skills`.
+    /// The user roots: `~/.quip/skills`, the legacy agent directory's
+    /// `skills` and `~/.agents/skills`.
     pub user_skills: bool,
-    /// The chat's project roots: `.quip/skills`, `.pi/skills` and each
-    /// `.agents/skills` up to the Git root.
+    /// The chat's project roots: `.quip/skills`, the legacy project
+    /// directory's `skills` and each `.agents/skills` up to the Git root.
     pub project_skills: bool,
     pub additional_skill_dirs: Vec<PathBuf>,
 }

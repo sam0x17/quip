@@ -1307,7 +1307,7 @@ fn skill_commands_send_the_block_the_template_or_the_typed_text_after_a_skill_th
             Some("/skill:missing x"),
             false,
         ),
-        // Pi reports the skill and then expands the command as a template.
+        // The skill is reported and the command then expands as a template.
         (
             "/skill:broken x",
             vec![Err(refused(&unreadable)), expanded(Some("template for x"))],
@@ -1404,8 +1404,8 @@ fn skill_commands_send_the_block_the_template_or_the_typed_text_after_a_skill_th
             let output = command.output().unwrap();
             server.join().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            // Pi reports the skill it could not read on stderr, once, on a
-            // line of its own rather than as the run's failure.
+            // The skill that could not be read is reported on stderr, once,
+            // on a line of its own rather than as the run's failure.
             assert_eq!(
                 stderr.lines().filter(|line| *line == unreadable).count(),
                 usize::from(reported),

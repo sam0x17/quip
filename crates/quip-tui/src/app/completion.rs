@@ -13,9 +13,9 @@ use std::sync::LazyLock;
 
 const VISIBLE_ITEMS: usize = 5;
 
-/// Pi's `getArgumentCompletions`: the suggestions for the text after
-/// `/<command> `, or `None` for no menu. An item's value replaces the whole
-/// argument text.
+/// The reference agent's `getArgumentCompletions`: the suggestions for the text
+/// after `/<command> `, or `None` for no menu. An item's value replaces the
+/// whole argument text.
 pub(super) type ArgumentSource = fn(&App, &str) -> Option<Vec<SelectItem>>;
 
 /// Commands that complete their arguments, one row each.
@@ -98,8 +98,8 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Commands of Pi's built-in extensions, which its menu lists after the
-/// extension commands from files, without a source tag.
+/// Commands of the reference agent's built-in extensions, which its menu lists
+/// after the extension commands from files, without a source tag.
 pub(super) const EXTENSION_BUILTINS: &[(&str, &str)] = &[(
     "mcp",
     "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure",
@@ -122,7 +122,7 @@ pub(super) struct Menu {
     selected: usize,
     templates: Vec<(String, String)>,
     extensions: Vec<(String, String)>,
-    /// `skill:<name>` commands, which Pi lists last.
+    /// `skill:<name>` commands, which the reference agent lists last.
     skills: Vec<(String, String)>,
     paths: Option<paths::Search>,
     arguments: Option<ArgumentMenu>,
@@ -152,9 +152,9 @@ struct ArgumentMenu {
     items: Vec<SelectItem>,
 }
 
-/// A slash command and the argument text before the cursor, found as
-/// pi-tui finds them: on the draft's first line, split at the first space
-/// after `/<command>`.
+/// A slash command and the argument text before the cursor, found as The
+/// reference TUI finds them: on the draft's first line, split at the first
+/// space after `/<command>`.
 pub(super) struct Arguments<'a> {
     /// Byte offset of the argument text in the text before the cursor.
     pub(super) start: usize,
@@ -171,7 +171,8 @@ impl<'a> Arguments<'a> {
             .trim_start()
             .strip_prefix('/')?
             .split_once(' ')?;
-        // Pi completes an `@` mention before a command's arguments.
+        // The reference agent completes an `@` mention before a command's
+        // arguments.
         if paths::prefix(before_cursor, false).is_some() {
             return None;
         }
@@ -183,8 +184,8 @@ impl<'a> Arguments<'a> {
     }
 }
 
-/// Characters after which pi-tui's editor opens a closed menu in a slash
-/// command: ASCII letters and digits, `.`, `-`, `_`, and CJK letters.
+/// Characters after which the reference TUI's editor opens a closed menu in a
+/// slash command: ASCII letters and digits, `.`, `-`, `_`, and CJK letters.
 /// Spaces and other punctuation only update a menu that is already open.
 pub(super) fn triggers_arguments(ch: char) -> bool {
     static CJK: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -198,8 +199,8 @@ pub(super) fn triggers_arguments(ch: char) -> bool {
         || (!ch.is_ascii() && CJK.is_match(ch.encode_utf8(&mut [0; 4])))
 }
 
-/// pi-tui uses the slash-command layout only for a prefix that starts with
-/// `/`, and the default 32-column layout otherwise.
+/// The reference TUI uses the slash-command layout only for a prefix that
+/// starts with `/`, and the default 32-column layout otherwise.
 fn columns(prefix: &str) -> Columns {
     if prefix.starts_with('/') {
         Columns::SLASH
@@ -221,8 +222,8 @@ impl App {
     }
 }
 
-/// Pi's `prefixAutocompleteDescription`: `[<tag>] <description>`, or the
-/// bare tag for an empty description.
+/// The reference agent's `prefixAutocompleteDescription`: `[<tag>]
+/// <description>`, or the bare tag for an empty description.
 fn tagged(tag: &str, description: &str) -> String {
     let description = describe(description, None);
     if description.is_empty() {
@@ -281,11 +282,11 @@ impl Menu {
             .collect();
     }
 
-    /// Pi registers each skill as `skill:<name>`, described with its source
-    /// tag: `[p]` for a project skill, `[u]` for a user's and `[t]` for a
-    /// path given on the command line. A name the command cannot carry, one
-    /// with whitespace, `/` or a control character, is left out, since Pi
-    /// splits the command at its first space.
+    /// The reference agent registers each skill as `skill:<name>`, described
+    /// with its source tag: `[p]` for a project skill, `[u]` for a user's and
+    /// `[t]` for a path given on the command line. A name the command cannot
+    /// carry, one with whitespace, `/` or a control character, is left out,
+    /// since the reference agent splits the command at its first space.
     pub(super) fn set_skills(&mut self, skills: &[quip_types::SkillInfo]) {
         self.close();
         self.skills = skills
@@ -305,8 +306,8 @@ impl Menu {
     }
 
     /// Built-ins, templates, extension commands, built-in extension commands,
-    /// then skills, in Pi's menu order with Quip's `mcp` where Pi's built-in
-    /// extensions put their commands.
+    /// then skills, in the reference agent's menu order with Quip's `mcp` where
+    /// the reference agent's built-in extensions put their commands.
     fn command(&self, index: usize) -> (&str, &str) {
         if let Some(command) = COMMANDS.get(index) {
             return *command;
@@ -356,8 +357,8 @@ impl Menu {
     }
 
     /// Show a command's argument suggestions, selecting the item whose value
-    /// equals the argument text, or else the first that starts with it, as
-    /// pi-tui does. `None` or no items leaves the menu closed.
+    /// equals the argument text, or else the first that starts with it, as The
+    /// reference TUI does. `None` or no items leaves the menu closed.
     pub(super) fn set_arguments(
         &mut self,
         arguments: &Arguments<'_>,
@@ -596,7 +597,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::mpsc;
 
-    /// Pi's `/mcp` argument completion, as a stand-in source.
+    /// The reference agent's `/mcp` argument completion, as a stand-in source.
     fn mcp_fixture(_: &App, text: &str) -> Option<Vec<SelectItem>> {
         let mut words = text.split_whitespace();
         let action = words.next().unwrap_or_default();
@@ -740,7 +741,7 @@ mod tests {
         assert!(!rows[0].contains("[name]"), "{}", rows[0]);
         assert!(rows[1].contains("hello-template") && rows[1].contains("Expand a greeting"));
         // Unfiltered, extension commands follow built-ins and templates, and
-        // Pi's built-in extension commands follow them.
+        // the built-in extension commands follow them.
         menu.refresh("/");
         assert_eq!(menu.count(), COMMANDS.len() + 3);
         menu.move_selection(false, false);
@@ -782,7 +783,8 @@ mod tests {
         assert!(!menu.wait_for_paths(before).await);
         assert!(menu.open());
         assert!(!menu.apply(&mut editor).unwrap());
-        // Pi adds a space after a file and keeps the one already there.
+        // The reference agent adds a space after a file and keeps the one
+        // already there.
         assert_eq!(
             editor.text(),
             "line one\nreview @\"café notes/日本.txt\"  END"
@@ -885,7 +887,7 @@ mod tests {
             "→ resume      Resume another session"
         );
         assert_eq!(apply_command(&mut menu, "  /res"), "  /resume ");
-        // A space after the caret stays, as in pi-tui.
+        // A space after the caret stays, as in the reference TUI.
         let mut editor = Editor::new();
         editor.set_text("/mo and").unwrap();
         for _ in 0.." and".len() {
@@ -910,7 +912,8 @@ mod tests {
             description: "Extra MCP helpers".into(),
             argument_hint: None,
         }]);
-        // Equal scores keep Pi's order, extension commands from files first.
+        // Equal scores keep the reference agent's order, extension commands
+        // from files first.
         menu.refresh("/mc");
         assert_eq!(
             rows(&menu, 120),
@@ -964,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_commands_come_last_with_pi_source_tags() {
+    fn skill_commands_come_last_with_source_tags() {
         use quip_types::ResourceScope::{Path, Project, User};
         let mut menu = Menu::default();
         menu.set_inventory(&quip_types::ResourceInventory {
@@ -979,8 +982,8 @@ mod tests {
                 skill("fix-slop", "Strip LLM\nwriting \u{1b}[31mtells", User),
                 skill("local", "", Project),
                 skill("flagged", "From --skill", Path),
-                // Pi splits the command at its first space, so these names
-                // cannot be invoked and stay out of the menu.
+                // The reference agent splits the command at its first space, so
+                // these names cannot be invoked and stay out of the menu.
                 skill("two words", "Spaced", User),
                 skill("a/b", "Slashed", User),
                 skill("tab\tname", "Tabbed", User),
@@ -995,7 +998,8 @@ mod tests {
             argument_hint: None,
         }]);
         // Unfiltered, the skills follow the built-ins, the template, the
-        // extension command and Pi's built-in extension commands.
+        // extension command and the reference agent's built-in extension
+        // commands.
         menu.refresh("/");
         assert_eq!(menu.count(), COMMANDS.len() + 3 + 3);
         let commands: Vec<_> = (COMMANDS.len()..menu.count())
@@ -1058,7 +1062,8 @@ mod tests {
         }
         assert!(triggers_arguments('a') && triggers_arguments('7'));
         assert!(triggers_arguments('-') && triggers_arguments('_') && triggers_arguments('.'));
-        // Pi's expression also matches CJK punctuation such as 、 and 。.
+        // The reference agent's expression also matches CJK punctuation such as
+        // 、 and 。.
         for ch in ['日', '한', 'ー', '、', '。'] {
             assert!(triggers_arguments(ch), "{ch:?}");
         }
@@ -1068,13 +1073,13 @@ mod tests {
     }
 
     #[test]
-    fn argument_items_select_like_pi_and_replace_the_whole_argument_text() {
+    fn argument_items_select_like_the_reference_and_replace_the_whole_argument_text() {
         let mut menu = Menu::default();
         let app = App::default();
         let draft = "/mcp reconnect ";
         let found = Arguments::find(draft).unwrap();
         menu.set_arguments(&found, mcp_fixture(&app, found.text));
-        // An argument menu uses pi-tui's default 32-column layout.
+        // An argument menu uses the reference TUI's default 32-column layout.
         assert_eq!(
             rows(&menu, 60),
             [
@@ -1128,7 +1133,8 @@ mod tests {
             !menu.apply(&mut editor).unwrap(),
             "an argument never submits"
         );
-        // pi-tui keeps the text after the caret, also its leading space.
+        // The reference TUI keeps the text after the caret, also its leading
+        // space.
         assert_eq!(editor.text(), "/mcp reconnect  and more");
         assert_eq!(&editor.text()[..editor.cursor()], "/mcp reconnect ");
         assert!(!menu.open());
@@ -1144,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_opens_argument_menus_where_pi_does_and_enter_only_completes() {
+    fn typing_opens_argument_menus_where_the_reference_does_and_enter_only_completes() {
         let mut app = super::super::tests::attached();
         // The fixture stands in for a built-in that completes arguments.
         app.input.menu.sources = &[("model", mcp_fixture)];
@@ -1214,8 +1220,8 @@ mod tests {
         app.editor.set_text("/model reconnect").unwrap();
         press(&mut app, KeyCode::Char(' '));
         assert!(!app.input.menu.open());
-        // Tab with no menu completes paths instead, as Pi forces file
-        // completion outside a command name.
+        // Tab with no menu completes paths instead, as the reference agent
+        // forces file completion outside a command name.
         press(&mut app, KeyCode::Tab);
         assert!(app.input.menu.arguments.is_none());
         // Without a source, a command has no argument menu.

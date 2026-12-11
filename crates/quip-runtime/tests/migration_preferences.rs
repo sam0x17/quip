@@ -78,9 +78,9 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     assert!(report.contains("qwen_pi.skills.future_skill"));
     assert!(report.contains("pi.theme"));
     assert!(report.contains("pi.extensions"));
-    // Pi's project trust fallback is reported, never applied: Quip's
-    // decisions pin reviewed resources, which Pi's folder booleans cannot.
-    assert!(report.contains("pi.defaultProjectTrust"));
+    // The imported project trust fallback is reported, never applied:
+    // Quip's decisions pin reviewed resources, which folder booleans cannot.
+    assert!(report.contains(".defaultProjectTrust"));
     assert_eq!(
         quip.default_project_trust,
         quip_types::DefaultProjectTrust::Ask

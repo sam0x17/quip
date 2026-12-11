@@ -273,22 +273,22 @@ process loads later, such as modules or packages.
 
 ## Skills
 
-The `skills` feature is included by `native` and can also be enabled on its own.
-It discovers global Codex and Claude skills, registered user Claude plugin
-skills, explicit additional directories, and the user and project roots Pi
-searches. The caller supplies home and config paths; discovery never reads the
-daemon's environment to choose them.
-`SkillPaths::from_environment_snapshot` selects these paths from captured
-`HOME`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR`. Values must be absolute. Without
-captured `HOME`, it returns no implicit global paths; a caller can still supply
-explicit `SkillPaths`. It never substitutes the daemon's home directory.
+The `skills` feature is included by `native` and can also be enabled on its
+own. It discovers global Codex and Claude skills, registered user Claude
+plugin skills, explicit additional directories, and the user and project
+roots. The caller supplies home and config paths; discovery never reads the
+daemon's environment to choose them. `SkillPaths::from_environment_snapshot`
+selects these paths from captured `HOME`, `CODEX_HOME`, and
+`CLAUDE_CONFIG_DIR`. Values must be absolute. Without captured `HOME`, it
+returns no implicit global paths; a caller can still supply explicit
+`SkillPaths`. It never substitutes the daemon's home directory.
 `SkillPaths::with_session` adds a chat's working directory, Quip's config
-directory and Pi's agent directory, for the user roots in the latter two and
-the chat's project roots. `discover_with_cancellation` checks a supplied atomic
-cancellation flag between filesystem operations and returns no partial catalog
-on cancellation. An OS filesystem call can still block; async callers should
-use a bounded owned worker so a slow or unavailable filesystem does not block
-their control plane.
+directory and the legacy agent directory, for the user roots in the latter two
+and the chat's project roots. `discover_with_cancellation` checks a supplied
+atomic cancellation flag between filesystem operations and returns no partial
+catalog on cancellation. An OS filesystem call can still block; async callers
+should use a bounded owned worker so a slow or unavailable filesystem does not
+block their control plane.
 
 ```rust,no_run
 use quip_tools::skills::{discover, DiscoveryLimits, Invocation, SkillPaths, SkillSettings};
@@ -306,27 +306,27 @@ let selected = catalog.load("fix-slop", Invocation::Model)?;
 ```
 
 Additional directories have precedence in their configured order, followed by
-the user roots (`<config>/skills`, `<pi agent>/skills`, `~/.agents/skills`),
-Codex, Claude, Claude plugins, the project roots (`<cwd>/.quip/skills`,
-`<cwd>/.pi/skills`, and `.agents/skills` in the working directory and each
-ancestor up to the Git root), and last the skills shipped with Quip
-(`SkillSource::Builtin`). `SkillSettings::user` and
-`project` turn those roots off. User and project roots use Pi's collection
-rules: Markdown files directly in a `skills` root, or below an `.agents/skills`
-root, are skills when they have a description; only hidden entries and
-`node_modules` are skipped; `.gitignore`, `.ignore` and `.fdignore` apply as Pi
-applies them, parent directories first; and directories and ignore files that
-cannot be read and symlinks that cannot be followed are passed over without a
-diagnostic. Project roots stop at a quarter of each traversal limit, and the
-skill limits count only skills that load. In every root, a skill without a
-`name` takes the name of the directory discovery found it in, before symlinks
-are resolved. Duplicate names keep the earlier source, and a skill that shadows a built-in
-one is not reported; canonical inode identity deduplicates symlinks and hard
-links. Directory entries are sorted, hidden
-directories are skipped except `.system`, and traversal has depth, entry,
-directory, path-byte, skill-count, and index-byte limits. A skill directory
-stops traversal below that directory. Limits and malformed metadata produce
-bounded diagnostics rather than an unbounded scan.
+the user roots (`<config>/skills`, the legacy agent directory's `skills`,
+`~/.agents/skills`), Codex, Claude, Claude plugins, the project roots
+(`<cwd>/.quip/skills`, the legacy project directory's `skills`, and
+`.agents/skills` in the working directory and each ancestor up to the Git
+root), and last the skills shipped with Quip (`SkillSource::Builtin`).
+`SkillSettings::user` and `project` turn those roots off. User and project
+roots collect more than `SKILL.md` files: Markdown files directly in a
+`skills` root, or below an `.agents/skills` root, are skills when they have a
+description; only hidden entries and `node_modules` are skipped; `.gitignore`,
+`.ignore` and `.fdignore` apply, parent directories first; and directories and
+ignore files that cannot be read and symlinks that cannot be followed are
+passed over without a diagnostic. Project roots stop at a quarter of each
+traversal limit, and the skill limits count only skills that load. In every
+root, a skill without a `name` takes the name of the directory discovery found
+it in, before symlinks are resolved. Duplicate names keep the earlier source,
+and a skill that shadows a built-in one is not reported; canonical inode
+identity deduplicates symlinks and hard links. Directory entries are sorted,
+hidden directories are skipped except `.system`, and traversal has depth,
+entry, directory, path-byte, skill-count, and index-byte limits. A skill
+directory stops traversal below that directory. Limits and malformed metadata
+produce bounded diagnostics rather than an unbounded scan.
 
 Plugin discovery uses `plugins/installed_plugins.json` under the supplied Claude
 directory, with `settings.json` enable flags. Only `user` records qualify. An
@@ -356,10 +356,11 @@ returned root as `SkillPaths::builtin` (or `with_builtin`); discovery searches i
 last, so any other skill with the same name replaces the built-in one without a
 diagnostic.
 
-The frontmatter starts and ends where Pi 1.8.0's does. After at most one byte
-order mark the first line is `---`, and the next line that starts with `---`
-closes it, whatever follows those dashes; a YAML `...` line does not. A lone CR
-ends a line. So `body` strips exactly the frontmatter that discovery read.
+The frontmatter starts and ends where the reference agent's does. After at
+most one byte order mark the first line is `---`, and the next line that
+starts with `---` closes it, whatever follows those dashes; a YAML `...` line
+does not. A lone CR ends a line. So `body` strips exactly the frontmatter that
+discovery read.
 
 Loading checks the original path and canonical file identity, size, mtime, ctime,
 and frontmatter SHA256 against discovery. Changed sources require rediscovery.
@@ -372,11 +373,11 @@ instruction precedence and must record the exact loaded source before adding it
 to context. This module executes no scripts or resource hooks.
 
 For a user's `/skill:name` command, `body` strips a loaded skill's frontmatter
-and trims the rest as Pi 1.8.0 does, and `invocation_text` builds Pi's
+and trims the rest as JavaScript trims, and `invocation_text` builds the
 `<skill name="…" location="…">` block around it, with the command's arguments
 after a blank line. The block names the path discovery found,
 `SkillDescriptor::origin`, and its parent rather than the canonical path, so a
-skill reached through a symlinked directory gives Pi's bytes.
+skill reached through a symlinked directory gives the reference agent's bytes.
 `quip_types::skill_block` parses the block back for display.
 
 `prompt_index` renders the model-visible metadata as escaped JSON with selection

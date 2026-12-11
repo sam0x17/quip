@@ -1,24 +1,21 @@
 //! A chat's MCP requests run on their own daemon connection, as extension
-//! commands do: neither a pending chat command nor the chat worker's
-//! two-second request cycle holds them up, and a slow answer never drops the
-//! connection that keeps an ephemeral chat bound. One task watches the
-//! attached chat, as Pi's MCP extension serves one session:
+//! commands do: neither a pending chat command nor the chat worker's two-second
+//! request cycle holds them up, and a slow answer never drops the connection
+//! that keeps an ephemeral chat bound. One task watches the attached chat:
 //!
 //! - Attaching a chat connects its enabled servers, asks for the view every
 //!   250 ms until none connects or 30 seconds pass, and reports that view
-//!   once, for Pi's startup warning about servers that need attention. A
+//!   once, for the startup warning about servers that need attention. A
 //!   `/reload` of the chat does the same again.
 //! - While the chat stays attached, a view every 20 seconds marks its
-//!   sessions used, so the daemon keeps them open as a Pi session keeps its
-//!   connections.
+//!   sessions used, so the daemon keeps them open while the chat is shown.
 //! - While the manager is open, the task polls the view: every 250 ms while a
 //!   server connects, and every 2 seconds otherwise. The manager holds the
 //!   sender of a channel while it is open, so it stops the polling by
 //!   dropping it, without a message that a full action queue could lose.
 //! - It sends the manager's controls, answers each `/mcp` subcommand with a
-//!   view once the attach-time connects settled, as Pi's commands wait for
-//!   the startup connections, and waits for a `/mcp reconnect` attempt to
-//!   settle.
+//!   view once the attach-time connects settled, and waits for a `/mcp
+//!   reconnect` attempt to settle.
 //!
 //! Leaving the chat ends the task and closes its connection.
 //!
@@ -105,7 +102,8 @@ pub(crate) struct McpReconnect {
 pub(crate) enum McpUpdate {
     /// The chat's view, or why the request for it failed.
     View(Result<Box<McpSessionView>, String>),
-    /// A switch that was not saved, with Pi's message for the server's menu.
+    /// A switch that was not saved, with the reference agent's message for the
+    /// server's menu.
     SwitchFailed { name: String, message: String },
     /// The view once the connects that attaching the chat started settled,
     /// or 30 seconds passed, for the warning about servers that need
@@ -219,9 +217,10 @@ impl Worker {
         }
     }
 
-    /// After `/reload`, connects the chat's enabled servers again, reports
-    /// on them once they settle and keeps them open, as attaching the chat
-    /// did, since Pi's reload starts its session and its connections again.
+    /// After `/reload`, connects the chat's enabled servers again, reports on
+    /// them once they settle and keeps them open, as attaching the chat did,
+    /// since the reference agent's reload starts its session and its
+    /// connections again.
     pub(super) fn mcp_reloaded(&mut self, session_id: SessionId) {
         if let Some(task) = self.mcp_task(session_id) {
             task.attached = true;
@@ -525,7 +524,8 @@ async fn watch(
                 Some(Command::Control(action)) => action,
                 Some(Command::Ask(command)) => {
                     state.asks.push(command);
-                    // Pi's commands wait for the startup connections.
+                    // The reference agent's commands wait for the startup
+                    // connections.
                     if state.settling.is_some() {
                         continue;
                     }

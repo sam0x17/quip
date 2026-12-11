@@ -124,9 +124,8 @@ pub struct Settings {
         skip_serializing_if = "lightpanda_default_timeout"
     )]
     pub lightpanda_idle_timeout_seconds: u64,
-    /// Pi's `defaultProjectTrust`: whether a project folder's MCP servers and
-    /// extensions start when neither the chat's grant nor a saved decision
-    /// decides the folder. `ask` (the default, which the file omits) starts
+    /// Whether a project folder's MCP servers and extensions start when
+    /// neither the chat's grant nor a saved decision decides the folder. `ask` (the default, which the file omits) starts
     /// none until the user decides; `always` starts new and changed ones
     /// without saving anything, unless the folder is decided untrusted;
     /// `never` starts none and never asks.
@@ -513,12 +512,13 @@ pub struct SkillPreferences {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
-    /// Pi's user roots: `~/.quip/skills`, the Pi agent directory's `skills`
-    /// and `~/.agents/skills`. Written only when off.
+    /// The user roots: `~/.quip/skills`, the legacy agent directory's
+    /// `skills` and `~/.agents/skills`. Written only when off.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub user: bool,
-    /// The chat's project roots: `.quip/skills`, `.pi/skills` and each
-    /// `.agents/skills` up to the Git root. Written only when off.
+    /// The chat's project roots: `.quip/skills`, the legacy project
+    /// directory's `skills` and each `.agents/skills` up to the Git root.
+    /// Written only when off.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub project: bool,
     /// The skills shipped with Quip (`conversation-transfer`). Written only

@@ -20,9 +20,9 @@ fn invalid(entry: Value) -> String {
 }
 
 #[test]
-fn pi_format_servers_are_read_and_sorted_by_name() {
+fn shared_format_servers_are_read_and_sorted_by_name() {
     let parsed = parsed(json!({
-        "$schema": "https://pi.dev/schemas/mcp.schema.json",
+        "$schema": "https://example.com/schemas/mcp.schema.json",
         "mcpServers": {
             "notes": {
                 "command": "./server.sh",
@@ -77,7 +77,7 @@ fn pi_format_servers_are_read_and_sorted_by_name() {
         ]
     );
     assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
-    // A URL wins over a command when no type picks one, as in Pi.
+    // A URL wins over a command when no type picks one.
     assert!(matches!(
         one(json!({ "url": "https://example.com/mcp", "command": "x" })),
         Definition::Http { .. }
@@ -153,7 +153,7 @@ fn credentials_sse_and_command_values_make_an_entry_invalid() {
 }
 
 #[test]
-fn field_types_are_checked_as_pi_checks_them() {
+fn field_types_are_checked_as_the_reference_checks_them() {
     for (entry, reason) in [
         (json!("x"), "must be an object"),
         (
@@ -237,7 +237,7 @@ fn a_disabled_entry_is_left_out_only_when_it_is_otherwise_valid() {
         one(json!({ "command": "x", "enabled": true })),
         Definition::Stdio(_)
     ));
-    // Pi validates a disabled entry like any other and reports its mistakes.
+    // A disabled entry is validated like any other and its mistakes reported.
     for (entry, reason) in [
         (
             json!({ "command": "x", "enabled": false, "timeout": -1 }),
@@ -281,9 +281,9 @@ fn a_disabled_entry_is_left_out_only_when_it_is_otherwise_valid() {
 }
 
 #[test]
-fn checks_run_in_pis_order_before_quips_own() {
+fn checks_run_in_the_reference_order_before_quips_own() {
     for (entry, reason) in [
-        // The shared fields, in Pi's order.
+        // The shared fields, in the reference order.
         (
             json!({ "command": "x", "enabled": 1, "protocol": "x", "timeout": 0 }),
             "enabled must be a boolean",
@@ -306,7 +306,7 @@ fn checks_run_in_pis_order_before_quips_own() {
             json!({ "type": "sse", "url": "https://x", "timeout": 0 }),
             "timeout must be a positive number of seconds",
         ),
-        // Pi's URL check before credentials and Quip's HTTPS rule.
+        // The reference URL check before credentials and Quip's HTTPS rule.
         (
             json!({ "url": "ftp://example.com/", "headers": {} }),
             "url must be an http or https URL",
@@ -315,7 +315,7 @@ fn checks_run_in_pis_order_before_quips_own() {
             json!({ "url": "http://example.com/", "oauth": {} }),
             "url must use https unless it names a loopback address",
         ),
-        // Pi's stdio checks before Quip's.
+        // The reference stdio checks before Quip's.
         (
             json!({ "command": "", "args": [1], "headers": {} }),
             "args must be an array of strings",
@@ -493,12 +493,12 @@ fn malformed_files_give_an_error_and_never_panic() {
 }
 
 #[test]
-fn one_leading_byte_order_mark_is_dropped_as_pi_drops_it() {
+fn one_leading_byte_order_mark_is_dropped() {
     let file = br#"{"mcpServers": {"s": {"command": "x"}}}"#;
     let marked = [b"\xEF\xBB\xBF".as_slice(), file].concat();
     assert_eq!(parse(&marked), parse(file));
     assert_eq!(parse(&marked).unwrap().servers.len(), 1);
-    // Pi's JSON.parse refuses a second mark, which is not JSON whitespace.
+    // `JSON.parse` refuses a second mark, which is not JSON whitespace.
     let twice = [b"\xEF\xBB\xBF\xEF\xBB\xBF".as_slice(), file].concat();
     assert_eq!(parse(&twice), Err("invalid JSON at line 1 column 1".into()));
     // A mark anywhere else is not dropped.
@@ -509,7 +509,7 @@ fn one_leading_byte_order_mark_is_dropped_as_pi_drops_it() {
 }
 
 #[test]
-fn templates_expand_as_pi_expands_them() {
+fn templates_expand_as_the_reference_expands_them() {
     let environment = [
         ("TOKEN", "secret"),
         ("HOME", "/home/me"),
@@ -541,7 +541,7 @@ fn templates_expand_as_pi_expands_them() {
     assert_eq!(expand("é$TOKENé"), Ok("ésecreté".into()));
     assert_eq!(expand("${MISSING}"), Err("MISSING".into()));
     assert_eq!(expand("a $MISSING b"), Err("MISSING".into()));
-    // Pi treats an empty variable as unset.
+    // An empty variable counts as unset.
     assert_eq!(expand("${EMPTY}"), Err("EMPTY".into()));
 }
 

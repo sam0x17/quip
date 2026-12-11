@@ -822,7 +822,7 @@ impl<W: Write> Renderer<'_, W> {
             self.page
                 .element("<span class=\"tree-label\">[", label, "]</span> ")?;
         }
-        // Pi's tree names a skill block's skill and its arguments.
+        // The tree names a skill block's skill and its arguments.
         if let Some(skill) = skill.filter(|_| class == "k-user") {
             self.page
                 .raw("<span class=\"tree-role-skill\">skill:</span> ")?;

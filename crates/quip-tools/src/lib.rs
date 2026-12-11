@@ -17,7 +17,7 @@ pub use native::*;
 #[cfg(feature = "native")]
 pub mod resources;
 
-/// JavaScript's whitespace, which Pi trims prompt templates and skill bodies
-/// of. The skill block parser shares it.
+/// JavaScript's whitespace, which prompt templates and skill bodies are
+/// trimmed of. The skill block parser shares it.
 #[cfg(feature = "skills")]
 pub(crate) use quip_types::fuzzy::is_js_whitespace as js_whitespace;

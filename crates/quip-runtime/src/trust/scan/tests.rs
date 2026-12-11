@@ -325,7 +325,7 @@ fn a_bare_command_is_found_only_in_absolute_path_entries() {
 }
 
 #[test]
-fn working_directories_and_home_paths_resolve_as_pi_resolves_them() {
+fn working_directories_and_home_paths_resolve_as_the_reference_resolves_them() {
     let mut fixture = Fixture::new();
     let root = fixture.root.clone();
     let home = fixture.home.clone();
@@ -581,7 +581,7 @@ fn each_digest_follows_its_own_part() {
 }
 
 #[test]
-fn a_quip_server_hides_a_pi_server_of_the_same_name() {
+fn a_quip_server_hides_a_legacy_server_of_the_same_name() {
     let fixture = Fixture::new();
     executable(&fixture.root.join("server.sh"), SCRIPT);
     fixture.mcp(
@@ -589,9 +589,9 @@ fn a_quip_server_hides_a_pi_server_of_the_same_name() {
         json!({ "notes": { "command": "./server.sh", "args": ["quip"] }, "off": { "command": "x", "enabled": false } }),
     );
     fixture.mcp(
-        ".pi/mcp.json",
+        COMPAT_MCP,
         json!({
-            "notes": { "command": "./server.sh", "args": ["pi"] },
+            "notes": { "command": "./server.sh", "args": ["legacy"] },
             "off": { "command": "./server.sh" },
             "other": { "url": "https://example.com/mcp" },
         }),
@@ -602,10 +602,7 @@ fn a_quip_server_hides_a_pi_server_of_the_same_name() {
             .iter()
             .map(|entry| (entry.id.as_str(), entry.source.as_str()))
             .collect::<Vec<_>>(),
-        [
-            ("mcp/notes", ".quip/mcp.json"),
-            ("mcp/other", ".pi/mcp.json")
-        ]
+        [("mcp/notes", ".quip/mcp.json"), ("mcp/other", COMPAT_MCP)]
     );
     assert_eq!(
         stdio(resolved(&scan, "mcp/notes")).1,
@@ -614,8 +611,8 @@ fn a_quip_server_hides_a_pi_server_of_the_same_name() {
     assert_eq!(
         scan.diagnostics,
         [
-            ".pi/mcp.json: server \"notes\" is hidden by .quip/mcp.json",
-            ".pi/mcp.json: server \"off\" is hidden by .quip/mcp.json",
+            format!("{COMPAT_MCP}: server \"notes\" is hidden by .quip/mcp.json"),
+            format!("{COMPAT_MCP}: server \"off\" is hidden by .quip/mcp.json"),
         ]
     );
 }
@@ -628,7 +625,7 @@ fn quips_own_configuration_directory_is_not_a_project_folder() {
     let home = fixture.home.clone();
     fixture.config = home.join(".quip");
     executable(&home.join("server.sh"), SCRIPT);
-    for file in [".quip/mcp.json", ".pi/mcp.json"] {
+    for file in [".quip/mcp.json", COMPAT_MCP] {
         write(
             &home.join(file),
             r#"{"mcpServers": {"s": {"command": "./server.sh"}}}"#,
@@ -640,8 +637,9 @@ fn quips_own_configuration_directory_is_not_a_project_folder() {
             .iter()
             .map(|entry| entry.source.as_str())
             .collect::<Vec<_>>(),
-        [".pi/mcp.json"],
-        "Pi's agent directory is ~/.pi/agent, so ~/.pi/mcp.json is a project file"
+        [COMPAT_MCP],
+        "the legacy agent directory is a folder below the legacy project directory in the \
+         home directory, so the home directory's legacy mcp.json is a project file"
     );
     // A configuration directory elsewhere leaves the folder's own `.quip`.
     fixture.config = fixture.top.join("config");
@@ -649,17 +647,20 @@ fn quips_own_configuration_directory_is_not_a_project_folder() {
 }
 
 #[test]
-fn pi_project_files_quip_does_not_use_are_reported() {
+fn legacy_project_files_quip_does_not_use_are_reported() {
     let fixture = Fixture::new();
-    write(&fixture.root.join(".pi/settings.json"), "{}");
-    write(&fixture.root.join(".pi/extensions/tool.ts"), "export {}");
+    write(&fixture.root.join(COMPAT_SETTINGS), "{}");
+    write(
+        &fixture.root.join(COMPAT_EXTENSIONS).join("tool.ts"),
+        "export {}",
+    );
     let scan = fixture.scan();
     assert!(scan.entries.is_empty());
     assert_eq!(
         scan.diagnostics,
         [
-            ".pi/settings.json: Pi project settings are not used",
-            ".pi/extensions: TypeScript extensions are not supported",
+            format!("{COMPAT_SETTINGS}: legacy project settings are not used"),
+            format!("{COMPAT_EXTENSIONS}: TypeScript extensions are not supported"),
         ]
     );
 }
@@ -764,14 +765,14 @@ fn an_http_summary_hides_what_the_url_carries_as_the_mcp_manager_does() {
 fn unreadable_and_malformed_files_give_diagnostics() {
     let fixture = Fixture::new();
     write(&fixture.root.join(".quip/mcp.json"), "{\"mcpServers\": ");
-    fs::create_dir_all(fixture.root.join(".pi/mcp.json")).unwrap();
+    fs::create_dir_all(fixture.root.join(COMPAT_MCP)).unwrap();
     let scan = fixture.scan();
     assert!(scan.entries.is_empty());
     assert_eq!(
         scan.diagnostics,
         [
-            ".quip/mcp.json: invalid JSON at line 1 column 15",
-            ".pi/mcp.json: is not a regular file",
+            ".quip/mcp.json: invalid JSON at line 1 column 15".to_owned(),
+            format!("{COMPAT_MCP}: is not a regular file"),
         ]
     );
     assert_eq!(
@@ -783,17 +784,19 @@ fn unreadable_and_malformed_files_give_diagnostics() {
         &fixture.root.join(".quip/mcp.json"),
         &" ".repeat(256 * 1024 + 1),
     );
-    fs::remove_dir(fixture.root.join(".pi/mcp.json")).unwrap();
+    fs::remove_dir(fixture.root.join(COMPAT_MCP)).unwrap();
     write(
-        &fixture.root.join(".pi/mcp.json"),
+        &fixture.root.join(COMPAT_MCP),
         r#"{"mcpServers": {"o": {}, "e": {"command": "\u001b[31m"}}}"#,
     );
     let scan = fixture.scan();
     assert_eq!(
         scan.diagnostics,
         [
-            ".quip/mcp.json: exceeds 256 KiB",
-            ".pi/mcp.json: server \"o\": project overrides of global servers are not supported; the global server is unchanged",
+            ".quip/mcp.json: exceeds 256 KiB".to_owned(),
+            format!(
+                "{COMPAT_MCP}: server \"o\": project overrides of global servers are not supported; the global server is unchanged"
+            ),
         ]
     );
     // A summary is display-safe.
@@ -801,10 +804,13 @@ fn unreadable_and_malformed_files_give_diagnostics() {
 }
 
 #[test]
-fn a_quip_or_pi_that_is_a_file_holds_nothing_and_is_not_reported() {
+fn a_quip_or_legacy_directory_that_is_a_file_holds_nothing_and_is_not_reported() {
     let fixture = Fixture::new();
     write(&fixture.root.join(".quip"), "a file");
-    write(&fixture.root.join(".pi"), "a file");
+    write(
+        &fixture.root.join(Path::new(COMPAT_MCP).parent().unwrap()),
+        "a file",
+    );
     let scan = fixture.scan();
     assert!(scan.entries.is_empty(), "{:?}", scan.entries);
     assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);

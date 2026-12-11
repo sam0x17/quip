@@ -36,12 +36,13 @@ pub struct SkillSettings {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
-    /// Search the user roots that Pi searches, [`SkillPaths::quip_config`]
-    /// and [`SkillPaths::pi_agent`] `skills` and `~/.agents/skills`.
+    /// Search the user roots, the `skills` directories of
+    /// [`SkillPaths::quip_config`] and [`SkillPaths::compat_agent`], and
+    /// `~/.agents/skills`.
     pub user: bool,
     /// Search the project roots of [`SkillPaths::cwd`]: its `.quip/skills`
-    /// and `.pi/skills`, and `.agents/skills` in it and each ancestor up to
-    /// the Git root.
+    /// and the legacy project directory's `skills`, and `.agents/skills` in
+    /// it and each ancestor up to the Git root.
     pub project: bool,
     /// Search [`SkillPaths::builtin`], the skills shipped with Quip.
     pub builtin: bool,
@@ -77,8 +78,8 @@ pub struct SkillPaths {
     pub cwd: Option<PathBuf>,
     /// Quip's config directory, whose `skills` is a user root.
     pub quip_config: Option<PathBuf>,
-    /// Pi's agent directory, whose `skills` is a user root.
-    pub pi_agent: Option<PathBuf>,
+    /// The legacy agent directory, whose `skills` is a user root.
+    pub compat_agent: Option<PathBuf>,
     /// The root of the skills shipped with Quip, as [`materialize_builtin`]
     /// wrote it. Searched last, so any other skill with the same name wins.
     pub builtin: Option<PathBuf>,
@@ -93,23 +94,23 @@ impl SkillPaths {
             home,
             cwd: None,
             quip_config: None,
-            pi_agent: None,
+            compat_agent: None,
             builtin: None,
         }
     }
 
     /// The same paths for a chat in `cwd`, also searching the user roots in
-    /// Quip's `config` directory and Pi's agent directory, and the chat's
-    /// project roots. Each path must be absolute.
+    /// Quip's `config` directory and the legacy agent directory, and the
+    /// chat's project roots. Each path must be absolute.
     pub fn with_session(
         mut self,
         cwd: impl Into<PathBuf>,
         config: impl Into<PathBuf>,
-        pi_agent: Option<PathBuf>,
+        compat_agent: Option<PathBuf>,
     ) -> Self {
         self.cwd = Some(cwd.into());
         self.quip_config = Some(config.into());
-        self.pi_agent = pi_agent;
+        self.compat_agent = compat_agent;
         self
     }
 
@@ -222,8 +223,8 @@ pub enum SkillSource {
     ClaudePlugin {
         plugin: String,
     },
-    /// A user root that Pi also searches. The prompt index shows only the
-    /// kind, never the root's path.
+    /// A user root outside the Codex and Claude trees. The prompt index shows
+    /// only the kind, never the root's path.
     User {
         #[serde(skip)]
         root: PathBuf,
@@ -259,7 +260,7 @@ pub struct SkillDescriptor {
 
 impl SkillDescriptor {
     /// The SKILL.md path as discovery found it, before symlinks were resolved:
-    /// what Pi calls the skill's `filePath`. A `/skill:` block names this path
+    /// the reference agent's `filePath`. A `/skill:` block names this path
     /// and its parent, while loading checks the canonical [`path`](Self::path).
     pub fn origin(&self) -> &std::path::Path {
         &self.origin
@@ -274,7 +275,7 @@ pub struct SkillDiagnostic {
     pub path: PathBuf,
     pub message: String,
     /// Set when an earlier source took the skill's name, so a listing can
-    /// group the copies as Pi's collision diagnostics do. `path` is the
+    /// group the copies under one collision. `path` is the
     /// skipped copy as discovery found it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collision: Option<SkillCollision>,
@@ -285,7 +286,7 @@ pub struct SkillDiagnostic {
 pub struct SkillCollision {
     pub name: String,
     /// The `SKILL.md` of the skill that loaded, as discovery found it: its
-    /// [`SkillDescriptor::origin`], as Pi names a collision's winner.
+    /// [`SkillDescriptor::origin`].
     #[serde(serialize_with = "serialize_diagnostic_path")]
     pub winner: PathBuf,
 }
@@ -312,8 +313,8 @@ pub struct SkillCatalog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invocation {
     /// The user's `/skill:` command. It may load a skill marked
-    /// `disable-model-invocation`, and reads a body that is not UTF-8 as Pi
-    /// does, with U+FFFD in place of each invalid sequence.
+    /// `disable-model-invocation`, and reads a body that is not UTF-8 with
+    /// U+FFFD in place of each invalid sequence.
     User,
     /// The model's `load_skill`, which needs a UTF-8 body.
     Model,

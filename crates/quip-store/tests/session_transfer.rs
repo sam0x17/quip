@@ -1683,7 +1683,7 @@ fn html_renders_markdown_system_prompts_and_tools() {
 }
 
 #[test]
-fn html_shows_a_skill_command_as_pis_skill_card_and_its_arguments_as_the_message() {
+fn html_shows_a_skill_command_as_a_skill_card_and_its_arguments_as_the_message() {
     let mut source = journal();
     let chat = create(&mut source.store, "Skills", EnvironmentId::new());
     let block = |name: &str, body: &str| {
@@ -1783,8 +1783,8 @@ fn html_shows_a_skill_command_as_pis_skill_card_and_its_arguments_as_the_message
     assert_eq!(body.matches("class=\"skill-user-entry\"").count(), 3);
     assert!(!body.contains("&lt;skill name=&quot;fixture"));
     assert!(!body.contains("&lt;/skill&gt;\n\nafter the long"));
-    // The tree names the skill and the arguments, as Pi's does, and links
-    // each to its entry.
+    // The tree names the skill and the arguments, and links each to its
+    // entry.
     for expected in [
         "<span class=\"tree-role-skill\">skill:</span> fixture \u{b7} <span class=\"tree-role-user\">user:</span> fix the **docs**</span></a>",
         "<span class=\"tree-role-skill\">skill:</span> &lt;b&gt;x&lt;/b&gt;</span></a>",

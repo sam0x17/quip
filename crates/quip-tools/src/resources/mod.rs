@@ -28,6 +28,9 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_TEMPLATES: usize = 256;
 const MAX_EXTRA_PATHS: usize = 128;
 const MAX_DIAGNOSTICS: usize = 64;
+/// The legacy harness's project template directory, a path another tool
+/// writes.
+const COMPAT_PROJECT_PROMPTS: &str = ".pi/prompts";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -58,10 +61,11 @@ enum Origin {
 }
 
 impl ProjectResources {
-    /// Templates in the working directory's `.quip/prompts` and `.pi/prompts`
-    /// are `project` templates. Those in the Quip config and Pi agent
-    /// directories, and the `extra_prompts` from the global `prompt_paths`,
-    /// are `user` templates, as Pi files global settings.
+    /// Templates in the working directory's `.quip/prompts` and the legacy
+    /// project directory's `prompts` are `project` templates. Those in the
+    /// Quip config and legacy agent directories, and the `extra_prompts` from
+    /// the global `prompt_paths`, are `user` templates, since they hold
+    /// global settings.
     pub fn load(
         cwd: &Path,
         config: &Path,
@@ -78,7 +82,7 @@ impl ProjectResources {
             ));
         }
         let mut resources = Self::load_instructions(cwd, config, pi_agent_dir)?;
-        let pi = pi_agent_dir.map(|dir| cwd.join(dir));
+        let compat = pi_agent_dir.map(|dir| cwd.join(dir));
         let mut budget = Budget {
             entries: MAX_ENTRIES,
             bytes: MAX_TEMPLATE_CATALOG_BYTES,
@@ -88,9 +92,9 @@ impl ProjectResources {
         // The resource loader appends additional CLI template paths after those ranked entries.
         let roots = [
             Some((cwd.join(".quip/prompts"), ResourceScope::Project)),
-            Some((cwd.join(".pi/prompts"), ResourceScope::Project)),
+            Some((cwd.join(COMPAT_PROJECT_PROMPTS), ResourceScope::Project)),
             Some((config.join("prompts"), ResourceScope::User)),
-            pi.map(|p| (p.join("prompts"), ResourceScope::User)),
+            compat.map(|p| (p.join("prompts"), ResourceScope::User)),
         ];
         let mut seen = BTreeSet::new();
         for (path, scope, explicit) in roots
@@ -417,8 +421,8 @@ impl ProjectResources {
         self.record(origin, format!("{}: {message}", path.display()), diagnostic);
     }
 
-    /// A template whose name an earlier one took, as Pi's `dedupePrompts`
-    /// reports it.
+    /// A template whose name an earlier one took, reported as the reference
+    /// agent's `dedupePrompts` reports it.
     fn collide(&mut self, name: &str, winner: String, loser: &Path) {
         let loser = loser.to_string_lossy().into_owned();
         let legacy = format!("{loser}: prompt /{name} already loaded from {winner}");

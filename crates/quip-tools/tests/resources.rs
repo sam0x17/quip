@@ -8,6 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The legacy project directory's template directory, a path another tool
+/// writes.
+const COMPAT_PROMPTS: &str = ".pi/prompts";
+
 struct Fixture {
     _root: tempfile::TempDir,
     project: PathBuf,
@@ -180,7 +184,13 @@ fn project_templates_precede_global_templates_and_cli_paths_fill_missing_names()
     assert_eq!(review.severity, DiagnosticSeverity::Warning);
     assert_eq!(
         review.path.as_deref(),
-        Some(f.project.join(".pi/prompts/review.md").to_str().unwrap())
+        Some(
+            f.project
+                .join(COMPAT_PROMPTS)
+                .join("review.md")
+                .to_str()
+                .unwrap()
+        )
     );
     assert!(inventory.context_diagnostics.is_empty());
     let scope = |name: &str| {

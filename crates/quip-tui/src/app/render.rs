@@ -392,8 +392,8 @@ impl App {
             ));
             dock.push(Line::raw(""));
         }
-        // Pi's `/mcp` manager and selector replace the editor and keep the
-        // loader above.
+        // The reference agent's `/mcp` manager and selector replace the editor
+        // and keep the loader above.
         if let Some(manager) = self.mcp_rows(width, height, dock.len()) {
             dock.extend(manager);
             dock.extend(self.footer(width));
@@ -404,7 +404,7 @@ impl App {
                 cursor: None,
             };
         }
-        // So does Pi's reload box.
+        // So does the reference agent's reload box.
         if let Some(rows) = self.reload_rows(width) {
             dock.extend(rows);
             dock.extend(self.footer(width));
@@ -1363,8 +1363,8 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-/// Pi's startup header: the version, key hints and intro. The listing of
-/// the chat's resources follows it.
+/// The reference agent's startup header: the version, key hints and intro. The
+/// listing of the chat's resources follows it.
 fn header(width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =

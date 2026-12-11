@@ -1,6 +1,7 @@
-//! Expected rows come from Pi 1.8.0's own components (pi-tui `SelectList`,
-//! `ExtensionSelectorComponent` and the MCP manager's `frame()`), rendered
-//! with Node at the same widths. Trailing spaces are trimmed.
+//! Expected rows come from the reference agent 1.8.0's own components (the
+//! reference TUI `SelectList`, `ExtensionSelectorComponent` and the MCP
+//! manager's `frame()`), rendered with Node at the same widths. Trailing spaces
+//! are trimmed.
 
 use super::*;
 use ratatui::style::Color;
@@ -16,7 +17,8 @@ fn ctrl(ch: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
 }
 
-/// Pi's test theme marks: `<…>` for the selected row, `{…}` for muted text.
+/// The reference agent's test theme marks: `<…>` for the selected row, `{…}`
+/// for muted text.
 fn marked(line: &Line<'_>) -> String {
     let mark = |text: &str, style: Style| {
         if style == SELECTED {
@@ -77,7 +79,7 @@ fn servers() -> SelectList {
 }
 
 #[test]
-fn list_rows_follow_pi_columns_and_drop_descriptions_at_narrow_widths() {
+fn list_rows_follow_the_reference_columns_and_drop_descriptions_at_narrow_widths() {
     let mut list = servers();
     list.set_selected_index(1);
     assert_eq!(
@@ -105,7 +107,7 @@ fn list_rows_follow_pi_columns_and_drop_descriptions_at_narrow_widths() {
 }
 
 #[test]
-fn long_wide_and_missing_labels_and_descriptions_are_cut_like_pi() {
+fn long_wide_and_missing_labels_and_descriptions_are_cut_like_the_reference() {
     let list = SelectList::new(
         items(&[
             (
@@ -278,7 +280,8 @@ fn items_keep_untrusted_text_on_one_safe_line() {
 
 #[test]
 fn labels_keep_their_spaces_and_only_descriptions_are_trimmed() {
-    // Pi's exposure menu indents its labels; pi-tui shows them as given.
+    // The reference agent's exposure menu indents its labels; the reference TUI
+    // shows them as given.
     let item = SelectItem::new("codemode", "  codemode", "  run tools from code \n");
     assert_eq!(item.display(), "  codemode");
     assert_eq!(item.description, "run tools from code");
@@ -290,7 +293,7 @@ fn labels_keep_their_spaces_and_only_descriptions_are_trimmed() {
 }
 
 #[test]
-fn a_frame_draws_pi_menus_loading_and_status_screens() {
+fn a_frame_draws_menus_loading_and_status_screens() {
     let mut list = SelectList::menu(items(&[
         (
             "broken",
@@ -384,7 +387,7 @@ fn a_frame_draws_pi_menus_loading_and_status_screens() {
 }
 
 #[test]
-fn frame_styles_follow_pi_and_footer_separators_keep_the_default_color() {
+fn frame_styles_follow_the_reference_and_footer_separators_keep_the_default_color() {
     let list = servers();
     let lines = Frame::menu("Title \u{1b}[31mred", &list, "", "manage", "close")
         .with_details(vec!["detail".into()])
@@ -463,7 +466,7 @@ fn a_frame_list_shrinks_to_the_rows_it_is_given_but_keeps_one_item() {
 }
 
 #[test]
-fn a_selector_matches_pi_wrapping_scrolling_and_hints() {
+fn a_selector_matches_the_reference_wrapping_scrolling_and_hints() {
     let selector = Selector::new(
         "MCP server",
         vec![
@@ -609,8 +612,8 @@ fn selector_keys_stop_at_the_ends_and_pass_ctrl_o_on() {
     assert!(empty.selected_option().is_none());
 }
 
-/// The selector questions that sessions and `/import` ask, with their
-/// expected rows from Pi 1.8.0.
+/// The selector questions that sessions and `/import` ask, with their expected
+/// rows from the reference agent 1.8.0.
 mod questions {
     use super::*;
 
@@ -637,7 +640,7 @@ mod questions {
     }
 
     #[test]
-    fn the_missing_directory_question_wraps_like_pi_text_at_each_width() {
+    fn the_missing_directory_question_wraps_like_the_reference_text_at_each_width() {
         let selector = missing_directory("/Users/sam/work/quip");
         let rule = |width| "─".repeat(width);
         assert_eq!(
@@ -701,7 +704,7 @@ mod questions {
     }
 
     #[test]
-    fn rows_use_pi_roles_for_borders_title_selection_and_hints() {
+    fn rows_use_the_reference_roles_for_borders_title_selection_and_hints() {
         let selector = missing_directory("/here");
         let lines = selector.render(80);
         assert_eq!(lines[0].style, role("border"));
@@ -784,7 +787,7 @@ mod questions {
     }
 
     #[test]
-    fn keys_move_stop_at_the_ends_confirm_and_cancel_as_in_pi() {
+    fn keys_move_stop_at_the_ends_confirm_and_cancel() {
         let mut selector = missing_directory("/here");
         let none = KeyModifiers::NONE;
         assert_eq!(selector.key(press(KeyCode::Up, none)), SelectorKey::Moved);

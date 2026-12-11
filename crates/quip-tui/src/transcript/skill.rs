@@ -1,7 +1,8 @@
-//! Pi 1.8.0's skill card (`components/skill-invocation-message.js`) and its
-//! recognition of a `/skill:` command's block in a user message
-//! (`interactive-mode.js`, `parseSkillBlock`). See ../PI-LICENSE for the
-//! upstream MIT notice.
+//! The skill card and the recognition of a `/skill:` command's block in a user
+//! message, after the reference agent 1.8.0's
+//! (`components/skill-invocation-message.js`, and `parseSkillBlock` in
+//! `interactive-mode.js`). The upstream MIT notice is the license file in
+//! this crate's `src` directory.
 
 use super::{
     Builder, ContentBlock, Item, Kind, MAX_BLOCKS, Rows, Section, TRUNCATED, TextBlobKind, Tone,
@@ -60,13 +61,13 @@ fn picker_prompt(blocks: &[ContentBlock]) -> String {
     sanitize(text.trim(), text.len(), &mut scan).0
 }
 
-/// Pi's `SkillInvocationMessageComponent`: a padded box with the custom
-/// message background. Collapsed, one line: the bold `[skill]` label, the
-/// name and the expand hint. Expanded, the label on its own line, then the
-/// name in bold and the content. The name and the content take
-/// `customMessageText` from the theme rather than from the card's rows, so
-/// they keep it where `custom` holds only the background. A click on the
-/// card toggles `item`, as on Pi's.
+/// The reference agent's `SkillInvocationMessageComponent`: a padded box with
+/// the custom message background. Collapsed, one line: the bold `[skill]`
+/// label, the name and the expand hint. Expanded, the label on its own line,
+/// then the name in bold and the content. The name and the content take
+/// `customMessageText` from the theme rather than from the card's rows, so they
+/// keep it where `custom` holds only the background. A click on the card
+/// toggles `item`, as on the reference agent's.
 pub(super) fn skill_card(
     rows: &mut Rows,
     width: u16,
@@ -83,7 +84,7 @@ pub(super) fn skill_card(
     if !expanded {
         let spans = [
             Span::styled("[skill]", label),
-            // Pi's bold ends before the space after the label.
+            // The reference agent's bold ends before the space after the label.
             Span::styled(" ", label.remove_modifier(Modifier::BOLD)),
             Span::styled(section.title.as_str(), text),
             Span::styled(" (ctrl+o to expand)", rows.theme.dim),
@@ -115,12 +116,12 @@ pub(super) fn skill_card(
 }
 
 impl Builder {
-    /// A user message that a `/skill:` command expanded, as Pi recognizes it
-    /// with `parseSkillBlock` on the message's joined text: a skill card from
-    /// the block, then the arguments and any attachments as the user's
-    /// message. A message too long to keep inline has only its preview, so a
-    /// preview that opens with a block's first line gives the card its name
-    /// and shows the preview, without splitting out the arguments. Returns
+    /// A user message that a `/skill:` command expanded, as the reference agent
+    /// recognizes it with `parseSkillBlock` on the message's joined text: a
+    /// skill card from the block, then the arguments and any attachments as the
+    /// user's message. A message too long to keep inline has only its preview,
+    /// so a preview that opens with a block's first line gives the card its
+    /// name and shows the preview, without splitting out the arguments. Returns
     /// false, adding nothing, for any other message.
     pub(super) fn skill_invocation(&mut self, blocks: &[ContentBlock]) -> bool {
         let mut texts = blocks.iter().filter_map(|block| match block {
@@ -351,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_command_shows_pis_collapsed_card_and_its_arguments_as_a_user_message() {
+    fn a_skill_command_shows_a_collapsed_card_and_its_arguments_as_a_user_message() {
         let mut transcript = transcript(&[user(&format!("{BLOCK}\n\n  hi there\n"))]);
         let rows = transcript.rows(60).to_vec();
         assert_eq!(
@@ -384,7 +385,8 @@ mod tests {
         for row in [5, 6, 7] {
             assert_eq!(rows[row].style.bg, theme.user.bg, "row {row}");
         }
-        // Pi marks the arguments' user message as a prompt, not the card.
+        // The reference agent marks the arguments' user message as a prompt,
+        // not the card.
         assert_eq!(transcript.prompt_rows(), [5]);
         // The chat goes by the message's text, as its picker row does.
         assert_eq!(
@@ -486,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn text_that_does_not_match_pis_block_stays_a_user_message() {
+    fn text_that_does_not_match_the_block_stays_a_user_message() {
         for raw in [
             BLOCK.trim_end_matches("</skill>"),
             &format!("{BLOCK}\nafter"),
