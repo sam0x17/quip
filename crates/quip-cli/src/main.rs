@@ -862,7 +862,7 @@ async fn run_chat(
         print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
     // The model flags resolve before any file, piped input or chat is read,
     // so a bad --model stops with Pi's error before the terminal changes.
-    let chat_setup = match prepare_chat_setup(&paths, setup).await {
+    let (chat_setup, warnings) = match prepare_chat_setup(&paths, setup).await {
         Ok(prepared) => prepared,
         Err(error) => {
             // Pi stops at a resumed chat's missing stored directory before
@@ -872,6 +872,14 @@ async fn run_chat(
             }
             return Err(error);
         }
+    };
+    // Print mode writes the setup's warnings now, before anything else is
+    // read, by dropping them; the terminal shows them after its first chat.
+    let warnings = if print_mode {
+        drop(warnings);
+        None
+    } else {
+        Some(warnings)
     };
     let mut paths_to_read = Vec::new();
     let mut explicit = None;
@@ -963,6 +971,9 @@ async fn run_chat(
         quip_tui::Launch {
             mode: launch,
             setup: chat_setup,
+            warnings: warnings
+                .map(diagnostics::Deferred::take)
+                .unwrap_or_default(),
         },
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
@@ -986,10 +997,12 @@ const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Resolves `--provider`, `--model` and `--thinking` once for the process,
 /// as Pi does before it opens a session. Only a named model needs the
 /// daemon's catalog. Errors print as Pi prints them and exit 1.
+/// Warnings, such as a model pattern's, wait for the client that opens the
+/// chat.
 async fn prepare_chat_setup(
     paths: &RuntimePaths,
     setup: &ChatSetup,
-) -> Result<PreparedSetup, Box<dyn std::error::Error>> {
+) -> Result<(PreparedSetup, diagnostics::Deferred), Box<dyn std::error::Error>> {
     let (prepared, diagnostics) = if setup.needs_catalog() {
         let mut client = exit::connect(paths).await?;
         tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
@@ -998,8 +1011,7 @@ async fn prepare_chat_setup(
     } else {
         chat_setup::resolve(setup, &[])
     };
-    diagnostics::report(diagnostics)?;
-    Ok(prepared)
+    Ok((prepared, diagnostics::defer(diagnostics)?))
 }
 
 const MAX_INPUT_BYTES: usize = MAX_STORED_TEXT_BYTES;

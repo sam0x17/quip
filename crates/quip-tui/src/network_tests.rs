@@ -3380,7 +3380,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
             },
             name: None,
             tools: None,
-        });
+        }, Vec::new());
         worker.attach(id).await.unwrap();
         assert!(worker.chat_flags.target.is_none());
         worker.attach(id).await.unwrap();
@@ -3438,7 +3438,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
             },
             name: None,
             tools: None,
-        });
+        }, Vec::new());
         // The fixture stops answering after the chat is shown.
         let _ = worker.attach(id).await;
         server.await.unwrap();
@@ -3573,7 +3573,7 @@ async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.chat_flags = chat_flags::ChatFlags::launch(launch_model_setup());
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_model_setup(), Vec::new());
         worker.deferred_prompt = Some((id, prompt.clone()));
         worker.attach(id).await.unwrap();
         assert!(
@@ -3697,7 +3697,7 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.chat_flags = chat_flags::ChatFlags::launch(launch_model_setup());
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_model_setup(), Vec::new());
         worker.deferred_prompt = Some((id, UserPrompt::from("launch prompt")));
         assert!(worker.attach(id).await.is_err());
         assert_eq!(worker.pending_attach, Some(id));
@@ -3786,7 +3786,8 @@ async fn the_launch_chat_is_created_with_the_launch_tool_selection() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.chat_flags = chat_flags::ChatFlags::launch(launch_tools_setup(selection));
+        worker.chat_flags =
+            chat_flags::ChatFlags::launch(launch_tools_setup(selection), Vec::new());
         worker
             .handle(Action::New {
                 cwd: directory.path().to_owned(),
@@ -3871,7 +3872,7 @@ async fn launch_tool_flags_replace_a_saved_selection_with_a_warning_after_the_ch
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.chat_flags = chat_flags::ChatFlags::launch(launch_tools_setup(launch));
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_tools_setup(launch), Vec::new());
         worker.attach(id).await.unwrap();
         server.await.unwrap();
         drop(worker);
@@ -3929,6 +3930,7 @@ async fn a_chat_opened_without_launch_flags_names_the_selection_it_keeps() {
             Launch {
                 mode: LaunchMode::Resume { session: Some(id) },
                 setup: PreparedSetup::default(),
+                warnings: Vec::new(),
             },
             receiver,
             updates,
@@ -4005,7 +4007,7 @@ async fn a_launch_chat_made_without_flags_sends_nothing_before_it_is_shown() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup::default());
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup::default(), Vec::new());
         worker
             .handle(Action::New {
                 cwd: directory.path().to_owned(),
@@ -4139,7 +4141,7 @@ async fn a_replaced_selection_is_named_when_a_later_launch_flag_is_refused() {
         worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
             tools: Some(no_tools()),
             ..launch_model_setup()
-        });
+        }, Vec::new());
         // The fixture stops answering after the chat is shown.
         let _ = worker.attach(id).await;
         server.await.unwrap();
@@ -4207,7 +4209,8 @@ async fn a_replaced_selection_is_named_after_a_retried_bind() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.chat_flags = chat_flags::ChatFlags::launch(launch_tools_setup(no_tools()));
+        worker.chat_flags =
+            chat_flags::ChatFlags::launch(launch_tools_setup(no_tools()), Vec::new());
         assert!(worker.attach(id).await.is_err());
         assert_eq!(worker.pending_attach, Some(id));
         worker.refresh().await.unwrap();

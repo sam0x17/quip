@@ -58,7 +58,7 @@ async fn flags_case(
     let mut worker = worker(paths);
     let (updates, rx) = mpsc::channel(256);
     worker.updates = updates;
-    worker.chat_flags = chat_flags::ChatFlags::launch(setup);
+    worker.chat_flags = chat_flags::ChatFlags::launch(setup, Vec::new());
     worker.attach(launch.id).await.unwrap();
     let mut case = FlagsCase {
         directory,
@@ -485,6 +485,63 @@ async fn an_imported_chat_gets_the_chat_flags() {
             Update::Transferred(message) if message == "Session imported from: chat.jsonl"
         )));
         server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// The warnings that resolving the flags gave before the terminal started
+/// come first after the launch chat, before the chat's own, and a later chat
+/// does not repeat them.
+#[tokio::test]
+async fn warnings_from_resolving_the_flags_follow_the_launch_chat_only() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        const RESOLVED: &str = "No models match pattern \"nomatch*\"";
+        let (_directory, paths, listener) = fixture();
+        let (launch, branch) = root("/", "restricted");
+        let other = root("/", "other");
+        let (id, other_id) = (launch.id, other.0.id);
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![(launch, branch), other];
+            daemon.tools = vec![(id, no_tools())];
+        }
+        let _seen = serve_directory(listener, daemon);
+        let (actions, receiver) = mpsc::channel(8);
+        let (updates, mut rx) = mpsc::channel(256);
+        let client = tokio::spawn(work(
+            paths,
+            Launch {
+                mode: LaunchMode::Resume { session: Some(id) },
+                setup: PreparedSetup::default(),
+                warnings: vec![RESOLVED.into()],
+            },
+            receiver,
+            updates,
+        ));
+        let mut lines = Vec::new();
+        loop {
+            match rx.recv().await.expect("the client stopped") {
+                Update::Attached { session, .. } => lines.push(format!("attached {}", session.id)),
+                Update::Warning(message) => {
+                    let done = message == kept(id);
+                    lines.push(message);
+                    if done {
+                        break;
+                    }
+                }
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(lines, [format!("attached {id}"), RESOLVED.into(), kept(id)]);
+
+        actions.send(Action::Attach(other_id)).await.unwrap();
+        drop(actions);
+        client.await.unwrap();
+        let rest = drain(&mut rx);
+        assert!(warnings_after(&rest, other_id).is_empty());
     })
     .await
     .unwrap();

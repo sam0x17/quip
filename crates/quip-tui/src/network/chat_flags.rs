@@ -47,6 +47,8 @@ pub(super) struct ChatFlags {
     /// them again when it is retried and finds nothing more to report, so the
     /// warnings wait here until the chat is shown.
     pub(super) held: Option<(SessionId, Vec<String>)>,
+    /// Warnings from resolving the flags, shown after the launch chat.
+    pub(super) launch_warnings: Vec<String>,
     /// The text of every warning shown, so that each is shown once.
     pub(super) reported: HashSet<String>,
 }
@@ -72,11 +74,13 @@ pub(super) struct Application {
 
 impl ChatFlags {
     /// The flags of a client that has shown no chat yet, for its launch
-    /// chat.
-    pub(super) fn launch(setup: PreparedSetup) -> Self {
+    /// chat, with the warnings resolving them gave, which that chat shows
+    /// first.
+    pub(super) fn launch(setup: PreparedSetup, warnings: Vec<String>) -> Self {
         Self {
             setup,
             target: Some(Target::Launch),
+            launch_warnings: warnings,
             ..Self::default()
         }
     }
@@ -148,14 +152,15 @@ impl ChatFlags {
     /// with any chat they were meant for and that was not shown. Returns
     /// the warnings to show after it, without those shown before.
     pub(super) fn shown(&mut self, session_id: SessionId) -> Vec<String> {
-        self.target = None;
+        let mut warnings = if self.target.take() == Some(Target::Launch) {
+            std::mem::take(&mut self.launch_warnings)
+        } else {
+            Vec::new()
+        };
         self.created = None;
-        let mut warnings = self
-            .held
-            .take()
-            .filter(|(owner, _)| *owner == session_id)
-            .map(|(_, warnings)| warnings)
-            .unwrap_or_default();
+        if let Some((_, held)) = self.held.take().filter(|(owner, _)| *owner == session_id) {
+            warnings.extend(held);
+        }
         warnings.retain(|warning| self.reported.insert(warning.clone()));
         warnings
     }

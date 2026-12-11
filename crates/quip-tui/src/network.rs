@@ -492,10 +492,14 @@ pub(crate) async fn work(
     mut actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) {
-    let Launch { mode, setup } = launch;
+    let Launch {
+        mode,
+        setup,
+        warnings,
+    } = launch;
     let mut worker = Worker {
         paths,
-        chat_flags: chat_flags::ChatFlags::launch(setup),
+        chat_flags: chat_flags::ChatFlags::launch(setup, warnings),
         ephemeral_launch: matches!(
             mode,
             LaunchMode::New {

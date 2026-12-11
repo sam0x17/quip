@@ -53,6 +53,9 @@ pub struct Launch {
     /// again, all but the name. Default flags still apply, so a chat that
     /// keeps a saved tool selection says so.
     pub setup: PreparedSetup,
+    /// Warnings from resolving the flags, such as a model pattern's, shown
+    /// after the first chat with the warnings applying them gives.
+    pub warnings: Vec<String>,
 }
 
 impl From<LaunchMode> for Launch {
@@ -60,6 +63,7 @@ impl From<LaunchMode> for Launch {
         Self {
             mode,
             setup: PreparedSetup::default(),
+            warnings: Vec::new(),
         }
     }
 }

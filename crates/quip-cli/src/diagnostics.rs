@@ -47,6 +47,41 @@ pub fn report(diagnostics: Vec<Diagnostic>) -> Result<(), CliDiagnostics> {
     Ok(())
 }
 
+/// Warnings the terminal shows itself, after its first chat. Those it was
+/// not handed with [`Deferred::take`], because the process stopped before
+/// the terminal started, print on stderr when this is dropped, before the
+/// error that stopped it, so none is lost.
+#[derive(Debug)]
+pub struct Deferred(Vec<Diagnostic>);
+
+impl Deferred {
+    /// The warnings' texts, for the terminal to show.
+    pub fn take(mut self) -> Vec<String> {
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        print(&self.0);
+    }
+}
+
+/// As [`report`], but the warnings wait in a [`Deferred`] instead of
+/// printing now.
+pub fn defer(diagnostics: Vec<Diagnostic>) -> Result<Deferred, CliDiagnostics> {
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.kind == DiagnosticKind::Error)
+    {
+        return Err(CliDiagnostics(diagnostics));
+    }
+    Ok(Deferred(diagnostics))
+}
+
 /// Writes each diagnostic to stderr, colored as Pi colors it when stderr is
 /// a terminal and `NO_COLOR` is unset or empty.
 pub fn print(diagnostics: &[Diagnostic]) {
@@ -159,6 +194,15 @@ mod tests {
         assert!(report(vec![Diagnostic::warning("w")]).is_ok());
         let stopped = report(vec![Diagnostic::warning("w"), Diagnostic::error("e")]).unwrap_err();
         assert_eq!(stopped.to_string(), "Warning: w\nError: e");
+    }
+
+    #[test]
+    fn deferred_warnings_wait_for_the_terminal_and_an_error_still_stops() {
+        let deferred = defer(vec![Diagnostic::warning("w"), Diagnostic::warning("v")]).unwrap();
+        assert_eq!(deferred.take(), ["w", "v"]);
+        let stopped = defer(vec![Diagnostic::warning("w"), Diagnostic::error("e")]).unwrap_err();
+        assert_eq!(stopped.to_string(), "Warning: w\nError: e");
+        assert!(defer(Vec::new()).unwrap().take().is_empty());
     }
 
     #[test]
