@@ -3,6 +3,7 @@
 
 mod control;
 mod events;
+mod jobs;
 mod models;
 mod read;
 mod session;
@@ -11,7 +12,7 @@ mod transfers;
 use super::{
     Shared,
     output::Mark,
-    requests::{Lane, Ticket},
+    requests::{Lane, Slot, Ticket},
 };
 use quip_types::{CommandOutcome, rpc::RpcError};
 use serde::de::DeserializeOwned;
@@ -69,7 +70,7 @@ impl From<Data> for Answer {
 /// The lane of a command this build serves.
 pub(crate) fn lane(command: &str) -> Option<Lane> {
     Some(match command {
-        "hello" | "ping" | "cancel" | "subscribe" => Lane::Control,
+        "hello" | "ping" | "cancel" | "subscribe" | "abort_bash" => Lane::Control,
         "get_state"
         | "get_events"
         | "get_available_models"
@@ -97,19 +98,33 @@ pub(crate) fn lane(command: &str) -> Option<Lane> {
         | "cycle_thinking_level"
         | "set_context_tokens" => Lane::Mutation,
         "export_html" | "export_jsonl" => Lane::Job,
+        "bash" => Lane::Background,
         _ => return None,
     })
 }
 
+/// The request a handler serves.
+#[derive(Clone, Copy)]
+pub(crate) struct Request<'a> {
+    pub ticket: &'a Ticket,
+    /// The `id` the command carried.
+    pub id: Option<&'a str>,
+    pub command: &'a str,
+}
+
 /// Runs a command [`lane`] accepted. A command that changes the chat calls
 /// [`Ticket::submit`] before it sends its durable command, after which
-/// `cancel` no longer stops it.
+/// `cancel` no longer stops it. A background job does the same before it
+/// starts the job, then gives up its `slot` in the order of the changes.
 pub(crate) async fn run(
     shared: &Arc<Shared>,
-    ticket: &Ticket,
-    command: &str,
+    request: Request<'_>,
+    slot: &mut Slot,
     record: Value,
 ) -> Result<Answer, RpcError> {
+    let Request {
+        ticket, command, ..
+    } = request;
     let data = match command {
         "new_session" => return session::new_session(shared, ticket, record).await,
         "switch_session" => return session::switch_session(shared, ticket, record).await,
@@ -129,6 +144,7 @@ pub(crate) async fn run(
                 .await
                 .map(Answer::from);
         }
+        "bash" => return jobs::bash(shared, request, slot, record).await,
         _ => read(shared, command, record).await?,
     };
     Ok(data.into())
@@ -141,6 +157,7 @@ async fn read(shared: &Arc<Shared>, command: &str, record: Value) -> Outcome {
         "ping" => control::ping(shared).await,
         "cancel" => control::cancel(shared, record),
         "subscribe" => events::subscribe(shared, record).await,
+        "abort_bash" => jobs::abort_bash(shared).await,
         "get_events" => events::get_events(shared, record).await,
         "get_state" => read::get_state(shared).await,
         "get_available_models" => read::get_available_models(shared).await,

@@ -1,11 +1,14 @@
-//! Real shell commands through the daemon: a model's `bash` call and a
-//! user's `!` command. The shell's process gate and guard re-execute the
+//! Real shell commands through the daemon: a model's `bash` call, a user's
+//! `!` command, and the session RPC's `bash` and `abort_bash`. The shell's process gate and guard re-execute the
 //! current binary, so this target has no test harness: its `main` serves
 //! those helper roles before running the tests. A target with a harness
 //! cannot serve them; its shells fail before their commands start.
 
 use quip_runtime::{
-    Client, EnvironmentStore, ExecutionConfig, RuntimeError, RuntimePaths, serve_with_executor,
+    Client, EnvironmentStore, ExecutionConfig, RuntimeError, RuntimePaths,
+    chat_setup::PreparedSetup,
+    rpc::{RpcOptions, RpcSelection, RpcTuning, serve_rpc},
+    serve_with_executor,
 };
 use quip_types::*;
 use serde_json::{Value, json};
@@ -17,9 +20,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -27,13 +30,17 @@ use tokio::{
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
 
 /// The tests, run one after another, each on its own runtime.
-const TESTS: [(&str, Test); 2] = [
+const TESTS: [(&str, Test); 3] = [
     ("root_continues_after_a_bash_timeout", || {
         Box::pin(root_continues_after_a_bash_timeout())
     }),
     ("deleting_a_chat_is_refused_while_it_runs_a_shell", || {
         Box::pin(deleting_a_chat_is_refused_while_it_runs_a_shell())
     }),
+    (
+        "rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it",
+        || Box::pin(rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it()),
+    ),
 ];
 
 fn main() {
@@ -171,6 +178,8 @@ async fn reply(stream: &mut TcpStream, delta: Value, finish: &str) {
 /// What stops a fixture daemon and removes its directories.
 struct Daemon {
     _directory: tempfile::TempDir,
+    paths: RuntimePaths,
+    cwd: std::path::PathBuf,
     shutdown: oneshot::Sender<()>,
     server: JoinHandle<Result<(), RuntimeError>>,
 }
@@ -254,6 +263,8 @@ async fn start() -> (Daemon, TcpListener, Client, Session) {
     };
     let daemon = Daemon {
         _directory: directory,
+        paths,
+        cwd,
         shutdown,
         server,
     };
@@ -429,6 +440,137 @@ async fn deleting_a_chat_is_refused_while_it_runs_a_shell() {
         panic!("expected the deleted chat");
     };
     assert!(deleted.archived);
+    drop(client);
+    daemon.stop().await;
+}
+
+/// The host's side of a session RPC process.
+struct Host {
+    stdin: DuplexStream,
+    stdout: Lines<BufReader<DuplexStream>>,
+}
+
+impl Host {
+    async fn send(&mut self, record: Value) {
+        bounded(self.stdin.write_all(format!("{record}\n").as_bytes()))
+            .await
+            .unwrap();
+    }
+
+    async fn next(&mut self) -> Value {
+        let line = bounded(self.stdout.next_line())
+            .await
+            .unwrap()
+            .expect("stdout ended early");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// The `bash_execution_update` deltas up to the response with `id`, and
+    /// that response.
+    async fn bash(&mut self, id: &str) -> (String, Value) {
+        let mut output = String::new();
+        loop {
+            let record = self.next().await;
+            match record["type"].as_str() {
+                Some("bash_execution_update") => {
+                    assert_eq!(record["id"], id, "{record}");
+                    assert!(record.get("gap").is_none(), "{record}");
+                    output.push_str(record["delta"].as_str().unwrap());
+                }
+                Some("response") if record["id"] == id => return (output, record),
+                _ => {}
+            }
+        }
+    }
+
+    /// Waits for the `bash_execution_update` of command `id` that contains
+    /// `text`.
+    async fn printed(&mut self, id: &str, text: &str) {
+        let mut output = String::new();
+        while !output.contains(text) {
+            let record = self.next().await;
+            if record["type"] == "bash_execution_update" && record["id"] == id {
+                output.push_str(record["delta"].as_str().unwrap());
+            }
+        }
+    }
+
+    /// The next `count` responses, by `id`.
+    async fn responses(&mut self, count: usize) -> std::collections::HashMap<String, Value> {
+        let mut responses = std::collections::HashMap::new();
+        while responses.len() < count {
+            let record = self.next().await;
+            if record["type"] == "response" {
+                responses.insert(record["id"].as_str().unwrap().to_owned(), record);
+            }
+        }
+        responses
+    }
+}
+
+/// `bash` runs a real shell through the session RPC.
+async fn rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it() {
+    let (daemon, _listener, client, session) = start().await;
+    let (stdin, rpc_stdin) = tokio::io::duplex(64 * 1024);
+    let (rpc_stdout, stdout) = tokio::io::duplex(1024 * 1024);
+    let (_signals, receiver) = mpsc::channel(1);
+    let options = RpcOptions {
+        selection: RpcSelection::Existing(session.id),
+        setup: PreparedSetup::default(),
+        cwd: daemon.cwd.clone(),
+        tuning: RpcTuning::default(),
+    };
+    let paths = daemon.paths.clone();
+    let rpc =
+        tokio::spawn(
+            async move { serve_rpc(&paths, options, rpc_stdin, rpc_stdout, receiver).await },
+        );
+    let mut host = Host {
+        stdin,
+        stdout: BufReader::new(stdout).lines(),
+    };
+    assert_eq!(host.next().await["type"], "rpc_ready");
+
+    host.send(json!({
+        "id": "two", "type": "bash",
+        "command": "printf 'first\\n'; sleep 0.3; printf 'second\\n'; exit 3",
+    }))
+    .await;
+    let (streamed, answer) = host.bash("two").await;
+    assert_eq!(streamed, "first\nsecond\n");
+    assert_eq!(
+        answer["data"],
+        json!({"output": "first\nsecond\n", "exitCode": 3, "cancelled": false, "truncated": false}),
+        "{answer}"
+    );
+
+    host.send(json!({"id": "slow", "type": "bash", "command": "echo started; sleep 30"}))
+        .await;
+    host.printed("slow", "started").await;
+    host.send(json!({"id": "stop", "type": "cancel", "targetId": "slow"}))
+        .await;
+    let answers = host.responses(2).await;
+    assert_eq!(answers["stop"]["data"], json!({"state": "cancelled"}));
+    let slow = &answers["slow"];
+    assert_eq!(slow["success"], true, "{slow}");
+    assert_eq!(slow["data"]["cancelled"], true, "{slow}");
+    assert!(slow["data"].get("exitCode").is_none(), "{slow}");
+
+    host.send(json!({"id": "again", "type": "bash", "command": "echo again; sleep 30"}))
+        .await;
+    host.printed("again", "again").await;
+    host.send(json!({"id": "abort", "type": "abort_bash"}))
+        .await;
+    let answers = host.responses(2).await;
+    assert_eq!(answers["abort"]["success"], true, "{}", answers["abort"]);
+    assert_eq!(
+        answers["again"]["data"]["cancelled"], true,
+        "{}",
+        answers["again"]
+    );
+
+    drop(host);
+    bounded(rpc).await.unwrap().unwrap();
     drop(client);
     daemon.stop().await;
 }

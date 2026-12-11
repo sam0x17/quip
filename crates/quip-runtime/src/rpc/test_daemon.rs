@@ -1,9 +1,10 @@
 //! A fake daemon for the RPC's unit tests. It answers `Status`, the replay
 //! of an ephemeral chat's creation, the chat's state the event stream reads
 //! when it binds, `WaitEvents` from a list of events, an export that sends
-//! its first chunk and never the second, and durable commands once the test
-//! releases them, refuses anything else as not found, and counts connections
-//! and requests.
+//! its first chunk and never the second, durable commands once the test
+//! releases them, a shell command's records from a script, and reads of the
+//! blobs it holds, refuses anything else as not found, and counts
+//! connections and requests.
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
@@ -11,9 +12,10 @@ use quip_types::{
     CommandOutcome, CommandResult, ConversationNode, DisplayProfile, ErrorCode, EventWait,
     JournalEvent, PROTOCOL_VERSION, ProtocolError, SESSION_TRANSFER_CHUNK_BYTES, ServerResponse,
     ServerResult, Session, SessionId, SessionTransferAction, SessionTransferResult,
+    UserShellAction, UserShellRecord, UserShellRequest, UserShellStatus,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -43,8 +45,18 @@ pub(crate) struct FakeDaemon {
     pub refusals: Arc<Mutex<VecDeque<ErrorCode>>>,
     /// The bound chat's nodes, all on its active branch, oldest first.
     pub nodes: Arc<Mutex<Vec<ConversationNode>>>,
-    /// Blob reads asked for, which are all refused.
+    /// Blob reads asked for. Only the blobs in `blobs` are read.
     pub blob_reads: Arc<AtomicUsize>,
+    /// The bytes of the blobs it holds, by digest.
+    pub blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// The records of the shell command, oldest first: its start and each
+    /// inspection answer with the next, and the last one stays. A cancel
+    /// leaves only the last record, cancelled.
+    pub shells: Arc<Mutex<VecDeque<UserShellRecord>>>,
+    /// The shell actions received: `start`, `inspect`, `active` or `cancel`.
+    pub shell_actions: Arc<Mutex<Vec<&'static str>>>,
+    /// The shell command started.
+    pub shell: Arc<Mutex<Option<UserShellRequest>>>,
     /// The events `WaitEvents` pages, oldest first.
     pub events: Arc<Mutex<Vec<JournalEvent>>>,
     /// Each long-polling `WaitEvents`: the events it asked for at most and
@@ -81,6 +93,48 @@ impl FakeDaemon {
     /// Makes the next creation replay fail with `code`.
     pub fn refuse_replay(&self, code: ErrorCode) {
         self.refusals.lock().unwrap().push_back(code);
+    }
+
+    /// The shell command's next record, as the script gives it.
+    fn user_shell(&self, action: UserShellAction) -> Option<UserShellRecord> {
+        let mut shells = self.shells.lock().unwrap();
+        let name = match &action {
+            UserShellAction::Start(request) => {
+                *self.shell.lock().unwrap() = Some(request.clone());
+                "start"
+            }
+            UserShellAction::Inspect { .. } => "inspect",
+            UserShellAction::Active(_) => "active",
+            UserShellAction::Cancel { .. } => "cancel",
+        };
+        self.shell_actions.lock().unwrap().push(name);
+        let request = self.shell.lock().unwrap().clone();
+        let mut record = match action {
+            UserShellAction::Active(_) => shells
+                .front()
+                .filter(|shell| shell.status == UserShellStatus::Running)
+                .cloned()?,
+            UserShellAction::Cancel { .. } => {
+                let running = shells.front().cloned()?;
+                let last = shells.back().cloned()?;
+                shells.clear();
+                shells.push_back(UserShellRecord {
+                    status: UserShellStatus::Cancelled,
+                    ..last
+                });
+                running
+            }
+            UserShellAction::Start(_) | UserShellAction::Inspect { .. } if shells.len() > 1 => {
+                shells.pop_front()?
+            }
+            UserShellAction::Start(_) | UserShellAction::Inspect { .. } => {
+                shells.front().cloned()?
+            }
+        };
+        if let Some(request) = request {
+            record.request = request;
+        }
+        Some(record)
     }
 
     async fn answer(&self, action: ClientAction) -> Result<ServerResult, ProtocolError> {
@@ -147,13 +201,30 @@ impl FakeDaemon {
                     newer.take(limit as usize).cloned().collect(),
                 ))
             }
-            ClientAction::ReadBlob { .. } => {
+            ClientAction::ReadBlob {
+                reference,
+                offset,
+                length,
+            } => {
                 self.blob_reads.fetch_add(1, Ordering::SeqCst);
-                Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "no blobs here".into(),
+                let blobs = self.blobs.lock().unwrap();
+                let Some(blob) = blobs.get(&reference.sha256) else {
+                    return Err(ProtocolError {
+                        code: ErrorCode::NotFound,
+                        message: "no such blob here".into(),
+                    });
+                };
+                let start = (offset as usize).min(blob.len());
+                let end = (start + length as usize).min(blob.len());
+                Ok(ServerResult::BlobChunk {
+                    reference,
+                    offset,
+                    bytes: blob[start..end].to_vec(),
                 })
             }
+            ClientAction::UserShell(action) => Ok(ServerResult::UserShell(
+                self.user_shell(*action).map(Box::new),
+            )),
             ClientAction::WaitEvents { .. } if self.incompatible.load(Ordering::SeqCst) => {
                 Err(ProtocolError {
                     code: ErrorCode::VersionMismatch,

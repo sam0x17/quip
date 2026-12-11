@@ -177,12 +177,12 @@ fn now_ms() -> TimestampMs {
 /// The text `tail` adds to a block whose deltas reached byte `end`, where
 /// `tail` holds the stream's bytes from `offset`. `lost` counts bytes that
 /// fell between the two.
-struct Delta<'a> {
-    text: &'a str,
-    lost: u64,
+pub(crate) struct Delta<'a> {
+    pub text: &'a str,
+    pub lost: u64,
 }
 
-fn delta<'a>(end: &mut u64, offset: u64, tail: &'a str) -> Delta<'a> {
+pub(crate) fn delta<'a>(end: &mut u64, offset: u64, tail: &'a str) -> Delta<'a> {
     let stop = offset.saturating_add(tail.len() as u64);
     if *end >= offset {
         let from = (*end - offset) as usize;

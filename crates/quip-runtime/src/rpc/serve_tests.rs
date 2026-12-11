@@ -8,8 +8,8 @@ use crate::rpc::{
     test_daemon::{Fixture, fixture},
 };
 use quip_types::{
-    BlobRef, BranchId, ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role,
-    TextBlobKind,
+    BlobRef, BranchId, CommandId, ContentBlock, ConversationNode, MAX_BLOB_CHUNK_BYTES, Message,
+    NodeId, NodePayload, Role, TextBlobKind, UserShellRecord, UserShellRequest, UserShellStatus,
 };
 use serde_json::json;
 use std::{collections::HashMap, sync::atomic::Ordering};
@@ -165,7 +165,13 @@ async fn whole_stored_text_is_not_read_past_what_a_record_can_hold() {
     let shared = shared(&fixture, rpc_stdout).await;
     for command in ["get_fork_messages", "get_last_assistant_text"] {
         let ticket = shared.requests.admit(None, Lane::Large).unwrap();
-        let error = commands::run(&shared, &ticket, command, json!({"type": command}))
+        let request = commands::Request {
+            ticket: &ticket,
+            id: None,
+            command,
+        };
+        let record = json!({"type": command});
+        let error = commands::run(&shared, request, &mut Slot::empty(), record)
             .await
             .err()
             .unwrap();
@@ -331,5 +337,262 @@ async fn a_read_waits_for_a_change_read_before_it_which_cancel_cannot_stop_once_
     assert_eq!(rest[1].0, "read", "{rest:?}");
     assert_eq!(rest[1].1["success"], true, "{}", rest[1].1);
     assert_eq!(fixture.daemon.commands.load(Ordering::SeqCst), 1);
+    serving.abort();
+}
+
+/// A shell record the fake daemon's script gives; the daemon fills in the
+/// command it started.
+fn shell(status: UserShellStatus, output: &str, output_offset: u64) -> UserShellRecord {
+    UserShellRecord {
+        request: UserShellRequest {
+            id: CommandId::new(),
+            session_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            command: String::new(),
+            exclude_from_context: false,
+        },
+        status,
+        output: output.into(),
+        truncated: output_offset > 0,
+        artifact: None,
+        output_offset,
+    }
+}
+
+/// Every record up to the response with `id`, which comes last.
+async fn until_answer(
+    lines: &mut tokio::io::Lines<BufReader<DuplexStream>>,
+    id: &str,
+) -> Vec<Value> {
+    let mut records = Vec::new();
+    loop {
+        let line = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .expect("a record arrives")
+            .unwrap()
+            .unwrap();
+        let record: Value = serde_json::from_str(&line).unwrap();
+        let done = record["type"] == "response" && record["id"] == id;
+        records.push(record);
+        if done {
+            return records;
+        }
+    }
+}
+
+/// The `bash_execution_update` records among `records`, as delta and gap.
+fn updates(records: &[Value]) -> Vec<(String, bool)> {
+    records
+        .iter()
+        .filter(|record| record["type"] == "bash_execution_update")
+        .map(|record| {
+            (
+                record["delta"].as_str().unwrap().to_owned(),
+                record["gap"] == true,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn bash_streams_its_output_exactly_and_marks_what_fell_between_polls() {
+    let fixture = fixture();
+    fixture.daemon.shells.lock().unwrap().extend([
+        shell(UserShellStatus::Running, "0123", 0),
+        // Bytes 4 to 8 came and went between two polls.
+        shell(UserShellStatus::Running, "89", 8),
+        shell(
+            UserShellStatus::Completed { exit_code: 3 },
+            "0123456789ab",
+            0,
+        ),
+    ]);
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    let (mut stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (_signals, receiver) = mpsc::channel(1);
+    let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+    let mut lines = BufReader::new(stdout).lines();
+    lines.next_line().await.unwrap();
+    send(
+        &mut stdin,
+        &[json!({"id": "b1", "type": "bash", "command": "seq 1 9", "excludeFromContext": true})],
+    )
+    .await;
+    let records = until_answer(&mut lines, "b1").await;
+    assert_eq!(
+        updates(&records),
+        [
+            ("0123".to_owned(), false),
+            ("89".to_owned(), true),
+            ("ab".to_owned(), false)
+        ]
+    );
+    assert!(
+        records[..records.len() - 1]
+            .iter()
+            .all(|record| record["id"] == "b1")
+    );
+    let answer = records.last().unwrap();
+    assert_eq!(
+        answer["data"],
+        json!({"output": "0123456789ab", "exitCode": 3, "cancelled": false, "truncated": false}),
+        "{answer}"
+    );
+    let started = fixture.daemon.shell.lock().unwrap().clone().unwrap();
+    assert_eq!(started.command, "seq 1 9");
+    assert!(started.exclude_from_context);
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_shortened_final_output_is_finished_from_the_full_captured_output() {
+    let fixture = fixture();
+    // The last character spans the first chunk read of the captured output.
+    let mut full = "abc".to_owned();
+    full.push_str(&"x".repeat(MAX_BLOB_CHUNK_BYTES as usize + 2 - 3));
+    full.push_str("éyz");
+    let artifact = BlobRef {
+        sha256: "f".repeat(64),
+        byte_length: full.len() as u64,
+        media_type: "application/octet-stream".into(),
+    };
+    fixture
+        .daemon
+        .blobs
+        .lock()
+        .unwrap()
+        .insert(artifact.sha256.clone(), full.clone().into_bytes());
+    fixture.daemon.shells.lock().unwrap().extend([
+        shell(UserShellStatus::Running, "abc", 0),
+        UserShellRecord {
+            truncated: true,
+            artifact: Some(artifact.clone()),
+            ..shell(UserShellStatus::Completed { exit_code: 0 }, "xxéyz", 0)
+        },
+    ]);
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    let (mut stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (_signals, receiver) = mpsc::channel(1);
+    let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+    let mut lines = BufReader::new(stdout).lines();
+    lines.next_line().await.unwrap();
+    // A command without an id writes records without one.
+    send(&mut stdin, &[json!({"type": "bash", "command": "big"})]).await;
+    let mut records = Vec::new();
+    while records
+        .last()
+        .is_none_or(|record: &Value| record["type"] != "response")
+    {
+        let line = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        records.push(serde_json::from_str(&line).unwrap());
+    }
+    let written = updates(&records);
+    assert_eq!(written.len(), 3, "one record per chunk read");
+    assert!(written.iter().all(|(_, gap)| !gap));
+    let text: String = written.iter().map(|(delta, _)| delta.as_str()).collect();
+    assert_eq!(text, full);
+    assert_eq!(written[2].0, "éyz", "a split character waits for its rest");
+    assert!(records.iter().all(|record| record.get("id").is_none()));
+    let answer = &records.last().unwrap()["data"];
+    assert_eq!(answer["output"], "xxéyz");
+    assert_eq!(answer["truncated"], true);
+    assert_eq!(
+        answer["fullOutput"],
+        serde_json::to_value(quip_types::rpc::RpcBlobRef::from(artifact)).unwrap()
+    );
+    serving.abort();
+}
+
+#[tokio::test]
+async fn cancelling_bash_stops_the_shell_and_answers_with_what_it_wrote() {
+    let fixture = fixture();
+    fixture.daemon.shells.lock().unwrap().push_back(shell(
+        UserShellStatus::Running,
+        "working\n",
+        0,
+    ));
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    let (mut stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (_signals, receiver) = mpsc::channel(1);
+    let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+    let mut lines = BufReader::new(stdout).lines();
+    lines.next_line().await.unwrap();
+    send(
+        &mut stdin,
+        &[json!({"id": "slow", "type": "bash", "command": "sleep 60"})],
+    )
+    .await;
+    let first: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(first["type"], "bash_execution_update", "{first}");
+    assert_eq!(first["delta"], "working\n");
+    // Once started, the shell gave up its place: a change read after it
+    // runs while the shell still does.
+    send(
+        &mut stdin,
+        &[json!({"id": "mode", "type": "set_steering_mode", "mode": "one-at-a-time"})],
+    )
+    .await;
+    let mode = answers(&mut lines, 1).await;
+    assert_eq!(mode[0].0, "mode", "{mode:?}");
+    send(
+        &mut stdin,
+        &[json!({"id": "stop", "type": "cancel", "targetId": "slow"})],
+    )
+    .await;
+    let answered: HashMap<_, _> = answers(&mut lines, 2).await.into_iter().collect();
+    assert_eq!(answered["stop"]["data"], json!({"state": "cancelled"}));
+    let slow = &answered["slow"];
+    assert_eq!(slow["success"], true, "{slow}");
+    assert_eq!(
+        slow["data"],
+        json!({"output": "working\n", "cancelled": true, "truncated": false})
+    );
+    let actions = fixture.daemon.shell_actions.lock().unwrap().clone();
+    assert_eq!(actions.first(), Some(&"start"));
+    assert_eq!(
+        actions.iter().filter(|action| **action == "cancel").count(),
+        1,
+        "{actions:?}"
+    );
+    serving.abort();
+}
+
+#[tokio::test]
+async fn abort_bash_cancels_the_running_shell_and_succeeds_without_one() {
+    let fixture = fixture();
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    let (mut stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (_signals, receiver) = mpsc::channel(1);
+    let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+    let mut lines = BufReader::new(stdout).lines();
+    lines.next_line().await.unwrap();
+    send(&mut stdin, &[json!({"id": "none", "type": "abort_bash"})]).await;
+    let none = answers(&mut lines, 1).await;
+    assert_eq!(none[0].1["success"], true, "{:?}", none[0]);
+    assert!(none[0].1.get("data").is_none(), "{:?}", none[0]);
+    assert_eq!(*fixture.daemon.shell_actions.lock().unwrap(), ["active"]);
+
+    // A shell another client started.
+    fixture
+        .daemon
+        .shells
+        .lock()
+        .unwrap()
+        .push_back(shell(UserShellStatus::Running, "", 0));
+    send(&mut stdin, &[json!({"id": "abort", "type": "abort_bash"})]).await;
+    let abort = answers(&mut lines, 1).await;
+    assert_eq!(abort[0].1["success"], true, "{:?}", abort[0]);
+    assert_eq!(
+        *fixture.daemon.shell_actions.lock().unwrap(),
+        ["active", "active", "cancel"]
+    );
     serving.abort();
 }

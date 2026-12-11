@@ -17,6 +17,11 @@
 //! own generation, and a marker of a later binding releases every response
 //! that waits for an earlier one's events: those events are no longer
 //! streamed.
+//!
+//! A command that writes event records itself, as `bash` writes its output,
+//! queues a fence after them and waits for the writer to reach it before it
+//! answers, so its records precede its response although responses are
+//! written first.
 
 use quip_types::{
     EventSequence,
@@ -28,7 +33,7 @@ use quip_types::{
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -77,12 +82,14 @@ impl Mark {
 }
 
 /// A serialized record and the queue room it holds until it is written, or a
-/// cursor marker, which has no line and holds no room.
+/// cursor marker or fence, which has no line and holds no room.
 struct Record {
     line: Vec<u8>,
     _room: Vec<OwnedSemaphorePermit>,
     /// For a marker, the place every event record before it reaches.
     mark: Option<Mark>,
+    /// For a fence, told once every event record before it is written.
+    fence: Option<oneshot::Sender<()>>,
 }
 
 /// A budget of serialized bytes in which one record larger than the whole
@@ -231,6 +238,7 @@ impl Output {
             line,
             _room: vec![room],
             mark: None,
+            fence: None,
         });
     }
 
@@ -243,6 +251,7 @@ impl Output {
             line,
             _room: vec![slot, room],
             mark: None,
+            fence: None,
         });
     }
 
@@ -253,7 +262,22 @@ impl Output {
             line: Vec::new(),
             _room: Vec::new(),
             mark: Some(mark),
+            fence: None,
         });
+    }
+
+    /// Resolves once the writer has written every event record queued
+    /// before this call, or has stopped. Fences take no room.
+    pub async fn fence(&self) {
+        let (reached, wait) = oneshot::channel();
+        let _ = self.shared.events.send(Record {
+            line: Vec::new(),
+            _room: Vec::new(),
+            mark: None,
+            fence: Some(reached),
+        });
+        // A writer that stopped drops the fence, which ends the wait too.
+        let _ = wait.await;
     }
 
     /// Waits until the event queue has room for at least one record, and
@@ -327,13 +351,17 @@ async fn write(
                 Some(record) = events.recv() => record,
                 else => break,
             };
-            match record.mark {
+            let mut record = record;
+            match (record.mark, record.fence.take()) {
                 // Every event record before the marker is written. A rewound
                 // stream publishes an earlier cursor.
-                Some(mark) => {
+                (Some(mark), _) => {
                     marking.send_replace(mark);
                 }
-                None => writer.write_all(&record.line).await?,
+                (None, Some(fence)) => {
+                    let _ = fence.send(());
+                }
+                (None, None) => writer.write_all(&record.line).await?,
             }
             drop(record);
             if responses.is_empty() && events.is_empty() {
@@ -640,6 +668,46 @@ mod tests {
         assert_eq!(read_line(&mut host).await["n"], 0);
         assert_eq!(read_line(&mut host).await["n"], 1);
         assert_eq!(output.event_room().await, 2);
+        drop(output);
+        writer.finish(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn a_fence_waits_for_the_events_before_it_and_not_for_later_ones() {
+        let (stdout, host) = tokio::io::duplex(16);
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
+        let event = |n: usize| format!("{{\"n\":{n},\"pad\":1}}").into_bytes();
+        output.event(event(0)).await;
+        // The pipe holds less than one record, so the writer is stuck on
+        // the first event until the host reads.
+        assert!(stalls(output.fence()).await);
+        let fenced = tokio::spawn({
+            let output = output.clone();
+            async move { output.fence().await }
+        });
+        let mut host = BufReader::new(host);
+        read_line(&mut host).await;
+        assert_eq!(read_line(&mut host).await["n"], 0);
+        tokio::time::timeout(Duration::from_secs(5), fenced)
+            .await
+            .expect("the fence passes once the event is written")
+            .unwrap();
+        // A response queued after the fence follows the fenced event.
+        output.respond(response("after", json!({})), None).await;
+        assert_eq!(read_line(&mut host).await["id"], "after");
+        drop(output);
+        writer.finish(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn a_fence_after_the_writer_stopped_ends_at_once() {
+        let (stdout, host) = tokio::io::duplex(64);
+        drop(host);
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
+        output.closed().await;
+        tokio::time::timeout(Duration::from_secs(5), output.fence())
+            .await
+            .expect("a stopped writer drops the fence");
         drop(output);
         writer.finish(Duration::from_secs(5)).await;
     }

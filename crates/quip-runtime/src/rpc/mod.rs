@@ -24,9 +24,9 @@
 //!
 //! This build serves startup, the event stream, the read commands, `hello`,
 //! `ping`, `cancel`, `subscribe`, `get_events`, the commands that bind
-//! another chat, rename, delete or export it, and those that change its
-//! model, thinking level and context size. Any other command fails with
-//! `Unknown command: <type>`.
+//! another chat, rename, delete or export it, those that change its model,
+//! thinking level and context size, `bash` and `abort_bash`. Any other
+//! command fails with `Unknown command: <type>`.
 
 mod commands;
 mod events;
@@ -56,7 +56,7 @@ use quip_types::{
         RpcCommandHeader, RpcError, RpcErrorCode, RpcEvent, RpcReady, RpcResponse, RpcSession,
     },
 };
-use requests::{Lane, Order, Requests};
+use requests::{Lane, Order, Requests, Slot};
 use serde_json::Value;
 use std::{
     path::PathBuf,
@@ -636,20 +636,22 @@ async fn accept(
     // until its response is queued, so changes are answered in order too. A
     // read waits for the changes read before it: it runs on the chat they
     // bound, sees what they changed and is answered after them.
-    let mut place = matches!(lane, Lane::Mutation | Lane::Job).then(|| shared.order.enter());
+    // A background job holds its place only until it has started.
+    let mut slot = match lane {
+        Lane::Mutation | Lane::Job | Lane::Background => Slot::take(&shared.order),
+        Lane::Control | Lane::Read | Lane::Large => Slot::empty(),
+    };
     let behind = matches!(lane, Lane::Read | Lane::Large).then(|| shared.order.behind());
     let shared = shared.clone();
     Some(async move {
         let work = async {
-            if let Some(place) = &place {
-                place.ready().await;
-            }
+            slot.ready().await;
             if let Some(behind) = &behind {
                 behind.ready().await;
             }
             // An export waits only for the changes read before it.
             if lane == Lane::Job {
-                place = None;
+                slot.leave();
             }
             let _large = match lane {
                 Lane::Large | Lane::Job => Some(
@@ -660,13 +662,18 @@ async fn accept(
                         .await
                         .expect("the large-result semaphore is never closed"),
                 ),
-                Lane::Control | Lane::Read | Lane::Mutation => None,
+                Lane::Control | Lane::Read | Lane::Mutation | Lane::Background => None,
             };
-            commands::run(&shared, &ticket, &command, record).await
+            let request = commands::Request {
+                ticket: &ticket,
+                id: id.as_deref(),
+                command: &command,
+            };
+            commands::run(&shared, request, &mut slot, record).await
         };
         let outcome = tokio::select! {
             biased;
-            () = ticket.cancelled() => Err(requests::cancelled()),
+            () = ticket.stopped() => Err(requests::cancelled()),
             outcome = work => outcome,
         };
         let outcome = if ticket.finish() {
@@ -697,7 +704,7 @@ async fn accept(
             Err(error) => (RpcResponse::failure(id, Some(command), error), None, None),
         };
         shared.output.respond_after(response, raw, through).await;
-        drop(place);
+        drop(slot);
         // The record keeps its share of the stdin budget until its response
         // is queued, so a host that stops reading stops the reading of stdin
         // whatever it sends, and the ID stays in flight until then, so a

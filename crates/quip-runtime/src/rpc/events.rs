@@ -27,6 +27,8 @@
 
 mod translate;
 
+pub(crate) use translate::{Delta, delta};
+
 use super::{
     RpcTuning, daemon_error,
     hydrate::{self, Daemon, Wants},

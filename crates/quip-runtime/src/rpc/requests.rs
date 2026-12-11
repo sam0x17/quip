@@ -15,6 +15,11 @@
 //! cancelled change is never left half known. A read waits for the changes
 //! read before it, so it reads the chat they bound and what they changed,
 //! but holds up neither other reads nor the changes read after it.
+//!
+//! A background job, as `compact` and `bash` are, takes its place in that
+//! order only for its start step and gives it up once the daemon runs the
+//! job, so later changes need not wait for the job to end. Once started,
+//! `cancel` asks the job itself to stop, and the job answers.
 
 use quip_types::rpc::{MAX_RPC_IN_FLIGHT, RpcError, RpcErrorCode};
 use std::{
@@ -47,6 +52,11 @@ pub(crate) enum Lane {
     /// Exports, which wait for the changes read before them, then run beside
     /// later ones as large results. Cancelling one stops its transfer.
     Job,
+    /// Jobs the daemon runs, as `compact`, `bash` and extension commands
+    /// are: they start in the order of the changes, then give up their place
+    /// and wait outside it. Cancelling one before it starts stops it; after
+    /// it sent its start, the job stops itself and answers.
+    Background,
 }
 
 /// What `cancel` found.
@@ -106,6 +116,7 @@ pub(crate) struct Requests {
 pub(crate) struct Ticket {
     requests: Arc<Requests>,
     key: Key,
+    lane: Lane,
     counted: bool,
     cancelled: watch::Receiver<bool>,
 }
@@ -155,6 +166,7 @@ impl Requests {
         Ok(Ticket {
             requests: self.clone(),
             key,
+            lane,
             counted,
             cancelled,
         })
@@ -192,9 +204,31 @@ impl Ticket {
         }
     }
 
+    /// Resolves when the request is to stop where it is: when `cancel`
+    /// names it, unless it is a background job that sent its start, which
+    /// watches [`Ticket::cancelled`] and stops the job itself.
+    pub async fn stopped(&self) {
+        self.cancelled().await;
+        if self.lane == Lane::Background && self.entry(|entry| entry.submitted) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn entry<T>(&self, read: impl FnOnce(&Entry) -> T) -> T {
+        let table = self.requests.table.lock().expect("request table lock");
+        read(
+            table
+                .live
+                .get(&self.key)
+                .expect("a ticket's entry lives until it is dropped"),
+        )
+    }
+
     /// Marks a change as sending its durable command: from now on `cancel`
-    /// answers `too_late` and the request completes. Fails with `cancelled`
-    /// when a `cancel` came first, so the command is never sent.
+    /// answers `too_late` and the request completes. A background job marks
+    /// its start the same way, after which `cancel` asks the job to stop.
+    /// Fails with `cancelled` when a `cancel` came first, so the command is
+    /// never sent.
     pub fn submit(&self) -> Result<(), RpcError> {
         let mut table = self.requests.table.lock().expect("request table lock");
         let entry = table
@@ -210,14 +244,17 @@ impl Ticket {
 
     /// Marks the request answered with its result, so a later `cancel`
     /// reports it completed. False when a `cancel` came first, in which case
-    /// the request answers `cancelled` as that `cancel` reported.
+    /// the request answers `cancelled` as that `cancel` reported. A
+    /// background job that started gave its own answer to the `cancel`, so
+    /// its result stands.
     pub fn finish(&self) -> bool {
         let mut table = self.requests.table.lock().expect("request table lock");
         let entry = table
             .live
             .get_mut(&self.key)
             .expect("a ticket's entry lives until it is dropped");
-        if *entry.cancel.borrow() {
+        let answered = self.lane == Lane::Background && entry.submitted;
+        if *entry.cancel.borrow() && !answered {
             return false;
         }
         entry.done = true;
@@ -273,6 +310,36 @@ impl Default for Order {
 pub(crate) struct Place {
     order: Arc<Order>,
     id: u64,
+}
+
+/// The place a command holds in the [`Order`], if any. A command that holds
+/// one can give it up early with [`Slot::leave`], as a background job does
+/// once it has started.
+pub(crate) struct Slot(Option<Place>);
+
+impl Slot {
+    /// No place, for the commands that change nothing.
+    pub fn empty() -> Self {
+        Self(None)
+    }
+
+    /// The next place in `order`.
+    pub fn take(order: &Arc<Order>) -> Self {
+        Self(Some(order.enter()))
+    }
+
+    /// Resolves once every place taken before this one is given up, at once
+    /// when it holds none.
+    pub async fn ready(&self) {
+        if let Some(place) = &self.0 {
+            place.ready().await;
+        }
+    }
+
+    /// Gives up the place, so the commands read after it run.
+    pub fn leave(&mut self) {
+        self.0 = None;
+    }
 }
 
 impl Order {
@@ -434,6 +501,50 @@ mod tests {
         export.submit().unwrap();
         assert_eq!(requests.cancel("export"), CancelState::Cancelled);
         assert_eq!(CancelState::TooLate.name(), "too_late");
+    }
+
+    #[tokio::test]
+    async fn a_started_job_answers_its_own_cancel() {
+        let requests = Arc::new(Requests::default());
+        // Before it starts, a job stops where it is.
+        let waiting = requests.admit(Some("compact"), Lane::Background).unwrap();
+        assert_eq!(requests.cancel("compact"), CancelState::Cancelled);
+        tokio::time::timeout(Duration::from_secs(1), waiting.stopped())
+            .await
+            .expect("a job that has not started stops at once");
+        assert_eq!(waiting.submit().unwrap_err().code, RpcErrorCode::Cancelled);
+        assert!(!waiting.finish());
+        drop(waiting);
+
+        let started = requests.admit(Some("bash"), Lane::Background).unwrap();
+        started.submit().unwrap();
+        assert_eq!(
+            requests.cancel("bash"),
+            CancelState::Cancelled,
+            "a started job is asked to stop, never refused"
+        );
+        tokio::time::timeout(Duration::from_secs(1), started.cancelled())
+            .await
+            .expect("the job sees the cancel");
+        let stopped = tokio::time::timeout(Duration::from_millis(30), started.stopped());
+        assert!(stopped.await.is_err(), "the job is not dropped");
+        assert!(started.finish(), "the job's own answer stands");
+        assert_eq!(requests.cancel("bash"), CancelState::Completed);
+    }
+
+    #[tokio::test]
+    async fn a_slot_given_up_early_lets_the_next_change_run() {
+        let order = Arc::new(Order::default());
+        let mut job = Slot::take(&order);
+        let next = order.enter();
+        job.ready().await;
+        assert!(!ready(&next).await);
+        job.leave();
+        assert!(ready(&next).await);
+        // An empty slot waits for nothing.
+        tokio::time::timeout(Duration::from_millis(30), Slot::empty().ready())
+            .await
+            .unwrap();
     }
 
     async fn ready(place: &Place) -> bool {
