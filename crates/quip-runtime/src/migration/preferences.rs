@@ -8,6 +8,7 @@ use crate::{
     settings::{ManagedOmlxSettings, Settings, SettingsError},
 };
 use quip_models::catalog::catalog_entry;
+use quip_types::{BUILTIN_TOOL_NAMES, ToolSettings};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -48,6 +49,10 @@ pub struct SettingsImportReview {
 pub struct QwenPiPreferences {
     qwen: LegacySettings,
     editor: Option<String>,
+    /// `tools.default` for a `defaultTools` list that leaves out a built-in
+    /// tool. A list that keeps them all maps to no value, so built-in tools
+    /// a later Quip adds stay on.
+    tools_default: Option<Vec<String>>,
     source_config: PathBuf,
     pub review: SettingsImportReview,
 }
@@ -80,6 +85,7 @@ impl QwenPiSource {
     ) -> Result<QwenPiPreferences, SettingsImportError> {
         let mut qwen = LegacySettings::default();
         let mut editor = None;
+        let mut default_tools = None;
         let mut unmapped_fields = Vec::new();
         for reviewed in &inventory.settings {
             let kind = reviewed.kind;
@@ -106,10 +112,38 @@ impl QwenPiSource {
                             .ok_or(SettingsImportError::InvalidSettings(kind))?;
                         editor = Some(value.to_owned());
                     }
+                    if let Some(value) = fields.get("defaultTools")
+                        && !value.is_null()
+                    {
+                        let entries = value
+                            .as_array()
+                            .ok_or(SettingsImportError::InvalidSettings(kind))?
+                            .iter()
+                            .map(|entry| entry.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or(SettingsImportError::InvalidSettings(kind))?;
+                        unmapped_fields.extend(
+                            entries
+                                .iter()
+                                .map(|entry| {
+                                    entry
+                                        .strip_prefix('+')
+                                        .or_else(|| entry.strip_prefix('-'))
+                                        .unwrap_or(entry)
+                                })
+                                .filter(|name| {
+                                    !name.is_empty() && !BUILTIN_TOOL_NAMES.contains(name)
+                                })
+                                .map(|name| report_name("pi.defaultTools", name)),
+                        );
+                        default_tools = Some(built_in_default(entries));
+                    }
                     unmapped_fields.extend(
                         fields
                             .keys()
-                            .filter(|name| name.as_str() != "externalEditor")
+                            .filter(|name| {
+                                !matches!(name.as_str(), "externalEditor" | "defaultTools")
+                            })
                             .map(|name| report_name("pi", name)),
                     );
                 }
@@ -118,6 +152,9 @@ impl QwenPiSource {
         let mut mapped_fields = qwen.fields();
         if editor.is_some() {
             mapped_fields.push("pi.externalEditor");
+        }
+        if default_tools.is_some() {
+            mapped_fields.push("pi.defaultTools");
         }
         unmapped_fields.sort_unstable();
         unmapped_fields.dedup();
@@ -136,6 +173,7 @@ impl QwenPiSource {
         let preferences = QwenPiPreferences {
             qwen,
             editor,
+            tools_default: default_tools.flatten(),
             source_config,
             review: SettingsImportReview {
                 inventory,
@@ -227,6 +265,9 @@ impl QwenPiPreferences {
         if let Some(editor) = &self.editor {
             settings.external_editor = Some(editor.clone());
         }
+        if let Some(default) = &self.tools_default {
+            settings.tools.default = Some(default.clone());
+        }
         if let Some(codex) = qwen.skills.codex {
             settings.skills.codex = codex;
         }
@@ -317,6 +358,24 @@ fn parse_qwen(
         }
     }
     Ok(values)
+}
+
+/// The `tools.default` that keeps the built-in tools a `defaultTools`
+/// list enables, resolved as that list resolves, or `None` when it enables
+/// all of them. Other names in it are agent, MCP or extension tools, which
+/// Quip enables whatever `tools.default` says.
+fn built_in_default(entries: Vec<String>) -> Option<Vec<String>> {
+    let settings = ToolSettings {
+        default: Some(entries),
+        exclude: Vec::new(),
+    };
+    let mut built_in: Vec<String> = Vec::new();
+    for name in settings.default_tools() {
+        if BUILTIN_TOOL_NAMES.contains(&name.as_str()) && !built_in.contains(&name) {
+            built_in.push(name);
+        }
+    }
+    (built_in.len() < BUILTIN_TOOL_NAMES.len()).then_some(built_in)
 }
 
 fn report_name(section: &str, name: &str) -> String {

@@ -1404,7 +1404,12 @@ overrides the source's model choice. Model destinations already saved in Quip
 retain precedence. Setup can reuse legacy weights after verifying their digests.
 If a source setting falls outside Quip's supported range, setup reports the
 validation error before activation. The source installation stays available for
-chat import.
+chat import. A `defaultTools` list in the source's JSON settings becomes
+`tools.default` (see [Saved tool selections](#saved-tool-selections)) when it
+leaves out one of the seven built-in tools, keeping the built-in tools it
+enables. A list that keeps all seven maps to no value, so built-in tools a
+later Quip adds stay on. Its other names are agent, MCP or extension tools,
+which stay on, and the review lists them as unmapped.
 
 ### Hand over the qwen-pi service
 

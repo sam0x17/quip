@@ -32,7 +32,8 @@ journal format or the library APIs.
   starts from (`tools.default`) and the tools no chat or sub-agent may use
   (`tools.exclude`, which takes `*` patterns). Running chats follow a change
   at their next tool call or model request, without a restart, and a table
-  Quip cannot read holds turns until it is fixed.
+  Quip cannot read holds turns until it is fixed. A settings import turns a
+  `defaultTools` list that leaves out a built-in tool into `tools.default`.
   [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 - A refused tool call tells the model what was refused, why, and how the user
   can allow it. A call refused before it starts settles without starting.

@@ -159,3 +159,94 @@ fn migration_keeps_destination_writes_out_of_the_source_tree_and_aliased_weights
     assert!(!state.exists());
     assert!(!paths.config.exists());
 }
+
+/// The legacy JSON settings file next to the old runtime holds `text`.
+fn with_json_settings(root: &Path, text: &str) -> QwenPiSource {
+    let source = source(root, b"lightpanda = true");
+    let json = source.runtime.join("pi/settings.json");
+    fs::create_dir_all(json.parent().unwrap()).unwrap();
+    fs::write(json, text).unwrap();
+    source
+}
+
+/// What `defaultTools` gives `tools.default`, and the review.
+fn default_tools_review(text: &str) -> (Option<Vec<String>>, serde_json::Value) {
+    let root = tempfile::tempdir().unwrap();
+    let source = with_json_settings(root.path(), text);
+    let inventory = source.inventory(InventoryLimits::default()).unwrap();
+    let preferences = source.review_preferences(inventory).unwrap();
+    let mut settings = Settings::default();
+    preferences.apply_global(&mut settings).unwrap();
+    (
+        settings.tools.default,
+        serde_json::to_value(&preferences.review).unwrap(),
+    )
+}
+
+fn names(review: &serde_json::Value, list: &str) -> Vec<String> {
+    review[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A `defaultTools` list becomes `tools.default` only when it leaves out a
+/// built-in tool, so a list of every one keeps tools a later Quip adds.
+/// Names outside the built-in tools stay on in Quip whatever the list says,
+/// and the review names them as unmapped.
+#[test]
+fn default_tools_map_to_tools_default_only_when_they_leave_out_a_built_in_tool() {
+    let strings = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+    let (default, review) = default_tools_review(
+        r#"{"defaultTools":["ls","find","grep","write","edit","bash","read","ext_tool"]}"#,
+    );
+    assert_eq!(default, None);
+    assert!(names(&review, "mapped_fields").contains(&"pi.defaultTools".to_owned()));
+    assert_eq!(
+        names(&review, "unmapped_fields"),
+        ["pi.defaultTools.ext_tool"]
+    );
+
+    for (list, expected) in [
+        (
+            r#"["read","bash","edit","write"]"#,
+            &["read", "bash", "edit", "write"][..],
+        ),
+        (
+            r#"["-bash"]"#,
+            &["read", "edit", "write", "grep", "find", "ls"],
+        ),
+        (r#"["ext_tool","+read"]"#, &["read"]),
+        (r#"["grep","grep","+read"]"#, &["grep", "read"]),
+        ("[]", &[]),
+    ] {
+        let (default, review) = default_tools_review(&format!(r#"{{"defaultTools":{list}}}"#));
+        assert_eq!(default, Some(strings(expected)), "{list}");
+        assert!(names(&review, "mapped_fields").contains(&"pi.defaultTools".to_owned()));
+    }
+
+    // No list, or a null one, leaves the defaults and is not reviewed.
+    for text in ["{}", r#"{"defaultTools":null}"#] {
+        let (default, review) = default_tools_review(text);
+        assert_eq!(default, None);
+        assert!(!review.to_string().contains("defaultTools"), "{review}");
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    for text in [
+        r#"{"defaultTools":"read"}"#,
+        r#"{"defaultTools":["read",3]}"#,
+    ] {
+        let source = with_json_settings(root.path(), text);
+        let inventory = source.inventory(InventoryLimits::default()).unwrap();
+        assert!(
+            matches!(
+                source.review_preferences(inventory),
+                Err(SettingsImportError::InvalidSettings(_))
+            ),
+            "{text}"
+        );
+    }
+}
