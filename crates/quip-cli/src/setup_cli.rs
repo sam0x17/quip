@@ -301,7 +301,7 @@ fn plan_linux_setup(
                         devices: vec![DeviceFree {
                             uuid: gpu.device.uuid.clone(),
                             label: gpu.label(),
-                            memory_total_mib: gpu.device.memory_total_mib.unwrap_or_default(),
+                            memory_total_mib: gpu.device.memory_total_mib,
                             free_bytes,
                         }],
                         model_limit: u64::from(model.mac_profile.context_tokens),

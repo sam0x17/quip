@@ -178,8 +178,7 @@ impl DaemonMeasurement {
                                     SelectedGpu::label,
                                 ),
                                 memory_total_mib: selected
-                                    .and_then(|used| used.device.memory_total_mib)
-                                    .unwrap_or_default(),
+                                    .and_then(|used| used.device.memory_total_mib),
                                 free_bytes,
                             }],
                             model_limit,

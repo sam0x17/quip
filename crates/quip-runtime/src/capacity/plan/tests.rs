@@ -49,7 +49,7 @@ fn gpu_free(index: u32, free_bytes: u64) -> DeviceFree {
     DeviceFree {
         label: HostFact::gpu_label(Some(index), &uuid),
         uuid,
-        memory_total_mib: 24_564,
+        memory_total_mib: Some(24_564),
         free_bytes,
     }
 }
@@ -1593,7 +1593,7 @@ fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
     // Two 8 GiB cards cannot hold the model by size, so no split fits.
     let mut small = gpus_inputs(vec![gpu_free(0, 8_000 * MIB), gpu_free(1, 8_000 * MIB)]);
     for device in &mut small.devices {
-        device.memory_total_mib = 8_192;
+        device.memory_total_mib = Some(8_192);
     }
     let small = plan_quantization(ladder(), &small);
     // No free memory would help, so the refusal is not one to wait out.
@@ -1605,6 +1605,49 @@ fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
                           a 32,768-token context with Q3_K_M, more than its 8,192 MiB in total"
                 .into()
         })
+    );
+}
+
+#[test]
+fn a_split_needs_every_gpus_total_memory() {
+    // nvidia-smi reports `[N/A]` for GPU 1's total: the split it would be
+    // planned from is unknown, never a 0 MiB card.
+    let mut unknown = two_gpus();
+    unknown.devices[1].memory_total_mib = None;
+    let plan = plan_quantization(ladder(), &unknown);
+    let requirement = |tier: &str| {
+        format!(
+            "needs the total memory of GPU 1 (GPU-00000001…) to plan a split across 2 GPUs \
+             with {tier}, which nvidia-smi does not report"
+        )
+    };
+    assert_eq!(
+        plan.chosen,
+        Err(NoTier::Unfit {
+            tier: "Q3_K_M".into(),
+            requirement: requirement("Q3_K_M"),
+        })
+    );
+    for candidate in &plan.candidates {
+        assert!(!candidate.eligible);
+        assert_eq!(
+            candidate.reason.as_deref(),
+            Some(requirement(&candidate.tier).as_str())
+        );
+    }
+    // A tier without a layout still says that first.
+    let plan = plan_quantization(&pinned_ladder(), &unknown);
+    assert_eq!(
+        plan.candidates[0].reason.as_deref(),
+        Some("Q4_K_M has no per-layer sizes for a split")
+    );
+
+    // One GPU does not read its total.
+    let mut one = inputs(QUALIFIED_FREE);
+    one.devices[0].memory_total_mib = None;
+    assert_eq!(
+        plan_quantization(ladder(), &one).chosen,
+        plan_quantization(ladder(), &inputs(QUALIFIED_FREE)).chosen
     );
 }
 

@@ -20,9 +20,10 @@ pub struct DeviceFree {
     pub uuid: String,
     /// Such as `GPU 1 (GPU-f3a81c52…)`, for texts that name the GPU.
     pub label: String,
-    /// `memory.total`, which a split across several GPUs is planned from.
-    /// A plan for one GPU does not read it.
-    pub memory_total_mib: u64,
+    /// `memory.total`, which a split across several GPUs is planned from;
+    /// `None` when `nvidia-smi` does not report it, which leaves no split to
+    /// plan. A plan for one GPU does not read it.
+    pub memory_total_mib: Option<u64>,
     /// `memory.free` with no Quip worker on it.
     pub free_bytes: u64,
 }
@@ -125,9 +126,12 @@ impl fmt::Display for NoTier {
     }
 }
 
-/// A tier's split across several GPUs, once its layout is known.
+/// A tier's split across several GPUs, once its layout and every GPU's
+/// total memory are known.
 struct Split {
     layout: &'static LayerLayout,
+    /// The GPUs with their total memory, in CUDA order.
+    devices: Vec<SplitDevice>,
     plan: SplitPlan,
 }
 
@@ -135,7 +139,7 @@ struct Evaluated<'a> {
     tier: &'a QuantTier,
     model: Option<VramModel>,
     /// Across several GPUs: the tier's split, `None` without a layer
-    /// layout.
+    /// layout or a GPU's total memory.
     split: Option<Split>,
     /// Predicted ceiling, when the tier fits its minimum context.
     ceiling: Option<u64>,
@@ -205,15 +209,17 @@ impl Gpus<'_> {
             };
         }
         let split = model.and_then(|model| {
-            let layout = tier.file(TierFileRole::Weights)?.layer_layout?;
-            let devices: Vec<SplitDevice> = inputs
+            let layout = layer_layout(tier)?;
+            let devices = inputs
                 .devices
                 .iter()
-                .map(|device| SplitDevice {
-                    uuid: device.uuid.clone(),
-                    memory_total_mib: device.memory_total_mib,
+                .map(|device| {
+                    Some(SplitDevice {
+                        uuid: device.uuid.clone(),
+                        memory_total_mib: device.memory_total_mib?,
+                    })
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()?;
             let plan = plan_split(
                 &devices,
                 layout,
@@ -222,7 +228,11 @@ impl Gpus<'_> {
                 inputs.pipeline,
                 inputs.model_limit,
             );
-            Some(Split { layout, plan })
+            Some(Split {
+                layout,
+                devices,
+                plan,
+            })
         });
         let ceiling = model.zip(split.as_ref()).and_then(|(model, split)| {
             split.plan.static_ceiling?;
@@ -346,7 +356,7 @@ impl Gpus<'_> {
     /// for a split.
     fn requirement(&self, tier: &Evaluated<'_>, model: &VramModel) -> String {
         match &tier.split {
-            None if self.split() => no_layout(tier.tier),
+            None if self.split() && layer_layout(tier.tier).is_none() => no_layout(tier.tier),
             _ => self.refusal(tier, model).to_string(),
         }
     }
@@ -357,12 +367,7 @@ impl Gpus<'_> {
         match &tier.split {
             None if self.split() => NoTier::Unfit {
                 tier: id,
-                requirement: format!(
-                    "needs per-layer sizes for a split across {} GPUs with {}, which this \
-                     release does not have",
-                    self.inputs.devices.len(),
-                    tier.tier.id
-                ),
+                requirement: self.unsplit(tier.tier),
             },
             None => NoTier::Busy {
                 tier: id,
@@ -385,6 +390,30 @@ impl Gpus<'_> {
         }
     }
 
+    /// Why `tier` has no split across the GPUs: it has no per-layer sizes,
+    /// or `nvidia-smi` does not report a GPU's total memory, which a split
+    /// is planned from.
+    fn unsplit(&self, tier: &QuantTier) -> String {
+        let gpus = self.inputs.devices.len();
+        let unknown = self
+            .inputs
+            .devices
+            .iter()
+            .find(|device| device.memory_total_mib.is_none());
+        match unknown {
+            Some(device) if layer_layout(tier).is_some() => format!(
+                "needs the total memory of {} to plan a split across {gpus} GPUs with {}, which \
+                 nvidia-smi does not report",
+                device.label, tier.id
+            ),
+            _ => format!(
+                "needs per-layer sizes for a split across {gpus} GPUs with {}, which this \
+                 release does not have",
+                tier.id
+            ),
+        }
+    }
+
     /// Why a split does not hold the minimum context: the share of the GPU
     /// that misses it by the most, against its total memory when no split
     /// fits the GPUs' sizes, and against its free memory otherwise.
@@ -394,8 +423,9 @@ impl Gpus<'_> {
             .plan
             .devices
             .iter()
+            .zip(&split.devices)
             .zip(&self.inputs.devices)
-            .map(|(share, device)| {
+            .map(|((share, sized), device)| {
                 let share = model.predict_device(split.layout, &share.load, MINIMUM_CONTEXT);
                 if fits_sizes {
                     (
@@ -407,7 +437,7 @@ impl Gpus<'_> {
                     (
                         device,
                         share + SPLIT_DRIVER_ALLOWANCE_BYTES + GPU_RESERVE_BYTES + GPU_CREEP_BYTES,
-                        device.memory_total_mib.saturating_mul(super::MIB),
+                        sized.memory_total_mib.saturating_mul(super::MIB),
                     )
                 }
             })
@@ -439,7 +469,7 @@ impl Gpus<'_> {
                 device.label,
                 grouped(MINIMUM_CONTEXT),
                 tier.id,
-                grouped(device.memory_total_mib),
+                grouped(mib_floor(have)),
             )
         }
     }
@@ -459,6 +489,10 @@ fn fixed_bytes(model: &VramModel, layout: &LayerLayout, load: &DeviceLoad) -> u6
 
 fn no_layout(tier: &QuantTier) -> String {
     format!("{} has no per-layer sizes for a split", tier.id)
+}
+
+fn layer_layout(tier: &QuantTier) -> Option<&'static LayerLayout> {
+    tier.file(TierFileRole::Weights)?.layer_layout
 }
 
 /// Walk `ladder` from the best quality down and choose the tier to install.

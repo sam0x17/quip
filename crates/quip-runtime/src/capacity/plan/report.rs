@@ -986,9 +986,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
                     devices: vec![DeviceFree {
                         uuid: uuid.clone().unwrap_or_default(),
                         label: gpu.map(SelectedGpu::label).unwrap_or_default(),
-                        memory_total_mib: gpu
-                            .and_then(|gpu| gpu.device.memory_total_mib)
-                            .unwrap_or_default(),
+                        memory_total_mib: gpu.and_then(|gpu| gpu.device.memory_total_mib),
                         free_bytes,
                     }],
                     model_limit,
