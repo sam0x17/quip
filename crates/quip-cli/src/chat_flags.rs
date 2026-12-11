@@ -382,6 +382,21 @@ mod tests {
                 no_themes: true,
             }
         );
+        // A leading `~` is the home directory, not a directory named `~`
+        // under the working directory; `~name` is not expanded, as in Pi.
+        let home = std::env::home_dir().expect("a home directory");
+        let flags = parse(&[
+            "--theme",
+            "~/name.json",
+            "--theme",
+            "~",
+            "--theme",
+            "~x.json",
+        ]);
+        assert_eq!(
+            flags.presentation(cwd).theme_paths,
+            [home.join("name.json"), home, "/work/~x.json".into()]
+        );
         assert_eq!(
             parse(&[]).presentation(cwd),
             quip_tui::Presentation::default()
