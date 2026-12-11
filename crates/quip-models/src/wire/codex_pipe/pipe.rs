@@ -201,10 +201,12 @@ impl CodexPipe {
 
     /// The login's type and plan, from `account/read {refreshToken:
     /// false}`, which never refreshes a token (CP §3.1): asked once per
-    /// connection, which this opens if needed, and kept until an
+    /// connection, which this opens if needed (it counts as a step, so the
+    /// connection closes once idle), and kept until an
     /// `account/updated` notification, an unauthorized step or the
     /// connection's end. `None` when Codex has no login.
     pub async fn account(&self) -> Result<Option<AccountSummary>, PipeError> {
+        let _step = self.inner.begin_step();
         let (live, _) = self.inner.connection().await?;
         if let Some(answer) = self.inner.kept_account(live.epoch) {
             return Ok(answer);
@@ -938,6 +940,12 @@ impl StepGuard {
     /// Forgets the pipe's kept login: the step was unauthorized.
     pub(crate) fn forget_account(&self) {
         self.inner.forget_account();
+    }
+
+    /// The pipe's notices queued since they were last handed out, for the
+    /// step's stream to report.
+    pub(crate) fn take_notices(&self) -> Vec<PipeNotice> {
+        std::mem::take(&mut lock(&self.inner.notices).0)
     }
 }
 

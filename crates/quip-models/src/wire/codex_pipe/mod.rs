@@ -96,7 +96,9 @@ pub use provider::{
     BUILT_IN_PROVIDERS, CodexPipeProvider, CodexPipeSettings, ECHO_WAIT, Expected,
     GLOBAL_INSTRUCTIONS, check_started,
 };
-pub use quip_codex_pipe::{AccountKind, AccountSummary, ServerInfo, ServiceTier};
+pub use quip_codex_pipe::{
+    AccountKind, AccountSummary, Error as PipeError, ServerInfo, ServiceTier,
+};
 pub use session::{
     CALIBRATION_RETRY, CALIBRATION_RETRY_MAX, CANCEL_WAIT, CONNECTION_IDLE, IDLE_TTL,
     MAX_LIVE_THREADS, PipeOptions, RPC_WATCHDOG,

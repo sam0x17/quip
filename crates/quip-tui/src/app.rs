@@ -2387,6 +2387,7 @@ mod tests {
                 layer: "user settings env".into(),
             }],
             endpoint: "llm-gateway.example.com".into(),
+            transport: None,
         });
         state
     }
@@ -2595,6 +2596,7 @@ mod tests {
             guidance: String::new(),
             credentials: Vec::new(),
             endpoint: "127.0.0.1".into(),
+            transport: None,
         });
         chat_model_update(&mut app, &state, None);
         let (actions, mut messages) = mpsc::channel(4);
@@ -2633,6 +2635,7 @@ mod tests {
                 .into(),
             credentials: Vec::new(),
             endpoint: String::new(),
+            transport: None,
         });
         chat_model_update(&mut app, &state, None);
         let (actions, _messages) = mpsc::channel(4);
@@ -4463,6 +4466,7 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -4632,6 +4636,7 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
         }));
         assert!(app.preview.is_none());
     }

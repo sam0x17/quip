@@ -423,9 +423,56 @@ pub struct ProviderStatus {
     /// The credential headers a ready provider fills.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credentials: Vec<CredentialSlot>,
-    /// A ready endpoint's host, never its path or query.
+    /// A ready endpoint's host, never its path or query; `Codex pipe` for a
+    /// provider served through the user's Codex daemon.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub endpoint: String,
+    /// Set when the provider's requests go through a transport other than
+    /// its API, or would but can't (CP §3): which, with what login, and the
+    /// plan usage it reported. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<ProviderTransport>,
+}
+
+/// How a provider's requests travel when not straight to its API, as labels
+/// (CP §3.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderTransport {
+    /// `codex-pipe`.
+    pub transport: String,
+    /// The login kind: `chatgpt`, `api_key_login`, `token_login` or
+    /// `forced`.
+    pub kind: String,
+    /// The login as a label, such as `ChatGPT login (plus)`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    /// The plan's usage windows, once the provider reported them (CP
+    /// §11.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_usage: Option<PlanUsage>,
+}
+
+/// A plan's usage windows, in percent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanUsage {
+    /// The short window's, such as five hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_percent: Option<u8>,
+    /// The long window's, such as a week.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_percent: Option<u8>,
+}
+
+impl PlanUsage {
+    /// The footer's text: `plan 12%/40%`, `plan 12%`, or `None` without a
+    /// figure.
+    pub fn label(&self) -> Option<String> {
+        match (self.primary_percent, self.secondary_percent) {
+            (Some(primary), Some(secondary)) => Some(format!("plan {primary}%/{secondary}%")),
+            (Some(percent), None) | (None, Some(percent)) => Some(format!("plan {percent}%")),
+            (None, None) => None,
+        }
+    }
 }
 
 impl ProviderStatus {
@@ -452,6 +499,14 @@ impl ProviderStatus {
     /// that needs none, nothing configured, or a reason about something
     /// else.
     pub fn auth(&self) -> Option<ProviderAuth> {
+        // Through the Codex pipe the login is Codex's own.
+        if let Some(transport) = &self.transport {
+            match transport.kind.as_str() {
+                "chatgpt" | "token_login" => return Some(ProviderAuth::Subscription),
+                "api_key_login" => return Some(ProviderAuth::ApiKey),
+                _ => {}
+            }
+        }
         if self.state == ProviderState::Ready {
             if self.credentials.is_empty() {
                 return None;
@@ -1026,6 +1081,7 @@ mod tests {
                 layer: "user settings env".into(),
             }],
             endpoint: "gateway.example".into(),
+            transport: None,
         };
         let wire = serde_json::to_value(&status).unwrap();
         assert_eq!(
@@ -1075,6 +1131,7 @@ mod tests {
                 })
                 .collect(),
             endpoint: String::new(),
+            transport: None,
         };
         use ExternalProviderId::{Claude, Codex};
         use ProviderState::{Disabled, Ready, Unavailable};

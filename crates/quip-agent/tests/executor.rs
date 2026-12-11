@@ -1516,6 +1516,7 @@ impl InferenceRouter for CeilingRouter {
                 larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
+                notices: Vec::new(),
             })
             .into())
         })
@@ -1831,6 +1832,7 @@ impl InferenceRouter for PolicyRouter {
                 larger_policies: self.larger.clone(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
+                notices: Vec::new(),
             })
             .into())
         })

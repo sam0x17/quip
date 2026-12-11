@@ -369,6 +369,10 @@ impl Supervisor {
                 }
             })
             .flatten();
+        let external = Arc::new(external::ExternalProviders::with_state(&paths.state));
+        if let Some(live) = &live_settings {
+            external.sweep_at_start(&live.current().providers);
+        }
         Ok(Self {
             resource_config_dir: paths.config.clone(),
             // `new` resolves the existing directories to canonical paths.
@@ -389,7 +393,7 @@ impl Supervisor {
             preparation_admission: Arc::new(Semaphore::new(4)),
             live_settings,
             context_choices: std::sync::Mutex::new(None),
-            external: Arc::default(),
+            external,
             browsers: config
                 .lightpanda
                 .clone()

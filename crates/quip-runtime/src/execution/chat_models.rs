@@ -312,6 +312,15 @@ impl ExternalChat {
             .codex(&self.environment, &settings, generation)
     }
 
+    /// Reads what the chat's resolutions wait on before they can answer:
+    /// the Codex login through the Codex pipe (CP §3.1).
+    async fn prepare(&self) {
+        let (settings, generation) = self.settings();
+        self.providers
+            .prepare_codex(&self.environment, &settings, generation)
+            .await;
+    }
+
     /// Every credential value the chat's Claude Code and Codex
     /// configurations hold.
     fn credentials(&self) -> Arc<quip_agent::secrets::Credentials> {
@@ -435,6 +444,14 @@ impl ChatInference {
     pub(super) fn with_external(mut self, external: Option<ExternalChat>) -> Self {
         self.external = external;
         self
+    }
+
+    /// Reads what the chat's external resolutions wait on, before its
+    /// models are listed or routed.
+    pub(super) async fn prepare(&self) {
+        if let Some(external) = &self.external {
+            external.prepare().await;
+        }
     }
 
     fn view(&self) -> ChatView {
@@ -753,6 +770,7 @@ impl InferenceRouter for ChatInference {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_> {
         Box::pin(async move {
             let preferences = self.preferences(session).await?;
+            self.prepare().await;
             let view = self.view();
             if let Some(reason) = view.unavailable(&preferences) {
                 return Ok(Routing::Blocked(reason));
@@ -810,6 +828,7 @@ impl InferenceRouter for ChatInference {
                         larger_policies: Vec::new(),
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
+                        notices: Vec::new(),
                     }
                 }
             };
@@ -970,6 +989,7 @@ impl Supervisor {
             .external_chat(journal, session_id, ephemeral.as_ref())
             .await;
         let models = self.chat_inference(journal).with_external(external);
+        models.prepare().await;
         let mut preferences = models.preferences(session_id).await.map_err(store_error)?;
         if let Some(update) = update {
             if update.expected_revision != preferences.revision {

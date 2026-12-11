@@ -134,6 +134,10 @@ pub struct InferenceRoute {
     pub larger_policies: Vec<CompactionPolicy>,
     pub revoked: Cancellation,
     pub assignment: Box<dyn Send>,
+    /// One-time notices for the user, shown before the request goes out,
+    /// such as the Codex pipe's first-use notice (CP §3.4). They never
+    /// block the request.
+    pub notices: Vec<String>,
 }
 
 /// What a router decided for one request.
@@ -481,6 +485,9 @@ impl Executor {
                 },
                 None => None,
             };
+            if let Some(route) = &route {
+                progress.notices(route.notices.iter().map(String::as_str));
+            }
             let provider = route
                 .as_ref()
                 .map_or(&self.provider, |route| &route.provider);

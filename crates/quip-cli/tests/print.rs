@@ -385,6 +385,7 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                notices: Vec::new(),
             })),
         );
         let request = read(&mut stream);
@@ -429,6 +430,98 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
 
 /// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
 /// a typed `provider_unavailable` error before `run_end` (EP §6.11).
+/// Plays a running run whose two previews both carry `notice`, then its
+/// end.
+fn serve_notice(fixture: Fixture, notice: &'static str) {
+    let (mut stream, run, _) = fixture.handshake();
+    for revision in [1, 2] {
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(&mut stream, &request, ServerResult::Events(Vec::new()));
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::GetRun { .. }));
+        reply(&mut stream, &request, ServerResult::Run(run.clone()));
+        let request = read(&mut stream);
+        assert!(matches!(
+            request.action,
+            ClientAction::GetTurnPreview { .. }
+        ));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::TurnPreview(Some(TurnPreview {
+                lease: run.lease(),
+                stream_id: "stream".into(),
+                revision,
+                phase: TurnPhase::Generating,
+                text: "draft".into(),
+                thinking: String::new(),
+                tools: Vec::new(),
+                usage: TokenUsage::default(),
+                truncated: false,
+                notices: vec![notice.into()],
+            })),
+        );
+    }
+    let request = read(&mut stream);
+    assert_events(&request);
+    reply(
+        &mut stream,
+        &request,
+        ServerResult::Events(vec![
+            node(
+                &run,
+                12,
+                NodePayload::Message(Message::text(Role::Assistant, "final")),
+            ),
+            ended(&run, 13, RunState::Completed),
+        ]),
+    );
+    // The last look after the run ends finds nothing new.
+    let request = read(&mut stream);
+    assert!(matches!(
+        request.action,
+        ClientAction::GetTurnPreview { .. }
+    ));
+    reply(&mut stream, &request, ServerResult::TurnPreview(None));
+}
+
+#[test]
+fn a_provider_notice_is_a_warning_on_stderr_once_in_print_mode_and_a_record_in_json() {
+    const NOTICE: &str = "Quip is using your Codex login through the Codex pipe";
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let server = std::thread::spawn(move || serve_notice(fixture, NOTICE));
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"final\n");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("Warning: {NOTICE}\n")
+    );
+
+    let fixture = Fixture::new();
+    let mut command = fixture.command(true);
+    let server = std::thread::spawn(move || serve_notice(fixture, NOTICE));
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let notices: Vec<_> = records
+        .iter()
+        .filter(|record| record["type"] == "notice")
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["text"], NOTICE);
+    assert_eq!(records.last().unwrap()["type"], "run_end");
+}
+
 #[test]
 fn an_unusable_provider_is_a_typed_error_with_exit_3() {
     const REASON: &str = "provider_unavailable: claude.no_usable_credential. Quip found no \
@@ -1140,6 +1233,7 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                notices: Vec::new(),
             })),
         );
         let request = read(&mut stream);

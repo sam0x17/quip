@@ -9,6 +9,9 @@ pub const PREVIEW_TEXT_BYTES: usize = 16 * 1024;
 pub const PREVIEW_THINKING_BYTES: usize = 16 * 1024;
 pub const PREVIEW_ARGUMENT_BYTES: usize = 2 * 1024;
 pub const MAX_PREVIEW_TOOLS: usize = 8;
+/// The most notices an attempt's preview keeps, and the bytes of each.
+pub const MAX_PREVIEW_NOTICES: usize = 8;
+pub const PREVIEW_NOTICE_BYTES: usize = 8 * 1024;
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Observers receive complete, bounded, ephemeral snapshots. Implementations
@@ -45,6 +48,7 @@ impl Progress {
                     tools: Vec::new(),
                     usage: TokenUsage::default(),
                     truncated: false,
+                    notices: Vec::new(),
                 },
                 published: None,
                 dirty: false,
@@ -70,6 +74,31 @@ impl Progress {
         state.preview.tools.clear();
         state.preview.usage = TokenUsage::default();
         state.preview.truncated = false;
+    }
+
+    /// Adds one-time notices for the user, kept across streams for the
+    /// whole attempt: a notice already there is not added again, and past
+    /// [`MAX_PREVIEW_NOTICES`] the rest are dropped.
+    pub(super) fn notices<'a>(&mut self, notices: impl IntoIterator<Item = &'a str>) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        let mut added = false;
+        for notice in notices {
+            let notice = truncate_notice(notice);
+            let preview = &mut state.preview;
+            if notice.is_empty()
+                || preview.notices.len() >= MAX_PREVIEW_NOTICES
+                || preview.notices.contains(&notice)
+            {
+                continue;
+            }
+            preview.notices.push(notice);
+            added = true;
+        }
+        if added {
+            self.publish(true);
+        }
     }
 
     pub(super) fn phase(&mut self, phase: TurnPhase) {
@@ -136,6 +165,10 @@ impl Progress {
             ModelEvent::Boundary(BlockKind::Thinking) if !preview.thinking.is_empty() => {
                 preview.truncated |=
                     append_tail(&mut preview.thinking, "\n\n", PREVIEW_THINKING_BYTES)
+            }
+            ModelEvent::Notice(notice) => {
+                self.notices([notice.as_str()]);
+                return;
             }
             // Tool fragments carry their own index, and a seal is never shown.
             ModelEvent::Boundary(_) | ModelEvent::Seal(_) => return,
@@ -226,6 +259,15 @@ impl Progress {
             self.state = None;
         }
     }
+}
+
+/// A notice cut to [`PREVIEW_NOTICE_BYTES`] at a character boundary.
+fn truncate_notice(notice: &str) -> String {
+    let mut end = notice.len().min(PREVIEW_NOTICE_BYTES);
+    while !notice.is_char_boundary(end) {
+        end -= 1;
+    }
+    notice[..end].to_owned()
 }
 
 fn append_tail(target: &mut String, text: &str, limit: usize) -> bool {

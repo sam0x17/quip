@@ -482,6 +482,8 @@ pub(crate) struct StepSetup {
     pub(crate) retry: Option<Box<StripRetry>>,
     /// Codex sends no raw events: the degrade path (CP §12.4).
     pub(crate) degraded: bool,
+    /// Report the pipe's queued notices as the stream's first events.
+    pub(crate) notices: bool,
 }
 
 /// One pipe step. Partial output stays readable after a failure; only
@@ -563,7 +565,17 @@ impl CodexPipeStream {
             used,
             retry,
             degraded,
+            notices,
         } = setup;
+        // The pipe's notices go out first, once, as the step's own events.
+        let events = if notices {
+            step.take_notices()
+                .into_iter()
+                .map(|notice| ModelEvent::Notice(notice.to_string()))
+                .collect()
+        } else {
+            VecDeque::new()
+        };
         Self {
             thread_id: thread.thread_id().clone(),
             thread: Some(thread),
@@ -573,7 +585,7 @@ impl CodexPipeStream {
             adapter: Adapter::new(declared),
             mapper,
             limits,
-            events: VecDeque::new(),
+            events,
             queued,
             state: State::Streaming,
             result: None,

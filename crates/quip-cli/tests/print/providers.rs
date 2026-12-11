@@ -983,6 +983,7 @@ fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat(
             layer: "user settings env".into(),
         }],
         endpoint: "llm-gateway.example.com".into(),
+        transport: None,
     });
     let server = std::thread::spawn(move || {
         let mut stream = accept(&fixture.listener);

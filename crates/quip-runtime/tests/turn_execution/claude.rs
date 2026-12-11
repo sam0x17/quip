@@ -166,6 +166,7 @@ async fn claude_models_are_listed_per_chat_and_route_outside_local_admission() {
                 layer: "environment".into(),
             }],
             endpoint: "127.0.0.1".into(),
+            transport: None,
         }]
     );
     let [status, _] = &unconfigured.providers[..] else {

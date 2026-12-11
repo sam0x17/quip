@@ -567,13 +567,15 @@ async fn a_recheck_narrows_the_chats_reason_with_the_login_it_found() {
         claude.guidance,
         "the row and the check give one reason"
     );
+    // A ChatGPT login goes through the Codex pipe (CP §3.1); without its
+    // daemon that route is not configured, which auto hides.
     let codex = provider(&after, ExternalProviderId::Codex);
-    assert_eq!(codex.state, ProviderState::Unavailable, "{codex:?}");
-    assert_eq!(codex.code, "codex.chatgpt");
+    assert_eq!(codex.state, ProviderState::Disabled, "{codex:?}");
+    assert_eq!(codex.code, "codex.pipe_daemon_not_running");
     assert!(
         codex
             .guidance
-            .starts_with("Codex is signed in with ChatGPT."),
+            .starts_with("Codex's app-server daemon isn't running for "),
         "{}",
         codex.guidance
     );

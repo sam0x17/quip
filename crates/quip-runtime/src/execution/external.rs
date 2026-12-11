@@ -22,7 +22,9 @@
 
 pub(crate) mod checks;
 pub(crate) mod codex;
+pub(crate) mod codex_pipe;
 pub(crate) mod codex_report;
+pub(crate) mod notices;
 pub(crate) mod profile;
 pub(crate) mod report;
 
@@ -335,6 +337,7 @@ impl ClaudeResolution {
             guidance: String::new(),
             credentials: Vec::new(),
             endpoint: String::new(),
+            transport: None,
         };
         match &self.state {
             ClaudeState::Disabled { code, text } => {
@@ -435,6 +438,8 @@ pub(crate) struct ExternalProviders {
     logins: Mutex<HashMap<ChatEnvironmentKey, Logins>>,
     /// How many `/login` Rechecks run now.
     checks: Arc<AtomicUsize>,
+    /// The Codex pipe to each `CODEX_HOME`'s daemon (CP).
+    pipes: codex_pipe::Pipes,
 }
 
 /// One chat environment's answers from the explicit login cross-checks.
@@ -475,6 +480,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl ExternalProviders {
+    /// The providers of a daemon whose state is under `state`, where the
+    /// Codex pipe keeps its leases, catalogs and calibration records and
+    /// the one-time notices their shown-state.
+    pub(crate) fn with_state(state: &std::path::Path) -> Self {
+        Self {
+            pipes: codex_pipe::Pipes::new(state, env!("CARGO_PKG_VERSION")),
+            ..Self::default()
+        }
+    }
+
     /// The chat's Claude resolution, from the cache while it is fresh and
     /// was made under the same settings generation. With the provider off
     /// it lists nothing, but still holds the configuration's credentials
@@ -815,6 +830,7 @@ impl ExternalProviders {
             larger_policies: model.larger_policies(ceiling),
             revoked: Cancellation::new(),
             assignment: Box::new(()),
+            notices: Vec::new(),
         }))
     }
 }

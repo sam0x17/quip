@@ -32,6 +32,7 @@ fn status(
         } else {
             String::new()
         },
+        transport: None,
     }
 }
 

@@ -12,6 +12,7 @@ use super::codex_report::{CodexLoginCheck, CodexReport, CodexVerdict};
 use super::report::{ClaudeReport, ClaudeVerdict, LoginCheck};
 use super::{ChatEnvironment, LoginAnswer};
 use crate::settings::ProvidersSettings;
+use quip_external_config::codex::transport::{PipeHint, TransportChoice};
 use quip_external_config::{ProcessSpawner, Spawner};
 use quip_models::wire::anthropic::Reachability;
 use quip_types::{
@@ -287,13 +288,28 @@ pub async fn codex_checks(
     }
     // The cross-check runs first: it can refine the credential verdict.
     let login = report.check_login(spawner);
+    // Then the Codex pipe's connection, which can refine it too.
+    let connected = if report.pipe_in_play() {
+        report.check_pipe(spawner).await
+    } else {
+        None
+    };
     let credential_name = if report.verdict == CodexVerdict::Refused {
         "providers.codex.guard"
     } else {
         "providers.codex.credential"
     };
     let ready = report.verdict == CodexVerdict::Ready;
+    let piped = report.pipe.as_ref().and_then(|pipe| pipe.login.clone());
     match (&report.endpoint, ready) {
+        (_, true) if piped.is_some() => push(
+            credential_name,
+            Level::Ok,
+            format!(
+                "Codex's own login ({}) -> Codex pipe",
+                piped.unwrap_or_default()
+            ),
+        ),
         (Some(endpoint), true) => push(
             credential_name,
             Level::Ok,
@@ -336,6 +352,19 @@ pub async fn codex_checks(
     } else {
         Outcome::Unusable
     };
+    if let Some(Err(text)) = &connected {
+        if ready {
+            outcome = Outcome::Unreachable;
+        }
+        push(
+            "providers.codex.daemon",
+            Level::Failed,
+            format!("Quip couldn't use the Codex daemon: {text}"),
+        );
+    }
+    for (name, level, detail) in pipe_lines(report, mode) {
+        push(name, level, detail);
+    }
     if let Some(probe) = report.probe().await {
         let host = report
             .endpoint
@@ -389,6 +418,115 @@ pub async fn codex_checks(
         push(name, Level::Notice, notice.text.clone());
     }
     (checks, outcome)
+}
+
+/// The Codex pipe's lines (CP §3.2, §9.3, §14): the transport, the daemon's
+/// version and originator once a check connected, the AGENTS.md block and
+/// the `[otel]` table that reach its threads, and leftover threads.
+fn pipe_lines(report: &CodexReport, mode: Mode) -> Vec<(&'static str, Level, String)> {
+    let mut lines = Vec::new();
+    let Some(pipe) = &report.pipe else {
+        return lines;
+    };
+    let in_play = report.pipe_in_play();
+    match pipe.choice {
+        TransportChoice::Pipe { .. } => lines.push((
+            "providers.codex.transport",
+            Level::Ok,
+            "Codex pipe: Quip's prompt and tools, Codex's login and model call".into(),
+        )),
+        TransportChoice::Refine => lines.push((
+            "providers.codex.transport",
+            Level::Notice,
+            "Codex pipe once Quip reads Codex's login through the daemon".into(),
+        )),
+        TransportChoice::Direct if mode == Mode::Check => lines.push((
+            "providers.codex.transport",
+            Level::Ok,
+            "direct to the provider's endpoint".into(),
+        )),
+        TransportChoice::Direct | TransportChoice::Blocked { .. } => {}
+        TransportChoice::Guidance { hint } => {
+            if hint == Some(PipeHint::Available) && mode == Mode::Check {
+                lines.push((
+                    "providers.codex.transport",
+                    Level::Notice,
+                    "the Codex pipe is off ([providers.codex.pipe] enabled = false)".into(),
+                ));
+            }
+        }
+    }
+    if let Some(server) = &pipe.server {
+        let version = server.version.as_deref().unwrap_or("of an unknown version");
+        let (level, detail) = if server.too_old {
+            (
+                Level::Failed,
+                format!(
+                    "Codex {version} is older than {}, the oldest the Codex pipe runs on",
+                    quip_models::wire::codex_pipe::MIN_CODEX_PIPE
+                ),
+            )
+        } else if server.tested {
+            (
+                Level::Ok,
+                format!("Codex {version} answers on the daemon socket"),
+            )
+        } else {
+            (
+                Level::Notice,
+                format!(
+                    "Codex {version} answers on the daemon socket but isn't tested with the \
+                     Codex pipe; it is calibrated once and every request is checked"
+                ),
+            )
+        };
+        lines.push(("providers.codex.daemon", level, detail));
+        match server.originator.as_deref() {
+            Some(originator) if originator.contains("quip") => lines.push((
+                "providers.codex.originator",
+                Level::Notice,
+                format!(
+                    "Quip is the daemon's originator ({originator}): every request the daemon \
+                     sends carries it until the daemon restarts"
+                ),
+            )),
+            Some(originator) if mode == Mode::Check => lines.push((
+                "providers.codex.originator",
+                Level::Ok,
+                format!("the daemon's originator is {originator}"),
+            )),
+            _ => {}
+        }
+    }
+    if in_play {
+        if let Some(agents) = &pipe.agents {
+            lines.push((
+                "providers.codex.agents",
+                Level::Notice,
+                format!(
+                    "{} ({} bytes, sha256 {}) reaches the model on every Codex pipe thread",
+                    agents.path, agents.bytes, agents.digest
+                ),
+            ));
+        }
+        if let Some(layer) = &pipe.otel {
+            lines.push((
+                "providers.codex.otel",
+                Level::Notice,
+                format!("the [otel] table in {layer} observes Codex pipe threads like your own"),
+            ));
+        }
+    }
+    if report.leftovers() {
+        lines.push((
+            "providers.codex.leftovers",
+            Level::Notice,
+            "threads an ended Quip left in the Codex daemon remain; `quip provider doctor codex \
+             --release` releases them"
+                .into(),
+        ));
+    }
+    lines
 }
 
 /// `claude-opus-5-5` for `claude/claude-opus-5-5`, and the slug for a Codex
@@ -517,12 +655,56 @@ impl CodexReport {
                 format!("{}  ({})", endpoint.url, endpoint.source),
             );
         }
+        let pipe = self.pipe.as_ref();
+        let piped = pipe.and_then(|pipe| pipe.kind).is_some();
         if self.verdict == CodexVerdict::Ready {
             let credential = match &self.credential {
+                _ if piped => "Codex's own login  (through the Codex pipe)".into(),
                 Some(source) => format!("Bearer token  ({source})"),
                 None => "none  (requires_openai_auth = false)".into(),
             };
             field(&mut fields, "credential", credential);
+        }
+        if let Some(pipe) = pipe {
+            let transport = match pipe.choice {
+                TransportChoice::Direct => Some("direct"),
+                TransportChoice::Pipe { .. } => Some("Codex pipe"),
+                TransportChoice::Refine => Some("Codex pipe, once it reads Codex's login"),
+                TransportChoice::Blocked { .. } => Some("Codex pipe (unavailable)"),
+                TransportChoice::Guidance {
+                    hint: Some(PipeHint::Available),
+                } => Some("none  (the Codex pipe is off: [providers.codex.pipe] enabled = false)"),
+                TransportChoice::Guidance { hint: None } => None,
+            };
+            if let Some(transport) = transport {
+                field(&mut fields, "transport", transport);
+            }
+            if let Some(daemon) = &pipe.daemon {
+                let version = pipe
+                    .server
+                    .as_ref()
+                    .and_then(|server| server.version.as_deref())
+                    .map_or_else(String::new, |version| format!(", Codex {version}"));
+                field(&mut fields, "daemon", format!("{daemon}{version}"));
+            }
+            if let Some(login) = &pipe.login {
+                field(&mut fields, "login", login);
+            }
+            if self.pipe_in_play() {
+                if let Some(agents) = &pipe.agents {
+                    field(
+                        &mut fields,
+                        "AGENTS.md",
+                        format!(
+                            "{}  ({} bytes, sha256 {})",
+                            agents.path, agents.bytes, agents.digest
+                        ),
+                    );
+                }
+                if let Some(layer) = &pipe.otel {
+                    field(&mut fields, "otel", format!("[otel] in {layer}"));
+                }
+            }
         }
         if !self.headers.is_empty() {
             field(&mut fields, "headers", self.headers.join(", "));
@@ -590,6 +772,9 @@ pub(crate) async fn recheck(
                 ExternalProviderId::Codex => {
                     let mut report =
                         CodexReport::resolve_sharing(env, &cwd, &settings, &spawner, commands);
+                    if let Some(state) = shared.pipes.state() {
+                        report.set_pipe_state(state.to_owned());
+                    }
                     let (checks, _) = codex_checks(&mut report, &spawner, Mode::Check).await;
                     let login = LoginAnswer::Codex(report.login());
                     (report.provenance(), checks, Some(login))

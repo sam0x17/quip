@@ -71,6 +71,19 @@ pub enum ProviderAction {
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
     },
+    /// Report what a provider leaves or changes outside Quip: for Codex,
+    /// the Codex pipe's daemon, originator, AGENTS.md block, [otel] table
+    /// and leftover threads.
+    Doctor {
+        #[arg(value_enum)]
+        provider: ProviderName,
+        /// Resolve as a chat started in this directory would.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Release the threads an ended Quip left in the Codex daemon.
+        #[arg(long)]
+        release: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -110,7 +123,97 @@ pub async fn run(paths: &RuntimePaths, action: ProviderAction) -> Result<()> {
             ..
         } => show_codex(paths, cwd, json),
         ProviderAction::Check { provider, cwd } => check(paths, cwd, provider).await,
+        ProviderAction::Doctor {
+            provider,
+            cwd,
+            release,
+        } => doctor(paths, provider, cwd, release).await,
     }
+}
+
+/// `$QUIP_STATE/codex-pipe`, where the Codex pipe keeps its leases.
+pub fn pipe_state(paths: &RuntimePaths) -> PathBuf {
+    paths.state.join("codex-pipe")
+}
+
+/// `quip provider doctor <name> [--release]`: the provider's doctor lines.
+/// For Codex, `--release` releases the threads an ended Quip left in the
+/// daemon (CP §14.2) and lists what it released; it connects only through
+/// the daemon's socket, and never to anything else.
+async fn doctor(
+    paths: &RuntimePaths,
+    provider: ProviderName,
+    cwd: Option<PathBuf>,
+    release: bool,
+) -> Result<()> {
+    let settings = saved_providers(paths)?;
+    let spawner = spawner();
+    let mut text = String::new();
+    match provider {
+        ProviderName::Claude => {
+            if release {
+                return Err(CliExit::new(
+                    ExitCode::Usage,
+                    "--release applies to the Codex pipe only",
+                )
+                .into());
+            }
+            let mut report = resolve(&settings, cwd)?;
+            let (lines, _) = claude_checks(&mut report, &spawner, Mode::Doctor).await;
+            for line in &lines {
+                text.push_str(&check_line(line));
+            }
+        }
+        ProviderName::Codex => {
+            let mut report = resolve_codex(&settings, cwd, &spawner)?;
+            report.set_pipe_state(pipe_state(paths));
+            let (lines, _) = codex_checks(&mut report, &spawner, Mode::Doctor).await;
+            for line in &lines {
+                if !(release && line.name == "providers.codex.leftovers") {
+                    text.push_str(&check_line(line));
+                }
+            }
+            if release {
+                let line = match report.release().await {
+                    Some(Ok(swept)) => ProviderCheck {
+                        name: "providers.codex.release",
+                        level: if swept.kept == 0 {
+                            Level::Ok
+                        } else {
+                            Level::Notice
+                        },
+                        detail: format!(
+                            "released {} leftover thread(s){}",
+                            swept.released,
+                            if swept.kept == 0 {
+                                String::new()
+                            } else {
+                                format!("; {} kept for the next sweep", swept.kept)
+                            }
+                        ),
+                    },
+                    Some(Err(error)) => ProviderCheck {
+                        name: "providers.codex.release",
+                        level: Level::Failed,
+                        detail: format!("Quip couldn't use the Codex daemon: {error}"),
+                    },
+                    None => ProviderCheck {
+                        name: "providers.codex.release",
+                        level: Level::Notice,
+                        detail: if report.leftovers() {
+                            "leftover threads remain, but the Codex daemon isn't running; they \
+                             go when it runs and Quip connects"
+                                .into()
+                        } else {
+                            "nothing to release: the Codex daemon isn't running".into()
+                        },
+                    },
+                };
+                text.push_str(&check_line(&line));
+            }
+        }
+    }
+    write_text(&text)
 }
 
 /// `[providers]` from the saved settings; the defaults without a settings
@@ -682,6 +785,7 @@ async fn show_session(
             guidance: String::new(),
             credentials: Vec::new(),
             endpoint: String::new(),
+            transport: None,
         });
     let rows: Vec<&ChatModel> = state
         .models
@@ -888,7 +992,14 @@ async fn check(
                 check_claude(&settings, cwd.clone(), named.is_some(), &spawner).await?
             }
             ProviderName::Codex => {
-                check_codex(&settings, cwd.clone(), named.is_some(), &spawner).await?
+                check_codex(
+                    &settings,
+                    cwd.clone(),
+                    named.is_some(),
+                    &spawner,
+                    pipe_state(paths),
+                )
+                .await?
             }
         };
         for line in &result.lines {
@@ -990,6 +1101,7 @@ async fn check_codex(
     cwd: Option<PathBuf>,
     named: bool,
     spawner: &dyn Spawner,
+    pipe_state: PathBuf,
 ) -> Result<Checked> {
     let off = settings.codex.enabled == ProviderEnabled::Off;
     let mut lines = Vec::new();
@@ -1000,6 +1112,7 @@ async fn check_codex(
         }
     }
     let mut report = resolve_codex(settings, cwd, spawner)?;
+    report.set_pipe_state(pipe_state);
     let (more, outcome) = codex_checks(&mut report, spawner, Mode::Check).await;
     lines.extend(more);
     let ready = report.state() == ProviderState::Ready;

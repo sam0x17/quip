@@ -397,6 +397,20 @@ impl CodexConfig {
     }
 
     /// The ids of the merged provider tables.
+    /// Whether the provider `id` is OpenAI's by name, as Codex decides it:
+    /// the built-in `openai`, or a provider table named `OpenAI`. Its catalog
+    /// applies to the models Quip lists.
+    pub fn is_openai_provider(&self, id: &str) -> bool {
+        match builtin(id) {
+            Some(Builtin::OpenAi) => true,
+            Some(_) => false,
+            None => {
+                self.tables.get(id).and_then(|table| table.name.as_deref())
+                    == Some(OPENAI_PROVIDER_NAME)
+            }
+        }
+    }
+
     pub fn provider_ids(&self) -> impl Iterator<Item = &str> {
         self.tables.keys().map(String::as_str)
     }

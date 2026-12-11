@@ -165,6 +165,7 @@ impl EngineRoutes {
             larger_policies: Vec::new(),
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),
+            notices: Vec::new(),
         })
     }
 }

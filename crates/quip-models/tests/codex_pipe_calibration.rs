@@ -11,7 +11,7 @@ mod codex_fake;
 use codex_fake::*;
 use quip_codex_pipe::CodexVersion;
 use quip_models::{
-    ErrorKind, FinishReason, ModelError, RequestMessage,
+    ErrorKind, FinishReason, ModelError, ModelEvent, RequestMessage,
     wire::codex_pipe::{
         CALIBRATION_FAILED, CALIBRATION_UNFINISHED, CalibrationRecord, CalibrationStore,
         CalibrationTarget, CodexBinary, CodexPipe, CodexPipeProvider, PipeNotice, PipeOptions,
@@ -192,6 +192,47 @@ async fn a_version_older_than_the_minimum_is_refused() {
     assert!(error.message.contains("0.175.0"), "{}", error.message);
     assert_eq!(fake.codex_runs(), Vec::<String>::new());
     assert_eq!(fake.record()["threads_started"], 0);
+}
+
+/// A route that asks for them gets the pipe's notices as its stream's first
+/// events, each once, and they no longer wait on the pipe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_reports_the_pipes_notices_once_when_asked() {
+    let mut fake = Fake::start_versioned("text", UNTESTED);
+    let codex = fake.codex(UNTESTED, "text");
+    let pipe = pipe_with_codex(&fake, &codex);
+    let mut settings = fake.settings(PROVIDER);
+    settings.report_notices = true;
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), settings);
+    let notices = |events: &[ModelEvent]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::Notice(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert!(matches!(events.first(), Some(ModelEvent::Notice(_))));
+    assert_eq!(
+        notices(&events),
+        [PipeNotice::UntestedVersion {
+            version: UNTESTED.into()
+        }
+        .to_string()]
+    );
+    assert_eq!(texts(&events), ["Hello", " from Codex."]);
+    assert_eq!(pipe.take_notices(), []);
+    drop(stream);
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (events, _) = drain(&mut stream).await;
+    assert_eq!(notices(&events), Vec::<String>::new());
+    drop(stream);
+    let record = fake.released(2).await;
+    no_violations(&record);
 }
 
 /// Without a `codex` of the daemon's version, an untested version runs on

@@ -120,6 +120,11 @@ fn bounded(preview: &TurnPreview) -> bool {
         && preview.tools.iter().all(|tool| {
             tool.call_id.len() <= 1024 && tool.name.len() <= 256 && tool.arguments.len() <= 2048
         })
+        && preview.notices.len() <= 8
+        && preview
+            .notices
+            .iter()
+            .all(|notice| notice.len() <= 8 * 1024)
 }
 
 #[cfg(test)]
@@ -137,6 +142,7 @@ mod tests {
             tools: vec![],
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
         }
     }
 

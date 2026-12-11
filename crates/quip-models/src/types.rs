@@ -294,6 +294,10 @@ pub enum ModelEvent {
     /// Seals the thinking block that started last. The payload is opaque and
     /// is never shown.
     Seal(Box<ReasoningSeal>),
+    /// A one-time notice for the user from the transport, such as an
+    /// untested Codex version (CP §12.3). Never model output, never sent
+    /// back to the model.
+    Notice(String),
 }
 
 /// Visible partial output cannot be dispatched as executable assistant tools.

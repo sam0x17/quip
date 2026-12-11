@@ -103,6 +103,10 @@ pub struct CodexPipeSettings {
     /// the last answer, and between events (CP §8.2): the direct path's
     /// idle timeout by default.
     pub stream_idle: Duration,
+    /// Whether a step's stream reports the pipe's queued notices as its
+    /// first events ([`crate::ModelEvent::Notice`]), handing each out once;
+    /// off, they wait for [`super::CodexPipe::take_notices`].
+    pub report_notices: bool,
 }
 
 impl CodexPipeSettings {
@@ -131,6 +135,7 @@ impl CodexPipeSettings {
             seals: None,
             session: None,
             stream_idle: IDLE_READ_TIMEOUT,
+            report_notices: false,
         }
     }
 }
@@ -739,6 +744,7 @@ impl CodexPipeProvider {
             used,
             retry: step.retry,
             degraded: step.degraded,
+            notices: self.settings.report_notices,
         })
     }
 }
