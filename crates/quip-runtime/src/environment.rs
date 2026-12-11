@@ -237,6 +237,12 @@ impl EnvironmentStore {
         self.save(current_variables())
     }
 
+    /// This process's environment as [`Self::capture_current`] records it,
+    /// to compare with a snapshot what a capture would save.
+    pub fn current_variables() -> Vec<(OsString, OsString)> {
+        current_variables().collect()
+    }
+
     pub fn save(
         &self,
         variables: impl IntoIterator<Item = (OsString, OsString)>,
@@ -529,8 +535,9 @@ mod tests {
 
     // Started by snapshots_leave_out_fault_plan_variables: creates a
     // persistent and an ephemeral chat request from this process's
-    // environment and writes the QUIP_ names each one captured. Any other
-    // run passes over it.
+    // environment and writes the QUIP_ names each one captured, then those
+    // of the environment a comparison with a snapshot uses. Any other run
+    // passes over it.
     #[test]
     #[ignore = "subprocess helper for snapshots_leave_out_fault_plan_variables"]
     fn capture_helper() {
@@ -562,9 +569,16 @@ mod tests {
             }
             _ => panic!("expected an ephemeral session request"),
         };
+        // What a refresh's dry run and `/env` compare with a snapshot.
+        let compared = EnvironmentStore::current_variables();
         fs::write(
             state.join("captured"),
-            format!("{}\n{}\n", names(persistent), names(ephemeral)),
+            format!(
+                "{}\n{}\n{}\n",
+                names(persistent),
+                names(ephemeral),
+                names(compared)
+            ),
         )
         .unwrap();
     }
@@ -591,7 +605,7 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         let captured = fs::read_to_string(directory.path().join("captured")).unwrap();
         let lines: Vec<_> = captured.lines().collect();
-        assert_eq!(lines.len(), 2, "{captured}");
+        assert_eq!(lines.len(), 3, "{captured}");
         for line in lines {
             let names: Vec<_> = line.split(',').collect();
             assert!(names.contains(&CAPTURE_CONTROL), "{line}");
