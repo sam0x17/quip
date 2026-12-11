@@ -1750,7 +1750,8 @@ of each imported file. Importing the same bytes again returns the first chat
 without rebinding it. Change the file and you get a separate chat. If that
 first chat was deleted, the import returns it still deleted: `quip session
 import` reports `"archived": true`, and `/import` shows the restore command.
-A deleted chat can still be exported.
+A deleted chat can still be exported, and `quip session fork` or `quip session
+clone` copies it into a new chat while it stays deleted.
 
 The checksum detects accidental damage, such as a truncated download or a
 corrupted copy. It is not a signature: anyone who edits a file can recompute
@@ -3360,7 +3361,8 @@ the run epoch advances and started tools with side effects become
 as interrupted, and started agent coordination calls settle from their
 receipts. Unfinished agents and goals are cancelled and journaled. An
 archived chat leaves the picker and `quip session list`, rejects new commands,
-and cannot be attached until it is restored. It also starts no extension
+and cannot be attached until it is restored, though it can be copied into a
+new chat. It also starts no extension
 processes; one that was already open exits after its idle timeout. Restoring
 brings back the chats but not the cancelled work.
 

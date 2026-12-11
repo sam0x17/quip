@@ -277,23 +277,6 @@ fn archived_chats_reject_mutation_and_execution() {
         .unwrap_err(),
         "archived",
     );
-    conflict(
-        try_execute(
-            &mut store,
-            Command::ForkSession {
-                source_session_id: chat.id,
-                expected_revision: deleted.metadata_revision,
-                expected_context_revision: branch.context_revision,
-                target: SessionForkTarget::ActiveLeaf,
-                id: SessionId::new(),
-                branch_id: BranchId::new(),
-                cwd: None,
-                environment: None,
-            },
-        )
-        .unwrap_err(),
-        "archived",
-    );
     // Deletion cancelled the paused run with a fresh epoch, so it cannot resume.
     let cancelled = store.get_run(run.id).unwrap();
     assert!(matches!(
@@ -552,4 +535,54 @@ fn archived_listing_pages_by_most_recent_deletion() {
             .collect::<Vec<_>>(),
         vec![second.id]
     );
+}
+
+/// A deleted chat can be copied, as it can be exported: the copy is a new
+/// chat with the deleted one's history, and the deleted one stays deleted.
+#[test]
+fn a_deleted_chat_can_be_copied_and_stays_deleted() {
+    let mut store = Store::in_memory().unwrap();
+    let chat = create(&mut store, None, "plans");
+    let branch = store.get_branch(chat.active_branch).unwrap();
+    execute(
+        &mut store,
+        Command::AppendNode {
+            session_id: chat.id,
+            branch_id: branch.id,
+            expected_revision: branch.context_revision,
+            id: NodeId::new(),
+            payload: NodePayload::Message(Message::text(Role::User, "keep this")),
+            lease: None,
+            consume_mail: None,
+        },
+    );
+    let deleted = archive(&mut store, &chat);
+    let branch = store.get_branch(chat.active_branch).unwrap();
+    let CommandResult::Session(copy) = execute(
+        &mut store,
+        Command::ForkSession {
+            source_session_id: chat.id,
+            expected_revision: deleted.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            target: SessionForkTarget::ActiveLeaf,
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            cwd: Some("/elsewhere".into()),
+            environment: None,
+        },
+    ) else {
+        panic!("expected the copy");
+    };
+    assert!(!copy.archived);
+    assert_eq!(
+        (copy.name.as_str(), copy.cwd.as_str()),
+        ("plans", "/elsewhere")
+    );
+    let history = store.read_branch(copy.active_branch, None, 10).unwrap();
+    assert!(matches!(
+        &history[..],
+        [node] if node.payload == NodePayload::Message(Message::text(Role::User, "keep this"))
+    ));
+    assert_eq!(store.get_session(chat.id).unwrap(), deleted);
+    assert_eq!(listed(&store), vec![copy.id]);
 }

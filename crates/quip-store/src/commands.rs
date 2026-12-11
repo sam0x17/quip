@@ -405,7 +405,9 @@ fn apply_with_waiting(
             cwd,
             environment,
         } => {
-            let source = writable_session(c, *source_session_id)?;
+            // A deleted chat can be copied, as it can be exported. The copy
+            // is a new chat; the deleted one stays as it is.
+            let source = session(c, *source_session_id)?;
             revision(source.metadata_revision, *expected_revision)?;
             let active = own_branch(c, *source_session_id, source.active_branch)?;
             revision(active.context_revision, *expected_context_revision)?;
