@@ -76,6 +76,9 @@ impl Source for Host {
             draft,
             models: Vec::new(),
             max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
             session: self.session.clone(),
             preferences: self.preferences.clone(),
             overview: Default::default(),
@@ -279,7 +282,10 @@ async fn the_terminal_interface_page_lists_its_rows() {
     // The way back has neither a description nor the change hint.
     choose(&mut app, Setting::INTERFACE.len(), &actions);
     assert!(matches!(modal(&app).mode, Mode::Main));
-    assert_eq!(modal(&app).selected, modal(&app).main_index(MainRow::Interface));
+    assert_eq!(
+        modal(&app).selected,
+        modal(&app).main_index(MainRow::Interface)
+    );
 }
 
 /// The rows show the saved values, Show thinking what the transcript shows,
@@ -722,7 +728,10 @@ async fn the_level_pages_save_a_level_per_model_and_return() {
     // Escape on the first page returns to the main page on its row.
     press(&mut app, KeyCode::Esc, &actions);
     assert!(matches!(modal(&app).mode, Mode::Main));
-    assert_eq!(modal(&app).selected, modal(&app).main_index(MainRow::ModelThinking));
+    assert_eq!(
+        modal(&app).selected,
+        modal(&app).main_index(MainRow::ModelThinking)
+    );
     assert_eq!(
         modal(&app).main_options()[modal(&app).main_index(MainRow::ModelThinking)],
         "Thinking per model: none"
@@ -1245,7 +1254,7 @@ async fn a_draft_save_waits_for_the_writes_not_finished() {
         app.settings.as_mut().unwrap().draft.context.reserve_tokens = Some(4096);
         press(&mut app, KeyCode::Esc, &actions);
         let index = modal(&app).main_index(MainRow::Save);
-    choose(&mut app, index, &actions);
+        choose(&mut app, index, &actions);
         assert!(modal(&app).pending());
         for _ in 0..20 {
             app.poll_settings(&actions);

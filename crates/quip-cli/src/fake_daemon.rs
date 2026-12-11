@@ -77,5 +77,6 @@ pub(crate) fn lifecycle(identity: DaemonIdentity) -> ServerResult {
         admission_open: true,
         operation: None,
         settings: None,
+        goals_paused_at_startup: 0,
     })
 }

@@ -2,7 +2,7 @@ use crate::{
     ExecutionConfig,
     context_page::read_context,
     engine::{
-        EngineControl, EngineController, EnginePlan, EngineRequest, EngineRoutes, ManagedLlamaPlan,
+        EngineControl, EngineController, EnginePlan, EngineRequest, ManagedLlamaPlan,
         PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, omlx::ManagedOmlxPlan,
     },
     environment_purge,

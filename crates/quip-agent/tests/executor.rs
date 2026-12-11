@@ -2189,6 +2189,7 @@ impl InferenceRouter for PolicyRouter {
                 gate: None,
                 reasoning: None,
                 context_tokens: None,
+                context_limit: None,
                 model: None,
                 policy: Some(self.policy),
                 larger_policies: self.larger.clone(),

@@ -1878,6 +1878,7 @@ mod tests {
                 admission_open: true,
                 operation: None,
                 settings,
+                goals_paused_at_startup: 0,
             }
         };
         let daemon = running(&identity, None);
@@ -2088,6 +2089,7 @@ mod tests {
         };
         let mut report = Report {
             version: "test",
+            commit: "unknown",
             os: "linux",
             architecture: "x86_64",
             checks: Vec::new(),

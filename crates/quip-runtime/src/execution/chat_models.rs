@@ -525,11 +525,10 @@ impl DaemonDisplay {
                 default_level(model, &thinking, self.backend_thinking)
             });
         // A managed engine's profile follows its current generation.
-        let profile = self
-            .next_turn
-            .routes
-            .as_ref()
-            .map_or_else(|| self.profile.clone(), |routes| routes.capacity().display.clone());
+        let profile = self.next_turn.routes.as_ref().map_or_else(
+            || self.profile.clone(),
+            |routes| routes.capacity().display.clone(),
+        );
         DisplayProfile {
             thinking: level.map_or("off", ReasoningLevel::as_str).into(),
             automatic_compaction: policy.automatic(),
@@ -924,10 +923,10 @@ impl ChatInference {
             reason: context.reason.to_string(),
         });
         // A managed engine's models carry its current generation's limits.
-        let local_models = self
-            .managed
-            .as_ref()
-            .map_or_else(|| self.models.clone(), |routes| routes.capacity().models.clone());
+        let local_models = self.managed.as_ref().map_or_else(
+            || self.models.clone(),
+            |routes| routes.capacity().models.clone(),
+        );
         let mut models: Vec<ChatModel> = local_models
             .iter()
             .filter(|model| {
@@ -2509,11 +2508,12 @@ mod tests {
         /// The ceiling and limit a route for `session` carries, or `None`
         /// while no generation runs.
         async fn routed(chats: &ChatInference, session: SessionId) -> Option<(u64, u64)> {
-            chats
-                .route(session, None, false)
-                .await
-                .unwrap()
-                .map(|route| (route.context_tokens.unwrap(), route.context_limit.unwrap()))
+            match chats.route(session, None, false).await.unwrap() {
+                Routing::Ready(route) => {
+                    Some((route.context_tokens.unwrap(), route.context_limit.unwrap()))
+                }
+                Routing::Blocked(_) => None,
+            }
         }
 
         #[tokio::test]
@@ -2539,10 +2539,12 @@ mod tests {
                 journal: journal.clone(),
                 models: config.chat_models.clone(),
                 default_reasoning: config.request_options.reasoning,
-                context: ContextChoices::new(&config, &NativeTools::new(), ""),
+                thinking: Arc::default(),
+                context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
                 provider: config.provider.clone(),
                 admission: Arc::new(Semaphore::new(1)),
                 managed: Some(routes.clone()),
+                external: None,
             };
 
             // A measurement at the model's limit launches first. One chat

@@ -339,6 +339,8 @@ impl ApiError {
             // The code is provider text too: a gateway can put anything in
             // `error.code`.
             provider_code: self.code().and_then(|code| provider_code(&scrub(code))),
+            // Only a local engine's memory guard sends those numbers.
+            memory: None,
         }
     }
 }

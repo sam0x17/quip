@@ -759,7 +759,7 @@ impl Modal {
                     .filter(|detail| !detail.is_empty())
                     .or_else(|| run.map(|run| capitalized(phase_label(run.phase))))
                     .unwrap_or_else(|| "Starting the probe".into());
-                rows.push(progress_row(spinner, safe_text(&detail)));
+                rows.push(progress_row(spinner, "accent", safe_text(&detail)));
                 if let Some(run) = run {
                     let mut line = Vec::new();
                     if let Some(progress) = progress.filter(|progress| progress.steps > 0) {

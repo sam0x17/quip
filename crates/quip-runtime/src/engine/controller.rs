@@ -813,6 +813,15 @@ fn busy(gpu_wait: Option<&str>) -> String {
 
 #[cfg(test)]
 impl EngineRoutes {
+    /// Routes to an engine that has no generation, as after `quip engine
+    /// stop`, with the capacity `config` resolves.
+    pub(crate) fn unpublished(config: &ExecutionConfig) -> Self {
+        Self::new(
+            Arc::new(GenerationCapacity::new(config)),
+            Arc::new(HealthMonitor::in_memory()),
+        )
+    }
+
     /// Routes to an engine launched with `capacity`, as after daemon startup.
     pub(crate) fn launched(inference: ManagedInference, capacity: Arc<GenerationCapacity>) -> Self {
         let routes = Self::new(capacity.clone(), Arc::new(HealthMonitor::in_memory()));
@@ -1102,7 +1111,7 @@ mod tests {
                     .unwrap();
                 [first, second]
                     .iter()
-                    .map(|route| route.provider.profile().model.clone())
+                    .map(|route| route.provider.model().to_owned())
                     .collect()
             }
         }

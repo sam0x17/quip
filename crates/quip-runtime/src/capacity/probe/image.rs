@@ -37,6 +37,11 @@ impl ProbeImage {
             ImageTokenProfile::Qwen4LlamaCpp => 46 * 32,
             // The model processor's 16,777,216-pixel limit.
             ImageTokenProfile::Qwen4Conservative => 4_096,
+            // A probe measures only a managed engine; an external model's
+            // profile gets the edge its provider fits an image to.
+            ImageTokenProfile::AnthropicHighRes => 2_576,
+            ImageTokenProfile::AnthropicStandard => 1_568,
+            ImageTokenProfile::OpenAiResponses => 2_048,
         };
         let dimensions = ImageDimensions {
             width: side,

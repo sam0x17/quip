@@ -295,6 +295,8 @@ impl From<ModelError> for OracleError {
             ErrorKind::ContextOverflow => "a context overflow",
             ErrorKind::InvalidRequest => "an invalid request",
             ErrorKind::Authentication => "an authentication failure",
+            ErrorKind::QuotaExhausted => "an exhausted quota",
+            ErrorKind::Refused => "a refusal",
             ErrorKind::RateLimited => "rate limiting",
             ErrorKind::Truncated => "a truncated response",
             ErrorKind::Protocol => "a protocol error",

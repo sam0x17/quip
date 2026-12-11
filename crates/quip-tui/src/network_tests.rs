@@ -4701,6 +4701,7 @@ async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
                     admission_open: true,
                     operation: None,
                     settings: None,
+                    goals_paused_at_startup: 0,
                 })),
                 Ok(capacity_status(Some(CapacityPhase::Applied))),
                 Err(ProtocolError {
@@ -4815,6 +4816,7 @@ async fn background_capacity_reads_are_throttled_and_repeated_on_a_new_connectio
                 admission_open: true,
                 operation: None,
                 settings: None,
+                goals_paused_at_startup: 0,
             }))
         };
         let busy = || {

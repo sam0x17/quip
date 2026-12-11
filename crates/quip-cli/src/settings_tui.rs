@@ -236,17 +236,27 @@ fn overview(settings: &Settings) -> Overview {
                 mode: BackendMode::ManagedOmlx,
                 model: Some(managed.model.clone()),
                 endpoint: None,
-                context_tokens: profile.map(|profile| u64::from(profile.context_tokens)),
+                // A context pin, or the model's limit, which a launch lowers
+                // to the generation's ceiling.
+                context_tokens: managed
+                    .context_tokens
+                    .or(profile.map(|profile| profile.context_tokens))
+                    .map(u64::from),
                 output_tokens: profile.map(|profile| u64::from(profile.max_output_tokens)),
             }
         }
-        ExecutionSettings::ManagedLlamaCpp(managed) => Backend {
-            mode: BackendMode::ManagedLlamaCpp,
-            model: Some(managed.model.clone()),
-            endpoint: None,
-            context_tokens: Some(u64::from(managed.context_tokens)),
-            output_tokens: Some(u64::from(managed.output_tokens)),
-        },
+        ExecutionSettings::ManagedLlamaCpp(managed) => {
+            // The pin, or the shipped default an automatic context uses
+            // until a capacity measurement applies.
+            let context = managed.configured_context_tokens();
+            Backend {
+                mode: BackendMode::ManagedLlamaCpp,
+                model: Some(managed.model.clone()),
+                endpoint: None,
+                context_tokens: Some(u64::from(context)),
+                output_tokens: Some(u64::from(managed.output_tokens_for(context))),
+            }
+        }
     };
     Overview {
         backend,
