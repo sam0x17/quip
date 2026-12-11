@@ -227,6 +227,20 @@ fn record(path: &[String], changes: &mut Vec<SettingsChange>) {
     });
 }
 
+/// Whether two dotted keys name the same setting, however each quotes its
+/// keys, such as `thinking.models."qwen4"` and `thinking.models.qwen4`. A
+/// key that does not parse names none.
+pub fn same_path(first: &str, second: &str) -> bool {
+    let keys = |path: &str| {
+        toml_edit::Key::parse(path).ok().map(|keys| {
+            keys.iter()
+                .map(|key| key.get().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    keys(first).is_some_and(|first| Some(first) == keys(second))
+}
+
 /// A dotted key, quoting each key that is not bare.
 pub fn render(path: &[String]) -> String {
     path.iter()
@@ -377,6 +391,21 @@ fn saved_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_names_one_setting_however_it_quotes_its_keys() {
+        assert!(same_path(
+            "thinking.models.\"qwen4\"",
+            "thinking.models.qwen4"
+        ));
+        assert!(same_path(
+            "thinking.models.\"qwen3.5\"",
+            &render(&["thinking".into(), "models".into(), "qwen3.5".into()])
+        ));
+        assert!(!same_path("thinking.models.qwen4", "thinking.models"));
+        assert!(!same_path("ui.tui_mode", "ui.tui_mode."));
+        assert!(!same_path("ui.", "ui."));
+    }
 
     fn paths(changes: &[SettingsChange]) -> Vec<(&str, ApplyClass)> {
         changes
