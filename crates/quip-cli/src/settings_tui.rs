@@ -11,8 +11,8 @@ use quip_runtime::{
 };
 use quip_tui::settings::{
     Applied, Backend, BackendMode, Configured, Draft, ManagedOmlxDraft, ModelSummary, Overview,
-    PreferenceFuture, Preferences, ProfileFuture, SaveControl, SaveFuture, Session, Snapshot,
-    Source,
+    PreferenceFuture, PreferenceRefusal, Preferences, ProfileFuture, ReplaceFuture, SaveControl,
+    SaveFuture, Session, Snapshot, Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, McpTransport, ServerResult};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
@@ -38,29 +38,29 @@ impl Source for SettingsSource {
         path: &str,
         value: Option<&str>,
     ) -> PreferenceFuture {
-        let config = paths.config.clone();
-        let path = path.to_owned();
-        let value = value.map(str::to_owned);
-        let (finished, next) = tokio::sync::oneshot::channel::<()>();
-        let previous = PREFERENCE_QUEUE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(next);
+        let write = queue_preference(paths, path, Expect::Any, value);
+        Box::pin(async move { write.await.map(|_| ()) })
+    }
+
+    fn replace_preference(
+        &self,
+        paths: &RuntimePaths,
+        path: &str,
+        expected: Option<&str>,
+        value: Option<&str>,
+    ) -> ReplaceFuture {
+        let write = queue_preference(
+            paths,
+            path,
+            Expect::Holds(expected.map(str::to_owned)),
+            value,
+        );
         Box::pin(async move {
-            if let Some(previous) = previous {
-                // Only the sender's drop matters, never a value.
-                let _ = previous.await;
+            match write.await {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(PreferenceRefusal::Changed),
+                Err(error) => Err(PreferenceRefusal::Failed(error)),
             }
-            tokio::task::spawn_blocking(move || {
-                // Dropped when this write ends, which lets the next one run.
-                let _finished = finished;
-                let store = SettingsStore::open(&config)?;
-                write_preference(&store, &path, value.as_deref(), || {})
-            })
-            .await
-            .map_err(|error| format!("the settings write stopped: {error}"))?
-            .map(|_| ())
-            .map_err(|error| error.to_string())
         })
     }
 
@@ -226,26 +226,78 @@ fn overview(settings: &Settings) -> Overview {
     }
 }
 
+/// What a preference write requires of the saved setting before it writes.
+enum Expect {
+    /// Writes over whatever is saved, as Ctrl+S in `/thinking` does.
+    Any,
+    /// Writes only while the setting holds this value (`None`: absent or
+    /// at its default), as `/pi-settings` saves over the value it showed.
+    Holds(Option<String>),
+}
+
+/// Queues one preference write behind the writes made before it, as Pi's
+/// `enqueueWrite` chains its settings writes. `Ok(None)` means the setting
+/// no longer held the expected value, and nothing was written.
+fn queue_preference(
+    paths: &RuntimePaths,
+    path: &str,
+    expect: Expect,
+    value: Option<&str>,
+) -> impl std::future::Future<Output = Result<Option<SettingsSnapshot>, String>> + Send + 'static {
+    let config = paths.config.clone();
+    let path = path.to_owned();
+    let value = value.map(str::to_owned);
+    let (finished, next) = tokio::sync::oneshot::channel::<()>();
+    let previous = PREFERENCE_QUEUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(next);
+    async move {
+        if let Some(previous) = previous {
+            // Only the sender's drop matters, never a value.
+            let _ = previous.await;
+        }
+        tokio::task::spawn_blocking(move || {
+            // Dropped when this write ends, which lets the next one run.
+            let _finished = finished;
+            let store = SettingsStore::open(&config)?;
+            write_preference(&store, &path, &expect, value.as_deref(), || {})
+        })
+        .await
+        .map_err(|error| format!("the settings write stopped: {error}"))?
+        .map_err(|error| error.to_string())
+    }
+}
+
 /// Writes one leaf on the newest saved revision with
 /// [`SettingsStore::set`], which keeps the file's comments. When another
 /// writer saves between the read and the write, the store refuses the stale
 /// revision, and the write reads again, up to [`PREFERENCE_RETRIES`] times.
+/// With [`Expect::Holds`], each read first checks that the setting still
+/// holds the expected value, and returns `Ok(None)` without writing when it
+/// does not: another writer changed that setting, not just another one.
 /// Without a file it refuses and creates none: only an explicit save from
 /// `/settings` or the settings commands creates the file. `interleave` runs
 /// between each read and its write, for tests.
 fn write_preference(
     store: &SettingsStore,
     path: &str,
+    expect: &Expect,
     value: Option<&str>,
     mut interleave: impl FnMut(),
-) -> Result<SettingsSnapshot, SettingsError> {
+) -> Result<Option<SettingsSnapshot>, SettingsError> {
     let mut retries = 0;
     loop {
         let current = store.load()?;
+        if let Expect::Holds(expected) = expect
+            && !current.holds(path, expected.as_deref())?
+        {
+            return Ok(None);
+        }
         interleave();
         match store.set(&current.stamp, path, value) {
             Err(SettingsError::Conflict) if retries < PREFERENCE_RETRIES => retries += 1,
-            result => return result,
+            result => return result.map(Some),
         }
     }
 }
@@ -873,9 +925,11 @@ mod tests {
         let saved = write_preference(
             &store,
             "thinking.default",
+            &Expect::Any,
             Some("high"),
             save_elsewhere(&other, 3),
         )
+        .unwrap()
         .unwrap();
         assert_eq!(saved.settings.thinking.default, Some(PiThinkingLevel::High));
         assert_eq!(saved.settings.system_prompt, "other writer 3");
@@ -885,6 +939,7 @@ mod tests {
         let error = write_preference(
             &store,
             "thinking.default",
+            &Expect::Any,
             Some("low"),
             save_elsewhere(&other, 8),
         )
@@ -893,6 +948,105 @@ mod tests {
         let current = store.load().unwrap().settings;
         assert_eq!(current.thinking.default, Some(PiThinkingLevel::High));
         assert_eq!(current.system_prompt, "other writer 4");
+    }
+
+    /// `/pi-settings` saves over the value it showed: a change made
+    /// elsewhere to the same key is kept and refused, while a change to
+    /// another key is kept beside the write.
+    #[tokio::test]
+    async fn a_replacing_write_saves_only_over_the_value_it_expects() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource
+                .replace_preference(&paths, "ui.editor_padding_x", Some("0"), Some("1"))
+                .await,
+            Err(PreferenceRefusal::Failed(
+                SettingsError::Missing.to_string()
+            ))
+        );
+        assert!(!root.path().join("config").exists());
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        store.update_document(&initial.stamp, &annotated).unwrap();
+
+        // A default holds as the value or as an absent key.
+        SettingsSource
+            .replace_preference(&paths, "ui.editor_padding_x", Some("0"), Some("2"))
+            .await
+            .unwrap();
+        SettingsSource
+            .replace_preference(&paths, "thinking.models.\"qwen3.5\"", None, Some("low"))
+            .await
+            .unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.settings.ui.editor_padding_x, 2);
+        assert_eq!(saved.settings.thinking.models["qwen3.5"], "low");
+        assert!(saved.toml.starts_with("# Keep this note\n"));
+
+        // Another client saves the same key: the write is refused and the
+        // other client's value stays.
+        store
+            .set(&saved.stamp, "ui.editor_padding_x", Some("3"))
+            .unwrap();
+        let before = store.load().unwrap();
+        assert_eq!(
+            SettingsSource
+                .replace_preference(&paths, "ui.editor_padding_x", Some("2"), Some("1"))
+                .await,
+            Err(PreferenceRefusal::Changed)
+        );
+        assert_eq!(store.load().unwrap().stamp, before.stamp);
+
+        // A change to another key does not stop the write.
+        store
+            .set(&before.stamp, "ui.tree_filter_mode", Some("all"))
+            .unwrap();
+        SettingsSource
+            .replace_preference(&paths, "thinking.models.\"qwen3.5\"", Some("low"), None)
+            .await
+            .unwrap();
+        let cleared = store.load().unwrap();
+        assert!(cleared.settings.thinking.models.is_empty());
+        assert!(!cleared.toml.contains("[thinking"), "{}", cleared.toml);
+        assert_eq!(
+            cleared.settings.ui.tree_filter_mode,
+            quip_types::TreeFilterMode::All
+        );
+        assert_eq!(cleared.settings.ui.editor_padding_x, 3);
+    }
+
+    /// The check and the write read the same revision: a save of the key
+    /// between them makes the write read again and find the change.
+    #[test]
+    fn a_replacing_write_checks_the_value_again_after_a_newer_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let other = store.clone();
+        let mut saved = false;
+        let result = write_preference(
+            &store,
+            "ui.double_escape_action",
+            &Expect::Holds(Some("tree".into())),
+            Some("fork"),
+            || {
+                if !std::mem::replace(&mut saved, true) {
+                    let current = other.load().unwrap();
+                    other
+                        .set(&current.stamp, "ui.double_escape_action", Some("none"))
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(
+            store.load().unwrap().settings.ui.double_escape_action,
+            quip_types::DoubleEscapeAction::None
+        );
     }
 
     #[tokio::test]

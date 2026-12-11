@@ -72,6 +72,26 @@ pub trait Source: Send + Sync {
         Box::pin(async { Err("this client cannot save settings".into()) })
     }
 
+    /// Saves one setting as [`Source::set_preference`] does, in the same
+    /// order, but only while the saved setting still holds `expected`, the
+    /// value this client last read or saved there: `None` for an absent key,
+    /// and a key at its default holds `None` too. A setting changed
+    /// elsewhere since is left alone and refused with
+    /// [`PreferenceRefusal::Changed`]; a change to another setting is kept.
+    fn replace_preference(
+        &self,
+        _paths: &RuntimePaths,
+        _path: &str,
+        _expected: Option<&str>,
+        _value: Option<&str>,
+    ) -> ReplaceFuture {
+        Box::pin(async {
+            Err(PreferenceRefusal::Failed(
+                "this client cannot save settings".into(),
+            ))
+        })
+    }
+
     /// The running daemon's display profile, with the context policy a
     /// turn starting now would use, which `/settings` shows beside its
     /// draft. `None` when no daemon answers in time.
@@ -86,6 +106,19 @@ pub type ProfileFuture = Pin<Box<dyn Future<Output = Option<DisplayProfile>> + S
 /// The outcome of [`Source::set_preference`]: `Err` holds the reason, for
 /// a status line.
 pub type PreferenceFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+/// The outcome of [`Source::replace_preference`].
+pub type ReplaceFuture = Pin<Box<dyn Future<Output = Result<(), PreferenceRefusal>> + Send>>;
+
+/// Why [`Source::replace_preference`] saved nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreferenceRefusal {
+    /// The setting no longer holds the expected value: another client or an
+    /// edit of the file changed it.
+    Changed,
+    /// The write failed, with the reason for a status line.
+    Failed(String),
+}
 
 pub struct Snapshot {
     pub draft: Draft,
