@@ -58,7 +58,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("agents.permissions", ApplyClass::Immediate),
     // A project-trust read takes it from the file each time.
     ("default_project_trust", ApplyClass::Immediate),
-    // Read before each model request and tool dispatch.
+    // Read before each model request, also one that waited for an
+    // inference slot, and before each tool dispatch.
     ("security", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so

@@ -760,6 +760,13 @@ impl Executor {
                 drop(permit);
                 continue;
             }
+            // A `[security]` change made while the request waited reaches it
+            // too: the loop top reconciles the system section first, and the
+            // request then queues again.
+            if self.current_security() != security {
+                drop(permit);
+                continue;
+            }
             if let Some(gate) = gate {
                 let dispatch = tokio::select! {
                     biased;
