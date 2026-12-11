@@ -11,18 +11,24 @@
 //! while the chat runs a turn, so an ephemeral chat's are sent on the
 //! worker's own connection, which waits as long as a side connection would.
 //!
-//! The newest read replaces an older one, and a reload replaces both an
-//! older reload and a read, since it brings the inventory too. A read that
-//! starts during a reload still runs: it asked later, so its inventory is at
-//! least as new.
+//! The newest read replaces an older one, and the newest reload an older
+//! reload. A reload leaves a read in flight running, since the reload may
+//! fail and bring no inventory: inventories are numbered in the order they
+//! were asked for, and one older than an inventory already delivered is
+//! dropped. A read that a successful reload overtakes therefore never
+//! replaces the reload's inventory, while one whose reload failed still
+//! arrives.
 use super::*;
-use tokio::task::JoinSet;
+use std::sync::Arc;
+use tokio::{sync::Mutex, task::JoinSet};
 
 /// The daemon bounds skill discovery by its limits, and a read may first wait
 /// for one of the daemon's four resource workers.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Why a reload failed when the daemon took longer than [`REPLY_TIMEOUT`].
 pub(crate) const RELOAD_TIMED_OUT: &str = "the daemon did not answer within 30 seconds";
+/// Why a read failed when the daemon took longer than [`REPLY_TIMEOUT`].
+const READ_TIMED_OUT: &str = "the daemon did not send the chat's resources in time";
 
 fn failed(diagnostic: String) -> ResourceInventory {
     ResourceInventory {
@@ -36,6 +42,7 @@ pub(super) struct Reads {
     reads: JoinSet<()>,
     /// The newest reload on a connection of its own.
     reloads: JoinSet<()>,
+    order: Order,
     timeout: Duration,
 }
 
@@ -44,6 +51,7 @@ impl Default for Reads {
         Self {
             reads: JoinSet::new(),
             reloads: JoinSet::new(),
+            order: Order::default(),
             timeout: REPLY_TIMEOUT,
         }
     }
@@ -54,6 +62,68 @@ impl Reads {
     /// A shorter wait for tests; requests started earlier keep their own.
     pub(super) fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
+    }
+}
+
+/// Numbers reads and reloads in the order they were asked for.
+#[derive(Default)]
+struct Order {
+    /// The number the last read or reload took.
+    last: u64,
+    /// The number of the newest inventory delivered.
+    delivered: Arc<Mutex<u64>>,
+}
+
+impl Order {
+    fn next(&mut self) -> Delivery {
+        self.last += 1;
+        Delivery {
+            number: self.last,
+            delivered: Arc::clone(&self.delivered),
+        }
+    }
+}
+
+/// Sends one read's or reload's answer in order.
+struct Delivery {
+    number: u64,
+    delivered: Arc<Mutex<u64>>,
+}
+
+impl Delivery {
+    /// Sends a read's inventory, unless a newer one arrived first.
+    async fn inventory(
+        self,
+        updates: &mpsc::Sender<Update>,
+        session_id: SessionId,
+        inventory: ResourceInventory,
+    ) {
+        let mut delivered = self.delivered.lock().await;
+        if *delivered < self.number {
+            *delivered = self.number;
+            let _ = updates
+                .send(Update::Resources {
+                    session_id,
+                    inventory,
+                })
+                .await;
+        }
+    }
+
+    /// Sends a reload's answer, which the terminal always waits for. A
+    /// reload that succeeded brings an inventory newer than that of every
+    /// read asked for before it.
+    async fn reload(
+        self,
+        updates: &mpsc::Sender<Update>,
+        session_id: SessionId,
+        result: Result<ResourceReload, String>,
+    ) {
+        let mut delivered = self.delivered.lock().await;
+        if result.is_ok() {
+            *delivered = (*delivered).max(self.number);
+        }
+        let _ = updates.send(Update::Reloaded { session_id, result }).await;
     }
 }
 
@@ -73,9 +143,10 @@ impl Worker {
         let Some(private) = self.resource_target(session_id) else {
             return;
         };
-        let timeout = self.resources.timeout;
         self.resources.reads.abort_all();
         while self.resources.reads.try_join_next().is_some() {}
+        let timeout = self.resources.timeout;
+        let delivery = self.resources.order.next();
         let action = ClientAction::GetSessionResources { session_id };
         if private {
             let inventory = match self.ask_within(action, timeout).await {
@@ -83,39 +154,25 @@ impl Worker {
                 Ok(_) => failed("unexpected resource inventory response".into()),
                 Err(error) => failed(error.to_string()),
             };
-            self.emit(Update::Resources {
-                session_id,
-                inventory,
-            })
-            .await;
+            delivery
+                .inventory(&self.updates, session_id, inventory)
+                .await;
             return;
         }
         let paths = self.paths.clone();
         let updates = self.updates.clone();
         self.resources.reads.spawn(async move {
-            let inventory = match side_request(&paths, action, timeout).await {
-                Ok(ServerResult::SessionResources(inventory)) => inventory,
-                Ok(_) => failed("unexpected resource inventory response".into()),
-                Err(Failure::TimedOut) => {
-                    failed("the daemon did not send the chat's resources in time".into())
-                }
-                Err(Failure::Said(message)) => failed(message),
-            };
-            let _ = updates
-                .send(Update::Resources {
-                    session_id,
-                    inventory,
-                })
-                .await;
+            let inventory = inventory(side_request(&paths, action, timeout).await);
+            delivery.inventory(&updates, session_id, inventory).await;
         });
     }
 
     /// `/reload` for the attached chat: restarts its extensions, as before,
-    /// and asks the daemon to reload its resources, replacing any read or
-    /// reload still in flight. The answer arrives as [`Update::Reloaded`],
-    /// also when the chat is no longer attached, so the terminal never waits
-    /// for one that was not sent. An ephemeral chat's reload is answered
-    /// before this returns.
+    /// and asks the daemon to reload its resources, replacing any reload
+    /// still in flight. The answer arrives as [`Update::Reloaded`], also
+    /// when the chat is no longer attached, so the terminal never waits for
+    /// one that was not sent. An ephemeral chat's reload is answered before
+    /// this returns.
     pub(super) async fn reload_resources(&mut self, session_id: SessionId) {
         let Some(private) = self.resource_target(session_id) else {
             self.emit(Update::Reloaded {
@@ -125,42 +182,49 @@ impl Worker {
             .await;
             return;
         };
-        let timeout = self.resources.timeout;
-        for tasks in [&mut self.resources.reads, &mut self.resources.reloads] {
-            tasks.abort_all();
-            while tasks.try_join_next().is_some() {}
-        }
+        self.resources.reloads.abort_all();
+        while self.resources.reloads.try_join_next().is_some() {}
         self.list_extension_commands(session_id, true);
+        let timeout = self.resources.timeout;
+        let delivery = self.resources.order.next();
         let action = ClientAction::ReloadSessionResources { session_id };
         if private {
             let result = match self.ask_within(action, timeout).await {
-                Ok(result) => reloaded(result),
+                Ok(ServerResult::ResourcesReloaded(reload)) => Ok(*reload),
+                Ok(_) => Err("unexpected resource reload response".into()),
                 Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
                 Err(TuiError::Message(message)) if message == TIMED_OUT => {
                     Err(RELOAD_TIMED_OUT.into())
                 }
                 Err(error) => Err(error.to_string()),
             };
-            self.emit(Update::Reloaded { session_id, result }).await;
+            delivery.reload(&self.updates, session_id, result).await;
             return;
         }
         let paths = self.paths.clone();
         let updates = self.updates.clone();
         self.resources.reloads.spawn(async move {
-            let result = match side_request(&paths, action, timeout).await {
-                Ok(result) => reloaded(result),
-                Err(Failure::TimedOut) => Err(RELOAD_TIMED_OUT.into()),
-                Err(Failure::Said(message)) => Err(message),
-            };
-            let _ = updates.send(Update::Reloaded { session_id, result }).await;
+            let result = reloaded(side_request(&paths, action, timeout).await);
+            delivery.reload(&updates, session_id, result).await;
         });
     }
 }
 
-fn reloaded(result: ServerResult) -> Result<ResourceReload, String> {
+fn inventory(result: Result<ServerResult, Failure>) -> ResourceInventory {
     match result {
-        ServerResult::ResourcesReloaded(reload) => Ok(*reload),
-        _ => Err("unexpected resource reload response".into()),
+        Ok(ServerResult::SessionResources(inventory)) => inventory,
+        Ok(_) => failed("unexpected resource inventory response".into()),
+        Err(Failure::TimedOut) => failed(READ_TIMED_OUT.into()),
+        Err(Failure::Said(message)) => failed(message),
+    }
+}
+
+fn reloaded(result: Result<ServerResult, Failure>) -> Result<ResourceReload, String> {
+    match result {
+        Ok(ServerResult::ResourcesReloaded(reload)) => Ok(*reload),
+        Ok(_) => Err("unexpected resource reload response".into()),
+        Err(Failure::TimedOut) => Err(RELOAD_TIMED_OUT.into()),
+        Err(Failure::Said(message)) => Err(message),
     }
 }
 

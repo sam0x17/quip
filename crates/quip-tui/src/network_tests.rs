@@ -1596,13 +1596,51 @@ fn serve_resources(
     inventory: &ResourceInventory,
     delay: Duration,
 ) -> (tokio::task::JoinHandle<()>, Seen) {
+    serve_answers(
+        listener,
+        session,
+        inventory,
+        Answers {
+            ephemeral,
+            read_delay: delay,
+            reload_delay: delay,
+            ..Answers::default()
+        },
+    )
+}
+
+/// How [`serve_answers`] answers.
+#[derive(Clone, Default)]
+struct Answers {
+    ephemeral: bool,
+    /// Whether a connection other than the first may bind the chat, as the
+    /// daemon lets one while an ephemeral chat runs a turn.
+    bind_any: bool,
+    bind_delay: Duration,
+    read_delay: Duration,
+    reload_delay: Duration,
+    /// The daemon's refusal of a reload, if it refuses.
+    reload_refusal: Option<ProtocolError>,
+}
+
+fn serve_answers(
+    listener: UnixListener,
+    session: &Session,
+    inventory: &ResourceInventory,
+    answers: Answers,
+) -> (tokio::task::JoinHandle<()>, Seen) {
     let (seen, requests) = mpsc::unbounded_channel();
     let (session, inventory) = (session.clone(), inventory.clone());
     let id = session.id;
     let server = tokio::spawn(async move {
         for connection in 0usize..16 {
             let (socket, _) = listener.accept().await.unwrap();
-            let (session, inventory, seen) = (session.clone(), inventory.clone(), seen.clone());
+            let (session, inventory, seen, answers) = (
+                session.clone(),
+                inventory.clone(),
+                seen.clone(),
+                answers.clone(),
+            );
             tokio::spawn(async move {
                 let mut stream = BufReader::new(socket);
                 loop {
@@ -1614,11 +1652,12 @@ fn serve_resources(
                     let _ = seen.send((connection, request.action.clone()));
                     let result = match &request.action {
                         ClientAction::BindSession { session_id }
-                            if *session_id == id && connection == 0 =>
+                            if *session_id == id && (connection == 0 || answers.bind_any) =>
                         {
+                            tokio::time::sleep(answers.bind_delay).await;
                             Ok(ServerResult::BoundSession {
                                 session: session.clone(),
-                                ephemeral,
+                                ephemeral: answers.ephemeral,
                             })
                         }
                         ClientAction::BindSession { session_id } => Err(ProtocolError {
@@ -1627,17 +1666,22 @@ fn serve_resources(
                         }),
                         ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
                         ClientAction::GetSessionResources { session_id } if *session_id == id => {
-                            tokio::time::sleep(delay).await;
+                            tokio::time::sleep(answers.read_delay).await;
                             Ok(ServerResult::SessionResources(inventory.clone()))
                         }
                         ClientAction::ReloadSessionResources { session_id }
                             if *session_id == id =>
                         {
-                            tokio::time::sleep(delay).await;
-                            Ok(ServerResult::ResourcesReloaded(Box::new(ResourceReload {
-                                inventory: inventory.clone(),
-                                mcp: McpReload::Restarted,
-                            })))
+                            tokio::time::sleep(answers.reload_delay).await;
+                            match &answers.reload_refusal {
+                                Some(refusal) => Err(refusal.clone()),
+                                None => {
+                                    Ok(ServerResult::ResourcesReloaded(Box::new(ResourceReload {
+                                        inventory: inventory.clone(),
+                                        mcp: McpReload::Restarted,
+                                    })))
+                                }
+                            }
                         }
                         ClientAction::ListExtensionCommands {
                             session_id,
@@ -1806,8 +1850,7 @@ async fn next_resource_update(rx: &mut mpsc::Receiver<Update>) -> Update {
 }
 
 #[tokio::test]
-async fn a_reload_runs_on_its_own_connection_and_replaces_a_read_while_the_worker_keeps_answering()
-{
+async fn a_reload_runs_on_its_own_connection_while_the_worker_keeps_answering() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();
         let (session, _) = session();
@@ -1827,14 +1870,12 @@ async fn a_reload_runs_on_its_own_connection_and_replaces_a_read_while_the_worke
             Ok(ServerResult::ActiveRun(None))
         ));
 
-        // Neither waits for a chat command's receipt, and the reload
-        // replaces the read, since it brings the inventory too.
+        // It does not wait for a chat command's receipt.
         worker.pending = Some(Pending {
             action: ClientAction::GetDisplayProfile,
             after: After::RunControl,
         });
         let started = Instant::now();
-        worker.handle(Action::ReadResources(id)).await.unwrap();
         worker.handle(Action::Reload(id)).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(matches!(
@@ -1862,7 +1903,6 @@ async fn a_reload_runs_on_its_own_connection_and_replaces_a_read_while_the_worke
             }
         );
         assert!(started.elapsed() >= Duration::from_secs(2));
-        // Nothing arrives from the replaced read.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(rx.try_recv().is_err());
         assert!(worker.ask(active_run).await.is_ok());
@@ -1943,6 +1983,110 @@ async fn a_reload_that_times_out_fails_and_leaves_the_worker_connection_open() {
     })
     .await
     .unwrap();
+}
+
+/// A worker attached to `session`, which is persistent until a test says
+/// otherwise, and the updates it sends.
+fn resource_worker(paths: RuntimePaths, session: &Session) -> (Worker, mpsc::Receiver<Update>) {
+    let mut worker = worker(paths);
+    let (updates, rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(session.clone());
+    (worker, rx)
+}
+
+#[tokio::test]
+async fn a_read_that_a_failed_reload_overtook_still_arrives() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, _requests) = serve_answers(
+            listener,
+            &session,
+            &inventory,
+            Answers {
+                read_delay: Duration::from_millis(400),
+                reload_refusal: Some(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "busy: the daemon is stopping".into(),
+                }),
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        // As when /reload follows the read at attach, or the one after a
+        // /settings save.
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Err(message) }
+                if session_id == id && message == "the daemon is stopping"
+        ));
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Resources { session_id, inventory: received }
+                if session_id == id && received == inventory
+        ));
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// Reads and then reloads a persistent chat's resources with a daemon that
+/// answers the read after `read` and the reload after `reload`, and names
+/// the read's and the reload's updates in the order they arrived.
+async fn read_then_reload(read: Duration, reload: Duration) -> Vec<&'static str> {
+    let (_directory, paths, listener) = fixture();
+    let (session, _) = session();
+    let id = session.id;
+    let (server, _requests) = serve_answers(
+        listener,
+        &session,
+        &ResourceInventory::default(),
+        Answers {
+            read_delay: read,
+            reload_delay: reload,
+            ..Answers::default()
+        },
+    );
+    let (mut worker, mut rx) = resource_worker(paths, &session);
+    worker.handle(Action::ReadResources(id)).await.unwrap();
+    worker.handle(Action::Reload(id)).await.unwrap();
+    tokio::time::sleep(read.max(reload) + Duration::from_millis(400)).await;
+    server.abort();
+    let mut updates = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        updates.push(match update {
+            Update::ExtensionCommands { .. } => continue,
+            Update::Resources { session_id, .. } if session_id == id => "inventory",
+            Update::Reloaded {
+                session_id,
+                result: Ok(_),
+            } if session_id == id => "reloaded",
+            _ => "other",
+        });
+    }
+    updates
+}
+
+#[tokio::test]
+async fn a_read_never_replaces_the_inventory_of_a_reload_that_overtook_it() {
+    assert_eq!(
+        read_then_reload(Duration::from_millis(600), Duration::from_millis(100)).await,
+        ["reloaded"]
+    );
+    // A read that finishes first arrives before the reload's answer.
+    assert_eq!(
+        read_then_reload(Duration::from_millis(100), Duration::from_millis(400)).await,
+        ["inventory", "reloaded"]
+    );
 }
 
 #[tokio::test]
