@@ -498,6 +498,66 @@ fn quip_trust_parent_decisions_report_the_folders_that_stop_following_them() {
 }
 
 #[test]
+fn quip_trust_revoke_removes_the_decisions_of_folders_that_are_gone() {
+    let fixture = Fixture::new();
+    // The folders as the test names them, which on macOS lead through the
+    // /tmp link, and as the decisions save them.
+    let given = |name: &str| fixture.root.path().join(name).to_str().unwrap().to_owned();
+    let mut saved = Vec::new();
+    for name in ["first", "second", "projects/app"] {
+        std::fs::create_dir_all(fixture.root.path().join(name)).unwrap();
+        write_project(&fixture.path(name));
+        saved.push(fixture.text(name));
+    }
+    fixture.json(&["trust", "allow", &given("first"), "--yes"]);
+    fixture.json(&["trust", "allow", &given("second"), "--yes"]);
+    fixture.json(&[
+        "trust",
+        "allow",
+        &given("projects/app"),
+        "--parent",
+        "--yes",
+    ]);
+    let projects = fixture.text("projects");
+    for name in ["first", "second", "projects"] {
+        std::fs::remove_dir_all(fixture.root.path().join(name)).unwrap();
+    }
+
+    // By the path given, by the path the list printed, and by a relative
+    // path with `..`.
+    let revoked = fixture.json(&["trust", "revoke", &given("first")]);
+    assert_eq!(revoked["removed"]["path"], saved[0]);
+    let revoked = fixture.json(&["trust", "revoke", "../second"]);
+    assert_eq!(revoked["removed"]["path"], saved[1]);
+    assert_eq!(
+        fixture.fails(&["trust", "revoke", &saved[1]], 7),
+        format!("quip: no trust decision is saved for {}\n", saved[1])
+    );
+
+    // With --parent, the nearest decision above the path given.
+    let revoked = fixture.json(&["trust", "revoke", &given("projects/app"), "--parent"]);
+    assert_eq!(revoked["removed"]["path"], projects);
+    assert_eq!(revoked["derived_records_stopped"], 1);
+    let list = fixture.json(&["trust", "list"]);
+    let records: Vec<&str> = list["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(records, [saved[2].as_str()]);
+    let revoked = fixture.json(&["trust", "revoke", &saved[2]]);
+    assert_eq!(revoked["removed"]["path"], saved[2]);
+
+    // Deciding needs the folder.
+    let missing = fixture.fails(&["trust", "deny", &given("first")], 7);
+    assert!(
+        missing.starts_with("quip: cannot open the folder "),
+        "{missing}"
+    );
+}
+
+#[test]
 fn quip_trust_resolves_bare_commands_with_the_folders_latest_chat() {
     let fixture = Fixture::new();
     let bare = fixture.root.path().join("bare");

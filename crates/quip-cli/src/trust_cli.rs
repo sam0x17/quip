@@ -143,7 +143,7 @@ pub(crate) async fn run(paths: RuntimePaths, action: TrustAction) -> Result<()> 
                     })
                 }
                 None => {
-                    let root = folder_root(&folder_path(dir)?)?;
+                    let root = revoke_root(&paths, &folder_path(dir)?, parent).await?;
                     let outcome = save(&paths, move |store| {
                         save_choice(
                             store,
@@ -576,6 +576,75 @@ fn folder_root(cwd: &Path) -> Result<String> {
         .expect("a discovery root is UTF-8"))
 }
 
+/// The folder whose decision `revoke` removes, or with `parent` whose
+/// nearest decision above it: the canonical folder `dir` names. A folder
+/// that cannot be opened, such as one moved or deleted since its decision
+/// was saved, is looked up by the path through its nearest folder that can
+/// be, and then by `dir` itself with `.` and `..` resolved by name, so the
+/// path `quip trust list` printed removes its record. The first of these
+/// with a decision to remove is used, or the first when none has one.
+async fn revoke_root(paths: &RuntimePaths, dir: &Path, parent: bool) -> Result<String> {
+    let candidates = match trust::discovery_root(dir) {
+        Ok(root) => {
+            return Ok(root
+                .into_os_string()
+                .into_string()
+                .expect("a discovery root is UTF-8"));
+        }
+        Err(ScanError::Unreadable(_)) => {
+            let dir = lexical(dir);
+            let mut candidates: Vec<String> = through_nearest_folder(&dir)
+                .into_iter()
+                .chain(dir.to_str().map(str::to_owned))
+                .collect();
+            candidates.dedup();
+            candidates
+        }
+        Err(error) => return Err(scan_error(dir, error)),
+    };
+    let Some(first) = candidates.first().cloned() else {
+        return Err(scan_error(dir, ScanError::NotUtf8));
+    };
+    let store = TrustStore::new(&paths.state);
+    let snapshot = tokio::task::spawn_blocking(move || store.snapshot()).await?;
+    let file = &snapshot.file;
+    Ok(candidates
+        .into_iter()
+        .find(|candidate| {
+            if parent {
+                file.nearest_explicit_ancestor(candidate).is_some()
+            } else {
+                file.records.contains_key(candidate)
+            }
+        })
+        .unwrap_or(first))
+}
+
+/// `path`, which is absolute, with `.` and `..` resolved by name.
+fn lexical(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
+    }
+    resolved
+}
+
+/// `path` through the canonical form of its nearest folder that can be
+/// opened, with the rest as written.
+fn through_nearest_folder(path: &Path) -> Option<String> {
+    path.ancestors().skip(1).find_map(|folder| {
+        let canonical = trust::discovery_root(folder).ok()?;
+        let rest = path.strip_prefix(folder).ok()?;
+        canonical.join(rest).into_os_string().into_string().ok()
+    })
+}
+
 fn scan_error(cwd: &Path, error: ScanError) -> Box<dyn Error> {
     let shown = crate::terminal_safe(&cwd.display().to_string());
     match error {
@@ -685,6 +754,18 @@ fn grant_json(
 mod tests {
     use super::*;
     use quip_types::{ChangedPart, ProjectResourceInfo};
+
+    #[test]
+    fn a_missing_folder_is_named_with_dots_resolved_by_name() {
+        assert_eq!(lexical(Path::new("/a/./b/../c/")), Path::new("/a/c"));
+        assert_eq!(lexical(Path::new("/a/../../b")), Path::new("/b"));
+        let folder = tempfile::tempdir().unwrap();
+        let canonical = trust::discovery_root(folder.path()).unwrap();
+        assert_eq!(
+            through_nearest_folder(&folder.path().join("gone/deeper")),
+            Some(canonical.join("gone/deeper").to_str().unwrap().to_owned())
+        );
+    }
 
     #[test]
     fn resource_lines_name_the_state_kind_and_definition_or_reason() {

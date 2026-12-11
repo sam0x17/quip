@@ -1215,7 +1215,9 @@ with `quip trust`, and running chats apply it at their next check.
   its parent.
 - `quip trust revoke [DIR]` removes the folder's decision, with `--parent` the
   nearest decision saved for a folder above it, and with `--session ID` a
-  chat's own decision. Nothing to remove exits 7.
+  chat's own decision. A folder that was moved or deleted is looked up by the
+  path given, so the path `list` printed removes its decision. Nothing to
+  remove exits 7.
 - `quip trust list` prints the saved decisions, whether each applies, and the
   chats' own decisions, each with `archived` as the running daemon reports it,
   or `null`.
