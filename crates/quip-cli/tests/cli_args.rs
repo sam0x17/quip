@@ -336,6 +336,15 @@ fn the_help_and_the_version_print_without_a_refused_option() {
         "[alias: --no-session]",
         "--session <PATH|ID>\n          Open a session by file path or full/partial ID\n",
         "--fork <PATH|ID>\n          Fork a session by file path or full/partial ID into the current directory\n",
+        "--tools <TOOLS>\n          Comma-separated allowlist of tool names or patterns (*) to enable (-t). \
+         Only +name/-name entries add to or remove from the defaults\n",
+        "--exclude-tools <TOOLS>\n          Comma-separated denylist of tool names or patterns (*) to disable \
+         (-xt). Applies to all tools, MCP tools included\n",
+        "--no-tools\n          Disable all tools by default (built-in and extension) (-nt)\n",
+        "--no-builtin-tools\n          Disable built-in tools by default but keep extension/custom tools \
+         enabled (-nbt)\n",
+        "--no-mcp\n          Disable MCP servers and their tools\n",
+        "--models <PATTERNS>\n          Comma-separated model patterns for Ctrl+P cycling.",
     ] {
         assert!(help.contains(line), "{line}: {help}");
     }

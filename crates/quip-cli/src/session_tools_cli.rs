@@ -56,6 +56,7 @@ pub struct ToolsArgs {
     )]
     pub short_tools: Option<String>,
     /// Comma-separated denylist of tool names or patterns (*) to disable.
+    /// Applies to all tools, MCP tools included.
     #[arg(
         long = "exclude-tools",
         value_name = "TOOLS",

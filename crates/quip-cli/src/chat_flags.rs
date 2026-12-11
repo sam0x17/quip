@@ -86,7 +86,7 @@ struct ChatArgs {
     )]
     short_tools: Vec<String>,
     /// Comma-separated denylist of tool names or patterns (*) to disable
-    /// (-xt)
+    /// (-xt). Applies to all tools, MCP tools included
     #[arg(
         long = "exclude-tools",
         value_name = "TOOLS",
