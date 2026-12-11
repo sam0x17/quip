@@ -123,7 +123,7 @@ impl App {
         }
         let session_id = self.session.as_ref().map(|session| session.id);
         if let Some(session_id) = session_id
-            && !self.send(actions, Action::ReloadResources(session_id))
+            && !self.send(actions, Action::Reload(session_id))
         {
             return false;
         }

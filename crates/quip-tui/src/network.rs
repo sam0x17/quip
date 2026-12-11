@@ -6,6 +6,7 @@ mod extensions;
 mod goals;
 mod images;
 mod picker;
+mod resources;
 mod shell;
 mod tree;
 
@@ -39,7 +40,7 @@ pub(crate) enum Action {
     CheckEphemeral,
     /// `/reload` for the attached chat: reads its resources again and restarts its extensions.
     /// The answer arrives as [`Update::Reloaded`].
-    ReloadResources(SessionId),
+    Reload(SessionId),
     /// Runs on a separate connection; the outcome arrives as an update.
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
@@ -652,59 +653,6 @@ impl Worker {
         .await;
     }
 
-    async fn read_resources(
-        &mut self,
-        session_id: SessionId,
-    ) -> Result<ResourceInventory, TuiError> {
-        match self
-            .ask(ClientAction::GetSessionResources { session_id })
-            .await?
-        {
-            ServerResult::SessionResources(resources) => Ok(resources),
-            _ => Err(TuiError::Message(
-                "unexpected resource inventory response".into(),
-            )),
-        }
-    }
-
-    async fn resources(&mut self, session_id: SessionId) {
-        let inventory = self
-            .read_resources(session_id)
-            .await
-            .unwrap_or_else(|error| ResourceInventory {
-                diagnostics: vec![error.to_string()],
-                ..Default::default()
-            });
-        self.emit(Update::Resources {
-            session_id,
-            inventory,
-        })
-        .await;
-    }
-
-    /// `/reload`'s daemon half: the chat's resources read again, then its extensions
-    /// restarted. "Apply saved settings / reload resources" may have restarted the daemon,
-    /// which closed this connection, so a read that lost its connection is made once more on a
-    /// new one. A failed read restarts nothing.
-    async fn reload_resources(&mut self, session_id: SessionId) {
-        let mut result = self.read_resources(session_id).await;
-        if result
-            .as_ref()
-            .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))
-        {
-            result = self.read_resources(session_id).await;
-        }
-        let reloaded = result.is_ok();
-        self.emit(Update::Reloaded {
-            session_id,
-            result: result.map_err(|error| error.to_string()),
-        })
-        .await;
-        if reloaded {
-            self.list_extension_commands(session_id, true);
-        }
-    }
-
     fn editor_prompt(
         &self,
         session: SessionId,
@@ -865,6 +813,11 @@ impl Worker {
             self.cancel_extension_command(session_id).await;
             return Ok(());
         }
+        // `/reload` answers even while a command waits for its receipt.
+        if let Action::Reload(session_id) = action {
+            self.reload_resources(session_id).await;
+            return Ok(());
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -895,14 +848,6 @@ impl Worker {
             return Ok(());
         }
         if self.pending.is_some() || self.pending_attach.is_some() || self.summary.is_some() {
-            if let Action::ReloadResources(session_id) = action {
-                self.emit(Update::Reloaded {
-                    session_id,
-                    result: Err("a previous command is waiting for its receipt".into()),
-                })
-                .await;
-                return Ok(());
-            }
             let draft = match action {
                 Action::CheckEphemeral => return Ok(()),
                 Action::Submit { text, .. } | Action::QueueInput { text, .. } => Some(text),
@@ -1030,23 +975,9 @@ impl Worker {
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
             | Action::RunExtensionCommand(_)
-            | Action::CancelExtensionCommand(_) => {
+            | Action::CancelExtensionCommand(_)
+            | Action::Reload(_) => {
                 unreachable!("handled before action admission")
-            }
-            Action::ReloadResources(id) => {
-                if self
-                    .attached
-                    .as_ref()
-                    .is_some_and(|session| session.id == id)
-                {
-                    self.reload_resources(id).await;
-                } else {
-                    self.emit(Update::Reloaded {
-                        session_id: id,
-                        result: Err("the chat is no longer open".into()),
-                    })
-                    .await;
-                }
             }
             Action::CheckEphemeral => {
                 let mut client = connect(&self.paths).await?;

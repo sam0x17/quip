@@ -3388,7 +3388,7 @@ mod tests {
         app.run = None;
         app.editor.set_text("/reload").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+        assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
         app.update(Update::Reloaded {
             session_id: id,
             result: Ok(Default::default()),

@@ -3802,7 +3802,7 @@ async fn reload_reads_again_on_a_new_connection_and_then_restarts_extensions() {
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker.attached = Some(session);
-        worker.handle(Action::ReloadResources(id)).await.unwrap();
+        worker.handle(Action::Reload(id)).await.unwrap();
         assert!(matches!(
             rx.recv().await,
             Some(Update::Reloaded { session_id, result: Ok(inventory) })
@@ -3813,6 +3813,51 @@ async fn reload_reads_again_on_a_new_connection_and_then_restarts_extensions() {
             Some(Update::ExtensionCommands { session_id, result: Ok(_) }) if session_id == id
         ));
         server.await.unwrap();
+    })
+    .await
+    .expect("the reload must finish");
+}
+
+#[tokio::test]
+async fn a_reload_that_timed_out_is_not_asked_again() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _branch) = session();
+        let id = session.id;
+        let (watched, watch) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::GetSessionResources { .. }
+            ));
+            // A daemon under load does not answer within the worker's two seconds, and a read
+            // that timed out is not made again, on this connection or a new one.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(2500), listener.accept())
+                    .await
+                    .is_err(),
+                "a reload that timed out was asked again"
+            );
+            let _ = watched.send(());
+            drop(stream);
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session);
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Reloaded { session_id, result: Err(message) })
+                if session_id == id && message.contains("timed out")
+        ));
+        let _ = watch.await;
+        drop(worker);
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
     })
     .await
     .expect("the reload must finish");
@@ -3855,7 +3900,7 @@ async fn a_refused_reload_fails_without_a_retry_or_an_extension_restart() {
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker.attached = Some(session);
-        worker.handle(Action::ReloadResources(id)).await.unwrap();
+        worker.handle(Action::Reload(id)).await.unwrap();
         assert!(matches!(
             rx.recv().await,
             Some(Update::Reloaded { session_id, result: Err(message) })
@@ -3863,7 +3908,7 @@ async fn a_refused_reload_fails_without_a_retry_or_an_extension_restart() {
         ));
         // A reload for a chat that is not attached answers at once.
         let other = SessionId::new();
-        worker.handle(Action::ReloadResources(other)).await.unwrap();
+        worker.handle(Action::Reload(other)).await.unwrap();
         assert!(matches!(
             rx.recv().await,
             Some(Update::Reloaded { session_id, result: Err(_) }) if session_id == other

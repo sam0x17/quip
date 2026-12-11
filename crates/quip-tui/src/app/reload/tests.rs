@@ -217,7 +217,7 @@ fn keys_and_pasted_text_do_nothing_while_a_reload_runs() {
     // The panel's row starts a reload with a draft in the editor.
     app.editor.set_text("draft").unwrap();
     app.reload_after_apply(&tx, "Settings saved.".into());
-    assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+    assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
     // Pi's reload box takes every key: a prompt typed meanwhile is neither written nor sent,
     // and the draft stays as it was.
     for ch in " hello".chars() {
@@ -261,7 +261,7 @@ fn a_failed_daemon_half_changes_nothing_in_the_terminal() {
 
     reload(&mut app, &tx);
     let id = app.session.as_ref().unwrap().id;
-    assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+    assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
     assert_eq!(app.status, RELOADING);
     app.reload.as_mut().unwrap().client = read(client_load(
         config.path(),
@@ -316,7 +316,7 @@ fn a_reload_applies_both_halves_in_pi_s_order_with_one_status() {
 
     reload(&mut app, &tx);
     let id = app.session.as_ref().unwrap().id;
-    assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+    assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
     // A second `/reload` while the first runs adds nothing.
     reload(&mut app, &tx);
     assert!(rx.try_recv().is_err());
@@ -592,7 +592,7 @@ async fn apply_saved_settings_reloads_as_reload_does() {
     })
     .await
     .expect("the save finishes");
-    assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+    assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
     assert!(app.reloading());
     app.update(Update::Reloaded {
         session_id: id,
