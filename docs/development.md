@@ -3130,7 +3130,8 @@ prints the report and exits 1, naming the directory to check. An
 `--older-than` under five minutes exits 2, and without a running daemon the
 command exits 8 and names `--offline`.
 
-The first refresh or override takes the environment-binding schema step and
+The first refresh or override advances the journal to schema 17, the
+environment-binding step, taking any earlier step it lacks on the way, and
 saves a verified backup of the previous schema; a refused change takes no step
 and writes no backup. A build from before environment bindings refuses the
 journal by its schema version, so roll back past them only by restoring that

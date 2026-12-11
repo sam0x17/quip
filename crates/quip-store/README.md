@@ -162,8 +162,9 @@ override reaches the same chats. A research or shared agent spawned while its
 parent runs under an override gets the same override. Worktree children keep
 their directory.
 
-The first such change takes the environment-binding schema step after a
-backup, so older builds refuse the journal instead of dropping the binding.
+The first such change takes the environment-binding schema step, 17, after a
+backup, with any earlier step the journal lacks, so older builds refuse the
+journal instead of dropping the binding.
 The change takes the step itself, after its checks, so a refused change writes
 no backup and a change applied in a goal operation takes the step too. Once
 the step is taken, `bind_imported_environment` records an offline binding as a

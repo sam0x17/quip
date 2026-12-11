@@ -11,9 +11,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The store's `ENVIRONMENT_BINDING_SCHEMA_VERSION`. The number is assigned
-/// when the branch merges, so it changes here and there together.
-const BINDING_SCHEMA: u32 = 13;
+/// The store's `ENVIRONMENT_BINDING_SCHEMA_VERSION`, which follows the agent
+/// steps that reached `main` first. It changes here and there together.
+const BINDING_SCHEMA: u32 = 17;
 const PROJECT: &str = "/work/project";
 const WORKTREE: &str = "/state/worktrees/child";
 
