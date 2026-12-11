@@ -91,6 +91,7 @@ fn start_params() -> ThreadStart {
             disabled_mcp_servers: vec!["docs".into()],
             ..ThreadConfig::default()
         },
+        raw_events: true,
     }
 }
 

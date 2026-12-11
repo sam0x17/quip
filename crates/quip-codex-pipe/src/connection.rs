@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, value::RawValue};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::{self, Message, protocol::WebSocketConfig};
@@ -237,6 +238,44 @@ impl Connection {
                 advertised.min(MAX_FRAME_BYTES)
             });
 
+        let (sink, stream) = websocket.split();
+        Self::start(codex_home, options, max_outbound, |shared, outgoing| {
+            tokio::spawn(write_loop(sink, outgoing, Arc::downgrade(&shared)));
+            tokio::spawn(read_loop(stream, shared))
+        })
+        .await
+    }
+
+    /// Initializes over a private app-server's stdio (`codex app-server`
+    /// with no `--listen`), which carries one JSON message per line: the
+    /// transport calibration uses (CP §12.2). `codex_home` is the home the
+    /// server was started with.
+    pub async fn over_stdio<R, W>(
+        reader: R,
+        writer: W,
+        codex_home: &Path,
+        options: ConnectOptions,
+    ) -> Result<Self, Error>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start(codex_home, options, MAX_FRAME_BYTES, |shared, outgoing| {
+            tokio::spawn(line_write_loop(writer, outgoing, Arc::downgrade(&shared)));
+            tokio::spawn(line_read_loop(reader, shared))
+        })
+        .await
+    }
+
+    /// Starts the router on a transport `spawn` starts (its write loop, then
+    /// its read loop, whose handle it returns), then initializes and checks
+    /// that the server serves `codex_home` (CP §3.5).
+    async fn start(
+        codex_home: &Path,
+        options: ConnectOptions,
+        max_outbound: usize,
+        spawn: impl FnOnce(Arc<Shared>, mpsc::UnboundedReceiver<Outgoing>) -> JoinHandle<()>,
+    ) -> Result<Self, Error> {
         let (events_sender, events) = mpsc::channel(CONNECTION_EVENTS);
         let (outgoing, outgoing_receiver) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
@@ -251,9 +290,7 @@ impl Connection {
             }),
             outgoing,
         });
-        let (sink, stream) = websocket.split();
-        tokio::spawn(write_loop(sink, outgoing_receiver, Arc::downgrade(&shared)));
-        let reader = tokio::spawn(read_loop(stream, Arc::clone(&shared)));
+        let reader = spawn(Arc::clone(&shared), outgoing_receiver);
         let mut connection = Self {
             shared,
             info: ServerInfo {
@@ -553,6 +590,55 @@ async fn read_loop(mut stream: Stream, shared: Arc<Shared>) {
             Some(Ok(Message::Close(_))) | None => break CloseReason::Closed,
             Some(Ok(_)) => {}
             Some(Err(error)) => break close_reason(&error),
+        }
+    };
+    shared.close(reason);
+    let _ = shared.outgoing.send(Outgoing::Close);
+}
+
+/// The stdio transport's writes: each frame, then a newline.
+async fn line_write_loop<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    shared: Weak<Shared>,
+) {
+    while let Some(Outgoing::Frame(frame)) = outgoing.recv().await {
+        let written = async {
+            writer.write_all(frame.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            writer.flush().await
+        }
+        .await;
+        if let Err(error) = written {
+            if let Some(shared) = shared.upgrade() {
+                shared.close(CloseReason::Io(error.kind()));
+            }
+            return;
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+/// The stdio transport's reads: one message per line, at most
+/// [`MAX_FRAME_BYTES`] each; a longer line closes the connection.
+async fn line_read_loop<R: AsyncRead + Unpin>(reader: R, shared: Arc<Shared>) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let reason = loop {
+        line.clear();
+        let mut limited = (&mut reader).take(MAX_FRAME_BYTES as u64 + 1);
+        match limited.read_until(b'\n', &mut line).await {
+            Ok(0) => break CloseReason::Closed,
+            Ok(_) if line.len() > MAX_FRAME_BYTES => break CloseReason::FrameTooLarge,
+            Ok(_) => {
+                if let Ok(text) = std::str::from_utf8(&line) {
+                    let text = text.trim_end();
+                    if !text.is_empty() {
+                        shared.dispatch(text);
+                    }
+                }
+            }
+            Err(error) => break CloseReason::Io(error.kind()),
         }
     };
     shared.close(reason);
@@ -878,6 +964,59 @@ mod tests {
     fn the_websocket_library_cant_log_frames() {
         // tokio-tungstenite logs frames, payload included, at trace level.
         assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Debug);
+    }
+
+    /// A private app-server over stdio speaks one JSON message per line:
+    /// `initialize` and its answer, `initialized`, then requests; a line
+    /// over the frame limit closes the connection.
+    #[tokio::test]
+    async fn a_private_server_over_stdio_takes_one_message_per_line() {
+        let home = tempfile::tempdir().unwrap();
+        let (client_read, mut server_write) = tokio::io::duplex(1 << 16);
+        let (server_read, client_write) = tokio::io::duplex(1 << 16);
+        let served = home.path().to_owned();
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_read).lines();
+            let initialize: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(initialize["method"], "initialize");
+            assert!(initialize.get("jsonrpc").is_none());
+            let reply = serde_json::json!({"id": initialize["id"], "result": {
+                "userAgent": "codex_cli_rs/0.176.0 (Test; arm64) dumb",
+                "codexHome": served, "platformFamily": "unix", "platformOs": "macos"}});
+            server_write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            let initialized: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(initialized["method"], "initialized");
+            // An oversized line ends the connection.
+            let long = vec![b'x'; MAX_FRAME_BYTES + 2];
+            server_write.write_all(&long).await.unwrap();
+            server_write.write_all(b"\n").await.unwrap();
+            (lines, server_write)
+        });
+        let connection = Connection::over_stdio(
+            client_read,
+            client_write,
+            home.path(),
+            ConnectOptions::new("0.1.0-test"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            connection.info().codex_version().unwrap().to_string(),
+            "0.176.0"
+        );
+        let _server = server.await.unwrap();
+        for _ in 0..100 {
+            if connection.closed().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(connection.closed(), Some(CloseReason::FrameTooLarge));
     }
 
     #[tokio::test]

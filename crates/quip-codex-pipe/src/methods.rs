@@ -170,6 +170,11 @@ pub struct ThreadStart {
     pub service_tier: ServiceTier,
     pub tools: ToolNamespace,
     pub config: ThreadConfig,
+    /// `experimentalRawEvents`: Codex reports each output item exactly as
+    /// the backend sent it, and echoes what is injected, which the
+    /// pre-flight audit reads (CP §12.1). Off only on the degrade path
+    /// (CP §12.4), where the field is left out.
+    pub raw_events: bool,
 }
 
 impl fmt::Debug for ThreadStart {
@@ -216,7 +221,9 @@ impl Serialize for ThreadStart {
             ServiceTier::Named(tier) => map.serialize_entry("serviceTier", tier)?,
         }
         map.serialize_entry("environments", &[(); 0])?;
-        map.serialize_entry("experimentalRawEvents", &true)?;
+        if self.raw_events {
+            map.serialize_entry("experimentalRawEvents", &true)?;
+        }
         map.serialize_entry("dynamicTools", &self.tools)?;
         map.serialize_entry("config", &self.config)?;
         map.end()
@@ -419,6 +426,7 @@ mod tests {
                 custom_provider: Some("gw".into()),
                 ..ThreadConfig::default()
             },
+            raw_events: true,
         }
     }
 
@@ -479,6 +487,12 @@ mod tests {
         assert_eq!(params["serviceTier"], Value::Null);
         assert_eq!(params["environments"], serde_json::json!([]));
         assert_eq!(params["experimentalRawEvents"], true);
+        let degraded = serde_json::to_value(ThreadStart {
+            raw_events: false,
+            ..start()
+        })
+        .unwrap();
+        assert!(degraded.get("experimentalRawEvents").is_none());
         assert!(params.get("allowProviderModelFallback").is_none());
         let config = params["config"].as_object().unwrap();
         for (key, _) in PURITY_OVERRIDES {

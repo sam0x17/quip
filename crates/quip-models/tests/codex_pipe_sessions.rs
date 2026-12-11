@@ -856,6 +856,7 @@ async fn crash_child() {
                 custom_provider: Some(PROVIDER.into()),
                 ..ThreadConfig::default()
             },
+            raw_events: true,
         })
         .await
         .unwrap();

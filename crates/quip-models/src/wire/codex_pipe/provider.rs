@@ -251,6 +251,7 @@ impl CodexPipeProvider {
                 disabled_mcp_servers: self.disabled_servers(),
                 custom_provider: (!settings.built_in).then(|| settings.provider_id.clone()),
             },
+            raw_events: true,
         }
     }
 
