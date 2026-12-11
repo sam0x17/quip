@@ -2255,9 +2255,11 @@ moved aside. Every trust view and `quip doctor` say why, `quip trust list`
 exits 3, and every save is refused with `trust store is invalid; move it
 aside: <path>`, leaving the file as it is. Once it is moved aside, the next
 save writes a new one. A `trust` directory that is not private counts as
-such a store for each process that reads the store afterwards: `quip trust`
-and `quip doctor` at once, the daemon when it restarts or the file changes.
-A save then names the directory. A lock that is not private, or that holds
+such a store from the next read, since every read checks the directory's
+owner and mode as well as the file: the trust views of a running daemon say
+so at once, without a restart, and so do `quip trust` and `quip doctor`.
+Made private again, it applies at the next read. A save then names the
+directory. A lock that is not private, or that holds
 anything but Quip's owner marker, refuses only saves, with the same text
 naming the directory: the saved decisions keep applying, and `quip trust
 list`, the trust views and `quip doctor` do not mention it.

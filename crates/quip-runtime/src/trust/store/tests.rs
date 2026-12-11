@@ -452,6 +452,41 @@ fn a_trust_directory_or_lock_readable_by_others_is_refused_with_its_path() {
 }
 
 #[test]
+fn a_change_to_the_trust_directorys_mode_shows_at_the_next_read() {
+    let (state, store) = new_store();
+    store
+        .update(&unknown, |change| {
+            change.set_record("/x", true, DecidedBy::Cli, None);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.snapshot().problem, None);
+    let directory = state.path().join("trust");
+    let file = fs::metadata(store.path()).unwrap();
+
+    // The file is unchanged, and the same reader, as a running daemon's, sees
+    // the directory readable by others at once and keeps the decisions it
+    // read.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let snapshot = store.snapshot();
+    let problem = snapshot.problem.as_deref().unwrap();
+    assert!(problem.contains("private"), "{problem}");
+    assert!(!snapshot.unreadable);
+    assert!(snapshot.file.records["/x"].trusted);
+    let unchanged = fs::metadata(store.path()).unwrap();
+    assert_eq!(
+        (unchanged.ino(), unchanged.mtime(), unchanged.mtime_nsec()),
+        (file.ino(), file.mtime(), file.mtime_nsec())
+    );
+
+    // Private again, the store is usable at the next read.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.problem, None);
+    assert!(snapshot.file.records["/x"].trusted);
+}
+
+#[test]
 fn readers_keep_the_last_good_decisions_when_the_file_turns_invalid() {
     let (_state, store) = new_store();
     store

@@ -6,7 +6,9 @@
 //! the lock, applies its change, removes the grants of chats that no longer
 //! exist, evicts what it must to stay within the limits, and replaces the
 //! file atomically with the next store revision. Reads are cached by the
-//! file's status, so an unchanged file is never parsed twice.
+//! status of the file and of `<state>/trust/`, so an unchanged file is never
+//! parsed twice, and a directory made readable by others, or private again,
+//! is noticed at the next read.
 //!
 //! Grants and records are ordered by revision, and an ephemeral chat's grant
 //! is never written, so revisions must keep rising when the file is moved
@@ -319,7 +321,8 @@ pub struct TrustStore {
 }
 
 struct Cache {
-    /// The file status the snapshot was read at; `None` re-reads.
+    /// The status of the file and its directory the snapshot was read at;
+    /// `None` re-reads.
     seen: Option<Seen>,
     snapshot: Arc<Snapshot>,
     last_good: Option<Arc<StoreFile>>,
@@ -329,16 +332,46 @@ struct Cache {
     high_water: u64,
 }
 
+/// What a read depends on: `projects.json`, and `<state>/trust/`, whose
+/// owner and mode decide whether the file may be used at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Seen {
+struct Seen {
+    directory: Status,
+    file: Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
     Missing,
-    File {
+    Present {
         dev: u64,
         ino: u64,
         size: u64,
+        mode: u32,
+        uid: u32,
         mtime_ns: i128,
         ctime_ns: i128,
     },
+}
+
+impl Status {
+    /// The status of `path` itself, not of what a symbolic link leads to;
+    /// `None` when it cannot be read.
+    fn of(path: &Path) -> Option<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => Some(Self::Present {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                size: metadata.len(),
+                mode: metadata.mode(),
+                uid: metadata.uid(),
+                mtime_ns: nanoseconds(metadata.mtime(), metadata.mtime_nsec()),
+                ctime_ns: nanoseconds(metadata.ctime(), metadata.ctime_nsec()),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Self::Missing),
+            Err(_) => None,
+        }
+    }
 }
 
 impl fmt::Debug for TrustStore {
@@ -370,8 +403,9 @@ impl TrustStore {
         self.directory.join(FILE)
     }
 
-    /// The saved decisions. The file's status is read at every call, and the
-    /// file only when its status changed.
+    /// The saved decisions. The status of the file and of its directory is
+    /// read at every call, and the file only when either changed, so a
+    /// change of the directory's mode applies without a restart.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         let seen = self.stat();
         let mut cache = self.lock_cache();
@@ -502,17 +536,10 @@ impl TrustStore {
     }
 
     fn stat(&self) -> Option<Seen> {
-        match fs::symlink_metadata(self.path()) {
-            Ok(metadata) => Some(Seen::File {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                size: metadata.len(),
-                mtime_ns: nanoseconds(metadata.mtime(), metadata.mtime_nsec()),
-                ctime_ns: nanoseconds(metadata.ctime(), metadata.ctime_nsec()),
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Seen::Missing),
-            Err(_) => None,
-        }
+        Some(Seen {
+            directory: Status::of(&self.directory)?,
+            file: Status::of(&self.path())?,
+        })
     }
 
     fn read(&self) -> Result<StoreFile, String> {
