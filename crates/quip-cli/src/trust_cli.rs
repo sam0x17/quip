@@ -60,6 +60,10 @@ pub(crate) enum TrustAction {
         /// decision is refused when the resources changed since.
         #[arg(long, value_name = "SHA256")]
         digest: Option<String>,
+        /// The root you reviewed in quip trust status; the decision is
+        /// refused unless the folder still resolves to it.
+        #[arg(long, value_name = "ROOT")]
+        root: Option<String>,
         /// Save without asking. Without a terminal, --digest or --yes is
         /// required.
         #[arg(long)]
@@ -108,8 +112,9 @@ pub(crate) async fn run(paths: RuntimePaths, action: TrustAction) -> Result<()> 
             folder,
             parent,
             digest,
+            root,
             yes,
-        } => allow(&paths, &folder, parent, digest, yes).await?,
+        } => allow(&paths, &folder, parent, Reviewed { digest, root }, yes).await?,
         TrustAction::Deny { dir, parent } => {
             refuse_tool_process()?;
             let root = folder_root(&folder_path(dir)?)?;
@@ -238,11 +243,19 @@ async fn status(paths: &RuntimePaths, folder: &FolderArgs) -> Result<Value> {
     evaluated.view()
 }
 
+/// What a script reviewed in `quip trust status` and gives `allow`.
+struct Reviewed {
+    /// The manifest digest, which names the resources but not the folder.
+    digest: Option<String>,
+    /// The root, which names the folder.
+    root: Option<String>,
+}
+
 async fn allow(
     paths: &RuntimePaths,
     folder: &FolderArgs,
     parent: bool,
-    digest: Option<String>,
+    Reviewed { digest, root }: Reviewed,
     yes: bool,
 ) -> Result<Value> {
     refuse_tool_process()?;
@@ -251,6 +264,22 @@ async fn allow(
     let current = evaluated.scan.manifest_digest.clone();
     // The folder the user reviewed, which the prompt names with its parent.
     let reviewed = evaluated.evaluation.root.clone();
+    // Two folders with the same resources have the same digest, so a link
+    // given as the folder and pointed at another one since `status` would
+    // pass the digest check; the root it printed names the folder itself.
+    if let Some(root) = &root
+        && Path::new(root) != Path::new(&reviewed)
+    {
+        return Err(CliExit::new(
+            ExitCode::Error,
+            format!(
+                "the folder resolves to {}, not {}; nothing was saved",
+                crate::terminal_safe(&reviewed),
+                crate::terminal_safe(root)
+            ),
+        )
+        .into());
+    }
     let scan = match digest {
         Some(digest) if digest != current => {
             return Err(trust_error(TrustError::Conflict));

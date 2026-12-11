@@ -153,7 +153,8 @@ journal format or the library APIs.
   may start their project MCP servers and extensions, with or without a
   daemon. `status` and `allow` resolve a folder's commands with the
   environment of its latest chat, and `allow` asks on a terminal or takes the
-  reviewed `--digest` or `--yes`.
+  reviewed `--digest` or `--yes`, and with `--root` saves only the folder
+  `status` printed.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - The terminal asks whether to trust a chat folder's project MCP servers and
   extensions before it shows the chat, listing the new, changed and invalid

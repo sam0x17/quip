@@ -443,6 +443,64 @@ fn quip_trust_allow_on_a_terminal_saves_only_the_folder_and_resources_it_showed(
 }
 
 #[test]
+fn quip_trust_allow_with_root_saves_only_the_folder_status_printed() {
+    let fixture = Fixture::new();
+    for name in ["a/proj1", "b/proj2"] {
+        std::fs::create_dir_all(fixture.root.path().join(name)).unwrap();
+        write_project(&fixture.path(name));
+    }
+    let link = fixture.root.path().join("link");
+    let link_text = link.to_str().unwrap();
+    std::os::unix::fs::symlink(fixture.path("a/proj1"), &link).unwrap();
+    let status = fixture.json(&["trust", "status", link_text]);
+    let root = status["root"].as_str().unwrap().to_owned();
+    let digest = status["manifest_digest"].as_str().unwrap().to_owned();
+    assert_eq!(root, fixture.text("a/proj1"));
+
+    // The link now names another folder with the same resources, so the
+    // digest still matches, but the root does not.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(fixture.path("b/proj2"), &link).unwrap();
+    let other = fixture.text("b/proj2");
+    assert_eq!(
+        fixture.json(&["trust", "status", link_text])["manifest_digest"],
+        digest
+    );
+    assert_eq!(
+        fixture.fails(
+            &[
+                "trust", "allow", link_text, "--digest", &digest, "--root", &root
+            ],
+            1
+        ),
+        format!("quip: the folder resolves to {other}, not {root}; nothing was saved\n")
+    );
+    assert_eq!(
+        fixture.fails(&["trust", "allow", link_text, "--yes", "--root", &root], 1),
+        format!("quip: the folder resolves to {other}, not {root}; nothing was saved\n")
+    );
+    assert_eq!(fixture.json(&["trust", "list"])["records"], json!([]));
+
+    // Pointed back, the folder it names is saved; a trailing slash names
+    // the same root.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(fixture.path("a/proj1"), &link).unwrap();
+    let allowed = fixture.json(&[
+        "trust",
+        "allow",
+        link_text,
+        "--digest",
+        &digest,
+        "--root",
+        &format!("{root}/"),
+    ]);
+    assert_eq!(allowed["saved"][0]["path"], root);
+    assert_eq!(allowed["manifest_digest"], digest);
+    let records = fixture.json(&["trust", "list"])["records"].clone();
+    assert_eq!(records.as_array().unwrap().len(), 1, "{records}");
+}
+
+#[test]
 fn quip_trust_parent_decisions_report_the_folders_that_stop_following_them() {
     let fixture = Fixture::new();
     write_project(&fixture.path("projects/app"));

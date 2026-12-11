@@ -2298,9 +2298,13 @@ with `quip trust`, and running chats apply it at their next check.
   Otherwise it needs `--yes`, or `--digest` with the `manifest_digest` that
   `status` printed; a folder that changed since exits 1 with `project
   resources changed; review them again`, and neither flag exits 6. The digest
-  names the resources, not the folder, so a script that must save the folder
-  it reviewed gives `allow` the `root` that `status` printed. `--parent`
-  trusts the parent folder too, and the folder's decision then follows it.
+  names the resources, not the folder: two folders with the same resources
+  have the same digest, so a `DIR` that is a link pointed at another folder
+  since `status` would pass it. A script therefore also gives `--root` with
+  the `root` that `status` printed, and `allow` then refuses, exiting 1 with
+  `the folder resolves to <folder>, not <root>; nothing was saved`, unless
+  `DIR` still resolves to that root. `--parent` trusts the parent folder too,
+  and the folder's decision then follows it.
 - `quip trust deny [DIR]` saves the folder as not trusted, or with `--parent`
   its parent.
 - `quip trust revoke [DIR]` removes the folder's decision, with `--parent` the
