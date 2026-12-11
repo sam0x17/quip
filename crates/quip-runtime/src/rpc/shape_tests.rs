@@ -64,7 +64,7 @@ fn zero_cost() -> Value {
 }
 
 #[test]
-fn models_have_pis_keys_with_zero_costs_and_no_endpoint() {
+fn models_have_zero_costs_and_no_endpoint() {
     let models = models();
     assert_eq!(
         model(&models[0]),
@@ -87,7 +87,7 @@ fn models_have_pis_keys_with_zero_costs_and_no_endpoint() {
 }
 
 #[test]
-fn usage_splits_quips_prompt_count_into_pis_separate_buckets() {
+fn usage_splits_the_prompt_count_into_uncached_and_cached_buckets() {
     let tokens = TokenUsage {
         input: 1000,
         output: 50,
@@ -115,7 +115,7 @@ fn usage_splits_quips_prompt_count_into_pis_separate_buckets() {
 }
 
 #[test]
-fn entry_times_are_utc_with_milliseconds_as_pi_writes_them() {
+fn entry_times_are_utc_with_milliseconds() {
     for (ms, text) in [
         (0, "1970-01-01T00:00:00.000Z"),
         (1_733_234_400_000, "2024-12-03T14:00:00.000Z"),
@@ -404,7 +404,7 @@ fn interrupted_replies_are_aborted_or_failed_assistant_messages() {
 }
 
 #[test]
-fn shell_system_and_context_records_have_pis_entry_shapes() {
+fn shell_system_and_context_records_have_their_entry_shapes() {
     let models = models();
     let bodies = Bodies::references();
     let mut shaper = Shaper::new(&models, &bodies);
@@ -538,7 +538,7 @@ fn shell_system_and_context_records_have_pis_entry_shapes() {
 }
 
 #[test]
-fn records_pi_has_no_entry_for_are_quip_custom_entries() {
+fn records_without_an_entry_type_are_quip_custom_entries() {
     let models = models();
     let bodies = Bodies::references();
     let mut shaper = Shaper::new(&models, &bodies);

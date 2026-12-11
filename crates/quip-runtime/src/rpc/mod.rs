@@ -11,8 +11,8 @@
 //! - `commands` holds the handlers.
 //! - `pool` holds the daemon connections: the control connection, which
 //!   anchors an ephemeral chat, and at most two general ones.
-//! - `hydrate` and `pi_shape` read the daemon's records and show them in
-//!   Pi's shapes.
+//! - `hydrate` and `shape` read the daemon's records and give them the
+//!   session RPC's message, entry and model shapes.
 //! - `output` writes records to stdout with bounded queues.
 //! - `events` streams the chat's journal events and live previews as event
 //!   records.
@@ -26,9 +26,9 @@ mod events;
 mod hydrate;
 mod input;
 mod output;
-mod pi_shape;
 mod pool;
 mod requests;
+mod shape;
 #[cfg(test)]
 mod test_daemon;
 

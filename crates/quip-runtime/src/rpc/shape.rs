@@ -647,5 +647,5 @@ fn imported(metadata: &ImportedMetadata) -> (&'static str, Vec<(&'static str, Va
 }
 
 #[cfg(test)]
-#[path = "pi_shape_tests.rs"]
+#[path = "shape_tests.rs"]
 mod tests;

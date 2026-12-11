@@ -6,8 +6,8 @@ use super::{Data, Outcome, fields};
 use crate::rpc::{
     Shared,
     hydrate::{blob_bodies, chat, chat_models},
-    pi_shape::{self, Bodies, Shaper},
     pool::Lease,
+    shape::{self, Bodies, Shaper},
     unexpected,
 };
 use quip_types::{
@@ -106,7 +106,7 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
     let display = &models.display;
     let mut state = Map::new();
     if let Some(model) = models.models.iter().find(|model| model.id == display.model) {
-        state.insert("model".into(), pi_shape::model(model));
+        state.insert("model".into(), shape::model(model));
     }
     let thinking = PiThinkingLevel::parse(&display.thinking).unwrap_or(PiThinkingLevel::Off);
     state.insert("thinkingLevel".into(), thinking.as_str().into());
@@ -158,7 +158,7 @@ pub(super) async fn get_available_models(shared: &Arc<Shared>) -> Outcome {
     let models: Vec<_> = catalog(&mut lease)
         .await?
         .iter()
-        .map(pi_shape::model)
+        .map(shape::model)
         .collect();
     Ok(Data::Value(json!({ "models": models })))
 }
@@ -171,7 +171,7 @@ pub(super) async fn get_available_thinking_levels(shared: &Arc<Shared>) -> Outco
         .iter()
         .find(|model| model.id == state.display.model);
     Ok(Data::Value(
-        json!({ "levels": pi_shape::thinking_levels(model) }),
+        json!({ "levels": shape::thinking_levels(model) }),
     ))
 }
 
@@ -244,7 +244,7 @@ pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
         "toolCalls": stats.tool_calls,
         "toolResults": stats.tool_results,
         "totalMessages": stats.total_messages,
-        "tokens": pi_shape::tokens(&stats.usage),
+        "tokens": shape::tokens(&stats.usage),
         "cost": stats.cost_usd,
     });
     let window = models.display.context_tokens;
@@ -639,7 +639,7 @@ pub(super) async fn get_messages(shared: &Arc<Shared>, record: Value) -> Outcome
                 messages
                     .iter()
                     .flat_map(|message| &message.message.content)
-                    .filter_map(pi_shape::inline_blobs),
+                    .filter_map(shape::inline_blobs),
                 MAX_RPC_OUTPUT_RECORD_BYTES as u64,
                 PAGING_HINT,
             )
@@ -719,8 +719,8 @@ async fn entry_bodies(
                 lease,
                 nodes
                     .iter()
-                    .flat_map(|node| pi_shape::node_blocks(&node.payload))
-                    .filter_map(pi_shape::inline_blobs),
+                    .flat_map(|node| shape::node_blocks(&node.payload))
+                    .filter_map(shape::inline_blobs),
                 MAX_RPC_OUTPUT_RECORD_BYTES as u64,
                 hint,
             )
@@ -845,11 +845,7 @@ pub(super) async fn get_tree(shared: &Arc<Shared>, record: Value) -> Outcome {
         if let Some((label, time)) = labels.get(&node.id) {
             let _ = write!(text, ",\"label\":{}", Value::from(label.as_str()));
             if let Some(time) = time {
-                let _ = write!(
-                    text,
-                    ",\"labelTimestamp\":\"{}\"",
-                    pi_shape::iso_time(*time)
-                );
+                let _ = write!(text, ",\"labelTimestamp\":\"{}\"", shape::iso_time(*time));
             }
         }
         text.push_str(",\"children\":[");

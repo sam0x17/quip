@@ -22,7 +22,7 @@
 
 use crate::rpc::{
     hydrate::{Binding, Hydrated},
-    pi_shape::{self, Bodies, Shaper},
+    shape::{self, Bodies, Shaper},
 };
 use quip_types::{
     BranchId, ChatModel, ContentBlock, ConversationNode, DisplayProfile, Event, EventSequence,
@@ -968,7 +968,7 @@ impl Translator {
                 .models
                 .iter()
                 .find(|model| model.id == display.model)
-                .map_or(Value::Null, pi_shape::model);
+                .map_or(Value::Null, shape::model);
             self.quip(RpcEvent::ModelChanged {
                 seq: self.seq.unwrap_or(self.cursor),
                 model,
@@ -1018,7 +1018,7 @@ impl Translator {
                 });
             }
         }
-        let usage = pi_shape::usage(&preview.usage);
+        let usage = shape::usage(&preview.usage);
         if !preview.thinking.is_empty() || preview.thinking_offset > 0 {
             self.grow(
                 BlockKind::Thinking,
