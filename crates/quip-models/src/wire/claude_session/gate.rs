@@ -17,6 +17,20 @@
 //! A run that failed for its surroundings isn't kept: the step fails
 //! `Transport`, transient, and the next one calibrates again.
 //!
+//! The identity is the file's, so an update behind a stable path, such as a
+//! version manager's shim or a wrapper script, keeps it. Each step checks
+//! the version `system/init` reports against its calibration's
+//! ([`ClaudeSessionGate::version_changed`]): another version ends the step
+//! before its request, transient, or blocked when older than the minimum,
+//! and the binary calibrates afresh before the next one; when that
+//! calibration still sees the old version, the steps run another binary
+//! than the calibration (a wrapper picking the version from the
+//! environment), and steps are refused with `CALIBRATION_FAILED` instead.
+//! A version detected for the chat ([`ClaudeSessionSettings::version`])
+//! that isn't the record's does the same before any step, once per
+//! detected version, which is the only way out of a block kept for an
+//! earlier version behind the same path.
+//!
 //! [`ClaudeSessionGate::observe`] takes each step's audit and drift
 //! (CT §12.4): a changed system prompt, tools or model blocks the binary at
 //! once; a changed conversation recalibrates the model and retries the
@@ -42,7 +56,7 @@ use super::{
     audit::{AuditReport, Finding, Verdict},
     calibrate::{
         BinaryIdentity, CalibrationRecord, CalibrationStore, CalibrationTarget, calibrate,
-        calibration_key, tested, too_old,
+        calibration_key, compare_versions, tested, too_old,
     },
     context::Templates,
 };
@@ -138,6 +152,16 @@ struct Binary {
     /// When a step last left no request records: steps until
     /// [`RECORDS_RECHECK`] after it use the debug-log audit.
     debug_log: Option<Instant>,
+    /// The binary behind the identity reported another version than the
+    /// record's: calibrate afresh before the next step.
+    stale: bool,
+    /// The detected version a mismatch last made stale, so that each one
+    /// calibrates once.
+    rechecked: Option<String>,
+    /// The version a step's `system/init` last reported against the
+    /// record: when the calibration it caused still saw the record's, the
+    /// steps run another binary than the calibration does.
+    reported: Option<String>,
 }
 
 /// One calibration key's state in this daemon (CT §12.4).
@@ -343,20 +367,34 @@ impl ClaudeSessionGate {
             if binary.record.is_none() {
                 binary.record = self.inner.store.load(&identity.hash, &self.inner.quip);
             }
+            if let Some(detected) = &settings.version
+                && binary
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| compare_versions(detected, &record.version).is_ne())
+                && binary.rechecked.as_ref() != Some(detected)
+            {
+                binary.rechecked = Some(detected.clone());
+                binary.stale = true;
+            }
+            let stale = binary.stale;
             if let Some(record) = &binary.record
                 && !record.passed
+                && !stale
             {
                 return Err(blocked(record));
             }
-            let known = binary
-                .record
-                .as_ref()
-                .and_then(|record| record.models.get(&key))
-                .is_some();
-            let probed = binary
-                .record
-                .as_ref()
-                .is_some_and(|record| record.resend_probe);
+            let known = !stale
+                && binary
+                    .record
+                    .as_ref()
+                    .and_then(|record| record.models.get(&key))
+                    .is_some();
+            let probed = !stale
+                && binary
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| record.resend_probe);
             let drifted = binary.keys.get(&key).is_some_and(|state| state.recalibrate);
             (!known || drifted).then_some((probed, known && drifted))
         };
@@ -499,10 +537,58 @@ impl ClaudeSessionGate {
             .or_default()
             .calibrated(after_drift);
         binary.debug_log = None;
+        binary.stale = false;
         // A record that can't be kept still holds for this daemon.
         let _ = self.inner.store.save(&record);
         binary.record = Some(record);
         Ok(())
+    }
+
+    /// Claude Code reported `reported` in a step's `system/init` where the
+    /// step's calibration says [`Prepared::version`]: the binary changed
+    /// behind its identity, as an update behind a shim or a wrapper script
+    /// does. The step fails with the error returned, before its request:
+    /// transient, so that it runs again after the next step's fresh
+    /// calibration, or blocked when `reported` is older than the minimum
+    /// (CT §12.3). When that calibration saw the old version again, the
+    /// steps run another binary than the calibration does, a wrapper that
+    /// picks the version from the environment say, and the step is refused
+    /// instead of calibrating again and again.
+    pub fn version_changed(&self, prepared: &Prepared, reported: &str) -> ModelError {
+        let shared = self.binary(&prepared.identity);
+        let mut binary = lock(&shared.state);
+        // A step prepared before the binary calibrated afresh changes nothing.
+        let current = binary
+            .record
+            .as_ref()
+            .is_none_or(|record| record.version == prepared.version);
+        if too_old(reported) {
+            binary.stale |= current;
+            return version_blocked(reported);
+        }
+        if current && !binary.stale && binary.reported.as_deref() == Some(reported) {
+            // The calibration this version's first step caused saw the
+            // record's version again: another calibration wouldn't differ.
+            return refused(
+                CALIBRATION_FAILED,
+                format!(
+                    "Claude Code is {} when Quip checks it but {reported} when it runs a request, so Quip can't check the binary it runs; point the claude-session program at Claude Code itself, not a wrapper that picks the version",
+                    prepared.version
+                ),
+            );
+        }
+        if current {
+            binary.stale = true;
+            binary.reported = Some(reported.to_owned());
+        }
+        ModelError::transient(
+            ErrorKind::Transport,
+            format!(
+                "Claude Code is {reported} now, not the {} Quip checked; Quip checks it again before the request",
+                prepared.version
+            ),
+            TransientCause::Connect,
+        )
     }
 
     /// Acts on a finished step's audit and drift (CT §12.4): `Some` fails

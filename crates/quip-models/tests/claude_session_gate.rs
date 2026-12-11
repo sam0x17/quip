@@ -448,6 +448,132 @@ async fn the_version_policy() {
     );
 }
 
+/// A Claude Code updated behind a stable path, such as a version manager's
+/// shim or a wrapper script, keeps the file's identity (CT §12.3): the
+/// version its step reports ends the step before its request, transient,
+/// and the next step calibrates it afresh, with the untested version's
+/// notice; one older than the minimum is blocked. A version detected for
+/// the chat that isn't the record's calibrates it again, even out of a
+/// block. Before, the new version ran on the old calibration unchecked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_changed_behind_the_same_path_calibrates_again() {
+    let rig = Rig::new().await;
+    let version = rig.path("version");
+    std::fs::write(&version, "2.1.341").unwrap();
+    let shim = rig.path("bin/claude-shim");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nFAKE_CLAUDE_VERSION=$(cat '{}')\nexport FAKE_CLAUDE_VERSION\nexec '{}' \"$@\"\n",
+            version.display(),
+            env!("CARGO_BIN_EXE_quip-fake-claude")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let provider = rig.provider_with("text", |settings| {
+        settings.program = shim.clone();
+        settings.report_notices = true;
+    });
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    assert!(run(&provider).await.result.is_ok());
+
+    std::fs::write(&version, "2.1.400").unwrap();
+    let step = run(&provider).await;
+    assert_eq!(
+        step.report.init.as_ref().unwrap().version.as_deref(),
+        Some("2.1.400")
+    );
+    let error = step.result.unwrap_err();
+    assert_eq!(
+        (error.kind, error.transient),
+        (ErrorKind::Transport, Some(TransientCause::Connect)),
+        "{error:?}"
+    );
+    assert!(error.message.contains("2.1.400"), "{error:?}");
+    // A request the killed step may have begun meets no scripted response.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let step = run(&provider).await;
+    assert!(step.result.is_ok(), "{:?}", step.result);
+    assert_eq!(
+        step.events[0],
+        ModelEvent::Notice(
+            GateNotice::UntestedVersion {
+                version: "2.1.400".into()
+            }
+            .to_string()
+        )
+    );
+    let records = rig.records();
+    let versions: Vec<&str> = records
+        .iter()
+        .map(|(_, record)| record.version.as_str())
+        .collect();
+    assert_eq!(versions, ["2.1.341", "2.1.400"]);
+    assert_eq!(records[0].1.identity, records[1].1.identity);
+
+    // A restarted daemon takes the newest record.
+    let restarted = rig.gate.store().directory().parent().unwrap().to_owned();
+    let restarted = ClaudeSessionGate::new(&restarted, "test");
+    let mut settings = provider.settings().clone();
+    settings.report_notices = false;
+    let after_restart = ClaudeSessionProvider::new(rig.host.clone(), settings).with_gate(restarted);
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    assert!(run(&after_restart).await.result.is_ok());
+    assert_eq!(rig.records()[1].1.at_ms, records[1].1.at_ms, "not again");
+
+    std::fs::write(&version, "2.1.200").unwrap();
+    for _ in 0..2 {
+        let step = run(&provider).await;
+        let message = refused(&step, VERSION_BLOCKED);
+        assert!(message.contains("2.1.200"), "{message}");
+    }
+    std::fs::write(&version, "2.1.341").unwrap();
+    refused(&run(&provider).await, VERSION_BLOCKED);
+    let detected = rig.provider_with("text", |settings| {
+        settings.program = shim.clone();
+        settings.version = Some("2.1.341".into());
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let step = run(&detected).await;
+    assert!(step.result.is_ok(), "{:?}", step.result);
+}
+
+/// A wrapper that picks the version from the environment runs one
+/// version for the calibration and another for the steps: the step that
+/// sees it calibrates afresh once, and when that calibration sees the old
+/// version again, steps are refused instead of calibrating again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_the_calibration_cannot_reach_is_refused() {
+    let rig = Rig::new().await;
+    let shim = rig.path("bin/claude-picker");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nif [ \"$HOME\" = '{}' ]; then export FAKE_CLAUDE_VERSION=2.1.400; fi\nexec '{}' \"$@\"\n",
+            rig.path("home").display(),
+            env!("CARGO_BIN_EXE_quip-fake-claude")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let provider = rig.provider_with("text", |settings| settings.program = shim.clone());
+    let error = run(&provider).await.result.unwrap_err();
+    assert_eq!(error.transient, Some(TransientCause::Connect), "{error:?}");
+    let first = rig.records()[0].1.at_ms;
+    let message = refused(&run(&provider).await, CALIBRATION_FAILED);
+    assert!(
+        message.contains("2.1.341") && message.contains("2.1.400"),
+        "{message}"
+    );
+    let again = rig.records()[0].1.at_ms;
+    assert_ne!(again, first, "it calibrated afresh once");
+    refused(&run(&provider).await, CALIBRATION_FAILED);
+    assert_eq!(rig.records()[0].1.at_ms, again, "and not again");
+}
+
 /// A conversation Claude Code changed fails the step for a retry and
 /// recalibrates the model; a clean step after that resets the allowance;
 /// a second change in a row blocks the binary, kept on disk.

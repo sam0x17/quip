@@ -236,8 +236,9 @@ impl CalibrationStore {
         &self.directory
     }
 
-    /// The record for the binary `identity` that Quip `quip` made, when one
-    /// was kept and reads.
+    /// The newest record for the binary `identity` that Quip `quip` made,
+    /// when one was kept and reads: behind a stable path the identity can
+    /// hold several versions.
     pub fn load(&self, identity: &str, quip: &str) -> Option<CalibrationRecord> {
         if !plain(identity) {
             return None;
@@ -254,7 +255,8 @@ impl CalibrationStore {
             })
             .filter_map(|entry| fs::read(entry.path()).ok())
             .filter_map(|bytes| serde_json::from_slice::<CalibrationRecord>(&bytes).ok())
-            .find(|record| record.identity == identity && record.quip == quip)
+            .filter(|record| record.identity == identity && record.quip == quip)
+            .max_by_key(|record| record.at_ms)
     }
 
     /// Keeps `record`, owner-only, through a temporary file renamed over
@@ -904,6 +906,31 @@ mod tests {
             ..record
         };
         assert!(store.save(&bad).is_err());
+    }
+
+    /// Behind a stable path one identity holds a record per version it ran:
+    /// the newest is loaded, whichever name the directory lists first.
+    #[test]
+    fn the_newest_record_of_an_identity_is_loaded() {
+        for newest in ["2.1.341", "2.1.400"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = CalibrationStore::new(dir.path());
+            for (version, at_ms) in [("2.1.341", 1), ("2.1.400", 2)] {
+                let at_ms = if version == newest { 3 } else { at_ms };
+                store
+                    .save(&CalibrationRecord {
+                        version: version.into(),
+                        identity: "0123456789abcdef".into(),
+                        quip: "0.1.0".into(),
+                        passed: true,
+                        at_ms,
+                        ..CalibrationRecord::default()
+                    })
+                    .unwrap();
+            }
+            let loaded = store.load("0123456789abcdef", "0.1.0").unwrap();
+            assert_eq!(loaded.version, newest);
+        }
     }
 
     /// A model's calibration is kept per shell: the key names the model and

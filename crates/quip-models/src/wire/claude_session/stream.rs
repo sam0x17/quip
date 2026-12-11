@@ -436,10 +436,27 @@ impl ClaudeSessionStream {
                 self.outcome = Some(result);
                 self.exit();
             }
-            Frame::Init(labels) => self.report.init = Some(labels),
+            Frame::Init(labels) => self.on_init(labels),
             Frame::ApiRetry => self.drift(Drift::ApiRetry),
             Frame::RateLimit(info) => self.report.rate_limit = Some(info),
             Frame::ControlResponse | Frame::Other | Frame::Invalid => {}
+        }
+    }
+
+    /// `system/init`: a version other than the step's calibration's ends
+    /// the step before its request (CT §12.3).
+    fn on_init(&mut self, labels: InitLabels) {
+        let changed = self
+            .audit
+            .as_ref()
+            .and_then(|audit| audit.gate.as_ref())
+            .and_then(|(gate, prepared)| {
+                let reported = labels.version.as_deref()?;
+                (reported != prepared.version).then(|| gate.version_changed(prepared, reported))
+            });
+        self.report.init = Some(labels);
+        if let Some(error) = changed {
+            self.fail(error);
         }
     }
 
