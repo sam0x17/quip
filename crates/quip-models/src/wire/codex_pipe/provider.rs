@@ -406,6 +406,12 @@ impl CodexPipeProvider {
         if !self.settings.catalog.lists(&self.settings.model) {
             return Err(unlisted(&self.settings.model));
         }
+        self.settings.catalog.restore().map_err(|_| {
+            ModelError::new(
+                ErrorKind::Unsupported,
+                "Quip couldn't write the pure Codex catalog for its pipe thread in its state directory",
+            )
+        })?;
         let mut projected = project::project(&request, &self.plan_stripped(strip_seals))?;
         // A step that replays seals keeps its request, to retry it once
         // without them on a bad request about them.

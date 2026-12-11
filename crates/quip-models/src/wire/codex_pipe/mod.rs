@@ -78,7 +78,8 @@ pub use calibrate::{
     too_old,
 };
 pub use catalog::{
-    CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry,
+    CATALOG_RETENTION, CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog,
+    pure_entry,
 };
 pub use encode::{ImageDetail, ImageFacts, ImageFormat, JPEG_QUALITY, check_pairs, fit_images};
 pub use errors::{LOGIN, LOGIN_MESSAGE, RATE_LIMIT_FLOOR_MS, retried_error, turn_error};

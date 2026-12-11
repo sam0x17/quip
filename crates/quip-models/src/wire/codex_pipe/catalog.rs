@@ -6,8 +6,12 @@
 //! each model's request shape (Responses Lite and code-mode models among
 //! them). The file is named by its content and written once per content,
 //! owner-only, so threads with the same catalog share it; the daemon reads it
-//! on `thread/start` through the `model_catalog_json` override. Quip's own
-//! context estimate and compaction keep using the real catalog's windows.
+//! on `thread/start` through the `model_catalog_json` override. Each write of
+//! a catalog already on disk only marks it used, and removes the catalogs no
+//! write has used for [`CATALOG_RETENTION`]; a thread whose catalog went
+//! missing writes it again before it starts ([`CatalogFile::restore`]).
+//! Quip's own context estimate and compaction keep using the real catalog's
+//! windows.
 //!
 //! The override is required: without it, or for a model the file doesn't
 //! list, Codex falls back to its own catalog, which can wrap Quip's tools in
@@ -28,10 +32,16 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, SystemTime},
 };
 
 /// Tells apart temporary files written at once by one process.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// How long a pure catalog, or a temporary file a write left behind, stays
+/// on disk after a write last used it. A catalog changes only when Codex's
+/// catalog or the listed models do, so the directory holds a few files.
+pub const CATALOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The window the pure catalog gives every model, so that Codex never
 /// pre-compacts: it would add a request once history passed 90% of the
@@ -91,6 +101,8 @@ impl std::fmt::Debug for PureCatalog {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CatalogFile {
     path: PathBuf,
+    /// The contents, for [`Self::restore`].
+    bytes: Arc<[u8]>,
     models: Arc<[String]>,
     lite: Arc<[String]>,
     original_detail: Arc<[String]>,
@@ -140,6 +152,20 @@ impl CatalogFile {
 
     pub fn is_empty(&self) -> bool {
         self.models.is_empty()
+    }
+
+    /// Writes the file again if it is gone, as after another Quip removed it
+    /// unused for [`CATALOG_RETENTION`], so that a thread never starts on a
+    /// `model_catalog_json` that names no file.
+    pub fn restore(&self) -> std::io::Result<()> {
+        if fs::symlink_metadata(&self.path).is_ok() {
+            return Ok(());
+        }
+        let Some(directory) = self.path.parent() else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        create_private_dir(directory)?;
+        place(directory, &self.path, &self.bytes)
     }
 }
 
@@ -226,37 +252,110 @@ impl PureCatalog {
     /// `$QUIP_STATE/codex-pipe/catalog`), created owner-only if missing, as
     /// [`Self::file_name`] with mode 0600. The write goes to a temporary file
     /// in the same directory that is then renamed over the name, so the
-    /// daemon never reads a partial file. Returns the file, for the pipe's
-    /// settings.
+    /// daemon never reads a partial file. A file already there with these
+    /// contents and mode is kept and only marked used. Then every other
+    /// catalog, and every temporary file, unused for [`CATALOG_RETENTION`] is
+    /// removed. Returns the file, for the pipe's settings.
     pub fn write(&self, directory: &Path) -> std::io::Result<CatalogFile> {
         create_private_dir(directory)?;
         let path = directory.join(self.file_name());
-        let temporary = directory.join(format!(
-            ".{}.{}.{}.tmp",
-            self.name,
-            std::process::id(),
-            TEMPORARY.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(&self.bytes)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &path)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&temporary);
+        if !mark_used(&path, &self.bytes) {
+            place(directory, &path, &self.bytes)?;
         }
-        written.map(|()| CatalogFile {
+        prune(directory, &path, SystemTime::now());
+        Ok(CatalogFile {
             path,
+            bytes: self.bytes.as_slice().into(),
             models: Arc::clone(&self.models),
             lite: Arc::clone(&self.lite),
             original_detail: Arc::clone(&self.original_detail),
         })
     }
+}
+
+/// Writes `bytes` to `path` in `directory` with mode 0600, through a
+/// temporary file renamed over it.
+fn place(directory: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = directory.join(format!(
+        ".{stem}.{}.{}.tmp",
+        std::process::id(),
+        TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// Whether `path` is a regular owner-only file holding exactly `bytes`;
+/// if so its modification time becomes now, which keeps [`prune`] off it.
+fn mark_used(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o777 != 0o600
+        || metadata.len() != bytes.len() as u64
+        || fs::read(path).ok().as_deref() != Some(bytes)
+    {
+        return false;
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(SystemTime::now()))
+        .is_ok()
+}
+
+/// Removes from `directory` every catalog other than `keep`, and every
+/// temporary file, last modified [`CATALOG_RETENTION`] or more before
+/// `now`. Other files are left alone; a removal that fails is skipped.
+fn prune(directory: &Path, keep: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep || !is_catalog_file(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= CATALOG_RETENTION);
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Whether `name` is one [`PureCatalog::write`] makes: `<16 hex>.json`, or
+/// a `.<16 hex>.….tmp` temporary file.
+fn is_catalog_file(name: &str) -> bool {
+    let hex = |stem: &str| stem.len() == 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if let Some(stem) = name.strip_suffix(".json") {
+        return hex(stem);
+    }
+    name.strip_prefix('.')
+        .filter(|rest| rest.ends_with(".tmp"))
+        .and_then(|rest| rest.get(..16))
+        .is_some_and(hex)
 }
 
 /// Creates `directory` and its missing parents with mode 0700, and sets the
@@ -370,5 +469,118 @@ mod tests {
         assert_eq!(names.len(), 2, "no temporary file is left: {names:?}");
         assert!(!format!("{catalog:?}").contains("gpt-test"));
         assert!(!format!("{file:?}").contains("gpt-test"));
+    }
+
+    fn age(path: &Path, by: Duration) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - by)
+            .unwrap();
+    }
+
+    fn modified(path: &Path) -> SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn a_catalog_already_on_disk_is_only_marked_used() {
+        use std::os::unix::fs::MetadataExt;
+        let state = tempfile::tempdir().unwrap();
+        let directory = state.path().join("catalog");
+        let catalog = PureCatalog::build(&cache(), &["gpt-test"]).unwrap();
+        let file = catalog.write(&directory).unwrap();
+        let inode = fs::metadata(file.path()).unwrap().ino();
+        age(file.path(), Duration::from_secs(3600));
+        let before = modified(file.path());
+        assert_eq!(catalog.write(&directory).unwrap(), file);
+        assert_eq!(
+            fs::metadata(file.path()).unwrap().ino(),
+            inode,
+            "not rewritten"
+        );
+        assert!(modified(file.path()) > before, "marked used");
+        // A file under the name with other contents, or another mode, is
+        // written again.
+        fs::write(file.path(), b"{}").unwrap();
+        catalog.write(&directory).unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), catalog.bytes());
+        fs::set_permissions(file.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        catalog.write(&directory).unwrap();
+        let mode = fs::metadata(file.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_write_removes_the_catalogs_unused_for_the_retention() {
+        let state = tempfile::tempdir().unwrap();
+        let directory = state.path().join("catalog");
+        let old = PureCatalog::build(&cache(), &["gpt-other"]).unwrap();
+        let old = old.write(&directory).unwrap();
+        let recent = PureCatalog::build(&cache(), &["gpt-original"]).unwrap();
+        let recent = recent.write(&directory).unwrap();
+        let leftover = directory.join(".0123456789abcdef.1.0.tmp");
+        let other = directory.join("notes.json");
+        for path in [&leftover, &other] {
+            fs::write(path, b"x").unwrap();
+            age(path, CATALOG_RETENTION + Duration::from_secs(60));
+        }
+        age(old.path(), CATALOG_RETENTION + Duration::from_secs(60));
+        age(recent.path(), CATALOG_RETENTION - Duration::from_secs(3600));
+
+        let current = PureCatalog::build(&cache(), &["gpt-test"]).unwrap();
+        let current = current.write(&directory).unwrap();
+        assert!(current.path().exists());
+        assert!(!old.path().exists(), "unused past the retention");
+        assert!(!leftover.exists(), "a temporary file left behind");
+        assert!(recent.path().exists(), "used within the retention");
+        assert!(other.exists(), "not a file the catalog writes");
+        // The catalog being written is kept however old it was.
+        age(current.path(), CATALOG_RETENTION * 2);
+        let again = PureCatalog::build(&cache(), &["gpt-test"]).unwrap();
+        assert_eq!(again.write(&directory).unwrap(), current);
+        assert!(current.path().exists());
+
+        // A route whose catalog went missing writes it again before its
+        // thread starts.
+        fs::remove_file(old.path()).ok();
+        old.restore().unwrap();
+        assert_eq!(
+            fs::read(old.path()).unwrap(),
+            PureCatalog::build(&cache(), &["gpt-other"])
+                .unwrap()
+                .bytes()
+        );
+        let mode = fs::metadata(old.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let inode = |path: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(path).unwrap().ino()
+        };
+        let before = inode(old.path());
+        old.restore().unwrap();
+        assert_eq!(
+            inode(old.path()),
+            before,
+            "a file still there is left alone"
+        );
+    }
+
+    #[test]
+    fn only_the_files_a_write_makes_count_as_catalog_files() {
+        assert!(is_catalog_file("0123456789abcdef.json"));
+        assert!(is_catalog_file(".0123456789abcdef.42.7.tmp"));
+        for name in [
+            "0123456789abcde.json",
+            "0123456789abcdefa.json",
+            "0123456789abcdeg.json",
+            "0123456789abcdef.toml",
+            ".0123456789abcdef.42.7",
+            ".short.tmp",
+            "provider-notices.json",
+        ] {
+            assert!(!is_catalog_file(name), "{name}");
+        }
     }
 }

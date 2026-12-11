@@ -72,7 +72,9 @@ service_tier     = "default"  # default | inherit | fast | flex
 
 Quip writes nothing under `CODEX_HOME` and never edits Codex's configuration. Each step runs on an ephemeral
 thread that leaves no rollout, history line or thread-list entry; Codex's own log database keeps a few rows per
-thread with no content, and prunes them after 10 days.
+thread with no content, and prunes them after 10 days. The catalog Quip gives its threads lives in Quip's state
+directory under `codex-pipe/catalog`, one small file per set of listed models; Quip removes those no chat has
+used for 7 days.
 
 Quip connects to the daemon only when a chat sends a request to a Codex model (the first such request that
 goes through the pipe carries the one-time notice), when you run `quip provider check codex`, `quip provider doctor codex` or `/login`'s
