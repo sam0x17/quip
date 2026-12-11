@@ -2023,12 +2023,27 @@ async fn an_idle_daemon_probes_an_unmeasured_host_once_its_window_passes() {
     let run = run_until(&mut client, |run| run.automatic && run.phase.is_finished()).await;
     assert!(started.elapsed() >= window, "{:?}", started.elapsed());
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    // The limits before it tell clients this daemon ran it.
+    assert!(run.before.is_some(), "{run:?}");
     assert_eq!(run.after.as_ref().unwrap().context_tokens, 524_288);
     assert_eq!(harness.receipt().unwrap().context_tokens, 524_288);
     let record = crate::capacity::auto_probe::read_auto_probe(&harness.paths.state)
         .unwrap()
         .unwrap();
     assert_eq!(record.run_id, run.run_id);
+    harness.stop().await;
+    // The next daemon reads the run back from its record, still automatic
+    // but with nothing from before it.
+    let mut client = harness.start().await;
+    let recorded = capacity(&mut client, CapacityCommand::Status)
+        .await
+        .run
+        .unwrap();
+    assert_eq!(recorded.run_id, run.run_id);
+    assert!(
+        recorded.automatic && recorded.before.is_none(),
+        "{recorded:?}"
+    );
     harness.stop().await;
 
     // Within a day of that attempt, a host that is unmeasured again waits.

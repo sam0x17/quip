@@ -455,6 +455,7 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
     measured.run = Some(CapacityRun {
         phase: CapacityPhase::Applied,
         progress: None,
+        before: Some(summary(262_144, false)),
         after: Some(summary(524_288, true)),
         automatic: true,
         ..run(CapacityPhase::Applied, 6)
@@ -497,6 +498,74 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
         app.probe.banner.as_deref(),
         Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU")
     );
+}
+
+/// An automatic run's outcome shows in each terminal of the daemon that
+/// ran it until one dismisses it, and then in no later terminal. A run the
+/// next daemon reads back from the record, with nothing from before it, is
+/// an earlier daemon's: its outcome gives way to the offer when that
+/// daemon runs unmeasured, as after a host change.
+#[test]
+fn an_automatic_outcome_is_dismissed_for_every_terminal_and_ends_with_its_daemon() {
+    let state = tempfile::tempdir().unwrap();
+    let terminal = || {
+        let mut app = attached();
+        app.probe = crate::app::probe::Probe::new(Some(state.path()));
+        app
+    };
+    let (actions, _messages) = mpsc::channel(8);
+    let mut measured = status(None);
+    measured.auto_probe = AutoProbe::Idle;
+    measured.current = Some(summary(524_288, true));
+    measured.run = Some(CapacityRun {
+        phase: CapacityPhase::Applied,
+        progress: None,
+        before: Some(summary(262_144, false)),
+        after: Some(summary(524_288, true)),
+        automatic: true,
+        ..run(CapacityPhase::Applied, 6)
+    });
+    let outcome = "The daemon measured this host's capacity while it was idle: chats now use up \
+                   to 524,288 tokens.";
+    let (mut first, mut second) = (terminal(), terminal());
+    capacity(&mut first, measured.clone());
+    capacity(&mut second, measured.clone());
+    assert_eq!(first.probe.banner.as_deref(), Some(outcome));
+    assert_eq!(second.probe.banner.as_deref(), Some(outcome));
+    press(&mut first, &actions, KeyCode::Esc);
+    capacity(&mut first, measured.clone());
+    assert!(first.probe.banner.is_none());
+    // A terminal opened later does not show it again.
+    let mut later = terminal();
+    capacity(&mut later, measured.clone());
+    assert!(later.probe.banner.is_none(), "{:?}", later.probe.banner);
+
+    // The next daemon reads the run back from its record, runs on the
+    // fallback after a host change, and offers a probe instead.
+    let mut restarted = status(None);
+    restarted.auto_probe = AutoProbe::Idle;
+    restarted.run = Some(CapacityRun {
+        run_id: "r2".into(),
+        phase: CapacityPhase::Applied,
+        progress: None,
+        automatic: true,
+        ..run(CapacityPhase::Applied, 6)
+    });
+    let mut next = terminal();
+    next.update(Update::Capacity {
+        status: Ok(Box::new(restarted)),
+        generation: Some("0193a0b0-0000-7000-8000-00000000000b".into()),
+        requested: false,
+    });
+    let banner = next.probe.banner.clone().unwrap();
+    assert!(
+        banner.starts_with("This host's capacity is not measured"),
+        "{banner}"
+    );
+    // The dismissals before it are kept beside the offer's.
+    press(&mut next, &actions, KeyCode::Esc);
+    let saved = std::fs::read_to_string(state.path().join("probe-banner-dismissed")).unwrap();
+    assert_eq!(saved, "r1\n0193a0b0-0000-7000-8000-00000000000b\n");
 }
 
 /// The context row names an unmeasured or stale ceiling and offers a

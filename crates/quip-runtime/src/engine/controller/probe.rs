@@ -267,7 +267,9 @@ fn ended_run(mut run: CapacityRun) -> CapacityRun {
     run
 }
 
-/// A recorded run, as a client sees it.
+/// A recorded run, as a client sees it. It carries no limits from before
+/// it, unlike a run this daemon ended, which tells clients such as the TUI
+/// banner that an earlier daemon ran it.
 fn recorded_run(run: &ProbeRun) -> CapacityRun {
     CapacityRun {
         run_id: run.run_id.clone(),

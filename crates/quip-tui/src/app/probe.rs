@@ -9,10 +9,11 @@
 //! its conservative unmeasured context shows a banner offering `/probe`
 //! until it is dismissed (`auto_probe = "prompt"`, the default, and
 //! `"idle"`, which also says the daemon measures it when idle and then
-//! reports the automatic run's outcome; `"off"` shows none). The engine's
-//! capacity health shows in the same place first: a ceiling held lower
-//! after capacity errors, a load kept partly on the CPU, and, unless
-//! `auto_probe = "off"`, a measurement repeated spills made suspect.
+//! reports the outcome of an automatic run that daemon ended; `"off"` shows
+//! none). Dismissing the offer or an outcome holds in later terminals too.
+//! The engine's capacity health shows in the same place first: a ceiling
+//! held lower after capacity errors, a load kept partly on the CPU, and,
+//! unless `auto_probe = "off"`, a measurement repeated spills made suspect.
 
 use super::{
     models::grouped,
@@ -38,9 +39,12 @@ const USAGE: &str = "Usage: /probe [context|instances|dry-run|status|cancel]";
 const INSTANCES_NOTE: &str = "This terminal cannot check the instance count by itself: Start \
                               probe runs a full probe, which also measures the context. `quip \
                               probe --instances-only` checks the count without a probe.";
-/// The file that remembers the daemon generation whose banner was
-/// dismissed, so a later terminal does not show it again.
+/// The file that remembers the daemon generations whose offer and the
+/// automatic runs whose outcome were dismissed, one per line, so a later
+/// terminal does not show them again.
 const BANNER_FILE: &str = "probe-banner-dismissed";
+/// The dismissals the file keeps, newest last.
+const BANNER_FILE_KEYS: usize = 16;
 
 /// What a key in the modal asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,32 +123,61 @@ pub(super) struct Probe {
     pub(super) refetch: bool,
     /// The banner's text while it shows.
     pub(super) banner: Option<String>,
-    /// What dismissing the banner remembers: the daemon generation for the
-    /// unmeasured host's offer, the notice or run otherwise.
-    banner_key: Option<String>,
+    /// What dismissing the banner remembers.
+    banner_key: Option<BannerKey>,
     /// A background status read is wanted: for the banner once a chat is
     /// open, after a settings save, and when `/model` opens.
     pub(super) check: bool,
     /// The last refusal of a background read, said once.
     background_error: Option<String>,
-    /// Generations whose banner this terminal dismissed or showed the probe
-    /// for.
+    /// Banners this terminal or, for offers and automatic outcomes, an
+    /// earlier one dismissed, by [`BannerKey::key`].
     dismissed: Vec<String>,
-    /// Where the dismissed generation is remembered, when the terminal has
-    /// a state directory.
+    /// Where dismissed offers and outcomes are remembered, when the
+    /// terminal has a state directory.
     banner_file: Option<PathBuf>,
+}
+
+/// What dismissing the banner remembers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BannerKey {
+    /// The unmeasured host's offer, by daemon generation.
+    Offer(String),
+    /// An automatic run's outcome, by run ID.
+    Outcome(String),
+    /// A capacity health notice, by daemon generation and text. Each
+    /// terminal says it again.
+    Health(String),
+}
+
+impl BannerKey {
+    fn key(&self) -> &str {
+        match self {
+            Self::Offer(key) | Self::Outcome(key) | Self::Health(key) => key,
+        }
+    }
+}
+
+/// The dismissals in the banner file at `path`, oldest first.
+fn read_dismissed(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Probe {
     pub(super) fn new(state: Option<&Path>) -> Self {
         let banner_file = state.map(|state| state.join(BANNER_FILE));
         let dismissed = banner_file
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty())
-            .into_iter()
-            .collect();
+            .as_deref()
+            .map(read_dismissed)
+            .unwrap_or_default();
         Self {
             banner_file,
             dismissed,
@@ -364,21 +397,25 @@ impl Probe {
             .flatten()
             .find(|notice| !self.dismissed.contains(&format!("{generation} {notice}")))
         {
-            self.banner_key = Some(format!("{generation} {notice}"));
+            self.banner_key = Some(BannerKey::Health(format!("{generation} {notice}")));
             self.banner = Some(notice);
             return;
         }
         if !notifies {
             return;
         }
-        // The outcome of a probe the daemon ran by itself, once.
+        // The outcome of a probe this daemon ran by itself, until dismissed
+        // in any terminal. A run the daemon ended carries the limits from
+        // before it; one read back from the run record after a restart does
+        // not, and an earlier daemon's outcome gives way to the offer below,
+        // since the host may have changed since.
         if let Some(run) = status
             .run
             .as_ref()
-            .filter(|run| run.automatic && run.phase.is_finished())
+            .filter(|run| run.automatic && run.phase.is_finished() && run.before.is_some())
         {
             if !self.dismissed.contains(&run.run_id) {
-                self.banner_key = Some(run.run_id.clone());
+                self.banner_key = Some(BannerKey::Outcome(run.run_id.clone()));
                 self.banner = Some(automatic_outcome(run));
             }
             return;
@@ -399,7 +436,7 @@ impl Probe {
         } else {
             ""
         };
-        self.banner_key = Some(generation.clone());
+        self.banner_key = Some(BannerKey::Offer(generation.clone()));
         self.banner = Some(format!(
             "This host's capacity is not measured: chats use a conservative {}-token context.{idle} \
              /probe measures it{} ({}).",
@@ -409,23 +446,34 @@ impl Probe {
         ));
     }
 
-    /// Hide the banner for this daemon generation, here and in later
-    /// terminals.
+    /// Hide the banner here, and an offer or an automatic outcome in later
+    /// terminals too.
     pub(super) fn dismiss_banner(&mut self) {
         self.banner = None;
-        let Some(key) = self.banner_key.take() else {
+        let Some(banner) = self.banner_key.take() else {
             return;
         };
+        let key = banner.key().to_owned();
         if !self.dismissed.contains(&key) {
             self.dismissed.push(key.clone());
         }
-        // Later terminals remember the unmeasured host's offer; health and
-        // automatic results are said again in each.
-        if self.generation.as_ref() == Some(&key)
-            && let Some(path) = &self.banner_file
-        {
-            let _ = std::fs::write(path, format!("{key}\n"));
+        // Health is said again in each terminal.
+        if matches!(banner, BannerKey::Health(_)) {
+            return;
         }
+        let Some(path) = &self.banner_file else {
+            return;
+        };
+        // Another terminal may have added its own since this one started.
+        let mut kept = read_dismissed(path);
+        kept.retain(|line| *line != key);
+        kept.push(key);
+        let excess = kept.len().saturating_sub(BANNER_FILE_KEYS);
+        let text: String = kept[excess..]
+            .iter()
+            .map(|key| format!("{key}\n"))
+            .collect();
+        let _ = std::fs::write(path, text);
     }
 
     /// A key while the modal shows.
