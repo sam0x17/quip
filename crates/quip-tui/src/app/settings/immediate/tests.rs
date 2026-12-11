@@ -18,6 +18,8 @@ use tokio::sync::watch;
 struct Recording {
     drafts: Mutex<Vec<Option<Draft>>>,
     noted: Mutex<Vec<String>>,
+    /// How many keys had been noted when each draft save started.
+    noted_before_save: Mutex<Vec<usize>>,
 }
 
 impl Session for Recording {
@@ -27,6 +29,8 @@ impl Session for Recording {
 
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
         Box::pin(async move {
+            let noted = self.noted.lock().unwrap().len();
+            self.noted_before_save.lock().unwrap().push(noted);
             self.drafts.lock().unwrap().push(draft);
             Ok(crate::settings::Applied {
                 message: "Settings saved.".into(),
@@ -1037,6 +1041,64 @@ async fn the_preset_saves_thinking_at_once_and_the_switches_with_the_draft() {
     assert_eq!(saved.appearance.collapse, quip_types::Collapse::none());
     assert!(host.writes().is_empty());
     assert!(app.thinking);
+}
+
+/// A draft save waits for the saves of the rows that save at once that
+/// are still running or queued, so the panel's session has moved past
+/// each of them before the draft's save compares the file. Escape while
+/// it waits cancels it without saving.
+#[tokio::test]
+async fn a_draft_save_waits_for_the_writes_not_finished() {
+    for cancel in [false, true] {
+        let (mut app, host, release) = opened(true, Vec::new());
+        let (actions, _) = mpsc::channel(4);
+        open(&mut app, MainRow::Context, &actions);
+        // Block images, then a draft change in the same table.
+        choose(&mut app, 1, &actions);
+        app.settings.as_mut().unwrap().draft.context.reserve_tokens = Some(4096);
+        press(&mut app, KeyCode::Esc, &actions);
+        choose(&mut app, MainRow::Save.index(), &actions);
+        assert!(modal(&app).pending());
+        for _ in 0..20 {
+            app.poll_settings(&actions);
+            tokio::task::yield_now().await;
+        }
+        assert!(host.session.drafts.lock().unwrap().is_empty());
+        assert!(host.session.noted.lock().unwrap().is_empty());
+        if cancel {
+            press(&mut app, KeyCode::Esc, &actions);
+        }
+        release.send(true).unwrap();
+        for _ in 0..200 {
+            app.poll_settings(&actions);
+            if !app.settings.as_ref().is_some_and(Modal::pending) && !app.preference_writes.saving()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!app.preference_writes.saving());
+        assert_eq!(
+            host.writes(),
+            [recorded("images.block_images", "false", "true")]
+        );
+        assert_eq!(*host.session.noted.lock().unwrap(), ["images.block_images"]);
+        if cancel {
+            assert!(host.session.drafts.lock().unwrap().is_empty());
+            assert!(app.settings.is_some());
+            assert_eq!(
+                modal(&app).error.as_deref(),
+                Some("Settings save cancelled.")
+            );
+        } else {
+            assert!(app.settings.is_none());
+            // The write was noted before the draft's save started.
+            assert_eq!(*host.session.noted_before_save.lock().unwrap(), [1]);
+            let drafts = host.session.drafts.lock().unwrap();
+            let saved = drafts[0].as_ref().expect("a draft with changes");
+            assert_eq!(saved.context.reserve_tokens, Some(4096));
+        }
+    }
 }
 
 /// `/settings` is the only settings command, and its completion entry the

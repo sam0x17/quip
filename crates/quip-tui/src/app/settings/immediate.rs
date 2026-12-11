@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub(super) const CHANGED_ELSEWHERE: &str = "Settings changed elsewhere. Reopen /settings.";
 /// How long quitting waits for the saves not finished yet.
@@ -433,6 +433,10 @@ pub(in crate::app) struct PreferenceWrites {
     /// The chat's level a refused save restores, with its model, once the
     /// chat change in flight has its answer.
     revert: Option<(String, ChatLevel)>,
+    /// Whether a save is running or queued. It turns `false` only after
+    /// the last one told an open panel's session about itself, so a draft
+    /// save that waits for it starts from the terminal's own writes.
+    busy: watch::Sender<bool>,
 }
 
 impl PreferenceWrites {
@@ -440,6 +444,11 @@ impl PreferenceWrites {
     /// restore the chat's level, which the draw tick polls.
     pub(in crate::app) fn saving(&self) -> bool {
         self.queue.outstanding().next().is_some() || self.revert.is_some()
+    }
+
+    /// Follows whether a save is running or queued.
+    pub(in crate::app) fn watch(&self) -> watch::Receiver<bool> {
+        self.busy.subscribe()
     }
 
     /// The layout to switch the terminal to, once.
@@ -685,8 +694,17 @@ impl App {
         self.apply_ui(ui);
     }
 
-    /// Starts the next queued save when none is running.
+    /// Starts the oldest queued save unless one is running, then says
+    /// whether any is left for a draft save to wait for.
     fn start_preference_write(&mut self) {
+        self.start_next_write();
+        let busy = self.preference_writes.queue.outstanding().next().is_some();
+        self.preference_writes
+            .busy
+            .send_if_modified(|was| std::mem::replace(was, busy) != busy);
+    }
+
+    fn start_next_write(&mut self) {
         let queue = &mut self.preference_writes.queue;
         if queue.running.is_some() {
             return;

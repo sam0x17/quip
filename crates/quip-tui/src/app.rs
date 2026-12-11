@@ -747,6 +747,7 @@ impl App {
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
             Ok(mut modal) => {
                 modal.follow_daemon(self.models.state(), source.display_profile(paths));
+                modal.wait_for_writes(self.preference_writes.watch());
                 self.settings = Some(modal);
                 self.prepare_preferences();
                 self.status.clear();

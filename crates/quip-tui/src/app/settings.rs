@@ -180,6 +180,10 @@ pub(super) struct Modal {
     external_alias: Option<String>,
     error: Option<String>,
     result: Option<PendingSave>,
+    /// Whether this terminal still runs or queues a save of a row that
+    /// saves at once. A draft save waits until none is left, so the
+    /// session has moved past each of them before it compares the file.
+    writes: Option<watch::Receiver<bool>>,
 }
 
 struct PendingSave {
@@ -290,7 +294,15 @@ impl Modal {
             external_alias: profile.map(|profile| profile.model.clone()),
             error: None,
             result: None,
+            writes: None,
         })
+    }
+
+    /// Makes a draft save wait for the saves of the rows that save at
+    /// once, which `writes` reads `true` for while any is running or
+    /// queued.
+    pub(super) fn wait_for_writes(&mut self, writes: watch::Receiver<bool>) {
+        self.writes = Some(writes);
     }
 
     /// Follows the daemon: the chat's model state gives the context
@@ -1292,6 +1304,12 @@ impl Modal {
         (rows, cursor)
     }
 
+    /// Saves the draft, or applies the saved settings when nothing
+    /// changed. The save first waits for the saves of the rows that save
+    /// at once still running or queued, since each tells the session
+    /// about itself when it finishes; a save that started before that
+    /// would find the terminal's own write in the file and refuse it as
+    /// another client's change.
     fn save(&mut self) {
         let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
@@ -1302,7 +1320,25 @@ impl Modal {
             control: control.clone(),
             progress,
         });
+        let writes = self.writes.clone();
         tokio::spawn(async move {
+            if let Some(mut writes) = writes {
+                let cancelled = control.cancellation().clone();
+                tokio::select! {
+                    // Without the terminal's queue, nothing is left to wait for.
+                    _ = writes.wait_for(|busy| !*busy) => {}
+                    () = cancelled.cancelled() => {
+                        let _ = sender.send(Outcome {
+                            message: "Settings save cancelled.".into(),
+                            close: false,
+                            profile: None,
+                            saved: None,
+                            appearance: None,
+                        });
+                        return;
+                    }
+                }
+            }
             let outcome = match session.save_with_progress(draft, control).await {
                 Ok(applied) => Outcome {
                     message: applied.message,

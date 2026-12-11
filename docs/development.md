@@ -3647,7 +3647,10 @@ panel closes finish, and report a failure the same way. Quitting waits up to
 five seconds for the saves not finished yet. The panel's draft moves past
 each save this terminal makes, so a later **Save and apply changes** neither
 conflicts with it nor writes over it; a change another client saves in the
-same table still makes that save stop with a conflict.
+same table still makes that save stop with a conflict. **Save and apply
+changes** pressed while one of these saves is still running or queued shows
+`Preparing settings...` and starts once the last of them has finished, and
+Esc meanwhile cancels it with `Settings save cancelled.`
 
 **Thinking per model** opens the page `Thinking level per model`, which lists
 the chat's models as `<id> [<provider>]: <level>`, with `default` for a model
