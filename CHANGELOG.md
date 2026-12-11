@@ -10,6 +10,11 @@ journal format or the library APIs.
 
 ### Added
 
+- A second built-in skill, `theme-authoring`, has the model create, edit or
+  install terminal themes and check each change with `quip theme check`. It
+  ships the built-in `dark` and `light` themes as starting points and a JSON
+  schema of the theme format. Like other skills, only its one-sentence
+  description enters the prompt until it is loaded.
 - `quip theme check [PATH...]` loads theme files by the terminal's rules,
   names each theme that loads, and prints the `[Theme conflicts]` lines the
   terminal would show for the rest, exiting 1 on any problem. Without a path

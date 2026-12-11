@@ -5430,6 +5430,11 @@ says `No models available.` and to start the daemon or run `quip setup`.
 
 ### Theme files
 
+The built-in `theme-authoring` skill (see [Skills and captured
+environments](#skills-and-captured-environments)) walks the model through
+creating, changing and installing these files, and has it run `quip theme
+check`, below, after each change.
+
 When it starts, the terminal gathers theme files in the reference agent's order, and the
 first file to claim a name keeps it:
 
@@ -6112,24 +6117,43 @@ starts, without a daemon restart. The terminal's startup listing shows the
 same skills under `[Skills]`, and a skill whose name an earlier source took
 under `[Skill warnings]`.
 
-Quip ships one skill, `conversation-transfer`, which drives `quip session
-external list`, `quip session import --from` and `quip session export --to`
-([guide](interchange.md)). Its text
-is embedded in the binary (`crates/quip-tools/src/skills/builtin/`). When the
-daemon starts, or at the first turn after saved settings turn the built-in
-skills on, it writes the file to
-`<state>/skills/builtin/<version>/conversation-transfer/SKILL.md`: the folders
-owner-only (0700), the file 0644, through a temporary file and a rename, and
-only when the bytes on disk differ. Discovery searches that root after every
-other one, so a skill of your own named `conversation-transfer` replaces it
-without a warning, and the frontmatter keeps to the Agent Skills fields
-(`name`, `description`, `license`, `compatibility`, string
-`metadata`). `builtin = false` stops both the writing and the offering, and
-`disabled_skills = ["conversation-transfer"]` hides it alone. Like the other
-roots, it is searched only for chats whose captured environment has `HOME`.
-The key is written only while it is `false`. A build from before the built-in
-skills refuses a file that has it, so turn it back on, or remove it, before
-rolling back to one.
+Quip ships two skills. `conversation-transfer` drives `quip session external
+list`, `quip session import --from` and `quip session export --to`
+([guide](interchange.md)). `theme-authoring` creates, edits and installs
+terminal themes (see [Theme files](#theme-files)) and checks each change with
+`quip theme check`; beside its `SKILL.md` it ships `dark.json` and
+`light.json`, the terminal's built-in themes byte for byte, and
+`theme.schema.json`, a JSON schema of the theme format that
+`quip_tui::theme_files::schema` builds from the loader's own key and role
+lists. Their text is embedded in the binary
+(`crates/quip-tools/src/skills/builtin/`). When the daemon starts, or at the
+first turn after saved settings turn the built-in skills on, it writes each
+skill to `<state>/skills/builtin/<version>/<name>/`, its other files first and
+its `SKILL.md` last: the folders owner-only (0700), the files 0644, each
+through a temporary file and a rename, and only when the bytes on disk differ.
+The root is per version, so a file that an earlier build of the same version
+shipped and a later one dropped stays behind unread, and a new version starts
+a new root. Discovery searches that root after every other one, so a skill of
+your own with either name replaces the built-in one without a warning, and
+the frontmatter keeps to the Agent Skills fields (`name`, `description`,
+`license`, `compatibility`, string `metadata`). As with any skill, only the
+name, description and path enter the system prompt; the theme skill's
+description is one sentence of at most 160 characters, which a test holds it
+to. `builtin = false` stops both the writing and the offering, and
+`disabled_skills = ["theme-authoring"]`, for example, hides one alone. Like
+the other roots, it is searched only for chats whose captured environment has
+`HOME`. The key is written only while it is `false`. A build from before the
+built-in skills refuses a file that has it, so turn it back on, or remove it,
+before rolling back to one.
+
+quip-cli's `theme_skill` test holds the theme skill to the terminal: its two
+themes must match the built-in ones byte for byte and load, its schema must be
+the generated one, and its list of color roles must name every role the
+loader knows, in the loader's order, marking optional exactly the roles with
+a fallback. It then follows the skill's steps through `sh` with the `quip`
+commands the skill names. After changing the built-in themes or the loader's
+roles, `QUIP_UPDATE_GOLDENS=1 cargo test -p quip-cli --test theme_skill`
+rewrites the three files; the role list in `SKILL.md` is edited by hand.
 
 Enter `/skill:name args` to send a skill's instructions yourself. The name
 runs to the first space, and the terminal drops trailing whitespace before

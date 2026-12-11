@@ -46,11 +46,33 @@ pub struct BuiltinFile {
 }
 
 /// Every built-in skill, in the order they are written.
-pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[BuiltinSkill {
-    name: "conversation-transfer",
-    markdown: include_str!("builtin/conversation-transfer/SKILL.md"),
-    files: &[],
-}];
+pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
+    BuiltinSkill {
+        name: "conversation-transfer",
+        markdown: include_str!("builtin/conversation-transfer/SKILL.md"),
+        files: &[],
+    },
+    // Its two themes are the terminal's built-in ones and its schema is the
+    // one quip-tui generates; quip-cli's tests hold them to both.
+    BuiltinSkill {
+        name: "theme-authoring",
+        markdown: include_str!("builtin/theme-authoring/SKILL.md"),
+        files: &[
+            BuiltinFile {
+                name: "dark.json",
+                contents: include_str!("builtin/theme-authoring/dark.json"),
+            },
+            BuiltinFile {
+                name: "light.json",
+                contents: include_str!("builtin/theme-authoring/light.json"),
+            },
+            BuiltinFile {
+                name: "theme.schema.json",
+                contents: include_str!("builtin/theme-authoring/theme.schema.json"),
+            },
+        ],
+    },
+];
 
 impl BuiltinSkill {
     /// The built-in skill named `name`.
@@ -322,6 +344,30 @@ mod tests {
             }
         }
         assert_eq!(BuiltinSkill::named("no-such-skill"), None);
+    }
+
+    /// The theme skill's index entry stays one short sentence, since only
+    /// its name, description and path enter every chat's system prompt, and
+    /// its text names each file it ships.
+    #[test]
+    fn the_theme_skill_has_a_one_sentence_description_and_names_its_files() {
+        let skill = BuiltinSkill::named("theme-authoring").unwrap();
+        let (mapping, body) = frontmatter(skill.markdown);
+        let description = string(&mapping, "description").unwrap();
+        assert!(description.chars().count() <= 160, "{description}");
+        assert!(description.ends_with('.'), "{description}");
+        assert!(
+            !description
+                .trim_end_matches('.')
+                .contains(['.', ';', ':', '\n']),
+            "one plain sentence: {description}"
+        );
+        let names: Vec<_> = skill.files.iter().map(|file| file.name).collect();
+        assert_eq!(names, ["dark.json", "light.json", "theme.schema.json"]);
+        for name in names {
+            assert!(body.contains(&format!("`{name}`")), "{name}");
+        }
+        assert!(!skill.markdown.contains("://"), "no URLs");
     }
 
     const WITH_FILES: &[BuiltinSkill] = &[BuiltinSkill {

@@ -99,6 +99,8 @@ async fn the_daemon_writes_the_built_in_skill_at_start_and_offers_it() {
         "only the metadata is offered until the skill is loaded"
     );
 
+    theme_skill_is_offered_by_its_index_entry_alone(&system, &root);
+
     // A restart with the same bytes leaves the file alone.
     let inode = fs::metadata(&file).unwrap().ino();
     let (daemon, _client) = fixture
@@ -108,12 +110,71 @@ async fn the_daemon_writes_the_built_in_skill_at_start_and_offers_it() {
     assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
 }
 
+/// The theme skill's files are written beside its `SKILL.md`, and a chat
+/// that never loads it gets only its index entry: its name, its short
+/// description and the file's path. Nothing of its text or its files reaches
+/// the system prompt.
+fn theme_skill_is_offered_by_its_index_entry_alone(system: &str, root: &std::path::Path) {
+    let skill = quip_tools::skills::BuiltinSkill::named("theme-authoring").unwrap();
+    let folder = root.join(skill.name);
+    assert_eq!(
+        fs::read_to_string(folder.join("SKILL.md")).unwrap(),
+        skill.markdown
+    );
+    for file in skill.files {
+        let path = folder.join(file.name);
+        assert_eq!(fs::read_to_string(&path).unwrap(), file.contents);
+        assert_eq!(mode(&path), 0o644, "{}", path.display());
+    }
+
+    // The index is the JSON array after the skills preamble.
+    let start = system
+        .find("[{\"name\":")
+        .expect("the skill index is offered");
+    let index: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&system[start..])
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    let entry = index
+        .iter()
+        .find(|entry| entry["name"] == skill.name)
+        .expect("the theme skill is offered");
+    let description = entry["description"].as_str().unwrap();
+    assert!(description.chars().count() <= 160, "{description}");
+    let path = entry["path"].as_str().unwrap();
+    assert!(path.ends_with("/theme-authoring/SKILL.md"), "{path}");
+    let size = serde_json::to_string(entry).unwrap().len() - path.len();
+    assert!(
+        size <= 300,
+        "the index entry without its path is {size} bytes"
+    );
+
+    let body = &skill.markdown[skill.markdown.find("\n---\n").unwrap() + 5..];
+    for line in body.lines().filter(|line| line.len() > 20) {
+        assert!(
+            !system.contains(line),
+            "the body reached the prompt: {line}"
+        );
+    }
+    for file in skill.files {
+        assert!(
+            !system.contains(file.name),
+            "{} reached the prompt",
+            file.name
+        );
+    }
+    assert!(!system.contains("okhsl("), "a theme reached the prompt");
+}
+
 #[tokio::test]
 async fn turning_the_built_in_skills_off_neither_writes_nor_offers_them() {
     let fixture = Fixture::new();
     let system = first_request_system(&fixture, false).await;
     assert!(!fixture.paths.state.join("skills").exists());
-    assert!(!system.contains(NAME), "{system}");
+    for skill in quip_tools::skills::BUILTIN_SKILLS {
+        assert!(!system.contains(skill.name), "{system}");
+    }
 }
 
 /// `skills` applies at the next turn, so turning the built-in skills on in
