@@ -7,6 +7,7 @@ pub(crate) mod environment;
 mod extension_commands;
 pub(crate) mod goals;
 mod jobs;
+mod supersede;
 mod user_shell;
 pub(crate) use agents::MailViews;
 pub(crate) use branch_summary::SummaryHistory;
@@ -904,14 +905,10 @@ impl Supervisor {
                 "a retired ephemeral run already recorded external effects",
             ));
         }
-        // A resumed run, or the paused one a new turn replaces, may still
-        // have its executor cleaning up.
-        let finishing = match &request.command {
-            Command::ResumeRun { run_id, .. } => Some(*run_id),
-            Command::BeginTurn { supersede, .. } => supersede.map(|lease| lease.run_id),
-            _ => None,
-        };
-        if finishing.is_some_and(|run_id| self.active.contains_key(&run_id)) {
+        // The run's own executor may be what holds the limit.
+        if supersede::finishing_run(&request.command)
+            .is_some_and(|run_id| self.active.contains_key(&run_id))
+        {
             return Err(protocol(
                 ErrorCode::Busy,
                 "previous executor is still finishing; retry the same command ID",
