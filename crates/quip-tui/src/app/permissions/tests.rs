@@ -124,6 +124,24 @@ fn the_selector_follows_the_thinking_selector_rows() {
     });
     app.command("/thinking", &actions);
     let (thinking, thinking_cursor) = app.model_rows(100, 30).unwrap();
+    // In unit tests the model controls draw each palette role in a color of
+    // its own, so the thinking selector's styles are read back as the roles.
+    let as_palette = |style: ratatui::style::Style| {
+        ["accent", "muted", "dim", "text"]
+            .into_iter()
+            .find(|name| super::super::models::tests::role(name) == style)
+            .map_or(style, crate::palette::role)
+    };
+    let thinking: Vec<Line<'static>> = thinking
+        .into_iter()
+        .map(|mut line| {
+            line.style = as_palette(line.style);
+            for span in &mut line.spans {
+                span.style = as_palette(span.style);
+            }
+            line
+        })
+        .collect();
     press(&mut app, KeyCode::Esc, &actions);
     assert!(app.models.modal.is_none());
 
@@ -149,7 +167,9 @@ fn the_selector_follows_the_thinking_selector_rows() {
     assert_eq!(rows.len(), thinking.len());
     let thinking_text = text(&thinking);
     assert_eq!(thinking_text[1], " Thinking Level");
-    for index in [0, 3, 4, rows.len() - 2, rows.len() - 1] {
+    // The thinking selector's hint also names Ctrl+S, which saves the level
+    // as the default.
+    for index in [0, 3, 4, rows.len() - 2] {
         assert_eq!(text(&rows)[index], thinking_text[index], "row {index}");
     }
     // Rows, then the selected and an unselected item, styled alike.
@@ -157,7 +177,7 @@ fn the_selector_follows_the_thinking_selector_rows() {
         let spans: Vec<_> = line.spans.iter().map(|span| span.style).collect();
         (line.style, spans)
     };
-    for index in [0, 1, 2, 3, 4, rows.len() - 2, rows.len() - 1] {
+    for index in [0, 1, 2, 3, 4, rows.len() - 2] {
         assert_eq!(
             styles(&rows[index]),
             styles(&thinking[index]),

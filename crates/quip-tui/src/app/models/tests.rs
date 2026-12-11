@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 /// Each palette role as a color of its own, which the model controls draw
 /// with in unit tests.
-pub(super) fn role(name: &str) -> ratatui::style::Style {
+pub(in crate::app) fn role(name: &str) -> ratatui::style::Style {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     name.hash(&mut hasher);

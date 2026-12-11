@@ -255,7 +255,10 @@ mod tests {
         let mut app = App::default();
         app.apply_startup_settings(Err("invalid settings: \u{1b}[31mbad".into()));
         assert_eq!(app.preferences.ui, UiPreferences::default());
-        assert!(app.thinking);
+        assert_eq!(
+            app.thinking,
+            !quip_types::Appearance::default().hide_thinking
+        );
         // Attaching replaces the status, so the error waits for the first
         // chat to open, and only that chat shows it.
         let template = super::super::tests::attached();
@@ -266,6 +269,8 @@ mod tests {
                 branch: template.branch.clone().unwrap(),
                 nodes: Vec::new(),
                 run: None,
+                summaries: Vec::new(),
+                names: Default::default(),
             });
         };
         attach(&mut app);

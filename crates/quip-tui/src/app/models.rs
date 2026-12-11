@@ -1687,4 +1687,4 @@ fn model_id(item: &Item) -> Option<&String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -159,6 +159,7 @@ pub(super) fn attached(count: usize) -> App {
             thinking: "high".into(),
             context_tokens: 1_048_576,
             automatic_compaction: true,
+            context_policy: None,
         }),
         clock: Clock::Fixed {
             since_start: Duration::ZERO,

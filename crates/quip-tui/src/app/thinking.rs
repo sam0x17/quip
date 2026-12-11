@@ -88,6 +88,8 @@ mod tests {
                 models: Vec::new(),
                 max_instances: None,
                 session: self.0.clone(),
+                preferences: Default::default(),
+                overview: Default::default(),
             })
         }
     }

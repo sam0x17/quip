@@ -108,6 +108,8 @@ fn with_host(
     });
     app.paths = Some(RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap());
     app.settings_source = Some(host.clone());
+    // The terminal shows thinking as the saved settings say.
+    app.thinking = !host.hide_thinking;
     (app, host, release)
 }
 
