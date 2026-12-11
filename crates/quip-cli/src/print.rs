@@ -1,16 +1,22 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
+mod status;
+
 use crate::diagnostics::Failure;
 use crate::exit::ExitCode;
 use quip_runtime::chat_setup::{self, PreparedSetup};
+use quip_runtime::daemon_state::{
+    DaemonWait, connect_once, is_connection_dropped, is_daemon_absent, is_draining,
+};
 use quip_runtime::prompt::UserPrompt;
 use quip_runtime::turn::{self, BlobChunks};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::*;
+use status::{State, StatusLines};
 use std::{
     error::Error,
     fmt,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -27,6 +33,8 @@ pub struct PrintOptions {
     pub selection: SessionSelection,
     pub prompt: UserPrompt,
     pub json: bool,
+    /// Report waits on stderr even when it is not a terminal.
+    pub verbose: bool,
     /// The model flags, applied to the selected chat before the turn.
     pub setup: PreparedSetup,
 }
@@ -108,8 +116,12 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     }
     options.prompt.validate_limits()?;
     let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut output = Output::new()?;
+    let mut status = StatusLines::new(options.json, options.verbose, io::stderr().is_terminal());
+    // An update or restart of the user service leaves no daemon for a
+    // while; print mode waits for the next one, saying so.
     let mut client = tokio::select! {
-        result = crate::exit::connect(&paths) => result?,
+        result = connect(&paths, &mut status, &mut output) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     // Print mode opens one chat, so it is the first and takes `--name`.
@@ -154,11 +166,16 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         format!("quip run show {run_id}")
     };
     // While a capacity probe holds new turns, nothing is accepted, and the
-    // same command goes again until the probe ends.
+    // same command goes again until the probe ends. A daemon that drains to
+    // stop accepts nothing either, and one that went away may have taken
+    // the command or not: the same command goes to the daemon that starts
+    // next, which answers from its receipt if it was taken. An ephemeral
+    // chat lives only in the daemon that stops, so it does not wait.
     let mut held = ProbeWait::default();
+    let mut outage: Option<DaemonWait> = None;
     let response = loop {
         let result = tokio::select! {
-            result = request(&mut client, ClientAction::StartTurn(Box::new(command.clone()))) => result,
+            result = turn::request(&mut client, ClientAction::StartTurn(Box::new(command.clone()))) => result,
             _ = interrupts.recv() => {
                 let lease = RunLease { run_id, epoch: 1 };
                 let result = tokio::select! {
@@ -175,17 +192,31 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
                 return Err(before_turn_interrupt());
             }
         };
-        let Some(hold) = result
-            .as_ref()
-            .err()
-            .and_then(|error| probe_hold(error.as_ref()))
-        else {
-            break result?;
+        let error = match result {
+            Ok(response) => {
+                if outage.take().is_some_and(|wait| wait.showed()) {
+                    status.report(Some(State::Reconnected), &mut output).await?;
+                }
+                break response;
+            }
+            Err(RuntimeError::Remote(error)) if is_probe_hold(&error) => {
+                tokio::select! {
+                    () = held.wait(&error) => {}
+                    _ = interrupts.recv() => return Err(before_turn_interrupt()),
+                }
+                continue;
+            }
+            Err(error) if private_scope.is_none() && is_outage(&error) => error,
+            Err(error) => return Err(error.into()),
         };
-        tokio::select! {
-            () = held.wait(hold) => {}
-            _ = interrupts.recv() => return Err(before_turn_interrupt()),
-        }
+        let wait = outage.get_or_insert_with(DaemonWait::default);
+        client = tokio::select! {
+            result = recover(&paths, wait, error, &mut status, &mut output) => result?,
+            _ = interrupts.recv() => {
+                eprintln!("Turn acceptance is unconfirmed for run {run_id} (command {command_id}); inspect `{inspect}` once the daemon is back.");
+                return Err(before_turn_interrupt());
+            }
+        };
     };
     let ServerResult::Command(receipt) = response else {
         return Err("daemon returned the wrong turn receipt".into());
@@ -204,8 +235,8 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         completed_barrier: None,
         completed_run: None,
         header_pending: options.json,
+        wait: None,
     };
-    let mut output = Output::new()?;
     let mut user_interrupt = false;
     loop {
         tokio::select! {
@@ -236,9 +267,29 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
                 };
                 eprintln!("Pause requested for run {}; waiting for cleanup. Press Ctrl-C again to detach.", lease.run_id);
             }
-            result = monitor(&mut client, &mut progress, &mut output, options.json) => {
-                result.map_err(|error| observation_error(error, user_interrupt))?;
-                break;
+            result = monitor(&mut client, &mut progress, &mut output, options.json, &mut status) => {
+                // The daemon went away while the turn ran, as for an
+                // update: follow the turn from the next daemon, from the
+                // cursor already read.
+                let error = match result {
+                    Err(error) if private_scope.is_none() && !user_interrupt => match error.downcast::<RuntimeError>() {
+                        Ok(error) if is_outage(&error) => *error,
+                        Ok(error) => return Err(error as Box<dyn Error>),
+                        Err(error) => return Err(error),
+                    },
+                    result => {
+                        result.map_err(|error| observation_error(error, user_interrupt))?;
+                        break;
+                    }
+                };
+                let mut wait = DaemonWait::default();
+                client = tokio::select! {
+                    result = recover(&paths, &mut wait, error, &mut status, &mut output) => result?,
+                    _ = interrupts.recv() => {
+                        return Err(Box::new(PrintExitError::from_run(&progress.run, true, true)));
+                    }
+                };
+                status.report(Some(State::Reconnected), &mut output).await?;
             }
         }
     }
@@ -259,12 +310,54 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     }
 }
 
-/// The daemon's refusal of a new turn while a capacity probe holds new
-/// work, if `error` is one.
-fn probe_hold<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a ProtocolError> {
-    match error.downcast_ref::<RuntimeError>() {
-        Some(RuntimeError::Remote(error)) if is_probe_hold(error) => Some(error),
-        _ => None,
+/// Whether `error` says the daemon is gone or going: none listens, it
+/// drains to stop, or it dropped the connection.
+fn is_outage(error: &RuntimeError) -> bool {
+    is_daemon_absent(error) || is_draining(error) || is_connection_dropped(error)
+}
+
+/// Connects to the daemon, waiting while the user service updates,
+/// restarts or starts it, and reporting each state it waits through. Once
+/// the wait runs out, the error says what to do.
+async fn connect(
+    paths: &RuntimePaths,
+    status: &mut StatusLines,
+    output: &mut Output,
+) -> Result<Client> {
+    let error = match connect_once(paths).await {
+        Ok(client) => return Ok(client),
+        Err(error) if is_daemon_absent(&error) => error,
+        Err(error) => return Err(crate::exit::connect_error(paths, error)),
+    };
+    let mut wait = DaemonWait::default();
+    let client = recover(paths, &mut wait, error, status, output).await?;
+    status.report(Some(State::Reconnected), output).await?;
+    Ok(client)
+}
+
+/// Waits after `error` for a daemon to answer again, reporting each state
+/// the wait passes through, and returns a new connection. The wait runs out
+/// after the patience of the service's state since `wait` began, with the
+/// connection error and what to do.
+async fn recover(
+    paths: &RuntimePaths,
+    wait: &mut DaemonWait,
+    mut error: RuntimeError,
+    status: &mut StatusLines,
+    output: &mut Output,
+) -> Result<Client> {
+    loop {
+        let step = wait
+            .failed(paths, error)
+            .map_err(|unavailable| crate::exit::connect_error(paths, unavailable.into_runtime()))?;
+        if let Some(state) = step.show {
+            status.report(Some(State::Daemon(state)), output).await?;
+        }
+        tokio::time::sleep(step.delay).await;
+        match connect_once(paths).await {
+            Ok(client) => return Ok(client),
+            Err(next) => error = next,
+        }
     }
 }
 
@@ -410,6 +503,9 @@ struct Progress {
     completed_barrier: Option<EventSequence>,
     completed_run: Option<Run>,
     header_pending: bool,
+    /// What the run waits for before its model request, from its latest
+    /// preview.
+    wait: Option<TurnWait>,
 }
 
 fn settled(state: RunState) -> bool {
@@ -421,6 +517,7 @@ async fn monitor(
     progress: &mut Progress,
     output: &mut Output,
     json: bool,
+    status: &mut StatusLines,
 ) -> Result<()> {
     if progress.header_pending {
         progress.header_pending = false;
@@ -525,7 +622,7 @@ async fn monitor(
                 progress.completed_run = Some(run);
                 continue;
             }
-            if json {
+            if json || status.follows_turn() {
                 let ServerResult::TurnPreview(preview) = request(
                     client,
                     ClientAction::GetTurnPreview {
@@ -542,7 +639,16 @@ async fn monitor(
                         stream_id: preview.stream_id.clone(),
                         revision: preview.revision,
                     });
-                    output.json(serde_json::json!({"version":1,"type":"preview","run_id":progress.run.id,"preview":preview})).await?;
+                    progress.wait = (preview.phase == TurnPhase::WaitingForModel)
+                        .then_some(preview.wait)
+                        .flatten();
+                    if json {
+                        output.json(serde_json::json!({"version":1,"type":"preview","run_id":progress.run.id,"preview":preview})).await?;
+                    }
+                }
+                if status.follows_turn() {
+                    let state = State::of_turn(&progress.run, progress.wait);
+                    status.report(state, output).await?;
                 }
             }
         }

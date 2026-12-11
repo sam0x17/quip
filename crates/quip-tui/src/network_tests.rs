@@ -77,6 +77,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         agent_names: Default::default(),
         directory: Default::default(),
         trust: Default::default(),
+        link: Default::default(),
     }
 }
 
@@ -8414,4 +8415,187 @@ async fn a_refresh_whose_outcome_is_unknown_is_sent_again_and_keeps_its_snapshot
     })
     .await
     .unwrap();
+}
+
+/// The owner's incident on December 11, 2026: an automatic update stopped
+/// the daemon while a chat was open, and the chat printed `No such file or
+/// directory (os error 2)`. A prompt sent while the daemon drains, and
+/// while no daemon listens, stays pending with the service's state in the
+/// progress row, and the same command goes to the daemon that starts next.
+#[tokio::test]
+async fn a_prompt_sent_during_an_update_waits_for_the_next_daemon() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let service = paths.config.join("service");
+        std::fs::create_dir_all(&service).unwrap();
+        let digest = "b3eb849f5e13ec24cda96b188bc5336383677b16ea47004a5307f33457dbc899";
+        std::fs::write(
+            service.join("owner.json"),
+            serde_json::json!({
+                "current": {"installed": true, "enabled": true, "inhibited": false},
+                "pending": "stopping",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            service.join("update.json"),
+            serde_json::json!({
+                "candidate": {"executable": service.join("bin").join(digest).join("quip")},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            paths.config.join(format!("source-update-{digest}.rev")),
+            "1e0240e8bf3d5156d7f26d8d4d7cbfc599012a06\n",
+        )
+        .unwrap();
+        let (session, branch) = session();
+        let pending = prompt_pending(
+            session.clone(),
+            branch.clone(),
+            &"during the update".into(),
+            None,
+        )
+        .unwrap();
+        let ClientAction::StartTurn(request) = &pending.action else {
+            panic!()
+        };
+        let expected = request.clone();
+        let Command::BeginTurn { id: run_id, .. } = request.command else {
+            panic!()
+        };
+        let socket = paths.socket();
+        let (gone_tx, gone_rx) = oneshot::channel();
+        let (back_tx, back_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // The old daemon drains to stop, refusing the turn, and goes.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let first = read_request(&mut stream).await;
+            assert!(
+                matches!(&first.action, ClientAction::StartTurn(command) if **command == *expected)
+            );
+            reply_result(
+                &mut stream,
+                &first,
+                Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    SHUTDOWN_ADMISSION_CLOSED,
+                )),
+            )
+            .await;
+            drop(stream);
+            drop(listener);
+            std::fs::remove_file(&socket).unwrap();
+            gone_tx.send(()).unwrap();
+            // The next daemon takes the same command.
+            back_rx.await.unwrap();
+            let listener = UnixListener::bind(&socket).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let retry = read_request(&mut stream).await;
+            let ClientAction::StartTurn(command) = &retry.action else {
+                panic!("expected the same turn again");
+            };
+            assert_eq!(**command, *expected);
+            let run = Run {
+                id: run_id,
+                session_id: session.id,
+                branch_id: branch.id,
+                epoch: 1,
+                state: RunState::Running,
+                reason: None,
+                pause_requested: false,
+                pause_reason: None,
+                final_response: None,
+                model_retry: None,
+            };
+            reply(
+                &mut stream,
+                &retry,
+                command_receipt(command, CommandResult::Run(run)),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(32);
+        worker.updates = updates;
+        worker.pending = Some(pending);
+
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some());
+        let Some(Update::Connection(Some(draining))) = rx.recv().await else {
+            panic!("expected the connection state");
+        };
+        assert!(draining.draining);
+        assert_eq!(draining.label(), "Updating Quip to 1e0240e8");
+
+        gone_rx.await.unwrap();
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some());
+        let Some(Update::Connection(Some(gone))) = rx.recv().await else {
+            panic!("expected the connection state");
+        };
+        assert!(!gone.draining);
+        assert_eq!(gone.since_ms, draining.since_ms);
+        // Attempts wait with a growing delay instead of failing anew.
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some());
+        assert!(rx.try_recv().is_err(), "no error while the daemon is away");
+
+        back_tx.send(()).unwrap();
+        while worker.pending.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            worker.finish_pending().await.unwrap();
+        }
+        assert_eq!(worker.run.as_ref().unwrap().id, run_id);
+        let updates = drain(&mut rx);
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, Update::Connection(None))),
+            "the outage ends with the first answer"
+        );
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, Update::Error { .. })),
+            "no error is shown"
+        );
+        server.await.unwrap();
+    })
+    .await
+    .expect("the prompt must reach the next daemon");
+}
+
+/// A daemon newer than the chat refuses it for good; the chat says to
+/// start Quip again instead of the bare version mismatch.
+#[tokio::test]
+async fn a_daemon_updated_while_the_chat_was_open_says_to_reopen_it() {
+    let (_directory, paths, _listener) = fixture();
+    let (session, _) = session();
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(session.clone());
+    let refusal = ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        format!(
+            "protocol 3 is unsupported; daemon uses 9; upgrade client/daemon together{}",
+            quip_runtime::NEWER_DAEMON_HINT
+        ),
+    );
+    worker.error(refusal.into(), None).await;
+    let Some(Update::Error { message, .. }) = rx.recv().await else {
+        panic!("expected an error");
+    };
+    assert_eq!(
+        message,
+        format!(
+            "Quip was updated while this chat was open, and this terminal cannot talk to the new daemon. Quit with Ctrl+C, then run `quip resume {}` to continue with the updated build.",
+            session.id
+        )
+    );
 }
