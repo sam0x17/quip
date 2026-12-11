@@ -8,7 +8,6 @@ use crate::{
     settings::{ManagedOmlxSettings, Settings, SettingsError},
 };
 use quip_models::catalog::catalog_entry;
-use quip_types::fuzzy::is_js_whitespace;
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -49,9 +48,6 @@ pub struct SettingsImportReview {
 pub struct QwenPiPreferences {
     qwen: LegacySettings,
     editor: Option<String>,
-    /// Pi's `theme` when it names only Pi's built-in themes, as
-    /// [`built_in_theme`] writes it.
-    theme: Option<String>,
     source_config: PathBuf,
     pub review: SettingsImportReview,
 }
@@ -84,7 +80,6 @@ impl QwenPiSource {
     ) -> Result<QwenPiPreferences, SettingsImportError> {
         let mut qwen = LegacySettings::default();
         let mut editor = None;
-        let mut theme = None;
         let mut unmapped_fields = Vec::new();
         for reviewed in &inventory.settings {
             let kind = reviewed.kind;
@@ -111,23 +106,11 @@ impl QwenPiSource {
                             .ok_or(SettingsImportError::InvalidSettings(kind))?;
                         editor = Some(value.to_owned());
                     }
-                    if let Some(value) = fields.get("theme")
-                        && !value.is_null()
-                    {
-                        let value = value
-                            .as_str()
-                            .ok_or(SettingsImportError::InvalidSettings(kind))?;
-                        theme = built_in_theme(value);
-                    }
                     unmapped_fields.extend(
                         fields
-                            .iter()
-                            .filter(|(name, value)| match name.as_str() {
-                                "externalEditor" => false,
-                                "theme" => !value.is_null() && theme.is_none(),
-                                _ => true,
-                            })
-                            .map(|(name, _)| report_name("pi", name)),
+                            .keys()
+                            .filter(|name| name.as_str() != "externalEditor")
+                            .map(|name| report_name("pi", name)),
                     );
                 }
             }
@@ -135,9 +118,6 @@ impl QwenPiSource {
         let mut mapped_fields = qwen.fields();
         if editor.is_some() {
             mapped_fields.push("pi.externalEditor");
-        }
-        if theme.is_some() {
-            mapped_fields.push("pi.theme");
         }
         unmapped_fields.sort_unstable();
         unmapped_fields.dedup();
@@ -156,7 +136,6 @@ impl QwenPiSource {
         let preferences = QwenPiPreferences {
             qwen,
             editor,
-            theme,
             source_config,
             review: SettingsImportReview {
                 inventory,
@@ -248,11 +227,6 @@ impl QwenPiPreferences {
         if let Some(editor) = &self.editor {
             settings.external_editor = Some(editor.clone());
         }
-        if let Some(theme) = &self.theme {
-            // Quip stores `system`, the default, as no setting, as its
-            // theme menu does.
-            settings.appearance.theme = (theme != "system").then(|| theme.clone());
-        }
         if let Some(codex) = qwen.skills.codex {
             settings.skills.codex = codex;
         }
@@ -343,33 +317,6 @@ fn parse_qwen(
         }
     }
     Ok(values)
-}
-
-/// Pi's built-in themes. qwen-pi's Pi keeps custom themes in `themes` under
-/// its runtime's `pi` directory, which Quip's terminal does not search, so
-/// only these import.
-const PI_BUILT_IN_THEMES: [&str; 3] = ["system", "dark", "light"];
-
-/// Pi's `theme` setting as Quip stores it, or `None` when it names a theme
-/// other than Pi's built-in ones. A single name is read as Pi reads it, as
-/// written. A `light/dark` pair is read as Pi's `parseAutoThemeSetting`
-/// reads it, with exactly one `/` and each side trimmed as JavaScript trims,
-/// and is stored without spaces around its names, as Pi's theme menu writes
-/// a pair. A setting with any other `/`, which Pi reads as `system` without
-/// a notice, names no built-in theme and stays unmapped.
-fn built_in_theme(setting: &str) -> Option<String> {
-    let built_in = |name: &str| PI_BUILT_IN_THEMES.contains(&name);
-    if built_in(setting) {
-        return Some(setting.to_owned());
-    }
-    // A trimmed side that is a built-in name holds no `/`, so a match is
-    // Pi's single separator.
-    let (light, dark) = setting.split_once('/')?;
-    let (light, dark) = (
-        light.trim_matches(is_js_whitespace),
-        dark.trim_matches(is_js_whitespace),
-    );
-    (built_in(light) && built_in(dark)).then(|| format!("{light}/{dark}"))
 }
 
 fn report_name(section: &str, name: &str) -> String {
