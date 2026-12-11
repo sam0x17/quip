@@ -1,15 +1,34 @@
-//! Extension commands through `prompt` against a daemon in this process
-//! that launches `examples/hello-extension`. The binary is built once per
-//! test process into its own directory under the workspace target
-//! directory, unless `QUIP_TEST_HELLO_EXTENSION` names a prebuilt copy.
+#![cfg(all(feature = "client", feature = "server"))]
 
-use super::*;
-use quip_runtime::{Settings, SettingsStore, settings::ExtensionSettings};
+//! Extension commands through the session RPC's `prompt` against a daemon
+//! in this process that launches `examples/hello-extension`. The binary is
+//! built once per test process into its own directory under the workspace
+//! target directory, unless `QUIP_TEST_HELLO_EXTENSION` names a prebuilt
+//! copy. Building it needs the workspace, so the runtime package leaves out
+//! this target and keeps the other session RPC tests in `rpc`.
+
+use quip_runtime::{
+    Client, Settings, SettingsStore,
+    chat_setup::PreparedSetup,
+    rpc::{RpcExit, RpcSelection, RpcTuning},
+    settings::ExtensionSettings,
+};
+use quip_types::*;
+use serde_json::json;
 use std::{
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Mutex, OnceLock},
+    time::Duration,
 };
+use tokio::time::sleep;
+
+// The extension tests use part of the shared harness.
+#[allow(dead_code)]
+#[path = "rpc/support.rs"]
+mod support;
+use support::*;
 
 fn hello_extension() -> PathBuf {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
