@@ -140,7 +140,7 @@ pub(crate) async fn run(paths: RuntimePaths, action: TrustAction) -> Result<()> 
             refuse_tool_process()?;
             match session {
                 Some(session_id) => {
-                    let (grant, revision) = save(&paths, move |store, _| {
+                    let (grant, revision) = store_write(&paths, move |store| {
                         trust::revoke_grant(store, session_id, &unknown)
                     })
                     .await?;
@@ -151,14 +151,16 @@ pub(crate) async fn run(paths: RuntimePaths, action: TrustAction) -> Result<()> 
                 }
                 None => {
                     let root = revoke_root(&paths, &folder_path(dir)?, parent).await?;
-                    let outcome = save(&paths, move |store, eviction| {
+                    // A revocation only removes, so it never has to evict
+                    // and reads no settings.
+                    let outcome = store_write(&paths, move |store| {
                         save_choice(
                             store,
                             FolderChoice::Revoke {
                                 root: &root,
                                 parent,
                             },
-                            eviction,
+                            Eviction::KeepGrants,
                         )
                     })
                     .await?;
@@ -725,19 +727,28 @@ fn save_choice(
     trust::save_folder_choice(store, choice, Decider::Cli, &unknown, eviction)
 }
 
-/// Runs a store write on a blocking thread, under the store's lock, with
+/// Runs a store write on a blocking thread, under the store's lock.
+async fn store_write<T, W>(paths: &RuntimePaths, write: W) -> Result<T>
+where
+    T: Send + 'static,
+    W: FnOnce(&TrustStore) -> std::result::Result<T, TrustError> + Send + 'static,
+{
+    let store = TrustStore::new(&paths.state);
+    tokio::task::spawn_blocking(move || write(&store))
+        .await?
+        .map_err(trust_error)
+}
+
+/// Runs a store write that may have to evict, as [`store_write`] does, with
 /// what it may evict under the settings file's `default_project_trust`,
-/// read before the write takes the lock.
+/// read on the blocking thread just before the write takes the lock.
 async fn save<T, W>(paths: &RuntimePaths, write: W) -> Result<T>
 where
     T: Send + 'static,
     W: FnOnce(&TrustStore, Eviction) -> std::result::Result<T, TrustError> + Send + 'static,
 {
-    let store = TrustStore::new(&paths.state);
     let config = paths.config.clone();
-    tokio::task::spawn_blocking(move || write(&store, eviction(&config)))
-        .await?
-        .map_err(trust_error)
+    store_write(paths, move |store| write(store, eviction(&config))).await
 }
 
 fn trust_error(error: TrustError) -> Box<dyn Error> {
@@ -819,13 +830,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn writes_keep_untrusted_chat_decisions_under_always_or_unreadable_settings() {
+    #[tokio::test]
+    async fn saves_keep_untrusted_chat_decisions_under_always_or_unreadable_settings() {
         let root = tempfile::tempdir().unwrap();
-        let config = root.path().join("config");
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        // What a write that may have to evict is given.
+        let mode = || save(&paths, |_, eviction| Ok(eviction));
         // No settings file means the defaults, `ask`.
-        assert_eq!(eviction(&config), Eviction::UntrustedGrants);
-        let store = SettingsStore::open(&config).unwrap();
+        assert_eq!(mode().await.unwrap(), Eviction::UntrustedGrants);
+        let store = SettingsStore::open(&paths.config).unwrap();
         let mut saved = store.initialize(quip_runtime::Settings::default()).unwrap();
         for (policy, expected) in [
             (DefaultProjectTrust::Always, Eviction::KeepGrants),
@@ -835,12 +849,12 @@ mod tests {
             let mut settings = saved.settings.clone();
             settings.default_project_trust = policy;
             saved = store.update(&saved.stamp, settings).unwrap();
-            assert_eq!(eviction(&config), expected, "{policy:?}");
+            assert_eq!(mode().await.unwrap(), expected, "{policy:?}");
         }
         // A daemon may still apply the `always` it last read.
-        std::fs::write(config.join("settings.toml"), "[unclosed").unwrap();
+        std::fs::write(paths.config.join("settings.toml"), "[unclosed").unwrap();
         assert!(store.load().is_err());
-        assert_eq!(eviction(&config), Eviction::KeepGrants);
+        assert_eq!(mode().await.unwrap(), Eviction::KeepGrants);
     }
 
     #[test]

@@ -1093,6 +1093,49 @@ fn the_byte_budget_under_always_evicts_derived_records_and_never_a_grant() {
 }
 
 #[test]
+fn under_always_derived_records_at_or_above_an_untrusted_grants_folder_stay() {
+    let mut file = file_with(100);
+    file.records
+        .insert("/p".into(), record(true, 1, DecidedBy::Tui));
+    for (path, revision, parent) in [("/p/a", 2, "/p"), ("/p/a/b", 3, "/p/a"), ("/p/c", 4, "/p")] {
+        let mut derived = record(true, revision, DecidedBy::Parent(parent.into()));
+        derived.approved = Some(manifest(1, 8));
+        file.records.insert(path.into(), derived);
+    }
+    // `/p/a/b`'s record, and `/p/a`'s, which it follows, keep the newer
+    // untrusted grant in force; a trusted grant keeps nothing.
+    file.sessions
+        .insert(SessionId::new(), test_grant("/p/a/b", false, 5, 1));
+    file.sessions
+        .insert(SessionId::new(), test_grant("/p/c", true, 6, 2));
+    let kept = BTreeSet::new();
+    let full = encode(&file).len();
+    let always = Eviction::under(DefaultProjectTrust::Always);
+
+    let mut trimmed = file.clone();
+    fit(&mut trimmed, &kept, always, full - 1).unwrap();
+    assert_eq!(
+        trimmed.records.keys().collect::<Vec<_>>(),
+        ["/p", "/p/a", "/p/a/b"]
+    );
+    assert_eq!(trimmed.sessions, file.sessions);
+    let c = serde_json::to_vec(&("/p/c", &file.records["/p/c"]))
+        .unwrap()
+        .len();
+    let mut trimmed = file.clone();
+    assert_eq!(
+        fit(&mut trimmed, &kept, always, full - c - 16),
+        Err(TrustError::StoreFull)
+    );
+
+    // Under "ask" the oldest derived record goes.
+    let mut asked = file.clone();
+    fit(&mut asked, &kept, Eviction::UntrustedGrants, full - 1).unwrap();
+    assert!(!asked.records.contains_key("/p/a"));
+    assert!(asked.records.contains_key("/p/c"));
+}
+
+#[test]
 fn a_write_past_eight_mebibytes_of_explicit_records_is_refused() {
     let (_state, store) = new_store();
     let mut file = file_with(1);

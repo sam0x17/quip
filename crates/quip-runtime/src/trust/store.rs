@@ -243,19 +243,24 @@ pub enum ChatPresence {
 /// Evicting an untrusted grant returns its chat to the decision below it,
 /// usually none. Under `default_project_trust = "ask"` or `"never"` the chat
 /// then starts nothing the grant kept off, but `"always"` admits its pending
-/// resources. A writer therefore passes the mode for the policy in force
-/// when it writes, read before it takes the store lock, and one that cannot
-/// read the policy keeps grants. A grant evicted under `"ask"` or `"never"`
-/// stays gone: once the policy becomes `"always"`, that chat's pending
-/// resources start. The same holds when the policy changes between the
-/// writer's read and its write.
+/// resources. Evicting a derived record can do the same: the record for an
+/// untrusted grant's folder, and those it follows, can be what keeps a newer
+/// decision for a folder above from replacing the grant (see
+/// `derived_victims`). A writer that may have to evict therefore passes the
+/// mode for the policy in force when it writes, read before it takes the
+/// store lock, and one that cannot read the policy keeps grants. A grant or
+/// record evicted under `"ask"` or `"never"` stays gone: once the policy
+/// becomes `"always"`, that chat's pending resources start. The same holds
+/// when the policy changes between the writer's read and its write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Eviction {
     /// The oldest untrusted grants that may go (see `grant_victims`), then
     /// derived records: for a write under `"ask"` or `"never"`.
     UntrustedGrants,
-    /// Derived records only, so every grant stays: for a write under
-    /// `"always"`, or by a writer that cannot read the policy.
+    /// Derived records only, and none that an untrusted grant depends on,
+    /// so every grant stays and keeps its effect: for a write under
+    /// `"always"`, by a writer that cannot read the policy, or by one that
+    /// only removes.
     KeepGrants,
 }
 
@@ -484,12 +489,13 @@ impl TrustStore {
     /// same write. Before the write would pass a limit it evicts, in order,
     /// the untrusted grants that keep off nothing a trusted decision for
     /// their folder approved, when `eviction` is
-    /// [`Eviction::UntrustedGrants`], and derived records, each oldest
-    /// first, never what `change` wrote; when that is not enough the write
-    /// is refused with [`TrustError::StoreFull`]. The caller passes the
-    /// [`Eviction`] for the `default_project_trust` in force, read before
-    /// this call, so that under `"always"` no untrusted grant is evicted. A
-    /// write that only removes never has to evict.
+    /// [`Eviction::UntrustedGrants`], and derived records, with
+    /// [`Eviction::KeepGrants`] only those no untrusted grant depends on,
+    /// each oldest first, never what `change` wrote; when that is not enough
+    /// the write is refused with [`TrustError::StoreFull`]. The caller passes
+    /// the [`Eviction`] for the `default_project_trust` in force, read before
+    /// this call, so that under `"always"` no untrusted grant is evicted or
+    /// loses its effect. A write that only removes never has to evict.
     pub fn update<T>(
         &self,
         chats: &dyn Fn(SessionId) -> ChatPresence,
@@ -857,7 +863,7 @@ fn fit(
         return Err(TrustError::StoreFull);
     }
     while file.records.len() - explicit > MAX_DERIVED_RECORDS {
-        let victim = derived_victims(file, kept)
+        let victim = derived_victims(file, kept, eviction)
             .next()
             .ok_or(TrustError::StoreFull)?;
         file.records.remove(&victim);
@@ -876,7 +882,7 @@ fn fit(
         // Free at least the excess, item by item, then measure again.
         let mut excess = bytes.len() - max_bytes;
         let grants: Vec<SessionId> = grant_victims(file, kept, eviction).collect();
-        let records: Vec<String> = derived_victims(file, kept).collect();
+        let records: Vec<String> = derived_victims(file, kept, eviction).collect();
         let mut freed_any = false;
         for victim in grants
             .into_iter()
@@ -906,16 +912,37 @@ fn fit(
     }
 }
 
-/// Derived records not written by this change, oldest first.
+/// Derived records not written by this change, oldest first. Under
+/// [`Eviction::KeepGrants`] none at or above the folder of an untrusted
+/// grant goes, since the record there and the records it follows can be
+/// what keeps the grant in force. A decision for a folder above that is
+/// newer than the grant replaces it (the resolution's `supersedes`), but
+/// while the folder's own record applies, that record decides first, and
+/// one older than the grant leaves the grant in force. Removing it, or a
+/// record it needs to apply, would hand the folder to the decision above,
+/// which under `"always"` admits the chat's pending resources. An ephemeral
+/// chat's grant is never written, so the store cannot keep records for it.
 fn derived_victims<'a>(
     file: &'a StoreFile,
     kept: &'a BTreeSet<Key>,
+    eviction: Eviction,
 ) -> impl Iterator<Item = String> + use<'a> {
+    let shielding: BTreeSet<&Path> = match eviction {
+        Eviction::UntrustedGrants => BTreeSet::new(),
+        Eviction::KeepGrants => file
+            .sessions
+            .values()
+            .filter(|grant| !grant.trusted)
+            .flat_map(|grant| Path::new(&grant.root).ancestors())
+            .collect(),
+    };
     let mut victims: Vec<(&u64, &String)> = file
         .records
         .iter()
         .filter(|(path, record)| {
-            !record.is_explicit() && !kept.contains(&Key::Record((*path).clone()))
+            !record.is_explicit()
+                && !kept.contains(&Key::Record((*path).clone()))
+                && !shielding.contains(Path::new(path.as_str()))
         })
         .map(|(path, record)| (&record.revision, path))
         .collect();
@@ -929,7 +956,8 @@ fn derived_victims<'a>(
 /// which starts nothing the grant kept off unless `default_project_trust`
 /// is `"always"`: that policy then admits the chat's pending resources. A
 /// write under `"always"` therefore passes [`Eviction::KeepGrants`], and
-/// then there are none: only derived records may go. A grant made after a
+/// then there are none: only derived records may go, and not those an
+/// untrusted grant depends on (see `derived_victims`). A grant made after a
 /// trusted decision saved for its own folder, which it keeps off in that
 /// chat, always stays, since removing it would start what that decision
 /// approved. A trusted grant is never evicted, since its chat would lose
