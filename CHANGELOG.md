@@ -114,8 +114,9 @@ journal format or the library APIs.
   one lists no commands and starts no process, and an executable that changes
   after the decision stops offering tools at the next model request and is
   not started again until a new decision covers it. The startup listing
-  names admitted project extensions under `project`, and `quip extension
-  status` lists those found in the folders of chats that use extensions.
+  names admitted project extensions under `project`, the `/` menu tags their
+  commands `[p]`, and `quip extension status` lists those found in the
+  folders of chats that use extensions.
   [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions)
 - `quip trust status|allow|deny|revoke|list` reviews and saves which folders
   may start their project MCP servers and extensions, with or without a
