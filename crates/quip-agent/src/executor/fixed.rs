@@ -147,9 +147,9 @@ impl Executor {
     /// `reason`, from [`CompactionPolicy::ceiling_shortfall`] or
     /// [`CompactionPolicy::choice_shortfall`], with what else would let the
     /// chat run: turning off the browser when its tools are part of the
-    /// cost, and, for a `local` model, a tokenizer when the costs are
-    /// estimates. An external model's costs come from its own estimator,
-    /// which a tokenizer endpoint does not change.
+    /// cost, and, for the executor's own `local` model, a tokenizer when
+    /// the costs are estimates. An external model's costs come from its
+    /// route's estimator, which a tokenizer endpoint does not change.
     pub(super) fn fixed_shortfall_reason(
         &self,
         mut reason: String,

@@ -2048,7 +2048,7 @@ async fn an_external_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger
     let mut fixture = Fixture::new(server.endpoint.clone());
     // About 18K estimated tokens of instructions: more than the 16,384 a
     // 49,384-token Claude ceiling leaves below its trigger.
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(667);
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_900);
     let claude = |window| CompactionPolicy::for_external(window, 32_768, window - 33_000).unwrap();
     fixture.executor.inference_router = Some(Arc::new(PolicyRouter {
         provider: fixture.executor.provider.clone(),

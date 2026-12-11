@@ -468,13 +468,21 @@ fn an_external_shortfall_names_the_smallest_choice_that_holds_fixed_costs() {
     let at = |window| CompactionPolicy::for_external(window, 64_000, window - 33_000).unwrap();
     let (small, medium, large) = (at(200_000), at(400_000), at(1_000_000));
     let larger = [small, medium, large];
-    assert_eq!(small.choice_shortfall(&larger, fixed(167_000)), None);
+    // A choice holds them when a summary still fits below its trigger, as
+    // a local ceiling does.
+    let room = small.summary_room();
+    assert_eq!(small.choice_shortfall(&larger, fixed(167_000 - room)), None);
+    assert!(
+        small
+            .choice_shortfall(&larger, fixed(167_000 - room + 1))
+            .is_some()
+    );
     assert_eq!(
         small.choice_shortfall(&larger, fixed(170_000)).as_deref(),
         Some(
             "the chat's 200000-token context ceiling cannot hold its system prompt and tool \
-             schemas (about 170000 tokens) below the compaction trigger; choose 400000 tokens or \
-             more in /model"
+             schemas (about 170000 tokens) and a summary below the compaction trigger; choose \
+             400000 tokens or more in /model"
         )
     );
     assert!(
@@ -1592,9 +1600,10 @@ fn reasoning_history() -> NativeProjection {
 fn the_local_estimator_reproduces_the_previous_estimates() {
     // Per fixture: each message's tokens with thinking replayed and without,
     // the request's tokens both ways, and the system prompt and tool schema
-    // costs. These are the numbers the local estimate gave before the
-    // estimator existed; a change to the byte count that both share fails
-    // here even when the two still agree.
+    // costs. The message and request numbers are the ones the local estimate
+    // gave before the estimator existed, and the fixed costs those of the
+    // calibrated fixed-prompt estimate; a change to the count that both
+    // share fails here even when the two still agree.
     type Pinned = (&'static [u64], &'static [u64], [u64; 2], [u64; 2]);
     let fixtures: [(NativeProjection, Pinned); 5] = [
         (
@@ -1603,7 +1612,7 @@ fn the_local_estimator_reproduces_the_previous_estimates() {
                 &[58, 1_301, 309],
                 &[58, 72, 309],
                 [15_752, 14_523],
-                [92, 161],
+                [54, 58],
             ),
         ),
         (

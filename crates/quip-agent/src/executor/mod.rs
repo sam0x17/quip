@@ -926,7 +926,10 @@ impl Executor {
                         reason,
                         &loaded.projection.system,
                         costs.fixed,
-                        (counted, matches!(provider, ModelProvider::OpenAiChat(_))),
+                        // A route with its own policy serves a model other
+                        // than the executor's, which `[execution]` does not
+                        // configure.
+                        (counted, choices.is_none()),
                     );
                     return self.block(lease, reason).await;
                 }
