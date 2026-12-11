@@ -185,7 +185,7 @@ struct Listing {
     /// The snapshots on the page that chats name but whose file is gone.
     missing: Vec<EnvironmentId>,
     /// The snapshots on the page that chats name whose entry is not a
-    /// private regular file of this user.
+    /// private regular file of this user, in ID order.
     unreadable: Vec<EnvironmentId>,
 }
 
@@ -211,7 +211,7 @@ impl Listing {
                 environment,
                 session_id,
             })
-            .partition(|holder| self.unreadable.contains(&holder.environment));
+            .partition(|holder| self.unreadable.binary_search(&holder.environment).is_ok());
         EnvironmentPage {
             items: self.items,
             next: self.next,
