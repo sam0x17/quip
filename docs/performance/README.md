@@ -261,12 +261,14 @@ built with `cargo build -p quip-cli --locked`:
 | `host-heavy` | `attach.continue_deep`, `attach.picker_open`, `attach.picker_select` (30 each); `keystroke.picker_search` (100) |
 
 Full-mode attach cases start with three untimed warm-ups; the narrow case and
-smoke's attach cases start with one. Each `rss.*` case also reports
-`cpu.idle`. Both commands write `<OUT>/<report id>/` (default
-`.local/perf/` in the checkout) with `report.json`, `report.md`,
-`samples/<case>.jsonl`, the screen of every failed sample (all of them with
-`--keep-screens`) and a redacted tail of each daemon's log under `logs/`. They
-print the summary and every failure. With `--check` they exit 1 when a gated
+smoke's attach cases start with one. Cases run in the order listed. A case
+that runs turns (the streaming keystroke cases and `rss.idle_after_activity`)
+is the last on its copy of the fixture: the next case gets a new copy and
+daemon. Each `rss.*` case also reports `cpu.idle`. Both commands write
+`<OUT>/<report id>/` (default `.local/perf/` in the checkout) with
+`report.json`, `report.md`, `samples/<case>.jsonl`, the screen of every
+failed sample (all of them with `--keep-screens`) and a redacted tail of each
+daemon's log under `logs/`. They print the summary and every failure. With `--check` they exit 1 when a gated
 result fails. `--only <ID>[,<ID>...]` runs only those cases, or every case
 under an ID prefix. `run --samples <N>` takes at most N samples and one
 warm-up per case. Either option makes a full run unqualified, as does a

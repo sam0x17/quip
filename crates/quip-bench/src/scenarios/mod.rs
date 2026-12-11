@@ -2,12 +2,13 @@
 //! (performance design 4.6.3, 4.6.4 and 4.13): attach (B1), keystrokes (B2)
 //! and the idle footprint and CPU (B3, B3a, B3c).
 //!
-//! A [`Plan`] lists [`Case`]s by fixture. Each fixture gets one [`Bench`]: a
-//! copy of its state, the fake backend and the real `quip` daemon. Every
-//! case starts `quip` on a new pseudo-terminal and waits for screen
-//! predicates ([`crate::screen`]). Latencies run from just before the harness
-//! acts (a spawn or a write) to the arrival of the output after which the
-//! predicate held.
+//! A [`Plan`] lists [`Case`]s by fixture. Cases run on a [`Bench`]: a copy of
+//! the fixture's state, the fake backend and the real `quip` daemon. A case
+//! that runs turns changes its copy, so the next case gets a new one
+//! ([`Group::benches`]). Every case starts `quip` on a new pseudo-terminal
+//! and waits for screen predicates ([`crate::screen`]). Latencies run from
+//! just before the harness acts (a spawn or a write) to the arrival of the
+//! output after which the predicate held.
 //!
 //! Besides its measurements each case reports a `check.<case>` count: the
 //! predicates that timed out, terminals that were not restored, clients that
@@ -79,6 +80,17 @@ pub enum Kind {
     IdleAfterActivity,
 }
 
+impl Kind {
+    /// Whether the case runs turns in the target chat, which push its tail
+    /// marker out of view and lengthen its history.
+    pub fn runs_turns(self) -> bool {
+        matches!(
+            self,
+            Kind::Keys(Keys::StreamingText | Keys::StreamingTools) | Kind::IdleAfterActivity
+        )
+    }
+}
+
 /// Keystroke scenarios (design 4.6.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keys {
@@ -145,13 +157,33 @@ impl Case {
     }
 }
 
-/// The cases that share one fixture and daemon, in order.
+/// The cases of one fixture, in order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     pub profile: Profile,
     /// Whether the daemon gets a `HOME`; one smoke group runs without.
     pub home: bool,
     pub cases: Vec<Case>,
+}
+
+impl Group {
+    /// The cases in runs that share one [`Bench`]: a fixture copy and its
+    /// daemon. A case that runs turns ends its run, so every case starts on
+    /// a copy as the fixture built it, with the target's tail marker in
+    /// view, whatever ran before it.
+    pub fn benches(&self) -> Vec<&[Case]> {
+        let mut benches = Vec::new();
+        let mut rest = self.cases.as_slice();
+        while let Some(end) = rest.iter().position(|case| case.kind.runs_turns()) {
+            let (bench, after) = rest.split_at(end + 1);
+            benches.push(bench);
+            rest = after;
+        }
+        if !rest.is_empty() {
+            benches.push(rest);
+        }
+        benches
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -467,42 +499,47 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
     let mut notes = Vec::new();
     for group in &options.plan.groups {
         eprintln!("quip-perf: {} ({} cases)", group.profile, group.cases.len());
-        let bench = Bench::start(&cache, group.profile, &bench_options, group.home);
-        let mut bench = match bench {
-            Ok(bench) => bench,
-            Err(error) => {
-                let message = format!("{}: the daemon did not start: {error}", group.profile);
-                eprintln!("quip-perf: {message}");
-                notes.push(message.clone());
-                for case in &group.cases {
-                    let mut collected = Collected::new("count");
-                    collected.problem(message.clone());
-                    record(&mut report, &recorder, case, collected)?;
+        let benches = group.benches();
+        for (index, cases) in benches.iter().enumerate() {
+            let bench = Bench::start(&cache, group.profile, &bench_options, group.home);
+            let mut bench = match bench {
+                Ok(bench) => bench,
+                Err(error) => {
+                    // The rest of the group would fail the same way.
+                    let message = format!("{}: the daemon did not start: {error}", group.profile);
+                    eprintln!("quip-perf: {message}");
+                    notes.push(message.clone());
+                    for case in benches[index..].iter().copied().flatten() {
+                        let mut collected = Collected::new("count");
+                        collected.problem(message.clone());
+                        record(&mut report, &recorder, case, collected)?;
+                    }
+                    break;
                 }
-                continue;
+            };
+            let fixture = (&bench.fixture.manifest).into();
+            if !report.environment.fixtures.contains(&fixture) {
+                report.environment.fixtures.push(fixture);
             }
-        };
-        report
-            .environment
-            .fixtures
-            .push((&bench.fixture.manifest).into());
-        for case in &group.cases {
-            eprintln!("quip-perf:   {}", case.id);
-            let collected = run_case(&bench, case, &recorder, &mut report);
-            for problem in &collected.problems {
-                eprintln!("quip-perf:     {problem}");
+            for case in *cases {
+                eprintln!("quip-perf:   {}", case.id);
+                let collected = run_case(&bench, case, &recorder, &mut report);
+                for problem in &collected.problems {
+                    eprintln!("quip-perf:     {problem}");
+                }
+                record(&mut report, &recorder, case, collected)?;
             }
-            record(&mut report, &recorder, case, collected)?;
-        }
-        bench.stop();
-        let tail = bench.daemon_log_tail();
-        if !tail.trim().is_empty() {
-            let logs = directory.join("logs");
-            fs::create_dir_all(&logs)?;
-            report::write_file(
-                &logs.join(format!("{}-daemon.txt", file_label(group.profile))),
-                &recorder.redactor.text(&tail),
-            )?;
+            bench.stop();
+            let tail = bench.daemon_log_tail();
+            if !tail.trim().is_empty() {
+                let logs = directory.join("logs");
+                fs::create_dir_all(&logs)?;
+                let name = match index {
+                    0 => format!("{}-daemon.txt", file_label(group.profile)),
+                    _ => format!("{}-daemon-{}.txt", file_label(group.profile), index + 1),
+                };
+                report::write_file(&logs.join(name), &recorder.redactor.text(&tail))?;
+            }
         }
     }
     // The measured binary must be the one hashed at the start (design 4.13).
@@ -722,6 +759,67 @@ mod tests {
             few.cases()
                 .all(|case| case.samples <= 2 && case.warmups <= 1)
         );
+    }
+
+    fn ids(cases: &[Case]) -> Vec<&str> {
+        cases.iter().map(|case| case.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_case_that_runs_turns_is_the_last_on_its_bench() {
+        let only = Plan::full()
+            .only(&["keystroke".into(), "rss".into()])
+            .unwrap();
+        for plan in [Plan::smoke(), Plan::full(), only] {
+            for group in &plan.groups {
+                let benches = group.benches();
+                let flattened: Vec<&Case> = benches.iter().copied().flatten().collect();
+                assert_eq!(flattened, group.cases.iter().collect::<Vec<_>>());
+                for cases in &benches {
+                    let (_, before) = cases.split_last().expect("no empty bench");
+                    assert!(
+                        before.iter().all(|case| !case.kind.runs_turns()),
+                        "{:?}",
+                        ids(cases)
+                    );
+                }
+            }
+        }
+        let full = Plan::full();
+        let long: Vec<Vec<&str>> = full.groups[0].benches().into_iter().map(ids).collect();
+        assert_eq!(long.len(), 4, "{long:?}");
+        assert_eq!(long[0].first(), Some(&"rss.idle_fresh"));
+        assert_eq!(long[0].last(), Some(&"keystroke.streaming_text"));
+        assert_eq!(long[1], ["keystroke.streaming_tools"]);
+        assert_eq!(long[2], ["keystroke.regular_mode_streaming_tools"]);
+        assert_eq!(long[3], ["rss.idle_after_activity"]);
+        // Smoke's streaming case is its fixture's last.
+        assert!(
+            Plan::smoke()
+                .groups
+                .iter()
+                .all(|group| group.benches().len() == 1)
+        );
+        let turns = Case::new("t", Kind::Keys(Keys::StreamingText), 0, 1);
+        let idle = Case::new("i", Kind::Keys(Keys::Idle), 0, 1);
+        let group = Group {
+            profile: Profile::Tail,
+            home: true,
+            cases: vec![idle.clone(), turns.clone(), idle.clone(), turns, idle],
+        };
+        let benches: Vec<Vec<&str>> = group.benches().into_iter().map(ids).collect();
+        assert_eq!(benches, [vec!["i", "t"], vec!["i", "t"], vec!["i"]]);
+        for (kind, turns) in [
+            (Kind::Keys(Keys::StreamingText), true),
+            (Kind::Keys(Keys::StreamingTools), true),
+            (Kind::IdleAfterActivity, true),
+            (Kind::IdleFresh, false),
+            (Kind::Keys(Keys::LargeDraft), false),
+            (Kind::InTuiSwitch, false),
+            (Kind::PickerSelect, false),
+        ] {
+            assert_eq!(kind.runs_turns(), turns, "{kind:?}");
+        }
     }
 
     #[test]

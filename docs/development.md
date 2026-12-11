@@ -2715,7 +2715,10 @@ under `/tmp` whose path holds a space, binds the copy with `daemon::adopt`,
 starts the fake backend and runs `quip daemon run` against it in its own
 process group. The daemon gets a private config and home directory, and an
 environment of only `PATH`, `SHELL` and `HOME`. One smoke daemon runs without
-`HOME`.
+`HOME`. A case that runs turns (the streaming keystroke cases and
+`rss.idle_after_activity`) lengthens the target chat and pushes its tail
+marker out of view, so the case after it starts on a new copy and daemon
+(`Group::benches`), and every case sees the fixture as it was built.
 
 Each case runs `quip` on a new 120x40 pseudo-terminal with
 `TERM=xterm-256color`, through `quip-perf __pty-exec`, the same trampoline as
