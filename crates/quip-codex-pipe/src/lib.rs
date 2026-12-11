@@ -2,9 +2,11 @@
 //! (`codex-pipe-transport.md`, CP §4.1, §15.2, §16).
 //!
 //! - **Socket.** [`socket::verify`] accepts `$CODEX_HOME`'s control socket
-//!   only as Codex's daemon lays it out: a symlink into a directory the
-//!   current user owns with mode 0700, at a socket that user owns. The
-//!   connect gets [`socket::CONNECT_TIMEOUT`].
+//!   only as Codex's own clients do: a symlink to exactly the socket a daemon
+//!   for this `CODEX_HOME` binds, `<realpath of /tmp>/codex-daemon-<euid>/`
+//!   and the SHA-256 of the canonical link path, in a directory the current
+//!   user owns with mode 0700, at a socket that user owns. The connect gets
+//!   [`socket::CONNECT_TIMEOUT`].
 //! - **Upgrade.** WebSocket over that socket, always on [`UPGRADE_PATH`]. The
 //!   path is a constant, so the client can't reach the daemon's other
 //!   endpoints, its shutdown endpoint among them.

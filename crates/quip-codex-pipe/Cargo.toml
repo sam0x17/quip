@@ -21,10 +21,17 @@ thiserror.workspace = true
 tokio.workspace = true
 # geteuid, for the socket ownership checks.
 rustix.workspace = true
+# The daemon's socket name: the SHA-256 of the rendezvous path.
+sha2.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 # WebSocket over the daemon's Unix socket. Pinned: the frame limits and the
 # handshake are part of what the pipe relies on. 0.30.0 needs Rust 1.85.
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 
+[features]
+# `socket::verify_in`, for tests that lay out a daemon directory of their own.
+test-support = []
+
 [dev-dependencies]
+quip-codex-pipe = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

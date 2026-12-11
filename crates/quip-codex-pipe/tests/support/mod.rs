@@ -1,8 +1,10 @@
 //! An in-process fake of Codex 0.175.0's app-server daemon, on a temporary
-//! Unix socket laid out as the daemon lays it out: a 0700 directory holding
-//! the socket, and a symlink to it at
-//! `<CODEX_HOME>/app-server-control/app-server-control.sock`. Every home and
-//! value here is synthetic; nothing touches a real Codex.
+//! Unix socket laid out as the daemon lays it out, with a temporary directory
+//! standing in for `/tmp`: the socket in `<root>/codex-daemon-<uid>` (mode
+//! 0700), named by the SHA-256 of the canonical rendezvous path, and a
+//! symlink to it at `<CODEX_HOME>/app-server-control/app-server-control.sock`.
+//! Every home and value here is synthetic; nothing touches a real Codex or
+//! the real `/tmp/codex-daemon-<uid>`.
 //!
 //! It speaks the observable protocol for the pipe's methods, records every
 //! frame the client sends, and records as a violation any method outside the
@@ -14,12 +16,14 @@
 #![allow(dead_code)]
 
 use std::collections::HashSet;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use quip_codex_pipe::socket::{self, TrustedSocket};
+use quip_codex_pipe::{ConnectOptions, Connection, Error};
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -86,7 +90,7 @@ struct State {
 
 pub struct FakeDaemon {
     home: tempfile::TempDir,
-    daemon_dir: tempfile::TempDir,
+    root: tempfile::TempDir,
     socket: PathBuf,
     state: Arc<Mutex<State>>,
     accept: tokio::task::JoinHandle<()>,
@@ -98,31 +102,79 @@ impl Drop for FakeDaemon {
     }
 }
 
-/// A short owner-only directory, as the daemon's under `/tmp`: socket paths
-/// must stay under `sun_path`'s limit.
-pub fn daemon_dir() -> tempfile::TempDir {
-    let dir = tempfile::Builder::new()
-        .prefix("qcp")
+/// A short stand-in for `/tmp`: socket paths must stay under `sun_path`'s
+/// limit, and the daemon's name for a socket is 64 characters long.
+pub fn temporary_root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("q")
+        .rand_bytes(4)
         .tempdir_in("/tmp")
-        .unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+        .unwrap()
 }
 
-/// Publishes `socket` at `home`'s control socket path, as the daemon does.
-pub fn publish(home: &Path, socket: &Path) {
+/// The current effective uid: the owner of whatever the tests create.
+pub fn uid(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().uid()
+}
+
+/// `<root>/codex-daemon-<uid>`, created as Codex creates it, with mode 0700.
+pub fn daemon_directory(root: &Path) -> PathBuf {
+    let directory = std::fs::canonicalize(root)
+        .unwrap()
+        .join(format!("codex-daemon-{}", uid(root)));
+    if !directory.exists() {
+        std::fs::create_dir(&directory).unwrap();
+    }
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    directory
+}
+
+/// Where a daemon for `home` binds its socket under `root`, by Codex's rule.
+pub fn protected_path(home: &Path, root: &Path) -> PathBuf {
+    std::fs::create_dir_all(home.join("app-server-control")).unwrap();
+    let root_path = std::fs::canonicalize(root).unwrap();
+    socket::protected_path(&socket::control_socket(home), &root_path, uid(root)).unwrap()
+}
+
+/// Publishes `target` at `home`'s control socket path.
+pub fn publish(home: &Path, target: &Path) {
     let parent = home.join("app-server-control");
     std::fs::create_dir_all(&parent).unwrap();
-    std::os::unix::fs::symlink(socket, parent.join("app-server-control.sock")).unwrap();
+    std::os::unix::fs::symlink(target, parent.join("app-server-control.sock")).unwrap();
+}
+
+/// Binds a socket for `home` where the daemon would bind it under `root`,
+/// and publishes it, as the daemon does.
+pub fn bind(home: &Path, root: &Path) -> (std::os::unix::net::UnixListener, PathBuf) {
+    daemon_directory(root);
+    let path = protected_path(home, root);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    publish(home, &path);
+    (listener, path)
+}
+
+/// [`socket::verify`] for a home laid out under `root`.
+pub fn verify(home: &Path, root: &Path) -> Result<TrustedSocket, Error> {
+    socket::verify_in(home, root, uid(root))
+}
+
+/// [`Connection::connect`] for a home laid out under `root`.
+pub async fn connect_in(
+    home: &Path,
+    root: &Path,
+    options: ConnectOptions,
+) -> Result<Connection, Error> {
+    let socket = verify(home, root)?;
+    Connection::connect_to(&socket, home, options).await
 }
 
 impl FakeDaemon {
     pub async fn start(script: Script) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let daemon_dir = daemon_dir();
-        let socket = daemon_dir.path().join("s");
-        let listener = UnixListener::bind(&socket).unwrap();
-        publish(home.path(), &socket);
+        let root = temporary_root();
+        let (listener, socket) = bind(home.path(), root.path());
+        listener.set_nonblocking(true).unwrap();
+        let listener = UnixListener::from_std(listener).unwrap();
         let state = Arc::new(Mutex::new(State::default()));
         let mut script = script;
         script
@@ -139,11 +191,21 @@ impl FakeDaemon {
         });
         Self {
             home,
-            daemon_dir,
+            root,
             socket,
             state,
             accept,
         }
+    }
+
+    /// Connects to the fake as [`Connection::connect`] would.
+    pub async fn connect(&self, options: ConnectOptions) -> Result<Connection, Error> {
+        connect_in(self.home.path(), self.root.path(), options).await
+    }
+
+    /// The stand-in for `/tmp`.
+    pub fn root(&self) -> &Path {
+        self.root.path()
     }
 
     pub fn codex_home(&self) -> &Path {

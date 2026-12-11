@@ -7,8 +7,12 @@ use std::io;
 /// Why the control socket isn't trusted (CP §16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Untrusted {
-    #[error("the control socket path is not a symlink into Codex's daemon directory")]
+    #[error("the control socket path is not a symlink")]
     NotSymlink,
+    #[error(
+        "the control socket symlink doesn't name the socket Codex's daemon binds for this CODEX_HOME"
+    )]
+    WrongTarget,
     #[error("the control socket path can't be read")]
     Unreadable,
     #[error("the daemon directory is not a directory")]

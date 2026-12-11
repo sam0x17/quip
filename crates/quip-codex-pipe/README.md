@@ -4,10 +4,14 @@ The client the codex-pipe transport uses to reach the user's own Codex
 app-server daemon. Quip never starts, stops or reconfigures the daemon; it
 attaches to the one already running for a `CODEX_HOME`.
 
-- **Socket.** The daemon publishes its socket as a symlink at
-  `$CODEX_HOME/app-server-control/app-server-control.sock`. Quip follows it
-  once and connects only when the socket's directory belongs to the current
-  user with mode 0700 and the socket belongs to that user too. A missing or
+- **Socket.** The daemon binds its socket in `/tmp/codex-daemon-<uid>` (mode
+  0700), under the SHA-256 of the canonical path
+  `$CODEX_HOME/app-server-control/app-server-control.sock`, and publishes a
+  symlink to it at that path. Quip accepts the symlink only when it names
+  exactly that socket, as Codex's own clients do, so a link copied from
+  another `CODEX_HOME` or pointing anywhere else is refused before anything
+  connects. The directory must be a real directory the current user owns
+  with mode 0700, and the socket must belong to that user too. A missing or
   stale symlink, or a connect that is refused or takes over 500 ms, means the
   daemon isn't running.
 - **Upgrade.** WebSocket over that socket, on the path `/` only. The path is a

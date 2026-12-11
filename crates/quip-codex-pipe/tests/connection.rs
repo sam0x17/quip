@@ -20,9 +20,7 @@ use support::{FakeDaemon, SIXTEEN_MIB, Script};
 const WAIT: Duration = Duration::from_secs(10);
 
 async fn connect(fake: &FakeDaemon) -> Connection {
-    Connection::connect(fake.codex_home(), ConnectOptions::new("0.1.0"))
-        .await
-        .unwrap()
+    fake.connect(ConnectOptions::new("0.1.0")).await.unwrap()
 }
 
 fn tools() -> ToolNamespace {
@@ -117,7 +115,8 @@ async fn a_daemon_serving_another_codex_home_is_refused() {
         ..Script::default()
     })
     .await;
-    let error = Connection::connect(fake.codex_home(), ConnectOptions::new("0.1.0"))
+    let error = fake
+        .connect(ConnectOptions::new("0.1.0"))
         .await
         .unwrap_err();
     assert!(matches!(error, Error::HomeMismatch), "{error:?}");
@@ -127,10 +126,10 @@ async fn a_daemon_serving_another_codex_home_is_refused() {
 #[tokio::test]
 async fn a_daemon_that_never_answers_times_out() {
     let home = tempfile::tempdir().unwrap();
-    let dir = support::daemon_dir();
-    let socket = dir.path().join("s");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    support::publish(home.path(), &socket);
+    let root = support::temporary_root();
+    let (listener, _) = support::bind(home.path(), root.path());
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let silent = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
@@ -141,7 +140,9 @@ async fn a_daemon_that_never_answers_times_out() {
         handshake_timeout: Duration::from_millis(200),
         ..ConnectOptions::new("0.1.0")
     };
-    let error = Connection::connect(home.path(), options).await.unwrap_err();
+    let error = support::connect_in(home.path(), root.path(), options)
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, Error::Timeout("WebSocket upgrade")),
         "{error:?}"
@@ -304,9 +305,7 @@ async fn opted_out_notifications_never_arrive_and_used_ones_do() {
         opt_out: Vec::new(),
         ..ConnectOptions::new("0.1.0")
     };
-    let second = Connection::connect(fake.codex_home(), options)
-        .await
-        .unwrap();
+    let second = fake.connect(options).await.unwrap();
     let (_, mut other) = second.thread_start(start_params()).await.unwrap();
     for method in OPTED_OUT_NOTIFICATIONS {
         fake.notify(
