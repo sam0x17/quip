@@ -429,12 +429,16 @@ impl Supervisor {
             let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
                 if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
             })?;
+            // A turn queued for the same slots counts this summary among
+            // the work ahead of it while it waits.
+            let place = quip_agent::executor::queue_place(&permit);
             let _permit = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(summary_cancelled()),
                 _ = revoked.cancelled() => return Err(engine_disabled()),
                 result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
             };
+            drop(place);
             if let Some(gate) = gate {
                 tokio::select! {
                     biased;

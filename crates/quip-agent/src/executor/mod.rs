@@ -46,6 +46,7 @@ use retry::{Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 pub use tools::{answer_permits, tool_effect};
 use tools::{latest_tool_group, pending_calls};
+pub use waits::{QueuePlace, queue_place};
 
 use crate::{
     bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},

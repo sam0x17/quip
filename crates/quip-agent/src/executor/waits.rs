@@ -72,6 +72,21 @@ pub(super) async fn queued<'a>(
     }
 }
 
+/// A place in the queue for a semaphore's inference slots, held by work
+/// that waits for one outside a turn, such as a branch summary, so that a
+/// turn queued behind it counts it among those ahead. Take it before
+/// acquiring the slot and drop it once the wait ends, however it ends.
+pub struct QueuePlace {
+    _ticket: Ticket,
+}
+
+/// Enters the queue for `semaphore`'s slots; see [`QueuePlace`].
+pub fn queue_place(semaphore: &Semaphore) -> QueuePlace {
+    QueuePlace {
+        _ticket: Ticket::enter(semaphore),
+    }
+}
+
 /// The turns waiting for each semaphore, by the order they began to wait.
 /// A semaphore's entry goes when its last waiter does, so an address that
 /// is reused later starts empty.
@@ -224,5 +239,32 @@ mod tests {
                 .get(&std::ptr::from_ref(&*admission).addr())
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_turn_queued_behind_a_branch_summary_counts_it() {
+        let admission = Arc::new(Semaphore::new(1));
+        let running = admission.clone().try_acquire_owned().unwrap();
+        // A branch summary begins to wait for the slot first.
+        let summary = queue_place(&admission);
+        let (mut turn, waits) = progress();
+        let behind = admission.clone();
+        let queued_turn = tokio::spawn(async move {
+            drop(queued(&mut turn, &behind).await.unwrap());
+        });
+        tokio::time::sleep(GRACE * 2).await;
+        assert_eq!(waits.seen(), [Some(TurnWait::Queued { ahead: 1 })]);
+        // The summary got its slot or stopped waiting.
+        drop(summary);
+        tokio::time::sleep(QUEUE_RECOUNT * 2).await;
+        assert_eq!(
+            waits.seen(),
+            [
+                Some(TurnWait::Queued { ahead: 1 }),
+                Some(TurnWait::Queued { ahead: 0 })
+            ]
+        );
+        drop(running);
+        queued_turn.await.unwrap();
     }
 }
