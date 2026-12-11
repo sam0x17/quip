@@ -1893,6 +1893,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "fs2",
+ "futures-util",
  "quip-codex-pipe",
  "quip-external-config",
  "quip-secrets",
@@ -1905,6 +1906,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
 ]
 

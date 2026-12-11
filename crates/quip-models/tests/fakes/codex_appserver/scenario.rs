@@ -1,0 +1,152 @@
+//! The fake's scripted responses. Each sampling step of a turn plays one
+//! response: deltas as app-server notifications, then the output items as
+//! the backend would send them.
+
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    /// One text answer.
+    Text,
+    /// Two reasoning summary parts and sealed reasoning, then text.
+    Reasoning,
+    /// Reasoning, text and two parallel calls to the first two declared
+    /// tools; after their answers, a text answer.
+    ToolCalls,
+    /// A call to a tool of Codex's own, which Codex executes itself.
+    CodexTool,
+    /// `thread/start` answers with a writable sandbox.
+    ThreadStartDrift,
+    /// An MCP server reports starting for the thread right after
+    /// `thread/start`.
+    McpStartupStatus,
+}
+
+impl Scenario {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "text" => Self::Text,
+            "reasoning" => Self::Reasoning,
+            "tool_calls" => Self::ToolCalls,
+            "codex_tool" => Self::CodexTool,
+            "thread_start_drift" => Self::ThreadStartDrift,
+            "mcp_startup_status" => Self::McpStartupStatus,
+            _ => return None,
+        })
+    }
+
+    /// The response to sampling step `number` of a turn on a thread whose
+    /// declared tools are `declared`; `tag` makes ids unique per turn.
+    pub fn respond(self, number: u32, declared: &[(String, String)], tag: u32) -> Response {
+        let mut response = Response::default();
+        match (self, number) {
+            (Self::Reasoning, 0) => {
+                let id = format!("rs_fake_{tag}");
+                let parts = ["Thinking about it.", "Deciding."];
+                for (index, part) in parts.iter().enumerate() {
+                    response.outputs.push(Output::SummaryDelta {
+                        item: id.clone(),
+                        delta: (*part).into(),
+                        index: index as i64,
+                    });
+                }
+                response.outputs.push(Output::Item(json!({
+                    "type": "reasoning", "id": id,
+                    "summary": parts.iter()
+                        .map(|text| json!({"type": "summary_text", "text": text}))
+                        .collect::<Vec<_>>(),
+                    "content": null,
+                    "encrypted_content": format!("gAAAA-fake-sealed-{tag}"),
+                })));
+                response.text(&format!("msg_fake_{tag}"), &["Done."]);
+            }
+            (Self::ToolCalls, 0) => {
+                let id = format!("rs_fake_{tag}");
+                response.outputs.push(Output::SummaryDelta {
+                    item: id.clone(),
+                    delta: "Two lookups.".into(),
+                    index: 0,
+                });
+                response.outputs.push(Output::Item(json!({
+                    "type": "reasoning", "id": id,
+                    "summary": [{"type": "summary_text", "text": "Two lookups."}],
+                    "content": null,
+                    "encrypted_content": format!("gAAAA-fake-sealed-{tag}"),
+                })));
+                response.text(&format!("msg_fake_{tag}"), &["Let me check."]);
+                for (index, (namespace, name)) in declared.iter().take(2).enumerate() {
+                    let n = index + 1;
+                    let mut call = json!({
+                        "type": "function_call", "id": format!("fc_fake_{tag}_{n}"),
+                        "call_id": format!("call_{tag}_{n}"), "name": name,
+                        "arguments": json!({"n": n}).to_string(),
+                    });
+                    if !namespace.is_empty() {
+                        call["namespace"] = json!(namespace);
+                    }
+                    response.outputs.push(Output::Item(call));
+                }
+            }
+            (Self::ToolCalls, _) => {
+                response.text(&format!("msg_fake_{tag}_{number}"), &["All done."]);
+            }
+            (Self::CodexTool, 0) => {
+                response.outputs.push(Output::Item(json!({
+                    "type": "function_call", "id": format!("fc_fake_{tag}_shell"),
+                    "call_id": format!("call_{tag}_shell"), "name": "shell",
+                    "arguments": json!({"command": ["true"]}).to_string(),
+                })));
+            }
+            _ => response.text(
+                &format!("msg_fake_{tag}_{number}"),
+                &["Hello", " from Codex."],
+            ),
+        }
+        response
+    }
+}
+
+/// One response: what streams, then the usage.
+pub struct Response {
+    pub outputs: Vec<Output>,
+    pub usage: Value,
+}
+
+impl Default for Response {
+    fn default() -> Self {
+        Self {
+            outputs: Vec::new(),
+            usage: json!({"totalTokens": 140, "inputTokens": 120, "cachedInputTokens": 64,
+                          "outputTokens": 20, "reasoningOutputTokens": 5}),
+        }
+    }
+}
+
+impl Response {
+    /// A final answer streamed as `deltas`.
+    fn text(&mut self, id: &str, deltas: &[&str]) {
+        for delta in deltas {
+            self.outputs.push(Output::AgentDelta {
+                item: id.into(),
+                delta: (*delta).into(),
+            });
+        }
+        self.outputs.push(Output::Item(json!({
+            "type": "message", "id": id, "role": "assistant", "phase": "final_answer",
+            "content": [{"type": "output_text", "text": deltas.concat(), "annotations": []}],
+        })));
+    }
+}
+
+pub enum Output {
+    AgentDelta {
+        item: String,
+        delta: String,
+    },
+    SummaryDelta {
+        item: String,
+        delta: String,
+        index: i64,
+    },
+    Item(Value),
+}

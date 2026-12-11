@@ -14,6 +14,21 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 [lints]
 workspace = true
 
+# A test-only fake of Codex's app-server daemon (CP §19.1), for the codex-pipe
+# tests. Only the `fake-codex-appserver` feature builds it.
+[[bin]]
+name = "quip-fake-codex-appserver"
+path = "tests/fakes/codex_appserver/main.rs"
+required-features = ["fake-codex-appserver"]
+test = false
+doc = false
+bench = false
+
+[[test]]
+name = "codex_pipe"
+path = "tests/codex_pipe.rs"
+required-features = ["fake-codex-appserver"]
+
 [dependencies]
 quip-types.workspace = true
 quip-external-config = { workspace = true, features = ["credentials"] }
@@ -30,6 +45,16 @@ sha2.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 fs2.workspace = true
 tokio-util = { version = "0.7.18", features = ["rt"] }
+# The fake daemon's server side; the same versions the pipe client uses.
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"], optional = true }
+
+[features]
+# Builds `quip-fake-codex-appserver` and the codex-pipe tests that drive it.
+# Test builds only: nothing in the product enables it.
+fake-codex-appserver = ["dep:tokio-tungstenite", "dep:futures-util"]
 
 [dev-dependencies]
 tempfile.workspace = true
+# `socket::verify_in`, to reach the fake daemon under a stand-in for `/tmp`.
+quip-codex-pipe = { workspace = true, features = ["test-support"] }
