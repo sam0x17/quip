@@ -37,7 +37,7 @@ use quip_models::{
     wire::{
         codex_pipe::{
             CatalogFile, CodexPipe, CodexPipeProvider, CodexPipeSettings as PipeRouteSettings,
-            PureCatalog, ServiceTier,
+            PipeError, PureCatalog, ServiceTier, SweepReport,
         },
         responses::{ResponsesProvider, ResponsesSettings},
     },
@@ -1111,31 +1111,30 @@ impl ExternalProviders {
 
     /// Releases the threads an ended Quip left in the Codex daemon of this
     /// daemon's own `CODEX_HOME` (CP §14.2), in the background, when the
-    /// pipe may be used and its leases name any. Chats with another
-    /// `CODEX_HOME` are swept when their pipe first connects.
-    pub(crate) fn sweep_at_start(&self, settings: &ProvidersSettings) {
+    /// pipe may be used and its leases name any. `env` is the Quip daemon's
+    /// environment, which names that home. Chats with another `CODEX_HOME`
+    /// are swept when their pipe first connects. Returns the sweep it
+    /// started, if any.
+    pub(crate) fn sweep_at_start(
+        &self,
+        settings: &ProvidersSettings,
+        env: &EnvView,
+    ) -> Option<tokio::task::JoinHandle<std::result::Result<SweepReport, PipeError>>> {
         let codex = &settings.codex;
         if codex.enabled == ProviderEnabled::Off
             || !codex.pipe.enabled
             || codex.transport == crate::settings::CodexTransportSetting::Direct
+            || codex.profile.is_some()
         {
-            return;
+            return None;
         }
-        let view = EnvView::from_vars(std::env::vars_os());
-        let Ok(home) = codex_config::home(&view, &RealFs) else {
-            return;
-        };
-        let Some(pipe) = self.pipes.pipe(&home.path, &codex.pipe) else {
-            return;
-        };
+        let home = codex_config::home(env, &RealFs).ok()?;
+        let pipe = self.pipes.pipe(&home.path, &codex.pipe)?;
         if !pipe.has_leftovers() {
-            return;
+            return None;
         }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = pipe.sweep().await;
-            });
-        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(async move { pipe.sweep().await }))
     }
 
     /// Records as shown the one-time notices among `notices`, which a
@@ -1584,6 +1583,76 @@ mod tests {
                 .notices
                 .is_empty()
         );
+    }
+
+    /// The sweep at the Quip daemon's start (CP §14.2) looks at the home
+    /// its own environment names, runs only when the pipe may be used and
+    /// leases there name leftovers, and keeps a lease whose release
+    /// failed. No daemon answers under the temporary home, so the sweep
+    /// fails before any connect.
+    #[tokio::test]
+    async fn the_start_sweep_releases_only_leftovers_of_the_daemons_own_home() {
+        use crate::settings::CodexTransportSetting as Transport;
+        use sha2::Digest;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let state = root.path().join("state");
+        let providers = ExternalProviders::with_state(&state);
+        let env = EnvView::from_vars([("CODEX_HOME", home.to_str().unwrap())]);
+        let settings = |change: &dyn Fn(&mut ProvidersSettings)| {
+            let mut settings = enabled(ProviderEnabled::Auto);
+            change(&mut settings);
+            settings
+        };
+        let auto = settings(&|_| {});
+        // No leases: nothing to sweep.
+        assert!(providers.sweep_at_start(&auto, &env).is_none());
+
+        // A lease whose owner is gone, as a crashed Quip leaves it.
+        let leases = state.join("codex-pipe/leases");
+        std::fs::create_dir_all(&leases).unwrap();
+        let canonical = std::fs::canonicalize(&home).unwrap();
+        let digest = sha2::Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+        let key: String = digest[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let lease = leases.join("thread-1.json");
+        std::fs::write(
+            &lease,
+            serde_json::json!({
+                "version": 1, "codex_home_key": key, "socket": "/nonexistent.sock",
+                "thread_id": "thread-1", "turn_id": null, "owner": "gone", "quip_pid": 1,
+                "quip_started_at": "2026-12-11T00:00:00Z", "connection_epoch": 1,
+                "created_at": "2026-12-11T00:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Not while the pipe can't be used, nor for another home.
+        for off in [
+            settings(&|settings| settings.codex.enabled = ProviderEnabled::Off),
+            settings(&|settings| settings.codex.pipe.enabled = false),
+            settings(&|settings| settings.codex.transport = Transport::Direct),
+            settings(&|settings| settings.codex.profile = Some("work".into())),
+        ] {
+            assert!(providers.sweep_at_start(&off, &env).is_none());
+        }
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let other = EnvView::from_vars([("CODEX_HOME", elsewhere.to_str().unwrap())]);
+        assert!(providers.sweep_at_start(&auto, &other).is_none());
+
+        // The daemon's own home: the sweep runs, finds no daemon, and keeps
+        // the lease for the next one.
+        let sweep = providers.sweep_at_start(&auto, &env).expect("a sweep");
+        assert!(matches!(
+            sweep.await.unwrap(),
+            Err(PipeError::DaemonNotRunning)
+        ));
+        assert!(lease.exists());
     }
 
     /// Quip's `[providers.codex] profile` names a Codex profile layer the

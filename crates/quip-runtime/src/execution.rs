@@ -371,7 +371,8 @@ impl Supervisor {
             .flatten();
         let external = Arc::new(external::ExternalProviders::with_state(&paths.state));
         if let Some(live) = &live_settings {
-            external.sweep_at_start(&live.current().providers);
+            let env = quip_external_config::EnvView::from_vars(std::env::vars_os());
+            external.sweep_at_start(&live.current().providers, &env);
         }
         Ok(Self {
             resource_config_dir: paths.config.clone(),
