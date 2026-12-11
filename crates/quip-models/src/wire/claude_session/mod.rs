@@ -32,6 +32,7 @@
 mod command;
 mod encode;
 mod process;
+pub mod protocol;
 mod step;
 mod sweep;
 
