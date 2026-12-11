@@ -307,6 +307,71 @@ async fn new_switched_forked_and_cloned_chats_are_bound_after_a_resync() {
 }
 
 #[tokio::test]
+async fn reads_sent_after_a_change_describe_the_chat_it_bound_and_what_it_changed() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let full = chat_with_history(&fixture, &listener, &mut client).await;
+    let empty = fixture.session(&mut client, "empty").await;
+    let mut host = bound_to(&fixture, empty.id).await;
+
+    for (round, (target, count)) in [(full.id, 2), (empty.id, 0), (full.id, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        // One write, so the reads are read while the switch runs.
+        let id = |what: &str| format!("{what} {round}");
+        let name = format!("round {round}");
+        host.send_all(&[
+            json!({"id": id("switch"), "type": "switch_session", "sessionId": target.to_string()}),
+            json!({"id": id("state"), "type": "get_state"}),
+            json!({"id": id("messages"), "type": "get_messages"}),
+            json!({"id": id("rename"), "type": "set_session_name", "name": name}),
+            json!({"id": id("named"), "type": "get_state"}),
+        ])
+        .await;
+        let mut written = Vec::new();
+        let mut responses = HashMap::new();
+        while responses.len() < 5 {
+            let record = host.next().await;
+            if record["type"] == "session_bound" {
+                assert_eq!(record["session"]["id"], target.to_string(), "{record}");
+                written.push("bound".to_owned());
+            } else if record["type"] == "response" {
+                let id = record["id"].as_str().unwrap().to_owned();
+                written.push(id.clone());
+                responses.insert(id, record);
+            }
+        }
+        let at = |what: &str| {
+            written
+                .iter()
+                .position(|record| *record == what)
+                .unwrap_or_else(|| panic!("no {what} in {written:?}"))
+        };
+        // The reads ran on the chat the switch bound, and were answered
+        // after it.
+        assert!(at("bound") < at(&id("switch")), "{written:?}");
+        assert!(at(&id("switch")) < at(&id("state")), "{written:?}");
+        assert!(at(&id("switch")) < at(&id("messages")), "{written:?}");
+        assert!(at(&id("rename")) < at(&id("named")), "{written:?}");
+        let state = data(&responses[&id("state")]);
+        assert_eq!(state["sessionId"], target.to_string(), "{state}");
+        assert_eq!(state["messageCount"], count, "{state}");
+        let messages = data(&responses[&id("messages")])["messages"]
+            .as_array()
+            .unwrap();
+        assert_eq!(messages.len() as u64, count);
+        // The read after the rename has the new name.
+        let named = data(&responses[&id("named")]);
+        assert_eq!(named["sessionId"], target.to_string(), "{named}");
+        assert_eq!(named["sessionName"], name.as_str(), "{named}");
+    }
+    host.close().await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn switch_session_imports_a_file_once_and_binds_its_chat() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();

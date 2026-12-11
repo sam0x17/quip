@@ -4,7 +4,9 @@
 //! [`serve_rpc`] binds one chat, writes `rpc_ready`, then answers one JSONL
 //! command per input line. Every command runs in its own task, so a slow read
 //! never holds up `ping` or `cancel`; responses are written as they finish,
-//! each with the `id` its command carried.
+//! each with the `id` its command carried. A read waits for the changes read
+//! before it, so it describes the chat they bound and what they changed, and
+//! is answered after them.
 //!
 //! - `input` frames stdin and bounds the bytes held by parsed records.
 //! - `requests` keeps the commands in flight, their lanes and `cancel`, and
@@ -631,13 +633,19 @@ async fn accept(
         }
     };
     // A change takes its place in the order as it is read, and keeps it
-    // until its response is queued, so changes are answered in order too.
+    // until its response is queued, so changes are answered in order too. A
+    // read waits for the changes read before it: it runs on the chat they
+    // bound, sees what they changed and is answered after them.
     let mut place = matches!(lane, Lane::Mutation | Lane::Job).then(|| shared.order.enter());
+    let behind = matches!(lane, Lane::Read | Lane::Large).then(|| shared.order.behind());
     let shared = shared.clone();
     Some(async move {
         let work = async {
             if let Some(place) = &place {
                 place.ready().await;
+            }
+            if let Some(behind) = &behind {
+                behind.ready().await;
             }
             // An export waits only for the changes read before it.
             if lane == Lane::Job {

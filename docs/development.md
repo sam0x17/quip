@@ -2499,7 +2499,12 @@ read, each answered before the next starts: `new_session`, `switch_session`,
 `fork`, `clone`, `set_session_name`, `delete_session`, `set_model`,
 `cycle_model`, `set_thinking_level`, `cycle_thinking_level` and
 `set_context_tokens`. `cancel` stops one until it sends its durable command;
-after that it answers `too_late` and the command completes. Renames, deletion
+after that it answers `too_late` and the command completes. A read waits for
+the changes read before it, though not for other reads, and holds up no change
+read after it, so it describes the chat those changes bound and what they
+changed and is answered after them: a `get_state` or `get_messages` sent right
+after `switch_session` reads the new chat, and one sent after a rename has the
+new name. `hello`, `ping`, `cancel` and `subscribe` wait for nothing. Renames, deletion
 and model changes read the chat's revision just before they send and, when
 another client changed the chat in between, read it and send once more, so the
 last writer wins; with `expectedRevision`, the `sessionRevision` or

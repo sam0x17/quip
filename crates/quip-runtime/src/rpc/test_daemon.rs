@@ -1,8 +1,9 @@
 //! A fake daemon for the RPC's unit tests. It answers `Status`, the replay
 //! of an ephemeral chat's creation, the chat's state the event stream reads
-//! when it binds, `WaitEvents` from a list of events and an export that
-//! sends its first chunk and never the second, refuses anything else as not
-//! found, and counts connections and requests.
+//! when it binds, `WaitEvents` from a list of events, an export that sends
+//! its first chunk and never the second, and durable commands once the test
+//! releases them, refuses anything else as not found, and counts connections
+//! and requests.
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
@@ -21,6 +22,7 @@ use std::{
 use tokio::{
     io::BufReader,
     net::{UnixListener, UnixStream},
+    sync::Notify,
 };
 
 #[derive(Clone, Default)]
@@ -52,6 +54,10 @@ pub(crate) struct FakeDaemon {
     pub incompatible: Arc<AtomicBool>,
     /// Export chunks read, the first of which the daemon answers.
     pub export_reads: Arc<AtomicUsize>,
+    /// Durable commands received. Each is answered, with the chat it names
+    /// and no events, once `release` is notified.
+    pub commands: Arc<AtomicUsize>,
+    pub release: Arc<Notify>,
 }
 
 pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
@@ -217,6 +223,21 @@ impl FakeDaemon {
                     SessionTransferResult::Closed,
                 ))),
             },
+            ClientAction::Execute(request) => {
+                self.commands.fetch_add(1, Ordering::SeqCst);
+                self.release.notified().await;
+                let session_id = match request.command {
+                    Command::RenameSession { session_id, .. }
+                    | Command::ArchiveSession { session_id, .. } => session_id,
+                    _ => SessionId::new(),
+                };
+                Ok(ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: request.id,
+                    first_event: 0,
+                    last_event: 0,
+                    result: CommandResult::Session(session(session_id, 0)),
+                })))
+            }
             ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
             ClientAction::GetGoalCard { .. } => Ok(ServerResult::GoalCard(None)),
             ClientAction::GetChatModels { session_id } => {

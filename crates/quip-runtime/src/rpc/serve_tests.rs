@@ -247,3 +247,89 @@ async fn cancelling_an_export_removes_its_partial_file_and_closes_its_connection
     .expect("the export's connection must close");
     serving.abort();
 }
+
+/// Writes each record on a line of its own.
+async fn send(stdin: &mut DuplexStream, records: &[Value]) {
+    let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+    stdin.write_all(text.as_bytes()).await.unwrap();
+}
+
+/// The next `count` responses, by `id`.
+async fn answers(
+    lines: &mut tokio::io::Lines<BufReader<DuplexStream>>,
+    count: usize,
+) -> Vec<(String, Value)> {
+    let mut answers = Vec::new();
+    while answers.len() < count {
+        let line = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .expect("a response arrives")
+            .unwrap()
+            .unwrap();
+        let record: Value = serde_json::from_str(&line).unwrap();
+        if let Some(id) = record["id"].as_str() {
+            answers.push((id.to_owned(), record));
+        }
+    }
+    answers
+}
+
+#[tokio::test]
+async fn a_read_waits_for_a_change_read_before_it_which_cancel_cannot_stop_once_sent() {
+    let fixture = fixture();
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    let (mut stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (_signals, receiver) = mpsc::channel(1);
+    let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+    let mut lines = BufReader::new(stdout).lines();
+    send(
+        &mut stdin,
+        &[json!({"id": "rename", "type": "set_session_name", "name": "a"})],
+    )
+    .await;
+    // The daemon holds the rename's durable command.
+    tokio::time::timeout(LIMIT, async {
+        while fixture.daemon.commands.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the rename must reach the daemon");
+    send(
+        &mut stdin,
+        &[
+            json!({"id": "read", "type": "set_steering_mode", "mode": "one-at-a-time"}),
+            json!({"id": "later", "type": "set_session_name", "name": "b"}),
+            json!({"id": "ping", "type": "ping"}),
+            json!({"id": "stop later", "type": "cancel", "targetId": "later"}),
+            json!({"id": "stop rename", "type": "cancel", "targetId": "rename"}),
+        ],
+    )
+    .await;
+    let first: HashMap<_, _> = answers(&mut lines, 4).await.into_iter().collect();
+    assert!(
+        !first.contains_key("read") && !first.contains_key("rename"),
+        "{first:?}"
+    );
+    assert_eq!(first["ping"]["success"], true, "{}", first["ping"]);
+    // The change waiting for its place stops; the one sent completes.
+    assert_eq!(first["stop later"]["data"], json!({"state": "cancelled"}));
+    assert_eq!(first["later"]["code"], "cancelled", "{}", first["later"]);
+    assert_eq!(first["stop rename"]["data"], json!({"state": "too_late"}));
+    let quiet = tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await;
+    assert!(
+        quiet.is_err(),
+        "the read must wait for the rename: {quiet:?}"
+    );
+
+    fixture.daemon.release.notify_one();
+    let rest = answers(&mut lines, 2).await;
+    assert_eq!(rest[0].0, "rename", "{rest:?}");
+    assert_eq!(rest[0].1["success"], true, "{}", rest[0].1);
+    assert!(rest[0].1["commandId"].is_string(), "{}", rest[0].1);
+    assert_eq!(rest[1].0, "read", "{rest:?}");
+    assert_eq!(rest[1].1["success"], true, "{}", rest[1].1);
+    assert_eq!(fixture.daemon.commands.load(Ordering::SeqCst), 1);
+    serving.abort();
+}

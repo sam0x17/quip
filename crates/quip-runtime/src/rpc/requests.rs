@@ -12,7 +12,9 @@
 //! read, so the process never races itself into a revision conflict. Until
 //! one sends its durable command to the daemon it can be cancelled; from
 //! then on `cancel` answers `too_late` and the command completes, so a
-//! cancelled change is never left half known.
+//! cancelled change is never left half known. A read waits for the changes
+//! read before it, so it reads the chat they bound and what they changed,
+//! but holds up neither other reads nor the changes read after it.
 
 use quip_types::rpc::{MAX_RPC_IN_FLIGHT, RpcError, RpcErrorCode};
 use std::{
@@ -31,8 +33,9 @@ pub(crate) enum Lane {
     /// against the in-flight limit. Cancelling one stops only its wait in
     /// this process.
     Control,
-    /// Reads on a general daemon connection. Cancelling one drops its daemon
-    /// request, which closes that connection.
+    /// Reads on a general daemon connection, once the changes read before
+    /// them are answered. Cancelling one drops its daemon request, which
+    /// closes that connection.
     Read,
     /// Reads with large results, which also take one of
     /// [`RPC_LARGE_RESULT_PERMITS`](quip_types::rpc::RPC_LARGE_RESULT_PERMITS).
@@ -249,7 +252,8 @@ pub(crate) fn cancelled() -> RpcError {
 
 /// The order of the mutation lane: each command takes its place when it is
 /// read and runs once every command read before it has finished or been
-/// cancelled.
+/// cancelled. A read takes no place and waits for the places taken before
+/// it.
 pub(crate) struct Order {
     state: Mutex<(u64, VecDeque<u64>)>,
     /// Bumped whenever a place is given up.
@@ -284,8 +288,38 @@ impl Order {
         }
     }
 
+    /// What a read waits for: the places taken so far.
+    pub fn behind(self: &Arc<Self>) -> Behind {
+        Behind {
+            order: self.clone(),
+            last: self.state.lock().expect("order lock").0,
+        }
+    }
+
+    /// The earliest place still taken. Places are kept in the order they
+    /// were taken.
     fn first(&self) -> Option<u64> {
         self.state.lock().expect("order lock").1.front().copied()
+    }
+}
+
+/// A read's wait for the places taken before it was read. It holds no place
+/// itself, so reads never wait for one another, and a change read after a
+/// read never waits for it.
+pub(crate) struct Behind {
+    order: Arc<Order>,
+    /// The last place taken before the read.
+    last: u64,
+}
+
+impl Behind {
+    /// Resolves once every place taken before the read is given up.
+    pub async fn ready(&self) {
+        let mut moved = self.order.moved.subscribe();
+        while self.order.first().is_some_and(|first| first <= self.last) {
+            // The sender lives as long as the order this wait holds.
+            let _ = moved.changed().await;
+        }
     }
 }
 
@@ -434,6 +468,41 @@ mod tests {
         assert!(!ready(&fourth).await);
         drop(third);
         assert!(ready(&fourth).await);
+    }
+
+    async fn passed(behind: &Behind) -> bool {
+        tokio::time::timeout(Duration::from_millis(30), behind.ready())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn reads_wait_for_the_changes_read_before_them_and_for_nothing_else() {
+        let order = Arc::new(Order::default());
+        assert!(passed(&order.behind()).await, "nothing was read before");
+        let first = order.enter();
+        let second = order.enter();
+        let read = order.behind();
+        let other_read = order.behind();
+        // A change read after the reads runs without waiting for them.
+        let later = order.enter();
+        assert!(!passed(&read).await && !passed(&other_read).await);
+        drop(second);
+        assert!(!passed(&read).await, "the first change still runs");
+        let waiting = tokio::spawn(async move { read.ready().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiting.is_finished());
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("a read runs once the changes before it are given up")
+            .unwrap();
+        // Both reads pass with the later change still running.
+        assert!(passed(&other_read).await);
+        assert!(ready(&later).await);
+        assert!(!passed(&order.behind()).await, "a read now waits for it");
+        drop(later);
+        assert!(passed(&order.behind()).await);
     }
 
     #[tokio::test]
