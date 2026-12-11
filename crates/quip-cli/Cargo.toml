@@ -14,10 +14,13 @@ readme = "../../README.md"
 include = [
     "src/**",
     "tests/**",
-    # Tests that read the repository's shared fixtures/ need the workspace;
-    # they run in CI, not from the package.
+    # Tests that read the repository's shared fixtures/, or share
+    # quip-models' fake providers, need the workspace; they run in CI, not
+    # from the package.
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
+    "!tests/print.rs",
+    "!tests/print/**",
     "!tests/resume_gates.rs",
     "!tests/session_transfer.rs",
     "!tests/skill_transfer.rs",

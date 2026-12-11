@@ -11,7 +11,21 @@ documentation = "https://docs.rs/quip-models"
 keywords = ["llm", "openai", "qwen", "inference", "quip"]
 categories = ["artificial-intelligence", "web-programming::http-client", "development-tools"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that share quip-external-config's test support need the
+    # workspace; they run in CI, not from the package.
+    "!tests/anthropic_provider.rs",
+    "!tests/credential_commands.rs",
+    "!tests/external_http.rs",
+    "!tests/harness.rs",
+    "!tests/responses_provider.rs",
+    "!tests/support/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true

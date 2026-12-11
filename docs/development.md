@@ -5381,11 +5381,13 @@ cargo package --workspace --list --locked --allow-dirty
 ```
 
 Packages leave out the integration tests that need the workspace: those that
-read the shared `fixtures/` directory or build the example extension. Each such
-test file has a `!tests/...` entry in its crate's `include` list, and Cargo drops
-its target from the packaged manifest with an "ignoring test" warning. Add one
-when a new integration test reads outside its crate. A unit test that reads a shared fixture returns early when
-the fixture is missing outside a Git checkout, as
+read the shared `fixtures/` directory, build the example extension or share
+another crate's test support, as the Claude and Codex tests share `quip-models`'
+fake providers and `quip-external-config`'s privacy sentinels. Each such test
+file has a `!tests/...` entry in its crate's `include` list, and Cargo drops its
+target from the packaged manifest with an "ignoring test" warning. Add one when
+a new integration test reads outside its crate. A unit test that reads a shared
+fixture returns early when the fixture is missing outside a Git checkout, as
 `packaged_pins_match_the_repository_evidence` in `quip-models` does.
 
 To build, test and install from the archives, run the package rehearsal with
