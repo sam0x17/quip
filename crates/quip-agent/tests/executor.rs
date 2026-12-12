@@ -99,6 +99,9 @@ mod context_execution;
 #[path = "executor_measured/mod.rs"]
 mod measured_execution;
 
+#[path = "executor_queue/mod.rs"]
+mod queue_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -135,6 +138,15 @@ impl Journal for MemoryJournal {
         lease: RunLease,
         boundary: InputBoundary,
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
+        self.advance_input_with(lease, boundary, QueueDelivery::default())
+    }
+
+    fn advance_input_with(
+        &self,
+        lease: RunLease,
+        boundary: InputBoundary,
+        delivery: QueueDelivery,
+    ) -> JournalFuture<'_, quip_store::InputAdvance> {
         Box::pin(async move {
             let mut store = self.store.lock().unwrap();
             if matches!(boundary, InputBoundary::Final)
@@ -145,7 +157,7 @@ impl Journal for MemoryJournal {
                     1_000,
                 )?;
             }
-            store.advance_input_at(lease, boundary, 1_000)
+            store.advance_input_with(lease, boundary, delivery, 1_000)
         })
     }
 
@@ -621,6 +633,7 @@ impl Fixture {
             image_policy: None,
             retry_policy: None,
             retry_clock: None,
+            queue_modes: None,
             security: None,
             marker_key: None,
             secrets: None,

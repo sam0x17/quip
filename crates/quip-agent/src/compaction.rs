@@ -550,6 +550,14 @@ impl CompactionPolicy {
         Self::for_capacity(1_048_576, 32_768).expect("valid built-in policy")
     }
 
+    /// The most bytes of text whose estimate fits the recent tail that
+    /// compaction keeps, the inverse of the byte estimate's one token per
+    /// byte plus one per eight. A batch of queued input this size or smaller
+    /// fits that tail.
+    pub fn recent_tail_bytes(self) -> u64 {
+        self.keep_recent_tokens.saturating_mul(8) / 9
+    }
+
     /// Whether the executor compacts on its own, at the threshold and to
     /// recover from a capacity error.
     pub fn automatic(self) -> bool {

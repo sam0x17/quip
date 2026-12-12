@@ -144,6 +144,17 @@ impl Journal for JournalHandle {
         Box::pin(self.call(move |store| store.advance_input_at(lease, boundary, crate::now_ms())))
     }
 
+    fn advance_input_with(
+        &self,
+        lease: RunLease,
+        boundary: InputBoundary,
+        delivery: QueueDelivery,
+    ) -> JournalFuture<'_, InputAdvance> {
+        Box::pin(self.call(move |store| {
+            store.advance_input_with(lease, boundary, delivery, crate::now_ms())
+        }))
+    }
+
     fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session> {
         Box::pin(self.call(move |store| store.get_session(id)))
     }

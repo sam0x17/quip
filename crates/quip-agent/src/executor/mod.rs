@@ -96,11 +96,25 @@ pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T
 
 /// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
 pub trait Journal: Send + Sync {
+    /// Take one queued input at `boundary`, or end the run there, as
+    /// [`quip_store::Store::advance_input_at`] does.
     fn advance_input(
         &self,
         lease: RunLease,
         boundary: InputBoundary,
     ) -> JournalFuture<'_, InputAdvance>;
+    /// Take queued input at `boundary` as `delivery` says, or end the run
+    /// there, as [`quip_store::Store::advance_input_with`] does. The executor
+    /// calls this at every boundary. The default ignores the modes and takes
+    /// one input, through [`Journal::advance_input`].
+    fn advance_input_with(
+        &self,
+        lease: RunLease,
+        boundary: InputBoundary,
+        _delivery: QueueDelivery,
+    ) -> JournalFuture<'_, InputAdvance> {
+        self.advance_input(lease, boundary)
+    }
     fn execute_with_disposition(
         &self,
         request: CommandRequest,
@@ -363,6 +377,10 @@ pub struct Executor {
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
+    /// How queued steering and follow-ups are delivered, sampled at each
+    /// input boundary, so a changed setting applies at the next one, also in
+    /// a running turn. `None` delivers one input at a time.
+    pub queue_modes: Option<Arc<dyn Fn() -> QueueModes + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
     /// `[security]`, sampled before each model request and each tool
@@ -522,6 +540,10 @@ impl Executor {
         };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
+        // The policy of the last request this execution sent, which bounds
+        // the queued input a boundary delivers in one batch. Before its
+        // first request, a resumed run's boundary uses the configured one.
+        let mut boundary_policy = self.policy;
         let mut notice = Notice::default();
         // Set when unread mail continued the run at a final boundary, until
         // the response to that mail is appended.
@@ -705,7 +727,10 @@ impl Executor {
             let at_final_response = run.final_response.is_some()
                 && loaded.projection.message_source_ids().last() == run.final_response;
             if (prior_tools.waiting || at_final_response) && !continuing {
-                match self.final_boundary(lease).await? {
+                match self
+                    .final_boundary(lease, self.queue_delivery(boundary_policy))
+                    .await?
+                {
                     FinalBoundary::Steered => steering_checked = true,
                     FinalBoundary::Mail => continuing = true,
                     FinalBoundary::Finished(outcome) => return Ok(outcome),
@@ -747,7 +772,11 @@ impl Executor {
                     .is_some_and(|message| message.role != Role::User)
                     && matches!(
                         perf::timed(perf::Kind::Commit, || {
-                            self.journal.advance_input(lease, InputBoundary::Request)
+                            self.journal.advance_input_with(
+                                lease,
+                                InputBoundary::Request,
+                                self.queue_delivery(boundary_policy),
+                            )
                         })
                         .await?,
                         InputAdvance::Appended
@@ -1385,6 +1414,7 @@ impl Executor {
                     .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
                 notice.sent();
                 requests = requests.saturating_add(1);
+                boundary_policy = policy;
                 let generation = self
                     .generate(provider, request, &stop, revoked, progress)
                     .await;
@@ -1490,7 +1520,10 @@ impl Executor {
                     continuing = false;
                     continuation_staged = false;
                     if !has_tools {
-                        match self.final_boundary(lease).await? {
+                        match self
+                            .final_boundary(lease, self.queue_delivery(boundary_policy))
+                            .await?
+                        {
                             FinalBoundary::Steered => steering_checked = true,
                             FinalBoundary::Mail => continuing = true,
                             FinalBoundary::Finished(outcome) => return Ok(outcome),
@@ -1598,11 +1631,30 @@ impl Executor {
         }
     }
 
+    /// How a boundary delivers queued input after a request under `policy`:
+    /// the queue modes saved now, and batches no larger than the recent tail
+    /// that compaction keeps under that policy, so compaction can still bring
+    /// the next request under the window.
+    fn queue_delivery(&self, policy: CompactionPolicy) -> QueueDelivery {
+        let modes = self
+            .queue_modes
+            .as_ref()
+            .map_or_else(QueueModes::default, |sample| sample());
+        QueueDelivery::new(modes, policy.recent_tail_bytes())
+    }
+
     /// Take queued input or unread mail where the run would end, or end it.
     /// The store checks both and completes the run in one transaction, and
     /// counts the step that ended toward update-only exchanges.
-    async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
-        let advance = || self.journal.advance_input(lease, InputBoundary::Final);
+    async fn final_boundary(
+        &self,
+        lease: RunLease,
+        delivery: QueueDelivery,
+    ) -> Result<FinalBoundary, ExecutorError> {
+        let advance = || {
+            self.journal
+                .advance_input_with(lease, InputBoundary::Final, delivery)
+        };
         match perf::timed(perf::Kind::Commit, advance).await? {
             InputAdvance::Appended => Ok(FinalBoundary::Steered),
             InputAdvance::Mail => Ok(FinalBoundary::Mail),

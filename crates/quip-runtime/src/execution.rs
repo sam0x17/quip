@@ -1565,6 +1565,7 @@ impl Supervisor {
             image_policy: self.image_policy(),
             retry_policy: Some(self.retry_sampler()),
             retry_clock: None,
+            queue_modes: None,
             system_tokens: self.config.system_tokens.clone(),
             secrets: Some(secrets),
             security: Some(self.security_sampler()),
