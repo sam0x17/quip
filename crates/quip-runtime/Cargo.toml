@@ -67,6 +67,10 @@ client = ["dep:sha2", "dep:quip-external-config", "dep:quip-external-session", "
 server = ["client", "quip-external-config/credentials", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:toml_edit", "dep:sysctl", "dep:libproc", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "dep:ruzstd", "tokio/process"]
 # The hidden `bench` module the performance harness opens journals through.
 bench = ["server"]
+# Sparse stand-ins for verified model weights, with their receipts, for
+# other crates' tests. Only quip-cli's dev-dependency enables it; no release
+# build has it.
+test-fixtures = ["server"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl = { version = "0.7.1", optional = true }
