@@ -1,7 +1,10 @@
 //! Daemon admission and control for coordinated local agents.
 
+mod external;
 mod schedule;
 pub(super) mod workspace;
+
+pub(crate) use external::stopped_policy as external_mail_policy;
 
 use super::*;
 use quip_agent::executor::{

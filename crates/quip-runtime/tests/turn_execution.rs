@@ -40,6 +40,8 @@ mod codex;
 mod environment;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
+#[path = "turn_execution/external_mail.rs"]
+mod external_mail;
 #[path = "turn_execution/goals.rs"]
 mod goals;
 #[path = "turn_execution/imports.rs"]

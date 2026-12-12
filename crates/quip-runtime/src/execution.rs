@@ -11,7 +11,7 @@ mod jobs;
 mod mcp_controls;
 pub(crate) mod reload;
 mod user_shell;
-pub(crate) use agents::MailViews;
+pub(crate) use agents::{MailViews, external_mail_policy};
 pub(crate) use branch_summary::SummaryHistory;
 pub(crate) use chat_models::{BackendModels, DaemonDisplay, GenerationCapacity, ImportDestination};
 pub use jobs::JobConfig;
@@ -941,6 +941,8 @@ impl Supervisor {
             ClientAction::ReloadSessionResources { session_id } => {
                 self.reload_resources(session_id, control.ephemeral).await
             }
+            // gent-host
+            ClientAction::DeliverExternalMail(request) => self.deliver_external(*request).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
