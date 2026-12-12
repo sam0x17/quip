@@ -182,11 +182,9 @@ pub(crate) fn autolinks(text: &str) -> Vec<Autolink> {
 }
 
 /// The URL that starts at byte `start` of `text`, if one does.
-fn url_at(text: &str, start: usize) -> Option<Autolink> {
+pub(crate) fn url_at(text: &str, start: usize) -> Option<Autolink> {
     let rest = url_shape(&text[start..])?;
-    let end = rest
-        .find(|ch: char| ch.is_whitespace() || ch == '\u{feff}' || ch == '<')
-        .unwrap_or(rest.len());
+    let end = rest.find(ends_url).unwrap_or(rest.len());
     let mut url = backpedal(url_shape(&rest[..end])?);
     if let Some(cut) = url.find(cjk_punctuation) {
         url = backpedal(url_shape(&url[..cut])?);
@@ -200,6 +198,11 @@ fn url_at(text: &str, start: usize) -> Option<Autolink> {
         range: start..start + url.len(),
         target,
     })
+}
+
+/// Whether `ch` ends a bare URL: whitespace, a byte order mark or `<`.
+pub(crate) fn ends_url(ch: char) -> bool {
+    ch.is_whitespace() || ch == '\u{feff}' || ch == '<'
 }
 
 /// `candidate` when it has a URL's shape: `http://`, `https://` or `ftp://` in any case, or

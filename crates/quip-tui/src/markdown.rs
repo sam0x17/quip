@@ -6,12 +6,12 @@ use crate::{
     row_source::{RowSource, TableCell},
     transcript::safe_text,
 };
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::{cell::Cell, ops::Range, sync::Arc};
+use std::{borrow::Cow, cell::Cell, collections::VecDeque, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -98,10 +98,23 @@ pub(crate) fn render_markdown_sourced(
     (lines.lines, lines.sources)
 }
 
+#[derive(Clone)]
 struct Node<'a> {
     event: Event<'a>,
     range: Range<usize>,
     children: Vec<Node<'a>>,
+}
+
+impl Node<'_> {
+    /// The source in `range` drawn as text: what a bare URL leaves of a node it runs into. Text
+    /// is drawn from its source range, so the event holds none.
+    fn raw(range: Range<usize>) -> Self {
+        Self {
+            event: Event::Text(CowStr::Borrowed("")),
+            range,
+            children: Vec::new(),
+        }
+    }
 }
 
 fn parse(source: &str) -> Option<Vec<Node<'_>>> {
@@ -445,17 +458,19 @@ impl Renderer<'_> {
     ) {
         let text_style = self.text_style(style);
         let link = within.target();
-        let mut index = 0;
-        while index < nodes.len() {
-            let node = &nodes[index];
-            index += 1;
+        // Where this inline content's source ends: a bare URL in it stops there.
+        let limit = nodes.last().map_or(0, |node| node.range.end);
+        // The nodes still to draw: the parser's own, until a bare URL runs on into some of them
+        // and leaves what is left of them.
+        let mut queue: VecDeque<Cow<'_, Node<'_>>> = nodes.iter().map(Cow::Borrowed).collect();
+        while let Some(node) = queue.pop_front() {
             let raw = &self.source[node.range.clone()];
             match &node.event {
                 Event::Start(Tag::Link {
                     link_type,
                     dest_url,
                     ..
-                }) => self.link(node, *link_type, dest_url, style, cells, drop_space),
+                }) => self.link(&node, *link_type, dest_url, style, cells, drop_space),
                 Event::Start(tag) => {
                     let nested = match tag {
                         Tag::Emphasis => style.add_modifier(Modifier::ITALIC),
@@ -474,30 +489,25 @@ impl Renderer<'_> {
                 Event::Text(_) => {
                     // Text that the parser split, at an escape or a delimiter that opened
                     // nothing, is one run of source again, where a bare link can cross the split.
-                    let mut end = index;
-                    while end < nodes.len()
-                        && matches!(nodes[end].event, Event::Text(_))
-                        && self.continues(&nodes[end - 1], &nodes[end])
-                    {
-                        end += 1;
-                    }
                     let mut text = String::new();
-                    for node in &nodes[index - 1..end] {
-                        // Offset events skip the backslash in escaped punctuation and keep an
-                        // entity's raw range.
-                        if self.escapes.binary_search(&node.range.start).is_ok() {
-                            text.push('\\');
-                        }
-                        let raw = &self.source[node.range.clone()];
-                        text.push_str(if std::mem::take(drop_space) {
-                            raw.trim_start_matches([' ', '\t'])
-                        } else {
-                            raw
-                        });
+                    let mut last = node.range.clone();
+                    self.push_source(&mut text, &last, drop_space);
+                    while let Some(next) = queue.front()
+                        && matches!(next.event, Event::Text(_))
+                        && self.continues(&last, &next.range)
+                    {
+                        last = next.range.clone();
+                        queue.pop_front();
+                        self.push_source(&mut text, &last, drop_space);
                     }
-                    index = end;
                     match within {
-                        Within::Text => self.push_autolinked(cells, &text, style),
+                        Within::Text => {
+                            let url_end =
+                                self.push_autolinked(cells, &text, style, last.end, limit);
+                            if let Some(covered) = url_end {
+                                skip_covered(&mut queue, covered);
+                            }
+                        }
                         Within::Link(target) => cells.push_linked(&text, text_style, target),
                     }
                 }
@@ -516,12 +526,25 @@ impl Renderer<'_> {
         }
     }
 
-    /// Whether text node `next` takes up the source where `previous` ends, after an escape's
-    /// backslash or not.
-    fn continues(&self, previous: &Node<'_>, next: &Node<'_>) -> bool {
-        next.range.start == previous.range.end
-            || (next.range.start == previous.range.end + 1
-                && self.escapes.binary_search(&next.range.start).is_ok())
+    /// Add the source of a text node in `range` to `text`.
+    fn push_source(&self, text: &mut String, range: &Range<usize>, drop_space: &mut bool) {
+        // Offset events skip the backslash in escaped punctuation and keep an entity's raw range.
+        if self.escapes.binary_search(&range.start).is_ok() {
+            text.push('\\');
+        }
+        let raw = &self.source[range.clone()];
+        text.push_str(if std::mem::take(drop_space) {
+            raw.trim_start_matches([' ', '\t'])
+        } else {
+            raw
+        });
+    }
+
+    /// Whether a text node in source range `next` takes up the source where one in `previous`
+    /// ends, after an escape's backslash or not.
+    fn continues(&self, previous: &Range<usize>, next: &Range<usize>) -> bool {
+        next.start == previous.end
+            || (next.start == previous.end + 1 && self.escapes.binary_search(&next.start).is_ok())
     }
 
     /// The upstream `link` token: its text in `mdLink`, underlined. While the terminal draws
@@ -566,26 +589,83 @@ impl Renderer<'_> {
     /// Text outside links, where bare URLs and e-mail addresses are drawn as the upstream
     /// GFM autolinks are: as links, whose target follows a `www.` address in parentheses
     /// while the terminal draws no links.
-    fn push_autolinked(&self, cells: &mut Cells, text: &str, style: Style) {
+    ///
+    /// `text` is the source that ends at byte `end`, in inline content that ends at byte
+    /// `limit`. The upstream parser takes a URL before the emphasis, strikethrough, code or
+    /// escape inside it, so a URL that runs on past `end` is drawn whole from the source, and
+    /// the byte where it ends is returned.
+    fn push_autolinked(
+        &self,
+        cells: &mut Cells,
+        text: &str,
+        style: Style,
+        end: usize,
+        limit: usize,
+    ) -> Option<usize> {
         let text_style = self.text_style(style);
         let link_style = self.text_style(
             style
                 .patch(role("mdLink"))
                 .add_modifier(Modifier::UNDERLINED),
         );
-        let mut from = 0;
-        for found in links::autolinks(text) {
-            cells.push(&text[from..found.range.start], text_style);
-            let shown = &text[found.range.clone()];
-            let linked = (self.options.hyperlinks && links::valid_target(&found.target))
-                .then(|| Arc::<str>::from(found.target.as_str()));
+        let draw = |cells: &mut Cells, shown: &str, target: &str| {
+            let linked = (self.options.hyperlinks && links::valid_target(target))
+                .then(|| Arc::<str>::from(target));
             cells.push_linked(shown, link_style, linked.as_ref());
             if linked.is_none() {
-                self.link_suffix(cells, shown, &found.target, style);
+                self.link_suffix(cells, shown, target, style);
             }
+        };
+        let mut found = links::autolinks(text);
+        let mut beyond = None;
+        if let Some(last) = found.last_mut()
+            && let Some(url) = self.url_through(text, last, end, limit)
+        {
+            if url.range.end > end {
+                beyond = found.pop().map(|last| (last.range.start, url));
+            } else {
+                last.range.end = text.len() - (end - url.range.end);
+                last.target = url.target;
+            }
+        }
+        let mut from = 0;
+        for found in found {
+            cells.push(&text[from..found.range.start], text_style);
+            draw(cells, &text[found.range.clone()], &found.target);
             from = found.range.end;
         }
-        cells.push(&text[from..], text_style);
+        let Some((start, url)) = beyond else {
+            cells.push(&text[from..], text_style);
+            return None;
+        };
+        cells.push(&text[from..start], text_style);
+        draw(cells, &self.source[url.range.clone()], &url.target);
+        Some(url.range.end)
+    }
+
+    /// The URL that `last`, the last bare link found in `text`, starts in the source, when its
+    /// text runs to `end`, where `text` ends, and the source goes on before `limit` with
+    /// neither a space nor `<`, either of which would end it there.
+    fn url_through(
+        &self,
+        text: &str,
+        last: &links::Autolink,
+        end: usize,
+        limit: usize,
+    ) -> Option<links::Autolink> {
+        if last.target.starts_with("mailto:") {
+            return None;
+        }
+        let tail = &text[last.range.start..];
+        let start = end.checked_sub(tail.len())?;
+        let next = self.source.get(end..limit)?.chars().next()?;
+        if tail.contains(links::ends_url)
+            || links::ends_url(next)
+            || self.source.get(start..end) != Some(tail)
+        {
+            return None;
+        }
+        links::url_at(&self.source[..limit], start)
     }
 
     /// ` (target)` after a link drawn without its target, unless `text` already shows it.
@@ -776,6 +856,42 @@ impl Renderer<'_> {
             }
         }
         lines
+    }
+}
+
+/// Drop from the front of `queue` the source that a bare URL drawn up to byte `covered` took:
+/// the nodes it took whole, and the start of the node it ends in. As the upstream parser took
+/// the URL first, what is left of that node is drawn as the parser finds it after the URL: a
+/// leaf's rest as source text, and a container's opening rest, its children and its closing
+/// delimiter each in turn, the delimiters as source text.
+fn skip_covered<'n, 'e>(queue: &mut VecDeque<Cow<'n, Node<'e>>>, covered: usize) {
+    while let Some(node) = queue.pop_front() {
+        if node.range.end <= covered {
+            continue;
+        }
+        if node.range.start >= covered {
+            queue.push_front(node);
+            return;
+        }
+        let Cow::Borrowed(container) = node else {
+            queue.push_front(Cow::Owned(Node::raw(covered..node.range.end)));
+            return;
+        };
+        let (Some(first), Some(last)) = (container.children.first(), container.children.last())
+        else {
+            queue.push_front(Cow::Owned(Node::raw(covered..container.range.end)));
+            return;
+        };
+        let close = last.range.end.max(covered)..container.range.end;
+        if !close.is_empty() {
+            queue.push_front(Cow::Owned(Node::raw(close)));
+        }
+        for child in container.children.iter().rev() {
+            queue.push_front(Cow::Borrowed(child));
+        }
+        if covered < first.range.start {
+            queue.push_front(Cow::Owned(Node::raw(covered..first.range.start)));
+        }
     }
 }
 
@@ -1701,6 +1817,146 @@ mod tests {
             [(
                 "rel (./file.md) and bad (https://a\u{a0}b)".to_owned(),
                 vec![]
+            )]
+        );
+    }
+
+    #[test]
+    fn a_bare_url_takes_the_delimiters_inside_it_as_text() {
+        let on = MarkdownOptions::default().hyperlinks(true);
+        let off = MarkdownOptions::default();
+        // A reply, the row it shows, and the text and target of each link on the row, as the
+        // upstream parser links them: a URL is taken before the emphasis, strikethrough, code or
+        // escape inside it, less its trailing punctuation, and what follows it is parsed again.
+        type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+        let cases: &[Case<'_>] = &[
+            (
+                "see https://github.com/python/cpython/blob/main/Lib/__init__.py now",
+                "see https://github.com/python/cpython/blob/main/Lib/__init__.py now",
+                &[(
+                    "https://github.com/python/cpython/blob/main/Lib/__init__.py",
+                    "https://github.com/python/cpython/blob/main/Lib/__init__.py",
+                )],
+            ),
+            (
+                "x https://x.example/__tests__/a.ts",
+                "x https://x.example/__tests__/a.ts",
+                &[(
+                    "https://x.example/__tests__/a.ts",
+                    "https://x.example/__tests__/a.ts",
+                )],
+            ),
+            (
+                "https://x.example/_foo_",
+                "https://x.example/_foo_",
+                &[("https://x.example/_foo", "https://x.example/_foo")],
+            ),
+            (
+                "https://x.example/*foo*",
+                "https://x.example/*foo*",
+                &[("https://x.example/*foo", "https://x.example/*foo")],
+            ),
+            (
+                "https://x.example/a~~b~~",
+                "https://x.example/a~~b~~",
+                &[("https://x.example/a~~b", "https://x.example/a~~b")],
+            ),
+            (
+                "https://x.example/a`b`c",
+                "https://x.example/a`b`c",
+                &[("https://x.example/a`b`c", "https://x.example/a`b`c")],
+            ),
+            (
+                "https://x.example/a**b**c",
+                "https://x.example/a**b**c",
+                &[("https://x.example/a**b**c", "https://x.example/a**b**c")],
+            ),
+            (
+                "https://x.example/j\\_k",
+                "https://x.example/j\\_k",
+                &[("https://x.example/j\\_k", "https://x.example/j\\_k")],
+            ),
+            // Where the URL ends inside a span, the rest of the span is text, and its closing
+            // delimiter too.
+            (
+                "https://x.example/**a b**c",
+                "https://x.example/**a b**c",
+                &[("https://x.example/**a", "https://x.example/**a")],
+            ),
+            (
+                "https://x.example/a._b_ x",
+                "https://x.example/a._b_ x",
+                &[("https://x.example/a._b", "https://x.example/a._b")],
+            ),
+            (
+                "https://x.example/[a b](c) d",
+                "https://x.example/[a b](c) d",
+                &[("https://x.example/[a", "https://x.example/[a")],
+            ),
+            (
+                "https://x.example/`a b` c",
+                "https://x.example/`a b` c",
+                &[("https://x.example/`a", "https://x.example/`a")],
+            ),
+            (
+                "https://x.example/**a https://y.example/b**c",
+                "https://x.example/**a https://y.example/b**c",
+                &[
+                    ("https://x.example/**a", "https://x.example/**a"),
+                    ("https://y.example/b**c", "https://y.example/b**c"),
+                ],
+            ),
+            // A URL inside a span stops where the span does.
+            (
+                "*see https://x.example/a*b",
+                "see https://x.example/ab",
+                &[("https://x.example/a", "https://x.example/a")],
+            ),
+            (
+                "**https://x.example/a**b",
+                "https://x.example/ab",
+                &[("https://x.example/a", "https://x.example/a")],
+            ),
+            (
+                "https://x.example/a<b>c",
+                "https://x.example/a<b>c",
+                &[("https://x.example/a", "https://x.example/a")],
+            ),
+        ];
+        for &(text, row, expected) in cases {
+            let links: Vec<_> = expected
+                .iter()
+                .map(|&(text, target)| link(text, target))
+                .collect();
+            assert_eq!(linked(text, 200, on), [(row.to_owned(), links)], "{text}");
+            assert_eq!(plain(text, 200, off), [row], "{text}");
+        }
+        // The rest is drawn as text, not in the span's style.
+        let line = &render_markdown("https://x.example/**a b**c", 80, Style::default(), on)[0];
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| !span.style.add_modifier.contains(Modifier::BOLD)),
+            "{line:?}"
+        );
+
+        // Without links, a `www.` address's target follows the whole address.
+        assert_eq!(
+            plain("www.example.com/__main__.py", 200, off),
+            ["www.example.com/__main__.py (http://www.example.com/__main__.py)"]
+        );
+        assert_eq!(
+            plain("www.example.com/_foo_ x", 200, off),
+            ["www.example.com/_foo (http://www.example.com/_foo)_ x"]
+        );
+        assert_eq!(
+            linked("www.example.com/__main__.py", 200, on),
+            [(
+                "www.example.com/__main__.py".to_owned(),
+                vec![link(
+                    "www.example.com/__main__.py",
+                    "http://www.example.com/__main__.py"
+                )]
             )]
         );
     }
