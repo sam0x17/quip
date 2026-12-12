@@ -171,15 +171,15 @@ journal format or the library APIs.
   [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
 - `[ui] skill_commands = false` leaves skills out of the slash menu; a typed
   `/skill:name` still sends the skill. A terminal reads it when it starts and
-  at `/reload`. Earlier builds refuse a settings file that sets it, so remove
-  the line before rolling back.
+  at `/reload`. Earlier builds refuse a settings file with the key, even set
+  to `true`, so remove the line before rolling back.
 - `[ui] copy_on_select = false` stops a fullscreen mouse selection, in the
   transcript or the editor, from being copied when the button is released.
   Ctrl+X then copies the selection, which stays selected, and copies the last
   assistant message only without one; `/hotkeys` reads `Copy selection or
   last assistant message`. A terminal reads it when it starts and at
-  `/reload`. Earlier builds refuse a settings file that sets it, so remove
-  the line before rolling back.
+  `/reload`. Earlier builds refuse a settings file with the key, even set to
+  `true`, so remove the line before rolling back.
 - In fullscreen, dragging the mouse selects transcript text (double-click for a
   word, also one a wrap split, triple-click for a whole wrapped line,
   Shift-click to extend where the terminal passes it on) and copies it when

@@ -1484,9 +1484,9 @@ table and ignores it, and reports its apply class as `unused`. A build from
 before `[ui.terminal]` refuses a file that has it, even an empty one, and
 names `terminal`, so remove the table before rolling back to one. A save that
 returns its last key to the default removes the table unless a comment sits on
-its header. A build from before `skill_commands` and `copy_on_select` likewise
-refuses a file that sets either, which only `false` does, and names the key,
-so remove the line before rolling back to one.
+its header. A build from before `skill_commands` and `copy_on_select` refuses
+a file that has either key, whatever its value, and names it, so remove the
+line before rolling back to one. Quip itself writes them only when `false`.
 `[thinking].default` takes any of seven levels, `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
 whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
