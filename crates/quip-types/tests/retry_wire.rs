@@ -92,6 +92,14 @@ fn causes_and_statuses_from_a_newer_quip_decode_as_unknown() {
         serde_json::from_value::<TransientCause>(json!("overloaded")).unwrap(),
         TransientCause::Overloaded
     );
+    assert_eq!(
+        serde_json::to_value(TransientCause::Memory).unwrap(),
+        json!("memory")
+    );
+    assert_eq!(
+        serde_json::from_value::<TransientCause>(json!("memory")).unwrap(),
+        TransientCause::Memory
+    );
     let retry: ModelRetry = serde_json::from_value(json!({
         "attempt": 1,
         "max_attempts": 2,

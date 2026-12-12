@@ -68,7 +68,10 @@ impl ProjectResources {
     /// project directory's `prompts` are `project` templates. Those in the
     /// Quip config and compatible agent directories, and the `extra_prompts` from
     /// the global `prompt_paths`, are `user` templates, since they hold
-    /// global settings.
+    /// global settings. The high-risk classifier in
+    /// `quip_types::untrusted::risk` mirrors these roots and the system
+    /// files' to tell which writes add instructions; `tests/resources.rs`
+    /// checks that the two agree.
     pub fn load(
         cwd: &Path,
         config: &Path,

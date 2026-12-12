@@ -30,7 +30,7 @@ pub use scan::{
     discovery_root, project_base, scan_directory,
 };
 pub use store::{
-    ApprovedEntry, ApprovedManifest, Change, ChatPresence, DecidedBy, Decider, Grant,
+    ApprovedEntry, ApprovedManifest, Change, ChatPresence, DecidedBy, Decider, Eviction, Grant,
     MAX_DERIVED_RECORDS, MAX_ENTRY_BYTES, MAX_EXPLICIT_RECORDS, MAX_GRANTS, MAX_STORE_BYTES,
     Record, STORE_VERSION, Snapshot, StoreFile, TrustError, TrustStore,
 };

@@ -35,8 +35,9 @@ journal format or the library APIs.
 - `/permissions` and `quip settings permissions` set the `full`, `no-shell` or
   `read-only` agent permission preset. They write only `[agents.permissions]`,
   so they work while a whole save refuses the file.
-- The `immediate` apply class, for `[agents.permissions]` and `lightpanda`, in
-  save receipts and `quip settings show --json`.
+- The `immediate` apply class, for `[agents.permissions]`, `lightpanda`,
+  `default_project_trust` and `[security]`, in save receipts and
+  `quip settings show --json`.
 - A refused tool call tells the model what was refused, why, and how the user
   can allow it. A call refused before it starts settles without starting.
 - A goal whose work needs a permission that the settings turned off blocks on
@@ -334,8 +335,11 @@ journal format or the library APIs.
   [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 - The transcript shows a notice for a tool result that looks like
   instructions aimed at the agent, and for a high-risk call, such as a
-  credential read, an upload or a change to an agent instruction file, made
-  after data entered the turn. Both notices are display only.
+  credential read, an upload, a change to an agent instruction file, prompt
+  template, system prompt file or skill, a project trust decision,
+  `quip --approve`, `quip rpc`, or a project MCP server or extension written
+  or copied into the folder, made after data entered the turn. Both notices
+  are display only.
 - The `[security]` settings table. `untrusted_content = "prompt"` keeps only
   the system section and `"off"` sends the 0.1.0 requests;
   `instruction_notices` and `action_notices` turn the notices off; and
@@ -348,6 +352,17 @@ journal format or the library APIs.
   managed llama.cpp backend. A build from before the key refuses a file that
   sets it.
   [Saved settings](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
+- While a turn waits before its model request, the terminal's progress row
+  says what for, with how long it has waited: `Queued (2 ahead)…` or
+  `Waiting for the engine…`, and with managed llama.cpp `Waiting for the
+  GPU…` or `Loading the model…`. The footer says when an update is
+  installing or queued. The daemon names the wait in the turn's preview as
+  the optional `wait` field, so the protocol stays at version 9.
+- Print mode writes those waits, the daemon's updates and restarts, and
+  model retries as single `quip:` lines on stderr when stderr is a terminal,
+  or with the new `--verbose` flag. `--json` writes the daemon's states as
+  `status` records. The session RPC adds what the service is doing to
+  `connection_state` and writes `run_wait` records.
 
 ### Changed
 
@@ -481,6 +496,25 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A chat open while Quip updates or restarts the daemon no longer shows a
+  bare `No such file or directory (os error 2)`. It shows `Updating Quip to
+  1e0240e8… (12s)`, `Restarting the daemon…` or `Starting the daemon…` while
+  the user service works, keeps trying until a daemon answers, and sends a
+  waiting prompt to it with the same command ID, so it runs once. After two
+  and a half minutes the row turns red and says what to check. Reads the
+  chat makes meanwhile say nothing, and requests the user makes say to try
+  again when the daemon is back. Print mode waits too, also when it starts
+  during the update, and follows an accepted turn on the new daemon. A
+  terminal whose daemon came back newer says to reopen the chat with `quip
+  resume <id>` instead of a version mismatch, and errors that remain name
+  the daemon socket and what failed.
+- A turn whose model does not fit in the memory free now, as oMLX answers
+  with 507 while a build holds memory, waits and retries with `Waiting for
+  memory: the model needs 60.68GB, and 35.73GB is available` instead of
+  compacting the chat and blocking with `executor invariant: summary
+  capacity retry exhausted`. When the retries run out it blocks with
+  oMLX's sentence.
+  [Updates, restarts and queued turns](https://github.com/sam0x17/quip/blob/main/docs/development.md#updates-restarts-and-queued-turns)
 - At the shipped 32,768-token context with the Lightpanda browser on, a long
   turn compacts instead of blocking with "fixed prompt, tool and image costs
   leave no room for a summary". Quip charged the system prompt and tool

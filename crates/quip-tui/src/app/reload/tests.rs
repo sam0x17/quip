@@ -162,6 +162,7 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
         truncated: false,
         settings_keys: Default::default(),
         notices: Vec::new(),
+        wait: None,
         text_offset: Default::default(),
         thinking_offset: Default::default(),
     };
@@ -240,6 +241,7 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         truncated: false,
         settings_keys: Default::default(),
         notices: Vec::new(),
+        wait: None,
         text_offset: Default::default(),
         thinking_offset: Default::default(),
     }));

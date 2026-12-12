@@ -1,19 +1,35 @@
 use crate::{Result, RuntimeError, RuntimePaths, framing};
 use quip_types::*;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 use tokio::{io::BufReader, net::UnixStream};
 
 pub struct Client {
     stream: Option<BufReader<UnixStream>>,
+    /// The daemon socket, which connection errors name.
+    socket: PathBuf,
 }
 
 impl Client {
+    /// Connects to the daemon at `paths`' socket. An error names the socket
+    /// and keeps the I/O error's kind, so a caller can still tell a missing
+    /// daemon (`NotFound`, `ConnectionRefused`) from other failures.
     pub async fn connect(paths: &RuntimePaths) -> Result<Self> {
-        let stream = UnixStream::connect(paths.socket()).await?;
-        if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
+        let socket = paths.socket();
+        let stream = UnixStream::connect(&socket)
+            .await
+            .map_err(|error| connect_failed(&socket, &error))?;
+        let peer = stream
+            .peer_cred()
+            .map_err(|error| connect_failed(&socket, &error))?;
+        if peer.uid() != rustix::process::geteuid().as_raw() {
             return Err(RuntimeError::ForeignPeer);
         }
         Ok(Self {
             stream: Some(BufReader::new(stream)),
+            socket,
         })
     }
 
@@ -131,15 +147,24 @@ impl Client {
         })?;
         let encoded = framing::encode_frame(&request)?;
         let started = trace.map(|_| (crate::perf_trace::now_us(), std::time::Instant::now()));
-        framing::write_encoded(stream.get_mut(), &encoded).await?;
+        framing::write_encoded(stream.get_mut(), &encoded)
+            .await
+            .map_err(|error| self.lost(error))?;
         // A daemon older than this client cannot decode requests it does not
-        // know and closes the connection without a reply.
-        let frame = framing::read_frame(&mut stream).await?.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "daemon closed the connection without a reply; if Quip was updated, run `quip restart` so the daemon matches this client",
-            )
-        })?;
+        // know and closes the connection without a reply. So does a daemon
+        // that stops, as for an update.
+        let frame = framing::read_frame(&mut stream)
+            .await
+            .map_err(|error| self.lost(error))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "the Quip daemon at {} closed the connection without a reply; if Quip was updated, run `quip restart` so the daemon matches this client",
+                        self.socket.display()
+                    ),
+                )
+            })?;
         if let (Some(trace), Some((t_us, started))) = (trace, started) {
             trace.client_ipc(t_us, &encoded, started.elapsed(), frame.len());
         }
@@ -158,6 +183,34 @@ impl Client {
         self.stream = Some(stream);
         Ok(response)
     }
+
+    /// An I/O error on an open connection, naming the socket. Other errors,
+    /// such as an oversized frame, say what happened themselves.
+    fn lost(&self, error: RuntimeError) -> RuntimeError {
+        match error {
+            RuntimeError::Io(error) => RuntimeError::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "lost the connection to the Quip daemon at {}: {error}",
+                    self.socket.display()
+                ),
+            )),
+            error => error,
+        }
+    }
+}
+
+/// A failed connection to the daemon socket, as the user reads it: the
+/// operation, the socket and the system's reason, with the reason's kind
+/// kept for callers that tell a missing daemon from other failures.
+fn connect_failed(socket: &Path, error: &io::Error) -> RuntimeError {
+    RuntimeError::Io(io::Error::new(
+        error.kind(),
+        format!(
+            "could not connect to the Quip daemon at {}: {error}",
+            socket.display()
+        ),
+    ))
 }
 
 /// The result the user's reconciliation records for a tool call whose
@@ -238,16 +291,33 @@ pub fn refused_unread(error: &ProtocolError) -> bool {
     }
 }
 
-/// A daemon older than this client answers its requests with a version
-/// mismatch that does not say what to do; the usual cause is a daemon still
-/// running from before an update, which `quip restart` replaces.
+/// A version mismatch does not say what to do. A daemon older than this
+/// client is usually still running from before an update, which `quip
+/// restart` replaces. A daemon newer than this client was usually updated
+/// while this client ran, as an open chat does across an automatic update:
+/// this process cannot talk to it, and starting `quip` again runs the
+/// updated build.
 fn with_restart_hint(mut error: ProtocolError, sent: u32, daemon: u32) -> ProtocolError {
-    if error.code == ErrorCode::VersionMismatch && daemon < sent {
+    if error.code != ErrorCode::VersionMismatch {
+        return error;
+    }
+    if daemon < sent {
         error.message.push_str(
             "; the daemon is older than this client: if Quip was updated, run `quip restart`",
         );
+    } else if daemon > sent {
+        error.message.push_str(NEWER_DAEMON_HINT);
     }
     error
+}
+
+/// What a version mismatch from a daemon newer than this client adds.
+pub const NEWER_DAEMON_HINT: &str = "; the daemon is newer than this client: Quip was updated while this process ran, so start `quip` again to use the updated build";
+
+/// Whether `error` is a daemon newer than this client refusing it, which
+/// no retry fixes: only a newer client can talk to it.
+pub fn refused_as_older(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::VersionMismatch && error.message.ends_with(NEWER_DAEMON_HINT)
 }
 
 #[cfg(test)]
@@ -299,9 +369,25 @@ mod tests {
                 PROTOCOL_VERSION - 1
             )
         );
-        // A newer daemon cannot be fixed by restarting it.
+        // A newer daemon cannot be fixed by restarting it: this client is
+        // the old one, so it says to start `quip` again.
         let newer = mismatch(PROTOCOL_VERSION + 1).await;
         assert!(!newer.to_string().contains("quip restart"), "{newer}");
+        assert_eq!(
+            newer.to_string(),
+            format!(
+                "VersionMismatch: protocol {PROTOCOL_VERSION} is unsupported; daemon uses {}; upgrade client/daemon together; the daemon is newer than this client: Quip was updated while this process ran, so start `quip` again to use the updated build",
+                PROTOCOL_VERSION + 1
+            )
+        );
+        let RuntimeError::Remote(newer) = newer else {
+            panic!("a mismatch is a remote error");
+        };
+        assert!(refused_as_older(&newer));
+        let RuntimeError::Remote(older) = older else {
+            panic!("a mismatch is a remote error");
+        };
+        assert!(!refused_as_older(&older));
     }
 
     /// Proxies one SetProjectTrust frame and one GetProjectTrust frame to a

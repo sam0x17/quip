@@ -1220,3 +1220,52 @@ fn session_paths_must_be_absolute() {
         .is_err()
     );
 }
+
+/// The high-risk classifier in `quip-types` counts a write as an instruction
+/// channel where discovery would load the file as a skill, by the same
+/// roots and collection rules.
+#[test]
+fn the_risk_classifier_flags_the_markdown_discovery_loads() {
+    let roots = Roots::new();
+    let candidates = [
+        // Directly in a direct root, any Markdown file; deeper, `SKILL.md`.
+        roots.cwd.join(".quip/skills/direct.md"),
+        roots.cwd.join(".quip/skills/nested/SKILL.md"),
+        roots.cwd.join(".quip/skills/notes/deeper.md"),
+        roots.cwd.join(COMPAT_PROJECT).join("skills/legacy.md"),
+        roots
+            .cwd
+            .join(COMPAT_PROJECT)
+            .join("skills/notes/deeper.md"),
+        roots.config.join("skills/user.md"),
+        roots.legacy.join("skills/compatible.md"),
+        // Below an `.agents/skills` root, any Markdown file in a directory,
+        // but not one directly in the root.
+        roots.cwd.join(".agents/skills/top.md"),
+        roots.cwd.join(".agents/skills/group/grouped.md"),
+        roots.repo.join(".agents/skills/group/sub/deeper.md"),
+        roots.repo.join("packages/.agents/skills/team/middle.md"),
+        roots.home.join(".agents/skills/mine/own.md"),
+        // Hidden files and directories, and `node_modules`, are skipped.
+        roots.cwd.join(".quip/skills/.draft.md"),
+        roots.cwd.join(".agents/skills/.cache/hidden.md"),
+        roots
+            .cwd
+            .join(".agents/skills/node_modules/pkg/vendored.md"),
+    ];
+    for (index, path) in candidates.iter().enumerate() {
+        roots.skill(path, &format!("skill-{index}"));
+    }
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+    let loaded: Vec<&Path> = catalog.skills.iter().map(|skill| skill.origin()).collect();
+    for path in &candidates {
+        let text = path.to_str().unwrap();
+        assert_eq!(
+            quip_types::untrusted::risk::instruction_path(text),
+            loaded.contains(&path.as_path()),
+            "{text}"
+        );
+    }
+    assert_eq!(loaded.len(), 9, "{loaded:#?}");
+}

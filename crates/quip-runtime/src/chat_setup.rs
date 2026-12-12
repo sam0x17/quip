@@ -381,13 +381,16 @@ pub fn trust_notice(view: &ProjectTrustView) -> Option<&'static str> {
 }
 
 /// Reads the chat's project trust for [`trust_notice`]. A daemon that does
-/// not serve project trust refuses the read, and then nothing is said.
+/// not serve project trust refuses the read, and then nothing is said. A
+/// daemon that drains to stop refuses it too; that refusal is returned, so
+/// that the caller can read the notice from the daemon that starts next.
 pub async fn read_trust_notice(
     client: &mut Client,
     session_id: SessionId,
 ) -> Result<Option<&'static str>> {
     match read_trust(client, session_id).await {
         Ok(view) => Ok(trust_notice(&view)),
+        Err(error) if crate::daemon_state::is_draining(&error) => Err(error),
         Err(RuntimeError::Remote(_)) => Ok(None),
         Err(error) => Err(error),
     }
