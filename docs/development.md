@@ -6914,9 +6914,11 @@ Enter installs and switches nothing: it closes the panel, copies the command
 the line names first to the clipboard as a fullscreen selection is copied, with
 the same `Copied!` or `Copy failed` flash, and leaves the line as a notice;
 where the next step is in `/settings` it copies nothing. The search filters
-every section and keeps their order, with the selection on the best match in
-any of them, and `/model ID` with the ID of an Available model opens the panel
-on its row. A refresh of the chat's models keeps a highlighted curated row. On
+every section and keeps their order. The selection goes to the best match among
+the models the chat can use, and to a curated download only when that row alone
+holds every search word as typed (words split at spaces and `/`): `/model qwen4`
+stays on the served model, `/model standard` finds the download. `/model ID`
+with the ID of an Available model opens the panel on its row. A refresh of the chat's models keeps a highlighted curated row. On
 a terminal too short for the headers, as at 24 rows, the rows go without them.
 When the settings name an external endpoint, or the daemon serves an inference
 server's models, as `quip daemon run --endpoint` does, the server's models are
