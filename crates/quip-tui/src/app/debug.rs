@@ -80,6 +80,8 @@ struct Client {
     run: Option<(RunId, RunState)>,
     /// The transcript's first visible row in fullscreen.
     scroll: usize,
+    /// Why the last selection copy failed, if it did.
+    copy_error: Option<String>,
 }
 
 /// Write the log: the upstream three parts byte for byte, then Quip's client state. The file ends with a
@@ -161,6 +163,9 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
         client.scroll,
         report.ephemeral,
     )?;
+    if let Some(error) = &client.copy_error {
+        writeln!(out, "last copy error: {}", json(error))?;
+    }
     out.flush()
 }
 
@@ -218,6 +223,7 @@ impl App {
                 branch: self.branch.as_ref().map(|branch| branch.id),
                 run: self.run.as_ref().map(|run| (run.id, run.state)),
                 scroll: self.scroll.top(),
+                copy_error: self.copying.last_error.clone(),
             },
         };
         match save(&state, &report) {

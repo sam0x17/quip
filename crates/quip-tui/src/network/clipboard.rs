@@ -7,6 +7,7 @@
 //! clipboard first.
 
 use super::{Update, Worker};
+use crate::terminal::Delivery;
 use std::{io, sync::OnceLock};
 use tokio::sync::{mpsc, oneshot};
 
@@ -32,7 +33,7 @@ impl Queue {
     fn start<W, F>(updates: mpsc::Sender<Update>, write: W) -> mpsc::UnboundedSender<Job>
     where
         W: Fn(String) -> F + Send + 'static,
-        F: Future<Output = io::Result<()>> + Send + 'static,
+        F: Future<Output = io::Result<Delivery>> + Send + 'static,
     {
         let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
         tokio::spawn(async move {
@@ -46,7 +47,7 @@ impl Queue {
                         }
                     }
                     Reply::Worker(done) => {
-                        let _ = done.send(result);
+                        let _ = done.send(result.map(|_| ()));
                     }
                 }
             }
@@ -61,12 +62,16 @@ impl Queue {
         W: Fn(String) -> F + Send + 'static,
         F: Future<Output = io::Result<()>> + Send + 'static,
     {
+        let write = move |text| {
+            let written = write(text);
+            async move { written.await.map(|()| Delivery::Clipboard) }
+        };
         Self(OnceLock::from(Self::start(updates, write)))
     }
 }
 
 /// The copy task's write: the clipboard tools `/copy` uses, or OSC 52.
-async fn write(text: String) -> io::Result<()> {
+async fn write(text: String) -> io::Result<Delivery> {
     crate::terminal::copy_to_clipboard(&text).await
 }
 
