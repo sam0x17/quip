@@ -869,7 +869,7 @@ fn compacting(open_chat: Option<OpenChat<'_>>, limit: u64) -> String {
 /// `CompactionPolicy::for_capacity` sets it: the window less a reserve of a
 /// quarter of it, at most 65,536 tokens, and at least the output it allows,
 /// an eighth of the window up to 32,768 tokens.
-fn compaction_trigger(window: u64) -> u64 {
+pub(super) fn compaction_trigger(window: u64) -> u64 {
     if window < 2 {
         return 0;
     }

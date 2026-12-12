@@ -764,18 +764,21 @@ automatic:
   stopped the engine. The automatic update that a terminal chat starts runs
   in the background and says nothing, and an update from an earlier build
   runs that build's update code, so the terminal chat says it instead: once
-  for each such ceiling, when it finds the relaunched daemon at its next
-  refresh, it names the ceiling, the compaction of longer chats and `/probe`.
-  A chat it starts on or attaches at such a ceiling is left to the capacity
-  banner and the footer, unless the chat's last request was already longer
-  than the ceiling, which its next turn compacts. Other clients, such as print
-  mode, do not. A pin keeps the old limit. Each launch writes the ceiling as
-  every alias's `max_context_window` and the sampling default, with an output
-  limit of an eighth of it, at most the model's 32,768 tokens; chat requests
-  use the same limit for the chat's ceiling. The 131,072-token fallback below
-  128 GiB therefore allows 16,384 output tokens rather than 32,768, as any
-  ceiling below 262,144 does. Builds before this one refuse a managed oMLX
-  file that sets it, so remove the line before rolling back to one.
+  for each such ceiling, and not again for a new reason, when it finds the
+  relaunched daemon at its next refresh, it names the ceiling, the compaction
+  of longer chats and `/probe`. A chat it starts on or attaches at such a
+  ceiling is left to the capacity banner, when it is offered, the footer and
+  `/model`, which also gives the daemon's reason, unless the chat's last
+  request already passed its compaction point, as `/probe` reckons it, so that
+  its next turn compacts it; with automatic compaction off it is not told.
+  Other clients, such as print mode, do not. A pin keeps the old limit. Each
+  launch writes the ceiling as every alias's `max_context_window` and the
+  sampling default, with an output limit of an eighth of it, at most the
+  model's 32,768 tokens; chat requests use the same limit for the chat's
+  ceiling. The 131,072-token fallback below 128 GiB therefore allows 16,384
+  output tokens rather than 32,768, as any ceiling below 262,144 does. Builds
+  before this one refuse a managed oMLX file that sets it, so remove the line
+  before rolling back to one.
 - Managed llama.cpp `context_tokens`: without it, a matching receipt sets the
   router's `ctx-size`, up to the model limit, and without one the shipped
   default of 32,768 tokens applies.

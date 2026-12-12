@@ -696,29 +696,45 @@ fn startup_on_an_unmeasured_host_leaves_the_ceiling_to_the_banner() {
         assert_eq!(
             ceiling_notice(&mut app, 120),
             [
-                " Context ceiling: 131,072 tokens, a conservative default until /probe measures. \
-                 A longer chat compacts next turn."
+                " Context ceiling: 131,072 tokens, a conservative default until /probe measures \
+                 it. A longer chat compacts next turn."
             ]
         );
     }
 }
 
-/// A chat whose last request was already longer than the ceiling is told
-/// at startup, once, since its next turn compacts it; one at the ceiling
-/// is not.
-#[test]
-fn startup_with_a_chat_longer_than_the_ceiling_says_it_compacts() {
+/// Whether a terminal that starts on the chat at the conservative ceiling,
+/// changed by `change`, with a last request of `used` tokens, adds the
+/// ceiling notice.
+fn told_at_startup(used: u64, change: impl Fn(&mut ChatModelState)) -> bool {
     let mut app = attached();
-    attach_with_context(&mut app, 300_000);
+    attach_with_context(&mut app, used);
+    let mut state = conservative_state(&app);
+    change(&mut state);
+    chat_model_update(&mut app, &state, None);
+    !ceiling_notice(&mut app, 120).is_empty()
+}
+
+/// A chat already past its compaction point is told at startup, once,
+/// since its next turn compacts it. The point is the one `/probe` names:
+/// the one the daemon reports for the chat, or else the chat's window, its
+/// own ceiling within the host's, less the agent's reserve. A chat below it
+/// is not told, nor one with automatic compaction off.
+#[test]
+fn startup_with_a_chat_past_its_compaction_point_says_it_compacts() {
+    let mut app = attached();
+    attach_with_context(&mut app, 200_000);
     let state = conservative_state(&app);
     chat_model_update(&mut app, &state, None);
     capacity(&mut app, status(None));
     assert!(app.probe.banner.is_some());
-    let notice = [
-        " Context ceiling: 262,144 tokens, a conservative default until /probe \
-                  measures. A longer chat compacts next turn.",
-    ];
-    assert_eq!(ceiling_notice(&mut app, 120), notice);
+    assert_eq!(
+        ceiling_notice(&mut app, 120),
+        [
+            " Context ceiling: 262,144 tokens, a conservative default until /probe measures it. \
+             A longer chat compacts next turn."
+        ]
+    );
     chat_model_update(&mut app, &state, None);
     let said = app
         .transcript
@@ -728,18 +744,50 @@ fn startup_with_a_chat_longer_than_the_ceiling_says_it_compacts() {
         .count();
     assert_eq!(said, 1);
 
-    let mut full = attached();
-    attach_with_context(&mut full, 262_144);
-    let state = conservative_state(&full);
-    chat_model_update(&mut full, &state, None);
-    assert!(ceiling_notice(&mut full, 120).is_empty());
+    // 262,144 tokens less the 65,536 reserve: compacts past 196,608.
+    let unchanged = |_: &mut ChatModelState| {};
+    assert!(!told_at_startup(190_000, unchanged));
+    assert!(!told_at_startup(196_608, unchanged));
+    assert!(told_at_startup(196_609, unchanged));
+    assert!(told_at_startup(300_000, unchanged));
+    // The chat's own 131,072-token ceiling compacts past 98,304.
+    let own = |state: &mut ChatModelState| {
+        state.preferences.context_tokens = Some(131_072);
+        state.display.context_tokens = 131_072;
+    };
+    assert!(!told_at_startup(98_304, own));
+    assert!(told_at_startup(100_000, own));
+    // The point the daemon reports wins, here with a 32,768-token reserve.
+    let reported = |state: &mut ChatModelState| {
+        state.display.context_policy = Some(quip_types::ContextPolicyView {
+            automatic: true,
+            trigger_tokens: 229_376,
+            reserve: quip_types::ContextBudget {
+                tokens: 32_768,
+                configured: Some(32_768),
+                clamp: None,
+            },
+            keep_recent: quip_types::ContextBudget {
+                tokens: 20_000,
+                configured: None,
+                clamp: None,
+            },
+            fixed_tokens: None,
+            fixed_counted: false,
+        });
+    };
+    assert!(!told_at_startup(200_000, reported));
+    assert!(told_at_startup(230_000, reported));
+    // With automatic compaction off, nothing compacts the chat.
+    let off = |state: &mut ChatModelState| state.display.automatic_compaction = false;
+    assert!(!told_at_startup(300_000, off));
 }
 
 /// Once an earlier terminal dismissed the banner, a later one starts
-/// without it and without the notice, unless its chat is already longer
-/// than the ceiling.
+/// without it and without the notice, unless its chat is already past its
+/// compaction point.
 #[test]
-fn startup_after_the_banner_was_dismissed_stays_quiet_unless_the_chat_is_longer() {
+fn startup_after_the_banner_was_dismissed_stays_quiet_unless_the_chat_compacts() {
     let state = tempfile::tempdir().unwrap();
     let (actions, _messages) = mpsc::channel(8);
     let mut first = attached();
@@ -748,7 +796,12 @@ fn startup_after_the_banner_was_dismissed_stays_quiet_unless_the_chat_is_longer(
     press(&mut first, &actions, KeyCode::Esc);
     assert!(first.probe.banner.is_none());
 
-    for (used, told) in [(0, false), (200_000, false), (300_000, true)] {
+    for (used, told) in [
+        (0, false),
+        (190_000, false),
+        (200_000, true),
+        (300_000, true),
+    ] {
         let mut later = attached();
         later.probe = crate::app::probe::Probe::new(Some(state.path()));
         attach_with_context(&mut later, used);

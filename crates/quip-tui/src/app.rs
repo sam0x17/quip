@@ -556,9 +556,9 @@ struct App {
     connection: Option<network::ConnectionView>,
     /// The footer's note on the user service's update queue.
     service_notice: Option<String>,
-    /// The conservative context ceiling and reason this process last
-    /// announced, or found as it attached the chat, so each is said once.
-    conservative_context: Option<(u64, String)>,
+    /// The conservative context ceiling this process last announced, or
+    /// found as it attached the chat, so each is said once.
+    conservative_context: Option<u64>,
     /// Capacity, the `/probe` modal, its footer segment and the banner.
     probe: probe::Probe,
     rows: Vec<PickerRow>,
@@ -2873,9 +2873,9 @@ mod tests {
     /// A daemon at an unmeasured host's conservative ceiling is announced
     /// once, with the compaction it causes and `/probe`, including one
     /// that an automatic update relaunched below the previous limit; a
-    /// measured or configured ceiling is not. The notice takes one row at
-    /// 120 columns and two at 80, and `/model` still says why the daemon
-    /// chose the ceiling.
+    /// measured or configured ceiling is not, nor a new reason for the same
+    /// ceiling. The notice takes one row at 120 columns and two at 80, and
+    /// `/model` still says why the daemon chose the ceiling.
     #[test]
     fn a_conservative_context_ceiling_is_announced_once_per_ceiling() {
         let announced = |app: &mut App| -> usize {
@@ -2899,15 +2899,15 @@ mod tests {
         assert_eq!(
             ceiling_notice(&mut app, 120),
             [
-                " Context ceiling: 262,144 tokens, a conservative default until /probe measures. \
-                 A longer chat compacts next turn."
+                " Context ceiling: 262,144 tokens, a conservative default until /probe measures \
+                 it. A longer chat compacts next turn."
             ]
         );
         assert_eq!(
             ceiling_notice(&mut app, 80),
             [
-                " Context ceiling: 262,144 tokens, a conservative default until /probe measures.",
-                " A longer chat compacts next turn.",
+                " Context ceiling: 262,144 tokens, a conservative default until /probe measures",
+                " it. A longer chat compacts next turn.",
             ]
         );
         // The daemon's reason, which the notice leaves out, is in `/model`.
@@ -2925,6 +2925,14 @@ mod tests {
             "{panel}"
         );
         app.models.modal = None;
+        // A new reason for the same ceiling, which the notice does not name,
+        // is not said again.
+        state.context_reason =
+            "conservative automatic limit; the saved measurement is unusable; configured \
+             1,048,576"
+                .into();
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app), 1);
 
         // A measurement ends it, and a later fallback is announced again.
         state.context_conservative = false;
