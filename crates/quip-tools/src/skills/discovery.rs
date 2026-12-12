@@ -33,10 +33,10 @@ const MAX_COMPARED_DEPTH: usize = 16;
 /// same name is reported as a collision unless it is a copy of the skill that
 /// loaded: the same bytes, from the same plugin, and for a `SKILL.md` a
 /// directory with the same files, by name and size. A project skill counts as
-/// a copy only when the project roots come first, so a folder no trust
-/// decision trusts has each of its skills that another root's skill of the
-/// same name replaces reported. Results are deterministic for a stable
-/// directory tree and settings snapshot.
+/// a copy only when the project roots come first, so in a folder no trust
+/// decision trusts each project skill that a skill found before it keeps out
+/// is reported. Results are deterministic for a stable directory tree and
+/// settings snapshot.
 pub fn discover(
     paths: &SkillPaths,
     settings: &SkillSettings,
