@@ -10740,6 +10740,43 @@ the stopped turn is cancelled with the reason
 The evidence goes to `esc-queue-restore.json` and the screens, terminal bytes,
 requests and daemon log to `esc-queue-restore/`, both beside the script.
 
+`.local/verification/quip-model-retry-pty.py` checks the screens of failed
+model requests and their retries in a 100x32 terminal, against a disposable
+daemon whose fake endpoint answers each request from a script. It reads the
+screen with `pyte`:
+
+```sh
+cargo build -p quip-cli --locked
+uv run --offline --no-project --with pyte python3 -I \
+    .local/verification/quip-model-retry-pty.py target/debug/quip
+```
+
+`[retry]` keeps its defaults. A 503 and then an answer must show the failed
+attempt's red `Error:` line and the countdown row going from `in 2s` to
+`in 1s`, its spinner in the warning color and its text muted, then the answer
+after two requests. A stream cut after one delta must show its partial text
+once, above its `Error:` line, in every frame. A 503 on every request must
+count down `Retrying (2/2) in 4s` and end with
+`Error: Retry failed after 2 attempts: …` after three requests, the run
+blocked. Escape during the countdown must add `… Retry cancelled` and pause
+the run, and `/run-resume` must then make exactly one more request. After a
+detach with two Ctrl-C presses during a 6-second wait, `quip resume` must
+show the seconds left. With **Automatic model retry** turned off in `/settings`,
+`quip settings show` must hold `enabled = false` under `[retry]`, and a 503
+must show its `Error:` line and no retry row. The first case runs again in
+regular mode and in a terminal that reports a dark palette.
+`--reference DIR`, with the reference agent's installed package directory,
+runs that agent with a temporary home and agent directory, offline, through
+the first, third and fourth cases the same three ways. It compares the rows
+from the prompt to the editor, with the provider's error texts masked, and
+records for each property whether the two agree: the row's text, the spinner
+and text colors, where the row sits, the `Error:` lines with their color and
+spacing, the countdown and the request count. Both programs run under
+`sandbox-exec` with loopback-only networking. `--repeat-b N` runs only the cut
+stream, N times, and counts the runs with a frame that shows its text twice or
+loses it. The evidence goes to `quip-model-retry-pty/report.json` beside the
+script.
+
 ## Fixtures and live qualification
 
 Use synthetic sessions and fake providers for automated tests. Keep temporary
