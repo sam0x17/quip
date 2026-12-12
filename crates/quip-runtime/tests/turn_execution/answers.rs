@@ -104,12 +104,12 @@ async fn quiet(listener: &TcpListener) {
 pub(super) async fn settle_root(client: &mut Client, listener: &TcpListener, root: SessionId) {
     bounded(async {
         loop {
-            match timeout(Duration::from_millis(100), request(listener)).await {
-                Ok((mut call, body)) => {
+            match request_within(listener, Duration::from_millis(100)).await {
+                Some((mut call, body)) => {
                     assert!(!from_child(&body), "only the root may take a turn");
                     say(&mut call, "Noted.").await;
                 }
-                Err(_) => {
+                None => {
                     let cursor = mailbox(client, root).await;
                     if cursor.consumed == cursor.accepted && client_idle(client, root).await {
                         break;

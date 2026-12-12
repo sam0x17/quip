@@ -422,6 +422,18 @@ async fn listener() -> (TcpListener, String) {
 
 async fn request(listener: &TcpListener) -> (TcpStream, Value) {
     let (stream, _) = bounded(listener.accept()).await.unwrap();
+    read_request(stream).await
+}
+
+/// The next request if one arrives within `wait`. Only the accept is timed:
+/// a request accepted just before `wait` ends is read in full, as dropping
+/// it half read would fail the model call it carries.
+async fn request_within(listener: &TcpListener, wait: Duration) -> Option<(TcpStream, Value)> {
+    let (stream, _) = timeout(wait, listener.accept()).await.ok()?.unwrap();
+    Some(read_request(stream).await)
+}
+
+async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
     let mut stream = BufReader::new(stream);
     let mut length = None;
     let mut header_bytes = 0;
