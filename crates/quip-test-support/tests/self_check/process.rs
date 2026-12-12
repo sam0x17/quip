@@ -169,8 +169,13 @@ fn pty_exec_refuses_without_a_terminal_and_explains_its_usage() {
     assert_eq!(output.stderr, b"usage: quip-pty-exec PROGRAM [ARGS...]\n");
 }
 
+// Standard input and `/dev/tty` are each recognised by the terminal's size,
+// which `stty` reads from the descriptor itself. `tty` names standard input
+// by searching `/dev` for its device, as macOS's `ttyname` does, while the
+// other terminal tests of a full run create and remove entries there; it
+// printed `not a tty` once in such a run.
 const SCRIPT: &str = "printf 'pid=%s\\n' \"$$\"; \
-    printf 'tty=%s\\n' \"$(tty)\"; \
+    printf 'stdin=%s\\n' \"$(stty size)\"; \
     printf 'size=%s\\n' \"$(stty size < /dev/tty)\"; \
     printf 'ready\\n'; \
     read reply; \
@@ -260,7 +265,8 @@ fn pty_exec_gives_the_program_the_pseudo_terminal_as_controlling_terminal() {
     };
     // exec, not fork: the program runs in the trampoline's process.
     assert_eq!(value("pid"), leader.as_raw_pid().to_string());
-    assert_eq!(value("tty"), name.to_str().unwrap());
+    // Standard input is this terminal, and so is the controlling terminal.
+    assert_eq!(value("stdin"), "37 101");
     assert_eq!(value("size"), "37 101");
 }
 
