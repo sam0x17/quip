@@ -630,9 +630,9 @@ fn wrap_user_content(
 
 /// Encloses each data body of a mail message in its own wrapper
 /// (`source="mail"`, or `source="external:<label>"` with the sender's
-/// message id as `ref` for mail from outside Quip), leaving Quip's headers,
-/// the reply call and the authority line outside. Ranges that do not fit the
-/// text are skipped.
+/// message id as `ref` for mail from outside Quip, which is also datamarked
+/// and noted as web text is), leaving Quip's headers, the reply call and the
+/// authority line outside. Ranges that do not fit the text are skipped.
 fn wrap_mail_bodies(
     text: &str,
     bodies: &[crate::context::MailBody],
@@ -660,7 +660,12 @@ fn wrap_mail_bodies(
         };
         let data = out[range.clone()].trim_end_matches('\n').to_owned();
         let trailing = &out[range.start + data.len()..range.end].to_owned();
-        let wrapped = untrusted::wrap(&id, &source, None, marking.datamark, &data);
+        // Mail from outside Quip gets the instruction-like-text note that
+        // web and tool results get; mail between Quip's agents keeps none.
+        let note = (body.external.is_some() && marking.wrapper_notes)
+            .then(|| untrusted::note(&data))
+            .flatten();
+        let wrapped = untrusted::wrap(&id, &source, note.as_deref(), marking.datamark, &data);
         out.replace_range(range.clone(), &format!("{wrapped}{trailing}"));
     }
     out

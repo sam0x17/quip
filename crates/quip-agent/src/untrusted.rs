@@ -320,9 +320,12 @@ impl DataSource {
         }
     }
 
-    /// Web, search and MCP text, which the agent rarely copies into edits.
+    /// Web, search and MCP text, and mail from outside Quip, which the
+    /// agent rarely copies into edits.
     pub fn datamarkable(&self) -> bool {
-        matches!(self.source.as_str(), "web" | "search") || self.source.starts_with("mcp:")
+        matches!(self.source.as_str(), "web" | "search")
+            || self.source.starts_with("mcp:")
+            || self.source.starts_with("external:")
     }
 }
 
@@ -593,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn datamarking_applies_to_web_search_and_mcp_only() {
+    fn datamarking_applies_to_web_search_mcp_and_external_mail_only() {
         assert_eq!(datamark_text("a b\n  c"), "a\u{02C6} b\u{02C6}\n  c");
         let web = DataSource::new("web", None);
         assert!(wrap("i", &web, None, true, "a b").contains("a\u{02C6} b"));
@@ -602,6 +605,13 @@ mod tests {
         assert_eq!(
             wrap("i", &read, None, true, "a b"),
             wrap("i", &read, None, false, "a b")
+        );
+        let external = DataSource::new("external:gent:alice", Some("m".into()));
+        assert!(wrap("i", &external, None, true, "a b").contains("a\u{02C6} b"));
+        let mail = DataSource::new("mail", None);
+        assert_eq!(
+            wrap("i", &mail, None, true, "a b"),
+            wrap("i", &mail, None, false, "a b")
         );
     }
 

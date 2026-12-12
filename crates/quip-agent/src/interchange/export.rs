@@ -600,7 +600,7 @@ fn clip_request(text: &str, tokens: u64, counter: TokenCounter) -> String {
 
 /// A fence one backtick longer than the longest run in `text`, at least
 /// three.
-fn fence_for(text: &str) -> String {
+pub(super) fn fence_for(text: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
     for character in text.chars() {

@@ -44,14 +44,25 @@ pub(super) fn render(
         "Agent mail: {} message{plural}, delivered automatically. You do not need to check for mail.",
         items.len()
     );
+    // A one-turn answer run opens with its framing; it cannot use the tools
+    // of a service that delivered mail from outside Quip.
+    let answer_run = framing.is_some();
     for (index, item) in items.iter().enumerate() {
         text.push('\n');
-        if let Some(body) = entry(&mut text, index + 1, item, envelope, &parties, shown) {
+        if let Some(body) = entry(
+            &mut text,
+            index + 1,
+            item,
+            envelope,
+            &parties,
+            shown,
+            answer_run,
+        ) {
             bodies.push(body);
         }
     }
     text.push('\n');
-    let owed = envelope
+    let mut owed = envelope
         .owed
         .iter()
         .map(|owed| {
@@ -72,6 +83,26 @@ pub(super) fn render(
             }
         })
         .collect::<Vec<_>>();
+    // gent-host: external mail in this batch that expects a reply is owed
+    // too, through the service that delivered it.
+    owed.extend(
+        items
+            .iter()
+            .filter_map(external_sender)
+            .filter(|external| external.expects_reply)
+            .map(|external| {
+                format!(
+                    "external message {} from \"{}\" ({})",
+                    external.message_id,
+                    external_label_for_display(&external.label),
+                    if answer_run {
+                        "reply at your next full turn, through its service"
+                    } else {
+                        "reply through its service"
+                    }
+                )
+            }),
+    );
     let awaited = envelope
         .awaited
         .iter()
@@ -136,7 +167,10 @@ fn metadata(
     Ok(serde_json::json!({"format": envelope.format, "mail": mail}))
 }
 
-/// Writes one message; returns its body when the body is data.
+/// Writes one message; returns its body when the body is data. In a
+/// one-turn answer run (`answer_run`), external mail that expects a reply
+/// is told to wait for a full turn, since the run refuses the delivering
+/// service's tools.
 fn entry(
     text: &mut String,
     number: usize,
@@ -144,6 +178,7 @@ fn entry(
     envelope: &MailEnvelope,
     parties: &Parties<'_>,
     shown: Shown,
+    answer_run: bool,
 ) -> Option<MailBody> {
     let mail = &item.item.mail;
     let context = item.context.as_ref();
@@ -209,6 +244,10 @@ fn entry(
     text.push('\n');
     let instruction = match (mail.kind, external_sender(item)) {
         // The wording the delivering service's own instructions key on.
+        (_, Some(external)) if external.expects_reply && answer_run => format!(
+            "This message expects a reply, which this one-turn run cannot send: it refuses the tools of the service that delivered it. Reply at your next full turn with those tools, giving message_id {}. agent_send cannot reach this sender.",
+            external.message_id
+        ),
         (_, Some(external)) if external.expects_reply => format!(
             "This message expects a reply. agent_send cannot reach this sender; reply with the tools of the service that delivered it, giving message_id {}.",
             external.message_id
