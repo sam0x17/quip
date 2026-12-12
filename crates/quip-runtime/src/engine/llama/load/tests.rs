@@ -1923,6 +1923,11 @@ async fn a_gpu_of_a_split_the_driver_no_longer_lists_refuses_the_dispatch_or_hol
     const GONE: &str = "GPU 1 (GPU-00000001…) is no longer listed by the NVIDIA driver, so the \
                         model cannot load on it. Run quip engine restart to continue on the \
                         remaining GPUs.";
+    // While a turn waits an ordinary restart is refused, so the wait names
+    // the forced one.
+    const GONE_WAITING: &str = "GPU 1 (GPU-00000001…) is no longer listed by the NVIDIA driver, \
+                                so the model cannot load on it. To continue on the remaining \
+                                GPUs, run quip engine restart --force, which ends this turn.";
     let harness = Harness::split(SPLIT_CONTEXT, 4).await;
     harness
         .fake
@@ -1931,8 +1936,8 @@ async fn a_gpu_of_a_split_the_driver_no_longer_lists_refuses_the_dispatch_or_hol
     assert_eq!(harness.fake.load_requests(), 0);
     assert_eq!(harness.waiting(), None);
 
-    // A dispatch that already waits keeps waiting with the same text: Quip
-    // never restarts the engine by itself.
+    // A dispatch that already waits keeps waiting: Quip never restarts the
+    // engine by itself.
     harness.fake.with(|state| {
         state.more_gpus[0].unlisted = false;
         state.more_gpus[0].foreign = python(600);
@@ -1949,7 +1954,7 @@ async fn a_gpu_of_a_split_the_driver_no_longer_lists_refuses_the_dispatch_or_hol
                 .fake
                 .with(|state| state.more_gpus[0].unlisted = true);
             harness.clock.poll_for(Duration::from_secs(60)).await;
-            assert_eq!(harness.waiting().unwrap(), GONE);
+            assert_eq!(harness.waiting().unwrap(), GONE_WAITING);
             assert_eq!(harness.fake.load_requests(), 0);
             harness.fake.with(|state| {
                 state.more_gpus[0].unlisted = false;

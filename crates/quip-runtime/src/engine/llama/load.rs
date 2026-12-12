@@ -57,6 +57,7 @@ use super::{
     GpuRead, LlamaError, ModelState, Router,
     gpu::{
         Admission, GpuState, LoadNeed, MINIMUM_AVAILABLE_RAM_KIB, NeedSource, Refusal, admission,
+        gone_while_waiting,
     },
     idle::{Activity, GpuWait},
     placement::{Evidence, Mark, PlacementCheck, Verdict, Worker, WorkerVram},
@@ -701,8 +702,8 @@ impl Loader {
                     gib(gpu.available_ram_kib)
                 )))
             }
-            Admission::Refuse(Refusal::GpuGone(message)) if dispatch.waited => {
-                Ok(Admit::Wait(message))
+            Admission::Refuse(Refusal::GpuGone { label }) if dispatch.waited => {
+                Ok(Admit::Wait(gone_while_waiting(&label)))
             }
             Admission::Refuse(refusal) => Err(LoadError::Host(refusal.into_message())),
             Admission::Block(message) => Err(LoadError::Host(message)),

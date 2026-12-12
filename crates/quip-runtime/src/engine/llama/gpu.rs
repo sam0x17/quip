@@ -327,20 +327,37 @@ pub(super) enum Admission {
 pub(super) enum Refusal {
     /// Less available system memory than llama.cpp needs.
     HostMemory(String),
-    /// The driver no longer lists a GPU the model is split across. A
-    /// waiting dispatch keeps waiting with the message, which names the
-    /// restart that continues on the remaining GPUs; Quip never restarts
-    /// the engine itself, since a GPU that left the bus usually needs a
-    /// reboot the owner should see.
-    GpuGone(String),
+    /// The driver no longer lists this GPU the model is split across,
+    /// named by its label. A waiting dispatch keeps waiting with
+    /// [`gone_while_waiting`]. Both texts name the restart that continues
+    /// on the remaining GPUs; Quip never restarts the engine itself, since a
+    /// GPU that left the bus usually needs a reboot the owner should see.
+    GpuGone { label: String },
 }
 
 impl Refusal {
+    /// The text that ends a dispatch that has not waited. Its run ends with
+    /// it, so an ordinary restart then goes ahead.
     pub fn into_message(self) -> String {
         match self {
-            Self::HostMemory(message) | Self::GpuGone(message) => message,
+            Self::HostMemory(message) => message,
+            Self::GpuGone { label } => format!(
+                "{label} is no longer listed by the NVIDIA driver, so the model cannot load on \
+                 it. Run quip engine restart to continue on the remaining GPUs."
+            ),
         }
     }
+}
+
+/// The wait text of a dispatch that already waits when the driver stops
+/// listing the GPU `label` of its split. An ordinary restart is refused
+/// while a turn waits, so the text names the forced one, which ends the
+/// turn, as the other waits of a split do.
+pub(super) fn gone_while_waiting(label: &str) -> String {
+    format!(
+        "{label} is no longer listed by the NVIDIA driver, so the model cannot load on it. To \
+         continue on the remaining GPUs, run quip engine restart --force, which ends this turn."
+    )
 }
 
 /// The free GPU memory a load needs on each GPU: the worker's expected VRAM
@@ -387,11 +404,9 @@ pub(super) fn admission(
     minimum_ram_kib: u64,
 ) -> Admission {
     if let Some(gone) = state.devices.iter().find(|device| device.unlisted) {
-        return Admission::Refuse(Refusal::GpuGone(format!(
-            "{} is no longer listed by the NVIDIA driver, so the model cannot load on it. Run \
-             quip engine restart to continue on the remaining GPUs.",
-            gone.label()
-        )));
+        return Admission::Refuse(Refusal::GpuGone {
+            label: gone.label(),
+        });
     }
     if state.available_ram_kib < minimum_ram_kib {
         return Admission::Refuse(Refusal::HostMemory(format!(
@@ -1551,22 +1566,36 @@ mod tests {
     }
 
     /// A GPU of a split that the driver no longer lists refuses the
-    /// dispatch, naming it and the restart that continues without it.
+    /// dispatch, naming it and the restart that continues without it. A
+    /// dispatch that already waits names the forced restart, since an
+    /// ordinary one is refused while a turn waits.
     #[test]
     fn a_gpu_of_a_split_the_driver_no_longer_lists_refuses_the_dispatch() {
         let mut state = split_reading(&[24_066, 0]);
         state.devices[1].unlisted = true;
         state.available_ram_kib = 0;
-        let gone = Admission::Refuse(Refusal::GpuGone(
-            "GPU 1 (GPU-00000002…) is no longer listed by the NVIDIA driver, so the model cannot \
-             load on it. Run quip engine restart to continue on the remaining GPUs."
-                .into(),
-        ));
+        let gone = Admission::Refuse(Refusal::GpuGone {
+            label: "GPU 1 (GPU-00000002…)".into(),
+        });
         assert_eq!(admission(&state, None, MINIMUM_AVAILABLE_RAM_KIB), gone);
         let estimated = split_need(NeedSource::Estimated, &[24_008, 23_270]);
         assert_eq!(
             admission(&state, Some(&estimated), MINIMUM_AVAILABLE_RAM_KIB),
             gone
+        );
+        let Admission::Refuse(refusal) = gone else {
+            unreachable!("a refusal")
+        };
+        assert_eq!(
+            refusal.into_message(),
+            "GPU 1 (GPU-00000002…) is no longer listed by the NVIDIA driver, so the model cannot \
+             load on it. Run quip engine restart to continue on the remaining GPUs."
+        );
+        assert_eq!(
+            gone_while_waiting("GPU 1 (GPU-00000002…)"),
+            "GPU 1 (GPU-00000002…) is no longer listed by the NVIDIA driver, so the model cannot \
+             load on it. To continue on the remaining GPUs, run quip engine restart --force, which \
+             ends this turn."
         );
     }
 

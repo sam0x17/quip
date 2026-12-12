@@ -1560,8 +1560,10 @@ a split also needs the pinned copies of its graph inputs in available system
 memory beside the 16 GiB, 4 × 1,024 bytes per context token with pipeline
 parallelism on, 19.0 GiB in all at 765,952 tokens. If the NVIDIA driver no
 longer lists a GPU of the split, the dispatch is refused with the advice to
-run `quip engine restart`, which continues on the remaining GPUs, and a turn
-already waiting keeps waiting with that message.
+run `quip engine restart`, which continues on the remaining GPUs. A turn
+already waiting keeps waiting and names `quip engine restart --force`
+instead, which ends the turn, since an ordinary restart is refused while a
+turn waits.
 
 If a load puts part of the model on the CPU, or its worker exits, Quip unloads
 it. The turn waits when the same load fit before or another compute process was
