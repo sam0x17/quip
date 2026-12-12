@@ -400,9 +400,10 @@ A draft that changes only the prompt, skills, context policy, default thinking
 level, goal recovery, agents, Lightpanda, appearance, update checks or
 automatic model retry is saved without restarting the daemon; new turns use a
 saved prompt, skills, context policy and default level. A daemon from before
-live settings still restarts to apply a prompt or skill change. When a daemon is listening but cannot be
-inspected, for example because it does not answer within two seconds, a prompt
-or skill change is saved and the panel reports that its application is pending.
+live settings still restarts to apply a prompt or skill change. When a daemon
+is listening but cannot be inspected, for example because it does not answer
+within two seconds, a prompt or skill change is saved and the panel reports
+that its application is pending.
 A save of agent permissions says that they apply at the next tool call,
 including in running chats, or after a narrowing, that commands already running
 are not stopped. It keeps changes saved elsewhere since the panel opened, such
