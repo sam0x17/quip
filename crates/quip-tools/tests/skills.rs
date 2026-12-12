@@ -833,9 +833,60 @@ fn invalid_yaml_names_the_line_and_the_reason() {
             "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
              closes; quote the value",
         ),
+        // Or at the next key, which is still not where the problem is.
+        (
+            "unclosed-list-then-key",
+            "description: d\ntags: [SECRET_VALUE, b\nname: x",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
+             closes; quote the value",
+        ),
+        (
+            "unclosed-mapping-then-key",
+            "description: d\ntags: {a: SECRET_VALUE\nname: x",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
+             closes; quote the value",
+        ),
+        // A bracket in quotes or a comment closes nothing, and the comment
+        // and blank line before the next key change how the parser says it.
+        (
+            "unclosed-list-then-comment",
+            "description: d\ntags: [a, 'it''s ]', \"SECRET]\" # b]\n\n# note\nname: x",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
+             closes; quote the value",
+        ),
+        // Inside a list that closes, text after an item, a key that spans
+        // lines and a line that is not indented.
+        (
+            "closed-list",
+            "description: d\ntags: [a, {b: c} SECRET_VALUE]",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { and is not a \
+             valid list or mapping; quote the value",
+        ),
+        (
+            "colon-in-list",
+            "description: d\ntags: [a, b\n  SECRET: VALUE]",
+            "invalid YAML frontmatter at line 4: a value contains ': '; quote the value",
+        ),
+        (
+            "list-not-indented",
+            "description: d\ntags: [a,\nSECRET_VALUE]",
+            "invalid YAML frontmatter at line 4: a line is indented inconsistently",
+        ),
         (
             "reserved",
             "description: @SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: a value starts with a character YAML \
+             reserves; quote the value",
+        ),
+        (
+            "sequence-entry",
+            "name: x\ndescription: - SECRET_VALUE",
+            "invalid YAML frontmatter at line 3: a value starts with a character YAML \
+             reserves; quote the value",
+        ),
+        (
+            "mapping-key",
+            "description: ? SECRET_VALUE",
             "invalid YAML frontmatter at line 2: a value starts with a character YAML \
              reserves; quote the value",
         ),
