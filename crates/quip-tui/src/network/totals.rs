@@ -98,8 +98,8 @@ impl Worker {
     }
 
     /// Brings the totals to the end of `nodes`, the newest window of
-    /// `branch` read after [`Worker::totals_before`], and sends them to the
-    /// client when they changed.
+    /// `branch` read after [`Worker::totals_before`]. [`Worker::send_totals`]
+    /// sends them.
     pub(super) async fn count_totals(
         &mut self,
         session_id: SessionId,
@@ -135,14 +135,24 @@ impl Worker {
             }
         };
         self.totals.read = Some((session_id, branch));
-        let usage = counted.as_ref().map(|(_, usage)| usage.clone());
         self.totals.counted = counted;
+        Ok(())
+    }
+
+    /// Sends the totals of `session_id` to the client when they changed
+    /// since it was last sent them. The client keeps one chat's totals, so
+    /// an attach sends another chat's right before the chat itself, after
+    /// the steps that can fail, while the chat it still shows keeps its own.
+    pub(super) async fn send_totals(&mut self, session_id: SessionId) {
+        if self.totals.read.is_none_or(|(chat, _)| chat != session_id) {
+            return;
+        }
+        let usage = self.totals.counted.as_ref().map(|(_, usage)| usage.clone());
         let sent = Some((session_id, usage.clone()));
         if self.totals.sent != sent {
             self.totals.sent = sent;
             self.emit(Update::Totals { session_id, usage }).await;
         }
-        Ok(())
     }
 
     /// Reads the statistics until a read of `branch` right after them still

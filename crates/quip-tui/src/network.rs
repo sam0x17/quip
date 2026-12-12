@@ -2543,6 +2543,7 @@ impl Worker {
         // A refusal of the flags is shown with the chat, which then keeps
         // whatever the user decides after it.
         self.trust.flags_applied(id);
+        self.send_totals(id).await;
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
@@ -2795,6 +2796,7 @@ impl Worker {
                 let nodes = self.history(branch.id, None).await?;
                 self.count_totals(session.id, branch.id, totals, &nodes)
                     .await?;
+                self.send_totals(session.id).await;
                 let summaries = self.summaries_for(session.id, &nodes).await;
                 let names = self.names_for(&session, &nodes).await;
                 history.push(Update::History {

@@ -264,9 +264,92 @@ async fn attaching_sends_the_whole_chats_totals_before_the_chat() {
                 .iter()
                 .position(|update| matches!(update, Update::Attached { .. }))
                 .expect("the chat");
-            assert!(sent < shown, "the totals come before the chat");
+            assert_eq!(sent + 1, shown, "the totals come right before the chat");
             assert_eq!(totals(&updates), [(id, Some(chat.clone()))]);
         }
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The client keeps one chat's totals, so another chat's wait for the steps
+/// of its attach that can fail: an attach that fails after its reading
+/// sends none, and the one that succeeds sends them with the chat.
+#[tokio::test]
+async fn another_chats_totals_wait_for_its_attach_to_succeed() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let nodes = replies(&branch, None, &[usage(100, 10, 60, 0)]);
+        let chat = usage(900, 40, 500, 10);
+        let until_runs = {
+            let (session, branch, nodes, chat) =
+                (session.clone(), branch.clone(), nodes.clone(), chat.clone());
+            move || {
+                vec![
+                    {
+                        let session = session.clone();
+                        step(move |action| {
+                            assert!(matches!(action, ClientAction::BindSession { .. }));
+                            Ok(ServerResult::BoundSession {
+                                session,
+                                ephemeral: false,
+                            })
+                        })
+                    },
+                    step(move |action| {
+                        assert!(matches!(action, ClientAction::GetProjectTrust { .. }));
+                        Ok(quiet_trust(id))
+                    }),
+                    branch_at(&branch, head(&nodes), 2),
+                    stats(id, counting(chat.clone())),
+                    read_branch(&nodes),
+                ]
+            }
+        };
+        let mut failing = until_runs();
+        failing.push(step(|action| {
+            assert!(matches!(action, ClientAction::GetActiveRun { .. }));
+            refused(ErrorCode::Internal)
+        }));
+        let mut succeeding = until_runs();
+        succeeding.extend([
+            active_run(None),
+            step(move |action| {
+                assert!(matches!(action, ClientAction::GetChatModels { .. }));
+                Ok(ServerResult::ChatModels(launch_chat_models(id, 3)))
+            }),
+            queued_inputs(),
+        ]);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, failing).await;
+            serve(&mut stream, succeeding).await;
+            finished(stream).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        assert!(worker.attach(id).await.is_err());
+        let updates = drain(&mut rx);
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, Update::Totals { .. } | Update::Attached { .. })),
+            "the failed attach sent the totals or the chat"
+        );
+        worker.attach(id).await.unwrap();
+        let updates = drain(&mut rx);
+        let sent = updates
+            .iter()
+            .position(|update| matches!(update, Update::Totals { .. }))
+            .expect("the totals");
+        assert!(matches!(updates[sent + 1], Update::Attached { .. }));
+        assert_eq!(totals(&updates), [(id, Some(chat))]);
         drop(worker);
         server.await.unwrap();
     })

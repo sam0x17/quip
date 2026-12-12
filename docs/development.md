@@ -11353,8 +11353,11 @@ the daemon's session statistics (`GetSessionStats`, the totals `/session`
 shows) count it. Before the network worker shows a chat, and whenever the
 chat's active branch changes, it reads the statistics between its read of
 the branch and its read of the newest page, and sends them
-(`Update::Totals`) ahead of the chat, so the first frame that shows the chat
-has them. When the page ends where the branch read ended, nothing was
+(`Update::Totals`) right before the chat (`Update::Attached`), after the
+attach's other reads, so the first frame that shows the chat has them. The
+client keeps one chat's totals, and a chat it still shows during a switch
+keeps its own until the new chat arrives, also when the attach fails after
+the reading and is tried again. When the page ends where the branch read ended, nothing was
 appended in between, and the statistics count the chat up to that node.
 Otherwise the worker reads the statistics and then the branch again, up to
 three times, until the branch still ends where the last read of it ended; a
