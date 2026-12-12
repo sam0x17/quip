@@ -1208,27 +1208,49 @@ mod tests {
             serde_json::from_value::<LocalModelInfo>(serde_json::json!({})).unwrap(),
             LocalModelInfo::default()
         );
-        // A client from before the field reads the row as it always did.
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
+        // A client from before the field, whose `ChatModel` had every other
+        // field and accepted unknown ones, reads the row as it always did.
+        #[derive(Debug, PartialEq, Deserialize)]
         struct BeforeLocal {
             id: String,
             name: String,
             provider: String,
             thinking_levels: Vec<ReasoningLevel>,
+            #[serde(default)]
             context_tokens: u64,
+            #[serde(default)]
             output_tokens: u32,
+            #[serde(default)]
             images: bool,
             #[serde(default)]
-            local: Option<serde_json::Value>,
+            display_id: Option<String>,
+            #[serde(default)]
+            context: Option<ModelContext>,
+            #[serde(default)]
+            external: Option<ExternalModelInfo>,
         }
-        let decoded: BeforeLocal =
-            serde_json::from_value(serde_json::to_value(&model).unwrap()).unwrap();
-        assert_eq!(decoded.id, "qwen4-standard");
-        assert_eq!(decoded.context_tokens, 262_144);
-        assert!(decoded.local.is_some());
-        let _ = (decoded.name, decoded.provider, decoded.thinking_levels);
-        let _ = (decoded.output_tokens, decoded.images);
+        let wire = serde_json::to_value(&model).unwrap();
+        assert!(wire.get("local").is_some());
+        assert_eq!(
+            serde_json::from_value::<BeforeLocal>(wire).unwrap(),
+            BeforeLocal {
+                id: "qwen4-standard".into(),
+                name: String::new(),
+                provider: "oMLX".into(),
+                thinking_levels: Vec::new(),
+                context_tokens: 262_144,
+                output_tokens: 0,
+                images: false,
+                display_id: None,
+                context: None,
+                external: None,
+            }
+        );
+        // A row from a later daemon, with a field this one does not know,
+        // still reads.
+        let mut later = serde_json::to_value(&model).unwrap();
+        later["shared_with"] = "qwen4-abliterated".into();
+        assert_eq!(serde_json::from_value::<ChatModel>(later).unwrap(), model);
     }
 
     #[test]
