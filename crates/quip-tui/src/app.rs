@@ -447,13 +447,8 @@ pub(crate) async fn run(
     let size = terminal.terminal.size()?;
     // Leaving fullscreen prints every row afresh, with the images the client holds, as the
     // reference agent does.
-    let rewritable = if app.fullscreen {
-        0
-    } else {
-        app.view.shown.start
-    };
     let mut lines = app.exit_document(size.width, size.height);
-    let images = app.inline_images(&mut lines, rewritable);
+    let images = app.inline_images(&mut lines);
     let links = app.composed_links();
     terminal.finish(size.width, size.height, lines, links, images)
 }

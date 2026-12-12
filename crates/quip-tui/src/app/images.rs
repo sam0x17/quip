@@ -10,12 +10,15 @@
 //! drops an image only to read it again; the bounds apply to the others, which stay in the
 //! terminal too, and an image the cache drops is deleted there.
 //!
-//! In the regular layout an image is printed with its rows, as the reference agent prints it,
-//! once the client holds it while its rows are still on the screen. Rows in scrollback cannot
-//! change without reprinting everything, so an image read after its rows left the screen keeps
-//! its fallback line there, and an image once printed keeps its data, as the reference agent
-//! keeps every image it rendered, so that a reprint shows it again. The rows an exit leaves
-//! print the images the client holds, from fullscreen too.
+//! In the regular layout an image is printed with its rows, as the reference agent prints it.
+//! Rows in scrollback cannot change without reprinting everything, so an image takes its rows
+//! only once the client holds it, and is printed in the frame that lays them out: an image read
+//! while its line is on the screen is printed there, and one whose line left the screen before
+//! the read finished is printed when the chat is printed again for the rows that changed above
+//! the screen. An image the client never read, such as one above the screen when a chat opens,
+//! stays its fallback line. An image once printed keeps its data, as the reference agent keeps
+//! every image it rendered, so that a reprint shows it again. The rows an exit leaves are laid
+//! out the same way, from fullscreen too, and print the images the client holds.
 
 use super::App;
 use crate::{
@@ -61,6 +64,8 @@ pub(super) struct Images {
     /// Regular layout: the images printed in the document, by image and by how many times the
     /// document shows that image above.
     printed: HashMap<(Arc<str>, usize), RowImage>,
+    /// The client lays out the rows an exit leaves.
+    leaving: bool,
 }
 
 impl Default for Images {
@@ -76,6 +81,7 @@ impl Default for Images {
             candidates: Vec::new(),
             commands: String::new(),
             printed: HashMap::new(),
+            leaving: false,
         }
     }
 }
@@ -106,14 +112,34 @@ struct Placement {
 
 impl App {
     /// How the transcript lays out tool-result images: inline while the terminal takes kitty
-    /// images and `[ui.terminal] show_images` is on.
+    /// images and `[ui.terminal] show_images` is on, and outside fullscreen only those the
+    /// client holds.
     pub(super) fn image_display(&self) -> ImageDisplay {
         let terminal = self.preferences.ui.terminal;
         ImageDisplay {
             shown: self.capabilities.images == Some(ImageProtocol::Kitty) && terminal.show_images,
+            held_only: !self.fullscreen || self.images.leaving,
             width_cells: terminal.image_width_cells,
             cell: self.images.cell,
         }
+    }
+
+    /// Lay out the rows an exit leaves, which are printed once, as the regular layout lays out
+    /// its rows.
+    pub(super) fn lay_out_images_for_exit(&mut self) {
+        self.images.leaving = true;
+    }
+
+    /// Tell the transcript which images the client holds: those in the cache and those the
+    /// regular layout printed.
+    fn sync_held_images(&mut self) {
+        let images = &self.images;
+        let held: HashSet<&str> = images
+            .cache
+            .keys()
+            .chain(images.printed.keys().map(|(key, _)| &**key))
+            .collect();
+        self.transcript.set_images_held(&held);
     }
 
     /// The document rows whose images the client reads and keeps: those in view, and in
@@ -172,6 +198,7 @@ impl App {
                 self.images.cache.insert(sha256.as_str().into(), prepared);
                 self.transcript
                     .set_images_prepared(vec![(sha256, Some(dimensions))]);
+                self.sync_held_images();
             }
             Err(_) => {
                 self.images.failed.insert(sha256.clone());
@@ -309,10 +336,14 @@ impl App {
             images.placed = placements;
         }
         let wanted = wanted(&self.view.sources, window);
-        for id in images.cache.trim(|key| wanted.contains(key)) {
+        let dropped = images.cache.trim(|key| wanted.contains(key));
+        for &id in &dropped {
             if images.uploaded.remove(&id) {
                 images.commands.push_str(&kitty::delete(id));
             }
+        }
+        if !dropped.is_empty() {
+            self.sync_held_images();
         }
     }
 
@@ -350,20 +381,19 @@ impl App {
     }
 
     /// The images the rows of `document`, a regular-mode frame or the rows left at exit, show,
-    /// with each such row emptied of its fallback line. An image printed before is printed again
-    /// where the rows change. Another shows once the client holds it while its first row is at
-    /// or after `rewritable`, the first row the last frame left on the screen. Leaving
-    /// fullscreen keeps what the regular document printed before it, which the exit draws over.
+    /// with each such row emptied of its fallback line. Those rows keep an image's rows only
+    /// while the client holds it, so each image they keep is printed: under the ID it was
+    /// printed with before, which the terminal writes again only where the rows change, or
+    /// under a new one. Leaving fullscreen keeps what the regular document printed before it,
+    /// which the exit draws over.
     pub(super) fn inline_images(
         &mut self,
         document: &mut [Line<'static>],
-        rewritable: usize,
     ) -> Vec<Option<RowImage>> {
         let mut rows = Vec::new();
         if self.dock_only() {
             return rows;
         }
-        let new = self.image_display().shown;
         let mut printed = std::mem::take(&mut self.images.printed);
         let mut kept = HashMap::new();
         let mut seen: HashMap<&str, usize> = HashMap::new();
@@ -381,7 +411,7 @@ impl App {
             *count += 1;
             let image = match printed.remove(&key) {
                 Some(image) => RowImage { fit: *fit, ..image },
-                None if new && index >= rewritable => {
+                None => {
                     let held = self
                         .images
                         .cache
@@ -403,7 +433,6 @@ impl App {
                         image,
                     }
                 }
-                None => continue,
             };
             document[index] = Line::default();
             rows.resize(index, None);
@@ -418,6 +447,7 @@ impl App {
             self.images.cache.trim(|key| wanted.contains(key));
         }
         self.images.printed = kept;
+        self.sync_held_images();
         rows
     }
 

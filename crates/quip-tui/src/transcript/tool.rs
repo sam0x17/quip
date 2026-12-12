@@ -231,7 +231,8 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
 /// state, each after a blank row, as the reference agent adds an image component below a
 /// call: the rows the image covers, the first holding its fallback line until the terminal
 /// draws the image over it. An image that cannot be drawn is its fallback line alone, and so
-/// is one whose size is not known yet, until it is.
+/// is one whose size is not known yet, until it is, and, where the display lays out only the
+/// images the client holds, one it does not hold.
 pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>) {
     if !rows.images.display.shown {
         return;
@@ -259,6 +260,7 @@ pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>)
             Some(Some(size)) => Some(size),
             None => section.size,
         };
+        let size = size.filter(|_| !display.held_only || rows.images.held.contains(&source.sha256));
         let Some(size) = size else {
             let image = ImageRow {
                 source,

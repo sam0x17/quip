@@ -6968,9 +6968,10 @@ than a square of that width, scaled to keep its shape in the terminal's cells.
 The cell size comes from the pixel size the terminal reports for its window,
 read again when the window changes size, or is 9 x 18 pixels when it reports
 none. Until the client has read an image, its first row shows the fallback
-line and the rows below it are blank. The client reads one image at a time,
-in full, when its rows are on the screen, or in fullscreen within a screen of
-it. JPEG, GIF (its first frame) and WebP images are converted to PNG on the
+line; fullscreen keeps the rows below it blank for the image, while the
+regular layout adds them once the client holds it. The client reads one image
+at a time, in full, when its rows are on the screen, or in fullscreen within a
+screen of it. JPEG, GIF (its first frame) and WebP images are converted to PNG on the
 client, upright by their EXIF orientation, since kitty takes PNG. An image
 larger than 4 MiB or 40 megapixels, of another type, or whose bytes do not
 decode keeps its fallback line, without the blank rows, and is not read
@@ -6989,15 +6990,18 @@ with 32 MiB of data and 64 MiB decoded, so scrolling back places them without
 sending them again; a new window size sends them again. Leaving fullscreen,
 for the shell, an external editor, a suspend or the regular layout, deletes
 them all; the rows an exit leaves in the terminal print the images the client
-holds, as the reference agent's do.
+holds, as the reference agent's do, and keep the others to their fallback
+lines.
 
-In the regular layout, an image is printed over the rows kept for it once the
-client has read it while its first row is still on the screen. Rows in
-scrollback can change only by printing the whole chat again,
-so an image read after its rows left the screen keeps its fallback line, and
-a printed image keeps its data for such a reprint. A change to an image's
-rows prints it again from its first row. iTerm2 images are not drawn yet and
-keep their fallback lines.
+In the regular layout, whose rows in scrollback change only by printing the
+whole chat again, an image is its fallback line alone until the client holds
+it. The client reads an image while that line is on the screen; the image
+then takes its rows there and is printed over them. An image whose line left
+the screen before its read finished is printed when the chat is printed again
+for the rows that changed above the screen. Images above the screen when a
+chat opens are not read and keep their fallback lines. A printed image keeps
+its data for a reprint, and a change to an image's rows prints it again from
+its first row. iTerm2 images are not drawn yet and keep their fallback lines.
 
 Colors follow the theme that `[appearance] theme` names, or a generated
 `system` theme without one. A theme file, or the built-in `dark` or `light`,

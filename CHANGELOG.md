@@ -162,8 +162,9 @@ journal format or the library APIs.
   fullscreen, images scroll with the chat and are cut where the view cuts
   them, the search box hides those it overlaps, and leaving fullscreen
   deletes them; the rows an exit leaves print them again. In the regular
-  layout, an image is printed with its rows once it is read while they are on
-  the screen. `show_images = false` keeps the fallback lines.
+  layout, an image is its fallback line until it is read, while that line is
+  on the screen, and is then printed with its rows. `show_images = false`
+  keeps the fallback lines.
 - `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
   messages, including the terminal client's state.
 - The `[ui.terminal]` settings table: `true_color`, `hyperlinks` and `images`

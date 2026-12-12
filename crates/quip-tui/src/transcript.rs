@@ -76,19 +76,25 @@ pub(crate) struct Links {
 pub(crate) struct ImageDisplay {
     /// The terminal draws images inline and `[ui.terminal] show_images` is on.
     pub(crate) shown: bool,
+    /// An image takes its rows only once the client holds it, and is its fallback line until
+    /// then. The regular layout and the rows an exit leaves print each row once, so rows kept
+    /// for an image read later could stay blank for good. Fullscreen keeps an image's rows as
+    /// soon as its size is known, so that the chat does not move when the image arrives.
+    pub(crate) held_only: bool,
     /// `[ui.terminal] image_width_cells`.
     pub(crate) width_cells: u16,
     /// The pixel size of a terminal cell.
     pub(crate) cell: crate::images::CellSize,
 }
 
-/// What rows know of tool-result images: how they are laid out, and what the client made of
-/// each image it read in full, by SHA-256: the dimensions of the PNG it made, or `None` when the
-/// image cannot be drawn.
+/// What rows know of tool-result images: how they are laid out, what the client made of each
+/// image it read in full, by SHA-256: the dimensions of the PNG it made, or `None` when the
+/// image cannot be drawn, and the images the client holds now.
 #[derive(Clone, Debug, Default)]
 struct ImageState {
     display: ImageDisplay,
     prepared: Arc<HashMap<String, Option<ImageDimensions>>>,
+    held: Arc<HashSet<String>>,
 }
 
 /// Styles shared by journal entries and the live preview, from the installed theme's tokens.
@@ -870,6 +876,30 @@ impl Transcript {
         }
         self.forget_entries(&changed);
         self.cached_width = None;
+    }
+
+    /// Record the images the client holds, by SHA-256. While the display lays out only those,
+    /// the rows of the results whose images it now holds or no longer holds are drawn again.
+    pub(crate) fn set_images_held(&mut self, held: &HashSet<&str>) {
+        let current = &self.images.held;
+        if current.len() == held.len() && held.iter().all(|sha256| current.contains(*sha256)) {
+            return;
+        }
+        let display = self.images.display;
+        if display.shown && display.held_only {
+            let changed = |sha256: &str| held.contains(sha256) != current.contains(sha256);
+            let entries: HashSet<NodeId> = self
+                .entries
+                .iter()
+                .filter(|entry| entry.images().any(|source| changed(&source.sha256)))
+                .map(|entry| entry.id)
+                .collect();
+            if !entries.is_empty() {
+                self.forget_entries(&entries);
+                self.cached_width = None;
+            }
+        }
+        self.images.held = Arc::new(held.iter().map(|sha256| (*sha256).to_owned()).collect());
     }
 
     /// Set the Ctrl+T and Ctrl+O states. A change clears what clicks set on

@@ -928,10 +928,8 @@ impl App {
         width: u16,
         height: u16,
     ) -> (Vec<Line<'static>>, Vec<RowLinks>, Vec<Option<RowImage>>) {
-        // The rows the last frame left on the screen, which this one can still change.
-        let rewritable = self.view.shown.start;
         let mut document = self.inline_document(width, height);
-        let images = self.inline_images(&mut document, rewritable);
+        let images = self.inline_images(&mut document);
         (document, self.composed_links(), images)
     }
 
@@ -1008,6 +1006,7 @@ impl App {
             return Vec::new();
         }
         self.input.close_hint_until = None;
+        self.lay_out_images_for_exit();
         let mut surface = self.surface(width, height);
         if !self.fullscreen {
             // Rows in scrollback keep the highlight they were printed with.

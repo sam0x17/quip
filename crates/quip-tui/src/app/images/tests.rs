@@ -6,6 +6,7 @@ use crate::{
         prepare,
     },
     network::Update,
+    terminal::{Inline, InlinePlan},
 };
 use quip_types::{
     ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role, image::ImageDimensions,
@@ -50,36 +51,50 @@ fn history(images: &[(BlobRef, ImageDimensions)], filler: usize) -> App {
     let mut app = attached();
     app.fullscreen = true;
     app.capabilities.images = Some(ImageProtocol::Kitty);
-    let branch = app.branch.clone().unwrap();
-    let filler = (filler > 0).then(|| {
-        Message::text(
-            Role::Assistant,
-            (0..filler)
-                .map(|line| format!("line {line}"))
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        )
-    });
+    let filler = (filler > 0).then(|| lines(filler));
     let mut messages: Vec<Message> = filler.iter().cloned().collect();
     for (index, (source, _)) in images.iter().enumerate() {
-        let id = format!("call{index}");
-        let mut call = Message::text(Role::Assistant, "");
-        call.content = vec![ContentBlock::ToolCall {
-            call_id: id.clone(),
-            name: "read".into(),
-            arguments: serde_json::json!({"path": format!("chart{index}.png")}),
-            item: None,
-        }];
-        let mut result = Message::text(Role::Tool, "");
-        result.content = vec![ContentBlock::Image {
-            source: source.clone(),
-        }];
-        result.tool_call_id = Some(id);
-        messages.push(call);
-        messages.push(result);
+        messages.extend(read(index, source));
     }
     messages.extend(filler);
-    let nodes = messages
+    let nodes = nodes(&app, messages);
+    show(&mut app, nodes);
+    app
+}
+
+/// An answer of `count` paragraphs of one line each.
+fn lines(count: usize) -> Message {
+    Message::text(
+        Role::Assistant,
+        (0..count)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    )
+}
+
+/// A read call, the `index`th of its chat, and its result: the image `source`.
+fn read(index: usize, source: &BlobRef) -> [Message; 2] {
+    let id = format!("call{index}");
+    let mut call = Message::text(Role::Assistant, "");
+    call.content = vec![ContentBlock::ToolCall {
+        call_id: id.clone(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path": format!("chart{index}.png")}),
+        item: None,
+    }];
+    let mut result = Message::text(Role::Tool, "");
+    result.content = vec![ContentBlock::Image {
+        source: source.clone(),
+    }];
+    result.tool_call_id = Some(id);
+    [call, result]
+}
+
+/// `messages` as nodes of the attached chat's branch.
+fn nodes(app: &App, messages: Vec<Message>) -> Vec<ConversationNode> {
+    let branch = app.branch.as_ref().unwrap();
+    messages
         .into_iter()
         .map(|message| ConversationNode {
             id: NodeId::new(),
@@ -89,7 +104,12 @@ fn history(images: &[(BlobRef, ImageDimensions)], filler: usize) -> App {
             payload: NodePayload::Message(message),
             created_at: 1,
         })
-        .collect();
+        .collect()
+}
+
+/// Show `nodes` as the attached chat's history.
+fn show(app: &mut App, nodes: Vec<ConversationNode>) {
+    let branch = app.branch.clone().unwrap();
     app.update(Update::History {
         branch,
         nodes,
@@ -97,7 +117,6 @@ fn history(images: &[(BlobRef, ImageDimensions)], filler: usize) -> App {
         summaries: Vec::new(),
         names: Default::default(),
     });
-    app
 }
 
 fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
@@ -436,24 +455,76 @@ fn turning_images_off_or_a_new_cell_size_lays_the_transcript_out_again() {
     assert_eq!(image_rows(&app), 30);
 }
 
-/// The regular layout prints an image with its rows once the client holds it while they are
-/// on the screen, and keeps printing it under the same ID after the cache drops it.
+/// A regular-layout chat on a kitty terminal showing `nodes`, with the size of `image` known.
+fn regular(nodes: impl FnOnce(&App) -> Vec<ConversationNode>, image: &BlobRef) -> App {
+    let mut app = attached();
+    app.capabilities.images = Some(ImageProtocol::Kitty);
+    app.fullscreen = false;
+    let nodes = nodes(&app);
+    show(&mut app, nodes);
+    app.update(Update::ImageDimensions(vec![(
+        image.sha256.clone(),
+        Some(SIZE),
+    )]));
+    app
+}
+
+/// Draw a regular-layout frame of `app` on an 80 x 40 terminal that last showed what `inline`
+/// holds, as the client does: how the terminal was updated, the rows and their images.
+fn draw_regular(
+    app: &mut App,
+    inline: &mut Inline,
+) -> (InlinePlan, Vec<Line<'static>>, Vec<Option<RowImage>>) {
+    let (lines, links, images) = app.inline_frame(80, 40);
+    let length = lines.len();
+    let plan = inline
+        .draw_linked(
+            &mut Vec::new(),
+            80,
+            40,
+            lines.clone(),
+            links,
+            images.clone(),
+        )
+        .unwrap();
+    app.inline_drawn(80, length - inline.on_screen());
+    (plan, lines, images)
+}
+
+/// The image rows of the document: an image the regular layout does not hold is one row, its
+/// fallback line, and takes no size.
+fn image_rows(app: &App) -> Vec<ImageRow> {
+    app.view
+        .sources
+        .iter()
+        .filter_map(|source| source.image.clone())
+        .collect()
+}
+
+/// The regular layout keeps an image to its fallback line until the client holds it. Read
+/// while that line is on the screen, the image takes its rows there and is printed over them
+/// by rewriting the screen from the image down; the cache dropping it later leaves it printed
+/// under the same ID.
 #[test]
-fn the_regular_layout_prints_an_image_held_while_its_rows_are_on_the_screen() {
+fn the_regular_layout_prints_an_image_read_while_its_line_is_on_the_screen() {
     let bytes = png(90, 45);
     let image = source(&bytes, 'j');
-    let mut app = chat(&[(image.clone(), SIZE)], 0);
-    app.fullscreen = false;
-    let (lines, _, images) = app.inline_frame(80, 40);
+    let mut app = regular(|app| nodes(app, read(0, &image).into()), &image);
+    let mut inline = Inline::default();
+    let (_, lines, images) = draw_regular(&mut app, &mut inline);
     let first = anchor(&app);
     assert_eq!(lines[first].to_string(), "[Image: [image/png] 90x45]");
     assert!(images.iter().all(Option::is_none));
+    let rows = image_rows(&app);
+    assert_eq!((rows.len(), rows[0].fit), (1, None));
     assert_eq!(fetched(&mut app), Some(image.clone()));
     app.update(Update::ImageFetched(
         image.sha256.clone(),
         Ok(Arc::new(prepare("image/png", &bytes).unwrap())),
     ));
-    let (lines, _, images) = app.inline_frame(80, 40);
+    let (plan, lines, images) = draw_regular(&mut app, &mut inline);
+    assert!(matches!(plan, InlinePlan::From { .. }), "{plan:?}");
+    assert_eq!(image_rows(&app).len(), 15);
     assert_eq!(lines[first].width(), 0);
     assert!(
         lines[first + 1..first + 15]
@@ -471,7 +542,8 @@ fn the_regular_layout_prints_an_image_held_while_its_rows_are_on_the_screen() {
     }
     app.images.cache.trim(|_| false);
     assert!(!app.images.cache.contains(&image.sha256));
-    let (_, _, images) = app.inline_frame(80, 40);
+    let (plan, _, images) = draw_regular(&mut app, &mut inline);
+    assert_eq!(plan, InlinePlan::Unchanged);
     assert_eq!(images[first], Some(shown.clone()));
     assert!(Arc::ptr_eq(
         &images[first].as_ref().unwrap().image,
@@ -479,24 +551,74 @@ fn the_regular_layout_prints_an_image_held_while_its_rows_are_on_the_screen() {
     ));
 }
 
+/// A chat opened in the regular layout with an image above the screen, which the client does
+/// not read, shows that image as its fallback line alone, not above rows that would stay blank
+/// in scrollback.
 #[test]
-fn the_regular_layout_keeps_the_fallback_line_of_an_image_read_after_its_rows_left_the_screen() {
+fn a_chat_opened_in_the_regular_layout_keeps_an_image_above_the_screen_to_its_line() {
     let bytes = png(90, 45);
     let image = source(&bytes, 'k');
-    let mut app = chat(&[(image.clone(), SIZE)], 0);
-    app.fullscreen = false;
-    app.inline_frame(80, 40);
+    let mut app = regular(
+        |app| {
+            let mut messages = Vec::from(read(0, &image));
+            messages.push(lines(30));
+            nodes(app, messages)
+        },
+        &image,
+    );
+    let mut inline = Inline::default();
+    draw_regular(&mut app, &mut inline);
+    let (_, lines, images) = draw_regular(&mut app, &mut inline);
     let first = anchor(&app);
+    assert!(first < app.view.shown.start, "{first} {:?}", app.view.shown);
+    assert_eq!(lines[first].to_string(), "[Image: [image/png] 90x45]");
+    let rows = image_rows(&app);
+    assert_eq!((rows.len(), rows[0].fit), (1, None));
+    // The answer follows after one blank row.
+    assert!(lines[first + 1].to_string().trim().is_empty());
+    assert_eq!(lines[first + 2].to_string().trim(), "line 0");
+    assert!(images.iter().all(Option::is_none));
+    assert_eq!(fetched(&mut app), None);
+}
+
+/// An image whose read finishes after output pushed its line off the screen takes its rows
+/// and is printed over them when the chat is printed again for the rows that changed above
+/// the screen.
+#[test]
+fn the_regular_layout_prints_an_image_read_after_its_line_left_the_screen() {
+    let bytes = png(90, 45);
+    let image = source(&bytes, 'l');
+    let mut shown = Vec::new();
+    let mut app = regular(
+        |app| {
+            shown = nodes(app, read(0, &image).into());
+            shown.clone()
+        },
+        &image,
+    );
+    let mut inline = Inline::default();
+    draw_regular(&mut app, &mut inline);
+    let first = anchor(&app);
+    assert!(app.view.shown.contains(&first));
     assert_eq!(fetched(&mut app), Some(image.clone()));
-    // Output below pushed the image's first row into scrollback before the image was read.
-    app.view.shown.start = first + 1;
+    // The answer pushes the image's line into scrollback before the read finishes.
+    shown.extend(nodes(&app, vec![lines(30)]));
+    show(&mut app, shown);
+    let (plan, _, _) = draw_regular(&mut app, &mut inline);
+    assert!(matches!(plan, InlinePlan::From { .. }), "{plan:?}");
+    assert!(first < app.view.shown.start);
     app.update(Update::ImageFetched(
         image.sha256.clone(),
         Ok(Arc::new(prepare("image/png", &bytes).unwrap())),
     ));
-    let (lines, _, images) = app.inline_frame(80, 40);
-    assert_eq!(lines[first].to_string(), "[Image: [image/png] 90x45]");
-    assert!(images.iter().all(Option::is_none));
+    let (plan, lines, images) = draw_regular(&mut app, &mut inline);
+    assert_eq!(plan, InlinePlan::Full);
+    assert_eq!(images[first].as_ref().map(|image| image.fit), Some(FIT));
+    assert!(
+        lines[first..first + 15]
+            .iter()
+            .all(|line| line.width() == 0)
+    );
 }
 
 /// An image printed once is shown again lower down from the data the first holds, without
@@ -504,36 +626,41 @@ fn the_regular_layout_keeps_the_fallback_line_of_an_image_read_after_its_rows_le
 #[test]
 fn the_regular_layout_shows_a_printed_image_again_without_reading_it() {
     let bytes = png(90, 45);
-    let image = source(&bytes, 'l');
-    let mut app = chat(&[(image.clone(), SIZE)], 0);
-    app.fullscreen = false;
-    app.inline_frame(80, 60);
+    let image = source(&bytes, 'm');
+    let mut shown = Vec::new();
+    let mut app = regular(
+        |app| {
+            shown = nodes(app, read(0, &image).into());
+            shown.clone()
+        },
+        &image,
+    );
+    let mut inline = Inline::default();
+    draw_regular(&mut app, &mut inline);
     assert_eq!(fetched(&mut app), Some(image.clone()));
     app.update(Update::ImageFetched(
         image.sha256.clone(),
         Ok(Arc::new(prepare("image/png", &bytes).unwrap())),
     ));
-    let (_, _, images) = app.inline_frame(80, 60);
+    let (_, _, images) = draw_regular(&mut app, &mut inline);
     let first = images.iter().flatten().next().unwrap().clone();
     // The cache drops it, then a second read of the same image arrives.
-    app.images.cache.trim(|_| false);
-    for fill in 0..16u8 {
+    for fill in 0..17u8 {
         let key = format!("{fill:064}");
         let other = Arc::new(prepare("image/png", &png(2, 2)).unwrap());
         app.images.cache.insert(key.as_str().into(), other);
     }
     app.images.cache.trim(|_| false);
-    let mut twice = chat(&[(image.clone(), SIZE), (image.clone(), SIZE)], 0);
-    std::mem::swap(&mut app.transcript, &mut twice.transcript);
-    app.transcript
-        .set_images_prepared(vec![(image.sha256.clone(), Some(SIZE))]);
-    let (_, _, images) = app.inline_frame(80, 60);
+    assert!(!app.images.cache.contains(&image.sha256));
+    shown.extend(nodes(&app, read(1, &image).into()));
+    show(&mut app, shown);
+    let (_, _, images) = draw_regular(&mut app, &mut inline);
     assert_eq!(fetched(&mut app), None);
-    let shown: Vec<_> = images.iter().flatten().collect();
-    assert_eq!(shown.len(), 2);
-    assert_eq!(*shown[0], first);
-    assert_ne!(shown[1].id, first.id);
-    assert!(Arc::ptr_eq(&shown[1].image, &first.image));
+    let printed: Vec<_> = images.iter().flatten().collect();
+    assert_eq!(printed.len(), 2);
+    assert_eq!(*printed[0], first);
+    assert_ne!(printed[1].id, first.id);
+    assert!(Arc::ptr_eq(&printed[1].image, &first.image));
 }
 
 /// The rows an exit from fullscreen leaves in the terminal print the images the client holds,
@@ -546,7 +673,7 @@ fn the_rows_left_at_exit_print_the_images_the_client_holds() {
     app.release_images();
     assert_eq!(app.take_image_commands(), kitty::DELETE_ALL);
     let mut lines = app.exit_document(80, 40);
-    let images = app.inline_images(&mut lines, 0);
+    let images = app.inline_images(&mut lines);
     let first = anchor(&app);
     let shown = images[first].as_ref().expect("the image");
     assert_eq!(shown.fit, FIT);
@@ -678,4 +805,42 @@ fn images_read_for_the_view_are_read_once_while_it_stays() {
         );
         assert_eq!(app.images.cache.len(), kept);
     }
+}
+
+/// The rows an exit from fullscreen leaves keep an image to its fallback line when the client
+/// does not hold it, though fullscreen kept rows for it: those rows are printed once.
+#[test]
+fn the_rows_left_at_exit_keep_an_image_the_client_does_not_hold_to_its_line() {
+    let bytes = png(90, 45);
+    let (held, unread) = (source(&bytes, 'p'), source(&bytes, 'q'));
+    let mut app = chat(&[(held.clone(), SIZE), (unread.clone(), SIZE)], 0);
+    app.update(Update::ImageFetched(
+        held.sha256.clone(),
+        Ok(Arc::new(prepare("image/png", &bytes).unwrap())),
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(80, 60)).unwrap();
+    redraw(&mut app, &mut terminal);
+    assert_eq!(image_rows(&app).len(), 30);
+    app.release_images();
+    let mut lines = app.exit_document(80, 60);
+    let images = app.inline_images(&mut lines);
+    let rows = image_rows(&app);
+    assert_eq!(rows.len(), 16);
+    let last = rows.last().unwrap();
+    assert_eq!((&*last.source, last.row, last.fit), (&unread, 0, None));
+    let first = anchor(&app);
+    assert_eq!(images[first].as_ref().map(|image| image.fit), Some(FIT));
+    assert_eq!(images.iter().flatten().count(), 1);
+    let line = app
+        .view
+        .sources
+        .iter()
+        .position(|source| {
+            source
+                .image
+                .as_ref()
+                .is_some_and(|image| *image.source == unread)
+        })
+        .unwrap();
+    assert_eq!(lines[line].to_string(), "[Image: [image/png] 90x45]");
 }

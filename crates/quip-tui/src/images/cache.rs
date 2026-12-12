@@ -49,6 +49,11 @@ impl Cache {
         self.entries.iter().any(|entry| &*entry.key == key)
     }
 
+    /// The keys of the images stored.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| &*entry.key)
+    }
+
     /// Store `image` under `key` as the most recently used, with a new ID, which is returned.
     pub(crate) fn insert(&mut self, key: Arc<str>, image: Arc<Prepared>) -> u32 {
         self.entries.retain(|entry| entry.key != key);
