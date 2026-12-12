@@ -30,11 +30,11 @@
   Effort   off · low · ●high · xhigh
   Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)
 
-  Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Choose it in /settings on the Model row to
-  finish the download and switch to it, or run `quip model download qwen4-standard` in a terminal to finish the
-  download only.
+  Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Enter finishes the install through the Quip
+  service, continuing from the files already here. Then choose it in /settings on the Model row to switch every chat
+  to it.
 
- ↑↓ navigate · enter copy command · escape cancel
+ ↑↓ navigate · enter install · escape cancel
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
 0.0%/1.0M (auto)                                                                         (oMLX) qwen4-abliterated • high

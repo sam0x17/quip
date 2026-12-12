@@ -38,10 +38,10 @@ cursor hidden
 27 18..78 fg=#ff14be
 29 0..36 fg=#e7b5b2
 30 0..61 fg=#e7b5b2
-32 0..117 fg=#ff14be
-33 0..111 fg=#ff14be
-34 0..16 fg=#ff14be
-36 0..49 fg=#ff14be
+32 0..118 fg=#ff14be
+33 0..116 fg=#ff14be
+34 0..8 fg=#ff14be
+36 0..44 fg=#ff14be
 37 0..120 fg=#5e90ff
 38 0..120 fg=#7f7f7f
 39 0..120 fg=#7f7f7f

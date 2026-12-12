@@ -32,6 +32,7 @@ pub mod storage;
 #[cfg(test)]
 mod tests;
 
+pub use disk::{DownloadSpace, download_space};
 pub use records::{JOB_SCHEMA_VERSION, jobs_directory, read_jobs};
 
 use crate::{

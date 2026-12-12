@@ -1,0 +1,40 @@
+  ⣠⣤⣤⣤⣤⣄⡀
+ ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
+ ⣿⣿  ⢤⣤⣌⠻⡇   escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ ⠻⢿⣷⣶⣶⣿⣿⣷⡀    Press ctrl+o to show full startup help and loaded resources.
+   ⠉⠉⠉⠉⠉⠛⠛⠂
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Verifying model
+
+ Verifying Qwen4 35B A3B Standard (8-bit)'s files against their pinned SHA-256.
+ ████████████████████░░░░░░░░░░░░░░░░░░░░ 50%
+ 31.0 GB of 62.1 GB verified · 1.9 GB/s · ETA 16s
+
+ esc stop
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                         (oMLX) qwen4-abliterated • high

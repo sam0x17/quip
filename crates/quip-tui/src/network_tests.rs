@@ -72,6 +72,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         staged_import: None,
         gpu_wait: GpuWaitPoll::default(),
         capacity: CapacityPoll::default(),
+        model_jobs: Default::default(),
         tool_summaries: Default::default(),
         patches: Default::default(),
         agent_names: Default::default(),
@@ -6742,6 +6743,9 @@ mod patches;
 
 #[path = "network/trust_tests.rs"]
 mod project_trust;
+
+#[path = "network/models_tests.rs"]
+mod model_jobs;
 
 /// The chats a fake daemon serves while a missing directory is answered,
 /// and the refusals it gives the next commands, in order.

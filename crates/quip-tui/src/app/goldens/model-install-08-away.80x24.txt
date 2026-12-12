@@ -1,0 +1,24 @@
+
+ ▟▀▀▙  v<version>
+ ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash
+ Press ctrl+o to show full startup help and loaded resources.
+
+ Quip can explain its own features and look up its docs. Ask it how to use or
+ extend Quip.
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+
+ Downloading model
+
+ Asking the Quip service to install Qwen4 35B A3B Standard (8-bit).
+ The Quip service is restarting; the install starts when it is back.
+
+ esc stop
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                 (oMLX) qwen4-abliterated • high

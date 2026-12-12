@@ -21,7 +21,7 @@ const PROJECT: &str = "/work/fixture/project";
 
 /// A fullscreen app attached to an empty chat on the managed model, or with
 /// `external` on an inference server's, with the host's catalog `catalog`.
-fn attached(catalog: ModelCatalog, external: bool) -> App {
+pub(super) fn attached(catalog: ModelCatalog, external: bool) -> App {
     let session_id = SessionId::new();
     let branch_id = BranchId::new();
     let mut app = App {

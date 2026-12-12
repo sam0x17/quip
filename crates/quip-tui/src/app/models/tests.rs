@@ -2,7 +2,10 @@ use super::super::tests::{
     attached, chat_model_update, claude_state, key, model_state, on_claude, panel_text, sent_change,
 };
 use super::*;
-use crate::settings::{CatalogModel, CatalogModelState, CuratedModels, ModelCatalog, ModelSwitch};
+use crate::network::{ModelJobsUpdate, Update};
+use crate::settings::{
+    CatalogModel, CatalogModelState, CuratedModels, InstallFacts, ModelCatalog, ModelSwitch,
+};
 use std::collections::BTreeMap;
 
 /// Each palette role as a color of its own, which the model controls draw
@@ -307,7 +310,20 @@ pub(in crate::app) fn managed_state(app: &App) -> ChatModelState {
     state
 }
 
-fn catalog_model(id: &str, name: &str, state: CatalogModelState) -> CatalogModel {
+/// The size of each fixture model's download, `62.1 GB`.
+pub(in crate::app) const FIXTURE_BYTES: u64 = 62_060_000_000;
+
+pub(in crate::app) fn catalog_model(
+    id: &str,
+    name: &str,
+    state: CatalogModelState,
+) -> CatalogModel {
+    let present_bytes = match &state {
+        CatalogModelState::Installed | CatalogModelState::Unverified => Some(FIXTURE_BYTES),
+        CatalogModelState::NotDownloaded | CatalogModelState::EarlierInstall => Some(0),
+        CatalogModelState::Partial(_) => Some(12_300_000_000),
+        CatalogModelState::Unknown(_) => None,
+    };
     CatalogModel {
         id: id.into(),
         name: name.into(),
@@ -315,6 +331,18 @@ fn catalog_model(id: &str, name: &str, state: CatalogModelState) -> CatalogModel
         state,
         download: format!("quip model download {id}"),
         setup: format!("quip setup --model {id}"),
+        install: InstallFacts {
+            repository: format!("fixture-models/{id}-8bit"),
+            revision: "0123456789abcdef0123456789abcdef01234567".into(),
+            total_bytes: FIXTURE_BYTES,
+            present_bytes,
+            destination: Some(format!("/Users/fixture/.quip/models/{id}").into()),
+            free_bytes: Some(812_400_000_000),
+            margin_bytes: 2 << 30,
+            license: None,
+            quantization: None,
+            configured: id == "qwen4-abliterated",
+        },
     }
 }
 
@@ -342,12 +370,20 @@ pub(in crate::app) fn curated(standard: CatalogModelState) -> ModelCatalog {
     curated_with(standard, ModelSwitch::SettingsDownloads)
 }
 
-fn managed_panel(standard: CatalogModelState) -> App {
+pub(in crate::app) fn managed_panel(standard: CatalogModelState) -> App {
     let mut app = attached();
     let state = managed_state(&app);
     chat_model_update(&mut app, &state, None);
     app.set_model_catalog(Some(curated(standard)));
     app
+}
+
+/// The service answered that it is older than model installs.
+pub(in crate::app) fn older_service(app: &mut App) {
+    app.update(Update::ModelJobs(ModelJobsUpdate::Older {
+        state: quip_types::models::older_service_state(None),
+        requested: false,
+    }));
 }
 
 /// The rows of `text` that start with each of `expected`, in that order.
@@ -363,11 +399,11 @@ fn assert_in_order(text: &str, expected: &[&str]) {
 }
 
 /// `text` on one line with single spaces, so a wrapped sentence reads whole.
-fn flat(text: &str) -> String {
+pub(in crate::app) fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn notices(app: &mut App) -> Vec<String> {
+pub(in crate::app) fn notices(app: &mut App) -> Vec<String> {
     app.transcript
         .rows(2_000)
         .iter()
@@ -433,9 +469,10 @@ fn the_panel_lists_installed_provider_and_available_sections() {
     assert!(!text.contains("qwen4-standard"), "{text}");
 }
 
-/// Highlighting an Available row names what downloads it and how to
-/// switch to it, and the effort and context rows, which do not apply to
-/// it, dim and cannot take focus. On a Mac `/settings` downloads it too.
+/// Highlighting an Available row says Enter installs it through the
+/// service and how to switch to it, and the effort and context rows, which
+/// do not apply to it, dim and cannot take focus. An older service keeps
+/// the command that downloads it in a terminal.
 #[test]
 fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
     let mut app = managed_panel(CatalogModelState::Partial("12.3 GB".into()));
@@ -452,13 +489,33 @@ fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
     assert!(text.contains("→   qwen4-standard"), "{text}");
     assert!(
         flat(&text).contains(
-            "Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Choose it \
-             in /settings on the Model row to finish the download and switch to it, or run `quip \
-             model download qwen4-standard` in a terminal to finish the download only."
+            "Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Enter \
+             finishes the install through the Quip service, continuing from the files already \
+             here. Then choose it in /settings on the Model row to switch every chat to it."
         ),
         "{text}"
     );
     assert!(!text.contains("Effective ceiling"), "{text}");
+    assert_eq!(
+        rows.last().unwrap().to_string(),
+        " ↑↓ navigate · enter install · escape cancel"
+    );
+    // A service from before model installs keeps the earlier line and hint.
+    older_service(&mut app);
+    let (rows, _) = app.model_rows(110, 40).unwrap();
+    let older = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        flat(&older).contains(
+            "Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Choose it \
+             in /settings on the Model row to finish the download and switch to it, or run `quip \
+             model download qwen4-standard` in a terminal to finish the download only."
+        ),
+        "{older}"
+    );
     assert_eq!(
         rows.last().unwrap().to_string(),
         " ↑↓ navigate · enter copy command · escape cancel"
@@ -503,6 +560,9 @@ fn each_engine_names_its_own_way_to_a_model() {
         download: "quip model download qwen4-standard".into(),
         setup: "quip setup --linux-candidate --model qwen4-standard".into(),
         switch,
+        install: InstallFacts::default(),
+        installs: false,
+        job: None,
     };
     let download = Some("quip model download qwen4-standard");
     let setup = Some("quip setup --linux-candidate --model qwen4-standard");
@@ -616,12 +676,14 @@ fn each_engine_names_its_own_way_to_a_model() {
     }
 }
 
-/// Enter on an Available row installs nothing and changes nothing: it
-/// closes the panel, copies the command and leaves what the row said as a
-/// notice.
+/// With a service from before model installs, Enter on an Available row
+/// installs nothing and changes nothing: it closes the panel, copies the
+/// command and leaves what the row said as a notice, with the service's
+/// state.
 #[test]
 fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    older_service(&mut app);
     let (actions, mut messages) = mpsc::channel(4);
     app.command("/model", &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
@@ -639,7 +701,9 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
         shown.contains(
             "Choose Qwen4 35B A3B Standard (8-bit) in /settings on the Model row to download it, \
              62.1 GB, and switch to it, or run `quip model download qwen4-standard` in a terminal \
-             to download it only."
+             to download it only. This Quip service is older than model installs; it updates at \
+             its next restart. Run quip restart, or quip model download qwen4-standard to \
+             download in this terminal."
         ),
         "{shown}"
     );
@@ -647,6 +711,7 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
 
     // A copy the worker cannot take flashes, as a selection's copy does.
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    older_service(&mut app);
     let (actions, _messages) = mpsc::channel(1);
     app.command("/model qwen4-standard", &actions);
     actions.try_send(Action::CopyText("full".into())).unwrap();
@@ -662,7 +727,7 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
 }
 
 /// The search filters every section and keeps their order, so a query can
-/// leave only an Available row, which Enter then explains.
+/// leave only an Available row, which Enter then offers to install.
 #[test]
 fn the_search_filters_every_section() {
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
@@ -703,8 +768,18 @@ fn the_search_filters_every_section() {
     assert_in_order(&text, &["  Available", "→   qwen4-standard"]);
     assert!(!text.contains("Installed"), "{text}");
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-    assert!(matches!(messages.try_recv().unwrap(), Action::CopyText(_)));
-    assert!(messages.try_recv().is_err());
+    let screen = app.install_rows(110, 40).expect("the install confirmation");
+    assert!(
+        screen
+            .iter()
+            .any(|row| row.to_string().trim() == "Install model")
+    );
+    while let Ok(action) = messages.try_recv() {
+        assert!(
+            !matches!(action, Action::CopyText(_) | Action::SetChatModels(_)),
+            "Enter copied or changed something"
+        );
+    }
 }
 
 /// Sections keep their order in a search, but the selection starts on the
@@ -763,7 +838,10 @@ fn a_refresh_keeps_the_highlighted_curated_row() {
     chat_model_update(&mut app, &state, None);
     let text = panel_text(&app, 110);
     assert!(text.contains("→   qwen4-standard"), "{text}");
-    assert!(flat(&text).contains("Choose Qwen4 35B A3B Standard (8-bit) in /settings"));
+    assert!(
+        flat(&text).contains("Enter installs Qwen4 35B A3B Standard (8-bit) through the Quip"),
+        "{text}"
+    );
 }
 
 /// An inference server Quip does not manage serves its own models, so the

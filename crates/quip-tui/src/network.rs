@@ -9,6 +9,7 @@ mod extensions;
 mod goals;
 mod images;
 mod mcp;
+mod models;
 mod names;
 mod outage;
 mod patches;
@@ -25,6 +26,7 @@ pub(crate) use environment::{EnvironmentReport, SnapshotState};
 #[cfg(test)]
 pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
+pub(crate) use models::{ModelJobs, ModelJobsUpdate};
 pub(crate) use outage::ConnectionView;
 use outage::{away_from, away_from_tui};
 pub(crate) use picker::PickerRow;
@@ -105,6 +107,10 @@ pub(crate) enum Action {
     /// A capacity status read in the background: for the banner, after a
     /// settings save and when `/model` opens. Its refusal is not a notice.
     CapacityCheck,
+    /// The Quip service's model install jobs: read, followed, started and
+    /// stopped for `/model`'s install screens and the footer. Answers
+    /// arrive as [`Update::ModelJobs`].
+    ModelJobs(ModelJobs),
     /// `/login`'s Recheck. Runs on a separate connection; the report
     /// arrives as an update.
     CheckProvider {
@@ -422,6 +428,9 @@ pub(crate) enum Update {
         generation: Option<String>,
         requested: bool,
     },
+    /// The service's model install jobs, or what became of a request about
+    /// them.
+    ModelJobs(ModelJobsUpdate),
     SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,
@@ -678,6 +687,7 @@ pub(crate) async fn work(
         staged_import: None,
         gpu_wait: GpuWaitPoll::default(),
         capacity: CapacityPoll::default(),
+        model_jobs: Default::default(),
         tool_summaries: Default::default(),
         patches: Default::default(),
         agent_names: Default::default(),
@@ -721,7 +731,7 @@ pub(crate) async fn work(
                 } else {
                     worker.refresh().await
                 };
-                let result = if result.is_ok() { worker.poll_capacity().await; worker.poll_shell().await } else { result };
+                let result = if result.is_ok() { worker.poll_capacity().await; worker.poll_model_jobs().await; worker.poll_shell().await } else { result };
                 if result.is_ok() {
                     worker.retry_image_dimensions().await;
                 }
@@ -777,6 +787,8 @@ struct Worker {
     staged_import: Option<StagedImport>,
     gpu_wait: GpuWaitPoll,
     capacity: CapacityPoll,
+    /// The model install jobs this terminal reads and follows.
+    model_jobs: models::Poll,
     tool_summaries: summaries::Summaries,
     patches: patches::Patches,
     agent_names: names::Names,
@@ -914,6 +926,7 @@ impl Worker {
             self.gpu_wait.backend = None;
             self.capacity.generation = None;
             self.capacity.reconnected = self.capacity.asked;
+            self.model_jobs.reconnected();
             let mut client = connect(&self.paths).await?;
             if let Some(session_id) = self.private_scope
                 && !scope_change
@@ -1256,6 +1269,10 @@ impl Worker {
             self.capacity(CapacityCommand::Status, false).await;
             return Ok(());
         }
+        if let Action::ModelJobs(request) = action {
+            self.model_jobs(request).await;
+            return Ok(());
+        }
         if let Action::ToolPatches {
             session_id,
             tool_ids,
@@ -1524,6 +1541,7 @@ impl Worker {
             | Action::SetChatModels(_)
             | Action::Capacity(_)
             | Action::CapacityCheck
+            | Action::ModelJobs(_)
             | Action::CheckProvider { .. }
             | Action::RunExtensionCommand(_)
             | Action::CancelExtensionCommand(_)

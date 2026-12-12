@@ -124,6 +124,19 @@ struct Outage {
 }
 
 impl Link {
+    /// Whether the service the worker waits for is expected back: it
+    /// drains to stop, or its manager is starting, restarting or updating
+    /// it. Without an outage, as after one dropped connection, it is.
+    pub(super) fn coming_back(&self) -> bool {
+        self.outage.as_ref().is_none_or(|outage| {
+            outage.view.draining
+                || !matches!(
+                    outage.view.transition,
+                    DaemonTransition::Stopped | DaemonTransition::NoService
+                )
+        })
+    }
+
     /// Whether the worker should wait before it connects again. The error
     /// returned stands for the last failed attempt.
     pub(super) fn hold(&self) -> Option<TuiError> {

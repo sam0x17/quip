@@ -5,19 +5,20 @@
 //! chat's context ceiling. `/effort` opens the same panel on the effort row.
 //! `/thinking` opens the thinking selector, where Ctrl+S sets the chat's
 //! level, as Enter does, and opens the default thinking level for new chats
-//! in `/settings` on that level.
+//! in `/settings` on that level. Enter on a curated model that is not
+//! installed opens the install screens of [`install`].
 
 use super::{App, completion::match_score, input::dialog_key, keys, render::format_tokens};
 use crate::{
     editor::Editor,
     network::Action,
-    settings::{CatalogModelState, ModelCatalog, ModelSwitch},
+    settings::{CatalogModel, CatalogModelState, InstallFacts, ModelCatalog, ModelSwitch},
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile,
-    ExternalProviderId, ProviderState, ReasoningLevel, SessionId, ThinkingLevel,
+    ExternalProviderId, ModelJob, ProviderState, ReasoningLevel, SessionId, ThinkingLevel,
 };
 use ratatui::{
     style::Modifier,
@@ -34,6 +35,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::palette::role;
 #[cfg(test)]
 use tests::role;
+
+pub(super) mod install;
 
 const VISIBLE_ITEMS: usize = 10;
 /// Rows the panel draws besides its model list, plus the surrounding dock.
@@ -59,6 +62,8 @@ pub(super) struct Controls {
     default_refused: Option<String>,
     /// The curated models the panel lists beside the daemon's.
     catalog: CatalogRead,
+    /// The service's model install jobs and the screen that shows one.
+    pub(super) installs: install::Installs,
 }
 
 /// `/model`'s curated models, which the host reads again off the UI thread
@@ -112,6 +117,8 @@ pub(super) struct Modal {
     catalog: Option<ModelCatalog>,
     /// The host's first read of the catalog.
     checking: Checking,
+    /// The service's install jobs, for the curated rows.
+    installs: install::PanelView,
 }
 
 enum Mode {
@@ -156,7 +163,7 @@ enum Effect {
     OpenDefault(ChatModelChange),
     /// Enter on a curated model the daemon does not serve: say how to get
     /// it, since the panel cannot install or switch to it.
-    Catalog(CatalogRow),
+    Catalog(Box<CatalogRow>),
 }
 
 struct Item {
@@ -172,11 +179,11 @@ struct Item {
 
 enum Value {
     Change(ChatModelChange),
-    Catalog(CatalogRow),
+    Catalog(Box<CatalogRow>),
 }
 
 /// A curated model the daemon does not serve.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct CatalogRow {
     id: String,
     name: String,
@@ -185,6 +192,12 @@ pub(super) struct CatalogRow {
     download: String,
     setup: String,
     switch: ModelSwitch,
+    /// What the install confirmation shows.
+    install: InstallFacts,
+    /// The service may take installs: it has not said it cannot.
+    installs: bool,
+    /// The job that installs it, while one runs.
+    job: Option<ModelJob>,
 }
 
 /// Where the panel sends a user to switch every chat's model.
@@ -327,6 +340,11 @@ impl Item {
 }
 
 impl Controls {
+    /// Whether `/model`'s panel or an install screen shows.
+    pub(super) fn shown(&self) -> bool {
+        self.modal.is_some() || self.installs.screen.is_some()
+    }
+
     pub(super) fn profile(&self) -> Option<&DisplayProfile> {
         Some(&self.state.as_ref()?.display)
     }
@@ -547,6 +565,10 @@ impl App {
             modal.select_current(state);
             modal.choose_highlighted(state);
         }
+        // The rows show the service's install jobs as they are now.
+        if self.models.modal.is_some() {
+            self.check_model_jobs();
+        }
     }
 
     /// Ask the host for the curated models on a thread of its own, unless a
@@ -589,7 +611,8 @@ impl App {
     /// answer until it opens again, so a read a stalled volume never
     /// finishes does not keep the loop awake.
     pub(super) fn model_catalog_reading(&self) -> bool {
-        self.models.catalog.reading.is_some() && self.models.modal.is_some()
+        self.models.catalog.reading.is_some()
+            && (self.models.modal.is_some() || self.models.installs.pending_open.is_some())
     }
 
     /// Show the curated models the host read, in the panel when it is
@@ -608,6 +631,19 @@ impl App {
                     .catalog
                     .started
                     .is_some_and(|started| started.elapsed() >= SLOW_CATALOG);
+                // `/model install ID` uses the previous answer rather than
+                // wait for a read that a stalled volume may never finish.
+                if slow && self.models.installs.pending_open.is_some() {
+                    if self.models.catalog.latest.is_some() {
+                        self.open_pending_install();
+                    } else {
+                        self.models.installs.pending_open = None;
+                        self.status = "Could not check downloaded models yet; try /model install \
+                                       ID again."
+                            .into();
+                    }
+                    return true;
+                }
                 return match &mut self.models.modal {
                     Some(modal) if slow && modal.checking == Checking::Running => {
                         modal.checking = Checking::Slow;
@@ -630,23 +666,29 @@ impl App {
         {
             modal.set_catalog(state, latest);
         }
+        // `/model install ID` waited for this read.
+        self.open_pending_install();
         true
     }
 
-    /// Enter on a curated model the panel cannot apply: what installs it or
-    /// switches to it, with the command copied when there is one.
-    fn catalog_notice(&mut self, actions: &mpsc::Sender<Action>, row: CatalogRow) {
+    /// Enter on a curated model the panel cannot apply or install: what
+    /// installs it or switches to it, with the command copied when there is
+    /// one, and `state`, such as an older service's, after it. The copy goes
+    /// to the worker with the next requests, and a flash reports how it went.
+    fn catalog_notice(&mut self, row: CatalogRow, state: Option<String>) {
         self.models.modal = None;
         self.status.clear();
-        // The worker copies, and a flash reports how that went.
-        if let Some(command) = row.command()
-            && actions
-                .try_send(Action::CopyText(command.to_owned()))
-                .is_err()
-        {
-            self.screen_flash("Copy failed", super::selection::ERROR_FLASH_DURATION);
+        if let Some(command) = row.command() {
+            self.models
+                .installs
+                .queue(Action::CopyText(command.to_owned()));
         }
-        self.notice(safe_text(&row.detail()));
+        let mut notice = row.detail();
+        if let Some(state) = state {
+            notice.push(' ');
+            notice.push_str(&state);
+        }
+        self.notice(safe_text(&notice));
     }
 
     fn open_model_modal(&mut self, mode: Mode, query: &str) {
@@ -669,6 +711,7 @@ impl App {
             selected: 0,
             catalog: None,
             checking: Checking::Done,
+            installs: self.models.installs.panel_view(),
         };
         let _ = modal.search.set_text(query);
         modal.select_current(state);
@@ -919,7 +962,7 @@ impl App {
                 }
             }
             Effect::OpenDefault(change) => self.set_default_thinking(actions, change),
-            Effect::Catalog(row) => self.catalog_notice(actions, row),
+            Effect::Catalog(row) => self.catalog_enter(actions, *row),
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
                 // The panel labels thinking as effort.
@@ -1412,7 +1455,7 @@ impl Modal {
     fn items(&self, state: &ChatModelState) -> Vec<Item> {
         let mut items: Vec<_> = match &self.mode {
             Mode::Panel(panel) => match self.catalog.as_ref().filter(|_| !panel.scoped) {
-                Some(catalog) => sectioned_items(state, catalog),
+                Some(catalog) => sectioned_items(state, catalog, &self.installs),
                 None => model_pool(state, panel.scoped)
                     .into_iter()
                     .map(|model| model_item(model, model.id == state.display.model, Section::Plain))
@@ -1673,7 +1716,7 @@ impl Modal {
             }
             KeyCode::Home | KeyCode::End if panel.focus == Focus::Effort => {}
             KeyCode::Enter if catalog.is_some() => {
-                return catalog.map_or(Effect::Stay, Effect::Catalog);
+                return catalog.map_or(Effect::Stay, |row| Effect::Catalog(Box::new(row)));
             }
             KeyCode::Enter => {
                 // A probe sets the local ceiling, so a local ceiling chosen
@@ -1749,6 +1792,12 @@ impl Modal {
                 .to_owned(),
                 Line::styled(
                     match panel.focus {
+                        Focus::List if catalog.as_ref().is_some_and(|row| row.job.is_some()) => {
+                            " ↑↓ navigate · enter show progress · escape cancel"
+                        }
+                        Focus::List if catalog.as_ref().is_some_and(CatalogRow::installable) => {
+                            " ↑↓ navigate · enter install · escape cancel"
+                        }
                         Focus::List
                             if catalog.as_ref().is_some_and(|row| row.command().is_none()) =>
                         {
@@ -1984,7 +2033,13 @@ impl Modal {
         }
         rows.push(Line::raw(""));
         let detail = match panel.focus {
-            Focus::List if catalog.is_some() => catalog.as_ref().map(CatalogRow::detail),
+            Focus::List if catalog.is_some() => catalog.as_ref().map(|row| {
+                if row.job.is_some() || row.installable() {
+                    row.install_detail()
+                } else {
+                    row.detail()
+                }
+            }),
             Focus::List => model.map(|model| {
                 // Through the Codex pipe or the Claude-session transport the
                 // login is the CLI's own: say whose, and the plan usage it
@@ -2494,7 +2549,11 @@ fn external_endpoint(state: &ChatModelState, catalog: &ModelCatalog) -> bool {
 /// inference server's models under its own header; each external
 /// provider's models under the provider's name; then, for a managed engine,
 /// the curated models not installed under Available.
-fn sectioned_items(state: &ChatModelState, catalog: &ModelCatalog) -> Vec<Item> {
+fn sectioned_items(
+    state: &ChatModelState,
+    catalog: &ModelCatalog,
+    installs: &install::PanelView,
+) -> Vec<Item> {
     let mut installed = Vec::new();
     let mut providers: Vec<String> = Vec::new();
     let mut external = Vec::new();
@@ -2530,15 +2589,7 @@ fn sectioned_items(state: &ChatModelState, catalog: &ModelCatalog) -> Vec<Item> 
                 .any(|model| model.external.is_none() && model.id == id)
         };
         for model in curated.models.iter().filter(|model| !served(&model.id)) {
-            let row = CatalogRow {
-                id: model.id.clone(),
-                name: model.name.clone(),
-                size: model.size.clone(),
-                state: model.state.clone(),
-                download: model.download.clone(),
-                setup: model.setup.clone(),
-                switch: curated.switch.clone(),
-            };
+            let row = catalog_row(model, &curated.switch, installs);
             if row.state == CatalogModelState::Installed {
                 installed.push(catalog_item(row, Section::Installed));
             } else {
@@ -2587,10 +2638,36 @@ fn best_match(items: &[Item], query: &str) -> usize {
     }
 }
 
+/// The row of a curated model, switched to as `switch` says, with the job
+/// that installs it while one runs.
+fn catalog_row(
+    model: &CatalogModel,
+    switch: &ModelSwitch,
+    installs: &install::PanelView,
+) -> CatalogRow {
+    CatalogRow {
+        id: model.id.clone(),
+        name: model.name.clone(),
+        size: model.size.clone(),
+        state: model.state.clone(),
+        download: model.download.clone(),
+        setup: model.setup.clone(),
+        switch: switch.clone(),
+        install: model.install.clone(),
+        installs: installs.installs,
+        job: installs.job(&model.id).cloned(),
+    }
+}
+
 fn catalog_item(row: CatalogRow, section: Section) -> Item {
     // Short enough for an 80-column row: the highlighted row's detail line
     // says the rest.
     let state = match &row.state {
+        _ if row.job.is_some() => row
+            .job
+            .as_ref()
+            .map(CatalogRow::job_state)
+            .unwrap_or_default(),
         CatalogModelState::Installed => "downloaded".to_owned(),
         CatalogModelState::NotDownloaded => "not installed".to_owned(),
         CatalogModelState::Partial(present) => format!("partial {present}"),
@@ -2606,7 +2683,7 @@ fn catalog_item(row: CatalogRow, section: Section) -> Item {
         marked: false,
         section,
         score: 0,
-        value: Value::Catalog(row),
+        value: Value::Catalog(Box::new(row)),
     }
 }
 

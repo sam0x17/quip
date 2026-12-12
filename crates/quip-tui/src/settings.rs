@@ -190,6 +190,40 @@ pub struct CatalogModel {
     /// The command that sets up the managed engine with it, such as
     /// `quip setup --model qwen4-standard`.
     pub setup: String,
+    /// What `/model`'s install confirmation shows of it.
+    pub install: InstallFacts,
+}
+
+/// What `/model`'s install confirmation shows of a curated model, read with
+/// its state from the catalog, the settings and the file system.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstallFacts {
+    /// The Hugging Face repository its files come from.
+    pub repository: String,
+    /// The pinned commit of that repository.
+    pub revision: String,
+    /// Every file of the platform's download.
+    pub total_bytes: u64,
+    /// The bytes already at the destination, which an install keeps:
+    /// verified files and partial ones. `None` when they could not be
+    /// counted.
+    pub present_bytes: Option<u64>,
+    /// Where the files go: the model's saved location. `None` when the
+    /// settings that say so cannot be read.
+    pub destination: Option<PathBuf>,
+    /// The bytes free on the file system that holds the destination, or
+    /// its nearest existing parent. `None` when they could not be read.
+    pub free_bytes: Option<u64>,
+    /// The bytes the Quip service keeps free there beyond what a download
+    /// writes.
+    pub margin_bytes: u64,
+    /// The model's license, when the catalog names one.
+    pub license: Option<String>,
+    /// The quantization the platform downloads, where it offers only one,
+    /// as Linux offers `Q3_K_M`.
+    pub quantization: Option<String>,
+    /// The saved settings run this model, so it is every chat's default.
+    pub configured: bool,
 }
 
 /// Where a curated model's files stand, as `quip model download` and the

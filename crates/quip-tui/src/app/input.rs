@@ -126,6 +126,11 @@ impl App {
             }
             return false;
         }
+        // An install screen draws over `/model` and takes its keys.
+        if self.models.installs.screen.is_some() && !picker {
+            self.install_key(key, actions);
+            return false;
+        }
         if self.models.modal.is_some() && !picker {
             self.model_key(key, actions);
             return false;

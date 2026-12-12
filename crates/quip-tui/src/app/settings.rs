@@ -502,6 +502,21 @@ impl Modal {
         }
     }
 
+    /// Opens the Model row's list on `model`, for Use for all agents after
+    /// `/model` installed it. Enter there chooses it for the draft, and the
+    /// save switches every agent to it, restarting the service. Without a
+    /// list, as without a managed engine, the main page shows the row.
+    pub(super) fn open_model(&mut self, model: &str) {
+        self.selected = self.main_index(MainRow::Model);
+        if self.draft.managed_omlx.is_none() || self.model_choice_count() == 0 {
+            return;
+        }
+        self.show(Mode::Model);
+        if let Some(index) = self.models.iter().position(|entry| entry.id == model) {
+            self.selected = index;
+        }
+    }
+
     /// Keeps the draft's copies of the settings that save at once equal to
     /// what the panel shows, in the saved draft too, so they never count
     /// as unsaved changes: the host saves the draft without them.
@@ -2350,6 +2365,20 @@ impl super::App {
         true
     }
 
+    /// Use for all agents after `/model` installed `model`: opens
+    /// `/settings` on the Model row with it selected, whose save switches
+    /// every agent to it and restarts the service, and says whether it
+    /// opened. When it did not, the status says why.
+    pub(super) fn open_settings_model(&mut self, model: &str) -> bool {
+        self.open_settings();
+        let Some(modal) = &mut self.settings else {
+            return false;
+        };
+        self.models.modal = None;
+        modal.open_model(model);
+        true
+    }
+
     /// Ctrl+S on a Claude or Codex model's effort in `/thinking`: opens
     /// `/settings` on that model's own page of the thinking level per
     /// model with `effort` selected, since `[thinking].default` does not
@@ -2411,6 +2440,12 @@ pub(super) fn probe_row_modal() -> Modal {
 #[cfg(test)]
 pub(super) fn test_source() -> Arc<dyn Source> {
     Arc::new(tests::fixture(false).0)
+}
+
+/// A managed oMLX host's settings as a source, for other tests of the app.
+#[cfg(test)]
+pub(super) fn managed_source() -> Arc<dyn Source> {
+    Arc::new(tests::memory_modal(&[2], &[2]).0)
 }
 
 #[cfg(test)]

@@ -1,0 +1,24 @@
+
+────────────────────────────────────────────────────────────────────────────────
+
+ Install model
+
+ Qwen4 35B A3B Standard (Q3_K_M)
+ ID            qwen4-standard
+ Repository    fixture-models/qwen4-standard-8bit
+ Commit        0123456789abcdef0123456789abcdef01234567
+ Download      62.1 GB
+ Free disk     needs 33.2 GB more free in
+               /home/fixture/.local/share/quip/models/qwen4-standard, with the
+               2.1 GB the Quip service keeps free
+ Quantization  Q3_K_M, the one Quip offers on this platform
+
+ ▸ Install
+
+   Back
+
+ ↑↓ navigate  enter select  esc close
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                 (oMLX) qwen4-abliterated • high

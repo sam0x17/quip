@@ -21,6 +21,7 @@ impl App {
         self.apply_requested_chat_model(actions);
         self.trust_after_update(actions);
         self.send_probe_requests(actions);
+        self.send_install_requests(actions);
         self.send_mcp_reconnects(actions);
         self.apply_login(actions);
         self.poll_prefetch();
@@ -43,6 +44,8 @@ impl App {
         dirty |= self.poll_settings(actions);
         frames.receive(Cause::Settings, dirty);
         dirty |= self.poll_model_catalog();
+        // `/model install ID` may have opened a screen on the catalog read.
+        self.send_install_requests(actions);
         // A reload finishes when the daemon's and the background read's
         // halves have both arrived.
         frames.receive(Cause::Update, dirty);

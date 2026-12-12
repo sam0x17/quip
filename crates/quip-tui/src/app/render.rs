@@ -355,6 +355,24 @@ impl App {
                 cursor: None,
             };
         }
+        // An install screen draws over `/model`, which shows again when it
+        // closes.
+        if let Some(body) = self.install_rows(width, height.saturating_sub(5)) {
+            let border = role("border");
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(
+                body.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.push(rule(width, border));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some((rows, cursor)) = self.login_rows(width) {
             let mut dock = vec![Line::raw("")];
             dock.extend(
@@ -521,7 +539,8 @@ impl App {
             view.cursor.0.saturating_add(columns.padding),
             view.cursor.1.saturating_add(editor_row),
         ));
-        dock.extend(self.footer(width));
+        // No dock modal is open, so the footer shows a running model job.
+        dock.extend(self.footer_with_jobs(width, true));
         Surface {
             document,
             prompts,
@@ -685,7 +704,7 @@ impl App {
         self.screen == Screen::Chat
             && self.preferences.quiet_startup != quip_types::QuietStartup::On
             && self.settings.is_none()
-            && self.models.modal.is_none()
+            && !self.models.shown()
             && self.probe.modal.is_none()
             && self.permissions.selector.is_none()
             && self.tree.is_none()
@@ -800,7 +819,15 @@ impl App {
         lines
     }
 
+    /// The footer under a dock modal, which leaves out the running model
+    /// job's segment: the modal is what the user looks at.
     fn footer(&self, width: u16) -> [Line<'static>; 2] {
+        self.footer_with_jobs(width, false)
+    }
+
+    /// The footer, with `jobs` the `models` segment of a running model
+    /// install job on the path line.
+    fn footer_with_jobs(&self, width: u16, jobs: bool) -> [Line<'static>; 2] {
         let width = usize::from(width);
         let mut cwd = self.session.as_ref().map_or_else(
             || short_path(&self.launch_cwd.to_string_lossy()),
@@ -827,6 +854,9 @@ impl App {
         }
         if let Some(probe) = self.probe.footer() {
             cwd.push_str(&format!(" • {probe}"));
+        }
+        if jobs && let Some(models) = self.model_jobs_footer() {
+            cwd.push_str(&format!(" • {models}"));
         }
         if let Some(notice) = &self.service_notice {
             cwd.push_str(&format!(" • {notice}"));

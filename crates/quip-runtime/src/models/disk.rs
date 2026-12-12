@@ -43,6 +43,37 @@ impl DiskSpace for SystemDisk {
     }
 }
 
+/// The free space where a model's files go, as a client shows it before it
+/// asks the service to install the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadSpace {
+    /// Bytes this user may still write there.
+    pub free_bytes: u64,
+    /// Bytes a job keeps free beyond what it writes there.
+    pub margin_bytes: u64,
+}
+
+/// [`DownloadSpace`] for `directory`, read from the file system that holds
+/// it, or its nearest existing parent when it does not exist yet, as before
+/// a first install.
+pub fn download_space(directory: &Path) -> io::Result<DownloadSpace> {
+    let mut path = directory;
+    loop {
+        match SystemDisk.space(path) {
+            Ok(space) => {
+                return Ok(DownloadSpace {
+                    free_bytes: space.free,
+                    margin_bytes: space.margin(),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                path = path.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// What a download still needs beyond the free space, the margin included,
 /// or `None` when it fits. A download with nothing left to write fits.
 pub(crate) fn shortfall(needed: u64, space: Space) -> Option<Shortfall> {
@@ -82,5 +113,18 @@ mod tests {
             })
         );
         assert!(SystemDisk.space(Path::new("/")).unwrap().total > 0);
+    }
+
+    /// A directory that does not exist yet reads its nearest existing
+    /// parent's file system, with the same margin a job keeps.
+    #[test]
+    fn a_missing_directory_reads_its_nearest_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("not yet").join("qwen4-standard");
+        let space = download_space(&missing).unwrap();
+        let parent = SystemDisk.space(root.path()).unwrap();
+        assert_eq!(space.margin_bytes, parent.margin());
+        assert!(space.free_bytes > 0);
+        assert!(space.margin_bytes >= MIN_MARGIN_BYTES);
     }
 }
