@@ -69,6 +69,10 @@ pub(super) struct Trust {
     /// kept apart from `due`, since only this read also reads the chat's
     /// inventory and extension commands again.
     fallback_due: Option<SessionId>,
+    /// The chat and the ids of the resources its view started when
+    /// `/settings` last saved a new fallback, until that save's read
+    /// arrives, which warns when any of them stopped.
+    started: Option<(SessionId, Vec<String>)>,
     /// The chat shown after the last update, and whether its run was
     /// active then.
     seen: Option<(SessionId, bool)>,
@@ -572,7 +576,8 @@ impl App {
     /// The chat's trust as read now. After it is shown, a warning line says
     /// why its folder's valid resources do not start. After a run ended, a
     /// line says when resources changed during it, once for each set of
-    /// resources.
+    /// resources. After a new fallback was saved, the line follows when
+    /// resources that had started stop, as an attach shows it.
     fn trust_view(&mut self, view: ProjectTrustView, read: Read) {
         if self
             .session
@@ -586,6 +591,19 @@ impl App {
             Read::Attached => warning(&view),
             Read::RunEnded if self.trust.warned.as_ref() != Some(&digest) => {
                 warning(&view).filter(|line| *line == CHANGED)
+            }
+            Read::Fallback => {
+                let started = self
+                    .trust
+                    .started
+                    .take_if(|(session_id, _)| *session_id == view.session_id)
+                    .map(|(_, started)| started)
+                    .unwrap_or_default();
+                let stopped = view
+                    .resources
+                    .iter()
+                    .any(|resource| pending(resource) && started.contains(&resource.id));
+                warning(&view).filter(|_| stopped)
             }
             Read::RunEnded | Read::Reloaded | Read::Saved => None,
         };
@@ -618,6 +636,7 @@ impl App {
             (_, now) => {
                 self.trust.view = None;
                 self.trust.warned = None;
+                self.trust.started = None;
                 let shown = now.map(|(id, _)| id);
                 if matches!(&self.trust.dialog, Some(Dialog::Manage(manage))
                     if Some(manage.view.session_id) != shown)
@@ -639,12 +658,25 @@ impl App {
     /// fallback, which the daemon reads at its next trust check: the
     /// attached chat's trust is read again, quietly, and with it the
     /// listing and the slash menu, since the fallback can start or stop the
-    /// folder's MCP servers and extensions.
+    /// folder's MCP servers and extensions. The resources the chat started
+    /// until now are noted, so that the read warns when the new fallback
+    /// stopped any of them.
     pub(super) fn trust_policy_saved(&mut self, actions: &mpsc::Sender<Action>) {
-        if let Some(session) = &self.session {
-            self.trust.fallback_due = Some(session.id);
-            self.send_trust_reads(actions);
-        }
+        let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
+            return;
+        };
+        let started = self
+            .trust
+            .view
+            .iter()
+            .filter(|view| view.session_id == session_id)
+            .flat_map(|view| &view.resources)
+            .filter(|resource| resource.admitted)
+            .map(|resource| resource.id.clone())
+            .collect();
+        self.trust.started = Some((session_id, started));
+        self.trust.fallback_due = Some(session_id);
+        self.send_trust_reads(actions);
     }
 
     /// Asks the worker for the reads the attached chat is owed, the
@@ -662,7 +694,7 @@ impl App {
         self.trust.fallback_due = self
             .trust
             .fallback_due
-            .filter(|&session_id| owed((session_id, Read::Saved)));
+            .filter(|&session_id| owed((session_id, Read::Fallback)));
         if self.trust.fallback_due.is_none() {
             self.trust.due = self.trust.due.filter(|&due| owed(due));
         }

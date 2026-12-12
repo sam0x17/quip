@@ -1125,14 +1125,14 @@ async fn a_saved_trust_fallback_reads_the_trust_the_inventory_and_the_commands()
         worker
             .handle(Action::ReadTrust {
                 session_id: id,
-                read: Read::Saved,
+                read: Read::Fallback,
             })
             .await
             .unwrap();
         let updates = drain(&mut rx);
         assert!(questions(&updates).is_empty());
         assert!(statuses(&updates).is_empty());
-        assert_eq!(reads(&updates), [(Read::Saved, false)]);
+        assert_eq!(reads(&updates), [(Read::Fallback, false)]);
         assert!(!worker.trust.holds_attach());
         let (_stream, actions) = server.await.unwrap();
         assert_eq!(actions, ["commands", "inventory"]);
@@ -1149,7 +1149,7 @@ async fn a_saved_trust_fallback_whose_read_fails_says_nothing() {
     let id = session.id;
     let saved = || Action::ReadTrust {
         session_id: id,
-        read: Read::Saved,
+        read: Read::Fallback,
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();

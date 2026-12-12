@@ -2980,7 +2980,10 @@ new or changed resources, `Project resources changed since they were
 trusted. New or changed MCP servers and extensions are ignored. Use /trust
 to review them.` When a turn ends the client reads the folder again, and
 resources that changed during it add the second line, once for each set of
-resources. The startup listing counts the project resources that do not
+resources. When a new **Default project trust** saved in `/settings` stops
+resources that had started in the chat, the line that fits the folder
+follows; no question asks about them until `/reload` or the chat is next
+opened. The startup listing counts the project resources that do not
 start in a row of their own, by kind, and the folder's trust problems, such
 as `Project resources ignored until trusted: 2 MCP servers, 1 extension
 (/trust) · 1 project trust problem`. Ctrl+O names each resource under
@@ -8304,7 +8307,8 @@ terminal next starts. Default project trust is read by the daemon at its next
 trust check, in every chat; once it is saved, the terminal reads the chat's
 project trust, inventory and extension commands again without a status, so
 the startup listing and the slash menu follow resources the new fallback
-starts or stops. TUI mode switches the layout and says `TUI mode:
+starts or stops, and resources it stops add the chat's project trust
+warning line. TUI mode switches the layout and says `TUI mode:
 regular` or `TUI mode: fullscreen`; while transcript search, the model panel,
 `/tree` or a dialog is open, the row keeps its value and the status says
 `Close active overlays before changing TUI mode`. Leaving fullscreen returns

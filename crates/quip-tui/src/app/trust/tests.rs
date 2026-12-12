@@ -915,12 +915,12 @@ fn a_saved_trust_fallback_reads_the_chats_trust_again() {
         _ => None,
     };
     app.trust_policy_saved(&tx);
-    assert_eq!(sent(&mut rx), Some(Read::Saved));
+    assert_eq!(sent(&mut rx), Some(Read::Fallback));
     tx.try_send(Action::Picker).unwrap();
     app.trust_policy_saved(&tx);
     assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
     app.send_trust_reads(&tx);
-    assert_eq!(sent(&mut rx), Some(Read::Saved));
+    assert_eq!(sent(&mut rx), Some(Read::Fallback));
     app.send_trust_reads(&tx);
     assert!(rx.try_recv().is_err());
 
@@ -942,7 +942,7 @@ fn a_saved_trust_fallback_reads_the_chats_trust_again() {
         }
         assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
         app.send_trust_reads(&tx);
-        assert_eq!(sent(&mut rx), Some(Read::Saved));
+        assert_eq!(sent(&mut rx), Some(Read::Fallback));
         app.send_trust_reads(&tx);
         assert_eq!(sent(&mut rx), Some(Read::RunEnded));
         app.send_trust_reads(&tx);
@@ -953,7 +953,7 @@ fn a_saved_trust_fallback_reads_the_chats_trust_again() {
     app.trust_policy_saved(&tx);
     assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
     app.send_trust_reads(&tx);
-    assert_eq!(sent(&mut rx), Some(Read::Saved));
+    assert_eq!(sent(&mut rx), Some(Read::Fallback));
     app.send_trust_reads(&tx);
     assert_eq!(sent(&mut rx), Some(Read::Reloaded));
     app.send_trust_reads(&tx);
@@ -971,6 +971,83 @@ fn a_saved_trust_fallback_reads_the_chats_trust_again() {
     app.session = None;
     app.trust_policy_saved(&tx);
     assert!(rx.try_recv().is_err());
+}
+
+/// A new fallback that stops resources the chat had started adds the
+/// warning line an attach shows, since no question asks about them in a
+/// chat. A fallback that starts resources, or keeps stopped ones stopped,
+/// adds nothing, and a run that ends after it does not repeat the line.
+#[test]
+fn a_saved_trust_fallback_that_stops_started_resources_warns() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(8);
+    app.trust_after_update(&tx);
+    let mut save = |app: &mut App| {
+        app.trust_policy_saved(&tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::ReadTrust { session_id, read: Read::Fallback }) if session_id == id
+        ));
+    };
+    let read = |app: &mut App, view: &ProjectTrustView, read: Read| {
+        app.update(Update::Trust {
+            view: Box::new(view.clone()),
+            read,
+        });
+    };
+    // The warning lines in the transcript, each as one string.
+    let warnings = |app: &mut App| -> Vec<String> {
+        transcript(app)
+            .join("\n")
+            .split("\n\n")
+            .map(|line| line.trim().replace("\n ", " "))
+            .filter(|line| [UNTRUSTED, CHANGED].contains(&line.as_str()))
+            .collect()
+    };
+    // Nothing decides the folder, so `always` starts its valid resources.
+    let mut always = view(id);
+    always.policy = DefaultProjectTrust::Always;
+    always.prompt = None;
+    for resource in &mut always.resources[..2] {
+        resource.admitted = true;
+    }
+    let mut never = view(id);
+    never.policy = DefaultProjectTrust::Never;
+    never.prompt = None;
+    read(&mut app, &always, Read::Attached);
+    assert!(warnings(&mut app).is_empty());
+    save(&mut app);
+    read(&mut app, &view(id), Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED]);
+    save(&mut app);
+    read(&mut app, &never, Read::Fallback);
+    // A read the save did not ask for warns of nothing.
+    read(&mut app, &always, Read::Fallback);
+    read(&mut app, &never, Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED]);
+    save(&mut app);
+    read(&mut app, &always, Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED]);
+
+    // A trusted folder whose new server `always` started.
+    let mut trusted = changed_view(id);
+    trusted.policy = DefaultProjectTrust::Always;
+    trusted.prompt = None;
+    trusted.resources[0].admitted = true;
+    read(&mut app, &trusted, Read::Saved);
+    save(&mut app);
+    read(&mut app, &changed_view(id), Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED, CHANGED]);
+    read(&mut app, &changed_view(id), Read::RunEnded);
+    assert_eq!(warnings(&mut app), [UNTRUSTED, CHANGED]);
+    // A read for another chat warns of nothing in this one.
+    read(&mut app, &trusted, Read::Saved);
+    save(&mut app);
+    let mut other = view(SessionId::new());
+    other.prompt = None;
+    read(&mut app, &other, Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED, CHANGED]);
 }
 
 #[test]
