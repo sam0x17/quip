@@ -198,6 +198,8 @@ pub(super) struct CatalogRow {
     installs: bool,
     /// The job that installs it, while one runs.
     job: Option<ModelJob>,
+    /// Its newest job, when that failed.
+    failed: Option<ModelJob>,
 }
 
 /// Where the panel sends a user to switch every chat's model.
@@ -633,14 +635,15 @@ impl App {
                     .is_some_and(|started| started.elapsed() >= SLOW_CATALOG);
                 // `/model install ID` uses the previous answer rather than
                 // wait for a read that a stalled volume may never finish.
-                if slow && self.models.installs.pending_open.is_some() {
+                if slow && let Some(id) = self.models.installs.pending_open.clone() {
                     if self.models.catalog.latest.is_some() {
                         self.open_pending_install();
                     } else {
                         self.models.installs.pending_open = None;
-                        self.status = "Could not check downloaded models yet; try /model install \
-                                       ID again."
-                            .into();
+                        self.status = format!(
+                            "Could not check downloaded models yet; try /model install {} again.",
+                            safe_text(&id)
+                        );
                     }
                     return true;
                 }
@@ -1795,6 +1798,13 @@ impl Modal {
                         Focus::List if catalog.as_ref().is_some_and(|row| row.job.is_some()) => {
                             " ↑↓ navigate · enter show progress · escape cancel"
                         }
+                        Focus::List
+                            if catalog.as_ref().is_some_and(|row| {
+                                row.installable() && row.shown_failure().is_some()
+                            }) =>
+                        {
+                            " ↑↓ navigate · enter show result · escape cancel"
+                        }
                         Focus::List if catalog.as_ref().is_some_and(CatalogRow::installable) => {
                             " ↑↓ navigate · enter install · escape cancel"
                         }
@@ -2656,6 +2666,7 @@ fn catalog_row(
         install: model.install.clone(),
         installs: installs.installs,
         job: installs.job(&model.id).cloned(),
+        failed: installs.failed(&model.id).cloned(),
     }
 }
 
@@ -2668,6 +2679,7 @@ fn catalog_item(row: CatalogRow, section: Section) -> Item {
             .as_ref()
             .map(CatalogRow::job_state)
             .unwrap_or_default(),
+        _ if row.shown_failure().is_some() => "install failed".to_owned(),
         CatalogModelState::Installed => "downloaded".to_owned(),
         CatalogModelState::NotDownloaded => "not installed".to_owned(),
         CatalogModelState::Partial(present) => format!("partial {present}"),

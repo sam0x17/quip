@@ -10,8 +10,8 @@
 
  The disk holding /Users/fixture/.quip/models filled up while Qwen4 35B A3B
  Standard (8-bit) downloaded (1.2 GB free).
- Free space there and run quip model install qwen4-standard again; the files
- already downloaded are kept.
+ Free space there, then choose Try again; the files already downloaded are
+ kept.
 
  ▸ Try again
 

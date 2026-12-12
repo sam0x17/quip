@@ -6,10 +6,10 @@
 
  Stop download?
 
- Qwen4 35B A3B Standard (8-bit) stops downloading. The files downloaded so far
- are kept, and installing it again continues from them. Keep in background
- closes this screen while the Quip service keeps downloading, with its progress
- in the footer.
+ Yes stops downloading Qwen4 35B A3B Standard (8-bit). The files downloaded so
+ far are kept, and installing it again continues from them. No goes back, and
+ Keep in background closes this screen while the Quip service keeps installing
+ it, with its progress in the footer.
 
  ▸ Yes
 

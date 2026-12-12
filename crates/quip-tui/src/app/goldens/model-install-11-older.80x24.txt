@@ -11,8 +11,8 @@
  Choose it in /settings on the Model row to finish the download and switch to
  it, or run `quip model download qwen4-standard` in a terminal to finish the
  download only. This Quip service is older than model installs; it updates at
- its next restart. Run quip restart, or quip model download qwen4-standard to
- download in this terminal.
+ its next restart. Run quip restart to install from /model.
+
 
 
 

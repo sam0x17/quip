@@ -24,7 +24,7 @@ cursor hidden
 24 0..120 fg=#5e90ff
 26 1..15 fg=#8b563e bold
 28 1..118 fg=#ef0f31
-29 1..105 fg=#ff14be
+29 1..80 fg=#ff14be
 31 1..12 fg=#8b563e bold
 35 1..3 fg=#ff14be
 35 14..19 fg=#ff14be

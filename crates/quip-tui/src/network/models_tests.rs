@@ -1,5 +1,8 @@
 use super::*;
-use quip_types::models::{older_build_state, older_service_state};
+use crate::network::{older_build_note, older_service_note};
+
+/// A little over the second between reads of a running job.
+const AFTER_SLOW: Duration = Duration::from_millis(1_050);
 
 type Answer = Box<dyn FnOnce(&ClientAction) -> Result<ServerResult, ProtocolError> + Send>;
 
@@ -139,8 +142,8 @@ async fn next_model_update(rx: &mut mpsc::Receiver<Update>) -> ModelJobsUpdate {
 
 /// A read lists the jobs; a read of the same revision is answered
 /// `unchanged` and says nothing. A running job is read again once a second,
-/// four times as often while a progress screen shows, and not at all once
-/// every job has finished.
+/// four times as often while a progress screen shows, and every half minute
+/// once every job has finished, for a job another client starts.
 #[tokio::test]
 async fn the_jobs_are_read_by_revision_and_followed_while_one_runs() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -191,7 +194,7 @@ async fn the_jobs_are_read_by_revision_and_followed_while_one_runs() {
             model_updates(&mut rx),
             [ModelJobsUpdate::Jobs(vec![installed])]
         );
-        assert_eq!(worker.model_jobs.interval(), None);
+        assert_eq!(worker.model_jobs.interval(), Some(Duration::from_secs(30)));
 
         // A new connection, which may reach a new service, is read once.
         worker.model_jobs.reconnected();
@@ -233,7 +236,7 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Older {
-                state: older_service_state(None),
+                state: older_service_note(),
                 requested: false,
             }]
         );
@@ -243,7 +246,7 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Older {
-                state: older_service_state(Some("qwen4-standard")),
+                state: older_service_note(),
                 requested: true,
             }]
         );
@@ -256,10 +259,11 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Older {
-                state: older_build_state(Some("qwen4-standard")),
+                state: older_build_note(),
                 requested: true,
             }]
         );
+        assert!(!older_service_note().contains("quip model download"));
         assert_eq!(drain_requests(&mut seen).len(), 3);
     })
     .await
@@ -374,14 +378,16 @@ async fn a_stop_goes_on_its_own_connection() {
         );
 
         worker.model_jobs(ModelJobs::Cancel(id)).await;
-        let ModelJobsUpdate::CancelFailed(reason) = next_model_update(&mut rx).await else {
+        let ModelJobsUpdate::CancelFailed { reason, away } = next_model_update(&mut rx).await
+        else {
             panic!("expected why the stop failed");
         };
         assert!(
-            reason.starts_with("The download did not stop: ")
+            reason.starts_with("The install did not stop: ")
                 && reason.ends_with(". Esc and Yes try again."),
             "{reason}"
         );
+        assert!(!away);
     })
     .await
     .unwrap();
@@ -417,6 +423,326 @@ async fn a_forgotten_install_is_not_sent_again() {
         worker.poll_model_jobs().await;
         assert_eq!(model_updates(&mut rx), []);
         drop(directory);
+    })
+    .await
+    .unwrap();
+}
+
+/// The tick reads a followed job even while the chat's refresh fails, as it
+/// does while the service is away: the screen says what that means for the
+/// download, once, and the worker keeps trying at the job's pace.
+#[tokio::test]
+async fn a_followed_job_says_the_service_is_away_while_the_chat_cannot_refresh() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let running = job("qwen4-standard", ModelJobPhase::Downloading, 1_000);
+        let mut seen = serve_models(
+            listener,
+            vec![expect_jobs(None, jobs_reply(1, vec![running.clone()]))],
+        );
+        let (mut worker, mut rx) = model_worker(paths.clone());
+        worker.model_jobs(ModelJobs::Check).await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Jobs(vec![running])]
+        );
+
+        // The service goes away under an open chat, whose refresh fails.
+        std::fs::remove_file(paths.socket()).unwrap();
+        worker.client = None;
+        worker.attached = Some(session().0);
+        tokio::time::sleep(AFTER_SLOW).await;
+        assert!(worker.tick().await.is_err());
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Away(Some(
+                "The Quip service is not running; the download continues when it starts again \
+                 (quip start)."
+                    .into()
+            ))]
+        );
+        // The same state is not said twice.
+        tokio::time::sleep(AFTER_SLOW).await;
+        assert!(worker.tick().await.is_err());
+        assert_eq!(model_updates(&mut rx), []);
+        assert_eq!(drain_requests(&mut seen).len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+/// An install that waits for the service is sent again from the tick while
+/// the chat's refresh fails, says again when the service goes from
+/// restarting to stopped, and fails once it has waited two minutes.
+#[tokio::test]
+async fn an_install_waiting_for_the_service_ends_while_the_chat_cannot_refresh() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let request = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: "qwen4-standard".into(),
+        };
+        let draining = Err(ProtocolError::new(
+            ErrorCode::Busy,
+            SHUTDOWN_ADMISSION_CLOSED,
+        ));
+        let mut seen = serve_models(listener, vec![expect_install(&request, draining)]);
+        let (mut worker, mut rx) = model_worker(paths.clone());
+        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Away(Some(
+                "The Quip service is restarting; the install starts when it is back.".into()
+            ))]
+        );
+
+        // The draining service stops, under an open chat.
+        std::fs::remove_file(paths.socket()).unwrap();
+        worker.client = None;
+        worker.attached = Some(session().0);
+        worker.model_jobs.age_pending(Duration::from_secs(1));
+        assert!(worker.tick().await.is_err());
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Away(Some(
+                "The Quip service is not running; the install starts when it starts again (quip \
+                 start)."
+                    .into()
+            ))]
+        );
+
+        // Two minutes on, the install gives up and says what to do.
+        worker.model_jobs.age_pending(Duration::from_secs(120));
+        assert!(worker.tick().await.is_err());
+        let updates = model_updates(&mut rx);
+        assert!(
+            matches!(
+                updates.as_slice(),
+                [ModelJobsUpdate::InstallFailed { model, reason }]
+                    if model == "qwen4-standard"
+                        && reason.starts_with("The Quip service did not come back, so nothing \
+                                               installs qwen4-standard.")
+            ),
+            "{updates:?}"
+        );
+        // Nothing is sent again.
+        worker.model_jobs.age_pending(Duration::from_secs(1));
+        let _ = worker.tick().await;
+        assert_eq!(model_updates(&mut rx), []);
+        assert_eq!(drain_requests(&mut seen).len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+/// Each install waits on its own: a second model's does not replace the
+/// first's, and each is answered with its job.
+#[tokio::test]
+async fn installs_of_two_models_wait_on_their_own() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let first = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: "qwen4-standard".into(),
+        };
+        let second = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: "qwen4-abliterated".into(),
+        };
+        let draining = || {
+            Err(ProtocolError::new(
+                ErrorCode::Busy,
+                SHUTDOWN_ADMISSION_CLOSED,
+            ))
+        };
+        let standard = job("qwen4-standard", ModelJobPhase::Queued, 0);
+        let abliterated = job("qwen4-abliterated", ModelJobPhase::Queued, 0);
+        let mut seen = serve_models(
+            listener,
+            vec![
+                expect_install(&first, draining()),
+                expect_install(&second, draining()),
+                expect_install(&first, job_reply(standard.clone())),
+                expect_install(&second, job_reply(abliterated.clone())),
+            ],
+        );
+        let (mut worker, mut rx) = model_worker(paths);
+        worker.model_jobs(ModelJobs::Install(first.clone())).await;
+        worker.model_jobs(ModelJobs::Install(second.clone())).await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Away(Some(
+                "The Quip service is restarting; the install starts when it is back.".into()
+            ))]
+        );
+        worker.model_jobs.age_pending(Duration::from_secs(1));
+        worker.poll_model_jobs().await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [
+                ModelJobsUpdate::Away(None),
+                ModelJobsUpdate::Job(Box::new(standard)),
+                ModelJobsUpdate::Job(Box::new(abliterated)),
+            ]
+        );
+        assert_eq!(drain_requests(&mut seen).len(), 4);
+    })
+    .await
+    .unwrap();
+}
+
+/// An install forgotten after the service answered it stops the job it
+/// started, on a connection of its own.
+#[tokio::test]
+async fn forgetting_an_answered_install_stops_its_job() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let request = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: "qwen4-standard".into(),
+        };
+        let queued = job("qwen4-standard", ModelJobPhase::Queued, 0);
+        let stopped = ModelJob {
+            phase: ModelJobPhase::Cancelled,
+            ..queued.clone()
+        };
+        let id = queued.id;
+        let mut seen = serve_models(
+            listener,
+            vec![
+                expect_install(&request, job_reply(queued.clone())),
+                answer(move |action| {
+                    assert!(
+                        matches!(
+                            action,
+                            ClientAction::Models(command)
+                                if **command == ModelCommand::Cancel { job: id }
+                        ),
+                        "{action:?}"
+                    );
+                    job_reply(stopped)
+                }),
+            ],
+        );
+        let (mut worker, mut rx) = model_worker(paths);
+        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Job(Box::new(queued))]
+        );
+        worker
+            .model_jobs(ModelJobs::Forget(request.command_id))
+            .await;
+        let ModelJobsUpdate::Job(job) = next_model_update(&mut rx).await else {
+            panic!("expected the stopped job");
+        };
+        assert_eq!(job.phase, ModelJobPhase::Cancelled);
+        let connections: Vec<usize> = drain_requests(&mut seen)
+            .into_iter()
+            .map(|(connection, _)| connection)
+            .collect();
+        assert_eq!(connections, [0, 1]);
+    })
+    .await
+    .unwrap();
+}
+
+/// An install forgotten after it was sent but before the service answered
+/// may have started a job: the next list that shows a job of its model made
+/// since it was sent stops that job, and leaves other models' jobs alone.
+#[tokio::test]
+async fn forgetting_an_unanswered_install_stops_the_job_it_made() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let request = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: "qwen4-standard".into(),
+        };
+        let other = job("qwen4-abliterated", ModelJobPhase::Downloading, 1_000);
+        let mut made = job("qwen4-standard", ModelJobPhase::Checking, 0);
+        made.created_at = quip_runtime::now_ms();
+        let id = made.id;
+        let stopped = ModelJob {
+            phase: ModelJobPhase::Cancelled,
+            ..made.clone()
+        };
+        let mut seen = serve_models(
+            listener,
+            vec![
+                expect_install(
+                    &request,
+                    Err(ProtocolError::new(
+                        ErrorCode::Busy,
+                        SHUTDOWN_ADMISSION_CLOSED,
+                    )),
+                ),
+                expect_jobs(None, jobs_reply(3, vec![made.clone(), other.clone()])),
+                answer(move |action| {
+                    assert!(
+                        matches!(
+                            action,
+                            ClientAction::Models(command)
+                                if **command == ModelCommand::Cancel { job: id }
+                        ),
+                        "{action:?}"
+                    );
+                    job_reply(stopped)
+                }),
+            ],
+        );
+        let (mut worker, mut rx) = model_worker(paths);
+        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        model_updates(&mut rx);
+        worker
+            .model_jobs(ModelJobs::Forget(request.command_id))
+            .await;
+        // The jobs are read for the forgotten install.
+        assert!(worker.model_jobs.interval().is_some());
+        worker.poll_model_jobs().await;
+        assert_eq!(
+            next_model_update(&mut rx).await,
+            ModelJobsUpdate::Away(None)
+        );
+        assert_eq!(
+            next_model_update(&mut rx).await,
+            ModelJobsUpdate::Jobs(vec![made, other])
+        );
+        let ModelJobsUpdate::Job(job) = next_model_update(&mut rx).await else {
+            panic!("expected the stopped job");
+        };
+        assert_eq!((job.id, job.phase), (id, ModelJobPhase::Cancelled));
+        assert_eq!(drain_requests(&mut seen).len(), 3);
+    })
+    .await
+    .unwrap();
+}
+
+/// A new connection's read that the service refuses, for a reason other
+/// than its age, is not tried again at every tick.
+#[tokio::test]
+async fn a_refused_read_after_a_reconnect_waits_for_its_turn() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let _seen = serve_models(
+            listener,
+            vec![
+                expect_jobs(None, jobs_reply(1, Vec::new())),
+                expect_jobs(
+                    None,
+                    Err(ProtocolError::new(
+                        ErrorCode::Internal,
+                        "the jobs are unreadable",
+                    )),
+                ),
+            ],
+        );
+        let (mut worker, mut rx) = model_worker(paths);
+        worker.model_jobs(ModelJobs::Check).await;
+        worker.model_jobs.reconnected();
+        assert_eq!(worker.model_jobs.interval(), Some(Duration::ZERO));
+        worker.poll_model_jobs().await;
+        assert_eq!(worker.model_jobs.interval(), Some(Duration::from_secs(30)));
+        assert_eq!(model_updates(&mut rx), [ModelJobsUpdate::Jobs(Vec::new())]);
     })
     .await
     .unwrap();

@@ -3,21 +3,31 @@
 //!
 //! The app asks for the jobs once a chat is open and each time `/model`
 //! opens. While a job runs the worker reads them again once a second, and
-//! at every tick (four times a second) while a progress screen shows; each
-//! read names the revision of the last answer, which the service answers
-//! `unchanged` cheaply. While no job runs nothing is read, except once on a
-//! new connection, which may reach a new service.
+//! at every tick (four times a second) while a progress screen shows; while
+//! none runs it reads them every half minute, so a job another terminal or
+//! `quip model install` starts reaches the footer, and at once on a new
+//! connection, which may reach a new service. Each read names the revision
+//! of the last answer, which the service answers `unchanged` cheaply.
+//!
+//! The worker polls the jobs at every tick, whether or not the chat's own
+//! refresh reached the service, since the jobs say for themselves what an
+//! outage means for them: a followed job's screen says the download
+//! continues when the service is back, and says it again when the service
+//! goes from restarting to stopped.
 //!
 //! An install goes on the worker's connection with its command ID. A
 //! service that is restarting, or draining to restart, gets the same
 //! request again every second until it answers, for as long as `quip model
-//! install` waits for it, and the screen says so meanwhile. A stop can take
-//! the service up to ten seconds, so it goes on a connection of its own. A
-//! service from before model jobs refuses the requests as unread, which is
-//! a state the app shows, never an error.
+//! install` waits for it, and the screen says so meanwhile. Each install
+//! waits on its own, so one sent from a screen kept in the background is
+//! not lost when another starts. An install forgotten after it was sent
+//! may have started a job all the same: the service's answer, or the first
+//! list that shows a job it made, is stopped. A stop can take the service
+//! up to ten seconds, so it goes on a connection of its own. A service from
+//! before model jobs refuses the requests as unread, which is a state the
+//! app shows, never an error.
 
 use super::*;
-use quip_types::models::{older_build_state, older_service_state};
 use tokio::task::JoinSet;
 
 /// How often a running job is read while a progress screen shows: at most
@@ -25,6 +35,9 @@ use tokio::task::JoinSet;
 const FAST: Duration = Duration::from_millis(200);
 /// How often a running job is read for the footer and `/model`.
 const SLOW: Duration = Duration::from_secs(1);
+/// How often the jobs are read while none runs, for a job another client
+/// starts.
+const IDLE: Duration = Duration::from_secs(30);
 /// How long an install waits for a service that is away, as `quip model
 /// install` waits for a restart.
 const RESTART_WAIT: Duration = Duration::from_secs(120);
@@ -33,6 +46,9 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a stop may take: the service waits up to ten seconds for the
 /// job to stop and save its files.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many answered installs the worker remembers, so forgetting one the
+/// service already answered stops its job.
+const ANSWERED: usize = 8;
 
 /// What the app asks of the model jobs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +61,8 @@ pub(crate) enum ModelJobs {
     Install(ModelInstallRequest),
     /// Stop a job; its files are kept.
     Cancel(ModelJobId),
-    /// Stop sending an install the service has not answered yet.
+    /// The user stopped an install before the service answered it: it is
+    /// not sent again, and a job it started all the same is stopped.
     Forget(CommandId),
 }
 
@@ -63,10 +80,12 @@ pub(crate) enum ModelJobsUpdate {
     /// The service is away while an install waits for it or a job is
     /// followed: what the screen says meanwhile. `None` once it answers.
     Away(Option<String>),
-    /// The service refused an install, or did not come back for it: why.
-    InstallFailed(String),
-    /// A stop did not reach the service: why.
-    CancelFailed(String),
+    /// The service refused the install of `model`, or did not come back for
+    /// it: why.
+    InstallFailed { model: String, reason: String },
+    /// A stop did not reach the service: why, and whether that was because
+    /// the service is away, which its next answer ends.
+    CancelFailed { reason: String, away: bool },
 }
 
 /// The model jobs this terminal reads and follows.
@@ -86,10 +105,15 @@ pub(super) struct Poll {
     reconnected: bool,
     /// The service on this connection cannot read model requests.
     older: bool,
-    /// The install the service has not answered yet.
-    pending: Option<Pending>,
-    /// The app was told the service is away.
-    away: bool,
+    /// The installs the service has not answered yet, oldest first.
+    pending: Vec<Pending>,
+    /// Installs forgotten after they were sent, whose job, if the service
+    /// made one, is stopped once a list shows it.
+    forgotten: Vec<Forgotten>,
+    /// The newest installs the service answered, and their jobs.
+    answered: VecDeque<(CommandId, ModelJobId)>,
+    /// What the app was last told of the service being away.
+    away: Option<String>,
     cancels: JoinSet<()>,
 }
 
@@ -99,6 +123,18 @@ struct Pending {
     since: Instant,
     /// When it was last sent.
     sent: Option<Instant>,
+    /// When it was first sent, in Unix milliseconds: a job the service made
+    /// for it is no older.
+    first_sent_ms: Option<u64>,
+}
+
+struct Forgotten {
+    model: String,
+    /// When the install was first sent, in Unix milliseconds.
+    sent_ms: u64,
+    /// When it was last sent: a list read after the service had time to
+    /// answer it, with no job of the model made since, settles it.
+    sent: Instant,
 }
 
 impl Poll {
@@ -116,10 +152,16 @@ impl Poll {
         if self.reconnected {
             return Some(Duration::ZERO);
         }
-        if self.older || !self.follow {
+        if self.older {
             return None;
         }
-        Some(if self.fast { FAST } else { SLOW })
+        if self.follow {
+            return Some(if self.fast { FAST } else { SLOW });
+        }
+        if !self.forgotten.is_empty() {
+            return Some(SLOW);
+        }
+        self.asked.then_some(IDLE)
     }
 
     /// Whether a read is due at `now`.
@@ -129,6 +171,41 @@ impl Poll {
                 .is_none_or(|at| now.saturating_duration_since(at) >= interval)
         })
     }
+
+    /// The jobs in `jobs` that forgotten installs made, to stop: a running
+    /// job of a forgotten install's model made after it was first sent. An
+    /// install the service had time to answer without making one is
+    /// settled.
+    fn forgotten_jobs(&mut self, jobs: &[ModelJob]) -> Vec<ModelJobId> {
+        let mut stop = Vec::new();
+        for install in std::mem::take(&mut self.forgotten) {
+            let made: Vec<ModelJobId> = jobs
+                .iter()
+                .filter(|job| {
+                    job.model == install.model
+                        && running(job.phase)
+                        && job.created_at >= install.sent_ms
+                })
+                .map(|job| job.id)
+                .collect();
+            if !made.is_empty() {
+                stop.extend(made);
+            } else if install.sent.elapsed() < INSTALL_TIMEOUT {
+                self.forgotten.push(install);
+            }
+        }
+        stop
+    }
+
+    /// Make the waiting installs `by` older, as if they had been asked for
+    /// and last sent that much earlier.
+    #[cfg(test)]
+    pub(super) fn age_pending(&mut self, by: Duration) {
+        for pending in &mut self.pending {
+            pending.since = pending.since.checked_sub(by).unwrap_or(pending.since);
+            pending.sent = pending.sent.map(|at| at.checked_sub(by).unwrap_or(at));
+        }
+    }
 }
 
 /// Whether a job in `phase` still runs: not finished, and not in a phase a
@@ -137,9 +214,26 @@ fn running(phase: ModelJobPhase) -> bool {
     !phase.is_finished() && phase != ModelJobPhase::Unknown
 }
 
-/// The state a refusal from a service older than this client stands for,
-/// naming `model` in its next step. `None` for any other error.
-fn older(error: &TuiError, model: Option<&str>) -> Option<String> {
+/// What the app says of a service older than model installs. `/model`'s
+/// own line names the command that downloads in a terminal, so this names
+/// only the restart that lets `/model` install.
+pub(crate) fn older_service_note() -> String {
+    "This Quip service is older than model installs; it updates at its next restart. Run quip \
+     restart to install from /model."
+        .into()
+}
+
+/// What the app says of a service whose build is older than this quip's,
+/// which may well have model installs.
+pub(crate) fn older_build_note() -> String {
+    "This Quip service is older than this quip; it updates at its next restart. Run quip restart \
+     to install from /model."
+        .into()
+}
+
+/// The state a refusal from a service older than this client stands for.
+/// `None` for any other error.
+fn older(error: &TuiError) -> Option<String> {
     let TuiError::Runtime(RuntimeError::Remote(error)) = error else {
         return None;
     };
@@ -147,8 +241,8 @@ fn older(error: &TuiError, model: Option<&str>) -> Option<String> {
         return None;
     }
     Some(match error.code {
-        ErrorCode::VersionMismatch => older_build_state(model),
-        _ => older_service_state(model),
+        ErrorCode::VersionMismatch => older_build_note(),
+        _ => older_service_note(),
     })
 }
 
@@ -162,40 +256,82 @@ impl Worker {
             ModelJobs::Watch(fast) => self.model_jobs.fast = fast,
             ModelJobs::Install(request) => {
                 self.model_jobs.asked = true;
-                let since = match &self.model_jobs.pending {
-                    Some(pending) if pending.request.command_id == request.command_id => {
-                        pending.since
+                let command_id = request.command_id;
+                // One install per model waits: a new one for the same model
+                // gets the job the earlier one would have.
+                let pending = &mut self.model_jobs.pending;
+                let since = match pending.iter().position(|pending| {
+                    pending.request.command_id == command_id
+                        || pending.request.model == request.model
+                }) {
+                    Some(index) => {
+                        let earlier = pending.remove(index);
+                        if earlier.request.command_id == command_id {
+                            earlier.since
+                        } else {
+                            Instant::now()
+                        }
                     }
-                    _ => Instant::now(),
+                    None => Instant::now(),
                 };
-                self.model_jobs.pending = Some(Pending {
+                pending.push(Pending {
                     request,
                     since,
                     sent: None,
+                    first_sent_ms: None,
                 });
-                self.send_install().await;
+                self.send_install(command_id).await;
             }
             ModelJobs::Cancel(job) => self.cancel_model_job(job),
-            ModelJobs::Forget(command_id) => {
-                if self
-                    .model_jobs
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.request.command_id == command_id)
-                {
-                    self.model_jobs.pending = None;
-                }
-            }
+            ModelJobs::Forget(command_id) => self.forget_install(command_id),
         }
     }
 
-    /// Send an install the service has not answered again, once a second,
-    /// or read the jobs when a read is due.
+    /// Stop sending the install `command_id`. One the service may have
+    /// taken is stopped: at once when it answered with its job, else once a
+    /// list shows a job it made.
+    fn forget_install(&mut self, command_id: CommandId) {
+        let jobs = &mut self.model_jobs;
+        if let Some(index) = jobs
+            .pending
+            .iter()
+            .position(|pending| pending.request.command_id == command_id)
+        {
+            let pending = jobs.pending.remove(index);
+            if let (Some(sent_ms), Some(sent)) = (pending.first_sent_ms, pending.sent) {
+                jobs.forgotten.push(Forgotten {
+                    model: pending.request.model,
+                    sent_ms,
+                    sent,
+                });
+            }
+            return;
+        }
+        let answered = jobs
+            .answered
+            .iter()
+            .find(|(id, _)| *id == command_id)
+            .map(|(_, job)| *job);
+        if let Some(job) = answered {
+            self.cancel_model_job(job);
+        }
+    }
+
+    /// Send the installs the service has not answered again, once a second
+    /// each, or read the jobs when a read is due. The tick calls this
+    /// whether or not the chat's refresh reached the service.
     pub(super) async fn poll_model_jobs(&mut self) {
         while self.model_jobs.cancels.try_join_next().is_some() {}
-        if let Some(pending) = &self.model_jobs.pending {
-            if pending.sent.is_none_or(|at| at.elapsed() >= SLOW) {
-                self.send_install().await;
+        if !self.model_jobs.pending.is_empty() {
+            let due: Vec<CommandId> = self
+                .model_jobs
+                .pending
+                .iter()
+                .filter(|pending| pending.sent.is_none_or(|at| at.elapsed() >= SLOW))
+                .map(|pending| pending.request.command_id)
+                .collect();
+            for command_id in due {
+                self.send_install(command_id).await;
             }
             return;
         }
@@ -217,17 +353,29 @@ impl Worker {
                 self.model_jobs.reconnected = false;
                 self.model_jobs.older = false;
                 self.model_jobs_back().await;
-                if let ModelReply::Jobs(list) = *reply {
-                    self.model_jobs.revision = Some(list.revision);
-                    self.model_jobs.follow = list.jobs.iter().any(|job| running(job.phase));
-                    self.emit(Update::ModelJobs(ModelJobsUpdate::Jobs(list.jobs)))
-                        .await;
+                match *reply {
+                    ModelReply::Jobs(list) => {
+                        self.model_jobs.revision = Some(list.revision);
+                        self.model_jobs.follow = list.jobs.iter().any(|job| running(job.phase));
+                        let stop = self.model_jobs.forgotten_jobs(&list.jobs);
+                        self.emit(Update::ModelJobs(ModelJobsUpdate::Jobs(list.jobs)))
+                            .await;
+                        for job in stop {
+                            self.cancel_model_job(job);
+                        }
+                    }
+                    // Nothing changed since the last list, which showed no
+                    // job a forgotten install made.
+                    ModelReply::Unchanged { .. } => {
+                        self.model_jobs.forgotten_jobs(&[]);
+                    }
+                    ModelReply::Job(_) => {}
                 }
             }
             // A background read says nothing of an answer it cannot use.
             Ok(_) => self.model_jobs.reconnected = false,
             Err(error) => {
-                if let Some(state) = older(&error, None) {
+                if let Some(state) = older(&error) {
                     self.model_jobs.reconnected = false;
                     self.model_jobs.older = true;
                     self.model_jobs.follow = false;
@@ -236,25 +384,39 @@ impl Worker {
                         requested: false,
                     }))
                     .await;
-                } else if self.away(&error).await.is_some() && self.model_jobs.follow {
+                } else if self.away(&error).await.is_some() {
                     // While the service is away the connection's own row
-                    // says so; a followed job's screen says what that
-                    // means for the download.
-                    let state = self.away_state("the download continues");
-                    self.model_jobs_away(state).await;
+                    // says so; a followed job's screen and footer say what
+                    // that means for the download.
+                    if self.model_jobs.follow {
+                        let state = self.away_state("the download continues");
+                        self.model_jobs_away(state).await;
+                    }
+                } else if matches!(error, TuiError::Runtime(RuntimeError::Remote(_))) {
+                    // The service answered, if with a refusal: a new
+                    // connection is read again only at the usual pace.
+                    self.model_jobs.reconnected = false;
                 }
             }
         }
     }
 
-    /// Ask the service for the pending install and report the answer. A
-    /// service that is away gets it again from [`Self::poll_model_jobs`]
-    /// until [`RESTART_WAIT`] has passed.
-    async fn send_install(&mut self) {
-        let Some(pending) = &mut self.model_jobs.pending else {
+    /// Ask the service for the waiting install `command_id` and report the
+    /// answer. A service that is away gets it again from
+    /// [`Self::poll_model_jobs`] until [`RESTART_WAIT`] has passed.
+    async fn send_install(&mut self, command_id: CommandId) {
+        let Some(pending) = self
+            .model_jobs
+            .pending
+            .iter_mut()
+            .find(|pending| pending.request.command_id == command_id)
+        else {
             return;
         };
         pending.sent = Some(Instant::now());
+        pending
+            .first_sent_ms
+            .get_or_insert_with(|| quip_runtime::now_ms().saturating_sub(1_000));
         let (request, since) = (pending.request.clone(), pending.since);
         let answer = self
             .ask_within(
@@ -262,29 +424,45 @@ impl Worker {
                 INSTALL_TIMEOUT,
             )
             .await;
-        let model = &request.model;
+        let model = request.model.clone();
+        let settle = |poll: &mut Poll| {
+            poll.pending
+                .retain(|pending| pending.request.command_id != command_id);
+        };
         let update = match answer {
             Ok(ServerResult::Models(reply)) => {
-                self.model_jobs.pending = None;
+                settle(&mut self.model_jobs);
                 self.model_jobs_back().await;
                 match *reply {
                     ModelReply::Job(job) => {
                         self.model_jobs.follow |= running(job.phase);
                         // The list read next names this job too.
                         self.model_jobs.revision = None;
+                        let answered = &mut self.model_jobs.answered;
+                        answered.push_back((command_id, job.id));
+                        if answered.len() > ANSWERED {
+                            answered.pop_front();
+                        }
                         ModelJobsUpdate::Job(job)
                     }
-                    _ => ModelJobsUpdate::InstallFailed(unreadable_answer()),
+                    _ => ModelJobsUpdate::InstallFailed {
+                        model,
+                        reason: unreadable_answer(),
+                    },
                 }
             }
             Ok(_) => {
-                self.model_jobs.pending = None;
-                ModelJobsUpdate::InstallFailed(unreadable_answer())
+                settle(&mut self.model_jobs);
+                ModelJobsUpdate::InstallFailed {
+                    model,
+                    reason: unreadable_answer(),
+                }
             }
             Err(error) => {
                 let remote = matches!(error, TuiError::Runtime(RuntimeError::Remote(_)));
-                if let Some(state) = older(&error, Some(model)) {
-                    self.model_jobs.pending = None;
+                if let Some(state) = older(&error) {
+                    // No install of this service's can go through.
+                    self.model_jobs.pending.clear();
                     self.model_jobs.older = true;
                     ModelJobsUpdate::Older {
                         state,
@@ -295,23 +473,30 @@ impl Worker {
                     // ID goes again, and a service that took it answers
                     // with its job.
                     if since.elapsed() >= RESTART_WAIT {
-                        self.model_jobs.pending = None;
-                        ModelJobsUpdate::InstallFailed(format!(
-                            "The Quip service did not come back, so nothing installs {model}. \
-                             Start it with quip start and install the model again, or run quip \
-                             model download {model} in a terminal to download it there."
-                        ))
+                        settle(&mut self.model_jobs);
+                        ModelJobsUpdate::InstallFailed {
+                            reason: format!(
+                                "The Quip service did not come back, so nothing installs \
+                                 {model}. Start it with quip start, then install the model \
+                                 again from /model, or run quip model download {model} in \
+                                 another terminal to download it there."
+                            ),
+                            model,
+                        }
                     } else {
                         let state = self.away_state("the install starts");
-                        self.model_jobs.away = true;
-                        ModelJobsUpdate::Away(Some(state))
+                        self.model_jobs_away(state).await;
+                        return;
                     }
                 } else {
-                    self.model_jobs.pending = None;
-                    ModelJobsUpdate::InstallFailed(match &error {
-                        TuiError::Runtime(RuntimeError::Remote(error)) => refusal(error),
-                        error => error.to_string(),
-                    })
+                    settle(&mut self.model_jobs);
+                    ModelJobsUpdate::InstallFailed {
+                        model,
+                        reason: match &error {
+                            TuiError::Runtime(RuntimeError::Remote(error)) => refusal(error),
+                            error => error.to_string(),
+                        },
+                    }
                 }
             }
         };
@@ -341,22 +526,34 @@ impl Worker {
             let update = match answer {
                 Ok(ServerResult::Models(reply)) => match *reply {
                     ModelReply::Job(job) => ModelJobsUpdate::Job(job),
-                    _ => ModelJobsUpdate::CancelFailed(unreadable_answer()),
+                    _ => ModelJobsUpdate::CancelFailed {
+                        reason: unreadable_answer(),
+                        away: false,
+                    },
                 },
-                Ok(_) => ModelJobsUpdate::CancelFailed(unreadable_answer()),
-                Err(error) => ModelJobsUpdate::CancelFailed(match away_from_tui(&paths, &error) {
-                    Some(_) => "The Quip service is away, so the download did not stop; it \
-                                continues when the service is back. Esc and Yes stop it then."
-                        .into(),
-                    None => format!(
-                        "The download did not stop: {}. Esc and Yes try again.",
-                        match &error {
-                            TuiError::Runtime(RuntimeError::Remote(error)) => refusal(error),
-                            error => error.to_string(),
-                        }
-                        .trim_end_matches('.')
-                    ),
-                }),
+                Ok(_) => ModelJobsUpdate::CancelFailed {
+                    reason: unreadable_answer(),
+                    away: false,
+                },
+                Err(error) => match away_from_tui(&paths, &error) {
+                    Some(_) => ModelJobsUpdate::CancelFailed {
+                        reason: "The Quip service is away, so the install did not stop; it \
+                                 continues when the service is back. Esc and Yes stop it then."
+                            .into(),
+                        away: true,
+                    },
+                    None => ModelJobsUpdate::CancelFailed {
+                        reason: format!(
+                            "The install did not stop: {}. Esc and Yes try again.",
+                            match &error {
+                                TuiError::Runtime(RuntimeError::Remote(error)) => refusal(error),
+                                error => error.to_string(),
+                            }
+                            .trim_end_matches('.')
+                        ),
+                        away: false,
+                    },
+                },
             };
             let _ = updates.send(Update::ModelJobs(update)).await;
         });
@@ -372,15 +569,20 @@ impl Worker {
         }
     }
 
+    /// Tell the app the service is away, unless it was told just that: a
+    /// service that goes from restarting to stopped is told again.
     async fn model_jobs_away(&mut self, state: String) {
-        self.model_jobs.away = true;
+        if self.model_jobs.away.as_ref() == Some(&state) {
+            return;
+        }
+        self.model_jobs.away = Some(state.clone());
         self.emit(Update::ModelJobs(ModelJobsUpdate::Away(Some(state))))
             .await;
     }
 
     /// The service answered: a screen that said it was away stops saying so.
     async fn model_jobs_back(&mut self) {
-        if std::mem::take(&mut self.model_jobs.away) {
+        if self.model_jobs.away.take().is_some() {
             self.emit(Update::ModelJobs(ModelJobsUpdate::Away(None)))
                 .await;
         }

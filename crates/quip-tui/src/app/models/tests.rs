@@ -381,7 +381,7 @@ pub(in crate::app) fn managed_panel(standard: CatalogModelState) -> App {
 /// The service answered that it is older than model installs.
 pub(in crate::app) fn older_service(app: &mut App) {
     app.update(Update::ModelJobs(ModelJobsUpdate::Older {
-        state: quip_types::models::older_service_state(None),
+        state: crate::network::older_service_note(),
         requested: false,
     }));
 }
@@ -563,6 +563,7 @@ fn each_engine_names_its_own_way_to_a_model() {
         install: InstallFacts::default(),
         installs: false,
         job: None,
+        failed: None,
     };
     let download = Some("quip model download qwen4-standard");
     let setup = Some("quip setup --linux-candidate --model qwen4-standard");
@@ -702,8 +703,7 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
             "Choose Qwen4 35B A3B Standard (8-bit) in /settings on the Model row to download it, \
              62.1 GB, and switch to it, or run `quip model download qwen4-standard` in a terminal \
              to download it only. This Quip service is older than model installs; it updates at \
-             its next restart. Run quip restart, or quip model download qwen4-standard to \
-             download in this terminal."
+             its next restart. Run quip restart to install from /model."
         ),
         "{shown}"
     );

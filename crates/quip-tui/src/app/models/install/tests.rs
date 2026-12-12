@@ -236,7 +236,7 @@ fn enter_on_an_available_row_opens_the_install_confirmation() {
     };
     assert_eq!(request.model, "qwen4-standard");
     let text = screen(&app, 110);
-    assert!(text.contains(" Downloading model"), "{text}");
+    assert!(text.contains(" Installing model"), "{text}");
     assert!(
         text.contains(" Asking the Quip service to install Qwen4 35B A3B Standard (8-bit)."),
         "{text}"
@@ -501,8 +501,10 @@ fn esc_asks_before_it_stops_the_download() {
     }
     assert!(
         flat(&text).contains(
-            "Qwen4 35B A3B Standard (8-bit) stops downloading. The files downloaded so far are \
-             kept, and installing it again continues from them."
+            "Yes stops downloading Qwen4 35B A3B Standard (8-bit). The files downloaded so far \
+             are kept, and installing it again continues from them. No goes back, and Keep in \
+             background closes this screen while the Quip service keeps installing it, with its \
+             progress in the footer."
         ),
         "{text}"
     );
@@ -520,21 +522,29 @@ fn esc_asks_before_it_stops_the_download() {
     assert_eq!(sent(&mut messages).jobs, [ModelJobs::Cancel(id)]);
     let text = screen(&app, 110);
     assert!(
-        text.contains(" Stopping the download; the files downloaded so far are kept."),
+        text.contains(" Stopping the install; the files downloaded so far are kept."),
         "{text}"
     );
-    // A stop that did not reach the service says why.
+    // A stop that did not reach the service says why, and the answers
+    // that follow leave it there.
     update(
         &mut app,
-        ModelJobsUpdate::CancelFailed(
-            "The download did not stop: model job was not found. Esc and Yes try again.".into(),
-        ),
+        ModelJobsUpdate::CancelFailed {
+            reason: "The install did not stop: model job was not found. Esc and Yes try again."
+                .into(),
+            away: false,
+        },
+        &actions,
+    );
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Downloading)]),
         &actions,
     );
     let text = screen(&app, 110);
-    assert!(!text.contains("Stopping the download"), "{text}");
+    assert!(!text.contains("Stopping the install"), "{text}");
     assert!(
-        text.contains(" The download did not stop: model job was not found."),
+        text.contains(" The install did not stop: model job was not found."),
         "{text}"
     );
     press(&mut app, KeyCode::Esc, &actions);
@@ -572,9 +582,9 @@ fn keep_in_background_leaves_the_job_running() {
     assert!(app.models.modal.is_none());
     assert_eq!(
         app.status,
-        "Qwen4 35B A3B Standard (8-bit) keeps downloading in the Quip service; /model shows its \
-         progress."
+        "qwen4-standard keeps installing in the Quip service; the footer shows it."
     );
+    assert!(app.status.chars().count() <= 80);
     assert_eq!(
         sent(&mut messages).jobs,
         [ModelJobs::Watch(false)],
@@ -618,8 +628,8 @@ fn keep_in_background_leaves_the_job_running() {
 }
 
 /// A job another client stops shows its result; a failure says why and
-/// offers to try again, and Hugging Face's failure offers the download in
-/// a terminal, with the command copied.
+/// offers to try again, and Hugging Face's failure offers to try again or
+/// to copy the command that downloads in another terminal.
 #[test]
 fn a_job_that_ends_shows_why_and_what_to_do() {
     let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
@@ -629,7 +639,7 @@ fn a_job_that_ends_shows_why_and_what_to_do() {
         &actions,
     );
     let text = screen(&app, 110);
-    assert!(text.contains(" Download stopped"), "{text}");
+    assert!(text.contains(" Install stopped"), "{text}");
     assert!(
         text.contains(" Install again continues from the files already downloaded."),
         "{text}"
@@ -657,19 +667,36 @@ fn a_job_that_ends_shows_why_and_what_to_do() {
     assert!(
         flat(&text).contains(
             "The disk holding /Users/fixture/.quip/models filled up while Qwen4 35B A3B \
-             Standard (8-bit) downloaded (1.2 GB free). Free space there and run quip model \
-             install qwen4-standard again; the files already downloaded are kept."
+             Standard (8-bit) downloaded (1.2 GB free). Free space there, then choose Try again; \
+             the files already downloaded are kept."
         ),
         "{text}"
     );
+    assert!(!text.contains("quip model install"), "{text}");
     assert_rows(&text, &[" ▸ Try again", "", "   Done"]);
     sent(&mut messages);
 
-    // A failure installing again would not change offers only Done.
+    // Another resumable failure says Try again continues.
     let mut failed = job(id, ModelJobPhase::Failed);
+    failed.failure.as_mut().unwrap().kind = ModelFailureKind::Download;
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![failed.clone()]),
+        &actions,
+    );
+    assert!(
+        screen(&app, 110).contains(" Try again continues from the files already downloaded."),
+        "{}",
+        screen(&app, 110)
+    );
+    // A failure installing again would not change offers only Done, with
+    // the service's next step.
     failed.failure.as_mut().unwrap().resumable = false;
+    failed.next_step = Some("Choose another location for it.".into());
     update(&mut app, ModelJobsUpdate::Jobs(vec![failed]), &actions);
-    assert!(screen(&app, 110).contains(" ▸ Done"));
+    let text = screen(&app, 110);
+    assert!(text.contains(" ▸ Done"), "{text}");
+    assert!(text.contains(" Choose another location for it."), "{text}");
 
     let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
     update(
@@ -681,14 +708,26 @@ fn a_job_that_ends_shows_why_and_what_to_do() {
     assert!(text.contains(" Install failed"), "{text}");
     assert!(
         flat(&text).contains(
-            "Download in this terminal copies `quip model download qwen4-standard`, which \
-             downloads it in a terminal instead and can continue from the Pirate Face mirror \
-             after a privacy notice. The files already downloaded are kept."
+            "Try again asks the Quip service again. Copy download command copies `quip model \
+             download qwen4-standard` to run in another terminal; if Hugging Face fails there \
+             too, it can continue from the Pirate Face mirror after a privacy notice, when that \
+             fallback is on. The files already downloaded are kept."
         ),
         "{text}"
     );
-    assert_rows(&text, &[" ▸ Download in this terminal", "", "   Done"]);
+    assert!(!text.contains("this terminal"), "{text}");
+    assert_rows(
+        &text,
+        &[
+            " ▸ Try again",
+            "",
+            "   Copy download command",
+            "",
+            "   Done",
+        ],
+    );
     sent(&mut messages);
+    press(&mut app, KeyCode::Down, &actions);
     press(&mut app, KeyCode::Enter, &actions);
     assert!(app.install_rows(110, 40).is_none());
     assert!(app.models.modal.is_none());
@@ -696,10 +735,34 @@ fn a_job_that_ends_shows_why_and_what_to_do() {
         sent(&mut messages).copied,
         ["quip model download qwen4-standard"]
     );
-    assert!(flat(&notices(&mut app).join("\n")).contains(
-        "Run `quip model download qwen4-standard` in a terminal to download Qwen4 35B A3B \
-             Standard (8-bit) there."
-    ));
+    let shown = flat(&notices(&mut app).join("\n"));
+    assert!(
+        shown.contains(
+            "Run `quip model download qwen4-standard` in another terminal to download Qwen4 35B \
+             A3B Standard (8-bit) there. If Hugging Face fails again, it can continue from the \
+             Pirate Face mirror after a privacy notice, when that fallback is on; the Quip \
+             service never uses the mirror."
+        ),
+        "{shown}"
+    );
+
+    // Try again asks the service again.
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::NeedsTerminal)]),
+        &actions,
+    );
+    sent(&mut messages);
+    press(&mut app, KeyCode::Enter, &actions);
+    let jobs = sent(&mut messages).jobs;
+    assert!(
+        matches!(
+            jobs.as_slice(),
+            [ModelJobs::Install(request), ModelJobs::Watch(true)] if request.model == "qwen4-standard"
+        ),
+        "{jobs:?}"
+    );
 }
 
 /// An install the service refused, or that waited for a service that did
@@ -716,12 +779,13 @@ fn an_install_that_waits_or_fails_says_so() {
     update(&mut app, ModelJobsUpdate::Away(None), &actions);
     assert!(!screen(&app, 110).contains(away));
 
-    let reason = "The Quip service did not come back, so nothing installs qwen4-standard. Start \
-                  it with quip start and install the model again, or run quip model download \
-                  qwen4-standard in a terminal to download it there.";
+    let reason = "The Quip service did not come back, so nothing installs qwen4-standard.";
     update(
         &mut app,
-        ModelJobsUpdate::InstallFailed(reason.into()),
+        ModelJobsUpdate::InstallFailed {
+            model: "qwen4-standard".into(),
+            reason: reason.into(),
+        },
         &actions,
     );
     let text = screen(&app, 140);
@@ -747,6 +811,10 @@ fn an_install_that_waits_or_fails_says_so() {
             ModelJobs::Watch(false)
         ]
     );
+    assert_eq!(
+        app.status,
+        "Stopped asking the Quip service to install qwen4-standard."
+    );
 }
 
 /// A service from before model installs refuses the install: the screen
@@ -761,7 +829,7 @@ fn an_older_service_keeps_the_copied_command() {
     update(
         &mut app,
         ModelJobsUpdate::Older {
-            state: quip_types::models::older_service_state(Some("qwen4-standard")),
+            state: older_service_note(),
             requested: true,
         },
         &actions,
@@ -776,10 +844,13 @@ fn an_older_service_keeps_the_copied_command() {
     assert!(
         shown.contains(
             "This Quip service is older than model installs; it updates at its next restart. Run \
-             quip restart, or quip model download qwen4-standard to download in this terminal."
+             quip restart to install from /model."
         ),
         "{shown}"
     );
+    // The row's own line names the download command, once.
+    assert_eq!(shown.matches("quip model download").count(), 1, "{shown}");
+    assert!(!shown.contains("this terminal"), "{shown}");
 
     // `/model install ID` on an older service copies the command too.
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
@@ -825,6 +896,13 @@ fn model_install_opens_the_confirmation_directly() {
     assert_eq!(
         app.status,
         "Quip offers no curated models to install on this platform."
+    );
+    // A catalog Quip could not read is not one with no models.
+    app.models.catalog.latest = None;
+    app.command("/model install qwen4-standard", &actions);
+    assert_eq!(
+        app.status,
+        "Could not read the curated models; /model install qwen4-standard tries again."
     );
 
     // An installed model has nothing to install: what switches to it.
@@ -928,4 +1006,404 @@ fn rows_an_install_does_not_change_keep_their_earlier_enter() {
     press(&mut app, KeyCode::Enter, &actions);
     assert!(app.install_rows(110, 40).is_none());
     assert_eq!(sent(&mut messages).copied, ["quip doctor"]);
+}
+
+/// A job kept in the background that ends leaves a notice with how it
+/// ended and what to do next, and `/model` shows a failure on the row,
+/// where Enter opens its result and Try again installs again. A job
+/// already finished when this terminal first reads the jobs says nothing.
+#[test]
+fn a_job_that_ends_in_the_background_says_how() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.install_rows(110, 40).is_none() && app.models.modal.is_none());
+    let before = notices(&mut app).len();
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Failed)]),
+        &actions,
+    );
+    assert_eq!(app.model_jobs_footer(), None);
+    let shown = flat(&notices(&mut app)[before..].join("\n"));
+    assert!(
+        shown.contains(
+            "qwen4-standard did not install: The disk holding /Users/fixture/.quip/models filled \
+             up while Qwen4 35B A3B Standard (8-bit) downloaded (1.2 GB free). Free space there, \
+             then /model install qwen4-standard tries again; the files already downloaded are \
+             kept."
+        ),
+        "{shown}"
+    );
+    // Said once.
+    let count = notices(&mut app).len();
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Failed)]),
+        &actions,
+    );
+    assert_eq!(notices(&mut app).len(), count);
+
+    // `/model` shows the failure on the row, and Enter its result.
+    app.command("/model", &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    let (rows, _) = app.model_rows(110, 40).unwrap();
+    let text = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("install failed"), "{text}");
+    assert!(
+        flat(&text).contains("Enter shows what to do next."),
+        "{text}"
+    );
+    assert_eq!(
+        rows.last().unwrap().to_string(),
+        " ↑↓ navigate · enter show result · escape cancel"
+    );
+    sent(&mut messages);
+    press(&mut app, KeyCode::Enter, &actions);
+    let text = screen(&app, 110);
+    assert!(text.contains(" Install failed"), "{text}");
+    assert_rows(&text, &[" ▸ Try again", "", "   Done"]);
+    press(&mut app, KeyCode::Enter, &actions);
+    let jobs = sent(&mut messages).jobs;
+    assert!(
+        matches!(
+            jobs.as_slice(),
+            [ModelJobs::Install(request), ModelJobs::Watch(true)] if request.model == "qwen4-standard"
+        ),
+        "{jobs:?}"
+    );
+
+    // `/model install ID` asks to install, so it opens the confirmation.
+    let mut app = managed_panel(CatalogModelState::Partial("12.3 GB".into()));
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(ModelJobId::new(), ModelJobPhase::NeedsTerminal)]),
+        &actions,
+    );
+    // A job that had ended before this terminal saw it leaves no notice.
+    assert!(
+        !flat(&notices(&mut app).join("\n")).contains("did not install"),
+        "{:?}",
+        notices(&mut app)
+    );
+    app.command("/model install qwen4-standard", &actions);
+    assert!(screen(&app, 110).contains(" Install model"));
+}
+
+/// A job started elsewhere that ends says how, with the next step this
+/// terminal offers: Hugging Face's failure names `/model install` and the
+/// download in another terminal, an install how to use the model, a stop
+/// what is kept. The notice shows above `/model` too.
+#[test]
+fn a_job_started_elsewhere_that_ends_says_what_to_do() {
+    let mut app = managed_panel(CatalogModelState::Partial("12.3 GB".into()));
+    let (actions, _messages) = mpsc::channel(16);
+    let id = ModelJobId::new();
+    let mut installed = job(id, ModelJobPhase::Installed);
+    installed.next_step = Some(
+        "To use it for all agents, choose it in /settings on the Model row; the Quip service \
+         restarts to load it."
+            .into(),
+    );
+    for (ended, expected) in [
+        (
+            job(id, ModelJobPhase::NeedsTerminal),
+            "qwen4-standard did not install: Hugging Face did not answer (connection timed out). \
+             The Quip service downloads models from Hugging Face only. /model install \
+             qwen4-standard asks the service again, or run `quip model download qwen4-standard` \
+             in another terminal; if Hugging Face fails there too, it can continue from the \
+             Pirate Face mirror after a privacy notice, when that fallback is on.",
+        ),
+        (
+            installed,
+            "Qwen4 35B A3B Standard (8-bit) is installed in \
+             /Users/fixture/.quip/models/qwen4-standard. To use it for all agents, choose it in \
+             /settings on the Model row; the Quip service restarts to load it.",
+        ),
+        (
+            job(id, ModelJobPhase::Cancelled),
+            "The install of qwen4-standard stopped: Cancelled. 12.3 GB of Qwen4 35B A3B Standard \
+             (8-bit) is kept in /Users/fixture/.quip/models/qwen4-standard. /model install \
+             qwen4-standard continues from the files already downloaded.",
+        ),
+    ] {
+        update(
+            &mut app,
+            ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Downloading)]),
+            &actions,
+        );
+        update(&mut app, ModelJobsUpdate::Jobs(vec![ended]), &actions);
+        let shown = flat(&notices(&mut app).join("\n"));
+        assert!(shown.contains(expected), "{shown}");
+    }
+
+    // Under `/model` too.
+    app.command("/model", &actions);
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Downloading)]),
+        &actions,
+    );
+    let before = notices(&mut app).len();
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Failed)]),
+        &actions,
+    );
+    assert!(app.models.modal.is_some());
+    assert!(
+        flat(&notices(&mut app)[before..].join("\n"))
+            .contains("qwen4-standard did not install: The disk holding"),
+        "{:?}",
+        notices(&mut app)
+    );
+}
+
+/// Keep in background before the service answered says the install waits
+/// for it, and the footer does; the job it gets shows in the footer, and a
+/// refusal or an older service leaves a notice, since no screen shows it.
+#[test]
+fn keep_in_background_before_the_service_answers_waits_for_it() {
+    let (mut app, actions, mut messages) = on_available(CatalogModelState::NotDownloaded);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    sent(&mut messages);
+    press(&mut app, KeyCode::Esc, &actions);
+    let text = screen(&app, 110);
+    assert!(text.contains(" Stop install?"), "{text}");
+    assert!(
+        flat(&text).contains(
+            "Yes stops asking the Quip service to install Qwen4 35B A3B Standard (8-bit); \
+             nothing has started yet."
+        ),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.install_rows(110, 40).is_none() && app.models.modal.is_none());
+    assert_eq!(
+        app.status,
+        "qwen4-standard installs once the Quip service answers; the footer shows it."
+    );
+    assert!(app.status.chars().count() <= 80);
+    assert_eq!(
+        app.model_jobs_footer().as_deref(),
+        Some("models: qwen4-standard waits for the service")
+    );
+    // Nothing is forgotten: the install still goes when the service is back.
+    assert!(
+        !sent(&mut messages)
+            .jobs
+            .iter()
+            .any(|job| matches!(job, ModelJobs::Forget(_)))
+    );
+    let before = notices(&mut app).len();
+    update(
+        &mut app,
+        ModelJobsUpdate::InstallFailed {
+            model: "qwen4-standard".into(),
+            reason: "The Quip service did not come back, so nothing installs qwen4-standard."
+                .into(),
+        },
+        &actions,
+    );
+    assert_eq!(app.model_jobs_footer(), None);
+    assert!(
+        flat(&notices(&mut app)[before..].join("\n"))
+            .contains("The Quip service did not come back, so nothing installs qwen4-standard.")
+    );
+
+    // The job the service answers with shows in the footer.
+    let (mut app, actions, _messages) = on_available(CatalogModelState::NotDownloaded);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    update(
+        &mut app,
+        ModelJobsUpdate::Job(Box::new(job(ModelJobId::new(), ModelJobPhase::Queued))),
+        &actions,
+    );
+    assert_eq!(
+        app.model_jobs_footer().as_deref(),
+        Some("models: qwen4-standard queued")
+    );
+
+    // An older service will not start it, and says so.
+    let (mut app, actions, _messages) = on_available(CatalogModelState::NotDownloaded);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    update(
+        &mut app,
+        ModelJobsUpdate::Older {
+            state: older_service_note(),
+            requested: true,
+        },
+        &actions,
+    );
+    assert_eq!(app.model_jobs_footer(), None);
+    assert!(flat(&notices(&mut app).join("\n")).contains(
+        "qwen4-standard did not install. This Quip service is older than model installs;"
+    ));
+}
+
+/// Ctrl+C on the progress screen, or its stop question, keeps the job in
+/// the background without stopping it, so a second Ctrl+C quits Quip and
+/// leaves the job to the service.
+#[test]
+fn ctrl_c_keeps_the_job_and_a_second_one_quits() {
+    let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let (mut app, actions, mut messages, _) = installing(ModelJobPhase::Downloading);
+    sent(&mut messages);
+    assert!(!app.key(ctrl_c, &actions));
+    assert!(app.install_rows(110, 40).is_none() && app.models.modal.is_none());
+    assert_eq!(
+        app.status,
+        "qwen4-standard keeps installing in the Quip service; the footer shows it."
+    );
+    assert!(app.key(ctrl_c, &actions), "a second Ctrl+C quits");
+    assert!(
+        !sent(&mut messages)
+            .jobs
+            .iter()
+            .any(|job| matches!(job, ModelJobs::Cancel(_))),
+        "nothing stops the job"
+    );
+
+    let (mut app, actions, _messages, _) = installing(ModelJobPhase::Downloading);
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(screen(&app, 110).contains(" Stop download?"));
+    assert!(!app.key(ctrl_c, &actions));
+    assert!(app.install_rows(110, 40).is_none());
+}
+
+/// A stop that failed because the service was away says so until the
+/// service answers again; one it refused stays until the next try.
+#[test]
+fn a_stop_that_failed_while_away_clears_when_the_service_answers() {
+    let away = "The Quip service is away, so the install did not stop; it continues when the \
+                service is back. Esc and Yes stop it then.";
+    let (mut app, actions, _messages, id) = installing(ModelJobPhase::Downloading);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    let failed = || ModelJobsUpdate::CancelFailed {
+        reason: away.into(),
+        away: true,
+    };
+    update(&mut app, failed(), &actions);
+    assert!(flat(&screen(&app, 140)).contains(away));
+    update(&mut app, ModelJobsUpdate::Away(None), &actions);
+    assert!(!flat(&screen(&app, 140)).contains(away));
+
+    update(&mut app, failed(), &actions);
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Downloading)]),
+        &actions,
+    );
+    assert!(!flat(&screen(&app, 140)).contains(away));
+}
+
+/// A job that ends under the stop question shows its result with Done
+/// highlighted, so the Enter meant for the question starts nothing.
+#[test]
+fn a_job_that_ends_under_the_stop_question_starts_on_done() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Failed)]),
+        &actions,
+    );
+    let text = screen(&app, 110);
+    assert!(text.contains(" Install failed"), "{text}");
+    assert_rows(&text, &["   Try again", "", " ▸ Done"]);
+    sent(&mut messages);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.install_rows(110, 40).is_none());
+    assert!(
+        !sent(&mut messages)
+            .jobs
+            .iter()
+            .any(|job| matches!(job, ModelJobs::Install(_)))
+    );
+}
+
+/// The title and the stop question name what the job does: it waits in
+/// the queue, checks, downloads or verifies.
+#[test]
+fn the_screens_name_what_the_job_does() {
+    for (phase, title, stop, yes) in [
+        (
+            ModelJobPhase::Queued,
+            " Installing model",
+            " Stop install?",
+            "Yes takes Qwen4 35B A3B Standard (8-bit) out of the queue.",
+        ),
+        (
+            ModelJobPhase::Checking,
+            " Installing model",
+            " Stop install?",
+            "Yes stops installing Qwen4 35B A3B Standard (8-bit).",
+        ),
+        (
+            ModelJobPhase::Verifying,
+            " Verifying model",
+            " Stop verifying?",
+            "Yes stops verifying Qwen4 35B A3B Standard (8-bit).",
+        ),
+    ] {
+        let (mut app, actions, _messages, _) = installing(phase);
+        let text = screen(&app, 110);
+        assert!(text.contains(title), "{phase:?}: {text}");
+        press(&mut app, KeyCode::Esc, &actions);
+        let text = screen(&app, 110);
+        assert!(text.contains(stop), "{phase:?}: {text}");
+        assert!(flat(&text).contains(yes), "{phase:?}: {text}");
+    }
+}
+
+/// While the service is away the footer drops the stale ETA and says so.
+#[test]
+fn the_footer_says_when_the_service_is_away() {
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    let (actions, _messages) = mpsc::channel(16);
+    let id = ModelJobId::new();
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Downloading)]),
+        &actions,
+    );
+    update(
+        &mut app,
+        ModelJobsUpdate::Away(Some(
+            "The Quip service is restarting; the download continues when it is back.".into(),
+        )),
+        &actions,
+    );
+    assert_eq!(
+        app.model_jobs_footer().as_deref(),
+        Some("models: qwen4-standard 19% · service away")
+    );
+    update(&mut app, ModelJobsUpdate::Away(None), &actions);
+    assert_eq!(
+        app.model_jobs_footer().as_deref(),
+        Some("models: qwen4-standard 19% · 9m")
+    );
 }

@@ -26,7 +26,9 @@ pub(crate) use environment::{EnvironmentReport, SnapshotState};
 #[cfg(test)]
 pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
-pub(crate) use models::{ModelJobs, ModelJobsUpdate};
+#[cfg(test)]
+pub(crate) use models::older_build_note;
+pub(crate) use models::{ModelJobs, ModelJobsUpdate, older_service_note};
 pub(crate) use outage::ConnectionView;
 use outage::{away_from, away_from_tui};
 pub(crate) use picker::PickerRow;
@@ -723,21 +725,7 @@ pub(crate) async fn work(
         let result = tokio::select! {
             biased;
             action = actions.recv() => match action { Some(action) => worker.handle(action).await, None => break },
-            _ = tick.tick() => {
-                let result = if worker.summary.is_some() {
-                    worker.poll_summary().await
-                } else if worker.pending.is_some() {
-                    worker.finish_pending().await
-                } else {
-                    worker.refresh().await
-                };
-                let result = if result.is_ok() { worker.poll_capacity().await; worker.poll_model_jobs().await; worker.poll_shell().await } else { result };
-                if result.is_ok() {
-                    worker.retry_image_dimensions().await;
-                }
-                worker.poll_service().await;
-                result
-            },
+            _ = tick.tick() => worker.tick().await,
         };
         if let Err(error) = result
             && !worker.connection_failed(&error).await
@@ -901,6 +889,32 @@ async fn exchange_within(
 }
 
 impl Worker {
+    /// One tick of the worker's loop: the chat's refresh, or the summary or
+    /// command it waits for, then the background reads. The model jobs are
+    /// polled even when the refresh failed, since they show for themselves
+    /// what an outage means for a download or an install that waits.
+    async fn tick(&mut self) -> Result<(), TuiError> {
+        let result = if self.summary.is_some() {
+            self.poll_summary().await
+        } else if self.pending.is_some() {
+            self.finish_pending().await
+        } else {
+            self.refresh().await
+        };
+        let result = if result.is_ok() {
+            self.poll_capacity().await;
+            self.poll_shell().await
+        } else {
+            result
+        };
+        self.poll_model_jobs().await;
+        if result.is_ok() {
+            self.retry_image_dimensions().await;
+        }
+        self.poll_service().await;
+        result
+    }
+
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
         self.ask_within(action, REQUEST_TIMEOUT).await
     }

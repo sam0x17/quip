@@ -132,7 +132,7 @@ fn model_install_screens_match_their_goldens() {
         jobs(
             &mut app,
             ModelJobsUpdate::Older {
-                state: quip_types::models::older_service_state(Some("qwen4-standard")),
+                state: crate::network::older_service_note(),
                 requested: true,
             },
             &actions,

@@ -11,9 +11,11 @@
 //! model", with its message, a 40-cell bar and the bytes, rate and ETA.
 //! Esc asks "Stop download?": Yes stops the job and keeps its files, No
 //! goes back, and Keep in background closes the screen while the job runs
-//! on, its progress in the footer. The job belongs to the service, so
-//! quitting the terminal leaves it running, and `/model` shows it again:
-//! its row says how far it is, and Enter opens its progress.
+//! on, its progress in the footer; Ctrl+C keeps it in the background at
+//! once, so a second one quits Quip and leaves the job to the service. The
+//! job belongs to the service, so quitting the terminal leaves it running,
+//! and `/model` shows it again: its row says how far it is, and Enter opens
+//! its progress.
 //!
 //! The result offers what applies. "Use for all agents" opens `/settings`
 //! on the Model row with the model selected, whose save restarts the
@@ -22,9 +24,14 @@
 //! capacity" is offered for the model the settings run only, as a probe
 //! measures that one. When Hugging Face failed in a way the download in a
 //! terminal may get around through the Pirate Face mirror, which the
-//! service never uses, "Download in this terminal" copies `quip model
-//! download ID`. A service from before model jobs keeps `/model`'s earlier
-//! Enter, which copies the download command, and says the service is older.
+//! service never uses, "Try again" asks the service again and "Copy
+//! download command" copies `quip model download ID` to run in another
+//! terminal; running that download inside this terminal waits for MIA6b.
+//! A job that ends with no screen showing it, as one kept in the
+//! background, leaves a notice with how it ended and what to do next, and
+//! `/model` shows a failed one on its row, where Enter opens its result. A
+//! service from before model jobs keeps `/model`'s earlier Enter, which
+//! copies the download command, and says the service is older.
 
 use super::{CatalogRow, ModelSwitch, wrap};
 use crate::{
@@ -32,13 +39,13 @@ use crate::{
         App,
         settings::{hint, push_choices, push_text},
     },
-    network::{Action, ModelJobs, ModelJobsUpdate},
+    network::{Action, ModelJobs, ModelJobsUpdate, older_service_note},
     settings::CatalogModelState,
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
-    CommandId, ModelInstallRequest, ModelJob, ModelJobPhase,
+    CommandId, ModelFailureKind, ModelInstallRequest, ModelJob, ModelJobPhase,
     models::{human_bytes, human_duration},
 };
 use ratatui::{
@@ -90,6 +97,9 @@ pub(in crate::app) struct Installs {
     fast: bool,
     /// `/model install ID` waits for the host's read of the catalog.
     pub(super) pending_open: Option<String>,
+    /// Installs a screen kept in the background before the service
+    /// answered them: their models' IDs, oldest first.
+    waiting: Vec<String>,
 }
 
 /// What `/model`'s list shows of the jobs.
@@ -99,12 +109,19 @@ pub(super) struct PanelView {
     pub(super) installs: bool,
     /// The jobs that still run, newest first.
     pub(super) jobs: Vec<ModelJob>,
+    /// Each model's newest job when it failed, newest first.
+    pub(super) failed: Vec<ModelJob>,
 }
 
 impl PanelView {
     /// The newest job that still runs for `model`.
     pub(super) fn job(&self, model: &str) -> Option<&ModelJob> {
         self.jobs.iter().find(|job| job.model == model)
+    }
+
+    /// `model`'s newest job, when it failed.
+    pub(super) fn failed(&self, model: &str) -> Option<&ModelJob> {
+        self.failed.iter().find(|job| job.model == model)
     }
 }
 
@@ -121,6 +138,8 @@ pub(in crate::app) struct Screen {
     stopping: bool,
     /// Why an install or a stop did not go through.
     note: Option<String>,
+    /// The note says the service is away, so its next answer clears it.
+    note_clears: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +161,7 @@ enum Choice {
     CopySetup,
     Measure,
     TryAgain,
-    DownloadHere,
+    CopyDownload,
     Done,
 }
 
@@ -152,7 +171,10 @@ enum Effect {
     Stay,
     /// The screen closed; `/model` shows again when it is open.
     Close,
-    /// Keep in background: the screen closed while the job runs.
+    /// The screen closed, and the status says what became of the install.
+    Closed(String),
+    /// Keep in background, or Ctrl+C: the screen closed while the job
+    /// runs.
     Hide,
     /// Open `/settings` on the Model row with this model.
     UseForAll(String),
@@ -171,6 +193,9 @@ enum Said {
     /// state that says so.
     Older(Box<CatalogRow>, String),
     Status(String),
+    /// How something the user started ended with no screen to show it: a
+    /// notice.
+    Notice(String),
 }
 
 /// Whether a job in `phase` still runs: not finished, and not in a phase a
@@ -191,6 +216,20 @@ impl Installs {
     }
 
     pub(super) fn panel_view(&self) -> PanelView {
+        // The jobs are newest first, so a model's first is its newest.
+        let mut seen = std::collections::HashSet::new();
+        let failed = self
+            .jobs
+            .iter()
+            .filter(|job| seen.insert(job.model.as_str()))
+            .filter(|job| {
+                matches!(
+                    job.phase,
+                    ModelJobPhase::Failed | ModelJobPhase::NeedsTerminal
+                )
+            })
+            .cloned()
+            .collect();
         PanelView {
             installs: self.supported(),
             jobs: self
@@ -199,11 +238,15 @@ impl Installs {
                 .filter(|job| running(job.phase))
                 .cloned()
                 .collect(),
+            failed,
         }
     }
 
     /// `models: qwen4-standard 23% · 9m` for the footer while a job runs:
     /// the newest one that downloads or verifies, else the newest waiting.
+    /// While the service is away the rate and ETA are stale, so it says so
+    /// instead; an install kept in the background before the service
+    /// answered waits for it.
     pub(in crate::app) fn footer(&self) -> Option<String> {
         let job = self
             .jobs
@@ -214,16 +257,24 @@ impl Installs {
                     ModelJobPhase::Checking | ModelJobPhase::Downloading | ModelJobPhase::Verifying
                 )
             })
-            .or_else(|| self.jobs.iter().find(|job| running(job.phase)))?;
-        let state = match job.phase {
+            .or_else(|| self.jobs.iter().find(|job| running(job.phase)));
+        let Some(job) = job else {
+            let model = self.waiting.first()?;
+            return Some(format!("models: {model} waits for the service"));
+        };
+        let away = self.away.is_some();
+        let mut state = match job.phase {
             ModelJobPhase::Downloading => match job.progress.eta_seconds {
-                Some(eta) => format!("{}% · {}", percent(job), short_duration(eta)),
-                None => format!("{}%", percent(job)),
+                Some(eta) if !away => format!("{}% · {}", percent(job), short_duration(eta)),
+                _ => format!("{}%", percent(job)),
             },
             ModelJobPhase::Verifying => format!("verifying {}%", percent(job)),
             ModelJobPhase::Checking => "checking".into(),
             _ => "queued".into(),
         };
+        if away {
+            state.push_str(" · service away");
+        }
         Some(format!("models: {} {state}", job.model))
     }
 
@@ -234,19 +285,22 @@ impl Installs {
             .is_some_and(|screen| matches!(screen.view, View::Progress | View::Stop))
     }
 
-    /// Open the screen on `row`: its job's progress when one runs, else
+    /// Open the screen on `row`: its job's progress when one runs, else,
+    /// with `failed`, the result of its newest job when that failed, else
     /// the confirmation.
-    fn open(&mut self, row: CatalogRow) {
-        let job = row.job.clone().or_else(|| {
+    fn open(&mut self, row: CatalogRow, failed: bool) {
+        let running_job = row.job.clone().or_else(|| {
             self.jobs
                 .iter()
                 .find(|job| job.model == row.id && running(job.phase))
                 .cloned()
         });
-        let view = if job.is_some() {
-            View::Progress
-        } else {
-            View::Confirm
+        let (view, job) = match running_job {
+            Some(job) => (View::Progress, Some(job)),
+            None => match row.failed.clone().filter(|_| failed) {
+                Some(job) => (View::Result, Some(job)),
+                None => (View::Confirm, None),
+            },
         };
         self.screen = Some(Screen {
             row,
@@ -256,6 +310,7 @@ impl Installs {
             request: None,
             stopping: false,
             note: None,
+            note_clears: false,
         });
     }
 
@@ -264,10 +319,13 @@ impl Installs {
             ModelJobsUpdate::Jobs(jobs) => {
                 self.support = Support::Yes;
                 self.jobs = jobs;
+                self.answered();
                 self.follow()
             }
             ModelJobsUpdate::Job(job) => {
                 self.support = Support::Yes;
+                self.answered();
+                self.waiting.retain(|model| *model != job.model);
                 match self.jobs.iter_mut().find(|known| known.id == job.id) {
                     Some(known) => *known = (*job).clone(),
                     None => self.jobs.insert(0, (*job).clone()),
@@ -284,45 +342,77 @@ impl Installs {
             ModelJobsUpdate::Older { state, requested } => {
                 self.support = Support::Older;
                 self.jobs.clear();
-                if requested
-                    && self
-                        .screen
-                        .as_ref()
-                        .is_some_and(|screen| screen.request.is_some())
+                if !requested {
+                    return None;
+                }
+                if self
+                    .screen
+                    .as_ref()
+                    .is_some_and(|screen| screen.request.is_some())
                 {
                     let screen = self.screen.take()?;
+                    self.waiting.clear();
                     return Some(Said::Older(Box::new(screen.row), state));
                 }
-                None
+                // An install kept in the background will not start.
+                let waiting = std::mem::take(&mut self.waiting);
+                (!waiting.is_empty()).then(|| {
+                    Said::Notice(format!("{} did not install. {state}", waiting.join(", ")))
+                })
             }
             ModelJobsUpdate::Away(state) => {
+                if state.is_none()
+                    && let Some(screen) = &mut self.screen
+                    && std::mem::take(&mut screen.note_clears)
+                {
+                    screen.note = None;
+                }
                 self.away = state;
                 None
             }
-            ModelJobsUpdate::InstallFailed(reason) => {
+            ModelJobsUpdate::InstallFailed { model, reason } => {
                 if let Some(screen) = &mut self.screen
-                    && screen.request.take().is_some()
+                    && screen.request.is_some()
+                    && screen.row.id == model
                 {
+                    screen.request = None;
                     screen.view = View::Result;
                     screen.selected = 0;
                     screen.note = Some(reason);
+                    screen.note_clears = false;
+                    return None;
                 }
-                self.away = None;
-                None
+                // No screen asks for it any more: an install kept in the
+                // background, or one whose screen closed meanwhile.
+                self.waiting.retain(|waiting| *waiting != model);
+                Some(Said::Notice(reason))
             }
-            ModelJobsUpdate::CancelFailed(reason) => {
-                if let Some(screen) = &mut self.screen {
+            ModelJobsUpdate::CancelFailed { reason, away } => match &mut self.screen {
+                Some(screen) => {
                     screen.stopping = false;
                     screen.note = Some(reason);
+                    screen.note_clears = away;
+                    None
                 }
-                None
-            }
+                None => Some(Said::Status(reason)),
+            },
+        }
+    }
+
+    /// The service answered: a note that said it was away goes.
+    fn answered(&mut self) {
+        if let Some(screen) = &mut self.screen
+            && std::mem::take(&mut screen.note_clears)
+        {
+            screen.note = None;
         }
     }
 
     /// Follow the screen's job in the jobs just read, and show its result
     /// once it ends. A stop the user asked for closes the screen instead,
-    /// with what is kept.
+    /// with what is kept. A result that replaces the stop question starts
+    /// on Done, so an Enter meant for the question does nothing it did
+    /// not ask.
     fn follow(&mut self) -> Option<Said> {
         let screen = self.screen.as_mut()?;
         if let Some(job) = &screen.job
@@ -339,10 +429,16 @@ impl Installs {
             self.screen = None;
             return Some(Said::Status(said));
         }
+        let asked = screen.view == View::Stop;
         screen.view = View::Result;
-        screen.selected = 0;
         screen.stopping = false;
         screen.note = None;
+        screen.note_clears = false;
+        screen.selected = if asked {
+            screen.choices().len().saturating_sub(1)
+        } else {
+            0
+        };
         None
     }
 }
@@ -371,8 +467,12 @@ impl Screen {
                             choices.push(Choice::Measure);
                         }
                     }
+                    // Hugging Face may answer the service next time, as after
+                    // a dropped connection; else the terminal's download may
+                    // get around it.
                     Some(job) if job.phase == ModelJobPhase::NeedsTerminal => {
-                        choices.push(Choice::DownloadHere);
+                        choices.push(Choice::TryAgain);
+                        choices.push(Choice::CopyDownload);
                     }
                     Some(job)
                         if job.phase == ModelJobPhase::Cancelled
@@ -411,7 +511,7 @@ impl Screen {
                 "Install again"
             }
             Choice::TryAgain => "Try again",
-            Choice::DownloadHere => "Download in this terminal",
+            Choice::CopyDownload => "Copy download command",
             Choice::Done => "Done",
         }
     }
@@ -430,15 +530,19 @@ impl Screen {
         self.selected = 0;
         self.stopping = false;
         self.note = None;
+        self.note_clears = false;
     }
 
     fn key(&mut self, key: KeyEvent, outbox: &mut Vec<Action>) -> Effect {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let cancel = key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c'));
-        if cancel {
+        let interrupt = ctrl && key.code == KeyCode::Char('c');
+        if key.code == KeyCode::Esc || interrupt {
             return match self.view {
                 View::Confirm | View::Result => Effect::Close,
+                // Ctrl+C keeps the job, so a second one quits Quip and
+                // leaves it to the service.
+                View::Progress | View::Stop if interrupt => Effect::Hide,
                 View::Progress => {
                     self.view = View::Stop;
                     self.selected = 0;
@@ -478,11 +582,15 @@ impl Screen {
                     self.note = None;
                     self.view = View::Progress;
                 } else {
-                    // The service has not taken it yet, so nothing runs.
+                    // The service has not answered it: it is not sent
+                    // again, and a job it started all the same is stopped.
                     if let Some(request) = self.request.take() {
                         outbox.push(Action::ModelJobs(ModelJobs::Forget(request.command_id)));
                     }
-                    return Effect::Close;
+                    return Effect::Closed(format!(
+                        "Stopped asking the Quip service to install {}.",
+                        safe_text(&row.id)
+                    ));
                 }
             }
             Choice::No => self.view = View::Progress,
@@ -498,13 +606,14 @@ impl Screen {
                     ),
                 };
             }
-            Choice::DownloadHere => {
+            Choice::CopyDownload => {
                 return Effect::Copy {
                     command: row.download.clone(),
                     notice: format!(
-                        "Run `{}` in a terminal to download {} there. It shows a privacy notice \
-                         before it continues from the Pirate Face mirror, which the Quip service \
-                         never uses, and keeps the files already downloaded.",
+                        "Run `{}` in another terminal to download {} there. If Hugging Face \
+                         fails again, it can continue from the Pirate Face mirror after a privacy \
+                         notice, when that fallback is on; the Quip service never uses the \
+                         mirror. The files already downloaded are kept.",
                         row.download, row.name
                     ),
                 };
@@ -513,20 +622,53 @@ impl Screen {
         Effect::Stay
     }
 
+    /// The title, which names what the job does: it may wait in the
+    /// queue, check its files, download or verify.
     fn title(&self) -> &'static str {
         let phase = self.job.as_ref().map(|job| job.phase);
         match self.view {
             View::Confirm => "Install model",
-            View::Stop => "Stop download?",
-            View::Progress if phase == Some(ModelJobPhase::Verifying) => "Verifying model",
-            View::Progress => "Downloading model",
+            View::Stop => match phase {
+                Some(ModelJobPhase::Downloading) => "Stop download?",
+                Some(ModelJobPhase::Verifying) => "Stop verifying?",
+                _ => "Stop install?",
+            },
+            View::Progress => match phase {
+                Some(ModelJobPhase::Downloading) => "Downloading model",
+                Some(ModelJobPhase::Verifying) => "Verifying model",
+                _ => "Installing model",
+            },
             View::Result => match phase {
                 Some(ModelJobPhase::Installed) => "Model installed",
-                Some(ModelJobPhase::Cancelled) => "Download stopped",
+                Some(ModelJobPhase::Cancelled) => "Install stopped",
                 Some(ModelJobPhase::Unknown) => "Installing model",
                 _ => "Install failed",
             },
         }
+    }
+
+    /// What the stop question says Yes stops, by what the job does, and
+    /// what the other choices do.
+    fn stop_text(&self) -> String {
+        let name = self.name();
+        let yes = match self.job.as_ref().map(|job| job.phase) {
+            None => {
+                return format!(
+                    "Yes stops asking the Quip service to install {name}; nothing has started \
+                     yet. No goes back, and Keep in background closes this screen while the \
+                     install waits for the service, which starts it when it answers."
+                );
+            }
+            Some(ModelJobPhase::Queued) => format!("Yes takes {name} out of the queue."),
+            Some(ModelJobPhase::Verifying) => format!("Yes stops verifying {name}."),
+            Some(ModelJobPhase::Downloading) => format!("Yes stops downloading {name}."),
+            Some(_) => format!("Yes stops installing {name}."),
+        };
+        format!(
+            "{yes} The files downloaded so far are kept, and installing it again continues from \
+             them. No goes back, and Keep in background closes this screen while the Quip \
+             service keeps installing it, with its progress in the footer."
+        )
     }
 
     fn rows(&self, width: u16, height: u16, away: Option<&str>) -> Vec<Line<'static>> {
@@ -557,18 +699,7 @@ impl Screen {
                 );
             }
             View::Progress => self.progress_rows(&mut rows, width, away),
-            View::Stop => push_words(
-                &mut rows,
-                &format!(
-                    "{} stops downloading. The files downloaded so far are kept, and installing \
-                     it again continues from them. Keep in background closes this screen while \
-                     the Quip service keeps downloading, with its progress in the footer.",
-                    self.name()
-                ),
-                " ",
-                width,
-                muted,
-            ),
+            View::Stop => push_words(&mut rows, &self.stop_text(), " ", width, muted),
             View::Result => self.result_rows(&mut rows, width),
         }
         let height = usize::from(height);
@@ -692,7 +823,7 @@ impl Screen {
         if self.stopping {
             push_words(
                 rows,
-                "Stopping the download; the files downloaded so far are kept.",
+                "Stopping the install; the files downloaded so far are kept.",
                 " ",
                 width,
                 muted,
@@ -735,15 +866,27 @@ impl Screen {
                     .to_owned(),
             }),
             ModelJobPhase::NeedsTerminal => Some(format!(
-                "Download in this terminal copies `{}`, which downloads it in a terminal \
-                 instead and can continue from the Pirate Face mirror after a privacy notice. \
-                 The files already downloaded are kept.",
+                "Try again asks the Quip service again. Copy download command copies `{}` to \
+                 run in another terminal; if Hugging Face fails there too, it can continue from \
+                 the Pirate Face mirror after a privacy notice, when that fallback is on. The \
+                 files already downloaded are kept.",
                 row.download
             )),
             ModelJobPhase::Cancelled if job.progress.present_bytes > 0 => {
                 Some("Install again continues from the files already downloaded.".into())
             }
             ModelJobPhase::Cancelled => None,
+            ModelJobPhase::Failed => match &job.failure {
+                Some(failure) if failure.kind == ModelFailureKind::DiskSpace => Some(
+                    "Free space there, then choose Try again; the files already downloaded are \
+                     kept."
+                        .into(),
+                ),
+                Some(failure) if failure.resumable => {
+                    Some("Try again continues from the files already downloaded.".into())
+                }
+                _ => job.next_step.clone(),
+            },
             _ => job.next_step.clone(),
         };
         if let Some(next) = next {
@@ -845,24 +988,40 @@ fn short_duration(seconds: u64) -> String {
 }
 
 impl App {
-    /// Enter on a curated row of `/model`: a running job's progress, an
-    /// install's confirmation, or, for a model this service cannot install,
-    /// what installs or switches to it, with the command copied.
+    /// Enter on a curated row of `/model`: a running job's progress, a
+    /// failed job's result, an install's confirmation, or, for a model this
+    /// service cannot install, what installs or switches to it, with the
+    /// command copied.
     pub(super) fn catalog_enter(&mut self, actions: &mpsc::Sender<Action>, row: CatalogRow) {
-        self.enter_catalog_row(row);
+        self.enter_catalog_row(row, true);
         self.send_install_requests(actions);
     }
 
-    fn enter_catalog_row(&mut self, row: CatalogRow) {
+    /// Open the screen for `row`, with `failed` its failed job's result
+    /// rather than the confirmation.
+    fn enter_catalog_row(&mut self, row: CatalogRow, failed: bool) {
         if row.job.is_some() || row.installable() {
-            self.models.installs.open(row);
+            self.models.installs.open(row, failed);
             self.status.clear();
         } else if !self.models.installs.supported() && row.install_state() {
-            let state = quip_types::models::older_service_state(Some(&row.id));
-            self.catalog_notice(row, Some(state));
+            self.catalog_notice(row, Some(older_service_note()));
         } else {
             self.catalog_notice(row, None);
         }
+    }
+
+    /// The command that downloads `model` in a terminal, as `/model` names
+    /// it, with the config directory a chat started with.
+    fn download_command(&self, model: &str) -> String {
+        match self.models.catalog.latest.clone().flatten() {
+            Some(crate::settings::ModelCatalog::Managed(curated)) => curated
+                .models
+                .into_iter()
+                .find(|entry| entry.id == model)
+                .map(|entry| entry.download),
+            _ => None,
+        }
+        .unwrap_or_else(|| format!("quip model download {model}"))
     }
 
     /// `/model install ID`: the confirmation, or a running job's progress,
@@ -893,16 +1052,23 @@ impl App {
         };
         self.status.clear();
         let view = self.models.installs.panel_view();
-        let row = match self.models.catalog.latest.clone().flatten() {
+        let row = match self.models.catalog.latest.clone() {
             None => {
+                self.status = format!(
+                    "Could not read the curated models; /model install {} tries again.",
+                    safe_text(&id)
+                );
+                return;
+            }
+            Some(None) => {
                 self.status = "Quip offers no curated models to install on this platform.".into();
                 return;
             }
-            Some(ModelCatalog::ExternalEndpoint) => {
+            Some(Some(ModelCatalog::ExternalEndpoint)) => {
                 self.status = "Models are managed by your inference server.".into();
                 return;
             }
-            Some(ModelCatalog::Managed(curated)) => curated
+            Some(Some(ModelCatalog::Managed(curated))) => curated
                 .models
                 .iter()
                 .find(|model| model.id == id)
@@ -915,7 +1081,9 @@ impl App {
             );
             return;
         };
-        self.enter_catalog_row(row);
+        // The command asks to install, so a failed job's result gives way
+        // to the confirmation.
+        self.enter_catalog_row(row, false);
     }
 
     /// A key while an install screen shows.
@@ -931,15 +1099,29 @@ impl App {
                 self.status.clear();
                 self.refresh_panel_installs();
             }
+            Effect::Closed(status) => {
+                installs.screen = None;
+                self.status = status;
+                self.refresh_panel_installs();
+            }
             Effect::Hide => {
                 // `/model` closes too, so the footer shows the progress.
-                let name = screen.name().to_owned();
+                // The status names the ID, short enough for 80 columns.
+                let id = screen.row.id.clone();
+                let model = safe_text(&id);
+                let started = screen.job.is_some();
+                let request = screen.request.is_some();
                 installs.screen = None;
                 self.models.modal = None;
-                self.status = format!(
-                    "{} keeps downloading in the Quip service; /model shows its progress.",
-                    safe_text(&name)
-                );
+                self.status = if started {
+                    format!("{model} keeps installing in the Quip service; the footer shows it.")
+                } else if request {
+                    installs.waiting.retain(|waiting| *waiting != id);
+                    installs.waiting.push(id);
+                    format!("{model} installs once the Quip service answers; the footer shows it.")
+                } else {
+                    String::new()
+                };
             }
             Effect::UseForAll(model) => {
                 if self.open_settings_model(&model) {
@@ -975,35 +1157,65 @@ impl App {
         Some(screen.rows(width, height, installs.away.as_deref()))
     }
 
-    /// The jobs, or what became of a request about them.
+    /// The jobs, or what became of a request about them. A job this
+    /// terminal saw running that ends with no screen showing it, as one
+    /// kept in the background or started elsewhere, says how it ended.
     pub(in crate::app) fn model_jobs_update(&mut self, update: ModelJobsUpdate) {
-        let before: Vec<_> = self
-            .models
-            .installs
+        let installs = &self.models.installs;
+        let before: Vec<_> = installs
             .jobs
             .iter()
             .filter(|job| running(job.phase))
             .map(|job| job.id)
             .collect();
+        // The screen's job ends on the screen, or with its own status.
+        let followed = installs
+            .screen
+            .as_ref()
+            .and_then(|screen| screen.job.as_ref())
+            .map(|job| job.id);
         let said = self.models.installs.update(update);
+        let installs = &self.models.installs;
+        let ended: Vec<ModelJob> = installs
+            .jobs
+            .iter()
+            .filter(|job| before.contains(&job.id) && !running(job.phase))
+            .cloned()
+            .collect();
+        let gone = before
+            .iter()
+            .any(|id| !installs.jobs.iter().any(|job| job.id == *id));
+        let shown = installs
+            .screen
+            .as_ref()
+            .and_then(|screen| screen.job.as_ref())
+            .map(|job| job.id);
         // A job that ended changed the files: the panel reads them again.
-        let ended = before.iter().any(|id| {
-            !self
-                .models
-                .installs
-                .jobs
-                .iter()
-                .any(|job| job.id == *id && running(job.phase))
-        });
-        if ended && self.models.modal.is_some() {
+        if (gone || !ended.is_empty()) && self.models.modal.is_some() {
             self.read_model_catalog();
         }
+        let notices: Vec<String> = ended
+            .iter()
+            .filter(|job| Some(job.id) != followed && Some(job.id) != shown)
+            .filter_map(|job| ended_notice(job, &self.download_command(&job.model)))
+            .collect();
         match said {
             Some(Said::Older(row, state)) => self.catalog_notice(*row, Some(state)),
             Some(Said::Status(status)) => self.status = safe_text(&status),
+            Some(Said::Notice(notice)) => self.install_notice(&notice),
             None => {}
         }
+        for notice in notices {
+            self.install_notice(&notice);
+        }
         self.refresh_panel_installs();
+    }
+
+    /// Say how something the user started ended, as a transcript notice,
+    /// which wraps at words and stays; it shows above `/model` too, whose
+    /// row says the same.
+    fn install_notice(&mut self, notice: &str) {
+        self.notice(safe_text(notice));
     }
 
     /// Show the jobs in `/model`'s list.
@@ -1057,6 +1269,47 @@ impl App {
     }
 }
 
+/// How a job that ended with no screen showing it ended, and what to do
+/// next in this terminal: `download` downloads the model in another one.
+fn ended_notice(job: &ModelJob, download: &str) -> Option<String> {
+    let (model, message) = (&job.model, job.message.trim_end());
+    Some(match job.phase {
+        ModelJobPhase::Installed => match &job.next_step {
+            Some(next) => format!("{message} {next}"),
+            None => message.to_owned(),
+        },
+        ModelJobPhase::NeedsTerminal => format!(
+            "{model} did not install: {message} /model install {model} asks the service again, \
+             or run `{download}` in another terminal; if Hugging Face fails there too, it can \
+             continue from the Pirate Face mirror after a privacy notice, when that fallback is \
+             on."
+        ),
+        ModelJobPhase::Failed => {
+            let next = match &job.failure {
+                Some(failure) if failure.kind == ModelFailureKind::DiskSpace => Some(format!(
+                    "Free space there, then /model install {model} tries again; the files \
+                     already downloaded are kept."
+                )),
+                Some(failure) if failure.resumable => Some(format!(
+                    "/model install {model} tries again, continuing from the files already \
+                     downloaded."
+                )),
+                _ => job.next_step.clone(),
+            };
+            match next {
+                Some(next) => format!("{model} did not install: {message} {next}"),
+                None => format!("{model} did not install: {message}"),
+            }
+        }
+        ModelJobPhase::Cancelled if job.progress.present_bytes > 0 => format!(
+            "The install of {model} stopped: {message} /model install {model} continues from \
+             the files already downloaded."
+        ),
+        ModelJobPhase::Cancelled => format!("The install of {model} stopped: {message}"),
+        _ => return None,
+    })
+}
+
 impl CatalogRow {
     /// Whether Enter installs the model through the service: the service
     /// may take installs, and its files are not all verified yet.
@@ -1089,12 +1342,23 @@ impl CatalogRow {
         }
     }
 
+    /// The failed job a row shows: its model's newest, while nothing
+    /// installs it.
+    pub(super) fn shown_failure(&self) -> Option<&ModelJob> {
+        self.failed
+            .as_ref()
+            .filter(|_| self.job.is_none() && self.install_state())
+    }
+
     /// What the panel says under the list for a row Enter installs, or
-    /// whose job runs.
+    /// whose job runs or failed.
     pub(super) fn install_detail(&self) -> String {
         let (name, size) = (&self.name, &self.size);
         if let Some(job) = &self.job {
             return format!("{} Enter shows its progress.", job.message.trim_end());
+        }
+        if let Some(job) = self.shown_failure() {
+            return format!("{} Enter shows what to do next.", job.message.trim_end());
         }
         let install = match &self.state {
             CatalogModelState::Partial(present) => format!(

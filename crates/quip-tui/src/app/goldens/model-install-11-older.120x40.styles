@@ -23,8 +23,8 @@ cursor hidden
 5 1..90 fg=#7f7f7f
 8 1..116 fg=#7f7f7f
 9 1..119 fg=#7f7f7f
-10 1..118 fg=#7f7f7f
-11 1..54 fg=#7f7f7f
+10 1..119 fg=#7f7f7f
+11 1..8 fg=#7f7f7f
 35 0..120 fg=#d51dd4
 36 0..1 reversed
 37 0..120 fg=#d51dd4
