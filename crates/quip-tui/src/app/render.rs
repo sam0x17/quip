@@ -330,10 +330,7 @@ impl App {
         }
         let open_chat = self.session.as_ref().map(|session| super::probe::OpenChat {
             name: &session.name,
-            used: self
-                .usage
-                .as_ref()
-                .map_or(0, |usage| prompt_tokens(usage) + usage.output),
+            used: self.context_used(),
             ceiling: self
                 .models
                 .state()
@@ -676,6 +673,14 @@ impl App {
         self.live_drawn = drawn;
         self.draw_focus(&mut lines, offset);
         (lines, prompts)
+    }
+
+    /// The context the chat's last saved request used, its prompt and
+    /// reply, or 0 before any.
+    pub(super) fn context_used(&self) -> u64 {
+        self.usage
+            .as_ref()
+            .map_or(0, |usage| prompt_tokens(usage) + usage.output)
     }
 
     /// Whether the logo is on screen when the first row shown is

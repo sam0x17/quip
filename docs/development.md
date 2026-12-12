@@ -764,16 +764,21 @@ automatic:
   stopped the engine. The automatic update that a terminal chat starts runs
   in the background and says nothing, and an update from an earlier build
   runs that build's update code, so the terminal chat says it instead: once
-  for each such ceiling, when it attaches a chat or finds the relaunched
-  daemon at its next refresh, it names the ceiling, the compaction of longer
-  chats and `quip probe`. Other clients, such as print mode, do not. A pin
-  keeps the old limit. Each launch writes the ceiling as every alias's
-  `max_context_window` and the sampling default, with an output limit of an
-  eighth of it, at most the model's 32,768 tokens; chat requests use the
-  same limit for the chat's ceiling. The 131,072-token fallback below 128 GiB
-  therefore allows 16,384 output tokens rather than 32,768, as any ceiling
-  below 262,144 does. Builds before this one refuse a managed oMLX file that
-  sets it, so remove the line before rolling back to one.
+  for each such ceiling, and not again for a new reason, when it finds the
+  relaunched daemon at its next refresh, it names the ceiling, the compaction
+  of longer chats and `/probe`. A chat it starts on or attaches at such a
+  ceiling is left to the capacity banner, when it is offered, the footer and
+  `/model`, which also gives the daemon's reason, unless the chat's last
+  request already passed its compaction point, as `/probe` reckons it, so that
+  its next turn compacts it; with automatic compaction off it is not told.
+  Other clients, such as print mode, do not. A pin keeps the old limit. Each
+  launch writes the ceiling as every alias's `max_context_window` and the
+  sampling default, with an output limit of an eighth of it, at most the
+  model's 32,768 tokens; chat requests use the same limit for the chat's
+  ceiling. The 131,072-token fallback below 128 GiB therefore allows 16,384
+  output tokens rather than 32,768, as any ceiling below 262,144 does. Builds
+  before this one refuse a managed oMLX file that sets it, so remove the line
+  before rolling back to one.
 - Managed llama.cpp `context_tokens`: without it, a matching receipt sets the
   router's `ctx-size`, up to the model limit, and without one the shipped
   default of 32,768 tokens applies.
@@ -6573,12 +6578,15 @@ the background once a chat opens, when `/model` opens, after a settings save
 and on a new connection, so a restarted daemon or a probe started elsewhere
 shows, and asks a running probe for its progress once a second however the
 daemon answers. A daemon that refuses a background read, such as an older
-one, is said once on the status line, not in the transcript. Once
-per daemon start, a chat on a managed engine whose
-automatic context is not measured shows `This host's capacity is not measured: chats use a conservative
-262,144-token context. /probe measures it (about 8 minutes, usually under 20,
-at most 45).` above the editor. Esc on an empty editor dismisses it for that
-daemon, also in terminals opened later.
+one, is said once on the status line, not in the transcript. Once per daemon
+start, a chat on a managed engine whose automatic context is not measured
+shows `Capacity not measured: conservative 262,144-token context. /probe
+measures it (about 8 min).` above the editor, in one row at 120 columns and
+two at 80. With `auto_probe = "idle"` it reads `Daemon probes after 10 idle
+min; /probe now` in place of `/probe measures it`. The plan `/probe` opens
+gives the full duration, about 8 minutes, usually under 20, at most 45, before
+anything starts. Esc on an empty editor dismisses it for that daemon, also in
+terminals opened later.
 
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
