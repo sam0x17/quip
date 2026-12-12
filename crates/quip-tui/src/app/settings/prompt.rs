@@ -2,11 +2,13 @@
 //! editor takes. Enter opens it in the configured external editor, or,
 //! with none configured, shows it read-only with how to edit it.
 
-use super::{Modal, Mode, error_height, hint, push_text};
-use crate::external_editor;
+use super::{Modal, Mode, error_height, hint, padded_text, push_text};
+use crate::{external_editor, transcript::safe_text_whole};
 use crossterm::event::{KeyCode, KeyEvent};
 use quip_types::{MAX_SYSTEM_PROMPT_BYTES, PromptTooLarge};
 use ratatui::{style::Style, text::Line};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// The longest prompt the panel edits inline. A longer one, up to
 /// [`MAX_SYSTEM_PROMPT_BYTES`], is edited in an external editor.
@@ -23,9 +25,6 @@ const TITLE: &str = "System prompt additions";
 const LONG_PROMPT_HINT: &str = "Edit prompts over 64 KiB with an external editor \
      (Ctrl+G settings) or quip settings update --system-prompt-stdin.";
 
-/// The read-only view scrolls by this many lines a page.
-const PAGE_LINES: usize = 10;
-
 /// The custom prompt's trip through an external editor.
 #[derive(Default)]
 pub(super) enum External {
@@ -35,6 +34,89 @@ pub(super) enum External {
     Ready(Box<external_editor::Edit>),
     /// The editor runs, and its result replaces the draft's prompt.
     Running,
+}
+
+/// The read-only view of the prompt. It scrolls by row, so a paragraph
+/// longer than the screen can be read to its end, and wraps the prompt
+/// again only when the width changes, since a 1 MiB prompt takes a while.
+pub(super) struct View {
+    /// The prompt, terminal-safe.
+    text: String,
+    /// How many lines the prompt has.
+    lines: usize,
+    /// The width `rows` are wrapped to; 0 before the view is first drawn.
+    width: u16,
+    rows: Vec<Row>,
+    /// The first row shown.
+    first: usize,
+    /// How many rows of the prompt the view last showed. A page scrolls
+    /// by this many.
+    room: usize,
+}
+
+/// One row of the view: its bytes in [`View::text`] and the line, from 0,
+/// that it belongs to.
+struct Row {
+    start: usize,
+    end: usize,
+    line: usize,
+}
+
+impl View {
+    fn new(prompt: &str) -> Self {
+        let text = safe_text_whole(prompt);
+        Self {
+            lines: text.lines().count(),
+            text,
+            width: 0,
+            rows: Vec::new(),
+            first: 0,
+            room: 0,
+        }
+    }
+
+    /// The first row of the last page, which the end shows full.
+    fn last_first(&self) -> usize {
+        self.rows.len().saturating_sub(self.room)
+    }
+
+    /// Wraps the prompt to `width` as the panel wraps its text, each row
+    /// one column in, and keeps the text that was at the top in view.
+    fn wrap(&mut self, width: u16) {
+        let top = self.rows.get(self.first).map_or(0, |row| row.start);
+        let columns = usize::from(width).saturating_sub(2).max(1);
+        self.rows.clear();
+        let mut offset = 0;
+        for (line, piece) in self.text.split_inclusive('\n').enumerate() {
+            let content = piece.strip_suffix('\n').unwrap_or(piece);
+            let mut start = offset;
+            let mut used = 0;
+            for (index, grapheme) in content.grapheme_indices(true) {
+                let width = grapheme.width();
+                if used + width > columns && used > 0 {
+                    self.rows.push(Row {
+                        start,
+                        end: offset + index,
+                        line,
+                    });
+                    start = offset + index;
+                    used = 0;
+                }
+                used += width;
+            }
+            self.rows.push(Row {
+                start,
+                end: offset + content.len(),
+                line,
+            });
+            offset += piece.len();
+        }
+        self.width = width;
+        self.first = self
+            .rows
+            .partition_point(|row| row.start <= top)
+            .saturating_sub(1);
+    }
 }
 
 /// The editor the user configured: `external_editor` in settings, then
@@ -60,7 +142,8 @@ impl Modal {
     /// one. Says whether the terminal should hand over to the editor.
     fn open_long_prompt(&mut self, editor: Option<String>) -> bool {
         let Some(command) = editor else {
-            self.show(Mode::Prompt(0));
+            let view = View::new(&self.draft.system_prompt);
+            self.show(Mode::Prompt(Box::new(view)));
             return false;
         };
         match external_editor::Edit::prepare(
@@ -124,57 +207,64 @@ impl Modal {
         }
     }
 
-    /// A key in the read-only view, which scrolls by line or page.
+    /// A key in the read-only view, which scrolls by row or page. Before
+    /// the view is first drawn its rows are unknown, so drawing it keeps
+    /// the first row in range.
     pub(super) fn prompt_key(&mut self, key: KeyEvent) {
-        let Mode::Prompt(first) = &mut self.mode else {
+        let Mode::Prompt(view) = &mut self.mode else {
             return;
         };
-        let last = self.draft.system_prompt.lines().count().saturating_sub(1);
-        *first = match key.code {
+        let first = view.first;
+        let page = view.room.max(1);
+        view.first = match key.code {
             KeyCode::Up | KeyCode::Char('k') => first.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => *first + 1,
-            KeyCode::PageUp => first.saturating_sub(PAGE_LINES),
-            KeyCode::PageDown => *first + PAGE_LINES,
+            KeyCode::Down | KeyCode::Char('j') => first.saturating_add(1),
+            KeyCode::PageUp => first.saturating_sub(page),
+            KeyCode::PageDown => first.saturating_add(page),
             KeyCode::Home => 0,
-            KeyCode::End => last,
-            _ => *first,
+            KeyCode::End => usize::MAX,
+            _ => first,
+        };
+        if view.width > 0 {
+            view.first = view.first.min(view.last_first());
         }
-        .min(last);
     }
 
-    /// The read-only view from line `first` of the prompt.
+    /// The read-only view from its first row, followed by the line that
+    /// row belongs to.
     pub(super) fn prompt_rows(
-        &self,
+        &mut self,
         rows: &mut Vec<Line<'static>>,
-        first: usize,
         (width, height): (u16, u16),
         accent: Style,
         muted: Style,
     ) {
+        let error = error_height(self.error.as_deref(), width, muted);
+        let Mode::Prompt(view) = &mut self.mode else {
+            return;
+        };
         push_text(rows, TITLE, " ", width, accent);
         rows.push(Line::raw(""));
         push_text(rows, LONG_PROMPT_HINT, " ", width, muted);
         rows.push(Line::raw(""));
         // Room for the position, a blank row, the controls, the bottom
         // padding and any error.
-        let room = usize::from(height)
-            .saturating_sub(rows.len() + 4 + error_height(self.error.as_deref(), width, muted))
+        view.room = usize::from(height)
+            .saturating_sub(rows.len() + 4 + error)
             .max(1);
-        let mut body = Vec::new();
-        for line in self.draft.system_prompt.lines().skip(first) {
-            if body.len() >= room {
-                break;
-            }
-            match line {
-                "" => body.push(Line::raw("")),
-                line => push_text(&mut body, line, " ", width, Style::default()),
-            }
+        if view.width != width {
+            view.wrap(width);
         }
-        body.truncate(room);
-        rows.extend(body);
-        let total = self.draft.system_prompt.lines().count();
+        view.first = view.first.min(view.last_first());
+        for row in view.rows.iter().skip(view.first).take(view.room) {
+            rows.push(match &view.text[row.start..row.end] {
+                "" => Line::raw(""),
+                text => padded_text(format!(" {text}"), Style::default()),
+            });
+        }
+        let line = view.rows.get(view.first).map_or(0, |row| row.line + 1);
         rows.push(Line::styled(
-            format!("   line {} of {total}", (first + 1).min(total)),
+            format!("   line {line} of {}", view.lines),
             muted,
         ));
         rows.push(Line::raw(""));
@@ -311,9 +401,17 @@ mod tests {
         );
     }
 
+    /// The read-only view's first row.
+    fn first(modal: &Modal) -> usize {
+        match &modal.mode {
+            Mode::Prompt(view) => view.first,
+            _ => panic!("the read-only view is not open"),
+        }
+    }
+
     /// Without an editor the prompt shows read-only with how to edit it,
-    /// scrolls by line and page within its lines, and Escape goes back to
-    /// its row.
+    /// scrolls by row and by page, stops with the last page full, and
+    /// Escape goes back to its row.
     #[test]
     fn without_an_editor_a_long_prompt_shows_read_only_and_scrolls() {
         let (_, mut modal) = fixture(false);
@@ -332,25 +430,109 @@ mod tests {
             rows[5].starts_with(" Rule 1: keep each change small."),
             "{rows:?}"
         );
-        assert!(rows.len() <= 24, "{}", rows.len());
-        assert!(rows.contains(&"   line 1 of 800".to_owned()), "{rows:?}");
+        assert_eq!(rows.len(), 24);
+        assert!(rows[19].starts_with(" Rule 15: "), "{rows:?}");
+        assert_eq!(rows[20], "   line 1 of 800");
         assert_eq!(rows[rows.len() - 2], " ↑↓ scroll  escape/ctrl+c back");
 
+        // A page is the 15 rows the view shows.
         modal.key(key(KeyCode::Down));
         modal.key(key(KeyCode::PageDown));
         let rows = text(&modal.rows(120, 24, Style::default(), Style::default()).0);
-        assert!(rows[5].starts_with(" Rule 12: "), "{rows:?}");
-        assert!(rows.contains(&"   line 12 of 800".to_owned()));
+        assert!(rows[5].starts_with(" Rule 17: "), "{rows:?}");
+        assert_eq!(rows[20], "   line 17 of 800");
         modal.key(key(KeyCode::End));
         modal.key(key(KeyCode::Down));
-        assert!(matches!(modal.mode, Mode::Prompt(799)));
+        modal.key(key(KeyCode::PageDown));
+        assert_eq!(first(&modal), 785);
+        let rows = text(&modal.rows(120, 24, Style::default(), Style::default()).0);
+        assert!(rows[19].starts_with(" Rule 800: "), "{rows:?}");
         modal.key(key(KeyCode::Home));
         modal.key(key(KeyCode::Up));
-        assert!(matches!(modal.mode, Mode::Prompt(0)));
+        modal.key(key(KeyCode::PageUp));
+        assert_eq!(first(&modal), 0);
 
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
         assert!(matches!(modal.mode, Mode::Main));
         assert_eq!(modal.selected, modal.main_index(MainRow::Prompt));
+    }
+
+    /// A prompt written as one paragraph wraps to far more rows than the
+    /// screen holds. The view scrolls through them to the last word and
+    /// shows the paragraph whole, terminal-safe and not cut short.
+    #[test]
+    fn a_paragraph_longer_than_the_screen_scrolls_to_its_last_word() {
+        let (_, mut modal) = fixture(false);
+        let mut paragraph = String::from("FIRST\t\u{1b}[31mred\u{1b}[0m ");
+        paragraph.push_str(&"keep each change small and say why. ".repeat(2_000));
+        paragraph.push_str("ENDMARKER");
+        modal.draft.system_prompt = paragraph;
+        assert!(modal.long_prompt());
+        assert!(!modal.open_long_prompt(None));
+        let draw =
+            |modal: &mut Modal| text(&modal.rows(120, 24, Style::default(), Style::default()).0);
+        let rows = draw(&mut modal);
+        assert!(rows[5].starts_with(" FIRST    red keep each"), "{rows:?}");
+        assert_eq!(rows[20], "   line 1 of 1");
+
+        let mut pages = 0;
+        let rows = loop {
+            let rows = draw(&mut modal);
+            if rows.iter().any(|row| row.contains("ENDMARKER")) {
+                break rows;
+            }
+            modal.key(key(KeyCode::PageDown));
+            pages += 1;
+            assert!(pages < 100, "the end is never shown");
+        };
+        assert!(pages > 30, "{pages}");
+        assert!(rows[19].ends_with("ENDMARKER"), "{rows:?}");
+        assert_eq!(rows[20], "   line 1 of 1");
+        let last = first(&modal);
+        modal.key(key(KeyCode::Up));
+        assert!(!draw(&mut modal).iter().any(|row| row.contains("ENDMARKER")));
+        modal.key(key(KeyCode::End));
+        assert_eq!(first(&modal), last);
+        modal.key(key(KeyCode::Home));
+        assert!(draw(&mut modal)[5].starts_with(" FIRST"));
+
+        let Mode::Prompt(view) = &modal.mode else {
+            unreachable!()
+        };
+        let shown: String = view
+            .rows
+            .iter()
+            .map(|row| &view.text[row.start..row.end])
+            .collect();
+        assert_eq!(shown, safe_text_whole(&modal.draft.system_prompt));
+        assert!(shown.starts_with("FIRST    red keep") && shown.ends_with("why. ENDMARKER"));
+        assert!(view.rows.iter().all(|row| row.end - row.start <= 118));
+    }
+
+    /// The rows follow the panel's width, and the text at the top stays
+    /// there when the width changes.
+    #[test]
+    fn a_new_width_wraps_the_prompt_again_and_keeps_its_top_line() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.system_prompt = long_prompt(800);
+        assert!(!modal.open_long_prompt(None));
+        modal.rows(120, 24, Style::default(), Style::default());
+        for _ in 0..99 {
+            modal.key(key(KeyCode::Down));
+        }
+        let rows = text(&modal.rows(60, 24, Style::default(), Style::default()).0);
+        let body = rows
+            .iter()
+            .position(|row| row.starts_with(" Rule "))
+            .expect("the prompt's rows");
+        assert!(rows[body].starts_with(" Rule 100: keep"), "{rows:?}");
+        assert_eq!(
+            rows[body + 1],
+            " keep each change small. keep each change small. "
+        );
+        assert!(rows[body + 2].starts_with(" Rule 101: keep"), "{rows:?}");
+        assert!(rows.contains(&"   line 100 of 800".to_owned()), "{rows:?}");
+        assert_eq!(first(&modal), 198);
     }
 
     /// The edited file replaces the draft's prompt without the newline the

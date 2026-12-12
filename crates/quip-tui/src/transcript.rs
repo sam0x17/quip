@@ -2869,6 +2869,14 @@ pub(crate) fn safe_text(text: &str) -> String {
     output
 }
 
+/// [`safe_text`] for all of `text`, without its bounds, for a caller that
+/// limits the size itself, such as `/settings` showing a custom prompt of up
+/// to 1 MiB read-only.
+pub(crate) fn safe_text_whole(text: &str) -> String {
+    let mut scan = usize::MAX;
+    sanitize(text, usize::MAX, &mut scan).0
+}
+
 /// Rows for a `Text` component with one column of padding: terminal-safe
 /// text wrapped at word boundaries, a long word broken where it must be.
 pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {

@@ -333,9 +333,9 @@ enum Mode {
     ModelLevel(usize),
     Info(info::Page),
     Edit(Box<Edit>),
-    /// The custom prompt, read-only from this line, when it is too long to
-    /// edit inline and no external editor is configured.
-    Prompt(usize),
+    /// The custom prompt, read-only, when it is too long to edit inline
+    /// and no external editor is configured.
+    Prompt(Box<prompt::View>),
 }
 
 #[derive(Clone, Copy)]
@@ -1976,9 +1976,7 @@ impl Modal {
                     rows.push(Line::raw(""));
                     rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
                 }
-                Mode::Prompt(first) => {
-                    self.prompt_rows(&mut rows, *first, (width, height), accent, muted);
-                }
+                Mode::Prompt(_) => self.prompt_rows(&mut rows, (width, height), accent, muted),
                 Mode::Edit(edit) => {
                     push_text(&mut rows, &edit.field.title(), " ", width, accent);
                     rows.push(Line::raw(""));
