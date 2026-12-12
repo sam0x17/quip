@@ -2336,6 +2336,78 @@ fn restart_daemon(directory: &std::path::Path, listener: UnixListener) -> UnixLi
     listener
 }
 
+/// A launch started with its output piped, read on threads of their own.
+struct Watched {
+    child: Child,
+    /// Each line of the watched stream as it comes.
+    lines: mpsc::Receiver<String>,
+    stdout: std::thread::JoinHandle<String>,
+    stderr: std::thread::JoinHandle<String>,
+}
+
+/// Starts `command` with its output piped, watching stdout when `json`
+/// and stderr otherwise.
+fn watch(mut command: ProcessCommand, json: bool) -> Watched {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (sender, lines) = mpsc::channel();
+    let read = |stream: Box<dyn Read + Send>, sender: Option<mpsc::Sender<String>>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            for line in BufReader::new(stream).lines() {
+                let line = line.unwrap();
+                if let Some(sender) = &sender {
+                    let _ = sender.send(line.clone());
+                }
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        })
+    };
+    let stdout = read(
+        Box::new(child.stdout.take().unwrap()),
+        json.then(|| sender.clone()),
+    );
+    let stderr = read(
+        Box::new(child.stderr.take().unwrap()),
+        (!json).then_some(sender),
+    );
+    Watched {
+        child,
+        lines,
+        stdout,
+        stderr,
+    }
+}
+
+impl Watched {
+    /// The watched stream's first line. A launch that says nothing within
+    /// 20 seconds is stopped.
+    fn first_line(&mut self) -> String {
+        match self.lines.recv_timeout(Duration::from_secs(20)) {
+            Ok(line) => line,
+            Err(error) => {
+                let _ = self.child.kill();
+                panic!("the launch said nothing while it waited: {error}");
+            }
+        }
+    }
+
+    /// Waits for the launch to exit, and returns its status and output.
+    fn finish(mut self) -> (std::process::ExitStatus, String, String) {
+        let status = self.child.wait().unwrap();
+        (
+            status,
+            self.stdout.join().unwrap(),
+            self.stderr.join().unwrap(),
+        )
+    }
+}
+
 /// Runs print mode with `flags` against a daemon that drains to stop when
 /// the turn is sent and a next daemon that takes the same command.
 fn print_across_an_update(flags: &[&str]) -> std::process::Output {
@@ -2553,6 +2625,123 @@ fn a_trust_read_refused_during_an_update_is_read_again_on_the_next_daemon() {
             quip_runtime::chat_setup::UNTRUSTED_NOTICE
         )
     );
+}
+
+/// A `--session` launch that starts after an update has stopped the old
+/// daemon looks the chat up only once the next daemon answers. It waits
+/// for that daemon, saying so as print mode says its own waits, instead of
+/// exiting 8 at once, and the turn then runs there.
+#[test]
+fn a_session_launch_that_starts_during_an_update_waits_for_the_next_daemon() {
+    for json in [false, true] {
+        let fixture = Fixture::new();
+        updating_service(&fixture);
+        let mut command = fixture.base_command();
+        command
+            .args(if json {
+                ["--json"].as_slice()
+            } else {
+                ["--print", "--verbose"].as_slice()
+            })
+            .arg("--session")
+            .arg(fixture.session.id.to_string())
+            .arg("test input");
+        // No daemon listens when the launch starts.
+        let Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        } = fixture;
+        drop(listener);
+        let socket = directory.path().join("daemon.sock");
+        std::fs::remove_file(&socket).unwrap();
+        let mut launch = watch(command, json);
+        // The next daemon listens only once the launch says it waits.
+        let first = launch.first_line();
+        if json {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&first).unwrap(),
+                serde_json::json!({"version": 1, "type": "status", "state": "daemon_updating", "revision": "1e0240e8"})
+            );
+        } else {
+            assert_eq!(first, "quip: Updating Quip to 1e0240e8…");
+        }
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let fixture = Fixture {
+                directory,
+                listener,
+                session,
+                branch,
+            };
+            // The lookup's connection, then print mode's own.
+            let (mut stream, run, request) = fixture.prepare(
+                fixture.open(),
+                Message::text(Role::User, "test input"),
+                true,
+            );
+            let ClientAction::StartTurn(turn) = &request.action else {
+                unreachable!()
+            };
+            reply(&mut stream, &request, receipt(turn.id, &run));
+            loop {
+                let request = read(&mut stream);
+                match request.action {
+                    ClientAction::ReadEvents { .. } => {
+                        reply(
+                            &mut stream,
+                            &request,
+                            ServerResult::Events(vec![
+                                node(
+                                    &run,
+                                    12,
+                                    NodePayload::Message(Message::text(
+                                        Role::Assistant,
+                                        "after the update",
+                                    )),
+                                ),
+                                ended(&run, 13, RunState::Completed),
+                            ]),
+                        );
+                        break;
+                    }
+                    ClientAction::GetTurnPreview { .. } => {
+                        reply(&mut stream, &request, ServerResult::TurnPreview(None))
+                    }
+                    action => panic!("unexpected request {action:?}"),
+                }
+            }
+            drop(fixture);
+        });
+        let (status, stdout, stderr) = launch.finish();
+        server.join().unwrap();
+        assert!(status.success(), "json: {json}: {stderr}");
+        if json {
+            // The states come first, as status records.
+            let records: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                records[0],
+                serde_json::json!({"version": 1, "type": "status", "state": "daemon_updating", "revision": "1e0240e8"})
+            );
+            assert_eq!(
+                records[1],
+                serde_json::json!({"version": 1, "type": "status", "state": "daemon_reconnected"})
+            );
+            assert_eq!(records[2]["type"], "session_start");
+            assert_eq!(stderr, "");
+        } else {
+            assert_eq!(stdout, "after the update\n");
+            assert_eq!(
+                stderr,
+                "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+            );
+        }
+    }
 }
 
 #[test]

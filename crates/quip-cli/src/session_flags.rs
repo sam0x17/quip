@@ -3,12 +3,16 @@
 //! A value names a chat by its whole ID or the start of it, or a session
 //! file. The chat is found before the model flags resolve, so a value that
 //! matches nothing stops the process first, with `No session found matching
-//! '<value>'`. Without a daemon it is looked up only when it opens, which
-//! then reports the missing daemon, so the flags' errors come first. A file
-//! is imported, and a fork made, only once the prompt is read, so a refused
-//! flag or a missing prompt leaves no new chat behind.
+//! '<value>'`. Without a daemon, or while one goes away, it is looked up
+//! only when it opens, so the flags' errors come first; opening it then
+//! waits through an update or restart of the daemon as print mode and the
+//! terminal do. A file is imported, and a fork made, only once the prompt is
+//! read, so a refused flag or a missing prompt leaves no new chat behind.
 
-use crate::{diagnostics::Failure, exit};
+use crate::{
+    diagnostics::Failure,
+    launch_wait::{LaunchWait, is_outage},
+};
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
     chat_setup::Diagnostic,
@@ -87,10 +91,11 @@ impl Named {
     }
 }
 
-/// How long a terminal launch waits for the daemon to take the lookup's
-/// connection and to answer each of its requests, as long as the terminal
-/// waits for its own, so a daemon that never answers stops the launch with
-/// an error rather than leaving it without a word.
+/// How long a terminal launch waits for a running daemon to take the
+/// lookup's first connection and to answer each of its requests, as long as
+/// the terminal waits for each of its own replies, so a daemon that never
+/// answers stops the launch with an error rather than leaving it without a
+/// word.
 pub const TERMINAL_WAIT: Duration = Duration::from_secs(2);
 
 /// What a launch prints when the daemon does not answer the lookup in time.
@@ -99,7 +104,9 @@ const TIMED_OUT: &str =
 
 /// Finds the chat `value` names, working in `cwd`, for `--fork` when `fork`
 /// is set, waiting at most `wait` for each step when it is given. A file is
-/// only named here; it is read when the chat opens.
+/// only named here; it is read when the chat opens. Without a daemon, or
+/// when the daemon goes away or drains to stop during the lookup, the chat
+/// is looked up when it opens, after the daemon that starts next answers.
 pub async fn find(
     paths: &RuntimePaths,
     value: &str,
@@ -111,11 +118,40 @@ pub async fn find(
         Reference::File(path) => return Ok(Named::File(path)),
         Reference::Chat(reference) => reference,
     };
-    match within(wait, Client::connect(paths)).await? {
-        Ok(mut client) => Ok(Named::Chat(Box::new(
-            lookup(&mut client, &reference, cwd, fork, wait).await?,
-        ))),
-        Err(_) => Ok(Named::Later(reference)),
+    let Ok(mut client) = within(wait, Client::connect(paths)).await? else {
+        return Ok(Named::Later(reference));
+    };
+    match lookup(&mut client, &reference, cwd, fork, wait).await {
+        Ok(session) => Ok(Named::Chat(Box::new(session))),
+        Err(Missed::Outage(_)) => Ok(Named::Later(reference)),
+        Err(Missed::Stop(error)) => Err(error),
+    }
+}
+
+/// Why a lookup found no chat.
+enum Missed {
+    /// The daemon went away or drains to stop: look again on the daemon
+    /// that answers next.
+    Outage(RuntimeError),
+    /// No chat matched, the daemon refused or it did not answer in time:
+    /// the launch stops with this error.
+    Stop(Box<dyn Error>),
+}
+
+impl From<Box<dyn Error>> for Missed {
+    fn from(error: Box<dyn Error>) -> Self {
+        Self::Stop(error)
+    }
+}
+
+impl Missed {
+    /// A failed request: an outage, or the launch's error.
+    fn of(error: RuntimeError) -> Self {
+        if is_outage(&error) {
+            Self::Outage(error)
+        } else {
+            Self::Stop(failure(error))
+        }
     }
 }
 
@@ -144,24 +180,24 @@ async fn lookup(
     cwd: &Path,
     fork: bool,
     wait: Option<Duration>,
-) -> Result<Session, Box<dyn Error>> {
+) -> Result<Session, Missed> {
     let id = reference.parse::<SessionId>().ok();
     let canonical = id.map_or_else(|| reference.to_owned(), |id| id.to_string());
     match within(wait, session_reference::resolve(client, &canonical, cwd)).await? {
         Ok(Some(session)) => return Ok(session),
         Ok(None) => {}
-        Err(error) => return Err(failure(error)),
+        Err(error) => return Err(Missed::of(error)),
     }
     if let Some(id) = id.filter(|_| !fork)
         && let Some(chat) = within(wait, active_ephemeral(client, id))
             .await?
-            .map_err(failure)?
+            .map_err(Missed::of)?
     {
         return Ok(chat);
     }
-    Err(Box::new(Failure::new(format!(
+    Err(Missed::Stop(Box::new(Failure::new(format!(
         "No session found matching '{reference}'"
-    ))))
+    )))))
 }
 
 /// The ephemeral chat with this ID, while it runs.
@@ -186,38 +222,50 @@ async fn active_ephemeral(
 /// chat in another directory. That import stands in for the file, as the
 /// file itself does for the reference CLI: `--session` opens it, and each
 /// `--fork` copies it, so every fork starts from the file's history.
+///
+/// Without a daemon, `daemon` waits while the user service updates,
+/// restarts or starts one, saying so, and a chat looked up only now is
+/// looked up again on the next daemon when the one that answered goes away
+/// or drains to stop. A terminal launch passes `wait`, the most it waits
+/// for each request of that lookup.
 pub async fn open(
     paths: &RuntimePaths,
     named: Named,
     fork: bool,
     cwd: &Path,
+    wait: Option<Duration>,
+    daemon: &mut LaunchWait,
 ) -> Result<SessionId, Box<dyn Error>> {
     let named = match named {
         Named::Chat(session) if !fork => return Ok(session.id),
         named => named,
     };
-    let mut client = exit::connect(paths).await?;
-    let source = match named {
-        Named::Chat(session) => *session,
-        Named::Later(reference) => lookup(&mut client, &reference, cwd, fork, None).await?,
-        Named::File(path) => {
-            let imported =
-                session_reference::import(&mut client, paths, &path, fork.then_some(cwd))
-                    .await
-                    .map_err(failure)?;
-            if !fork {
-                return opened_import(&imported);
+    let mut client = daemon.connect(paths).await?;
+    let (source, imported) = match named {
+        Named::Chat(session) => (*session, false),
+        Named::Later(reference) => loop {
+            match lookup(&mut client, &reference, cwd, fork, wait).await {
+                Ok(session) => break (session, false),
+                Err(Missed::Outage(error)) => client = daemon.recover(paths, error).await?,
+                Err(Missed::Stop(error)) => return Err(error),
             }
-            imported
-        }
+        },
+        Named::File(path) => (
+            session_reference::import(&mut client, paths, &path, fork.then_some(cwd))
+                .await
+                .map_err(failure)?,
+            true,
+        ),
     };
-    if !fork {
-        return Ok(source.id);
+    daemon.done()?;
+    match (fork, imported) {
+        (false, true) => opened_import(&source),
+        (false, false) => Ok(source.id),
+        (true, _) => session_reference::fork(&mut client, paths, &source, cwd)
+            .await
+            .map(|copy| copy.id)
+            .map_err(failure),
     }
-    session_reference::fork(&mut client, paths, &source, cwd)
-        .await
-        .map(|copy| copy.id)
-        .map_err(failure)
 }
 
 /// The chat `--session FILE` opens: the file's import, unless that chat was

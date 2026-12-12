@@ -6952,15 +6952,21 @@ A whole ID can also be written in another form UUIDs take, such as without
 hyphens. The journal never holds an ephemeral chat, but `--session` with its
 whole ID attaches to one while it is answering, as `quip resume ID` does;
 `--fork` cannot copy one, and the start of its ID names nothing. A value that
-matches no chat prints `No
-session found matching 'VALUE'` in red and exits 1 before the model flags
-resolve, piped input is read or a prompt is needed. Without a daemon the
-lookup waits until the chat opens, so the flags' own errors come first and
-the missing daemon then exits 8. A terminal launch waits at most two seconds
-for a running daemon to take the lookup and to answer each of its requests,
-as the terminal waits for its own, and otherwise prints `Error: daemon
-connection timed out; run quip restart if the daemon stays unresponsive` in
-red and exits 1; print mode waits for the answer. `--session` opens the chat it names. A file
+matches no chat prints `No session found matching 'VALUE'` in red and exits 1
+before the model flags resolve, piped input is read or a prompt is needed.
+Without a daemon, or when the daemon goes away or drains to stop during the
+lookup, the chat is looked up only when it opens, so the flags' own errors
+come first. Opening it then waits for a daemon as the terminal and print
+mode wait for theirs: through an update, restart or start of the user
+service, saying `quip: Updating Quip to 1e0240e8…` or the other state on
+stderr, or in print mode's lines and `status` records, and exiting 8 with
+what to do once the state's wait runs out. The model catalog that `--model`
+or `--models` reads waits the same way. A terminal launch waits at most two
+seconds for a daemon that is running to take the lookup's first connection
+and to answer each of its requests, as the terminal waits for each of its
+own replies, and otherwise prints `Error: daemon connection timed out; run
+quip restart if the daemon stays unresponsive` in red and exits 1; print
+mode waits for the answer. `--session` opens the chat it names. A file
 is imported as `quip session import FILE` imports it, a Claude Code session
 or a Codex rollout included, but without asking: the first time into a new
 chat, and after that into the chat the first import made, so the same file

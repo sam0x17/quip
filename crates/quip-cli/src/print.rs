@@ -6,7 +6,8 @@ use crate::diagnostics::Failure;
 use crate::exit::ExitCode;
 use quip_runtime::chat_setup::{self, Diagnostic, PreparedSetup};
 use quip_runtime::daemon_state::{
-    DaemonWait, connect_once, is_connection_dropped, is_daemon_absent, is_draining,
+    DaemonTransition, DaemonWait, connect_once, is_connection_dropped, is_daemon_absent,
+    is_draining,
 };
 use quip_runtime::prompt::UserPrompt;
 use quip_runtime::turn::{self, BlobChunks};
@@ -346,8 +347,31 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
 
 /// Whether `error` says the daemon is gone or going: none listens, it
 /// drains to stop, or it dropped the connection.
-fn is_outage(error: &RuntimeError) -> bool {
+pub(crate) fn is_outage(error: &RuntimeError) -> bool {
     is_daemon_absent(error) || is_draining(error) || is_connection_dropped(error)
+}
+
+/// Where a launch step that runs before print mode's own connection, such
+/// as the `--session` lookup, reports the daemon states it waits through:
+/// as print mode reports its own, on stderr at a terminal or with
+/// `--verbose`, and as `status` records in JSON mode, which then come
+/// before every other record.
+pub(crate) struct LaunchStatus(StatusLines);
+
+impl LaunchStatus {
+    pub(crate) fn new(json: bool, verbose: bool) -> Self {
+        Self(StatusLines::new(json, verbose, io::stderr().is_terminal()))
+    }
+
+    /// No daemon answers, and its user service is doing `transition`.
+    pub(crate) fn waiting(&mut self, transition: DaemonTransition) -> io::Result<()> {
+        self.0.report_now(State::Daemon(transition))
+    }
+
+    /// A daemon answers again.
+    pub(crate) fn reconnected(&mut self) -> io::Result<()> {
+        self.0.report_now(State::Reconnected)
+    }
 }
 
 /// Connects to the daemon, waiting while the user service updates,

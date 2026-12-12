@@ -378,6 +378,146 @@ fn a_prompt_with_continue_or_session_is_sent_to_the_chat_once_it_is_open() {
     }
 }
 
+/// A terminal `--session` launch that starts after an update has stopped
+/// the old daemon waits for the next one, saying so on stderr as the
+/// terminal says its own waits, instead of exiting 8 at once, then opens
+/// the chat there and sends the prompt.
+#[test]
+fn a_session_launch_during_an_update_waits_for_the_next_daemon() {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    let state = tempfile::Builder::new()
+        .prefix("quip-lp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let project = tempfile::Builder::new()
+        .prefix("quip-lp-project-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cwd = project.path().canonicalize().unwrap();
+    // The record `quip update` keeps while it replaces the daemon with the
+    // build of revision 1e0240e8.
+    let config = state.path().join("config");
+    let service = config.join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    let digest = "b3eb849f5e13ec24cda96b188bc5336383677b16ea47004a5307f33457dbc899";
+    std::fs::write(
+        service.join("update.json"),
+        serde_json::json!({
+            "candidate": {"executable": service.join("bin").join(digest).join("quip")},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join(format!("source-update-{digest}.rev")),
+        "1e0240e8bf3d5156d7f26d8d4d7cbfc599012a06\n",
+    )
+    .unwrap();
+    let id = SessionId::new();
+    let branch = Branch {
+        id: BranchId::new(),
+        session_id: id,
+        head: None,
+        context_revision: 3,
+    };
+    let session = Session {
+        id,
+        root_id: id,
+        parent_id: None,
+        copied_from: None,
+        cwd: cwd.display().to_string(),
+        name: "earlier work".into(),
+        environment: None,
+        active_branch: branch.id,
+        metadata_revision: 1,
+        created_at: 1,
+        updated_at: 1,
+        archived: false,
+        binding: None,
+    };
+    let daemon = Arc::new(Daemon::new(session, branch));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let (controller, terminal) = terminal();
+    rustix::termios::tcsetwinsize(
+        &terminal,
+        rustix::termios::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    let mut command = Process::new(env!("CARGO_BIN_EXE_quip"));
+    command
+        .env_remove("HOME")
+        .current_dir(&cwd)
+        .arg("--state-dir")
+        .arg(state.path())
+        .arg("--config-dir")
+        .arg(&config)
+        .args(["--session", &id.to_string(), "Run the tests again"])
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::piped());
+    let mut child = ChildGuard(command.spawn().unwrap());
+    drop(command);
+    let (sender, lines) = std::sync::mpsc::channel();
+    let stderr = child.0.stderr.take().unwrap();
+    let said = std::thread::spawn(move || {
+        let mut said = String::new();
+        for line in BufReader::new(stderr).lines() {
+            let line = line.unwrap();
+            let _ = sender.send(line.clone());
+            said.push_str(&line);
+            said.push('\n');
+        }
+        said
+    });
+    // The next daemon listens only once the launch says it waits.
+    let first = lines.recv_timeout(Duration::from_secs(20));
+    assert_eq!(
+        first.as_deref(),
+        Ok("quip: Updating Quip to 1e0240e8…"),
+        "the launch did not say it waits"
+    );
+    let listener = UnixListener::bind(state.path().join("daemon.sock")).unwrap();
+    listen(listener, daemon.clone(), stop.clone());
+    fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut buffer = [0; 4096];
+    let turn = loop {
+        if let Some(turn) = daemon.turn() {
+            break turn;
+        }
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("the client exited before sending the prompt: {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no turn: {:?}",
+            daemon.seen.lock().unwrap()
+        );
+        if rustix::io::read(&controller, &mut buffer).is_err() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    drop(child);
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(turn, (id, Message::text(Role::User, "Run the tests again")));
+    // Nothing else, such as a connection error, reached stderr.
+    assert_eq!(said.join().unwrap(), "quip: Updating Quip to 1e0240e8…\n");
+    // The chat was found on the next daemon before the terminal bound it.
+    let seen = daemon.seen.lock().unwrap();
+    assert!(
+        matches!(seen.first(), Some(ClientAction::ResolveSession { reference, .. }) if *reference == id.to_string()),
+        "{seen:?}"
+    );
+    drop(terminal);
+}
+
 /// `quip --fork PREFIX --name copy` finds the chat by the start of its ID,
 /// copies it into the current directory with a snapshot of the client's
 /// environment, names the copy and shows its history with the new name in

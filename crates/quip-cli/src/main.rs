@@ -27,6 +27,7 @@ mod external_cli;
 mod fake_daemon;
 mod goal_cli;
 mod import_cli;
+mod launch_wait;
 mod list_models;
 mod mcp_cli;
 mod migration_cli;
@@ -1116,20 +1117,29 @@ async fn run_chat(
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let print_mode =
         print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
+    // The steps below that need the daemon before print mode or the
+    // terminal connects wait through an update or restart as they do, and
+    // say so as they do.
+    let mut daemon = if print_mode {
+        launch_wait::LaunchWait::print(json, verbose)
+    } else {
+        launch_wait::LaunchWait::terminal()
+    };
     // The chat `--session` or `--fork` names is found before the model
     // flags resolve; it opens once the prompt is read. A terminal launch
-    // waits for the daemon only as long as the terminal would.
+    // waits for a running daemon's answers only as long as the terminal
+    // would.
     let fork = matches!(target, ChatTarget::Fork(_));
+    let lookup_wait = (!print_mode).then_some(session_flags::TERMINAL_WAIT);
     let named = match &target {
         ChatTarget::Session(value) | ChatTarget::Fork(value) => {
-            let wait = (!print_mode).then_some(session_flags::TERMINAL_WAIT);
-            Some(session_flags::find(&paths, value, &process_cwd()?, fork, wait).await?)
+            Some(session_flags::find(&paths, value, &process_cwd()?, fork, lookup_wait).await?)
         }
         _ => None,
     };
     // The model flags resolve before any file, piped input or chat is read,
     // so a bad --model stops with its error before the terminal changes.
-    let (chat_setup, warnings) = match prepare_chat_setup(&paths, setup).await {
+    let (chat_setup, warnings) = match prepare_chat_setup(&paths, setup, &mut daemon).await {
         Ok(prepared) => prepared,
         Err(error) => {
             // A resumed chat's missing stored directory stops the launch before
@@ -1197,9 +1207,9 @@ async fn run_chat(
                 cwd: process_cwd()?,
             },
             ChatTarget::Resume(Some(session)) => print::SessionSelection::Existing(session),
-            ChatTarget::Session(_) | ChatTarget::Fork(_) => {
-                print::SessionSelection::Existing(open_named(&paths, named, fork).await?)
-            }
+            ChatTarget::Session(_) | ChatTarget::Fork(_) => print::SessionSelection::Existing(
+                open_named(&paths, named, fork, lookup_wait, &mut daemon).await?,
+            ),
             ChatTarget::Resume(None) => {
                 return Err(
                     "the session picker needs a terminal; use --session ID for print mode".into(),
@@ -1247,7 +1257,7 @@ async fn run_chat(
         // Imported or copied only now, after an update prompt that may end
         // the process.
         ChatTarget::Session(_) | ChatTarget::Fork(_) => quip_tui::LaunchMode::Resume {
-            session: Some(open_named(&paths, named, fork).await?),
+            session: Some(open_named(&paths, named, fork, lookup_wait, &mut daemon).await?),
             initial_prompt: explicit_prompt,
         },
     };
@@ -1271,14 +1281,16 @@ async fn run_chat(
 
 /// Opens the chat `--session` or `--fork` named, found before the model
 /// flags resolved: imported, copied into the current directory, or as it
-/// is.
+/// is, waiting for the daemon as `daemon` says.
 async fn open_named(
     paths: &RuntimePaths,
     named: Option<session_flags::Named>,
     fork: bool,
+    lookup_wait: Option<std::time::Duration>,
+    daemon: &mut launch_wait::LaunchWait,
 ) -> Result<SessionId, Box<dyn std::error::Error>> {
     let named = named.ok_or("no chat was named")?;
-    session_flags::open(paths, named, fork, &process_cwd()?).await
+    session_flags::open(paths, named, fork, &process_cwd()?, lookup_wait, daemon).await
 }
 
 /// A launch the chat refused prints a red error and exits 1.
@@ -1292,19 +1304,42 @@ fn chat_error(error: quip_tui::TuiError) -> Box<dyn std::error::Error> {
 /// How long a client waits for the daemon's model catalog.
 const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The daemon's model catalog, read again from the daemon that starts next
+/// when the one that answered goes away or drains to stop.
+async fn read_catalog(
+    paths: &RuntimePaths,
+    daemon: &mut launch_wait::LaunchWait,
+) -> Result<ChatModelCatalog, Box<dyn std::error::Error>> {
+    let mut client = daemon.connect(paths).await?;
+    loop {
+        let read = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
+            .await
+            .map_err(|_| "the daemon did not list its models in time")?;
+        match read {
+            Ok(catalog) => {
+                daemon.done()?;
+                return Ok(catalog);
+            }
+            Err(error) if launch_wait::is_outage(&error) => {
+                client = daemon.recover(paths, error).await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// Resolves `--provider`, `--model`, `--thinking` and `--models` once for
 /// the process, before a session opens. Only a named model or a model scope
-/// needs the daemon's catalog. Errors print in red and exit 1. Warnings,
-/// such as a model pattern's, wait for the client that opens the chat.
+/// needs the daemon's catalog, for which `daemon` waits through an update
+/// or restart. Errors print in red and exit 1. Warnings, such as a model
+/// pattern's, wait for the client that opens the chat.
 async fn prepare_chat_setup(
     paths: &RuntimePaths,
     setup: &ChatSetup,
+    daemon: &mut launch_wait::LaunchWait,
 ) -> Result<(PreparedSetup, diagnostics::Deferred), Box<dyn std::error::Error>> {
     let (prepared, diagnostics) = if setup.needs_catalog() {
-        let mut client = exit::connect(paths).await?;
-        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
-            .await
-            .map_err(|_| "the daemon did not list its models in time")??;
+        let catalog = read_catalog(paths, daemon).await?;
         // A new chat here resolves Claude and Codex with this environment,
         // so the flags see the rows it will list (EP §6.1).
         let claude = provider_cli::flags_claude(paths);

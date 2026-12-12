@@ -594,9 +594,10 @@ journal format or the library APIs.
   chat makes meanwhile say nothing, and requests the user makes say to try
   again when the daemon is back. Print mode waits too, also when it starts
   during the update, and follows an accepted turn on the new daemon. A
-  terminal whose daemon came back newer says to reopen the chat with `quip
-  resume <id>` instead of a version mismatch, and errors that remain name
-  the daemon socket and what failed.
+  launch with `--model` or `--models`, which lists the daemon's models
+  first, waits the same way. A terminal whose daemon came back newer says to
+  reopen the chat with `quip resume <id>` instead of a version mismatch, and
+  errors that remain name the daemon socket and what failed.
 - A turn whose model does not fit in the memory free now, as oMLX answers
   with 507 while a build holds memory, waits and retries with `Waiting for
   memory: the model needs 60.68GB, and 35.73GB is available` instead of
