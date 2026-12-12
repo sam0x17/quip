@@ -145,9 +145,10 @@ impl SystemState {
     }
 
     /// Whether section `name` holds `desired`, or is absent when `desired`
-    /// is `None`. A blob section is compared by length, then by its text
-    /// when read and else by the SHA-256 of `desired`, so an unchanged
-    /// large section needs no read.
+    /// is `None`. A blob section is compared by length, then by the text
+    /// [`Self::resolve`] read. One whose text could not be read matches
+    /// nothing, so a run that holds the text stores it again, which
+    /// restores a lost blob for every chat that refers to it.
     pub fn section_matches(&self, name: &str, desired: Option<&str>) -> bool {
         match (self.section(name), desired) {
             (None, None) => true,
@@ -160,11 +161,7 @@ impl SystemState {
         match value {
             SectionText::Inline(inline) => inline == text,
             SectionText::Blob { blob } => {
-                blob.byte_length == text.len() as u64
-                    && match self.text_of(value) {
-                        Some(read) => read == text,
-                        None => sha256_hex(text.as_bytes()) == blob.sha256,
-                    }
+                blob.byte_length == text.len() as u64 && self.text_of(value) == Some(text)
             }
         }
     }
@@ -613,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn sections_match_by_length_then_text_or_digest() {
+    fn sections_match_by_length_then_the_text_read() {
         let blobs = blobs();
         let text = large("Keep this rule. ");
         let mut state = stored(&blobs, CUSTOM_PROMPT_SECTION, &text);
@@ -623,7 +620,12 @@ mod tests {
             if resolved {
                 state.resolve(&blobs, None).unwrap();
             }
-            assert!(state.section_matches(CUSTOM_PROMPT_SECTION, Some(&text)));
+            // A section whose text is unread, as when its blob was lost,
+            // matches nothing, so a run that holds the text stores it again.
+            assert_eq!(
+                state.section_matches(CUSTOM_PROMPT_SECTION, Some(&text)),
+                resolved
+            );
             assert!(!state.section_matches(CUSTOM_PROMPT_SECTION, Some(&changed)));
             assert!(!state.section_matches(CUSTOM_PROMPT_SECTION, Some(&text[1..])));
             assert!(!state.section_matches(CUSTOM_PROMPT_SECTION, None));

@@ -1,6 +1,7 @@
 //! A custom prompt longer than a journal record holds inline is stored as a
-//! blob, sent whole, kept by reference through checkpoints and exports, and
-//! blocks the run by name when its blob is lost.
+//! blob, sent whole and kept by reference through checkpoints and exports.
+//! A run that holds the text writes a lost blob again, and a blob it cannot
+//! use blocks the run by section and digest.
 use super::*;
 use quip_agent::context::CUSTOM_PROMPT_SECTION;
 use quip_store::{SessionImportRequest, inspect_session_export};
@@ -324,33 +325,46 @@ async fn an_exported_chat_with_a_long_prompt_imports_and_takes_the_local_prompt(
 }
 
 #[tokio::test]
-async fn a_lost_prompt_blob_blocks_the_run_until_the_prompt_changes() {
-    let server = FakeServer::start(vec![answer("Ready."), answer("Ready again.")]).await;
+async fn a_lost_prompt_blob_is_written_again_by_a_run_with_the_same_prompt() {
+    let server = FakeServer::start(vec![
+        answer("Ready."),
+        answer("Ready again."),
+        answer("Changed."),
+    ])
+    .await;
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
-    fixture.executor.custom_system_prompt = long_prompt();
+    let prompt = long_prompt();
+    fixture.executor.custom_system_prompt = prompt.clone();
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
-    let history = fixture.history();
-    let sha256 = custom_sections(&history)[0]
+    let blob = custom_sections(&fixture.history())[0]
         .and_then(SectionText::blob)
         .unwrap()
-        .sha256
         .clone();
-    std::fs::remove_file(fixture.root.path().join("blobs").join(&sha256)).unwrap();
+    let file = fixture.root.path().join("blobs").join(&blob.sha256);
+    std::fs::remove_file(&file).unwrap();
 
+    // The section's text cannot be read, so it matches no prompt, and the
+    // run that holds the prompt stores it again under the same reference.
     skill_execution::begin_followup(&mut fixture, "Continue.");
-    assert_eq!(
-        execute(&fixture).await,
-        TurnOutcome::Blocked {
-            reason: format!("system section custom_prompt is unavailable (blob {sha256} missing)"),
-        }
-    );
-    // A new prompt replaces the lost section without reading it.
-    fixture.executor.custom_system_prompt = "Keep edits small.".into();
-    resume(&mut fixture);
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(std::fs::read(&file).unwrap(), prompt.as_bytes());
+    let stored = SectionText::Blob { blob: blob.clone() };
+    assert_eq!(
+        custom_sections(&fixture.history()),
+        [Some(&stored), Some(&stored)]
+    );
+
+    // A new prompt replaces a lost section without reading or writing it.
+    std::fs::remove_file(&file).unwrap();
+    fixture.executor.custom_system_prompt = "Keep edits small.".into();
+    skill_execution::begin_followup(&mut fixture, "Once more.");
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    assert!(!file.exists());
     let requests = server.finish().await;
-    assert_eq!(requests.len(), 2);
-    assert!(system_message(&requests[1]).ends_with("\n\nKeep edits small."));
+    assert_eq!(requests.len(), 3);
+    assert_eq!(system_message(&requests[1]), system_message(&requests[0]));
+    assert!(system_message(&requests[1]).ends_with(&format!("\n\n{prompt}")));
+    assert!(system_message(&requests[2]).ends_with("\n\nKeep edits small."));
 }
 
 #[tokio::test]

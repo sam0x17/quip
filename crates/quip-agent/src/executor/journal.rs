@@ -10,9 +10,11 @@ impl Executor {
             load_context(self.journal.as_ref(), branch_id, &self.request_options).await?;
         span.items(loaded.projection.messages.len());
         span.finish();
-        // A section whose blob is missing or corrupt stays unread: a patch
-        // that replaces it needs no text, and the run's next request, which
-        // does, blocks the run with the section's name and digest.
+        // A section whose blob is missing or corrupt stays unread and
+        // matches no desired text, so the run's system patch stores the
+        // text it holds again, or replaces the section without reading it.
+        // A blob that still cannot be stored or read blocks the run with
+        // the section's name and digest.
         let _unreadable = loaded
             .projection
             .system
