@@ -148,8 +148,7 @@ impl App {
             home: home.as_deref(),
             agent: agent.as_deref(),
             quiet: self.preferences.quiet_startup != quip_types::QuietStartup::Off,
-            // Only fullscreen captures the mouse.
-            clickable: self.fullscreen,
+            fullscreen: self.fullscreen,
         };
         self.listing.rows(listing, width, self.startup_expanded)
     }
@@ -181,7 +180,7 @@ struct Drawn {
     home: Option<PathBuf>,
     agent: Option<PathBuf>,
     quiet: bool,
-    clickable: bool,
+    fullscreen: bool,
     extension_issues: Vec<String>,
     trust: TrustListing,
     client: ClientResources,
@@ -199,7 +198,7 @@ impl ListingCache {
                 && drawn.home.as_deref() == listing.home
                 && drawn.agent.as_deref() == listing.agent
                 && drawn.quiet == listing.quiet
-                && drawn.clickable == listing.clickable
+                && drawn.fullscreen == listing.fullscreen
                 && drawn.extension_issues == listing.extension_issues
                 && drawn.trust == *listing.trust
                 && drawn.client == *listing.client
@@ -215,7 +214,7 @@ impl ListingCache {
                 home: listing.home.map(Path::to_path_buf),
                 agent: listing.agent.map(Path::to_path_buf),
                 quiet: listing.quiet,
-                clickable: listing.clickable,
+                fullscreen: listing.fullscreen,
                 extension_issues: listing.extension_issues.to_vec(),
                 trust: listing.trust.clone(),
                 client: listing.client.clone(),
@@ -257,10 +256,11 @@ struct Listing<'a> {
     /// terminal read when it started: only the diagnostics show, as count
     /// rows or, expanded, in full.
     quiet: bool,
-    /// Whether a click on a row expands or collapses the listing, as in
-    /// fullscreen, where the mouse is captured: the collapsed rows then name
-    /// the click beside Ctrl+O.
-    clickable: bool,
+    /// Whether the listing is drawn in fullscreen. There the mouse is
+    /// captured, so a click on a row expands or collapses the listing and
+    /// the collapsed rows name the click beside Ctrl+O, and a scrollbar can
+    /// take the last column, which the collapsed rows leave free.
+    fullscreen: bool,
 }
 
 /// Where the terminal's own theme loads are shown from, for text drawn
@@ -318,7 +318,7 @@ impl ThemeText<'_> {
             agent: self.agent,
             // Only the diagnostic sections.
             quiet: true,
-            clickable: false,
+            fullscreen: false,
         }
     }
 }
@@ -353,7 +353,8 @@ impl Listing<'_> {
     /// startup leaves out, then a row for each diagnostic section with its
     /// counts and one for the project trust, the last row ending with the
     /// key that expands them, and in fullscreen the click, and a blank row
-    /// after them.
+    /// after them. In fullscreen they stop a column short of the edge, where
+    /// the scrollbar would cut them.
     fn summary(&self, out: &mut Rows) {
         let inventory = self.inventory;
         // Skills the daemon left out of a long inventory still loaded.
@@ -407,7 +408,7 @@ impl Listing<'_> {
             "to list"
         };
         if let Some(last) = rows.last_mut() {
-            let key = if self.clickable {
+            let key = if self.fullscreen {
                 EXPAND_KEY_OR_CLICK
             } else {
                 EXPAND_KEY
@@ -416,7 +417,7 @@ impl Listing<'_> {
             last.push((" · ", Span::styled(hint, role("dim"))));
         }
         for units in rows {
-            out.summary(units);
+            out.summary(units, usize::from(self.fullscreen));
         }
         if !out.rows.is_empty() {
             out.blank();
@@ -1141,13 +1142,14 @@ impl Rows {
     }
 
     /// A collapsed listing row, a column in from the edge as the header's
-    /// intro is, unless the screen is one column wide. A unit that does not
+    /// intro is, unless the screen is one column wide, and `reserve` columns
+    /// short of the other edge while a column is left. A unit that does not
     /// fit after the others starts a new row without the text that would
     /// have joined it, and one wider than a row wraps at its spaces, its last
     /// row taking what follows.
-    fn summary(&mut self, units: Vec<Unit>) {
+    fn summary(&mut self, units: Vec<Unit>, reserve: usize) {
         let indent = usize::from(self.width > 1);
-        let width = self.width - indent;
+        let width = (self.width - indent).saturating_sub(reserve).max(1);
         let mut row: Spans = Vec::new();
         let mut used = 0;
         for (joint, unit) in units {

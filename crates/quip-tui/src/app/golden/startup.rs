@@ -265,12 +265,21 @@ fn many_skills_keep_the_startup_header_on_screen() {
             .iter()
             .position(|row| row == " Loaded 31 skills, 4 prompts, 2 extensions, 3 context files")
             .unwrap_or_else(|| panic!("{rows:#?}"));
-        assert_eq!(
-            rows[listing + 1..listing + 3],
-            [
+        // At 80 columns the row and its hint would fill the last column,
+        // which the scrollbar takes once the view scrolls, so the hint
+        // starts the next row.
+        let count = " 2 skills have differing copies; first copies used";
+        let expected: &[&str] = if width == 80 {
+            &[count, " ctrl+o or click for details", ""]
+        } else {
+            &[
                 " 2 skills have differing copies; first copies used · ctrl+o or click for details",
-                ""
-            ],
+                "",
+            ]
+        };
+        assert_eq!(
+            rows[listing + 1..listing + 1 + expected.len()],
+            *expected,
             "{rows:#?}"
         );
     }

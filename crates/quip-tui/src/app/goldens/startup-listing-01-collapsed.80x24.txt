@@ -7,8 +7,8 @@
  extend Quip.
 
  Loaded 31 skills, 4 prompts, 2 extensions, 3 context files
- 2 skills have differing copies; first copies used · ctrl+o or click for details
-
+ 2 skills have differing copies; first copies used
+ ctrl+o or click for details
 
 
 

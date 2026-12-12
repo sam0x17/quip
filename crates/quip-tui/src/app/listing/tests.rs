@@ -192,7 +192,7 @@ fn listing<'a>(
         home: Some(Path::new(HOME)),
         agent: None,
         quiet: false,
-        clickable: false,
+        fullscreen: false,
     }
 }
 
@@ -718,7 +718,7 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
             home: Some(Path::new(HOME)),
             agent: None,
             quiet: false,
-            clickable: false,
+            fullscreen: false,
         }
         .rows(30, true),
     );
@@ -1497,7 +1497,7 @@ fn listing_follows_the_header_and_ctrl_o() {
             .map(Path::new),
         agent: None,
         quiet: false,
-        clickable: false,
+        fullscreen: false,
     }
     .display("/project with spaces/AGENTS.md");
     assert_eq!(
@@ -1975,29 +1975,50 @@ fn skill_warnings_show_broken_links_and_invalid_yaml() {
 
 /// In fullscreen, where the mouse is captured, the last collapsed row names
 /// the click beside Ctrl+O. Regular mode captures no mouse and names the key
-/// alone. A row that holds the counts and the hint stays one row.
+/// alone. A row that holds the counts and the hint stays one row, short of
+/// the last column in fullscreen, which the scrollbar takes.
 #[test]
 fn fullscreen_names_the_click_beside_ctrl_o() {
     let inventory = clickable_inventory();
-    let rows = |clickable| {
+    let rows = |fullscreen, width| {
         text(
             &Listing {
-                clickable,
+                fullscreen,
                 ..listing(&inventory, &[], &NO_CLIENT)
             }
-            .rows(80, false),
+            .rows(width, false),
         )
     };
     assert_eq!(
-        rows(true),
+        rows(true, 80),
         [
             " Loaded 2 skills",
             " 1 problem loading skills · ctrl+o or click for details",
             "",
         ]
     );
+    // The row of problems takes 55 columns, so on a 55-column screen the
+    // hint starts a row of its own and the last column stays free.
     assert_eq!(
-        rows(false),
+        rows(true, 56)[1],
+        " 1 problem loading skills · ctrl+o or click for details"
+    );
+    assert_eq!(
+        rows(true, 55),
+        [
+            " Loaded 2 skills",
+            " 1 problem loading skills",
+            " ctrl+o or click for details",
+            "",
+        ]
+    );
+    // Regular mode, which draws no scrollbar, fills the last column.
+    assert_eq!(
+        rows(false, 47)[1],
+        " 1 problem loading skills · ctrl+o for details"
+    );
+    assert_eq!(
+        rows(false, 80),
         [
             " Loaded 2 skills",
             " 1 problem loading skills · ctrl+o for details",
@@ -2011,7 +2032,7 @@ fn fullscreen_names_the_click_beside_ctrl_o() {
     assert_eq!(
         text(
             &Listing {
-                clickable: true,
+                fullscreen: true,
                 ..listing(&loaded, &[], &NO_CLIENT)
             }
             .rows(80, false)
@@ -2022,7 +2043,7 @@ fn fullscreen_names_the_click_beside_ctrl_o() {
     assert!(
         !text(
             &Listing {
-                clickable: true,
+                fullscreen: true,
                 ..listing(&inventory, &[], &NO_CLIENT)
             }
             .rows(80, true)
