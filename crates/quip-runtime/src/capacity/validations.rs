@@ -29,8 +29,12 @@
 //!    above the fallback, until a probe measures them all.
 //!
 //! The file is owner-only, bounded and rejects unknown fields. A reader that
-//! finds a higher `schema_version` neither uses nor rewrites it, so an older
-//! build never overwrites a later format; earlier builds never open it.
+//! finds a higher `schema_version` neither uses nor rewrites it, whatever
+//! its size or lists, so an older build never overwrites a later format;
+//! earlier builds never open it. A later format keeps `schema_version` a
+//! top-level number, which this build reads in a file of up to
+//! [`MAX_LATER_VALIDATIONS_BYTES`]; it leaves a larger file alone, and one
+//! larger than [`MAX_VALIDATIONS_BYTES`] whose version it cannot read.
 
 use super::{
     CapacityProbeReport, CapacityProfile, CapacityReceipt, CapacityTarget, HostFact,
@@ -44,7 +48,7 @@ use super::{
         inventory::{set_token, split_gpu_token},
     },
     profile_file_stem, read_report,
-    records::{read_record, write_record},
+    records::{RecordBytes, decode_record, read_record_bytes, write_record},
     stale::{legacy_fact, listed_gpus},
     utc_date, write_receipt,
 };
@@ -57,6 +61,10 @@ use std::{collections::BTreeSet, io, path::Path};
 pub const VALIDATIONS_SCHEMA_VERSION: u32 = 1;
 /// The validations file is never larger than this.
 pub const MAX_VALIDATIONS_BYTES: usize = 32 * 1024;
+/// A reader learns the version of a file up to this size before this
+/// format's limits apply, so a later format, which may hold more, is left
+/// alone; a larger file is left alone unread.
+pub const MAX_LATER_VALIDATIONS_BYTES: usize = 1024 * 1024;
 /// Entries the validations file keeps; the least recently recorded go
 /// first.
 pub const VALIDATION_ENTRIES: usize = 8;
@@ -165,6 +173,10 @@ pub enum Stored {
     Missing,
     /// A later build's format, which this build neither uses nor rewrites.
     Newer(u32),
+    /// A file larger than this format allows whose version this build
+    /// cannot read, which it neither uses nor rewrites: this build never
+    /// writes one, so it may be a later build's.
+    Oversize,
     /// A file this build cannot read, which the next record replaces.
     Unreadable(io::Error),
     Read(Vec<Validation>),
@@ -174,7 +186,7 @@ impl Stored {
     fn entries(self) -> Vec<Validation> {
         match self {
             Self::Read(entries) => entries,
-            Self::Missing | Self::Newer(_) | Self::Unreadable(_) => Vec::new(),
+            Self::Missing | Self::Newer(_) | Self::Oversize | Self::Unreadable(_) => Vec::new(),
         }
     }
 }
@@ -184,24 +196,46 @@ fn file_name(backend: &str, model: &str) -> String {
 }
 
 /// Read the validations of `backend` and `model` under `state_dir`.
+///
+/// The version comes first, so a later format is left alone whatever its
+/// size or lists; only then do this format's limits apply. A file larger
+/// than this format allows whose version cannot be read is left alone too,
+/// since this build never writes one.
 pub fn read_validations(state_dir: &Path, backend: &str, model: &str) -> Stored {
-    let value = match read_record::<Value>(
+    let bytes = match read_record_bytes(
         &state_dir.join(RECEIPT_DIRECTORY),
         &file_name(backend, model),
-        MAX_VALIDATIONS_BYTES,
-        |_| Ok(()),
+        MAX_LATER_VALIDATIONS_BYTES,
     ) {
-        Ok(Some(value)) => value,
-        Ok(None) => return Stored::Missing,
+        Ok(RecordBytes::Read(bytes)) => bytes,
+        Ok(RecordBytes::Missing) => return Stored::Missing,
+        Ok(RecordBytes::Oversize) => return Stored::Oversize,
         Err(error) => return Stored::Unreadable(error),
     };
-    if let Some(version) = value
-        .get("schema_version")
-        .and_then(Value::as_u64)
-        .filter(|version| *version > u64::from(VALIDATIONS_SCHEMA_VERSION))
-    {
-        return Stored::Newer(u32::try_from(version).unwrap_or(u32::MAX));
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: u64,
     }
+    match serde_json::from_slice::<Version>(&bytes) {
+        Ok(Version { schema_version })
+            if schema_version > u64::from(VALIDATIONS_SCHEMA_VERSION) =>
+        {
+            return Stored::Newer(u32::try_from(schema_version).unwrap_or(u32::MAX));
+        }
+        Ok(_) if bytes.len() > MAX_VALIDATIONS_BYTES => {
+            return Stored::Unreadable(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capacity validations exceed their size limit",
+            ));
+        }
+        Ok(_) => {}
+        Err(_) if bytes.len() > MAX_VALIDATIONS_BYTES => return Stored::Oversize,
+        Err(_) => {}
+    }
+    let value = match decode_record::<Value>(&bytes, |_| Ok(())) {
+        Ok(value) => value,
+        Err(error) => return Stored::Unreadable(error),
+    };
     let file: ValidationsFile = match serde_json::from_value(value) {
         Ok(file) => file,
         Err(_) => {
@@ -300,7 +334,7 @@ pub fn record_validation(
     };
     let (backend, model) = (&receipt.profile.backend, &receipt.profile.model);
     let mut entries = match read_validations(state_dir, backend, model) {
-        Stored::Newer(_) => return Ok(()),
+        Stored::Newer(_) | Stored::Oversize => return Ok(()),
         stored => stored.entries(),
     };
     let entry = Validation::new(receipt, host_facts, used);

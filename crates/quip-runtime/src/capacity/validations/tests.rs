@@ -272,6 +272,73 @@ fn a_newer_validations_file_is_left_alone_and_an_unreadable_one_is_replaced() {
     }
 }
 
+/// A later format is left alone before this format's limits apply: one
+/// larger than this format allows, or with a list longer than records
+/// keep, is still a later build's file, which this build neither uses nor
+/// rewrites. A file larger than this format allows whose version cannot be
+/// read is left alone too, and so is one too large to read at all; only a
+/// file that says it is this format, or an earlier one, is replaced.
+#[test]
+fn a_later_format_is_left_alone_whatever_its_size_or_lists() {
+    let (_root, state) = temp_state();
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    pair.record(&state, &pair.receipt(765_952));
+    let recorded: Value = serde_json::from_slice(&std::fs::read(file(&state)).unwrap()).unwrap();
+    let left_alone = |bytes: &[u8], expected: &str| {
+        std::fs::write(file(&state), bytes).unwrap();
+        let stored = format!(
+            "{:?}",
+            read_validations(&state, "llama.cpp", "qwen4-abliterated")
+        );
+        assert_eq!(stored, expected);
+        pair.record(&state, &pair.receipt(700_000));
+        assert_eq!(std::fs::read(file(&state)).unwrap(), bytes, "{expected}");
+        let earlier = pair.earlier(&state);
+        assert_eq!(earlier.lookup, ReceiptLookup::Missing);
+        assert_eq!(earlier.restored(), None);
+    };
+
+    // Larger than this format's 32 KiB.
+    let mut larger = recorded.clone();
+    larger["schema_version"] = 2.into();
+    larger["entries"][0]["memory"] = serde_json::json!(vec!["x".repeat(4_000); 9]);
+    let larger = serde_json::to_vec(&larger).unwrap();
+    assert!(larger.len() > MAX_VALIDATIONS_BYTES);
+    left_alone(&larger, "Newer(2)");
+    // A list longer than records keep.
+    let mut long = recorded.clone();
+    long["schema_version"] = 2.into();
+    long["entries"][0]["pools"] = serde_json::json!(vec![1; 65]);
+    let long = serde_json::to_vec(&long).unwrap();
+    assert!(long.len() < MAX_VALIDATIONS_BYTES);
+    left_alone(&long, "Newer(2)");
+    // Too large to read its version.
+    let mut unread = br#"{"schema_version": 2, "pad": ""#.to_vec();
+    unread.resize(MAX_LATER_VALIDATIONS_BYTES + 1, b'x');
+    left_alone(&unread, "Oversize");
+    // Larger than this format allows, with a version that cannot be read.
+    let mut unknown = recorded.clone();
+    unknown["schema_version"] = "2".into();
+    unknown["pad"] = "x".repeat(MAX_VALIDATIONS_BYTES).into();
+    left_alone(&serde_json::to_vec(&unknown).unwrap(), "Oversize");
+
+    // This format, larger than it allows, is replaced.
+    let mut oversize = recorded;
+    oversize["pad"] = "x".repeat(MAX_VALIDATIONS_BYTES).into();
+    std::fs::write(file(&state), serde_json::to_vec(&oversize).unwrap()).unwrap();
+    match read_validations(&state, "llama.cpp", "qwen4-abliterated") {
+        Stored::Unreadable(error) => {
+            assert_eq!(
+                error.to_string(),
+                "capacity validations exceed their size limit"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    pair.record(&state, &pair.receipt(700_000));
+    assert_eq!(entries(&state)[0].context_tokens, 700_000);
+}
+
 /// Choosing GPUs again restores their measurement without a probe: the
 /// entry for the profile is written back as its receipt, dated, and the
 /// receipt it replaces is kept.

@@ -1122,8 +1122,46 @@ pub(crate) fn read_record<T: DeserializeOwned>(
     let Some(bytes) = directory.read(name, max).map_err(settings_io)? else {
         return Ok(None);
     };
+    decode_record(&bytes, validate).map(Some)
+}
+
+/// A record file's bytes, read without its format's limits, so that a
+/// reader can learn which format it is before applying them.
+pub(crate) enum RecordBytes {
+    Missing,
+    /// The file is larger than the reader's cap and was not read.
+    Oversize,
+    Read(Vec<u8>),
+}
+
+/// The bytes of record `name` under `directory` when it holds at most
+/// `max` of them. The file must be owner-only, as for [`read_record`].
+pub(crate) fn read_record_bytes(
+    directory: &Path,
+    name: &str,
+    max: usize,
+) -> io::Result<RecordBytes> {
+    let Some(directory) = Directory::open(directory).map_err(settings_io)? else {
+        return Ok(RecordBytes::Missing);
+    };
+    let read = directory
+        .read_unless(name, max, |key| key.size > max as u64)
+        .map_err(settings_io)?;
+    Ok(match read {
+        None => RecordBytes::Missing,
+        Some((_, None)) => RecordBytes::Oversize,
+        Some((_, Some(bytes))) => RecordBytes::Read(bytes),
+    })
+}
+
+/// Decode and validate a record from `bytes` that a reader has already
+/// held to the record's size limit, with the bounds every record keeps.
+pub(crate) fn decode_record<T: DeserializeOwned>(
+    bytes: &[u8],
+    validate: impl FnOnce(&T) -> Result<(), &'static str>,
+) -> io::Result<T> {
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| invalid_data("malformed capacity record"))?;
+        serde_json::from_slice(bytes).map_err(|_| invalid_data("malformed capacity record"))?;
     check_bounds(&value, 0).map_err(invalid_data)?;
     let record: T = serde_json::from_value(value).map_err(|error| {
         // Name an unknown field, which a newer build may have written, but
@@ -1141,7 +1179,7 @@ pub(crate) fn read_record<T: DeserializeOwned>(
         }
     })?;
     validate(&record).map_err(invalid_data)?;
-    Ok(Some(record))
+    Ok(record)
 }
 
 /// Text stays short and free of control characters, field names are short
