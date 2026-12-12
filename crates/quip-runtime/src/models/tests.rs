@@ -698,6 +698,159 @@ async fn a_queued_job_pauses_at_once_and_a_paused_one_can_be_cancelled() {
     service.shutdown().await;
 }
 
+/// Waits until a plan of a held model waits for the hold to end.
+async fn plan_waits(fixture: &Fixture) {
+    bounded_for(DEFAULT, "a plan to wait for the hold", async {
+        while fixture.source.held_plans() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// A resume that comes while the pause of a queued job is still being
+/// settled stands: the pause leaves the job queued, and it installs once
+/// the running job ends.
+#[tokio::test]
+async fn a_resume_while_a_queued_job_pauses_stands() {
+    let fixture = fixture().await;
+    fixture
+        .hub
+        .fault(&Hub::path(MODEL, WEIGHTS), Fault::Pause(SENT, STALL));
+    fixture
+        .hub
+        .fault(&Hub::path(OTHER, WEIGHTS), Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    // A job with files kept, queued behind a running one.
+    let id = install(&service, request(MODEL)).await.id;
+    stalled(&service, id).await;
+    assert_eq!(pause(&service, id).await.phase, ModelJobPhase::Paused);
+    let other = install(&service, request(OTHER)).await.id;
+    stalled(&service, other).await;
+    assert_eq!(resume(&service, id).await.phase, ModelJobPhase::Queued);
+
+    // The pause counts the kept files on a blocking thread, which waits
+    // here until the resume has come.
+    let held = fixture.source.hold_plans(MODEL);
+    let pausing = tokio::spawn({
+        let service = service.clone();
+        async move { pause(&service, id).await }
+    });
+    plan_waits(&fixture).await;
+    assert_eq!(service.job(id).unwrap().phase, ModelJobPhase::Paused);
+    let resumed = resume(&service, id).await;
+    assert_eq!(resumed.phase, ModelJobPhase::Queued, "{resumed:#?}");
+    drop(held);
+    let paused = bounded(pausing).await.unwrap();
+    assert_eq!(paused.phase, ModelJobPhase::Queued, "{paused:#?}");
+    let job = service.job(id).unwrap();
+    assert_eq!(
+        (job.phase, &job.message),
+        (ModelJobPhase::Queued, &resumed.message),
+        "the resume stands"
+    );
+    assert_eq!(record(&fixture.paths, &job)["job"]["phase"], "queued");
+
+    // It runs once the running job ends, from the files already downloaded.
+    assert_eq!(
+        cancel(&service, other).await.phase,
+        ModelJobPhase::Cancelled
+    );
+    let job = settled(&service, id).await;
+    assert_eq!(job.phase, ModelJobPhase::Installed, "{job:#?}");
+    fixture.assert_files(MODEL);
+    service.shutdown().await;
+}
+
+/// A resume that comes while the pause of a running job is still being
+/// settled stands: the pause answers without stopping the run the resume
+/// started, nor pausing the job when that run waits for its lock again.
+#[tokio::test]
+async fn a_resume_while_a_running_job_pauses_stands() {
+    let fixture = fixture().await;
+    let weights = Hub::path(MODEL, WEIGHTS);
+    fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let id = install(&service, request(MODEL)).await.id;
+    stalled(&service, id).await;
+
+    // The stopped run counts the kept files, settles the job paused, writes
+    // it and only then lets it go. The count waits here until the job's
+    // writes are held, and those until the resume has come.
+    let held = fixture.source.hold_plans(MODEL);
+    let pausing = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(ModelCommand::Pause { job: id }).await }
+    });
+    plan_waits(&fixture).await;
+    // The run has let the model's lock go: `quip model download` takes it,
+    // so the run the resume starts waits for it.
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let lock = store.lock_model_download(MODEL).unwrap();
+    let (locked, writes_held) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let writes = std::thread::spawn({
+        let service = service.clone();
+        move || {
+            let _saving = service.0.saving.lock().unwrap();
+            let _ = locked.send(());
+            let _ = released.recv();
+        }
+    });
+    bounded(writes_held).await.unwrap();
+    drop(held);
+    until(&service, id, "the run settles the job paused", |job| {
+        job.phase == ModelJobPhase::Paused
+    })
+    .await;
+    let resuming = tokio::spawn({
+        let service = service.clone();
+        async move { resume(&service, id).await }
+    });
+    until(&service, id, "the resume queues the job", |job| {
+        job.phase == ModelJobPhase::Queued
+    })
+    .await;
+    drop(release);
+    writes.join().unwrap();
+
+    let paused = job(reply(
+        bounded_for(Duration::from_secs(3), "the pause to answer", pausing)
+            .await
+            .unwrap()
+            .unwrap(),
+    ));
+    assert_ne!(paused.phase, ModelJobPhase::Paused, "{paused:#?}");
+    // Queued, or claimed by the worker already.
+    let resumed = bounded(resuming).await.unwrap();
+    assert!(
+        matches!(
+            resumed.phase,
+            ModelJobPhase::Queued | ModelJobPhase::Checking
+        ),
+        "{resumed:#?}"
+    );
+    let waiting = until(&service, id, "the job waits for the lock", |job| {
+        job.message.starts_with("Another Quip process")
+    })
+    .await;
+    assert_eq!(waiting.phase, ModelJobPhase::Queued, "{waiting:#?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        service.job(id).unwrap().phase,
+        ModelJobPhase::Queued,
+        "the resume stands"
+    );
+
+    drop(lock);
+    let job = settled(&service, id).await;
+    assert_eq!(job.phase, ModelJobPhase::Installed, "{job:#?}");
+    let requests = fixture.hub.requests_for(&weights);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(resumed_from(&requests[1]), SENT as u64);
+    service.shutdown().await;
+}
+
 /// A pause whose record cannot be written says that the job continues if
 /// the service restarts; pausing again writes it.
 #[tokio::test]
@@ -1298,11 +1451,10 @@ async fn a_cancel_as_the_job_is_claimed_stops_it_before_anything_downloads() {
     // A job the worker was not told about, which this test claims the way
     // the worker does.
     let queued = recorded_job(MODEL, ModelJobPhase::Queued, crate::now_ms());
-    service.state().jobs.push(Entry {
-        record: JobRecord::new(queued.clone(), CommandId::new()),
-        retry_at: None,
-        unsaved: None,
-    });
+    service
+        .state()
+        .jobs
+        .push(Entry::new(JobRecord::new(queued.clone(), CommandId::new())));
     let Next::Run(id, token) = service.next() else {
         panic!("the queued job is claimed");
     };

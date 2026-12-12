@@ -142,6 +142,20 @@ struct Entry {
     retry_at: Option<Instant>,
     /// Why the last write of the record failed, while it has.
     unsaved: Option<String>,
+    /// How often this service has resumed the job, so a pause that is
+    /// still settling leaves a later resume alone.
+    resumes: u64,
+}
+
+impl Entry {
+    fn new(record: JobRecord) -> Self {
+        Self {
+            record,
+            retry_at: None,
+            unsaved: None,
+            resumes: 0,
+        }
+    }
 }
 
 struct Running {
@@ -356,14 +370,7 @@ impl ModelService {
             environment,
             store,
             state: Mutex::new(State {
-                jobs: records
-                    .into_iter()
-                    .map(|record| Entry {
-                        record,
-                        retry_at: None,
-                        unsaved: None,
-                    })
-                    .collect(),
+                jobs: records.into_iter().map(Entry::new).collect(),
                 salt,
                 counter: 0,
                 running: None,
@@ -446,8 +453,19 @@ impl ModelService {
 
     /// Change a job, stamp it and move the revision on.
     fn update(&self, id: ModelJobId, change: impl FnOnce(&mut Entry)) -> Option<ModelJob> {
+        self.update_if(id, |_| true, change)
+    }
+
+    /// [`Self::update`] when `current` holds for the job, under the same
+    /// lock; `None` when it does not.
+    fn update_if(
+        &self,
+        id: ModelJobId,
+        current: impl FnOnce(&Entry) -> bool,
+        change: impl FnOnce(&mut Entry),
+    ) -> Option<ModelJob> {
         let mut state = self.state();
-        let entry = state.entry_mut(id)?;
+        let entry = state.entry_mut(id).filter(|entry| current(entry))?;
         change(entry);
         entry.record.job.updated_at = now_ms();
         let job = entry.record.job.clone();
@@ -560,11 +578,9 @@ impl ModelService {
                     updated_at: now,
                 };
                 let id = job.id;
-                state.jobs.push(Entry {
-                    record: JobRecord::new(job, request.command_id),
-                    retry_at: None,
-                    unsaved: None,
-                });
+                state
+                    .jobs
+                    .push(Entry::new(JobRecord::new(job, request.command_id)));
                 state.counter += 1;
                 self.0.changed.send_replace(state.revision());
                 (id, false)
@@ -594,9 +610,15 @@ impl ModelService {
     /// once the worker has stopped it and written its record, or as it is
     /// after [`CANCEL_WAIT`]. A cancel ends a paused job too; a job that
     /// has finished, or is paused already for a pause, is answered as it
-    /// is.
+    /// is, and so is one resumed after the pause began, since the later
+    /// request stands.
     async fn halt(&self, id: ModelJobId, halt: Halt) -> Result<ModelJob, ProtocolError> {
         let deadline = tokio::time::Instant::now() + CANCEL_WAIT;
+        // The job's resumes as a pause began.
+        let mut began = None;
+        let resumed = |state: &State, began: Option<u64>| {
+            began.is_some_and(|began| state.entry(id).is_some_and(|entry| entry.resumes != began))
+        };
         loop {
             let mut changes = self.0.changed.subscribe();
             let running = {
@@ -604,6 +626,12 @@ impl ModelService {
                 let entry = state.entry_mut(id).ok_or_else(|| not_found(id))?;
                 let phase = entry.record.job.phase;
                 if finished(phase) || (halt == Halt::Pause && phase == ModelJobPhase::Paused) {
+                    break;
+                }
+                if halt == Halt::Pause {
+                    began.get_or_insert(entry.resumes);
+                }
+                if resumed(&state, began) {
                     break;
                 }
                 match &mut state.running {
@@ -622,20 +650,24 @@ impl ModelService {
                 }
             };
             if !running {
-                self.finish(id, halt.outcome()).await;
+                self.finish(id, halt.outcome(), Some(halt.phase())).await;
                 break;
             }
             // The worker settles it and writes its record before it lets
             // the job go; a run that ends queued, as one whose lock was
-            // busy, is settled here on the next pass.
+            // busy, is settled here on the next pass. A run after a resume
+            // is not this pause's to stop.
             let settled = tokio::time::timeout_at(deadline, async {
                 loop {
-                    let still_running = self
-                        .state()
-                        .running
-                        .as_ref()
-                        .is_some_and(|running| running.id == id);
-                    if !still_running || changes.changed().await.is_err() {
+                    let settling = {
+                        let state = self.state();
+                        state
+                            .running
+                            .as_ref()
+                            .is_some_and(|running| running.id == id)
+                            && !resumed(&state, began)
+                    };
+                    if !settling || changes.changed().await.is_err() {
                         return;
                     }
                 }
@@ -684,6 +716,7 @@ impl ModelService {
                 let ahead = ahead_of(&state, Some(id));
                 let entry = state.entry_mut(id).expect("found above");
                 entry.retry_at = None;
+                entry.resumes += 1;
                 let job = &mut entry.record.job;
                 job.phase = ModelJobPhase::Queued;
                 job.message = waiting_message(ahead, "Resuming.");
@@ -818,7 +851,7 @@ impl ModelService {
     /// Run job `id`, which [`Self::next`] claimed with `token`.
     async fn run(&self, id: ModelJobId, token: DownloadCancellation) {
         let outcome = self.attempt(id, &token).await;
-        self.finish(id, outcome).await;
+        self.finish(id, outcome, None).await;
         {
             let mut state = self.state();
             state.running = None;
@@ -1153,8 +1186,11 @@ impl ModelService {
         )
     }
 
-    /// Settle job `id` with `outcome`, and write it.
-    async fn finish(&self, id: ModelJobId, outcome: Outcome) {
+    /// Settle job `id` with `outcome`, and write it. `halted` is the phase
+    /// a cancel or pause gave a job that was not running, which a request
+    /// may change before the job is settled; the worker's own run passes
+    /// `None`.
+    async fn finish(&self, id: ModelJobId, outcome: Outcome, halted: Option<ModelJobPhase>) {
         let Some(job) = self.job(id) else {
             return;
         };
@@ -1250,7 +1286,7 @@ impl ModelService {
                 })
                 .await
                 .flatten();
-                self.update(id, |entry| {
+                let settle = |entry: &mut Entry| {
                     entry.retry_at = None;
                     let job = &mut entry.record.job;
                     job.phase = if paused {
@@ -1293,7 +1329,15 @@ impl ModelService {
                     job.failure = None;
                     job.progress.bytes_per_second = 0;
                     job.progress.eta_seconds = None;
-                });
+                };
+                // A request that moved a halted job on while its files were
+                // counted stands, as a resume of a queued job a pause has
+                // just halted; it wrote the job itself.
+                let current =
+                    |entry: &Entry| halted.is_none_or(|phase| entry.record.job.phase == phase);
+                if self.update_if(id, current, settle).is_none() {
+                    return;
+                }
             }
             Outcome::Interrupted => {
                 self.update(id, |entry| {

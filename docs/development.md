@@ -3571,6 +3571,9 @@ answers once the job has stopped and written its record, as a cancel does,
 or as the job is after ten seconds; a resume answers at once with the job
 queued again, saying what it waits for. Pausing a job that is paused or
 finished, or resuming one that is not paused, answers with the job as it is.
+A resume that comes while a pause is still settling the job stands: the
+pause answers with the job as the resume left it, and stops nothing the
+resume started.
 `pause` and `resume` came after the family, inside it: a service with model
 jobs but from before pausing cannot read them and answers `invalid_request`
 as above, which clients show as the state "This Quip service is older than
