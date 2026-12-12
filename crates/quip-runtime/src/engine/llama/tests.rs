@@ -1658,12 +1658,12 @@ pub(crate) mod linux {
         .await;
         // The job ends, but GPU 1 has less free memory than the estimate of
         // its share at 4,096 tokens.
-        reading.lock().unwrap().devices[1] = gpu_at(1, 10_000, Vec::new());
+        reading.lock().unwrap().devices[1] = gpu_at(1, 9_000, Vec::new());
         until_gpu_wait(
             &engine,
             &mut dispatch,
-            "GPU 1 (GPU-00000002…) has 10,000 MiB free; its share of the 4,096-token context \
-             needs an estimated 10,460 MiB. No compute process uses GPU 1. Unless a display or \
+            "GPU 1 (GPU-00000002…) has 9,000 MiB free; its share of the 4,096-token context \
+             needs an estimated 10,075 MiB. No compute process uses GPU 1. Unless a display or \
              other non-compute use releases memory, its share of the context does not fit GPU \
              1; lower context_tokens. To run without GPU 1, run quip settings set capacity.gpus \
              0, then quip engine restart --force, which ends this turn.",
