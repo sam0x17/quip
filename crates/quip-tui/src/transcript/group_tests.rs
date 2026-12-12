@@ -446,6 +446,12 @@ fn failed_commands_fold_with_their_exit_and_last_line_unless_shell_is_off() {
             " Searching.",
         ]
     );
+    // A copy of the failure line starts after the tree's elbow.
+    let rows = text(&mut transcript, 100);
+    let failure = rows.iter().position(|row| row.contains('⎿')).unwrap();
+    let start = usize::from(transcript.row_sources()[failure].start);
+    let copied: String = rows[failure].chars().skip(start).collect();
+    assert_eq!(copied, "error: test failed");
 
     chat.assistant(vec![
         bash("t2", "rg TODO src"),

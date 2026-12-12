@@ -658,6 +658,10 @@ struct App {
     selection: selection::Selection,
     /// Fullscreen flashes at the top right, oldest first.
     flashes: Vec<selection::Flash>,
+    /// A fullscreen press in the prompt editor and the clicks before it.
+    composer_pointer: selection::ComposerPointer,
+    /// The selection copy the worker is writing, and the last copy's error.
+    copying: selection::Copying,
     /// The pending copy of the last reply came from Ctrl+X in fullscreen,
     /// which is confirmed with a flash.
     copy_flash: bool,
@@ -799,6 +803,8 @@ impl Default for App {
             printed: Default::default(),
             selection: selection::Selection::default(),
             flashes: Vec::new(),
+            composer_pointer: Default::default(),
+            copying: Default::default(),
             copy_flash: false,
             theme: ThemeController::default(),
             held_errors: Vec::new(),
@@ -1284,6 +1290,9 @@ impl App {
         {
             self.scroll.scroll_to_end();
             return true;
+        }
+        if let Some(redraw) = self.composer_mouse(mouse, actions) {
+            return redraw;
         }
         if let Some(redraw) = self.select_mouse(mouse, actions) {
             return redraw;
@@ -4447,6 +4456,22 @@ mod tests {
         assert!(app.input.close_hint_until.is_some());
         assert!(app.event(interrupt, &actions).0);
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_paste_over_an_editor_selection_replaces_it_and_pads_from_its_edges() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.editor.set_text("see this file now").unwrap();
+        // Selecting `this file` leaves spaces on both sides, so the label needs none.
+        app.editor.select(4, 13);
+        let file = quip_runtime::prompt::Attachment::text("a.txt".into(), "contents".into());
+        assert!(app.finish_paste(id, attachments::Pasted::Files("a.txt".into(), vec![file])));
+        assert_eq!(app.editor.text(), "see a.txt now");
+        // Text replaces a selection too.
+        app.editor.select(4, 9);
+        assert!(app.finish_paste(id, attachments::Pasted::Text("b.txt".into())));
+        assert_eq!(app.editor.text(), "see b.txt now");
     }
 
     #[test]
