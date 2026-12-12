@@ -710,11 +710,15 @@ fn a_session_file_import_refused_as_the_daemon_drains_is_sent_again() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        !snapshots.iter().any(|name| name.contains(&refused.to_string())),
+        !snapshots
+            .iter()
+            .any(|name| name.contains(&refused.to_string())),
         "the refused commit's snapshot is removed: {snapshots:?}"
     );
     assert!(
-        snapshots.iter().any(|name| name.contains(&kept.to_string())),
+        snapshots
+            .iter()
+            .any(|name| name.contains(&kept.to_string())),
         "{snapshots:?}"
     );
     drop(terminal);

@@ -255,8 +255,7 @@ pub async fn open(
             }
         },
         Named::File(path) => loop {
-            match session_reference::import(&mut client, paths, &path, fork.then_some(cwd)).await
-            {
+            match session_reference::import(&mut client, paths, &path, fork.then_some(cwd)).await {
                 Ok(session) => break (session, true),
                 Err(error) if is_draining(&error) => {
                     client = daemon.recover(paths, error).await?;

@@ -171,11 +171,8 @@ mod tests {
     fn paths(root: &std::path::Path) -> RuntimePaths {
         let state = root.join("state");
         std::fs::create_dir(&state).unwrap();
-        std::fs::set_permissions(
-            &state,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         RuntimePaths::new(&state, root.join("config")).unwrap()
     }
 
