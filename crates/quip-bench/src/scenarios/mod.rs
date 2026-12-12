@@ -264,8 +264,9 @@ impl Plan {
     }
 
     /// The full local run (design 3 and 4.6): every budget scenario on
-    /// `long`, a 20-session host and `host-heavy`, plus 40x12 variants and
-    /// mail wakes on `long` that are only reported.
+    /// `long`, a 20-session host and `host-heavy`, the direct attach again on
+    /// `xl`, whose whole history the footer's totals count, plus 40x12
+    /// variants and mail wakes on `long` that are only reported.
     pub fn full() -> Self {
         let keys = |id: &str, keys: Keys, samples| Case::new(id, Kind::Keys(keys), 0, samples);
         Self {
@@ -314,6 +315,16 @@ impl Plan {
                         Case::new("attach.picker_select", Kind::PickerSelect, 3, 30),
                         keys("keystroke.picker_search", Keys::PickerSearch, 100),
                     ],
+                },
+                Group {
+                    profile: Profile::Xl,
+                    home: true,
+                    cases: vec![Case::new(
+                        "attach.resume_direct_xl",
+                        Kind::ResumeDirect,
+                        3,
+                        30,
+                    )],
                 },
             ],
             allocation: Some(Allocation::full()),
@@ -1001,6 +1012,7 @@ mod tests {
             "attach.continue_deep",
             "attach.picker_select",
             "attach.in_tui_switch",
+            "attach.resume_direct_xl",
             "keystroke.idle_burst",
             "keystroke.large_draft",
             "keystroke.picker_search",

@@ -39,6 +39,7 @@ records that binary's hash and its feature digest.
 | --- | --- | --- | --- |
 | B1 | `attach.resume_direct` p95 | < 500 ms | Daemon running and idle; the fixture was attached once before (page cache and dynamic loader warm). t0 = the harness spawns `quip resume <ID>` (fullscreen, 120x40 PTY). t1 = arrival of the PTY chunk after which the emulated screen shows the target session's tail marker and the editor's top border. 3 warm-ups, then 30 samples. Tracing off |
 | B1a | `attach.resume_regular` p95 | < 500 ms | The same with `--tui-mode=regular` |
+| B1-xl | `attach.resume_direct_xl` p95 | < 500 ms | B1 on `xl` (10M tokens), the largest history whose token totals the footer counts before the chat is shown |
 | B1b | `attach.continue` p95 | < 500 ms | `quip continue` in the fixture's project directory on a 20-session host. The predicate is the target's own marker, so attaching any other chat, or a new one, times out and fails |
 | B1b-deep | `attach.continue_deep` p95 | < 500 ms | The same on `host-heavy`, where 4,000 newer sessions in other directories precede the target |
 | B1c | `attach.picker_open` p95 | < 500 ms | `quip resume` with no chat: t1 = arrival of the chunk after which the picker shows its title and its first row, selected, is a fixture chat (the newest in the picker's order) |
@@ -419,6 +420,7 @@ built with `cargo build -p quip-cli --locked`:
 | `long` | `rss.idle_fresh` (30 s); `attach.resume_direct`, `attach.resume_regular` (30 each); `keystroke.idle_full_window`, `keystroke.idle_burst` (500 each); `keystroke.large_draft` (200, after a 1 MiB paste); `keystroke.transcript_search` (100); `keystroke.regular_mode_idle_full_window` (300); `narrow.attach.resume_direct` (30) and `narrow.keystroke.idle_full_window` (100) at 40x12, informational; `keystroke.streaming_text`, `keystroke.streaming_tools`, `keystroke.regular_mode_streaming_tools` (300 each); `rss.idle_after_activity` (30 s); `mail.wake_claim` (30, informational) |
 | `host@20` | `attach.continue`, `attach.in_tui_switch` (30 each) |
 | `host-heavy` | `attach.continue_deep`, `attach.picker_open`, `attach.picker_select` (30 each); `keystroke.picker_search` (100) |
+| `xl` | `attach.resume_direct_xl` (30) |
 
 Full mode then runs the allocation pass: every `__alloc-probe` scenario
 once on `medium`, `long` and `xl`, and `export_html` on `long`, each against
