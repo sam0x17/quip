@@ -159,7 +159,7 @@ fn every_spawn_gets_a_fresh_deleted_empty_home() {
     let sandbox = Sandbox::new();
     let spawner = sandbox.spawner();
     let env = sandbox.env();
-    assert_eq!(claude_version(&spawner, &env).as_deref(), Some("2.1.340"));
+    assert_eq!(claude_version(&spawner, &env).as_deref(), Some("2.1.341"));
     assert_eq!(codex_version(&spawner, &env).as_deref(), Some("0.175.0"));
     assert_eq!(codex_version(&spawner, &env).as_deref(), Some("0.175.0"));
     let catalog = spawner.run(CliQuery::CodexBundledModels, &env).unwrap();
@@ -554,49 +554,49 @@ fn the_auth_status_fixtures_parse_as_json_with_a_login_state() {
     }
 }
 
-const AUTH_NONE: &str = include_str!("../../../fixtures/claude-2.1.340/auth-status/none.json");
+const AUTH_NONE: &str = include_str!("../../../fixtures/claude-2.1.341/auth-status/none.json");
 
 const AUTH_FIXTURES: [(&str, &str); 11] = [
     ("none", AUTH_NONE),
     (
         "api-key",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/api-key.json"),
     ),
     (
         "auth-token",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/auth-token.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/auth-token.json"),
     ),
     (
         "api-key-and-auth-token",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-and-auth-token.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/api-key-and-auth-token.json"),
     ),
     (
         "setup-token",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/setup-token.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/setup-token.json"),
     ),
     (
         "api-key-helper",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-helper.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/api-key-helper.json"),
     ),
     (
         "bedrock",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/bedrock.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/bedrock.json"),
     ),
     (
         "anthropic-aws",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/anthropic-aws.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/anthropic-aws.json"),
     ),
     (
         "claude-ai",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/claude-ai.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/claude-ai.json"),
     ),
     (
         "login-managed-key",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/login-managed-key.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/login-managed-key.json"),
     ),
     (
         "force-login-console",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/force-login-console.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/force-login-console.json"),
     ),
 ];
 

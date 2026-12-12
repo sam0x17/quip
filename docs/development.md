@@ -3628,7 +3628,8 @@ signed out); Quip keeps only its leading phrase. They log their arguments and ho
 `$FAKE_CLI_LOG`. The static queries fail unless the home is a fresh, empty
 directory, with their own status (95) when it holds a credential or
 configuration file. `auth status --json` prints a fixture captured from Claude
-Code 2.1.340 (`fixtures/claude-2.1.340`, with its capture method) and fails
+Code 2.1.340 (`fixtures/claude-2.1.341`, with its capture method; the fake
+reports 2.1.341, the tested version) and fails
 unless nonessential traffic is off and no child-session variable is set. Like
 the real one, the fake `codex` prints a catalog larger than 64 KiB, which is
 why the bundled query may print up to 16 MiB while a version query may print
@@ -5347,7 +5348,7 @@ left (`providers.codex.release`).
   directory or unknown chat.
 - `check` runs the explicit checks and prints `[ok|notice|failed] name
   detail` lines: `providers.claude.cli`, `.version` (oldest supported 2.1.0,
-  tested 2.1.340), `.credential` (or `.guard` for a refused token),
+  tested 2.1.341), `.credential` (or `.guard` for a refused token),
   `.login` (`claude auth status --json`, compared with Quip's slots; a
   subscription login refines `no_usable_credential`), `.reachable`,
   `.project`, `.managed`, `.tls` and `.config`. Reachability is one free

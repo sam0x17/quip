@@ -398,7 +398,7 @@ async fn claude_exports_write_a_new_session_once_and_retries_write_nothing() {
         panic!("expected a Claude target");
     };
     // The fake CLI answered from an empty home; nothing else was run.
-    assert_eq!(version.as_deref(), Some("2.1.340"));
+    assert_eq!(version.as_deref(), Some("2.1.341"));
     assert_eq!(*git_branch, None);
     assert_eq!(*model, None);
     let runs = fixture.invocations();
@@ -470,7 +470,7 @@ async fn claude_exports_write_a_new_session_once_and_retries_write_nothing() {
         Some(prepared.external_session_id.as_str())
     );
     assert_eq!(transcript.cwd.as_deref(), fixture.work.to_str());
-    assert_eq!(transcript.version.as_deref(), Some("2.1.340"));
+    assert_eq!(transcript.version.as_deref(), Some("2.1.341"));
     assert_eq!(
         transcript.title.as_deref(),
         Some("Quip: Export check <redacted:ANTHROPIC_API_KEY>")

@@ -189,7 +189,7 @@ fn wrong_types(errors: &[quip_external_config::ConfigError]) -> Vec<&str> {
 #[test]
 fn layers_are_applied_or_dropped_as_claude_code_does() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../fixtures/claude-2.1.340/settings-layers.json"
+        "../../../fixtures/claude-2.1.341/settings-layers.json"
     ))
     .unwrap();
     assert_eq!(fixture["claude_code"], TESTED_CLAUDE_VERSION);
@@ -339,7 +339,7 @@ fn unread_managed_sources_get_a_notice() {
 /// `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` in the shell bars settings files
 /// from the provider, credential and model-name variables and
 /// `apiKeyHelper`, but not from `model` or the window knobs. Set only in
-/// settings, it does nothing (fixtures/claude-2.1.340/managed-by-host.json).
+/// settings, it does nothing (fixtures/claude-2.1.341/managed-by-host.json).
 #[test]
 fn managed_by_host_keeps_settings_from_choosing_the_provider() {
     let tree = Tree::new();

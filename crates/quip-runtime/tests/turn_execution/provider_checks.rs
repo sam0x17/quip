@@ -38,7 +38,7 @@ fn home_with_clis(fixture: &Fixture, name: &str) -> PathBuf {
 /// Claude Code 2.1.340's recorded `claude auth status --json` answer.
 fn auth_status(name: &str) -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/claude-2.1.340/auth-status")
+        .join("../../fixtures/claude-2.1.341/auth-status")
         .join(name)
 }
 

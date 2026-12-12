@@ -546,7 +546,7 @@ mod tests {
     );
     const AUTH: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/claude-2.1.340/auth-status"
+        "/../../fixtures/claude-2.1.341/auth-status"
     );
     const KEY: &str = "quip-sentinel-session-api-key-0001";
     const SETUP_TOKEN: &str = "sk-ant-oat01-quip-sentinel-session-setup-token";
@@ -1010,7 +1010,7 @@ mod tests {
         assert!(step.started.as_deref().is_some_and(|date| date.len() == 10));
         assert!(step.report_notices && step.observer.is_some() && step.scrub.is_some());
         assert_eq!(step.login_kind, Some(LoginKind::Subscription));
-        assert_eq!(step.version.as_deref(), Some("2.1.340"));
+        assert_eq!(step.version.as_deref(), Some("2.1.341"));
         assert_eq!(routed.permit.available_permits(), 2);
 
         rig.answer("none.json");

@@ -1,5 +1,6 @@
 {
-  "claude_code": "2.1.340",
+  "claude_code": "2.1.341",
+  "captured_with": "2.1.340",
   "variable": "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
   "truthy_in_shell": [
     "1",

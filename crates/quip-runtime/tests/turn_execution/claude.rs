@@ -1173,7 +1173,7 @@ async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
     .unwrap();
     let log = home.join("fake-cli.log");
     let statuses = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/claude-2.1.340/auth-status");
+        .join("../../fixtures/claude-2.1.341/auth-status");
     let variables = |status: &str| {
         [
             ("SHELL", "/bin/sh".to_owned()),
@@ -1298,7 +1298,7 @@ async fn the_claude_session_notice_reaches_the_first_turns_preview_only() {
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let auth = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/claude-2.1.340/auth-status/claude-ai.json");
+        .join("../../fixtures/claude-2.1.341/auth-status/claude-ai.json");
     let variables: Vec<(OsString, OsString)> = [
         ("SHELL", "/bin/sh".to_owned()),
         ("PATH", format!("{}:/usr/bin:/bin", bin.display())),

@@ -1046,7 +1046,7 @@ mod tests {
         assert_eq!(cli("2.1.99").drift(), None);
         assert_eq!(
             cli("2.1.400").drift().as_deref(),
-            Some("2.1.400 is newer than the tested 2.1.340")
+            Some("2.1.400 is newer than the tested 2.1.341")
         );
         assert_eq!(
             cli("2.0.9").drift().as_deref(),

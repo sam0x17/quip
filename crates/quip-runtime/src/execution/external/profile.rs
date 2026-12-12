@@ -189,7 +189,7 @@ mod tests {
     }
 
     /// Claude Code 2.1.340's answer for a claude.ai login, as recorded in
-    /// the repository's `fixtures/claude-2.1.340/auth-status/claude-ai.json`,
+    /// the repository's `fixtures/claude-2.1.341/auth-status/claude-ai.json`,
     /// which the package does not ship.
     const CLAUDE_AI: &str = r#"{
   "loggedIn": true,

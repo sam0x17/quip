@@ -444,7 +444,7 @@ mod tests {
             (
                 "FAKE_CLAUDE_AUTH",
                 fixtures
-                    .join("claude-2.1.340/auth-status/claude-ai.json")
+                    .join("claude-2.1.341/auth-status/claude-ai.json")
                     .display()
                     .to_string(),
             ),

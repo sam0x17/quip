@@ -131,7 +131,7 @@ impl Providers {
             .env("QUIP_TEST_DENY_EGRESS", "1")
             .env(
                 "FAKE_CLAUDE_AUTH",
-                format!("{FIXTURES}/claude-2.1.340/auth-status/auth-token.json"),
+                format!("{FIXTURES}/claude-2.1.341/auth-status/auth-token.json"),
             )
             .current_dir(&self.project)
             .stdin(Stdio::null())
@@ -162,7 +162,7 @@ pub(super) fn assert_no_secret(output: &Output) {
 }
 
 fn auth_fixture(name: &str) -> String {
-    format!("{FIXTURES}/claude-2.1.340/auth-status/{name}.json")
+    format!("{FIXTURES}/claude-2.1.341/auth-status/{name}.json")
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn provider_show_and_list_name_a_gateway_by_labels_without_sending_anything() {
     assert_no_secret(&show);
     let text = stdout(&show);
     for line in [
-        "Claude (Claude Code 2.1.340)",
+        "Claude (Claude Code 2.1.341)",
         "  status      ready",
         "  config      ~/.claude",
         &format!("  endpoint    {base}  (ANTHROPIC_BASE_URL, environment)"),
@@ -207,7 +207,7 @@ fn provider_show_and_list_name_a_gateway_by_labels_without_sending_anything() {
     assert_eq!(value["provider"], "claude");
     assert_eq!(value["status"], "ready");
     assert_eq!(value["reason"], Value::Null);
-    assert_eq!(value["cli_version"], "2.1.340");
+    assert_eq!(value["cli_version"], "2.1.341");
     assert_eq!(value["endpoint"], "127.0.0.1");
     assert_eq!(
         value["credential"]["slots"],
@@ -332,7 +332,7 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
     assert_no_secret(&ok);
     assert_eq!(
         stdout(&ok),
-        "[ok] providers.claude.cli  Claude Code 2.1.340 on PATH\n\
+        "[ok] providers.claude.cli  Claude Code 2.1.341 on PATH\n\
          [ok] providers.claude.credential  Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1\n\
          [ok] providers.claude.login  claude auth status agrees: authMethod oauth_token, apiProvider firstParty\n\
          [ok] providers.claude.reachable  GET /v1/models 200\n"
@@ -639,7 +639,7 @@ fn provider_show_check_session_and_doctor_describe_the_claude_session_transport(
         );
     }
     assert!(text.contains("  claude      "), "{text}");
-    assert!(text.contains("(Claude Code 2.1.340)"), "{text}");
+    assert!(text.contains("(Claude Code 2.1.341)"), "{text}");
     assert!(
         text.contains("  notice      Quip is using your Claude Code login"),
         "{text}"
@@ -795,7 +795,7 @@ fn a_blocked_claude_session_is_unavailable_and_fails_the_check() {
     std::fs::create_dir_all(store.directory()).unwrap();
     store
         .save(&quip_models::wire::claude_session::CalibrationRecord {
-            version: "2.1.340".into(),
+            version: "2.1.341".into(),
             identity: identity.hash,
             path_hash: identity.path_hash,
             quip: env!("CARGO_PKG_VERSION").into(),
@@ -809,7 +809,7 @@ fn a_blocked_claude_session_is_unavailable_and_fails_the_check() {
     assert_eq!(check.status.code(), Some(3), "{check:?}");
     assert!(
         stdout(&check).contains(
-            "[failed] providers.claude.calibration  calibration of Claude Code 2.1.340 failed"
+            "[failed] providers.claude.calibration  calibration of Claude Code 2.1.341 failed"
         ),
         "{}",
         stdout(&check)
@@ -822,13 +822,13 @@ fn a_blocked_claude_session_is_unavailable_and_fails_the_check() {
     );
     let newer = [
         ("FAKE_CLAUDE_AUTH", claude_ai.as_str()),
-        ("FAKE_CLAUDE_VERSION", "2.1.341"),
+        ("FAKE_CLAUDE_VERSION", "2.1.342"),
     ];
     let check = fixture.run(&["provider", "check", "claude"], &newer);
     assert_eq!(check.status.code(), Some(0), "{check:?}");
     assert!(
         stdout(&check).contains(
-            "[notice] providers.claude.calibration  calibration of Claude Code 2.1.340 failed; Claude Code 2.1.341 calibrates again before its first request"
+            "[notice] providers.claude.calibration  calibration of Claude Code 2.1.341 failed; Claude Code 2.1.342 calibrates again before its first request"
         ),
         "{}",
         stdout(&check)
@@ -1103,7 +1103,7 @@ fn provider_show_and_check_exit_3_while_claude_is_off() {
     assert_eq!(
         stdout(&named),
         "[notice] providers.claude  disabled in settings ([providers.claude] enabled = \"off\")\n\
-         [ok] providers.claude.cli  Claude Code 2.1.340 on PATH\n\
+         [ok] providers.claude.cli  Claude Code 2.1.341 on PATH\n\
          [ok] providers.claude.credential  Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1\n\
          [ok] providers.claude.login  claude auth status agrees: authMethod oauth_token, apiProvider firstParty\n\
          [ok] providers.claude.reachable  GET /v1/models 200\n"
