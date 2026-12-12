@@ -685,9 +685,10 @@ largest stable context, its date, and the profile it applies to:
   the backend allocates, apart from the context and output sizes. For
   llama.cpp it also names the server binary and the CUDA runtime, and the
   digest covers the installed tier's files and the rules that judge a load
-  fully on the GPU. When the launch does not use the one GPU earlier
-  releases picked, the qualified model with the lowest UUID, it ends with
-  ` gpus:<count>-<8 hex>`, the first digits of SHA-256 over
+  fully on the GPU, which a split across several GPUs replaces with its own
+  rules, `quip-placement-multi-v1`. When the launch does not use the one GPU
+  earlier releases picked, the qualified model with the lowest UUID, it ends
+  with ` gpus:<count>-<8 hex>`, the first digits of SHA-256 over
   `quip-gpu-set-v1` and each used GPU's UUID in CUDA order, so measurements
   of different GPUs never mix while receipts of a host that uses that GPU
   stay current;
@@ -715,8 +716,8 @@ Naming the GPUs a launch uses takes `nvidia-smi`, which the terminal must not
 wait for. The daemon reads the inventory with it once for each engine launch,
 probe, automatic-probe check and capacity it shows while the engine is
 stopped, on a blocking thread, and keys the receipt from that one reading;
-the router, and every router of a probe, loads on the first GPU that reading
-uses, so a receipt always names the GPU it was measured on. When the
+the router, and every router of a probe, loads on every GPU that reading
+uses, so a receipt always names the GPUs it was measured on. When the
 inventory cannot be read, the launch fails as it did before the setting, and
 on a host that lists more than one GPU no receipt applies and no probe
 starts. `quip doctor`, `quip probe --plan` and `quip settings set
@@ -971,12 +972,12 @@ removes the table. `quip settings set` changes every key:
   probe's relaunch, without a daemon restart. If the settings file cannot be
   read at a launch, the engine keeps the choice it read last and logs
   `capacity.gpus could not be read (…); the engine keeps the previous GPU
-  choice.` This release still runs the model on one GPU: the first chosen
-  GPU that can run it, in CUDA order (qualified models first, then each by
-  ascending UUID), which is the GPU earlier releases chose whenever that GPU
-  is chosen. The daemon's host check judges every GPU the host lists, so a
-  choice none of whose GPUs can run, after a GPU was removed or changed
-  mode, does not keep the daemon from starting: the engine stays stopped
+  choice.` The model is split by layers across every chosen GPU that can
+  run it, in CUDA order (qualified models first, then each by ascending
+  UUID); one such GPU runs the model alone, as earlier releases did. The
+  daemon's host check judges every GPU the host lists, so a choice none of
+  whose GPUs can run, after a GPU was removed or changed mode, does not
+  keep the daemon from starting: the engine stays stopped
   and the daemon logs `the engine did not start: none of the GPUs in
   capacity.gpus can run managed llama.cpp: …`, with the command that
   chooses every GPU; `quip engine start` reports the same error until the
@@ -998,7 +999,7 @@ removes the table. `quip settings set` changes every key:
   (GPU-e97ced9a…) or GPU 1 (GPU-f3a81c52…)`. A full UUID the driver does not
   list is kept beside one it does. When the GPUs cannot be listed, full UUIDs
   are saved unchecked and an index or prefix is refused. The receipt's
-  `notes` say which GPU the engine uses from its next start and the context
+  `notes` say which GPUs the engine uses from its next start and the context
   it runs at until a probe measures the choice, whether the choice names
   every listed GPU, so a GPU added later is left out, and which chosen GPUs
   the driver does not list.
@@ -1028,16 +1029,22 @@ never prompts or replies:
   "off"`. A load `allow_partial_offload` keeps at a context above the
   receipt's measurement, or with no measurement, spills by design: it is
   recorded once with its notice but never counts toward a suspect receipt.
+- A load split across several GPUs that llama.cpp ran without pipeline
+  parallelism, because its compute buffers did not fit with it on. The model
+  is still entirely on the GPUs, so the load is kept, and status and the TUI
+  carry its notice until a later load keeps parallelism
+  ([GPU placement](linux-feasibility.md#gpu-placement)). The notice lives in
+  memory, and the load never counts toward a suspect receipt.
 
 `quip status` adds `held to 387,000 tokens after capacity errors`, `partly on
-the CPU` and `re-probe suggested` to its capacity line, and doctor's
-`capacity` check names the cap the running daemon holds, read from its
-capacity status, and the suspect receipt whatever `auto_probe` says; with no
-daemon running there is no cap. Its JSON adds `capacity_errors_24h`,
-`cap_tokens` (the running daemon's), `recorded_cap_tokens` (what the
-recorded errors call for, which a relaunch may have cleared),
-`degraded_loads_24h` and `suspect` under `health`, and `auto_probe`. Older
-builds ignore the health and automatic-probe files.
+the CPU`, `pipeline parallelism off` and `re-probe suggested` to its capacity
+line, and doctor's `capacity` check names the cap the running daemon holds,
+read from its capacity status, and the suspect receipt whatever `auto_probe`
+says; with no daemon running there is no cap. Its JSON adds
+`capacity_errors_24h`, `cap_tokens` (the running daemon's),
+`recorded_cap_tokens` (what the recorded errors call for, which a relaunch may
+have cleared), `degraded_loads_24h` and `suspect` under `health`, and
+`auto_probe`. Older builds ignore the health and automatic-probe files.
 
 The prediction comes from planning estimates, not measurements, and changes no
 limit:
@@ -2272,19 +2279,21 @@ host, such as a GPU that drives a display, appear as notices in setup, in the
 doctor's `managed_backend_host` line and in the daemon's log.
 
 For managed llama.cpp on x86_64 Linux, the doctor's `gpus` check lists every
-GPU the driver lists, which one the model uses and why each other one is not
-used, so the `capacity.gpus` choice is always visible:
+GPU the driver lists, which ones the model is split across, the part of the
+model each holds and why each other one is not used, so the `capacity.gpus`
+choice is always visible:
 
 ```
-[ok] gpus  2 GPUs listed; the model uses GPU 0 (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, every layer, the vision projector and the output layer; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: not used, this build runs the model on one GPU.
+[ok] gpus  2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0 and the vision projector; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA1 and the output layer.
 ```
 
-A GPU the choice leaves out reads `not chosen in capacity.gpus`, and the
-header says `the model uses GPU 1 only (capacity.gpus lists 1)`. The check is
-a notice when a listed GPU cannot run the model (`not used, compute 6.1, needs
-8.9`), when a chosen GPU is not listed (`GPU-0b3c56a1… is chosen in
-capacity.gpus but the NVIDIA driver does not list it.`), when no GPU can be
-used, or when the GPUs cannot be listed.
+A GPU the choice leaves out reads `not chosen in capacity.gpus`. When the model
+uses one GPU, that GPU holds `CUDA0, every layer, the vision projector and the
+output layer`, and on a host with several the header says `the model uses GPU 1
+only (capacity.gpus lists 1)`. The check is a notice when a listed GPU cannot
+run the model (`not used, compute 6.1, needs 8.9`), when a chosen GPU is not
+listed (`GPU-0b3c56a1… is chosen in capacity.gpus but the NVIDIA driver does
+not list it.`), when no GPU can be used, or when the GPUs cannot be listed.
 
 On Linux the check also plans the quantization tier from the selected GPU's
 free memory, counting Quip's own loaded worker as free, and then checks the
