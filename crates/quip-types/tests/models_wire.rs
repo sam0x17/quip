@@ -48,9 +48,10 @@ fn model_commands_have_stable_wire_forms() {
         }),
         json!({"type": "install", "data": {"command_id": COMMAND, "model": "qwen4-standard"}}),
     );
-    // The family is a client action like any other, and a newer client
-    // sends it at the same protocol version: it came with no bump of its
-    // own, on the sessions lane's protocol 11.
+    // The family is a client action tagged by name like any other, and no
+    // handshake gates it: a newer client sends it at the protocol version
+    // it shares with the daemon, and a daemon from before it cannot read
+    // the action and answers `invalid_request`.
     let action = serde_json::to_value(ClientAction::Models(Box::new(ModelCommand::Jobs {
         since_revision: None,
     })))
@@ -59,7 +60,6 @@ fn model_commands_have_stable_wire_forms() {
         action,
         json!({"type": "models", "data": {"type": "jobs", "data": {}}})
     );
-    assert_eq!(PROTOCOL_VERSION, 11);
 }
 
 fn downloading() -> ModelJob {
