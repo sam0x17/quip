@@ -1603,9 +1603,11 @@ mod tests {
                 pid: 7,
                 used_mib: Some(7_600),
             },
+            // A PID above any `pid_max`, so no process on the test host
+            // gives it a name.
             GpuComputeApp {
                 gpu_uuid: OTHER.into(),
-                pid: 812_345,
+                pid: u32::MAX,
                 used_mib: Some(14_210),
             },
             GpuComputeApp {
@@ -1635,8 +1637,8 @@ mod tests {
         assert_eq!(state.worker_mib(7), Some(vec![8_100, 7_600]));
         assert_eq!(state.worker_mib(8), None);
         assert_eq!(both[0].foreign, []);
-        assert_eq!(both[1].foreign, [app(812_345, None, Some(14_210))]);
-        assert_eq!(state.foreign(), BTreeSet::from([(1, 812_345)]));
+        assert_eq!(both[1].foreign, [app(u32::MAX, None, Some(14_210))]);
+        assert_eq!(state.foreign(), BTreeSet::from([(1, u32::MAX)]));
         assert!(state.busy());
         assert_eq!(both[1].label(), "GPU 1 (GPU-00000002…)");
 
