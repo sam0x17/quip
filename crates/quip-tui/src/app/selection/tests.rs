@@ -809,15 +809,30 @@ fn with_copy_on_select_off_a_release_copies_nothing_and_ctrl_x_copies_the_select
         copied: true,
     });
 
-    // Regular mode has no selection, so Ctrl+X copies the last assistant message there.
-    let (mut app, _terminal) = fullscreen_chat(1, 60, 20);
+    // Regular mode has no selection, so Ctrl+X copies the last assistant message there, even
+    // when a selection made in fullscreen outlived a `/settings` switch to regular mode, which
+    // changes the layout without dropping it.
+    let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
     app.apply_ui(UiPreferences {
         copy_on_select: false,
         ..UiPreferences::default()
     });
+    let row = find_row(&terminal, "Reply 02 line one");
+    let column = screen(&terminal)[usize::from(row)]
+        .find("Reply 02")
+        .unwrap() as u16;
+    app.event(mouse(DOWN, column, row), &tx);
+    app.event(mouse(DRAG, column + 7, row), &tx);
+    app.event(mouse(UP, column + 7, row), &tx);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(
+        app.selection.text(&app.selection_rows()).as_deref(),
+        Some("Reply 02")
+    );
     app.fullscreen = false;
     app.key(ctrl_x, &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::CopyLastAssistant(_))));
+    assert!(rx.try_recv().is_err());
     app.update(Update::Clipboard {
         message: NOTICE.into(),
         copied: true,
