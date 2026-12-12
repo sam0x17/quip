@@ -7,6 +7,7 @@ mod fixed;
 mod hold;
 mod journal;
 mod mail;
+pub mod mcp_instructions;
 mod model;
 mod notice;
 mod output;

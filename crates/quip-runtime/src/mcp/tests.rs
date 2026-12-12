@@ -654,15 +654,23 @@ fn an_unchanged_rediscovery_keeps_the_tools_a_run_received() {
         description: "Writes a note.".into(),
         parameters: json!({"type": "object"}),
     }];
-    slot.advertise(lease, &definitions, Vec::new());
+    slot.advertise(lease, &definitions, Vec::new(), None);
     slot.install(
         definitions.clone(),
         vec![view::tool("write_note", "Writes a note.")],
+        Some("Keep notes short."),
     );
     assert_eq!(slot.advertised(lease), Some(definitions));
     assert_eq!(slot.shared().tools[0].name, "write_note");
-    slot.install(Vec::new(), Vec::new());
+    // The instructions follow the session's latest discovery, for the run
+    // that holds its tools.
+    assert_eq!(
+        slot.instructions(lease).as_deref(),
+        Some("Keep notes short.")
+    );
+    slot.install(Vec::new(), Vec::new(), None);
     assert_eq!(slot.advertised(lease), None);
+    assert_eq!(slot.instructions(lease), None);
 }
 
 #[tokio::test]

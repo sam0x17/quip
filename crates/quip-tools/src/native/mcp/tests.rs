@@ -946,3 +946,17 @@ fn quip_names_itself_quip_in_every_initialize() {
         rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE
     );
 }
+
+#[test]
+fn long_instructions_are_cut_within_their_limit_at_a_character_boundary() {
+    assert_eq!(cut_instructions("Use send."), "Use send.");
+    let exact = "x".repeat(MAX_INSTRUCTIONS_BYTES);
+    assert_eq!(cut_instructions(&exact), exact);
+    let long = "é".repeat(MAX_INSTRUCTIONS_BYTES);
+    let cut = cut_instructions(&long);
+    assert!(cut.len() <= MAX_INSTRUCTIONS_BYTES, "{}", cut.len());
+    assert!(cut.len() > MAX_INSTRUCTIONS_BYTES - INSTRUCTIONS_CUT.len() - 3);
+    let (kept, notice) = cut.rsplit_once('\n').unwrap();
+    assert_eq!(notice, INSTRUCTIONS_CUT);
+    assert!(kept.chars().all(|character| character == 'é'));
+}

@@ -30,6 +30,13 @@ use tokio::time::{Instant, sleep_until};
 /// Quip from other hosts, so it does not change.
 pub const CLIENT_NAME: &str = "quip";
 
+/// The most bytes of a server's `initialize` instructions a session keeps.
+/// Longer instructions are cut at a character boundary and end with
+/// [`INSTRUCTIONS_CUT`].
+pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
+/// The line that ends instructions cut at [`MAX_INSTRUCTIONS_BYTES`].
+pub const INSTRUCTIONS_CUT: &str = "[Instructions cut at 16 KiB.]";
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 512 * 1024;
@@ -145,6 +152,9 @@ pub struct McpSession {
     target: ServerTarget,
     connection: Option<Connection>,
     tools: BTreeMap<String, String>,
+    /// What the connected server's `initialize` said about using it, cut
+    /// to [`MAX_INSTRUCTIONS_BYTES`].
+    instructions: Option<String>,
     timeout: Duration,
 }
 
@@ -172,6 +182,7 @@ impl McpSession {
             target: ServerTarget::new(endpoint)?,
             connection: None,
             tools: BTreeMap::new(),
+            instructions: None,
             timeout: CALL_TIMEOUT,
         })
     }
@@ -205,8 +216,16 @@ impl McpSession {
             .map(|(prefixed, raw)| (prefixed.as_str(), raw.as_str()))
     }
 
+    /// The instructions the connected server's `initialize` gave, if any,
+    /// at most [`MAX_INSTRUCTIONS_BYTES`] and [`INSTRUCTIONS_CUT`]. `None`
+    /// before a connection and after `close`.
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
     pub fn close(&mut self) -> bool {
         self.tools.clear();
+        self.instructions = None;
         self.connection.take().is_some()
     }
 
@@ -339,7 +358,14 @@ impl McpSession {
     ) -> Result<Vec<ToolDefinition>, McpError> {
         if !self.is_connected() {
             self.close();
-            self.connection = Some(within(deadline, cancellation, self.target.connect()).await?);
+            let connection = within(deadline, cancellation, self.target.connect()).await?;
+            self.instructions = connection
+                .client
+                .peer_info()
+                .and_then(|info| info.instructions.clone())
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| cut_instructions(&text));
+            self.connection = Some(connection);
         }
         let connection = self.connection.as_ref().expect("connected");
         connection.clear_list_change();
@@ -435,6 +461,19 @@ fn definition(prefix: &str, tool: Tool) -> Result<(String, ToolDefinition), McpE
         parameters: Value::Object((*tool.input_schema).clone()),
     };
     Ok((raw, definition))
+}
+
+/// `text` within [`MAX_INSTRUCTIONS_BYTES`]: whole, or cut at a character
+/// boundary and followed by [`INSTRUCTIONS_CUT`] on its own line.
+fn cut_instructions(text: &str) -> String {
+    if text.len() <= MAX_INSTRUCTIONS_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_INSTRUCTIONS_BYTES - INSTRUCTIONS_CUT.len() - 1;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n{INSTRUCTIONS_CUT}", &text[..end])
 }
 
 fn valid_provider_character(byte: u8) -> bool {

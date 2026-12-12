@@ -8,7 +8,7 @@ use serde_json::Value;
 
 pub type ExternalToolFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-const MCP_TOOL_PREFIX: &str = "mcp__";
+pub(super) const MCP_TOOL_PREFIX: &str = "mcp__";
 
 /// Daemon-owned external tools and their current dispatch policy for one chat.
 pub trait ExternalTools: Send + Sync {
@@ -35,6 +35,15 @@ pub trait ExternalTools: Send + Sync {
     /// default always has tools and never changes.
     fn revision(&self) -> Option<u64> {
         Some(0)
+    }
+
+    /// What the servers whose tools the last [`ExternalTools::definitions`]
+    /// returned said about using them, as server name and text in name
+    /// order. Only servers the user configured give any; the executor puts
+    /// them in the system prompt's MCP instructions section. The default
+    /// has none.
+    fn instructions(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 }
 
@@ -139,10 +148,14 @@ impl Executor {
             .filter(|tool| family(&tool.name).is_some_and(|prefix| off.contains(&prefix)))
             .map(|tool| tool.name.clone())
             .collect();
-        (!tools_removed.is_empty()).then(|| SystemPatch {
+        let mut patch = SystemPatch {
             tools_removed,
             ..SystemPatch::default()
-        })
+        };
+        if off.contains(&MCP_TOOL_PREFIX) {
+            self.remove_mcp_instructions(projection, &mut patch);
+        }
+        (patch != SystemPatch::default()).then_some(patch)
     }
 
     pub(super) async fn external_tools_patch(
@@ -170,14 +183,15 @@ impl Executor {
             .into_iter()
             .filter(|tool| !existing.contains(tool))
             .collect();
-        if tools_removed.is_empty() && tools_added.is_empty() {
-            return None;
-        }
-        Some(SystemPatch {
+        let mut patch = SystemPatch {
             tools_removed,
             tools_added,
             ..SystemPatch::default()
-        })
+        };
+        // The servers that just offered tools give their instructions with
+        // them; a chat without any keeps its prompt as it was.
+        self.mcp_instructions_patch(projection, &mut patch, permissions);
+        (patch != SystemPatch::default()).then_some(patch)
     }
 
     pub(super) async fn external_tool_call(

@@ -309,6 +309,8 @@ struct Advertisement {
     lease: Option<RunLease>,
     /// The tools under the names their server gave, for views.
     tools: Vec<McpToolView>,
+    /// What the server's `initialize` said about using its tools.
+    instructions: Option<String>,
 }
 
 impl<K> Slot<K> {
@@ -326,22 +328,43 @@ impl<K> Slot<K> {
         self.shared().lease = None;
     }
 
-    fn advertise(&self, lease: RunLease, definitions: &[ToolDefinition], tools: Vec<McpToolView>) {
+    fn advertise(
+        &self,
+        lease: RunLease,
+        definitions: &[ToolDefinition],
+        tools: Vec<McpToolView>,
+        instructions: Option<&str>,
+    ) {
         let mut shared = self.shared();
         shared.definitions = definitions.to_vec();
         shared.lease = Some(lease);
         shared.tools = tools;
+        shared.instructions = instructions.map(str::to_owned);
     }
 
     /// Records a discovery made outside a turn. The run that received the
     /// earlier tools keeps them only if they are unchanged.
-    fn install(&self, definitions: Vec<ToolDefinition>, tools: Vec<McpToolView>) {
+    fn install(
+        &self,
+        definitions: Vec<ToolDefinition>,
+        tools: Vec<McpToolView>,
+        instructions: Option<&str>,
+    ) {
         let mut shared = self.shared();
         if shared.definitions != definitions {
             shared.definitions = definitions;
             shared.lease = None;
         }
         shared.tools = tools;
+        shared.instructions = instructions.map(str::to_owned);
+    }
+
+    /// The instructions of the session whose tools `lease` last received.
+    fn instructions(&self, lease: RunLease) -> Option<String> {
+        let shared = self.shared();
+        (shared.lease == Some(lease))
+            .then(|| shared.instructions.clone())
+            .flatten()
     }
 
     /// The tools advertised to `lease`, if it was the last run to receive them.
@@ -566,6 +589,9 @@ struct TurnTools {
     /// The client attempt this run already waited for, per server. The run
     /// waits for each attempt once.
     waited: SyncMutex<BTreeMap<String, u64>>,
+    /// The instructions of the global servers whose tools the last
+    /// definition list offered, by name. Project servers give none.
+    instructions: SyncMutex<BTreeMap<String, String>>,
 }
 
 impl Drop for TurnTools {
@@ -672,6 +698,7 @@ impl McpServers {
             server_admission: self.server_admission.clone(),
             clock: self.clock.clone(),
             waited: SyncMutex::default(),
+            instructions: SyncMutex::default(),
         }
     }
 
@@ -1496,6 +1523,7 @@ impl AttemptJob {
             }
         };
         let tools = tool_views(&session, &definitions);
+        let instructions = session.instructions().map(str::to_owned);
         let fresh = ServerSession {
             config: self.settings.clone(),
             endpoint: self.endpoint.clone(),
@@ -1522,7 +1550,8 @@ impl AttemptJob {
             Some(fresh)
         } else {
             let previous = open.replace(fresh);
-            self.slot.install(definitions, tools);
+            self.slot
+                .install(definitions, tools, instructions.as_deref());
             previous
         };
         drop(open);
@@ -1556,7 +1585,8 @@ impl AttemptJob {
         let error = match result {
             Ok(Ok(definitions)) => {
                 let tools = tool_views(&entry.session, &definitions);
-                self.slot.install(definitions, tools);
+                self.slot
+                    .install(definitions, tools, entry.session.instructions());
                 return Some((connected, Outcome::Connected));
             }
             Ok(Err(error)) => error.to_string(),
@@ -1801,7 +1831,12 @@ impl TurnTools {
                 }
                 self.record(health, name, config, connected, Outcome::Connected);
                 let tools = tool_views(&entry.session, &definitions);
-                slot.advertise(self.lease, &definitions, tools);
+                slot.advertise(
+                    self.lease,
+                    &definitions,
+                    tools,
+                    entry.session.instructions(),
+                );
                 return Ok(definitions);
             }
             Ok(Err(_)) if cancellation.is_cancelled() => {
@@ -2000,6 +2035,7 @@ impl ExternalTools for TurnTools {
             };
             *chat.scanned.lock().expect("MCP scan lock") = scanned;
             self.retire(chat, &project);
+            let mut instructions = BTreeMap::new();
             for (name, settings) in servers {
                 if cancellation.is_cancelled() {
                     break;
@@ -2010,7 +2046,18 @@ impl ExternalTools for TurnTools {
                         .server_definitions(chat, &name, &settings, cancellation)
                         .await
                     {
-                        Ok(tools) => definitions.extend(tools),
+                        Ok(tools) => {
+                            // Only a server that offers this run tools
+                            // explains them.
+                            if !tools.is_empty()
+                                && let Some(text) = chat
+                                    .existing_slot(&name)
+                                    .and_then(|slot| slot.instructions(self.lease))
+                            {
+                                instructions.insert(name.clone(), text);
+                            }
+                            definitions.extend(tools);
+                        }
                         Err(error) => {
                             self.record(
                                 &chat.health,
@@ -2043,8 +2090,20 @@ impl ExternalTools for TurnTools {
                     }
                 }
             }
+            // A project server's instructions come from the repository, not
+            // the user, so they never reach the system prompt.
+            *self.instructions.lock().expect("MCP instructions lock") = instructions;
             definitions
         })
+    }
+
+    fn instructions(&self) -> Vec<(String, String)> {
+        self.instructions
+            .lock()
+            .expect("MCP instructions lock")
+            .iter()
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect()
     }
 
     fn call<'a>(
