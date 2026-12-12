@@ -17,9 +17,9 @@
 # config dir, so the home is not checked, but it fails with 96 unless
 # CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 and with 94 when a child-session
 # variable is set. It prints the file named by FAKE_CLAUDE_AUTH (a fixture
-# from fixtures/claude-2.1.340/auth-status), writes FAKE_CLAUDE_AUTH_STDERR to
-# stderr, and exits with FAKE_CLAUDE_AUTH_EXIT (default 0; Claude Code 2.1.340
-# exits 1 when signed out). Without FAKE_CLAUDE_AUTH it fails with 93.
+# from fixtures/claude-2.1.341/auth-status), writes FAKE_CLAUDE_AUTH_STDERR to
+# stderr, and exits with FAKE_CLAUDE_AUTH_EXIT (default 0; Claude Code exits 1
+# when signed out). Without FAKE_CLAUDE_AUTH it fails with 93.
 
 home=${CLAUDE_CONFIG_DIR-}
 if [ -n "${FAKE_CLI_LOG-}" ]; then
@@ -63,7 +63,7 @@ if [ -n "$(ls -A "$home")" ]; then
 fi
 
 if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
-    printf '%s (Claude Code)\n' "${FAKE_CLAUDE_VERSION:-2.1.340}"
+    printf '%s (Claude Code)\n' "${FAKE_CLAUDE_VERSION:-2.1.341}"
     exit 0
 fi
 

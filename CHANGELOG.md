@@ -56,6 +56,24 @@ journal format or the library APIs.
   while a chat is open. An older service keeps the earlier Enter, which
   copies the command, and says the service is older. The protocol is
   unchanged.
+- Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
+  or `"all"`, every GPU that can run the model, including one added later;
+  otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set
+  capacity.gpus` takes `all`, `nvidia-smi` indexes such as `0,1`, UUID
+  prefixes of at least 8 hexadecimal digits, the labels `quip doctor` and
+  `quip probe --plan` print, or full UUIDs, and saves full UUIDs after
+  checking them against the GPUs the driver lists. A change applies at the
+  next engine start, `quip engine restart` or a probe's relaunch, with no
+  daemon restart. This release still runs the model on one GPU, the first
+  chosen GPU that can run it, which is the GPU earlier releases chose
+  whenever that GPU is chosen. A receipt measured on a different set of GPUs
+  never applies to another set. Builds from before this key refuse it, so
+  remove it, or set it to `all`, before rolling back to one of them.
+- The doctor's `gpus` check lists every GPU the driver lists, which one the
+  model uses and why each other one is not used, and is a notice when a
+  listed GPU cannot run the model, a chosen GPU is not listed, or no GPU can
+  be used. `quip probe --plan` shows the choice as the `GPUs:` pin
+  (`pins.gpus` in JSON).
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and
@@ -340,7 +358,18 @@ journal format or the library APIs.
   resources are ignored because it is not trusted or because they changed.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
-- Claude and Codex models in chats, both off by default. With
+- Claude and Codex models in chats, listed by default when configured
+  (`enabled = "auto"`) but never selected by default: a chat stays on its
+  local model until the user picks another, and `enabled = "off"` hides a
+  provider. A settings file that left the key out, which meant off before,
+  now lists a configured provider. Listing never waits more than a second
+  on a slow `claude --version`, `claude auth status` or `codex` query; the
+  provider then shows a short "checking" state, such as "Quip is still
+  asking Claude Code which login it uses; its models are listed once it
+  answers.", hidden under `auto` and muted in `/login` and `/model`, until
+  the next look, while a request for one of its models waits. A Codex
+  version the pipe refused to calibrate shows that refusal as Codex's state
+  before a turn fails. With
   `[providers.claude] enabled`, a chat lists the Claude models that Claude
   Code's configuration in its folder selects, as `claude/<id>`, and sends
   them over the Anthropic Messages API to the endpoint, with the
@@ -351,9 +380,25 @@ journal format or the library APIs.
   in and never sends a claude.ai or ChatGPT login itself, which only the
   Claude-session transport and the Codex pipe below use; it refuses the
   ChatGPT backend and removes the providers' credential values from tool
-  output. A chat reads
+  output. A tool whose schema has a top-level `oneOf`, `anyOf` or `allOf`,
+  such as `read`, reaches both APIs with it folded into the schema and an
+  "Input constraint: …" sentence in its description, as Claude Code sends
+  an MCP tool; the Messages API refuses the combinator. A chat reads
   `[providers]` at each model request, so turning a provider off stops a
-  running turn at its next request.
+  running turn at its next request. A Claude gateway that refuses Quip's
+  direct requests gets them through the claude CLI session when the
+  Claude-session transport can serve that configuration: a 503 without
+  `retry-after` whose body mentions Claude Code, or a second such 503 from
+  an endpoint that has never served Quip. The session waits for its
+  concurrency permit, and if it fails before any output the turn shows the
+  gateway's error. Once the session answers, Quip remembers the choice in
+  its state for 24 hours, shows "Claude gateway <host> refuses Quip's
+  direct requests; using the claude CLI session instead." once, and sends
+  that configuration's requests there first; `/login` Recheck, signing out
+  or `quip provider check claude` resets it, and `quip provider list`,
+  `show` and the doctors name it. A 503 from an endpoint that has served
+  Quip stays an ordinary failure. A local model id that a provider also
+  lists stays local.
   [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats),
   [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats)
 - `/model` shows Claude and Codex rows with their efforts and context
@@ -527,6 +572,17 @@ journal format or the library APIs.
 
 - Settings that lack a required field, such as a stdio MCP server without
   `cwd`, now name it: ``invalid settings: `cwd` is required but missing``.
+- A saved GPU choice none of whose GPUs can run the model, after a GPU was
+  removed or changed mode, no longer keeps the daemon from starting: the
+  engine stays stopped, the daemon logs why with the command that chooses
+  every GPU, and `quip engine start` reports the same error until the choice
+  names a usable GPU.
+- Setup refuses llama.cpp weights whose blocks' GPU-resident bytes, KV-cache
+  blocks or output layer differ from the tier's pinned layer layout, and
+  refuses a GGUF header with a block tensor past its declared block count,
+  as llama.cpp's loader does. When no quantization tier fits, its notice
+  says whether waiting for busy GPU memory helps or the GPUs cannot hold the
+  model, and which tier it installs without a capacity prediction.
 - `quip-tools`: `ExtensionSession::run_command` takes a `dispatch` check, as
   `call_tool` does, which it runs before starting a process and again just
   before it writes the command, so a process started again for the command

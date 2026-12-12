@@ -79,15 +79,41 @@ impl HostFact {
             "memory_gib" => format!("{value} GiB"),
             "iogpu.wired_limit_mb" if value == "0" => "OS default".into(),
             "iogpu.wired_limit_mb" => format!("{value} MB"),
-            _ if Self::is_gpu_uuid(name) => {
-                const SHOWN: usize = "GPU-".len() + 8;
-                if value.chars().count() > SHOWN {
-                    format!("{}…", value.chars().take(SHOWN).collect::<String>())
-                } else {
-                    value.to_owned()
-                }
-            }
+            _ if Self::is_gpu_uuid(name) => Self::short_gpu_uuid(value),
             _ => value.to_owned(),
+        }
+    }
+
+    /// A GPU UUID cut to its first 8 hexadecimal digits, such as
+    /// `GPU-0b3c56a1…`. Every text for people names a GPU this way, so the
+    /// same card is recognisable wherever it appears.
+    pub fn short_gpu_uuid(uuid: &str) -> String {
+        const SHOWN: usize = "GPU-".len() + 8;
+        if uuid.chars().count() > SHOWN {
+            format!("{}…", uuid.chars().take(SHOWN).collect::<String>())
+        } else {
+            uuid.to_owned()
+        }
+    }
+
+    /// How a message first names a GPU: `GPU 0 (GPU-e97ced9a…)`, by the
+    /// index `nvidia-smi` shows and the start of its UUID, or only
+    /// `GPU-e97ced9a…` when the index is unknown, such as when the detail
+    /// query failed or the GPU is not listed now.
+    pub fn gpu_label(index: Option<u32>, uuid: &str) -> String {
+        let uuid = Self::short_gpu_uuid(uuid);
+        match index {
+            Some(index) => format!("GPU {index} ({uuid})"),
+            None => uuid,
+        }
+    }
+
+    /// How a message names a GPU after its full [`HostFact::gpu_label`]:
+    /// `GPU 0`, or the UUID form when the index is unknown.
+    pub fn gpu_short_label(index: Option<u32>, uuid: &str) -> String {
+        match index {
+            Some(index) => format!("GPU {index}"),
+            None => Self::short_gpu_uuid(uuid),
         }
     }
 
@@ -169,6 +195,21 @@ mod tests {
             HostFact::display_value("gpu.0.model", "NVIDIA GeForce RTX 4090"),
             "NVIDIA GeForce RTX 4090"
         );
+    }
+
+    #[test]
+    fn gpus_are_labelled_by_index_and_the_start_of_their_uuid() {
+        const UUID: &str = "GPU-e97ced9a-8d2e-4f7a-9c11-2e5d6f708192";
+        assert_eq!(HostFact::gpu_label(Some(1), UUID), "GPU 1 (GPU-e97ced9a…)");
+        assert_eq!(HostFact::gpu_label(None, UUID), "GPU-e97ced9a…");
+        assert_eq!(HostFact::gpu_short_label(Some(0), UUID), "GPU 0");
+        assert_eq!(HostFact::gpu_short_label(None, UUID), "GPU-e97ced9a…");
+        // Labels redact the UUID exactly as the fingerprint's facts do.
+        assert_eq!(
+            HostFact::short_gpu_uuid(UUID),
+            HostFact::display_value("gpu.3.uuid", UUID)
+        );
+        assert_eq!(HostFact::short_gpu_uuid("GPU-e97c"), "GPU-e97c");
     }
 
     #[test]

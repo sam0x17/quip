@@ -1519,16 +1519,16 @@ fn secrets_render_as_redacted_and_have_no_display_clone_or_serialize() {
 
 fn auth(name: &str) -> AuthStatus {
     let text = match name {
-        "claude-ai" => include_str!("../../../fixtures/claude-2.1.340/auth-status/claude-ai.json"),
+        "claude-ai" => include_str!("../../../fixtures/claude-2.1.341/auth-status/claude-ai.json"),
         "login-managed-key" => {
-            include_str!("../../../fixtures/claude-2.1.340/auth-status/login-managed-key.json")
+            include_str!("../../../fixtures/claude-2.1.341/auth-status/login-managed-key.json")
         }
-        "none" => include_str!("../../../fixtures/claude-2.1.340/auth-status/none.json"),
+        "none" => include_str!("../../../fixtures/claude-2.1.341/auth-status/none.json"),
         "api-key-helper" => {
-            include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-helper.json")
+            include_str!("../../../fixtures/claude-2.1.341/auth-status/api-key-helper.json")
         }
         "auth-token" => {
-            include_str!("../../../fixtures/claude-2.1.340/auth-status/auth-token.json")
+            include_str!("../../../fixtures/claude-2.1.341/auth-status/auth-token.json")
         }
         _ => unreachable!(),
     };

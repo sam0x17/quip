@@ -15,8 +15,8 @@ pub use linux_download::{
 };
 pub use mac_download::{mac_download_manifest, mac_ladder};
 pub use quant::{
-    InvalidQuantFormat, QuantEngine, QuantFormat, QuantTier, TierFile, TierFileRole, find_tier,
-    sort_ladder,
+    InvalidQuantFormat, LayerLayout, QuantEngine, QuantFormat, QuantTier, TierFile, TierFileRole,
+    find_tier, sort_ladder,
 };
 
 pub use quip_types::{ReasoningLevel, Sampling};

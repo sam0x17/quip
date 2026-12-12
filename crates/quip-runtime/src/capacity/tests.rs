@@ -45,7 +45,14 @@ fn llama_target(context: Option<u32>) -> CapacityTarget {
         context_tokens: context,
         ..ManagedLlamaSettings::default()
     };
-    CapacityTarget::llama(&managed, setup_tier(), &HostFacts::detect(), false).unwrap()
+    CapacityTarget::llama(
+        &managed,
+        setup_tier(),
+        &HostFacts::detect(),
+        false,
+        &GpuFacts::default(),
+    )
+    .unwrap()
 }
 
 /// The tier setup installs for the default Linux model.
@@ -379,7 +386,14 @@ fn partial_offload_lets_a_pin_exceed_the_full_offload_measurement() {
             context_tokens: context,
             ..ManagedLlamaSettings::default()
         };
-        CapacityTarget::llama(&managed, setup_tier(), &HostFacts::detect(), true).unwrap()
+        CapacityTarget::llama(
+            &managed,
+            setup_tier(),
+            &HostFacts::detect(),
+            true,
+            &GpuFacts::default(),
+        )
+        .unwrap()
     };
     let pinned = partial(Some(262_144));
     assert!(pinned.allow_partial_offload);
@@ -707,6 +721,7 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
                 size: 22_905_000_000,
                 gpu_resident: 21_684_000_000,
                 mtp: 0,
+                layer_layout: None,
             },
             ..setup.files
         },
@@ -717,6 +732,7 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
             tier,
             &HostFacts::detect(),
             false,
+            &GpuFacts::default(),
         )
         .unwrap();
         ProfileChanges::between(&target.profile, &llama.profile, llama.instances).to_string()
@@ -733,11 +749,18 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
         execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
         ..Settings::default()
     };
-    assert_eq!(CapacityTarget::for_settings(&settings).unwrap(), llama);
-    // Without verified weights the installation names the same tier.
     let (_root, config) = state();
     assert_eq!(
-        CapacityTarget::for_installation(&settings, &config).unwrap(),
+        CapacityTarget::for_settings(&settings, &config).unwrap(),
+        llama
+    );
+    // Without verified weights the installation names the same tier.
+    let paths = crate::RuntimePaths {
+        state: config.clone(),
+        config,
+    };
+    assert_eq!(
+        CapacityTarget::for_installation(&settings, &paths).unwrap(),
         llama
     );
 }
@@ -847,4 +870,55 @@ fn an_unmeasured_automatic_context_launches_at_its_host_class_fallback() {
     assert!(!target.automatic);
     assert_eq!(target.fallback, 200_000);
     assert_eq!(target.resolve_lookup(ReceiptLookup::Missing).limit, 200_000);
+}
+
+/// The set token keeps every receipt measured before the setting current on
+/// a host that uses its legacy GPU: one listed GPU, a 4090 beside a GPU
+/// that cannot run the model, or the legacy GPU chosen alone. Any other GPU
+/// adds it, so its measurements never mix with the legacy GPU's.
+#[test]
+fn only_a_set_other_than_the_legacy_gpu_adds_the_set_token() {
+    use host::{
+        EligibilityOptions, GpuChoice, GpuSetFacts, LLAMA_GPU,
+        gpu::tests::{FIRST, SECOND, device},
+    };
+    let rtx_4090 = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+    let gtx_1080 = |uuid| device(uuid, "NVIDIA GeForce GTX 1080", "6.1", 8_192, "595.91.07");
+    let revision = |devices: &[host::gpu::GpuDevice], choice: &GpuChoice| {
+        let selection =
+            LLAMA_GPU.select_all(devices, Some(&[]), EligibilityOptions::default(), choice);
+        CapacityTarget::llama(
+            &ManagedLlamaSettings::default(),
+            setup_tier(),
+            &HostFacts::detect(),
+            false,
+            &GpuFacts::Known(GpuSetFacts::of(&selection)),
+        )
+        .unwrap()
+        .profile
+        .backend_revision
+    };
+    let plain = llama_target(None).profile.backend_revision;
+    assert_eq!(revision(&[rtx_4090(FIRST)], &GpuChoice::All), plain);
+    assert_eq!(
+        revision(&[gtx_1080(FIRST), rtx_4090(SECOND)], &GpuChoice::All),
+        plain
+    );
+    let pair = [rtx_4090(SECOND), rtx_4090(FIRST)];
+    assert_eq!(revision(&pair, &GpuChoice::All), plain);
+    assert_eq!(revision(&pair, &GpuChoice::listed([FIRST])), plain);
+    assert_eq!(
+        revision(&pair, &GpuChoice::listed([SECOND])),
+        format!("{plain} gpus:1-152447ce")
+    );
+    // An unknown set adds nothing until the inventory is read.
+    let unknown = CapacityTarget::llama(
+        &ManagedLlamaSettings::default(),
+        setup_tier(),
+        &HostFacts::detect(),
+        false,
+        &GpuFacts::Unknown,
+    )
+    .unwrap();
+    assert_eq!(unknown.profile.backend_revision, plain);
 }

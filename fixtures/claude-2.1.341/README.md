@@ -1,8 +1,17 @@
-# Claude Code 2.1.340 fixtures
+# Claude Code 2.1.341 fixtures
 
-Observed behaviour of Claude Code 2.1.340 that Quip's Claude resolver and the
-fake `claude` CLI (`fixtures/fake-cli/claude`) reproduce. Every credential
-here is synthetic.
+Observed behaviour of Claude Code that Quip's Claude resolver and the fake
+`claude` CLI (`fixtures/fake-cli/claude`) reproduce. Every credential here is
+synthetic.
+
+The files were captured with 2.1.340 (`captured_with` in the JSON files) and
+are pinned to 2.1.341, the installed version Quip's tables were last checked
+against (`claude_code`, which `TESTED_CLAUDE_VERSION` must match). On
+2.1.341 the alias table resolved every alias and the unset model exactly as
+on 2.1.340, in the offline check of December 11, 2026, and the
+Claude-session transport's calibration passed; the fake CLI reports
+2.1.341. The `auth status` outputs and settings layers below were not
+captured again.
 
 ## How they were captured
 

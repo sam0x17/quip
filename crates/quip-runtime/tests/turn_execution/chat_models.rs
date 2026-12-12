@@ -229,7 +229,7 @@ async fn settings_give_the_catalog_their_daemon_lists_without_a_credential() {
     let configured = settings(None);
     for receipt in [None, Some(50_000)] {
         if let Some(tokens) = receipt {
-            let target = CapacityTarget::for_settings(&configured).unwrap();
+            let target = CapacityTarget::for_settings(&configured, &fixture.paths.state).unwrap();
             write_receipt(
                 &fixture.paths.state,
                 &CapacityReceipt::new(target.profile, tokens, 1_796_774_400_000, "fixture probe"),
@@ -729,7 +729,9 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
     daemon.stop().await;
 
     // A matching capacity receipt lowers the ceiling at the next start.
-    let target = CapacityTarget::for_settings(&context_settings(&endpoint, 100_000)).unwrap();
+    let target =
+        CapacityTarget::for_settings(&context_settings(&endpoint, 100_000), &fixture.paths.state)
+            .unwrap();
     write_receipt(
         &fixture.paths.state,
         &CapacityReceipt::new(target.profile, 50_000, 1_796_774_400_000, "fixture probe"),

@@ -160,6 +160,22 @@ impl CodexPipe {
         &self.inner.codex_home
     }
 
+    /// The version gate's standing refusal of the daemon's Codex, as its
+    /// reason code ([`CALIBRATION_FAILED`], [`CALIBRATION_UNFINISHED`] or
+    /// [`VERSION_BLOCKED`]) and message: what the next step would be
+    /// refused with. `None` before a step decided, while a decision is
+    /// under way, when the version runs, and once an unfinished
+    /// calibration may run again. Listings show it before a turn fails.
+    pub fn standing_refusal(&self) -> Option<(String, String)> {
+        let gate = self.inner.gate.try_lock().ok()?;
+        let gate = gate.as_ref()?;
+        if gate.retry.is_some_and(|(at, _)| Instant::now() >= at) {
+            return None;
+        }
+        let error = gate.verdict.as_ref().err()?;
+        Some((error.provider_code.clone()?, error.message.clone()))
+    }
+
     /// The notices queued since the last call, each once per pipe.
     pub fn take_notices(&self) -> Vec<PipeNotice> {
         std::mem::take(&mut lock(&self.inner.notices).0)
@@ -1018,6 +1034,58 @@ pub(crate) fn live_thread(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The gate's refusal of the daemon's version stands until a step may
+    /// calibrate again; a version that runs has none.
+    #[tokio::test]
+    async fn a_refused_version_stands_until_calibration_may_run_again() {
+        let state = tempfile::tempdir().unwrap();
+        let pipe = CodexPipe::new(state.path().join("codex"), state.path(), "0.0.0");
+        assert_eq!(pipe.standing_refusal(), None);
+        let version = CodexVersion {
+            major: 0,
+            minor: 177,
+            patch: 3,
+            pre: None,
+        };
+        let refused = |code: &str| ModelError {
+            provider_code: Some(code.into()),
+            ..ModelError::new(ErrorKind::Refused, "Quip couldn't finish calibrating Codex")
+        };
+        let set = |verdict, retry| {
+            *pipe.inner.gate.try_lock().unwrap() = Some(Gate {
+                version: version.clone(),
+                verdict,
+                recalibrated: false,
+                unfinished: 1,
+                retry,
+            });
+        };
+        set(
+            Err(refused(CALIBRATION_UNFINISHED)),
+            Some((Instant::now() + Duration::from_secs(60), false)),
+        );
+        assert_eq!(
+            pipe.standing_refusal(),
+            Some((
+                CALIBRATION_UNFINISHED.to_owned(),
+                "Quip couldn't finish calibrating Codex".to_owned()
+            ))
+        );
+        // Due again: the next step calibrates, so nothing stands.
+        set(
+            Err(refused(CALIBRATION_UNFINISHED)),
+            Some((Instant::now(), false)),
+        );
+        assert_eq!(pipe.standing_refusal(), None);
+        set(Err(refused(CALIBRATION_FAILED)), None);
+        assert_eq!(
+            pipe.standing_refusal().map(|(code, _)| code).as_deref(),
+            Some(CALIBRATION_FAILED)
+        );
+        set(Ok(GateRun::default()), None);
+        assert_eq!(pipe.standing_refusal(), None);
+    }
 
     #[test]
     fn usage_percentages_are_clamped() {

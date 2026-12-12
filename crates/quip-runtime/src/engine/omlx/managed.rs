@@ -55,8 +55,8 @@ pub struct ManagedOmlxPlan {
 
 impl ManagedOmlxPlan {
     /// The `[capacity]` settings the plan was built with.
-    pub(crate) fn capacity_settings(&self) -> crate::settings::CapacitySettings {
-        self.settings.capacity
+    pub(crate) fn capacity_settings(&self) -> &crate::settings::CapacitySettings {
+        &self.settings.capacity
     }
 
     /// The plan with `capacity` as the `[capacity]` settings, for the

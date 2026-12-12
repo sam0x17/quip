@@ -4,7 +4,10 @@ use quip_runtime::{
     AppliedSettings, AppliedState, Client, CredentialMode, ExecutionSettings, RuntimeError,
     RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
     applied_state,
-    capacity::{grouped, host::Eligibility},
+    capacity::{
+        grouped,
+        host::{Eligibility, GpuChoice},
+    },
     engine::{
         EngineIntent, INVALID_ENGINE_INTENT,
         omlx::{OmlxError, provision},
@@ -19,7 +22,7 @@ use quip_runtime::{
     trust::TrustStore,
 };
 use quip_runtime::{
-    providers::ProcessSpawner,
+    providers::{EnabledProviders, ProcessSpawner},
     settings::{ProviderEnabled, ProvidersSettings},
 };
 use quip_types::{
@@ -36,6 +39,7 @@ use std::{
 };
 
 mod environments;
+mod gpus;
 
 #[derive(Debug)]
 pub(crate) struct ChecksFailed;
@@ -140,15 +144,22 @@ pub(crate) async fn run(
         checks: Vec::new(),
     };
     report.record("version", Status::Ok, build.to_string());
-    // The GPU options of the configured profile, so doctor checks the GPU
-    // the engine would select; settings doctor cannot read check the default.
-    let gpu = SettingsStore::open(&paths.config)
+    // The GPU options and choice of the configured profile, so doctor
+    // checks the GPU the engine would select; settings doctor cannot read
+    // check the defaults.
+    let (gpu, choice) = SettingsStore::open(&paths.config)
         .ok()
         .and_then(|store| store.load().ok())
-        .map(|snapshot| snapshot.settings.execution.gpu_options())
+        .map(|snapshot| {
+            (
+                snapshot.settings.execution.gpu_options(),
+                snapshot.settings.capacity.gpus.clone(),
+            )
+        })
         .unwrap_or_default();
-    let (status, detail) = tokio::task::spawn_blocking(move || host_check(gpu)).await?;
+    let (status, detail) = tokio::task::spawn_blocking(move || host_check(gpu, &choice)).await?;
     report.record("managed_backend_host", status, detail);
+    gpus::check(&mut report, paths).await;
     check_tools(&mut report, &executable);
     let (daemon, service) = tokio::join!(
         inspect_daemon(paths),
@@ -212,7 +223,10 @@ pub(crate) async fn run(
 
 /// Whether this host meets the managed backend's requirements. On Linux it
 /// runs the bounded `nvidia-smi` queries, so it runs off the async runtime.
-fn host_check(gpu: quip_runtime::capacity::host::EligibilityOptions) -> (Status, String) {
+fn host_check(
+    gpu: quip_runtime::capacity::host::EligibilityOptions,
+    choice: &GpuChoice,
+) -> (Status, String) {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         match provision::probe_host() {
             Ok(host) => (
@@ -231,7 +245,7 @@ fn host_check(gpu: quip_runtime::capacity::host::EligibilityOptions) -> (Status,
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         (
             Status::Notice,
-            candidate_host_detail(&quip_runtime::engine::candidate_host(gpu)),
+            candidate_host_detail(&quip_runtime::engine::candidate_host(gpu, choice)),
         )
     } else {
         (
@@ -570,8 +584,11 @@ async fn check_providers(report: &mut Report, paths: &RuntimePaths) {
         return;
     };
     let spawner = ProcessSpawner::new(env::temp_dir()).allow_explicit_queries();
-    check_claude(report, paths, &settings, &spawner).await;
-    check_codex(report, paths, &settings, &spawner).await;
+    let enabled = EnabledProviders {
+        claude: check_claude(report, paths, &settings, &spawner).await,
+        codex: check_codex(report, paths, &settings, &spawner).await,
+    };
+    reserved_ids(report, paths, enabled);
 }
 
 fn record_checks(report: &mut Report, checks: Vec<provider_cli::ProviderCheck>, on: bool) {
@@ -585,26 +602,30 @@ fn record_checks(report: &mut Report, checks: Vec<provider_cli::ProviderCheck>, 
     }
 }
 
-/// Local ids under a provider's reserved prefix are hidden while it is
-/// enabled (EP §6.1, §15 Q11).
-fn reserved_ids(
-    report: &mut Report,
-    paths: &RuntimePaths,
-    check: &'static str,
-    prefix: &str,
-    name: &str,
-) {
+/// The local models a chat hides behind an enabled provider's reserved
+/// prefix (EP §6.1, §15 Q11): those under it, unless every local id is
+/// reserved, as a chat's list decides.
+fn reserved_ids(report: &mut Report, paths: &RuntimePaths, enabled: EnabledProviders) {
     let Ok(catalog) = SettingsStore::open(&paths.config)
         .and_then(|store| store.load())
         .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state))
     else {
         return;
     };
+    let listed: Vec<&str> = enabled
+        .listed_local(&catalog.models)
+        .map(|model| model.id.as_str())
+        .collect();
     for model in catalog
         .models
         .iter()
-        .filter(|model| model.id.starts_with(prefix))
+        .filter(|model| !listed.contains(&model.id.as_str()))
     {
+        let (check, prefix, name) = if model.id.starts_with("claude/") {
+            ("providers.claude.ids", "claude/", "Claude")
+        } else {
+            ("providers.codex.ids", "codex/", "Codex")
+        };
         report.record(
             check,
             Status::Notice,
@@ -616,59 +637,64 @@ fn reserved_ids(
     }
 }
 
+/// Claude's lines; true when Claude is enabled, so its prefix is reserved.
 async fn check_claude(
     report: &mut Report,
     paths: &RuntimePaths,
     settings: &ProvidersSettings,
     spawner: &ProcessSpawner,
-) {
+) -> bool {
     if settings.claude.enabled == ProviderEnabled::Off {
         report.record(
             "providers.claude",
             Status::Notice,
             "Claude models are disabled in settings ([providers.claude] enabled = \"off\").",
         );
-        return;
+        return false;
     }
     let mut claude = match provider_cli::resolve(settings, None) {
         Ok(claude) => claude,
         Err(error) => {
             report.record("providers.claude", Status::Notice, error.to_string());
-            return;
+            return false;
         }
     };
     claude.set_session_state(provider_cli::session_state(paths));
-    let (checks, _) =
+    let (mut checks, _) =
         provider_cli::claude_checks(&mut claude, spawner, provider_cli::Mode::Doctor).await;
+    checks.extend(quip_runtime::providers::claude_gateway_lines(
+        &claude,
+        &paths.state,
+        false,
+    ));
     record_checks(
         report,
         checks,
         settings.claude.enabled == ProviderEnabled::On,
     );
-    if claude.state() != ProviderState::Disabled {
-        reserved_ids(report, paths, "providers.claude.ids", "claude/", "Claude");
-    }
+    claude.state() != ProviderState::Disabled
 }
 
+/// Codex's lines; true when Codex is enabled, so its prefix is reserved.
 async fn check_codex(
     report: &mut Report,
     paths: &RuntimePaths,
     settings: &ProvidersSettings,
     spawner: &ProcessSpawner,
-) {
+) -> bool {
     if settings.codex.enabled == ProviderEnabled::Off {
         report.record(
             "providers.codex",
             Status::Notice,
             "Codex models are disabled in settings ([providers.codex] enabled = \"off\").",
         );
-        return;
+        return false;
     }
     let mut codex = match provider_cli::resolve_codex(settings, None, spawner) {
         Ok(codex) => codex,
         Err(error) => {
             report.record("providers.codex", Status::Notice, error.to_string());
-            return;
+            return false;
         }
     };
     codex.set_pipe_state(provider_cli::pipe_state(paths));
@@ -679,9 +705,7 @@ async fn check_codex(
         checks,
         settings.codex.enabled == ProviderEnabled::On,
     );
-    if codex.state() != ProviderState::Disabled {
-        reserved_ids(report, paths, "providers.codex.ids", "codex/", "Codex");
-    }
+    codex.state() != ProviderState::Disabled
 }
 
 fn check_settings(
@@ -1452,6 +1476,8 @@ mod tests {
                 compute_mode: Some(ComputeMode::ExclusiveProcess),
                 mig_enabled: None,
                 display_active: Some(true),
+                index: Some(0),
+                pci_bus_id: Some("00000000:01:00.0".into()),
             }])
         }
 
@@ -2133,6 +2159,7 @@ mod tests {
                 &linux_host(memory_total_kib),
                 &DisplayGpu,
                 EligibilityOptions::default(),
+                &GpuChoice::All,
             ))
         };
         let notices = "The GPU is in Exclusive_Process compute mode, so Quip's llama.cpp worker \

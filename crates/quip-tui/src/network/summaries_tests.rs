@@ -123,6 +123,18 @@ pub(super) fn active_run(run: Option<Run>) -> Step {
     })
 }
 
+/// The last preview of a run that ended since the last poll, asked for
+/// its provider notices.
+pub(super) fn ended_run_preview() -> Step {
+    step(|action| {
+        assert!(
+            matches!(action, ClientAction::GetTurnPreview { after: None, .. }),
+            "{action:?}"
+        );
+        Ok(ServerResult::TurnPreview(None))
+    })
+}
+
 pub(super) fn queued_inputs() -> Step {
     step(|action| {
         assert!(
@@ -545,6 +557,7 @@ async fn a_call_asked_about_before_it_started_is_asked_again_once_answered() {
             read_branch(&nodes(&branch, &["a", "b", "c"], &["a", "b", "c"])),
             summaries(&["c"], answer(vec![settled_c.clone()], &[])),
             active_run(None),
+            ended_run_preview(),
             queued_inputs(),
             mailbox(),
         ]);

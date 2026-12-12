@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     capacity::{
-        CapacityProbeReport, CapacityProfile, CapacityReceipt, CapacityTarget, fingerprint,
+        CapacityProbeReport, CapacityProfile, CapacityReceipt, CapacityTarget, HostFact,
+        fingerprint,
         host::{
             EligibilityOptions, HostFacts, LinuxFacts, MacFacts, PlatformFacts,
             gpu::{
@@ -42,12 +43,28 @@ fn model(id: &str, projector: ProjectorPlacement) -> VramModel {
     VramModel::for_tier(&tier(id), projector, QWEN4_B13085_OVERHEAD).unwrap()
 }
 
-fn inputs(free_bytes: u64) -> QuantizationInputs {
-    QuantizationInputs {
+/// GPU `index` of a host, an RTX 4090 with `free_bytes` free.
+fn gpu_free(index: u32, free_bytes: u64) -> DeviceFree {
+    let uuid = format!("GPU-{index:08x}-0000-4000-8000-000000000000");
+    DeviceFree {
+        label: HostFact::gpu_label(Some(index), &uuid),
+        uuid,
+        memory_total_mib: Some(24_564),
         free_bytes,
+    }
+}
+
+fn inputs(free_bytes: u64) -> QuantizationInputs {
+    gpus_inputs(vec![gpu_free(0, free_bytes)])
+}
+
+fn gpus_inputs(devices: Vec<DeviceFree>) -> QuantizationInputs {
+    QuantizationInputs {
+        devices,
         model_limit: 1_048_576,
         projector: ProjectorPlacement::Pinned,
         overhead: QWEN4_B13085_OVERHEAD,
+        pipeline: PIPELINE_MODE,
     }
 }
 
@@ -84,6 +101,7 @@ const Q4_FILES: [TierFile; 2] = [
         size: 37_308_182_816,
         gpu_resident_bytes: Some(22_676_516_352),
         mtp_bytes: 486_792_192,
+        layer_layout: None,
         sha256: None,
     },
     TierFile {
@@ -92,6 +110,7 @@ const Q4_FILES: [TierFile; 2] = [
         size: 899_283_168,
         gpu_resident_bytes: Some(899_263_424),
         mtp_bytes: 0,
+        layer_layout: None,
         sha256: Some("00"),
     },
 ];
@@ -312,12 +331,13 @@ fn too_little_vram_fails_with_the_exact_requirement_before_any_download() {
     let plan = plan_quantization(ladder(), &inputs(14_950 * MIB));
     assert_eq!(
         plan.chosen,
-        Err(
-            "needs 20,081 MiB of free GPU memory for a 32,768-token context with Q3_K_M \
-             (weights 16,363 + projector 858 + context 1,804 + reserve 1,056); this GPU has \
-             14,950 MiB free"
+        Err(NoTier::Busy {
+            tier: "Q3_K_M".into(),
+            requirement: "needs 20,081 MiB of free GPU memory for a 32,768-token context with \
+                          Q3_K_M (weights 16,363 + projector 858 + context 1,804 + reserve \
+                          1,056); this GPU has 14,950 MiB free"
                 .into()
-        )
+        })
     );
     assert!(plan.candidates.iter().all(|candidate| !candidate.eligible));
     // One MiB short of the requirement still fails; the requirement fits.
@@ -395,9 +415,10 @@ fn only_pinned_llama_tiers_are_offered_and_others_sort_without_being_chosen() {
         })
         .collect();
     let plan = plan_quantization(&unpinned, &inputs(QUALIFIED_FREE));
+    assert_eq!(plan.chosen, Err(NoTier::Unpinned));
     assert_eq!(
-        plan.chosen,
-        Err("no quantization tier of this model has download pins for llama.cpp".into())
+        NoTier::Unpinned.to_string(),
+        "no quantization tier of this model has download pins for llama.cpp"
     );
 }
 
@@ -885,7 +906,11 @@ fn a_matched_or_stale_receipt_is_explained() {
     let facts = linux_facts();
     // A receipt measured on the plan's host, whose facts are not this test
     // machine's.
-    let mut target = CapacityTarget::for_installation(&settings, directory.path()).unwrap();
+    let paths = crate::RuntimePaths {
+        state: directory.path().to_owned(),
+        config: directory.path().to_owned(),
+    };
+    let mut target = CapacityTarget::for_installation(&settings, &paths).unwrap();
     target.profile.host = fingerprint(&facts.fingerprint_facts());
     assert_ne!(target.profile.host, crate::capacity::host_fingerprint());
     let receipt = CapacityReceipt::new(target.profile.clone(), 180_224, 1_765_324_800_000, "test");
@@ -1267,12 +1292,14 @@ fn the_json_plan_has_a_stable_shape() {
         keys(&json["pins"]),
         [
             "context_tokens",
+            "gpus",
             "instances",
             "output_tokens",
             "ple_ssd_offload",
             "quantization"
         ]
     );
+    assert_eq!(json["pins"]["gpus"], "all");
     assert_eq!(
         keys(&json["prediction"]["vram"]),
         [
@@ -1291,4 +1318,355 @@ fn the_json_plan_has_a_stable_shape() {
     assert_eq!(json["prediction"]["context_tokens"], 184_320);
     assert_eq!(json["prediction"]["quantizations"][1]["tier"], "Q3_K_M");
     assert_eq!(json["prediction"]["vram"]["fit"]["bytes_per_token"], 27_567);
+}
+
+/// The pins name `capacity.gpus` for managed llama.cpp on Linux: `all`, or
+/// each chosen GPU by its index and UUID, or by UUID alone when the driver
+/// does not list it. Other backends and hosts leave it out.
+#[test]
+fn the_linux_plan_pins_the_gpu_choice() {
+    use crate::capacity::host::{
+        GpuChoice,
+        gpu::{
+            GpuFreeMemory,
+            tests::{SECOND, indexed},
+        },
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let plan = build(
+        &settings,
+        &linux_facts(),
+        &qualified_gpu(24_066),
+        directory.path(),
+    );
+    assert_eq!(plan.pins.gpus, Some(PlanGpus::All));
+    assert!(
+        plan.render().contains("\n  GPUs: all\n"),
+        "{}",
+        plan.render()
+    );
+
+    let absent = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192";
+    settings.capacity.gpus = GpuChoice::listed([SECOND, absent]);
+    let rtx_4090 = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+    let gpus = FakeGpus {
+        devices: vec![rtx_4090(FIRST), rtx_4090(SECOND)],
+        details: Some(vec![indexed(FIRST, 0), indexed(SECOND, 1)]),
+        free: vec![GpuFreeMemory {
+            uuid: SECOND.into(),
+            free_mib: Some(24_066),
+        }],
+        ..FakeGpus::default()
+    };
+    let plan = build(&settings, &linux_facts(), &gpus, directory.path());
+    assert_eq!(
+        plan.pins.gpus,
+        Some(PlanGpus::Chosen(vec![
+            "GPU 1 (GPU-00000002…)".into(),
+            "GPU-0b3c56a1…".into(),
+        ]))
+    );
+    assert!(
+        plan.render()
+            .contains("\n  GPUs: GPU 1 (GPU-00000002…) and GPU-0b3c56a1…\n"),
+        "{}",
+        plan.render()
+    );
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(
+        json["pins"]["gpus"],
+        serde_json::json!(["GPU 1 (GPU-00000002…)", "GPU-0b3c56a1…"])
+    );
+
+    // A Mac running the managed llama.cpp settings, and an external
+    // endpoint, leave it out.
+    let mac = HostFacts {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        platform: PlatformFacts::Other,
+    };
+    let plan = build(&settings, &mac, &FakeGpus::default(), directory.path());
+    assert_eq!(plan.pins.gpus, None);
+    assert!(!plan.render().contains("GPUs:"));
+    settings.execution = ExecutionSettings::ExternalQwen(ExternalQwenSettings::default());
+    let plan = build(&settings, &linux_facts(), &gpus, directory.path());
+    assert_eq!(plan.pins.gpus, None);
+    assert!(
+        serde_json::to_value(&plan).unwrap()["pins"]
+            .get("gpus")
+            .is_none()
+    );
+}
+
+/// Two idle RTX 4090s, the first driving a display.
+fn two_gpus() -> QuantizationInputs {
+    gpus_inputs(vec![gpu_free(0, 24_066 * MIB), gpu_free(1, 24_210 * MIB)])
+}
+
+#[test]
+fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_765_952_tokens() {
+    let plan = plan_quantization(ladder(), &two_gpus());
+    assert_eq!(plan.free_bytes, (24_066 + 24_210) * MIB);
+    assert_eq!(plan.available_bytes, (23_010 + 23_154) * MIB);
+    let choice = plan.chosen.as_ref().unwrap();
+    assert_eq!(
+        (choice.tier.as_str(), choice.context_tokens),
+        ("Q3_K_M", 765_952)
+    );
+    let split = choice.split.as_ref().unwrap();
+    assert_eq!(split.plan.counts, [20, 22]);
+    assert_eq!(split.plan.static_ceiling, Some(765_952));
+    // GPU 0 binds: one more step would need 23,022 MiB of its 23,010.
+    assert_eq!(split.limited_by, Some(0));
+    let devices: Vec<(&str, u64, u64, u64)> = split
+        .devices
+        .iter()
+        .map(|device| {
+            (
+                device.label.as_str(),
+                device.free_bytes / MIB,
+                device.available_bytes / MIB,
+                mib(device.predicted_bytes).round() as u64,
+            )
+        })
+        .collect();
+    assert_eq!(
+        devices,
+        [
+            ("GPU 0 (GPU-00000000…)", 24_066, 23_010, 22_952),
+            ("GPU 1 (GPU-00000001…)", 24_210, 23_154, 22_214),
+        ]
+    );
+    assert_eq!(
+        choice.predicted_bytes,
+        split
+            .devices
+            .iter()
+            .map(|device| device.predicted_bytes)
+            .sum::<u64>()
+    );
+    let next = split.plan.devices[0].load;
+    assert_eq!(
+        (choice.model.predict_device(
+            linux_setup_tier(&MODEL_CATALOG[0])
+                .file(TierFileRole::Weights)
+                .unwrap()
+                .layer_layout
+                .unwrap(),
+            &next,
+            770_048
+        ) as f64
+            / MIB as f64)
+            .round(),
+        23_022.0
+    );
+
+    // Q4_K_M is planning data only: it would fit 622,592 tokens with the
+    // same split.
+    let q4 = &plan.candidates[0];
+    assert!(q4.eligible && !q4.downloadable);
+    assert_eq!(q4.predicted_context_tokens, Some(622_592));
+    assert_eq!(
+        q4.reason.as_deref(),
+        Some(
+            "Q4_K_M would fit 622,592 tokens on 2 GPUs but is not available for download in \
+             this release"
+        )
+    );
+    assert_eq!(plan.candidates[1].reason, None);
+
+    // The other variant's files have the same layout.
+    let standard = plan_quantization(linux_ladder(&MODEL_CATALOG[1]), &two_gpus());
+    assert_eq!(standard.chosen, plan.chosen);
+
+    // Without pipeline parallelism the same split holds more.
+    let off = plan_quantization(
+        ladder(),
+        &QuantizationInputs {
+            pipeline: PipelineMode::Off,
+            ..two_gpus()
+        },
+    );
+    let off = off.chosen.unwrap();
+    assert_eq!(off.split.unwrap().plan.counts, [20, 22]);
+    assert!(off.context_tokens > 900_000, "{}", off.context_tokens);
+}
+
+#[test]
+fn a_split_needs_each_tiers_layer_layout() {
+    // The fixture's pinned Q4_K_M records no layer layout, so it cannot be
+    // split; with the catalog's layout it wins on two GPUs.
+    let plan = plan_quantization(&pinned_ladder(), &two_gpus());
+    assert_eq!(plan.chosen.as_ref().unwrap().tier, "Q3_K_M");
+    let q4 = &plan.candidates[0];
+    assert!(q4.downloadable && !q4.eligible);
+    assert_eq!(
+        q4.reason.as_deref(),
+        Some("Q4_K_M has no per-layer sizes for a split")
+    );
+    // One GPU needs no layout.
+    let one = plan_quantization(&pinned_ladder(), &inputs(32_000 * MIB));
+    assert_eq!(one.chosen.unwrap().tier, "Q4_K_M");
+    // When the only pinned tier has no layout, no free memory helps, and
+    // the refusal reads like the other requirements, after the tier.
+    let only_q4: Vec<QuantTier> = pinned_ladder()
+        .into_iter()
+        .filter(|tier| tier.id == "Q4_K_M")
+        .collect();
+    assert_eq!(
+        plan_quantization(&only_q4, &two_gpus()).chosen,
+        Err(NoTier::Unfit {
+            tier: "Q4_K_M".into(),
+            requirement: "needs per-layer sizes for a split across 2 GPUs with Q4_K_M, which \
+                          this release does not have"
+                .into()
+        })
+    );
+
+    let laid_out: Vec<QuantTier> = pinned_ladder()
+        .into_iter()
+        .map(|tier| {
+            if tier.id != "Q4_K_M" {
+                return tier;
+            }
+            let files: Vec<TierFile> = tier
+                .files
+                .iter()
+                .map(|file| TierFile {
+                    layer_layout: self::tier("Q4_K_M")
+                        .file(file.role)
+                        .and_then(|file| file.layer_layout),
+                    ..*file
+                })
+                .collect();
+            QuantTier {
+                files: Box::leak(files.into_boxed_slice()),
+                ..tier
+            }
+        })
+        .collect();
+    let plan = plan_quantization(&laid_out, &two_gpus());
+    let choice = plan.chosen.as_ref().unwrap();
+    assert_eq!(
+        (choice.tier.as_str(), choice.context_tokens),
+        ("Q4_K_M", 622_592)
+    );
+    assert_eq!(choice.split.as_ref().unwrap().plan.counts, [20, 22]);
+    assert_eq!(
+        plan.candidates[1].reason.as_deref(),
+        Some("Q3_K_M fits 765,952 tokens on 2 GPUs; Q4_K_M has higher quality and fits")
+    );
+}
+
+#[test]
+fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
+    // GPU 1 is busy: its share needs its free memory.
+    let busy = plan_quantization(
+        ladder(),
+        &gpus_inputs(vec![gpu_free(0, 24_066 * MIB), gpu_free(1, 9_872 * MIB)]),
+    );
+    assert_eq!(
+        busy.chosen,
+        Err(NoTier::Busy {
+            tier: "Q3_K_M".into(),
+            requirement: "needs 10,862 MiB of free memory on GPU 1 (GPU-00000001…) for its \
+                          share of a 32,768-token context with Q3_K_M; it has 9,872 MiB free"
+                .into()
+        })
+    );
+    assert!(busy.candidates.iter().all(|candidate| !candidate.eligible));
+    // With 10,862 MiB free it holds the minimum.
+    let enough = plan_quantization(
+        ladder(),
+        &gpus_inputs(vec![gpu_free(0, 24_066 * MIB), gpu_free(1, 10_862 * MIB)]),
+    );
+    assert_eq!(
+        enough.chosen.unwrap().context_tokens,
+        MINIMUM_CONTEXT,
+        "the busy GPU binds"
+    );
+
+    // Two 8 GiB cards cannot hold the model by size, so no split fits.
+    let mut small = gpus_inputs(vec![gpu_free(0, 8_000 * MIB), gpu_free(1, 8_000 * MIB)]);
+    for device in &mut small.devices {
+        device.memory_total_mib = Some(8_192);
+    }
+    let small = plan_quantization(ladder(), &small);
+    // No free memory would help, so the refusal is not one to wait out.
+    assert_eq!(
+        small.chosen,
+        Err(NoTier::Unfit {
+            tier: "Q3_K_M".into(),
+            requirement: "needs 12,485 MiB of memory on GPU 0 (GPU-00000000…) for its share of \
+                          a 32,768-token context with Q3_K_M, more than its 8,192 MiB in total"
+                .into()
+        })
+    );
+}
+
+#[test]
+fn a_split_needs_every_gpus_total_memory() {
+    // nvidia-smi reports `[N/A]` for GPU 1's total: the split it would be
+    // planned from is unknown, never a 0 MiB card.
+    let mut unknown = two_gpus();
+    unknown.devices[1].memory_total_mib = None;
+    let plan = plan_quantization(ladder(), &unknown);
+    let requirement = |tier: &str| {
+        format!(
+            "needs the total memory of GPU 1 (GPU-00000001…) to plan a split across 2 GPUs \
+             with {tier}, which nvidia-smi does not report"
+        )
+    };
+    assert_eq!(
+        plan.chosen,
+        Err(NoTier::Unfit {
+            tier: "Q3_K_M".into(),
+            requirement: requirement("Q3_K_M"),
+        })
+    );
+    for candidate in &plan.candidates {
+        assert!(!candidate.eligible);
+        assert_eq!(
+            candidate.reason.as_deref(),
+            Some(requirement(&candidate.tier).as_str())
+        );
+    }
+    // A tier without a layout still says that first.
+    let plan = plan_quantization(&pinned_ladder(), &unknown);
+    assert_eq!(
+        plan.candidates[0].reason.as_deref(),
+        Some("Q4_K_M has no per-layer sizes for a split")
+    );
+
+    // One GPU does not read its total.
+    let mut one = inputs(QUALIFIED_FREE);
+    one.devices[0].memory_total_mib = None;
+    assert_eq!(
+        plan_quantization(ladder(), &one).chosen,
+        plan_quantization(ladder(), &inputs(QUALIFIED_FREE)).chosen
+    );
+}
+
+#[test]
+fn three_rtx_4090s_reach_the_model_limit_without_a_binding_gpu() {
+    let three = gpus_inputs(vec![
+        gpu_free(0, 24_066 * MIB),
+        gpu_free(1, 24_210 * MIB),
+        gpu_free(2, 24_210 * MIB),
+    ]);
+    let choice = plan_quantization(ladder(), &three).chosen.unwrap();
+    assert_eq!(choice.context_tokens, 1_048_576);
+    let split = choice.split.unwrap();
+    assert_eq!(split.plan.counts.iter().sum::<u32>(), 42);
+    assert_eq!(split.limited_by, None, "the model limit stops it");
+    assert!(
+        split
+            .devices
+            .iter()
+            .all(|device| device.predicted_bytes <= device.available_bytes)
+    );
 }

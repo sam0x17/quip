@@ -437,14 +437,38 @@ pub struct ProviderStatus {
     pub transport: Option<ProviderTransport>,
 }
 
+/// The reason codes of a provider status made while a CLI query was still
+/// running: `claude.checking_login` (`claude auth status`),
+/// `claude.checking_cli` (`claude --version`) and `codex.checking_cli`
+/// (`codex --version` or its bundled catalog). They are short states, not
+/// failures: the next listing has the answer. Under `auto` the provider is
+/// [`ProviderState::Disabled`] meanwhile, under `on` it is
+/// [`ProviderState::Unavailable`].
+pub const CHECKING_CODES: [&str; 3] = [
+    "claude.checking_login",
+    "claude.checking_cli",
+    "codex.checking_cli",
+];
+
+impl ProviderStatus {
+    /// Whether the status is a short state while a CLI query runs
+    /// ([`CHECKING_CODES`]).
+    pub fn is_checking(&self) -> bool {
+        CHECKING_CODES.contains(&self.code.as_str())
+    }
+}
+
 /// How a provider's requests travel when not straight to its API, as labels
 /// (CP §3.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderTransport {
-    /// `codex-pipe`.
+    /// `codex-pipe` or `claude-session`.
     pub transport: String,
-    /// The login kind: `chatgpt`, `api_key_login`, `token_login` or
-    /// `forced`.
+    /// The login kind. For `codex-pipe`: `chatgpt`, `api_key_login`,
+    /// `token_login` or `forced`. For `claude-session`: the Claude-session
+    /// login kind, such as `subscription` or `setup_token`, or
+    /// `gateway_refused` when a custom endpoint refuses Quip's direct
+    /// requests and its chats go through the claude CLI session instead.
     pub kind: String,
     /// The login as a label, such as `ChatGPT login (plus)`.
     #[serde(default, skip_serializing_if = "String::is_empty")]

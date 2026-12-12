@@ -42,7 +42,13 @@ sentinel.
   table at Codex's default values does not. `tests/codex_credentials.rs`
   checks Quip against every case, and the opt-in
   `real_codex_reads_profiles_as_the_fixture_records` re-runs them against a
-  real `codex` named by `QUIP_TEST_REAL_CODEX`.
+  real `codex` named by `QUIP_TEST_REAL_CODEX`. `checked_with` lists the
+  versions that gate passed on, 0.175.0 and 0.177.3, and must equal
+  `codex::TESTED_CODEX_VERSIONS`. The gate runs a newer patch of one of
+  them, as an auto-updated Codex brings, with an "untested version" note on
+  stderr, and fails for any other version until it passes there and the
+  version joins both lists. The offline tests keep using these 0.175.0
+  cases.
 
 ## How `profiles.json` was captured
 
@@ -57,4 +63,6 @@ no credential. Only the exit status and the first line of stderr were kept;
 where that line starts with a temporary path, `stderr_contains` keeps the
 part after it.
 Codex wrote `installation_id`, `.sandbox_migration` and its bundled skills
-into the throwaway home.
+into the throwaway home. On December 12, 2026 the gate ran the same cases
+against the installed 0.177.3, which gave the recorded exit status and
+stderr for every one.

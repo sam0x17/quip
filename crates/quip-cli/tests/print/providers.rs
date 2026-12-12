@@ -7,8 +7,8 @@ use super::*;
 use quip_runtime::{
     RuntimePaths,
     settings::{
-        ClaudeProviderSettings, ClaudeSessionEnabled, ClaudeSessionSettings, ProviderEnabled,
-        ProvidersSettings, Settings, SettingsStore,
+        ClaudeProviderSettings, ClaudeSessionEnabled, ClaudeSessionSettings, ExecutionSettings,
+        ExternalQwenSettings, ProviderEnabled, ProvidersSettings, Settings, SettingsStore,
     },
 };
 use serde_json::{Value, json};
@@ -57,13 +57,18 @@ impl Providers {
         fixture
     }
 
+    /// Saves Claude as `enabled` and Codex off, so a Claude test sees no
+    /// Codex rows whatever the default.
     pub(super) fn enable(&self, enabled: ProviderEnabled) {
         self.set_providers(ProvidersSettings {
             claude: ClaudeProviderSettings {
                 enabled,
                 ..ClaudeProviderSettings::default()
             },
-            ..ProvidersSettings::default()
+            codex: quip_runtime::settings::CodexProviderSettings {
+                enabled: ProviderEnabled::Off,
+                ..Default::default()
+            },
         });
     }
 
@@ -131,7 +136,7 @@ impl Providers {
             .env("QUIP_TEST_DENY_EGRESS", "1")
             .env(
                 "FAKE_CLAUDE_AUTH",
-                format!("{FIXTURES}/claude-2.1.340/auth-status/auth-token.json"),
+                format!("{FIXTURES}/claude-2.1.341/auth-status/auth-token.json"),
             )
             .current_dir(&self.project)
             .stdin(Stdio::null())
@@ -162,7 +167,7 @@ pub(super) fn assert_no_secret(output: &Output) {
 }
 
 fn auth_fixture(name: &str) -> String {
-    format!("{FIXTURES}/claude-2.1.340/auth-status/{name}.json")
+    format!("{FIXTURES}/claude-2.1.341/auth-status/{name}.json")
 }
 
 #[test]
@@ -179,7 +184,7 @@ fn provider_show_and_list_name_a_gateway_by_labels_without_sending_anything() {
     assert_no_secret(&show);
     let text = stdout(&show);
     for line in [
-        "Claude (Claude Code 2.1.340)",
+        "Claude (Claude Code 2.1.341)",
         "  status      ready",
         "  config      ~/.claude",
         &format!("  endpoint    {base}  (ANTHROPIC_BASE_URL, environment)"),
@@ -207,7 +212,7 @@ fn provider_show_and_list_name_a_gateway_by_labels_without_sending_anything() {
     assert_eq!(value["provider"], "claude");
     assert_eq!(value["status"], "ready");
     assert_eq!(value["reason"], Value::Null);
-    assert_eq!(value["cli_version"], "2.1.340");
+    assert_eq!(value["cli_version"], "2.1.341");
     assert_eq!(value["endpoint"], "127.0.0.1");
     assert_eq!(
         value["credential"]["slots"],
@@ -304,7 +309,7 @@ fn provider_show_exits_3_when_unusable_and_7_for_a_missing_directory() {
     let missing = fixture.run(&["provider", "show", "claude", "--cwd", "no-such-dir"], &[]);
     assert_eq!(missing.status.code(), Some(7), "{missing:?}");
 
-    // Codex is off by default: show still says what it would use.
+    // Codex is off in this fixture: show still says what it would use.
     let codex = fixture.run(&["provider", "show", "codex"], &[]);
     assert_eq!(codex.status.code(), Some(3), "{codex:?}");
     assert!(
@@ -312,6 +317,66 @@ fn provider_show_exits_3_when_unusable_and_7_for_a_missing_directory() {
         "{}",
         stdout(&codex)
     );
+}
+
+/// A gateway the daemon remembered as refusing Quip's direct requests is
+/// named by `quip provider check claude`, which also resets it, so the next
+/// request tries the gateway directly again.
+#[test]
+fn provider_check_reports_and_resets_a_remembered_gateway_route() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+    let routes = fixture
+        .paths
+        .state
+        .join(quip_runtime::providers::CLAUDE_GATEWAY_ROUTES_FILE);
+    std::fs::create_dir_all(routes.parent().unwrap()).unwrap();
+    std::fs::write(
+        &routes,
+        json!({"version": 1, "routes": [{
+            "endpoint": anthropic_endpoint_key(&base),
+            "credential": "ANTHROPIC_AUTH_TOKEN (user settings env)",
+            "config": "~/.claude",
+            "host": "127.0.0.1",
+            // 2026-12-09T00:00:00Z
+            "since_ms": 1_796_774_400_000_u64,
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let line = "[notice] providers.claude.route  Claude gateway 127.0.0.1 refused Quip's direct \
+                requests, so its requests have gone through the claude CLI session since \
+                2026-12-09; this check reset that, and the next request tries 127.0.0.1 directly \
+                again\n";
+    let first = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_no_secret(&first);
+    assert!(stdout(&first).ends_with(line), "{}", stdout(&first));
+    assert!(!routes.exists());
+    let again = fixture.run(&["provider", "check", "claude"], &env);
+    assert!(
+        !stdout(&again).contains("providers.claude.route"),
+        "{}",
+        stdout(&again)
+    );
+}
+
+/// The endpoint key (EP §5.4.1) of `base`, an `http://host:port` origin
+/// on the Anthropic family, as a remembered route names it.
+fn anthropic_endpoint_key(base: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"quip-endpoint-v1\nanthropic\n")
+        .chain_update(base.as_bytes())
+        .finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[test]
@@ -332,7 +397,7 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
     assert_no_secret(&ok);
     assert_eq!(
         stdout(&ok),
-        "[ok] providers.claude.cli  Claude Code 2.1.340 on PATH\n\
+        "[ok] providers.claude.cli  Claude Code 2.1.341 on PATH\n\
          [ok] providers.claude.credential  Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1\n\
          [ok] providers.claude.login  claude auth status agrees: authMethod oauth_token, apiProvider firstParty\n\
          [ok] providers.claude.reachable  GET /v1/models 200\n"
@@ -639,7 +704,7 @@ fn provider_show_check_session_and_doctor_describe_the_claude_session_transport(
         );
     }
     assert!(text.contains("  claude      "), "{text}");
-    assert!(text.contains("(Claude Code 2.1.340)"), "{text}");
+    assert!(text.contains("(Claude Code 2.1.341)"), "{text}");
     assert!(
         text.contains("  notice      Quip is using your Claude Code login"),
         "{text}"
@@ -795,7 +860,7 @@ fn a_blocked_claude_session_is_unavailable_and_fails_the_check() {
     std::fs::create_dir_all(store.directory()).unwrap();
     store
         .save(&quip_models::wire::claude_session::CalibrationRecord {
-            version: "2.1.340".into(),
+            version: "2.1.341".into(),
             identity: identity.hash,
             path_hash: identity.path_hash,
             quip: env!("CARGO_PKG_VERSION").into(),
@@ -809,7 +874,7 @@ fn a_blocked_claude_session_is_unavailable_and_fails_the_check() {
     assert_eq!(check.status.code(), Some(3), "{check:?}");
     assert!(
         stdout(&check).contains(
-            "[failed] providers.claude.calibration  calibration of Claude Code 2.1.340 failed"
+            "[failed] providers.claude.calibration  calibration of Claude Code 2.1.341 failed"
         ),
         "{}",
         stdout(&check)
@@ -822,13 +887,13 @@ fn a_blocked_claude_session_is_unavailable_and_fails_the_check() {
     );
     let newer = [
         ("FAKE_CLAUDE_AUTH", claude_ai.as_str()),
-        ("FAKE_CLAUDE_VERSION", "2.1.341"),
+        ("FAKE_CLAUDE_VERSION", "2.1.342"),
     ];
     let check = fixture.run(&["provider", "check", "claude"], &newer);
     assert_eq!(check.status.code(), Some(0), "{check:?}");
     assert!(
         stdout(&check).contains(
-            "[notice] providers.claude.calibration  calibration of Claude Code 2.1.340 failed; Claude Code 2.1.341 calibrates again before its first request"
+            "[notice] providers.claude.calibration  calibration of Claude Code 2.1.341 failed; Claude Code 2.1.342 calibrates again before its first request"
         ),
         "{}",
         stdout(&check)
@@ -1103,7 +1168,7 @@ fn provider_show_and_check_exit_3_while_claude_is_off() {
     assert_eq!(
         stdout(&named),
         "[notice] providers.claude  disabled in settings ([providers.claude] enabled = \"off\")\n\
-         [ok] providers.claude.cli  Claude Code 2.1.340 on PATH\n\
+         [ok] providers.claude.cli  Claude Code 2.1.341 on PATH\n\
          [ok] providers.claude.credential  Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1\n\
          [ok] providers.claude.login  claude auth status agrees: authMethod oauth_token, apiProvider firstParty\n\
          [ok] providers.claude.reachable  GET /v1/models 200\n"
@@ -1521,6 +1586,134 @@ fn model_flags_name_claude_models_by_id_label_and_alias_with_unknown_model_error
     assert_eq!(
         diagnostics(&["--provider", "claude", "--model", "opus"]),
         "Error: No models available. Run quip setup to configure a model.\n"
+    );
+}
+
+/// Saves an OpenAI-compatible endpoint serving `ids` as the local models,
+/// keeping the saved `[providers]`.
+fn local_models(fixture: &Providers, ids: &[&str]) {
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let snapshot = store.load().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+            model: ids[0].into(),
+            additional_models: ids[1..].iter().map(|id| (*id).to_owned()).collect(),
+            context_tokens: 200_000,
+            output_tokens: 32_768,
+            ..ExternalQwenSettings::default()
+        }),
+        ..snapshot.settings
+    };
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+/// `--list-models` and `--model` see the local rows a chat here lists (EP
+/// §6.1): a `claude/` id is hidden while another local model stays, kept
+/// when every local id is reserved, and a kept local id hides the Claude
+/// row with that id. The doctor names a local model only while it is
+/// hidden.
+#[test]
+fn model_flags_keep_a_reserved_local_id_when_every_local_id_is_reserved() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+    let rows = |args: &[&str]| -> Vec<(String, String)> {
+        let output = fixture.run(args, &env);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_no_secret(&output);
+        stdout(&output)
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let mut cells = line.split_whitespace();
+                (
+                    cells.next().unwrap().to_owned(),
+                    cells.next().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let diagnostics = |model: &str| {
+        let output = fixture.run(
+            &["--list-models", "nothing-matches", "--model", model],
+            &env,
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let row = |provider: &str, model: &str| (provider.to_owned(), model.to_owned());
+    let not_found = |model: &str| {
+        format!("Error: Model \"{model}\" not found. Use --list-models to see available models.\n")
+    };
+    // The doctor's reserved-id notices.
+    let hidden = || -> Vec<String> {
+        fake.push(Scripted::json(200, json!({ "data": [] })));
+        let output = fixture.run(&["doctor", "--json"], &env);
+        assert_no_secret(&output);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|check| check["name"] == "providers.claude.ids")
+            .map(|check| check["detail"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // The only local model has a reserved id: it stays, beside Claude's rows.
+    local_models(&fixture, &["claude/local"]);
+    let listed = rows(&["--list-models"]);
+    assert!(
+        listed.contains(&row("OpenAI-compatible", "claude/local")),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&row("Claude", "claude-opus-5-5")),
+        "{listed:?}"
+    );
+    assert_eq!(diagnostics("claude/local"), "");
+    assert_eq!(diagnostics("claude/claude-opus-5-5"), "");
+    assert_eq!(hidden(), Vec::<String>::new());
+
+    // A local id that Claude also lists: one row, the local one.
+    local_models(&fixture, &["claude/claude-opus-5-5"]);
+    let listed = rows(&["--list-models"]);
+    assert!(
+        listed.contains(&row("OpenAI-compatible", "claude/claude-opus-5-5")),
+        "{listed:?}"
+    );
+    assert!(
+        !listed.contains(&row("Claude", "claude-opus-5-5")),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&row("Claude", "claude-sonnet-5-5")),
+        "{listed:?}"
+    );
+    assert_eq!(diagnostics("claude/claude-opus-5-5"), "");
+
+    // Another local model stays, so the reserved id is hidden.
+    local_models(&fixture, &["qwen", "claude/local"]);
+    let listed = rows(&["--list-models"]);
+    assert!(
+        listed.contains(&row("OpenAI-compatible", "qwen")),
+        "{listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|(_, model)| model == "claude/local"),
+        "{listed:?}"
+    );
+    assert_eq!(diagnostics("claude/local"), not_found("claude/local"));
+    assert_eq!(
+        hidden(),
+        [
+            "The local model claude/local is hidden while Claude models are enabled: claude/ ids \
+          are reserved for them."
+        ]
     );
 }
 

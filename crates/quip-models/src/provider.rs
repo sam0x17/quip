@@ -479,7 +479,22 @@ impl OpenAiProvider {
 /// executable. Each provider streams its own wire format behind it.
 pub struct CompletionStream {
     inner: StreamInner,
+    /// Runs once when the stream ends with a response; the notices it
+    /// returns follow as the stream's last events ([`Self::on_answer`]).
+    answered: Option<Answered>,
+    trailing: VecDeque<ModelEvent>,
+    ended: bool,
+    /// The error a fallback stream fails with when it fails before any
+    /// event ([`Self::instead_of`]).
+    original: Option<ModelError>,
+    /// Whether an event other than a notice came through.
+    started: bool,
+    /// A permit the stream holds until it is dropped.
+    _held: Option<tokio::sync::OwnedSemaphorePermit>,
 }
+
+/// What [`CompletionStream::on_answer`] runs.
+pub type Answered = Box<dyn FnOnce() -> Vec<String> + Send + Sync>;
 
 enum StreamInner {
     Chat(Box<ChatStream>),
@@ -491,41 +506,31 @@ enum StreamInner {
 
 impl From<ChatStream> for CompletionStream {
     fn from(stream: ChatStream) -> Self {
-        Self {
-            inner: StreamInner::Chat(Box::new(stream)),
-        }
+        Self::new(StreamInner::Chat(Box::new(stream)))
     }
 }
 
 impl From<AnthropicStream> for CompletionStream {
     fn from(stream: AnthropicStream) -> Self {
-        Self {
-            inner: StreamInner::Anthropic(Box::new(stream)),
-        }
+        Self::new(StreamInner::Anthropic(Box::new(stream)))
     }
 }
 
 impl From<ResponsesStream> for CompletionStream {
     fn from(stream: ResponsesStream) -> Self {
-        Self {
-            inner: StreamInner::Responses(Box::new(stream)),
-        }
+        Self::new(StreamInner::Responses(Box::new(stream)))
     }
 }
 
 impl From<CodexPipeStream> for CompletionStream {
     fn from(stream: CodexPipeStream) -> Self {
-        Self {
-            inner: StreamInner::CodexPipe(Box::new(stream)),
-        }
+        Self::new(StreamInner::CodexPipe(Box::new(stream)))
     }
 }
 
 impl From<ClaudeSessionStream> for CompletionStream {
     fn from(stream: ClaudeSessionStream) -> Self {
-        Self {
-            inner: StreamInner::ClaudeSession(Box::new(stream)),
-        }
+        Self::new(StreamInner::ClaudeSession(Box::new(stream)))
     }
 }
 
@@ -542,6 +547,40 @@ impl fmt::Debug for CompletionStream {
 }
 
 impl CompletionStream {
+    fn new(inner: StreamInner) -> Self {
+        Self {
+            inner,
+            answered: None,
+            trailing: VecDeque::new(),
+            ended: false,
+            original: None,
+            started: false,
+            _held: None,
+        }
+    }
+
+    /// The stream of a request another route refused with `original`: it
+    /// fails with `original` instead of its own error when it fails before
+    /// any event but a notice, so a failed fallback reads as the refusal did, and it
+    /// holds `held` until it is dropped.
+    pub(crate) fn instead_of(
+        mut self,
+        original: ModelError,
+        held: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Self {
+        self.original = Some(original);
+        self._held = held;
+        self
+    }
+
+    /// Runs `answered` once the stream ends with a response, and shows the
+    /// notices it returns as the stream's last events. A failed or
+    /// cancelled stream never runs it.
+    pub fn on_answer(mut self, answered: Answered) -> Self {
+        self.answered = Some(answered);
+        self
+    }
+
     pub fn partial(&self) -> &PartialResponse {
         match &self.inner {
             StreamInner::Chat(stream) => stream.partial(),
@@ -606,13 +645,37 @@ impl CompletionStream {
     }
 
     pub async fn next_event(&mut self) -> Result<Option<ModelEvent>> {
-        match &mut self.inner {
+        if let Some(event) = self.trailing.pop_front() {
+            return Ok(Some(event));
+        }
+        if self.ended {
+            return Ok(None);
+        }
+        let event = match &mut self.inner {
             StreamInner::Chat(stream) => stream.next_event().await,
             StreamInner::Anthropic(stream) => stream.next_event().await,
             StreamInner::Responses(stream) => stream.next_event().await,
             StreamInner::CodexPipe(stream) => stream.next_event().await,
             StreamInner::ClaudeSession(stream) => stream.next_event().await,
+        };
+        let event = match event {
+            Err(error) if !self.started => return Err(self.original.take().unwrap_or(error)),
+            event => event?,
+        };
+        if !matches!(event, None | Some(ModelEvent::Notice(_))) {
+            self.started = true;
         }
+        if event.is_some() || self.answered.is_none() {
+            return Ok(event);
+        }
+        self.ended = true;
+        if self.result().is_some()
+            && let Some(answered) = self.answered.take()
+        {
+            self.trailing
+                .extend(answered().into_iter().map(ModelEvent::Notice));
+        }
+        Ok(self.trailing.pop_front())
     }
 }
 

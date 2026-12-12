@@ -2,17 +2,20 @@
 //! without a daemon or an engine.
 
 use super::{
-    FallbackHost, InstanceCost, MacInstanceInputs, ProjectorPlacement, QWEN4_MAC_INSTANCE_ESTIMATE,
-    QuantizationInputs, conservative_fallback, instance_context, mib_floor, plan_linux_instances,
-    plan_mac_instances, plan_quantization,
+    DeviceFree, FallbackHost, InstanceCost, MacInstanceInputs, PIPELINE_MODE, ProjectorPlacement,
+    QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs, conservative_fallback, instance_context,
+    mib_floor, plan_linux_instances, plan_mac_instances, plan_quantization,
     vram::{OverheadEstimate, available_vram},
 };
 use crate::{
     capacity::{
         CapacityProbeReport, CapacityTarget, HostFact, ProbeAlternative, QuantizationCandidate,
         ReceiptLookup, VramFit, fingerprint, grouped,
-        host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts, gpu::GpuComputeApp},
-        read_report,
+        host::{
+            DetectedGpus, Eligibility, EligibilityOptions, GpuChoice, GpuFacts, GpuInventory,
+            GpuSetFacts, HostFacts, SelectedGpu, gpu::GpuComputeApp,
+        },
+        join_labels, read_report,
         stale::{short, staleness_with_facts},
         utc_date,
     },
@@ -172,6 +175,62 @@ pub struct PlanPins {
     /// No quantization setting exists in this release.
     pub quantization: Option<String>,
     pub ple_ssd_offload: bool,
+    /// `capacity.gpus` for managed llama.cpp on Linux, and absent
+    /// elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<PlanGpus>,
+}
+
+/// `capacity.gpus` in a plan: `"all"`, or the chosen GPUs' labels, such as
+/// `["GPU 0 (GPU-e97ced9a…)"]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanGpus {
+    All,
+    Chosen(Vec<String>),
+}
+
+impl PlanGpus {
+    /// `choice` with each chosen GPU named by its `nvidia-smi` index where
+    /// `detected` lists it.
+    fn of(choice: &GpuChoice, detected: Option<&DetectedGpus>) -> Self {
+        let GpuChoice::Listed(uuids) = choice else {
+            return Self::All;
+        };
+        Self::Chosen(
+            uuids
+                .iter()
+                .map(|uuid| {
+                    let index = detected
+                        .and_then(|detected| detected.details.as_ref())
+                        .into_iter()
+                        .flatten()
+                        .find(|row| row.uuid.eq_ignore_ascii_case(uuid))
+                        .and_then(|row| row.index);
+                    HostFact::gpu_label(index, uuid)
+                })
+                .collect(),
+        )
+    }
+
+    /// `all`, or `GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…)`.
+    fn text(&self) -> String {
+        match self {
+            Self::All => "all".into(),
+            Self::Chosen(labels) => {
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                join_labels(&labels)
+            }
+        }
+    }
+}
+
+impl Serialize for PlanGpus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => serializer.serialize_str("all"),
+            Self::Chosen(labels) => labels.serialize(serializer),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -399,6 +458,9 @@ impl ProbePlan {
                     .map_or("default".into(), |tokens| grouped(u64::from(tokens)))
             ));
             line("  Quantization: no setting in this release".into());
+            if let Some(gpus) = &self.pins.gpus {
+                line(format!("  GPUs: {}", gpus.text()));
+            }
         }
         line(String::new());
         let prediction = &self.prediction;
@@ -764,6 +826,7 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             output_tokens: None,
             quantization: None,
             ple_ssd_offload: managed.qwen4_ple_ssd_offload,
+            gpus: None,
         },
         prediction,
         fallback: PlanFallback {
@@ -798,14 +861,35 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         context.settings.execution,
         ExecutionSettings::ManagedLlamaCpp(_)
     );
+    // The GPUs a launch would use, read now, which refreshes the inventory
+    // cache the terminal reads.
+    let detected = GpuSetFacts::detect(
+        context.state_dir,
+        context.facts,
+        context.gpus,
+        context.options,
+        &context.settings.capacity.gpus,
+    )
+    .ok();
+    let gpus = detected.as_ref().map_or(GpuFacts::Unknown, |detected| {
+        GpuFacts::Known(detected.facts())
+    });
+    let pinned_gpus = (context.facts.os == "linux")
+        .then(|| PlanGpus::of(&context.settings.capacity.gpus, detected.as_ref()));
     let target = if saved {
-        CapacityTarget::for_installation_on(context.settings, context.config_dir, context.facts)?
+        CapacityTarget::for_installation_on(
+            context.settings,
+            context.config_dir,
+            context.facts,
+            &gpus,
+        )?
     } else {
         CapacityTarget::llama(
             managed,
             GgufTier::setup(entry),
             context.facts,
             context.settings.capacity.allow_partial_offload,
+            &gpus,
         )?
     };
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
@@ -817,7 +901,12 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         report.as_ref(),
         &context.facts.fingerprint_facts(),
     );
-    let eligibility = Eligibility::llama(context.facts, context.gpus, context.options);
+    let eligibility = Eligibility::llama(
+        context.facts,
+        context.gpus,
+        context.options,
+        &context.settings.capacity.gpus,
+    );
     let mut notes = Vec::new();
     let uuid = eligibility.gpu.as_ref().map(|gpu| gpu.device.uuid.clone());
     let free_mib = uuid
@@ -878,7 +967,9 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     }
     let plan_free_mib = free_mib.map(|mib| mib.saturating_add(quip_worker_mib));
 
-    let model_limit = target.model_limit.unwrap_or(target.configured);
+    // The model's own limit, never the pin, which a split's counts would
+    // follow.
+    let model_limit = u64::from(entry.mac_profile.context_tokens);
     let pin = managed.context_tokens.map(u64::from);
     let mut prediction = empty_prediction();
     let candidate = entry.linux_candidate;
@@ -890,13 +981,20 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     match (plan_free_mib, overhead) {
         (Some(free_mib), Some(overhead)) => {
             let free_bytes = free_mib.saturating_mul(super::MIB);
+            let gpu = eligibility.gpu.as_ref();
             let plan = plan_quantization(
                 linux_ladder(entry),
                 &QuantizationInputs {
-                    free_bytes,
+                    devices: vec![DeviceFree {
+                        uuid: uuid.clone().unwrap_or_default(),
+                        label: gpu.map(SelectedGpu::label).unwrap_or_default(),
+                        memory_total_mib: gpu.and_then(|gpu| gpu.device.memory_total_mib),
+                        free_bytes,
+                    }],
                     model_limit,
                     projector: ProjectorPlacement::Pinned,
                     overhead,
+                    pipeline: PIPELINE_MODE,
                 },
             );
             prediction.quantizations = plan.candidates;
@@ -930,7 +1028,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
                         ));
                     }
                 }
-                Err(requirement) => prediction.error = Some(requirement),
+                Err(no_tier) => prediction.error = Some(no_tier.to_string()),
             }
             prediction.vram = Some(vram);
         }
@@ -981,6 +1079,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
             output_tokens: managed.output_tokens,
             quantization: None,
             ple_ssd_offload: false,
+            gpus: pinned_gpus,
         },
         prediction,
         fallback: PlanFallback {
@@ -1031,6 +1130,7 @@ fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> 
             output_tokens: None,
             quantization: None,
             ple_ssd_offload: false,
+            gpus: None,
         },
         prediction,
         fallback: PlanFallback {
@@ -1081,6 +1181,7 @@ fn unsupported(facts: &HostFacts) -> ProbePlan {
             output_tokens: None,
             quantization: None,
             ple_ssd_offload: false,
+            gpus: None,
         },
         prediction: empty_prediction(),
         fallback: PlanFallback {

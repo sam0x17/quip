@@ -16,7 +16,7 @@
 //! - Betas are sent only with the field that needs them. Sampling is never
 //!   sent.
 //! - A tool's top-level `oneOf`, `anyOf` or `allOf`, which the API refuses,
-//!   is folded into its schema and description ([`super::tools`]).
+//!   is folded into its schema and description ([`crate::wire::tools`]).
 
 use super::memory::{SealMemory, seal_key};
 use super::model::{Thinking, ThinkingDisplay};
@@ -174,7 +174,7 @@ pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Mess
             .iter()
             .enumerate()
             .map(|(index, tool)| {
-                let tool = super::tools::api_tool(tool);
+                let tool = crate::wire::tools::api_tool(tool);
                 let mut value = json!({
                     "name": tool.name,
                     "description": tool.description,

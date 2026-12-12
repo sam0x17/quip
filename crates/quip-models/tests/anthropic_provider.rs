@@ -1935,3 +1935,242 @@ async fn count_tokens_and_discovery_bound_a_stalled_body() {
     );
     assert_eq!(provider.memory().models(), None);
 }
+
+/// The gateway fallback's test double: sends a refused request to
+/// `provider` and counts the refusals, the answers and the served
+/// reports; `persisted` stands for the runtime's memory that the endpoint
+/// served Quip before a restart.
+#[derive(Default)]
+struct Fallback {
+    provider: Option<ModelProvider>,
+    permit: Option<Arc<tokio::sync::Semaphore>>,
+    persisted: std::sync::atomic::AtomicBool,
+    refused: std::sync::atomic::AtomicUsize,
+    served: std::sync::atomic::AtomicUsize,
+    answered: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Fallback {
+    fn to(provider: ModelProvider) -> Arc<Self> {
+        Arc::new(Self {
+            provider: Some(provider),
+            ..Self::default()
+        })
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.refused.load(SeqCst),
+            self.answered.load(SeqCst),
+            self.served.load(SeqCst),
+        )
+    }
+}
+
+impl quip_models::wire::anthropic::RefusalFallback for Fallback {
+    fn served_before(&self) -> bool {
+        self.persisted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn served(&self) {
+        self.served
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.persisted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn refused(&self, host: &str) -> Option<quip_models::wire::anthropic::RefusalRoute> {
+        assert_eq!(host, "127.0.0.1");
+        self.refused
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answered = Arc::clone(&self.answered);
+        Some(quip_models::wire::anthropic::RefusalRoute {
+            provider: self.provider.clone()?,
+            permit: self.permit.clone(),
+            answered: Box::new(move || {
+                answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec!["Claude gateway 127.0.0.1 refuses Quip's direct requests.".into()]
+            }),
+        })
+    }
+}
+
+async fn drain_all(stream: &mut quip_models::CompletionStream) -> Vec<ModelEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().await.unwrap() {
+        events.push(event);
+    }
+    events
+}
+
+fn with_fallback(gateway: &FakeAnthropic, fallback: &Arc<Fallback>) -> ModelProvider {
+    ModelProvider::from(provider(gateway, settings(OPUS)).with_fallback(
+        Arc::clone(fallback) as Arc<dyn quip_models::wire::anthropic::RefusalFallback>
+    ))
+}
+
+fn unavailable() -> Scripted {
+    Scripted::raw(503, "Service temporarily unavailable")
+}
+
+/// Two 503s in a row from a gateway that has never served Quip go to the
+/// fallback before anything was streamed, which runs its answer hook only
+/// once the other route answered; a summary's fallback shows no notice; a
+/// fallback that can't start, or that fails before any output, leaves the
+/// gateway's own error.
+#[tokio::test]
+async fn a_refusing_gateway_falls_back_after_a_second_refusal_before_any_output() {
+    let gateway = FakeAnthropic::start().await;
+    let session = FakeAnthropic::start().await;
+    let fallback = Fallback::to(ModelProvider::from(provider(&session, settings(OPUS))));
+    let direct = with_fallback(&gateway, &fallback);
+
+    gateway.push(unavailable()).push(unavailable());
+    session.push(anthropic::text(OPUS, "through the session"));
+    let mut stream = direct.stream(simple()).await.unwrap();
+    let events = drain_all(&mut stream).await;
+    assert_eq!(
+        events.last(),
+        Some(&ModelEvent::Notice(
+            "Claude gateway 127.0.0.1 refuses Quip's direct requests.".into()
+        ))
+    );
+    assert_eq!(stream.into_result().unwrap().text, "through the session");
+    assert_eq!(fallback.counts(), (1, 1, 0));
+    assert_eq!((gateway.requests().len(), session.requests().len()), (2, 1));
+
+    // A summary's fallback shows no notice.
+    gateway.push(unavailable()).push(unavailable());
+    session.push(anthropic::text(OPUS, "quiet"));
+    let mut stream = direct.without_notices().stream(simple()).await.unwrap();
+    let events = drain_all(&mut stream).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ModelEvent::Notice(_)))
+    );
+    assert_eq!(fallback.counts(), (2, 2, 0));
+
+    // A fallback that can't start: the gateway's own 503, no answer hook.
+    gateway.push(unavailable()).push(unavailable());
+    session.push(Scripted::raw(500, "session broke"));
+    let error = direct.stream(simple()).await.unwrap_err();
+    assert_eq!(error.transient, Some(TransientCause::ServerError));
+    assert_eq!(fallback.counts(), (3, 2, 0));
+
+    // One that starts and fails before any output: the gateway's 503 too,
+    // for the executor to retry as an outage.
+    gateway.push(unavailable()).push(unavailable());
+    session.push(Scripted::sse(vec![SseFrame::event(
+        "error",
+        json!({"type": "error", "error": {"type": "api_error", "message": "upstream broke"}}),
+    )]));
+    let mut stream = direct.stream(simple()).await.unwrap();
+    let error = stream.next_event().await.unwrap_err();
+    assert_eq!(error.transient, Some(TransientCause::ServerError));
+    assert!(!error.message.contains("upstream broke"), "{error:?}");
+    assert_eq!(fallback.counts(), (4, 2, 0));
+
+    // Without a fallback, the refusal fails as before, after one request.
+    let plain = ModelProvider::from(provider(&gateway, settings(OPUS)));
+    let before = gateway.requests().len();
+    gateway.push(unavailable());
+    assert_eq!(
+        plain.stream(simple()).await.unwrap_err().transient,
+        Some(TransientCause::ServerError)
+    );
+    assert_eq!(gateway.requests().len(), before + 1);
+}
+
+/// What is not a refusal: a 503 that clears on the second request, a 503
+/// with `retry-after` or `x-should-retry: true`, and any 503 from a gateway
+/// that has served Quip, in this daemon or, as the runtime remembers,
+/// before a restart. A body that says the gateway serves only Claude Code
+/// is a refusal at once.
+#[tokio::test]
+async fn an_outage_is_not_a_refusal_even_after_a_restart() {
+    let gateway = FakeAnthropic::start().await;
+    let session = FakeAnthropic::start().await;
+    let fallback = Fallback::to(ModelProvider::from(provider(&session, settings(OPUS))));
+    let direct = with_fallback(&gateway, &fallback);
+
+    // Outage signals: one request each, no fallback.
+    for signal in [("retry-after", "5"), ("x-should-retry", "true")] {
+        let before = gateway.requests().len();
+        gateway.push(unavailable().header(signal.0, signal.1));
+        let error = direct.stream(simple()).await.unwrap_err();
+        assert_eq!(error.transient, Some(TransientCause::ServerError));
+        assert_eq!(gateway.requests().len(), before + 1, "{signal:?}");
+    }
+    assert_eq!(fallback.counts(), (0, 0, 0));
+
+    // A 503 that clears on the second request is served directly, which
+    // the runtime is told once.
+    gateway.push(unavailable());
+    gateway.push(anthropic::text(OPUS, "direct"));
+    let mut stream = direct.stream(simple()).await.unwrap();
+    drain_all(&mut stream).await;
+    assert_eq!(stream.into_result().unwrap().text, "direct");
+    assert_eq!(fallback.counts(), (0, 0, 1));
+    gateway.push(anthropic::text(OPUS, "again"));
+    drain_all(&mut direct.stream(simple()).await.unwrap()).await;
+    assert_eq!(fallback.counts(), (0, 0, 1));
+
+    // After a restart, with a fresh endpoint memory, the remembered fact
+    // keeps a 503 an outage.
+    let restarted = with_fallback(&gateway, &fallback);
+    let before = gateway.requests().len();
+    gateway.push(unavailable());
+    let error = restarted.stream(simple()).await.unwrap_err();
+    assert_eq!(error.transient, Some(TransientCause::ServerError));
+    assert_eq!(gateway.requests().len(), before + 1);
+    assert_eq!(fallback.counts(), (0, 0, 1));
+
+    // Unless its body says the gateway serves only Claude Code: no second
+    // request is needed.
+    gateway.push(anthropic::error(
+        503,
+        "api_error",
+        "This gateway serves Claude Code clients only",
+    ));
+    session.push(anthropic::text(OPUS, "through the session"));
+    let mut stream = restarted.stream(simple()).await.unwrap();
+    drain_all(&mut stream).await;
+    assert_eq!(stream.into_result().unwrap().text, "through the session");
+    assert_eq!(gateway.requests().len(), before + 2);
+    assert_eq!(fallback.counts(), (1, 1, 1));
+}
+
+/// A refused request waits for the other route's own permit, so refused
+/// requests that start together never run there past its cap.
+#[tokio::test]
+async fn a_refused_request_takes_the_fallback_routes_permit() {
+    let gateway = FakeAnthropic::start().await;
+    let session = FakeAnthropic::start().await;
+    let permit = Arc::new(tokio::sync::Semaphore::new(1));
+    let fallback = Arc::new(Fallback {
+        provider: Some(ModelProvider::from(provider(&session, settings(OPUS)))),
+        permit: Some(Arc::clone(&permit)),
+        ..Fallback::default()
+    });
+    let direct = with_fallback(&gateway, &fallback);
+    let held = Arc::clone(&permit).acquire_owned().await.unwrap();
+    gateway.push(unavailable()).push(unavailable());
+    session.push(anthropic::text(OPUS, "after the permit"));
+    let waiting = tokio::spawn({
+        let direct = direct.clone();
+        async move {
+            let mut stream = direct.stream(simple()).await.unwrap();
+            drain_all(&mut stream).await;
+            stream.into_result().unwrap().text
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(!waiting.is_finished());
+    assert!(session.requests().is_empty());
+    drop(held);
+    assert_eq!(waiting.await.unwrap(), "after the permit");
+    // The stream held the permit until it was dropped.
+    assert_eq!(permit.available_permits(), 1);
+}

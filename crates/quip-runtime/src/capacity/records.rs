@@ -1076,7 +1076,7 @@ fn check_run_id(run_id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn write_record<T: Serialize>(
+pub(crate) fn write_record<T: Serialize>(
     directory: &Path,
     name: &str,
     record: &T,
@@ -1096,7 +1096,7 @@ pub(super) fn write_record<T: Serialize>(
         .map_err(settings_io)
 }
 
-pub(super) fn read_record<T: DeserializeOwned>(
+pub(crate) fn read_record<T: DeserializeOwned>(
     directory: &Path,
     name: &str,
     max: usize,

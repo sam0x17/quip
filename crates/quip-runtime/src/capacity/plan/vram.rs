@@ -1,9 +1,11 @@
-//! Worker VRAM at full offload: `V(ctx) = weights + projector + overhead(ctx)`.
+//! Worker VRAM at full offload: `V(ctx) = weights + projector + overhead(ctx)`,
+//! and each GPU's share when the model is split by layers.
 
-use super::{MIB, largest_context};
+use super::{MIB, largest_context, split::PipelineMode};
 use crate::capacity::{OverheadPoint, VramFit};
 use quip_models::catalog::{
-    LLAMA_CPP_CANDIDATE_REVISION, QWEN4_GGUF_ARCHITECTURE, QuantEngine, QuantTier, TierFileRole,
+    LLAMA_CPP_CANDIDATE_REVISION, LayerLayout, QWEN4_GGUF_ARCHITECTURE, QuantEngine, QuantTier,
+    TierFileRole,
 };
 
 /// GPU memory left free beside the worker: llama.cpp's fit target and the
@@ -37,6 +39,10 @@ pub struct OverheadEstimate {
     /// From the last point up: `base_bytes + bytes_per_token × context`.
     pub base_bytes: u64,
     pub bytes_per_token: u64,
+    /// The KV cache of one attention block per context token, part of the
+    /// overhead. A layer split puts each attention block's KV cache on that
+    /// block's GPU and replicates the rest of the overhead on every GPU.
+    pub kv_bytes_per_attention_block: u64,
     /// Where the coefficients come from, for reports.
     pub source: &'static str,
 }
@@ -47,7 +53,9 @@ pub struct OverheadEstimate {
 /// qualification subtracted the GPU-resident bytes including the 464.2 MiB
 /// prediction block, which b13085 does not allocate, so the block's bytes
 /// are added back here: the weights term is what the engine allocates, and
-/// the total is the qualification's.
+/// the total is the qualification's. Of the overhead, the KV cache takes
+/// 25,600 bytes per token, measured, over Qwen4's 10 attention blocks: the
+/// attention and indexer keys of each, 2,560 bytes.
 pub const QWEN4_B13085_OVERHEAD: OverheadEstimate = OverheadEstimate {
     architecture: QWEN4_GGUF_ARCHITECTURE,
     backend_revision: LLAMA_CPP_CANDIDATE_REVISION,
@@ -62,6 +70,7 @@ pub const QWEN4_B13085_OVERHEAD: OverheadEstimate = OverheadEstimate {
     ],
     base_bytes: QWEN4_LINEAR_BASE_BYTES,
     bytes_per_token: QWEN4_BYTES_PER_TOKEN,
+    kv_bytes_per_attention_block: 2_560,
     source: "planning estimate from the RTX 4090 qualification of 2026-12-09",
 };
 
@@ -101,6 +110,42 @@ impl OverheadEstimate {
             .saturating_add(self.bytes_per_token.saturating_mul(context))
     }
 
+    /// The overhead at `context` tokens without the KV cache of `layout`'s
+    /// attention blocks: the CUDA context, compute buffers, recurrent state
+    /// and the measured margin.
+    fn without_kv(&self, layout: &LayerLayout, context: u64) -> u64 {
+        let kv = self
+            .kv_bytes_per_attention_block
+            .saturating_mul(layout.attention_blocks.len() as u64)
+            .saturating_mul(context);
+        self.bytes(context).saturating_sub(kv)
+    }
+
+    /// The overhead without its KV cache that a layer split replicates on
+    /// every GPU at `context` tokens. Replicating all of it is
+    /// conservative, since each GPU holds the recurrent state of its own
+    /// blocks only.
+    ///
+    /// The plain difference does not always grow with the context: below
+    /// the first measured point the overhead is flat while the KV cache
+    /// grows, and Qwen4's measured overhead grows by 25,495 bytes per token
+    /// from 32,768 to 65,536 tokens, less than its 25,600 of KV cache. A
+    /// split's searches assume that each GPU's share grows with the
+    /// context, so from the first measured point up this is the largest
+    /// difference at any context from that point to `context`, at most
+    /// 3.3 MiB above it, up to about 67,300 tokens for Qwen4. The
+    /// difference is linear between points, so that largest value is at
+    /// `context` or at a measured point. Below the first point, under the
+    /// 32,768-token minimum of every plan, it is the plain difference.
+    pub fn replicated_bytes(&self, layout: &LayerLayout, context: u64) -> u64 {
+        self.points
+            .iter()
+            .map(|&(point, _)| point)
+            .take_while(|point| *point <= context)
+            .map(|point| self.without_kv(layout, point))
+            .fold(self.without_kv(layout, context), u64::max)
+    }
+
     /// The points and slope as a report records them.
     pub fn points(&self) -> Vec<OverheadPoint> {
         self.points
@@ -122,6 +167,23 @@ pub enum ProjectorPlacement {
     Gpu(u64),
     /// On the CPU: no GPU bytes, and slow image encoding.
     Cpu,
+}
+
+/// What one GPU holds of a model split by layers, for
+/// [`VramModel::predict_device`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceLoad {
+    /// GPU-resident bytes of the allocated blocks on the GPU.
+    pub block_bytes: u64,
+    /// How many of those blocks hold KV cache.
+    pub attention_blocks: u32,
+    /// The first GPU holds the vision projector.
+    pub projector: bool,
+    /// The last GPU holds the output layer.
+    pub output: bool,
+    /// The pipeline mode of a split across several GPUs; `None` when one
+    /// GPU holds the whole model.
+    pub split: Option<PipelineMode>,
 }
 
 /// The VRAM a worker needs at full offload.
@@ -167,6 +229,44 @@ impl VramModel {
     /// Predicted worker VRAM at `context` tokens.
     pub fn predict(&self, context: u64) -> u64 {
         self.resident_bytes() + self.overhead.bytes(context)
+    }
+
+    /// One GPU's predicted share of a worker split by layers at `context`
+    /// tokens, where `layout` is the weights' layer layout:
+    ///
+    /// ```text
+    /// P(C) = blocks + [first]·projector + [last]·output + A(C) + [split]·E(C) + k·C
+    /// ```
+    ///
+    /// `A(C)` is the overhead without its KV cache
+    /// ([`OverheadEstimate::replicated_bytes`] across several GPUs, which
+    /// grows with the context from the first measured point up), `E(C)` the
+    /// pipeline's copies of split inputs ([`PipelineMode::device_bytes`])
+    /// and `k` the KV cache per token of the GPU's attention blocks. When
+    /// one GPU holds everything, `A(C)` is the plain difference and this is
+    /// [`Self::predict`] exactly, which grows with the context as the
+    /// overhead does. A planning estimate, like the overhead it builds on.
+    pub fn predict_device(&self, layout: &LayerLayout, load: &DeviceLoad, context: u64) -> u64 {
+        let kv = self
+            .overhead
+            .kv_bytes_per_attention_block
+            .saturating_mul(u64::from(load.attention_blocks))
+            .saturating_mul(context);
+        let pipeline = load.split.map_or(0, |mode| mode.device_bytes(context));
+        let replicated = match load.split {
+            Some(_) => self.overhead.replicated_bytes(layout, context),
+            None => self.overhead.without_kv(layout, context),
+        };
+        load.block_bytes
+            .saturating_add(if load.projector {
+                self.projector_bytes
+            } else {
+                0
+            })
+            .saturating_add(if load.output { layout.output_bytes } else { 0 })
+            .saturating_add(replicated)
+            .saturating_add(pipeline)
+            .saturating_add(kv)
     }
 
     /// The largest context, a multiple of 4,096 tokens and at most `limit`,

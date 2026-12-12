@@ -5,7 +5,7 @@
 //! string removes the variable. While `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`
 //! is truthy in the process environment, settings files can't set the
 //! provider, endpoint, credential or model-name variables
-//! (`fixtures/claude-2.1.340/managed-by-host.json`). This is the one merge
+//! (`fixtures/claude-2.1.341/managed-by-host.json`). This is the one merge
 //! function both the interchange exporter and the external providers use.
 
 use super::settings::{ClaudeLayerKind, ClaudeSettings, ENV_ALLOWLIST};

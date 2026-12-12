@@ -38,7 +38,7 @@ pub(super) fn fixture(root: &Path) -> LlamaConfig {
         overhead: Some(crate::capacity::plan::QWEN4_B13085_OVERHEAD),
         backend: "fixture-backend".into(),
         working_directory: directory(&state.join("generation-1")),
-        gpu: Default::default(),
+        gpu_reading: None,
         allow_partial_offload: false,
         health: None,
     }

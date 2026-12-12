@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
+mod gpus;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Subcommand)]
@@ -30,7 +32,8 @@ pub enum SettingsAction {
     Edit(Edit),
     /// Replace a TOML document or update the custom system prompt.
     Update(Update),
-    /// Set one setting by its dotted path, such as `ui.tui_mode regular`.
+    /// Set one setting by its dotted path, such as `ui.tui_mode regular`,
+    /// `capacity.gpus 0,1` or `capacity.gpus all`.
     Set(SetSetting),
     /// Report whether the running daemon has applied the saved settings.
     Apply,
@@ -178,6 +181,16 @@ pub struct Update {
 }
 
 pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
+    run_with(paths, action, gpus::HostGpus::system).await
+}
+
+/// [`run`], with `host_gpus` reading this host's GPUs for `quip settings
+/// set capacity.gpus`.
+async fn run_with(
+    paths: RuntimePaths,
+    action: SettingsAction,
+    host_gpus: fn(&RuntimePaths, &Settings) -> gpus::HostGpus,
+) -> Result<()> {
     let store = SettingsStore::open(&paths.config)?;
     match action {
         SettingsAction::Init(options) => {
@@ -234,9 +247,31 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             let value = (!options.unset)
                 .then_some(options.value.as_deref())
                 .flatten();
-            check_set(&current.settings, &options.path, value)?;
-            let updated = store.set(&expected, &options.path, value)?;
+            let prepared = if options.path == "capacity.gpus" {
+                gpus::prepare(&current.settings, value, || {
+                    host_gpus(&paths, &current.settings)
+                })?
+            } else {
+                check_set(&current.settings, &options.path, value)?;
+                gpus::Prepared {
+                    value: value.map(str::to_owned),
+                    ..gpus::Prepared::default()
+                }
+            };
+            let updated = store.set(&expected, &options.path, prepared.value.as_deref())?;
             let mut receipt = receipt_json(&paths, &current.settings, &updated).await?;
+            let mut notes: Vec<String> = prepared
+                .engine
+                .iter()
+                .map(|engine| gpus::engine_note(&paths, &updated.settings, engine))
+                .collect();
+            notes.extend(prepared.notes);
+            if !notes.is_empty() {
+                match receipt["notes"].as_array_mut() {
+                    Some(existing) => existing.extend(notes.into_iter().map(Into::into)),
+                    None => receipt["notes"] = notes.into(),
+                }
+            }
             // A memory mode the last probe validated applies its ceiling
             // once the daemon runs the new settings, without a new probe.
             if let Some((run_id, mode, tokens)) =
@@ -641,7 +676,7 @@ mod tests {
             })
             .unwrap();
         let profile = |settings: &Settings| {
-            quip_runtime::capacity::CapacityTarget::for_settings(settings)
+            quip_runtime::capacity::CapacityTarget::for_settings(settings, &paths.state)
                 .unwrap()
                 .profile
         };

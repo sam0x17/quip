@@ -35,7 +35,7 @@ provider check claude` fails with exit 3.
 ## Setup
 
 1. Sign in to Claude Code as usual: run `claude` in a terminal and follow its sign-in.
-2. Turn Claude models on in Quip if they are off: `[providers.claude] enabled = "auto"` (`quip settings edit`).
+2. Claude models are on in Quip by default. If you turned them off, set `[providers.claude] enabled = "auto"` (`quip settings edit`).
 3. Open `/model` in Quip. The detail line of a Claude model names the transport and the login, such as
    `via Claude session, Claude subscription`, and `/login` shows `ready: Claude subscription via Claude
    session`.
@@ -57,7 +57,7 @@ notice version shows again.
 
 ```toml
 [providers.claude]
-enabled   = "auto"            # auto | on | off (default off)
+enabled   = "auto"            # auto | on | off (default auto)
 transport = "auto"            # auto | direct | claude-session
 
 [providers.claude.session]
@@ -81,6 +81,18 @@ audit           = "records"   # records | debug-log
   guidance until a release records its live check.
 - `transport = "direct"` never uses the transport. `transport = "claude-session"` forces it, even for a
   credential Quip could send itself, for testing.
+- Under `transport = "auto"` the transport also stands in for a gateway that refuses Quip. Some gateways serve
+  only Claude Code, and answer Quip's direct requests with a 503. When a custom endpoint answers that way
+  without `retry-after`, and either the body mentions Claude Code or the endpoint has never served Quip and
+  refuses a second time half a second later, the request goes through `claude -p` with your configuration, as
+  the forced transport would run it, once a step permit is free. If that step fails before any output, the
+  turn shows the gateway's error. Once the step is answered, Quip keeps the choice for 24 hours in
+  `claude-gateway-routes.json` under its state, as labels only, shows "Claude gateway <host> refuses Quip's
+  direct requests; using the claude CLI session instead." once, and sends that configuration's requests
+  through the transport first. A 503 from a gateway that has served Quip is an outage, not a refusal. Another
+  endpoint, credential source or config dir does not use the entry; a `/login` Recheck, signing out or `quip
+  provider check claude`, which reports it, starts over with the direct path. `quip provider list` and `show
+  claude` name a standing entry without resetting it.
 - `setting_sources = "user"` loads your Claude Code user settings in each step, with an overlay that turns all
   hooks and every enabled plugin off. Quip does this on its own, and says so once
   (`claude.session_user_settings`), when a credential, endpoint or transport variable comes from the `env`

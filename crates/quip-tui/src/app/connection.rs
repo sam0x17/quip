@@ -6,7 +6,7 @@
 use super::{App, retry::INTERRUPT_KEY_LABEL};
 use crate::network::ConnectionView;
 use quip_runtime::daemon_state::elapsed_label;
-use quip_types::{TURN_WAIT_GRACE_MS, TurnPreview, TurnWait};
+use quip_types::{RunLease, TURN_WAIT_GRACE_MS, TurnPreview, TurnWait};
 use std::{mem::Discriminant, time::Duration};
 
 /// When the attached run's current wait was first seen, by its kind, so a
@@ -40,6 +40,24 @@ impl App {
             ""
         };
         Some(("warning", format!("{}… ({elapsed}{detail})", view.label())))
+    }
+
+    /// Puts a run's provider notices in the transcript, once per run
+    /// attempt however many previews carry them, even when the run ended
+    /// before its preview arrived: the daemon counts a notice as shown once
+    /// this client has it (CP §3.4).
+    pub(super) fn run_notices(&mut self, lease: RunLease, notices: &[String]) {
+        let (shown_for, shown) = &mut self.preview_notices;
+        if *shown_for != Some(lease) {
+            *shown_for = Some(lease);
+            shown.clear();
+        }
+        for notice in notices {
+            if !shown.contains(notice) {
+                shown.push(notice.clone());
+                self.transcript.add_notice(notice.clone(), false);
+            }
+        }
     }
 
     /// Notes when the attached run's wait began, from a new preview.

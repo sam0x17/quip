@@ -34,7 +34,7 @@ use crate::{
         auto_probe::{
             AutoProbeInputs, AutoProbeRecord, AutoProbeSkip, auto_probe_due, write_auto_probe,
         },
-        host::HostFacts,
+        host::{DetectedGpus, GpuFacts, HostFacts},
         probe::{
             DEFAULT_PROBE_WAIT, ProbeCancel, ProbeController, ProbeHost, ProbeMode, ProbeOutcome,
             ProbeProgress, ProbeRequest, ProbeTrigger, ProductionError,
@@ -287,13 +287,40 @@ fn recorded_run(run: &ProbeRun) -> CapacityRun {
     }
 }
 
+/// What a probe measures, from one reading of the host.
+struct ProbeTarget {
+    /// The capacity profile, whose receipt the probe writes.
+    target: crate::capacity::CapacityTarget,
+    /// The host facts behind the profile's fingerprint.
+    facts: HostFacts,
+    /// For managed llama.cpp, the GPU inventory sorted for the saved
+    /// choice, whose first used GPU every probe router loads on; `None`
+    /// when it could not be read, and for oMLX.
+    gpus: Option<Arc<DetectedGpus>>,
+}
+
 impl EnginePlan {
-    /// The capacity profile a probe measures and the host facts behind its
-    /// fingerprint, from one reading of the host.
-    fn probe_target(&self) -> Option<(crate::capacity::CapacityTarget, HostFacts)> {
+    /// The capacity profile a probe measures, the host facts behind its
+    /// fingerprint and, for managed llama.cpp, the GPUs it loads on, from
+    /// one reading of the host.
+    async fn probe_target(&self) -> Option<ProbeTarget> {
         match self {
-            Self::Omlx(plan) => plan.probe_target(),
-            Self::Llama(plan) => plan.probe_target(),
+            Self::Omlx(plan) => {
+                let (target, facts) = plan.probe_target()?;
+                Some(ProbeTarget {
+                    target,
+                    facts,
+                    gpus: None,
+                })
+            }
+            Self::Llama(plan) => {
+                let (target, gpus) = plan.probe_target().await?;
+                Some(ProbeTarget {
+                    target,
+                    facts: gpus.host,
+                    gpus: gpus.reading,
+                })
+            }
         }
     }
 }
@@ -354,9 +381,11 @@ impl EngineController {
     }
 
     /// Whether the daemon, idle for the automatic probe's window, starts
-    /// one now (design section 6.5). It reads the host and the receipt, so
-    /// the server asks at most once per window.
-    pub(crate) fn auto_probe_due(&self, paths: &RuntimePaths) -> Result<(), AutoProbeSkip> {
+    /// one now (design section 6.5). It reads the host, the GPUs a launch
+    /// uses and the receipt, so the server asks at most once per window.
+    /// While the GPUs of a host that lists several cannot be read, no
+    /// receipt can be told apart from another GPU's, so none starts.
+    pub(crate) async fn auto_probe_due(&self, paths: &RuntimePaths) -> Result<(), AutoProbeSkip> {
         let Some(managed) = &self.managed else {
             return Err(AutoProbeSkip::NotIdleMode);
         };
@@ -367,9 +396,12 @@ impl EngineController {
         if managed.inhibited {
             return Err(AutoProbeSkip::Inhibited);
         }
-        let Some((target, _)) = managed.plan.probe_target() else {
+        let Some(ProbeTarget { target, .. }) = managed.plan.probe_target().await else {
             return Err(AutoProbeSkip::Unsupported);
         };
+        if target.gpus == GpuFacts::Unknown {
+            return Err(AutoProbeSkip::Unsupported);
+        }
         let lookup = target.lookup(&paths.state);
         let last_run = read_probe_run(&paths.state).ok().flatten();
         auto_probe_due(&AutoProbeInputs {
@@ -487,7 +519,12 @@ impl EngineController {
                 ),
             )));
         }
-        let Some((target, facts)) = managed.plan.probe_target() else {
+        let Some(ProbeTarget {
+            target,
+            facts,
+            gpus,
+        }) = managed.plan.probe_target().await
+        else {
             return Err(Box::new((
                 self,
                 protocol(
@@ -496,6 +533,18 @@ impl EngineController {
                 ),
             )));
         };
+        if target.gpus == GpuFacts::Unknown {
+            // The receipt would be keyed by the legacy GPU, which may not
+            // be the GPU the probe measures.
+            return Err(Box::new((
+                self,
+                protocol(
+                    ErrorCode::Conflict,
+                    "nvidia-smi could not list this host's GPUs, so the probe cannot tell which \
+                     GPU it would measure; try again",
+                ),
+            )));
+        }
         let engine = match managed.status(Vec::new()).await {
             Ok(status) => status,
             Err(_) => EngineStatus {
@@ -528,13 +577,16 @@ impl EngineController {
                         ),
                     )),
                     None => {
-                        engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request)
-                            .await
+                        engines::DaemonMeasurement::new(
+                            plan, paths, &run_id, &target, &request, gpus,
+                        )
+                        .await
                     }
                 };
                 #[cfg(not(test))]
                 let measurement =
-                    engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request).await;
+                    engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request, gpus)
+                        .await;
                 let mode = if request.dry_run {
                     ProbeMode::DryRun
                 } else {
@@ -869,13 +921,13 @@ impl ProbeHost for DaemonHost {
             {
                 eprintln!("quip: could not record that the engine was stopped: {error}");
             }
-            managed.show_next_capacity(&paths);
+            managed.show_next_capacity(&paths).await;
             self.left_stopped = true;
             return Ok(());
         }
         if flags.skip_relaunch.load(Ordering::Acquire) {
             managed.relaunch_pending = true;
-            managed.show_next_capacity(&paths);
+            managed.show_next_capacity(&paths).await;
             self.left_stopped = true;
             return Ok(());
         }

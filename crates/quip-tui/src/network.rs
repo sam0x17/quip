@@ -330,6 +330,12 @@ pub(crate) enum Update {
     Branch(Branch),
     Run(Option<Run>),
     Preview(TurnPreview),
+    /// The provider notices of a run that ended between two polls, from its
+    /// last preview, which the daemon keeps after the run.
+    EndedRunNotices {
+        lease: RunLease,
+        notices: Vec<String>,
+    },
     Picker(Vec<PickerRow>),
     Resources {
         session_id: SessionId,
@@ -2761,6 +2767,10 @@ impl Worker {
             self.attached = Some(session.clone());
             self.emit(Update::Session(session.clone())).await;
         }
+        // The history and branch updates wait for the ended run's notices
+        // below; a failure before them leaves the branch to fetch again.
+        let mut history = Vec::new();
+        let mut fresh = None;
         let branch = self.branch(session.active_branch).await?;
         if self
             .branch
@@ -2772,20 +2782,51 @@ impl Worker {
                 let nodes = self.history(branch.id, None).await?;
                 let summaries = self.summaries_for(session.id, &nodes).await;
                 let names = self.names_for(&session, &nodes).await;
-                self.emit(Update::History {
+                history.push(Update::History {
                     branch: branch.clone(),
                     nodes,
                     older: false,
                     summaries,
                     names,
-                })
-                .await;
+                });
             }
-            self.emit(Update::Branch(branch.clone())).await;
-            self.branch = Some(branch);
+            history.push(Update::Branch(branch.clone()));
+            fresh = Some(branch);
         }
         let previous_run = self.run.clone();
         self.refresh_runs().await?;
+        // A run that was running at the last poll and has ended since may
+        // have carried a one-time provider notice in a preview this client
+        // never fetched, as a chat's first turn can end within one poll;
+        // the daemon counts a notice as shown only once a client has it.
+        // They go out before the history that holds the run's reply, so they
+        // sit above it, as a running turn's notices do.
+        if let Some(ended) = previous_run.as_ref().filter(|previous| {
+            matches!(previous.state, RunState::Running | RunState::Waiting)
+                && self.run.as_ref().is_none_or(|run| {
+                    run.id != previous.id
+                        || !matches!(run.state, RunState::Running | RunState::Waiting)
+                })
+        }) && let Ok(ServerResult::TurnPreview(Some(preview))) = self
+            .ask(ClientAction::GetTurnPreview {
+                run_id: ended.id,
+                after: None,
+            })
+            .await
+            && !preview.notices.is_empty()
+        {
+            self.emit(Update::EndedRunNotices {
+                lease: preview.lease,
+                notices: preview.notices,
+            })
+            .await;
+        }
+        for update in history {
+            self.emit(update).await;
+        }
+        if let Some(branch) = fresh {
+            self.branch = Some(branch);
+        }
         if self.run != previous_run {
             self.emit(Update::Run(self.run.clone())).await;
         }

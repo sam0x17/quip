@@ -50,6 +50,7 @@ const fn snapshot(path: &'static str, size: u64) -> TierFile {
         // Unified memory: GPU and host share one pool.
         gpu_resident_bytes: None,
         mtp_bytes: 0,
+        layer_layout: None,
         sha256: None,
     }
 }

@@ -7,7 +7,7 @@
 //! the `credentials` feature's pass, which reads the command into a secret.
 //!
 //! A layer is applied or dropped as Claude Code 2.1.340 does
-//! (`fixtures/claude-2.1.340/settings-layers.json`): a syntax error, a top
+//! (`fixtures/claude-2.1.341/settings-layers.json`): a syntax error, a top
 //! level that is not an object, or a wrong type on `model`,
 //! `availableModels`, `apiKeyHelper` or `env` drops the whole file. Other
 //! keys are lenient: Quip drops a wrong-typed value and reports it. An `env`

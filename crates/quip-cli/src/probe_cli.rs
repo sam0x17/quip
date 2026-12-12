@@ -290,7 +290,7 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         // Only pins an earlier setup wrote are removed for the user; one
         // they chose stays theirs to edit.
         let settings = load_settings(paths)?;
-        let lookup = CapacityTarget::for_installation(&settings, &paths.config)
+        let lookup = CapacityTarget::for_installation(&settings, paths)
             .map_or(ReceiptLookup::Missing, |target| target.lookup(&paths.state));
         if historical_pins(&settings, &lookup).is_empty() {
             output.line("Change the pin with `quip settings edit` to use the measurement.")?;
@@ -334,7 +334,7 @@ fn partial_offload_line(paths: &RuntimePaths, run: &CapacityRun) -> Option<Strin
         return None;
     }
     let settings = load_settings(paths).ok()?;
-    let target = CapacityTarget::for_installation(&settings, &paths.config)?;
+    let target = CapacityTarget::for_installation(&settings, paths)?;
     let report = quip_runtime::capacity::read_report(
         &paths.state,
         &target.profile.backend,
@@ -554,7 +554,7 @@ fn instances_need_probe(paths: &RuntimePaths, json: bool) -> Result<bool> {
 /// of this profile from the last week.
 fn check_resumable(paths: &RuntimePaths) -> Result<()> {
     let settings = load_settings(paths)?;
-    let target = CapacityTarget::for_installation(&settings, &paths.config)
+    let target = CapacityTarget::for_installation(&settings, paths)
         .ok_or("no managed backend is saved; run `quip setup` first")?;
     let run = read_probe_run(&paths.state)?;
     let reusable = run
@@ -1507,7 +1507,7 @@ pub(crate) async fn remove_pins(
 ) -> Result<()> {
     let store = SettingsStore::open(&paths.config)?;
     let snapshot = store.load()?;
-    let lookup = CapacityTarget::for_installation(&snapshot.settings, &paths.config)
+    let lookup = CapacityTarget::for_installation(&snapshot.settings, paths)
         .map_or(ReceiptLookup::Missing, |target| target.lookup(&paths.state));
     let pins = historical_pins(&snapshot.settings, &lookup);
     if pins.is_empty() {
