@@ -54,7 +54,7 @@ journal format or the library APIs.
   or stopped service is a state on the screen and in the footer, and an
   install waits for it with the same request for up to two minutes, also
   while a chat is open. An older service keeps the earlier Enter, which
-  copies the command, and says the service is older. Protocol 10 is
+  copies the command, and says the service is older. The protocol is
   unchanged.
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and

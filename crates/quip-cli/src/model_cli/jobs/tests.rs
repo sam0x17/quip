@@ -15,9 +15,9 @@ use std::{
 const ID: &str = "01938a3e-9a4b-7cc0-8000-0000000000aa";
 const UNREADABLE: &str = "the daemon cannot read this request (unknown variant `models`); if Quip \
                           was updated, run `quip restart` so the daemon matches this client";
-/// A protocol-10 service's answer to a protocol-11 client: older, yet it
-/// may have model installs.
-const MISMATCH: &str = "protocol 11 is unsupported; daemon uses 10; upgrade client/daemon \
+/// A protocol-11 service's answer to a client of a later protocol: older,
+/// yet it may have model installs.
+const MISMATCH: &str = "protocol 12 is unsupported; daemon uses 11; upgrade client/daemon \
                         together; the daemon is older than this client: if Quip was updated, run \
                         `quip restart`";
 
@@ -463,7 +463,7 @@ async fn an_older_service_is_a_state_and_other_refusals_keep_their_codes() {
 
     // A newer one cannot be helped by a restart: its own words stay.
     let newer = format!(
-        "protocol 10 is unsupported; daemon uses 11; upgrade client/daemon together\
+        "protocol 11 is unsupported; daemon uses 12; upgrade client/daemon together\
          {NEWER_DAEMON_HINT}"
     );
     let mut newer_service = Fake::new([Err(Unanswered::Refused(ProtocolError::new(

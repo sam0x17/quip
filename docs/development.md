@@ -3299,18 +3299,19 @@ Clients reach the jobs through the additive `Models` family:
 cheap polling), `job`, `install` and `cancel`, answered by
 `ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. The
 revision starts from a random number at each service start, so one from an
-earlier service is never answered `unchanged`. The family left
-`PROTOCOL_VERSION` at 10. A service from before it answers `invalid_request`
-("the daemon cannot read this request"), which clients show as the state
-"This Quip service is older than model installs; it updates at its next
-restart." with `quip restart` and `quip model download ID` as next steps
-(the TUI names only `quip restart`, since `/model`'s own line names the
-download). A service that refuses this client's protocol version because it
-is older, and so may have model installs, is shown as "This Quip service is
-older than this quip", with the same next steps. A service that drains to stop refuses
-`install` as it refuses other new work (`daemon admission is closed for
-shutdown`), and so does a stopping service's model worker, so clients wait
-for the next service and send the same request again.
+earlier service is never answered `unchanged`. The family does not change
+`PROTOCOL_VERSION`, which stays at 11. A service from before it answers
+`invalid_request` ("the daemon cannot read this request"), which clients show
+as the state "This Quip service is older than model installs; it updates at
+its next restart." with `quip restart` and `quip model download ID` as next
+steps (the TUI names only `quip restart`, since `/model`'s own line names the
+download). A service that refuses this client's protocol version because it is
+older is shown as "This Quip service is older than this quip", with the same
+next steps: the refusal says only that its build is older, not whether it has
+model installs. A service that drains to stop refuses `install` as it refuses
+other new work (`daemon admission is closed for shutdown`), and so does a
+stopping service's model worker, so clients wait for the next service and send
+the same request again.
 
 `quip model install` exits 0 once the model is installed or the job started
 with `--detach`; 7 for an ID that is not a curated model or a job that is
