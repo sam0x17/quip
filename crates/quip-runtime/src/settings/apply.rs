@@ -479,7 +479,7 @@ url = "http://127.0.0.1:1/mcp"
 command = "/bin/true"
 
 [providers.claude]
-enabled = "auto"
+enabled = "off"
 
 [security]
 untrusted_content = "prompt"

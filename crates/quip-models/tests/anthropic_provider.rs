@@ -1935,3 +1935,141 @@ async fn count_tokens_and_discovery_bound_a_stalled_body() {
     );
     assert_eq!(provider.memory().models(), None);
 }
+
+/// The gateway fallback's test double: sends a refused request to
+/// `provider` and counts the refusals and the answers.
+struct Fallback {
+    provider: ModelProvider,
+    refused: std::sync::atomic::AtomicUsize,
+    answered: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl quip_models::wire::anthropic::RefusalFallback for Fallback {
+    fn refused(&self, host: &str) -> Option<quip_models::wire::anthropic::RefusalRoute> {
+        assert_eq!(host, "127.0.0.1");
+        self.refused
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answered = Arc::clone(&self.answered);
+        Some(quip_models::wire::anthropic::RefusalRoute {
+            provider: self.provider.clone(),
+            answered: Box::new(move || {
+                answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec![format!(
+                    "Claude gateway {host} refuses Quip's direct requests.",
+                    host = "127.0.0.1"
+                )]
+            }),
+        })
+    }
+}
+
+async fn drain_all(stream: &mut quip_models::CompletionStream) -> Vec<ModelEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().await.unwrap() {
+        events.push(event);
+    }
+    events
+}
+
+/// A 503 from a gateway that has answered nothing goes to the fallback
+/// before anything was streamed, which runs its answer hook only once the
+/// other route answered; after the gateway answered once, a 503 is an
+/// outage unless its body says the gateway serves only Claude Code; and a
+/// fallback that can't start leaves the gateway's own error.
+#[tokio::test]
+async fn a_refusing_gateway_falls_back_before_any_output_and_an_outage_does_not() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let gateway = FakeAnthropic::start().await;
+    let session = FakeAnthropic::start().await;
+    let fallback = Arc::new(Fallback {
+        provider: ModelProvider::from(provider(&session, settings(OPUS))),
+        refused: Default::default(),
+        answered: Arc::default(),
+    });
+    let direct =
+        ModelProvider::from(provider(&gateway, settings(OPUS)).with_fallback(
+            Arc::clone(&fallback) as Arc<dyn quip_models::wire::anthropic::RefusalFallback>,
+        ));
+    let unavailable = || Scripted::raw(503, "Service temporarily unavailable");
+
+    // Refused: the session answers, and the notice comes last.
+    gateway.push(unavailable());
+    session.push(anthropic::text(OPUS, "through the session"));
+    let mut stream = direct.stream(simple()).await.unwrap();
+    let events = drain_all(&mut stream).await;
+    assert_eq!(
+        events.last(),
+        Some(&ModelEvent::Notice(
+            "Claude gateway 127.0.0.1 refuses Quip's direct requests.".into()
+        ))
+    );
+    assert_eq!(stream.into_result().unwrap().text, "through the session");
+    assert_eq!(
+        (
+            fallback.refused.load(SeqCst),
+            fallback.answered.load(SeqCst)
+        ),
+        (1, 1)
+    );
+    assert_eq!((gateway.requests().len(), session.requests().len()), (1, 1));
+
+    // A summary's fallback shows no notice.
+    gateway.push(unavailable());
+    session.push(anthropic::text(OPUS, "quiet"));
+    let mut stream = direct.without_notices().stream(simple()).await.unwrap();
+    let events = drain_all(&mut stream).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ModelEvent::Notice(_)))
+    );
+    assert_eq!(fallback.answered.load(SeqCst), 2);
+
+    // A fallback that can't start: the gateway's own 503, no answer hook.
+    gateway.push(unavailable());
+    session.push(Scripted::raw(500, "session broke"));
+    let error = direct.stream(simple()).await.unwrap_err();
+    assert_eq!(error.transient, Some(TransientCause::ServerError));
+    assert_eq!(
+        (
+            fallback.refused.load(SeqCst),
+            fallback.answered.load(SeqCst)
+        ),
+        (3, 2)
+    );
+
+    // Once the gateway answered, a 503 is an ordinary failure.
+    gateway.push(anthropic::text(OPUS, "direct"));
+    let mut stream = direct.stream(simple()).await.unwrap();
+    drain_all(&mut stream).await;
+    assert_eq!(stream.into_result().unwrap().text, "direct");
+    gateway.push(unavailable());
+    let error = direct.stream(simple()).await.unwrap_err();
+    assert_eq!(error.transient, Some(TransientCause::ServerError));
+    assert_eq!(fallback.refused.load(SeqCst), 3);
+    // Unless its body says the gateway serves only Claude Code.
+    gateway.push(anthropic::error(
+        503,
+        "api_error",
+        "This gateway serves Claude Code clients only",
+    ));
+    session.push(anthropic::text(OPUS, "again"));
+    let mut stream = direct.stream(simple()).await.unwrap();
+    drain_all(&mut stream).await;
+    assert_eq!(stream.into_result().unwrap().text, "again");
+    assert_eq!(
+        (
+            fallback.refused.load(SeqCst),
+            fallback.answered.load(SeqCst)
+        ),
+        (4, 3)
+    );
+
+    // Without a fallback, the refusal fails as before.
+    let plain = ModelProvider::from(provider(&gateway, settings(OPUS)));
+    gateway.push(unavailable());
+    assert_eq!(
+        plain.stream(simple()).await.unwrap_err().transient,
+        Some(TransientCause::ServerError)
+    );
+}

@@ -57,13 +57,18 @@ impl Providers {
         fixture
     }
 
+    /// Saves Claude as `enabled` and Codex off, so a Claude test sees no
+    /// Codex rows whatever the default.
     pub(super) fn enable(&self, enabled: ProviderEnabled) {
         self.set_providers(ProvidersSettings {
             claude: ClaudeProviderSettings {
                 enabled,
                 ..ClaudeProviderSettings::default()
             },
-            ..ProvidersSettings::default()
+            codex: quip_runtime::settings::CodexProviderSettings {
+                enabled: ProviderEnabled::Off,
+                ..Default::default()
+            },
         });
     }
 
@@ -304,13 +309,59 @@ fn provider_show_exits_3_when_unusable_and_7_for_a_missing_directory() {
     let missing = fixture.run(&["provider", "show", "claude", "--cwd", "no-such-dir"], &[]);
     assert_eq!(missing.status.code(), Some(7), "{missing:?}");
 
-    // Codex is off by default: show still says what it would use.
+    // Codex is off in this fixture: show still says what it would use.
     let codex = fixture.run(&["provider", "show", "codex"], &[]);
     assert_eq!(codex.status.code(), Some(3), "{codex:?}");
     assert!(
         stdout(&codex).contains("  status      off in settings ([providers.codex] enabled)\n"),
         "{}",
         stdout(&codex)
+    );
+}
+
+/// A gateway the daemon remembered as refusing Quip's direct requests is
+/// named by `quip provider check claude`, which also resets it, so the next
+/// request tries the gateway directly again.
+#[test]
+fn provider_check_reports_and_resets_a_remembered_gateway_route() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+    let routes = fixture
+        .paths
+        .state
+        .join(quip_runtime::providers::CLAUDE_GATEWAY_ROUTES_FILE);
+    std::fs::create_dir_all(routes.parent().unwrap()).unwrap();
+    std::fs::write(
+        &routes,
+        json!({"version": 1, "routes": [{
+            "endpoint": "0011223344556677",
+            "credential": "ANTHROPIC_AUTH_TOKEN (user settings env)",
+            "config": "~/.claude",
+            "host": "127.0.0.1",
+            // 2026-12-09T00:00:00Z
+            "since_ms": 1_796_774_400_000_u64,
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let line = "[notice] providers.claude.route  Claude gateway 127.0.0.1 refused Quip's direct \
+                requests, so its requests have gone through the claude CLI session since \
+                2026-12-09; this check reset that, and the next request tries 127.0.0.1 directly \
+                again\n";
+    let first = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_no_secret(&first);
+    assert!(stdout(&first).ends_with(line), "{}", stdout(&first));
+    assert!(!routes.exists());
+    let again = fixture.run(&["provider", "check", "claude"], &env);
+    assert!(
+        !stdout(&again).contains("providers.claude.route"),
+        "{}",
+        stdout(&again)
     );
 }
 

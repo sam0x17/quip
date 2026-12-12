@@ -16,7 +16,8 @@ use quip_runtime::{
     providers::{
         CLAUDE_SESSION_STATE_DIR, ClaudeReport, ClaudeSessionEnabled, ClaudeTransportChoice,
         ClaudeVerdict, CodexReport, CodexVerdict, EnvView, ProcessSpawner, SessionHint, Spawner,
-        claude_session_lines, codex_credential, credential_label, session_profile, wire_label,
+        claude_session_lines, codex_credential, credential_label, date_of, session_profile,
+        take_claude_gateway_routes, wire_label,
     },
     settings::{ProviderEnabled, ProvidersSettings, SettingsError, SettingsStore},
 };
@@ -1289,6 +1290,7 @@ async fn check(
                     named.is_some(),
                     &spawner,
                     session_state(paths),
+                    &paths.state,
                 )
                 .await?
             }
@@ -1324,6 +1326,26 @@ async fn check(
         None => Ok(()),
         Some((code, message)) => Err(CliExit::new(code, message).into()),
     }
+}
+
+/// The gateway fallback's memory, reported and reset: a gateway that
+/// refused Quip's direct requests is tried directly again at the next
+/// request, which goes to the claude CLI session again if it still refuses.
+fn gateway_routes(state: &std::path::Path) -> Vec<ProviderCheck> {
+    take_claude_gateway_routes(state)
+        .into_iter()
+        .map(|route| ProviderCheck {
+            name: "providers.claude.route",
+            level: Level::Notice,
+            detail: format!(
+                "Claude gateway {host} refused Quip's direct requests, so its requests have \
+                 gone through the claude CLI session since {since}; this check reset that, and \
+                 the next request tries {host} directly again",
+                host = route.host,
+                since = date_of(route.since_ms),
+            ),
+        })
+        .collect()
 }
 
 /// The off-in-settings notice, and whether to check anyway.
@@ -1379,6 +1401,7 @@ async fn check_claude(
     named: bool,
     spawner: &dyn Spawner,
     session_state: PathBuf,
+    state: &std::path::Path,
 ) -> Result<Checked> {
     let mut report = resolve(settings, cwd)?;
     report.set_session_state(session_state);
@@ -1392,6 +1415,7 @@ async fn check_claude(
     }
     let (more, outcome) = claude_checks(&mut report, spawner, Mode::Check).await;
     lines.extend(more);
+    lines.extend(gateway_routes(state));
     let ready = report.state() == ProviderState::Ready;
     Ok(Checked {
         lines,

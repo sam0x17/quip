@@ -47,14 +47,15 @@ impl ProvidersSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderEnabled {
-    /// Listed when Claude Code's configuration names a credential or
-    /// endpoint Quip can find.
+    /// The default: listed when the CLI's configuration names a credential,
+    /// endpoint or login Quip can find, and otherwise hidden. Detection
+    /// never selects one of the provider's models.
+    #[default]
     Auto,
     /// Always considered; an unusable configuration is reported, never
     /// replaced by another model.
     On,
-    /// Never listed or routed. The default until the live gate passes.
-    #[default]
+    /// Never listed or routed: the kill switch.
     Off,
 }
 
@@ -119,7 +120,7 @@ pub struct ClaudeProviderSettings {
 impl Default for ClaudeProviderSettings {
     fn default() -> Self {
         Self {
-            enabled: ProviderEnabled::Off,
+            enabled: ProviderEnabled::Auto,
             honor_claude_code_env: true,
             thinking_display: ThinkingDisplaySetting::Summarized,
             cache_ttl: CacheTtlSetting::FiveMinutes,
@@ -286,7 +287,7 @@ pub struct CodexProviderSettings {
 impl Default for CodexProviderSettings {
     fn default() -> Self {
         Self {
-            enabled: ProviderEnabled::Off,
+            enabled: ProviderEnabled::Auto,
             profile: None,
             reasoning_summary: ReasoningSummarySetting::Auto,
             untested_models: false,
@@ -472,7 +473,7 @@ mod tests {
         let defaults = ProvidersSettings::default();
         assert!(defaults.is_default());
         assert_eq!(toml_edit::ser::to_string(&defaults).unwrap(), "");
-        assert_eq!(defaults.claude.enabled, ProviderEnabled::Off);
+        assert_eq!(defaults.claude.enabled, ProviderEnabled::Auto);
         let parsed: ProvidersSettings = toml_edit::de::from_str(
             "[claude]\nenabled = \"auto\"\nhonor_claude_code_env = false\n\
              thinking_display = \"omitted\"\ncache_ttl = \"1h\"\ndefault_context = 200000\n\
@@ -518,9 +519,9 @@ mod tests {
     }
 
     #[test]
-    fn codex_keys_parse_and_ship_off() {
+    fn codex_keys_parse_and_ship_auto() {
         let defaults = CodexProviderSettings::default();
-        assert_eq!(defaults.enabled, ProviderEnabled::Off);
+        assert_eq!(defaults.enabled, ProviderEnabled::Auto);
         assert_eq!(defaults.reasoning_summary.as_str(), "auto");
         let parsed: ProvidersSettings = toml_edit::de::from_str(
             "[codex]\nenabled = \"on\"\nprofile = \"work\"\nreasoning_summary = \"none\"\n\
@@ -546,14 +547,23 @@ mod tests {
         assert_eq!(
             toml_edit::ser::to_string(&ProvidersSettings {
                 codex: CodexProviderSettings {
-                    enabled: ProviderEnabled::Auto,
+                    enabled: ProviderEnabled::Off,
                     ..CodexProviderSettings::default()
                 },
                 ..ProvidersSettings::default()
             })
             .unwrap(),
-            "codex = { enabled = \"auto\" }\n"
+            "codex = { enabled = \"off\" }\n"
         );
+        // The kill switch is written and read back; `auto` is the default.
+        let off: ProvidersSettings =
+            toml_edit::de::from_str("[claude]\nenabled = \"off\"\n[codex]\nenabled = \"off\"\n")
+                .unwrap();
+        assert_eq!(off.claude.enabled, ProviderEnabled::Off);
+        assert_eq!(off.codex.enabled, ProviderEnabled::Off);
+        let auto: ProvidersSettings =
+            toml_edit::de::from_str("[claude]\nenabled = \"auto\"\n").unwrap();
+        assert!(auto.is_default());
         assert_eq!(
             toml_edit::ser::to_string(&ProvidersSettings::default()).unwrap(),
             ""

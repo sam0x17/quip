@@ -149,7 +149,8 @@ async fn claude_models_are_listed_per_chat_and_route_outside_local_admission() {
     );
     // Each chat's state says, in labels, why Claude is or isn't there
     // (EP §6.2, §6.5), and local rows carry the daemon's own choices.
-    // Codex is off by default and says so; Claude's status comes first.
+    // Codex, not configured in the chat's environment, says so; Claude's status
+    // comes first.
     assert_eq!(initial.providers.len(), 2);
     assert_eq!(initial.providers[1].provider_id, ExternalProviderId::Codex);
     assert_eq!(initial.providers[1].state, ProviderState::Disabled);

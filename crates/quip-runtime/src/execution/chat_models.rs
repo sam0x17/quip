@@ -761,6 +761,15 @@ impl ExternalChat {
             .codex(&self.environment, &settings, generation)
     }
 
+    /// Before a request for one of the chat's Claude models, waits for
+    /// Claude Code's answer about its login when a listing went on without
+    /// it.
+    fn prepare_claude(&self) {
+        let (settings, generation) = self.settings();
+        self.providers
+            .prepare_claude(&self.environment, &settings, generation);
+    }
+
     /// Reads what the chat's resolutions wait on before a request for one
     /// of its Codex models: the Codex login through the Codex pipe (CP
     /// §3.1).
@@ -947,12 +956,16 @@ impl ChatInference {
             || self.models.clone(),
             |routes| routes.capacity().models.clone(),
         );
+        let reserved = |model: &&ChatModel| {
+            claude_enabled && model.id.starts_with(CLAUDE_PREFIX)
+                || codex_enabled && model.id.starts_with(CODEX_PREFIX)
+        };
+        // A reserved prefix never hides every local model: the chat's
+        // default must stay a local one.
+        let hide = !local_models.iter().all(|model| reserved(&model));
         let mut models: Vec<ChatModel> = local_models
             .iter()
-            .filter(|model| {
-                !(claude_enabled && model.id.starts_with(CLAUDE_PREFIX)
-                    || codex_enabled && model.id.starts_with(CODEX_PREFIX))
-            })
+            .filter(|model| !(hide && reserved(model)))
             .map(|model| ChatModel {
                 context: model.context.clone().or_else(|| local.clone()),
                 ..model.clone()
@@ -979,10 +992,18 @@ impl ChatInference {
         view: &'a ChatView,
         preferences: &ChatModelPreferences,
     ) -> (&'a ChatModel, Option<ReasoningLevel>) {
+        // Without a saved choice the chat gets a local model: a Claude or
+        // Codex model is only ever one the user picked, even when every
+        // local row is hidden behind a reserved prefix.
         let model = preferences
             .model
             .as_ref()
             .and_then(|id| view.models.iter().find(|model| model.id == *id))
+            .or_else(|| {
+                view.models
+                    .iter()
+                    .find(|model| view.external(&model.id).is_none())
+            })
             .unwrap_or(&view.models[0]);
         (model, self.level_on(model, preferences.thinking))
     }
@@ -1359,6 +1380,13 @@ impl InferenceRouter for ChatInference {
             };
             if model.starts_with(CODEX_PREFIX) {
                 self.prepare().await;
+                view = self.view();
+            } else if let Some(external) = self
+                .external
+                .as_ref()
+                .filter(|_| model.starts_with(CLAUDE_PREFIX))
+            {
+                external.prepare_claude();
                 view = self.view();
             }
             if let Some(reason) = view.unavailable(&preferences) {
@@ -2564,6 +2592,94 @@ mod tests {
         };
         assert!(reason.contains("codex.pipe_daemon_not_running"), "{reason}");
         assert_eq!(login(), ("codex.pipe_daemon_not_running".into(), None));
+    }
+
+    /// With the default settings a configured Claude and Codex are listed
+    /// beside the local model, but the chat stays on the local model, even
+    /// when every local row is hidden behind a reserved prefix; an
+    /// unconfigured provider lists nothing and hides nothing.
+    #[tokio::test]
+    async fn default_settings_list_claude_and_codex_but_select_the_local_model() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let codex_home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let catalog = root.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            serde_json::json!({"models": [{
+                "slug": "gpt-5.5", "display_name": "GPT-5.5", "context_window": 272_000,
+                "visibility": "list", "priority": 1, "supported_in_api": true,
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "model_catalog_json = {catalog:?}\nmodel = \"gpt-5.5\"\n\
+                 model_provider = \"gateway\"\n\
+                 [model_providers.gateway]\nname = \"Gateway\"\n\
+                 base_url = \"http://127.0.0.1:9/v1\"\nenv_key = \"GATEWAY_KEY\"\n\
+                 wire_api = \"responses\"\n"
+            ),
+        )
+        .unwrap();
+        let configured = vec![
+            ("HOME".into(), home.clone().into()),
+            ("CODEX_HOME".into(), codex_home.clone().into()),
+            ("PATH".into(), "/nonexistent".into()),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-test-key".into()),
+            ("GATEWAY_KEY".into(), "gateway-test-key".into()),
+        ];
+        let chat = |variables: Vec<(std::ffi::OsString, std::ffi::OsString)>, local: &str| {
+            let external = ExternalChat {
+                providers: Arc::new(ExternalProviders::with_state(&root.path().join("state"))),
+                environment: ChatEnvironment::stored(
+                    EnvironmentId::new(),
+                    root.path().to_owned(),
+                    variables,
+                ),
+                settings: ProvidersSource::Fixed(Arc::new(ProvidersSettings::default())),
+            };
+            inference(vec![chat_model(local, "oMLX", true)]).with_external(Some(external))
+        };
+        let (_, session) = journal_with_chat().await;
+
+        let inference = chat(configured.clone(), "qwen");
+        let state = inference.state(session, ChatModelPreferences::default());
+        let ids: Vec<&str> = state.models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids[0], "qwen", "{ids:?}");
+        assert!(
+            ids.iter().any(|id| id.starts_with(CLAUDE_PREFIX)),
+            "{ids:?}"
+        );
+        assert!(ids.contains(&"codex/gpt-5.5"), "{ids:?}");
+        assert_eq!(state.display.model, "qwen");
+
+        // A detected provider's prefix never hides the only local model,
+        // which stays the chat's default.
+        let reserved = chat(configured, "claude/local");
+        let state = reserved.state(session, ChatModelPreferences::default());
+        let ids: Vec<&str> = state.models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids[0], "claude/local", "{ids:?}");
+        assert!(ids.len() > 2, "{ids:?}");
+        assert_eq!(state.display.model, "claude/local");
+
+        // Nothing configured: nothing listed, the local `claude/` row kept.
+        let bare = chat(
+            vec![
+                ("HOME".into(), home.into()),
+                ("CODEX_HOME".into(), root.path().join("missing").into()),
+                ("PATH".into(), "/nonexistent".into()),
+            ],
+            "claude/local",
+        );
+        let state = bare.state(session, ChatModelPreferences::default());
+        let ids: Vec<&str> = state.models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["claude/local"]);
+        assert_eq!(state.display.model, "claude/local");
     }
 
     /// A managed chat sees the capacity of the engine generation that is

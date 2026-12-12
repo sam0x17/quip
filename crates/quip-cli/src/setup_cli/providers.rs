@@ -609,20 +609,26 @@ mod tests {
             found[0].line.starts_with("Claude: ready, API key"),
             "{found:?}"
         );
+        // `auto` is the default, so a yes writes nothing; a no writes the
+        // kill switch.
+        assert_eq!(loaded.providers.claude.enabled, ProviderEnabled::Auto);
         let (providers, _) = run(&found, &loaded.providers, Some("y\ny\n"));
+        assert_eq!(providers, loaded.providers);
+        let (providers, _) = run(&found, &loaded.providers, Some("n\ny\n"));
         let mut settings = loaded.clone();
         settings.providers = providers;
         let document = settings.to_toml().unwrap();
         assert!(
-            document.contains("[providers.claude]\nenabled = \"auto\"\n"),
+            document.contains("[providers.claude]\nenabled = \"off\"\n"),
             "{document}"
         );
+        assert!(!document.contains("[providers.codex]"), "{document}");
         assert!(!document.contains(TOKEN));
         let store = SettingsStore::open(&home.config).unwrap();
         let current = store.load().unwrap();
         store.update(&current.stamp, settings).unwrap();
         let reloaded = store.load().unwrap().settings;
-        assert_eq!(reloaded.providers.claude.enabled, ProviderEnabled::Auto);
+        assert_eq!(reloaded.providers.claude.enabled, ProviderEnabled::Off);
         assert_eq!(reloaded.providers.codex.enabled, ProviderEnabled::Auto);
         assert!(
             !fs::read_to_string(home.config.join("settings.toml"))

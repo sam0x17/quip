@@ -45,7 +45,7 @@ the fact that the notice was shown, as a digest in an owner-only file under its 
 
 ```toml
 [providers.codex]
-enabled   = "auto"            # auto | on | off
+enabled   = "auto"            # auto | on | off (default auto)
 transport = "auto"            # auto | direct | codex-pipe
 
 [providers.codex.pipe]

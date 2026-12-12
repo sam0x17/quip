@@ -444,6 +444,7 @@ impl ExternalProviders {
             models,
             credentials: Vec::new(),
             host: SESSION_LABEL.into(),
+            fallback: None,
         }))
     }
 
@@ -1214,5 +1215,143 @@ mod tests {
                 .primary_percent,
             Some(62)
         );
+    }
+
+    /// Answers every request with the 503 a gateway that serves only
+    /// Claude Code gives Quip.
+    async fn refusing_gateway() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    let _ = stream.read(&mut buffer).await;
+                    let body = "Service temporarily unavailable";
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// A custom endpoint's chats keep the claude-session route for the same
+    /// configuration in reserve (the gateway fallback). Once a refused
+    /// request was answered there, the choice is kept in Quip's state, the
+    /// chat's requests go through the session with the one-time notice
+    /// until a client has it, and the status says why; `quip provider check
+    /// claude` takes it back. With `transport = "direct"` or the session
+    /// transport off there is no fallback, and a refused request whose
+    /// session can't start fails as the gateway answered it, remembering
+    /// nothing.
+    #[tokio::test]
+    async fn a_gateway_that_refuses_quip_is_remembered_and_served_through_the_session() {
+        use quip_models::wire::anthropic::RefusalFallback;
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        let gateway = refusing_gateway().await;
+        let environment = rig.environment(
+            "config",
+            &[
+                ("ANTHROPIC_BASE_URL", &gateway),
+                ("ANTHROPIC_AUTH_TOKEN", KEY),
+            ],
+        );
+        let routes_file = rig.path("state").join(super::super::gateway::ROUTES_FILE);
+        let fallback_of = |resolution: &ClaudeResolution| match &resolution.state {
+            ClaudeState::Ready(ready) => {
+                assert!(matches!(ready.transport, ClaudeTransport::Direct(_)));
+                ready
+                    .fallback
+                    .as_deref()
+                    .map(|fallback| (fallback.key.clone(), fallback.remembered))
+            }
+            _ => panic!("{:?}", resolution.status()),
+        };
+        let resolution = rig.providers.claude(&environment, &defaults(), 0);
+        let (key, remembered) = fallback_of(&resolution).expect("a session in reserve");
+        assert!(!remembered);
+        assert_eq!(key.credential, "ANTHROPIC_AUTH_TOKEN (environment)");
+        assert!(!format!("{key:?}").contains(KEY));
+        assert!(resolution.status().transport.is_none());
+        let session = SessionId::new();
+        let direct = route(&rig.providers, &environment, session, &resolution);
+        assert!(
+            matches!(&direct.provider, ModelProvider::Anthropic(provider) if provider.has_fallback())
+        );
+
+        // Neither `transport = "direct"` nor the session switched off keeps
+        // one.
+        for settings in [
+            settings(ClaudeTransportSetting::Direct, ClaudeSessionEnabled::Auto),
+            settings(ClaudeTransportSetting::Auto, ClaudeSessionEnabled::Off),
+        ] {
+            let resolution = rig.providers.claude(&environment, &settings, 1);
+            assert_eq!(fallback_of(&resolution), None);
+        }
+
+        // The refused request was answered through the session: the route
+        // is remembered, and the notice comes with it once.
+        let refused = super::super::RefusedGateway {
+            provider: direct.provider.clone(),
+            routes: Arc::clone(&rig.providers.gateway),
+            key: key.clone(),
+            notices: Arc::clone(&rig.providers.notices),
+        };
+        let fallback = refused.refused("127.0.0.1").unwrap();
+        let notice = "Claude gateway 127.0.0.1 refuses Quip's direct requests; using the claude CLI session instead.";
+        assert_eq!((fallback.answered)(), vec![notice.to_owned()]);
+        let text = std::fs::read_to_string(&routes_file).unwrap();
+        assert!(!text.contains(KEY), "{text}");
+
+        let resolution = rig.providers.claude(&environment, &defaults(), 0);
+        assert_eq!(fallback_of(&resolution), Some((key.clone(), true)));
+        let transport = resolution.status().transport.unwrap();
+        assert_eq!(transport.kind, "gateway_refused");
+        assert_eq!(
+            transport.login,
+            "the claude CLI session, since 127.0.0.1 refuses Quip's direct requests"
+        );
+        let first = route(&rig.providers, &environment, session, &resolution);
+        assert!(matches!(first.provider, ModelProvider::ClaudeSession(_)));
+        assert_eq!(first.notices, [notice]);
+        rig.providers.notices_delivered(&first.notices);
+        let again = route(&rig.providers, &environment, session, &resolution);
+        assert!(matches!(again.provider, ModelProvider::ClaudeSession(_)));
+        assert!(again.notices.is_empty(), "{:?}", again.notices);
+
+        // `quip provider check claude` takes it back: the gateway is tried
+        // directly again.
+        let taken = super::super::gateway::take_routes(&rig.path("state"));
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].host, "127.0.0.1");
+        let resolution = rig.providers.claude(&environment, &defaults(), 0);
+        assert_eq!(fallback_of(&resolution), Some((key, false)));
+
+        // The gateway refuses, and the fake `claude`, which runs no steps,
+        // can't serve the request: it fails as the gateway answered it.
+        let direct = route(&rig.providers, &environment, session, &resolution);
+        let request = quip_models::CompletionRequest {
+            messages: vec![quip_models::RequestMessage::user("hi")],
+            ..quip_models::CompletionRequest::default()
+        };
+        let error = direct.provider.stream(request).await.unwrap_err();
+        assert_eq!(
+            error.transient,
+            Some(quip_models::TransientCause::ServerError),
+            "{error:?}"
+        );
+        assert!(!routes_file.exists());
     }
 }

@@ -4300,13 +4300,17 @@ you can run yourself after a real export.
 
 ### Claude models in chats
 
-With `[providers.claude] enabled` set to `"on"` or `"auto"`, each chat also
-lists the Claude models the user's Claude Code configuration would use. The
-setting ships `"off"` until the live gate passes.
+With `[providers.claude] enabled` set to `"auto"`, the default, or `"on"`,
+each chat also lists the Claude models the user's Claude Code configuration
+would use. Detection never picks one: a chat stays on its local model until
+the user chooses a Claude model. `"off"` is the kill switch, which lists
+and routes nothing. A settings file from before the default changed that
+left the key out now lists Claude when it is configured; one that wants it
+hidden sets `"off"`.
 
 ```toml
 [providers.claude]
-enabled = "on"                   # auto | on | off (default off)
+enabled = "auto"                 # auto | on | off (default auto)
 honor_claude_code_env = true     # Claude Code's model knobs, such as CLAUDE_CODE_EFFORT_LEVEL
 thinking_display = "summarized"  # summarized | omitted
 cache_ttl = "5m"                 # 5m | 1h; CLAUDE_CODE_PROMPT_CACHE_TTL wins when honoured
@@ -4324,6 +4328,34 @@ max_concurrent_requests = 4
   Resolutions are cached by snapshot, directory and settings generation for
   at most 15 seconds, so an edited Claude Code settings file applies within
   that, and a saved Quip setting at the chat's next model request.
+- **Detection.** Listing models and routing a local model never wait long
+  on `claude`. A resolution that needs `claude auth status --json` waits at
+  most one second for it; past that, Claude shows as unavailable with
+  `claude.checking_login` ("Quip is still asking Claude Code which login it
+  uses; its models are listed once it answers.") while the run finishes in
+  the background, and the next look has its answer. A request for a Claude
+  model waits for it. A missing `claude` costs nothing.
+- **Gateway fallback.** Some gateways serve only Claude Code: their
+  upstream is Claude subscription logins, and Quip's direct requests get a
+  503. When a custom endpoint (not the first-party API) answers a Messages
+  request with a 503, and either it has served no response stream since the
+  daemon started or the body mentions Claude Code, the request goes through
+  the claude CLI session instead, provided the Claude-session transport can
+  serve the same configuration as `transport = "claude-session"` would.
+  Nothing of the request was streamed, so no tool call or reply repeats.
+  Once the session answers it, the daemon keeps the choice in
+  `claude-gateway-routes.json` under Quip's state, never in the settings
+  file, as labels only: the endpoint key, the host, the credential's source
+  and the config dir's label. Later requests go through the session first.
+  The chat shows "Claude gateway <host> refuses Quip's direct requests;
+  using the claude CLI session instead." once, and the chat's status names
+  the transport kind `gateway_refused`. A 503 after the endpoint answered
+  is an outage and fails as before, and so does a refusal whose session
+  can't start. Another endpoint, credential source or config dir drops the
+  entry, and so does a `/login` Recheck. `quip provider check claude`
+  reports it as `providers.claude.route` and resets it, so the next request
+  tries the gateway directly again. `transport = "direct"` or
+  `[providers.claude.session] enabled = "off"` leaves the fallback out.
 - **Credential commands.** `apiKeyHelper` from the managed or user settings
   (managed wins) fills each header slot that `ANTHROPIC_AUTH_TOKEN` and
   `ANTHROPIC_API_KEY` leave empty, as Claude Code does. With both slots
@@ -4756,14 +4788,16 @@ error rows.
 
 ### Codex models in chats
 
-With `[providers.codex] enabled` set to `"on"` or `"auto"`, each chat also
-lists the models the user's Codex configuration would serve through a
-provider Quip can call directly: an API key, a bearer token, a gateway, or a
-local provider without credentials. The setting ships `"off"`.
+With `[providers.codex] enabled` set to `"auto"`, the default, or `"on"`,
+each chat also lists the models the user's Codex configuration would serve
+through a provider Quip can call directly (an API key, a bearer token, a
+gateway, or a local provider without credentials) or through the Codex
+pipe. As for Claude, detection never picks one, and `"off"` is the kill
+switch.
 
 ```toml
 [providers.codex]
-enabled = "on"                 # auto | on | off (default off)
+enabled = "auto"               # auto | on | off (default auto)
 # profile = "work"             # Codex's --profile: $CODEX_HOME/work.config.toml joins the layers
 reasoning_summary = "auto"     # auto | concise | detailed | none; Codex's model_reasoning_summary wins
 untested_models = false        # also list Responses Lite and code-mode models
@@ -5220,7 +5254,10 @@ service_tier = "default"      # default | inherit | fast | flex
   `GetTurnPreview` answer, or a `WaitEvents` answer whose page reached the
   chat's head. `GetTurnPhase`, which `quip rpc`'s `get_state` uses, reads a
   run's phase without handing the preview over. The TUI, print mode, JSON
-  mode and `quip rpc` each show every notice once per run attempt.
+  mode and `quip rpc` each show every notice once per run attempt. The
+  daemon keeps a finished run's last preview, and when a run the TUI saw
+  running has ended by its next poll, as a chat's first turn can, the TUI
+  asks for that preview once and shows its notices.
 - **Tests.** Selection, permits, the notice and refinement are unit tests
   in `quip-runtime` with a fake presence and login (the test-only
   `Pipes.fake`); a failed read is exercised against a temporary

@@ -11,8 +11,9 @@ pub mod request;
 pub mod sse;
 mod stream;
 
+pub(crate) use provider::Opened;
 pub use provider::{
     AnthropicProvider, AnthropicSettings, COUNT_TOKENS_TIMEOUT, DISCOVERY_TIMEOUT, PROBE_TIMEOUT,
-    Reachability, UNKNOWN_API_WINDOW,
+    Reachability, RefusalFallback, RefusalRoute, UNKNOWN_API_WINDOW,
 };
 pub use stream::AnthropicStream;

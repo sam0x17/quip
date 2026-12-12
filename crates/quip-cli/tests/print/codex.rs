@@ -586,7 +586,16 @@ fn list_models_and_show_include_untested_codex_models_only_when_asked() {
     assert_eq!(untested, [("gpt-lite", true), ("gpt-5.5", false)]);
 
     // Off lists none of them.
-    fixture.set_providers(ProvidersSettings::default());
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Off,
+            ..ClaudeProviderSettings::default()
+        },
+        codex: CodexProviderSettings {
+            enabled: ProviderEnabled::Off,
+            ..CodexProviderSettings::default()
+        },
+    });
     let off = fixture.run(&["--list-models"], &[]);
     assert!(!stdout(&off).contains("Codex"), "{}", stdout(&off));
 }

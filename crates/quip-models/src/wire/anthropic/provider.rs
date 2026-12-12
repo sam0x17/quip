@@ -10,12 +10,13 @@ use super::{
     stream::AnthropicStream,
 };
 use crate::{
-    CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TokenCount,
+    CompletionRequest, ErrorKind, ModelError, ModelProvider, Result, StreamLimits, TokenCount,
     TokenCountExactness,
     external::http::{
         EndpointKey, ErrorResponse, HttpClient, HttpPlan, HttpRequest, HttpResponse,
         ResponseSignals, Sent,
     },
+    provider::Answered,
     vision::ImageTokenProfile,
 };
 use quip_external_config::claude::{
@@ -106,6 +107,46 @@ impl AnthropicSettings {
     }
 }
 
+/// What serves a request that a custom endpoint refused: the runtime's
+/// claude-session route for the same Claude Code configuration (the gateway
+/// fallback).
+pub trait RefusalFallback: Send + Sync {
+    /// `host` answered a Messages request with a 503 that reads as a
+    /// refusal of Quip's direct requests ([`AnthropicProvider::with_fallback`]).
+    /// Returns where this request goes instead, or `None` to fail as before.
+    fn refused(&self, host: &str) -> Option<RefusalRoute>;
+}
+
+/// Where a refused request goes, and what runs once it is answered there.
+pub struct RefusalRoute {
+    pub provider: ModelProvider,
+    /// Runs when the other provider's stream ends with a response: the
+    /// fallback worked. Returns the notices the stream shows last.
+    pub answered: Answered,
+}
+
+/// What the Messages request opened: the stream, or the refusal's route
+/// with the error the request fails with if that route can't start.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned once per request and matched at once"
+)]
+pub(crate) enum Opened {
+    Stream(AnthropicStream),
+    Refused {
+        error: ModelError,
+        route: RefusalRoute,
+    },
+}
+
+/// Whether a 503's body says the endpoint serves only Claude Code. A body
+/// that doesn't is a refusal only before the endpoint answered anything.
+fn says_claude_code_only(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("claude code")
+}
+
 struct Shared {
     client: HttpClient,
     memory: Arc<EndpointMemory>,
@@ -119,6 +160,9 @@ struct Shared {
 pub struct AnthropicProvider {
     shared: Arc<Shared>,
     settings: AnthropicSettings,
+    fallback: Option<Arc<dyn RefusalFallback>>,
+    /// The fallback's notices are shown; off for a summary or compaction.
+    fallback_notices: bool,
 }
 
 impl fmt::Debug for AnthropicProvider {
@@ -162,6 +206,8 @@ impl AnthropicProvider {
                 betas,
             }),
             settings,
+            fallback: None,
+            fallback_notices: true,
         })
     }
 
@@ -173,7 +219,7 @@ impl AnthropicProvider {
                 memory,
                 betas: self.shared.betas.clone(),
             }),
-            settings: self.settings,
+            ..self
         }
     }
 
@@ -182,7 +228,58 @@ impl AnthropicProvider {
         Self {
             shared: Arc::clone(&self.shared),
             settings,
+            fallback: self.fallback.clone(),
+            fallback_notices: self.fallback_notices,
         }
+    }
+
+    /// Sends a request this custom endpoint refuses to `fallback`, before
+    /// anything of it was streamed: a 503 while the endpoint has served no
+    /// response stream since the daemon started, or one whose body says it
+    /// serves only Claude Code. A 503 after the endpoint answered is an
+    /// outage, which fails as before. The first-party API never falls back.
+    pub fn with_fallback(self, fallback: Arc<dyn RefusalFallback>) -> Self {
+        Self {
+            fallback: Some(fallback),
+            ..self
+        }
+    }
+
+    /// Whether a refusal can send a request elsewhere.
+    pub fn has_fallback(&self) -> bool {
+        self.fallback.is_some()
+    }
+
+    /// The same provider whose fallback shows no notices, for a summary or
+    /// compaction.
+    pub fn without_fallback_notices(&self) -> Self {
+        Self {
+            fallback_notices: false,
+            ..self.clone()
+        }
+    }
+
+    /// The refused request's route, when `failure` is a refusal and the
+    /// fallback takes it.
+    fn refusal(&self, failure: &ErrorResponse) -> Option<RefusalRoute> {
+        let fallback = self.fallback.as_ref()?;
+        let base = self.shared.client.plan().base();
+        if failure.status != 503
+            || base.is_first_party()
+            || (self.shared.memory.has_answered() && !says_claude_code_only(&failure.body))
+        {
+            return None;
+        }
+        let mut route = fallback.refused(&base.host)?;
+        if !self.fallback_notices {
+            route.provider = route.provider.without_notices();
+            let answered = route.answered;
+            route.answered = Box::new(move || {
+                answered();
+                Vec::new()
+            });
+        }
+        Some(route)
     }
 
     pub fn settings(&self) -> &AnthropicSettings {
@@ -358,10 +455,23 @@ impl AnthropicProvider {
     /// model-retry attempt, and the stream reports it through
     /// [`AnthropicStream::seals_stripped`].
     pub async fn stream(&self, request: CompletionRequest) -> Result<AnthropicStream> {
+        match self.open_messages(&request, false).await? {
+            Opened::Stream(stream) => Ok(stream),
+            Opened::Refused { error, .. } => Err(error),
+        }
+    }
+
+    /// [`Self::stream`], with a refusal handed to the fallback when
+    /// `fallback` is set ([`Self::with_fallback`]).
+    pub(crate) async fn open_messages(
+        &self,
+        request: &CompletionRequest,
+        fallback: bool,
+    ) -> Result<Opened> {
         let thinking = self.thinking();
         let mut strip = false;
         loop {
-            let built = self.build(&request, &thinking, strip)?;
+            let built = self.build(request, &thinking, strip)?;
             let body = built.encode(&self.settings.limits)?;
             let headers = Self::headers(&built, true);
             let sent = self
@@ -372,7 +482,9 @@ impl AnthropicProvider {
                 })
                 .await?;
             let failure = match sent {
-                Sent::Success(response) => return self.open(response, strip).await,
+                Sent::Success(response) => {
+                    return self.open(response, strip).await.map(Opened::Stream);
+                }
                 Sent::Failure(failure) => failure,
             };
             self.note_signals(&failure.signals);
@@ -384,7 +496,11 @@ impl AnthropicProvider {
                 strip = true;
                 continue;
             }
-            return Err(self.api_error(&api, &failure));
+            let error = self.api_error(&api, &failure);
+            if fallback && let Some(route) = self.refusal(&failure) {
+                return Ok(Opened::Refused { error, route });
+            }
+            return Err(error);
         }
     }
 
@@ -564,6 +680,7 @@ impl AnthropicProvider {
                 ),
             ));
         }
+        self.shared.memory.note_answered();
         let client = self.shared.client.clone();
         let mapper = EventMapper::new(
             &self.settings.model,

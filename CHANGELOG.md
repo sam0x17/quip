@@ -182,7 +182,14 @@ journal format or the library APIs.
   resources are ignored because it is not trusted or because they changed.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
-- Claude and Codex models in chats, both off by default. With
+- Claude and Codex models in chats, listed by default when configured
+  (`enabled = "auto"`) but never selected by default: a chat stays on its
+  local model until the user picks another, and `enabled = "off"` hides a
+  provider. A settings file that left the key out, which meant off before,
+  now lists a configured provider. Listing never waits more than a second
+  on a slow `claude auth status`; Claude then shows "Quip is still asking
+  Claude Code which login it uses; its models are listed once it answers."
+  until the next look. With
   `[providers.claude] enabled`, a chat lists the Claude models that Claude
   Code's configuration in its folder selects, as `claude/<id>`, and sends
   them over the Anthropic Messages API to the endpoint, with the
@@ -198,7 +205,16 @@ journal format or the library APIs.
   "Input constraint: …" sentence in its description, as Claude Code sends
   an MCP tool; the Messages API refuses the combinator. A chat reads
   `[providers]` at each model request, so turning a provider off stops a
-  running turn at its next request.
+  running turn at its next request. A Claude gateway that refuses Quip's
+  direct requests with a 503, before it has answered any or with a body
+  that mentions Claude Code, gets the request through the claude CLI
+  session when the Claude-session transport can serve that configuration.
+  Once the session answers, Quip remembers the choice in its state, shows
+  "Claude gateway <host> refuses Quip's direct requests; using the claude
+  CLI session instead." once, and sends later requests there first, until
+  the endpoint, its credential source or Claude Code's config dir changes,
+  `/login` rechecks Claude, or `quip provider check claude` reports and
+  resets it. A 503 after the gateway answered stays an ordinary failure.
   [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats),
   [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats)
 - `/model` shows Claude and Codex rows with their efforts and context
