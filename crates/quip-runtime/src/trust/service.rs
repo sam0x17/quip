@@ -10,7 +10,7 @@
 //! and of the settings file.
 
 use super::{
-    BaselineChat, ChatPresence, ChoiceChat, ChoiceOutcome, Decider, Evaluation, Grant,
+    BaselineChat, ChatPresence, ChoiceChat, ChoiceOutcome, Decider, Evaluation, Eviction, Grant,
     IdentityCache, ProjectScan, ScanError, ScanInput, TrustError, TrustStore, apply_choice,
     baseline_diagnostic, baseline_new_chat, child_directory, discovery_root, evaluate,
     evaluate_child, folder_decision, scan_directory,
@@ -115,24 +115,42 @@ impl ProjectTrust {
     /// `default_project_trust` now. While the settings file cannot be read,
     /// the value last read applies, and before any read `ask`.
     pub(crate) fn policy(&self) -> DefaultProjectTrust {
-        let read = match &self.settings {
-            Some(settings) => settings
-                .load_cached()
-                .map(|snapshot| snapshot.settings.default_project_trust),
-            None => Err(SettingsError::Missing),
-        };
+        let read = self.read_policy();
         let mut last = lock(&self.policy);
         match read {
-            Ok(policy) => {
+            Some(policy) => {
                 *last = Some(policy);
                 policy
             }
+            None => last.unwrap_or_default(),
+        }
+    }
+
+    /// `default_project_trust` as the settings file sets it now, `ask`
+    /// when there is no file, or `None` when it or its directory cannot be
+    /// read.
+    fn read_policy(&self) -> Option<DefaultProjectTrust> {
+        match self.settings.as_ref()?.load_cached() {
+            Ok(snapshot) => Some(snapshot.settings.default_project_trust),
             // No file means the defaults.
-            Err(SettingsError::Missing) => {
-                *last = Some(DefaultProjectTrust::Ask);
-                DefaultProjectTrust::Ask
+            Err(SettingsError::Missing) => Some(DefaultProjectTrust::Ask),
+            Err(_) => None,
+        }
+    }
+
+    /// What a store write may evict under the policy in force now, read
+    /// before the write takes the store lock: no untrusted grant while it
+    /// is `always`, which would admit the pending resources of the grant's
+    /// chat. While the settings file cannot be read, evaluations follow the
+    /// value last read, but a write keeps every grant, as `quip trust`
+    /// does: the file may set `always` once it can be read again.
+    fn eviction(&self) -> Eviction {
+        match self.read_policy() {
+            Some(policy) => {
+                *lock(&self.policy) = Some(policy);
+                Eviction::under(policy)
             }
-            Err(_) => last.unwrap_or_default(),
+            None => Eviction::KeepGrants,
         }
     }
 
@@ -328,6 +346,7 @@ impl ProjectTrust {
                     &update,
                     Decider::Tui,
                     &presence,
+                    trust.eviction(),
                 )?;
                 if let Some(cell) = &context.ephemeral {
                     // A choice saved for the folder replaces the chat's own
@@ -474,6 +493,7 @@ impl ProjectTrust {
             },
             &has_acted,
             &presence,
+            self.eviction(),
         )
         .map(drop)
         .map_err(|error| baseline_diagnostic(&error))

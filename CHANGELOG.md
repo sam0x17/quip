@@ -35,8 +35,9 @@ journal format or the library APIs.
 - `/permissions` and `quip settings permissions` set the `full`, `no-shell` or
   `read-only` agent permission preset. They write only `[agents.permissions]`,
   so they work while a whole save refuses the file.
-- The `immediate` apply class, for `[agents.permissions]` and `lightpanda`, in
-  save receipts and `quip settings show --json`.
+- The `immediate` apply class, for `[agents.permissions]`, `lightpanda`,
+  `default_project_trust` and `[security]`, in save receipts and
+  `quip settings show --json`.
 - A refused tool call tells the model what was refused, why, and how the user
   can allow it. A call refused before it starts settles without starting.
 - A goal whose work needs a permission that the settings turned off blocks on
@@ -304,8 +305,11 @@ journal format or the library APIs.
   [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 - The transcript shows a notice for a tool result that looks like
   instructions aimed at the agent, and for a high-risk call, such as a
-  credential read, an upload or a change to an agent instruction file, made
-  after data entered the turn. Both notices are display only.
+  credential read, an upload, a change to an agent instruction file, prompt
+  template, system prompt file or skill, a project trust decision,
+  `quip --approve`, `quip rpc`, or a project MCP server or extension written
+  or copied into the folder, made after data entered the turn. Both notices
+  are display only.
 - The `[security]` settings table. `untrusted_content = "prompt"` keeps only
   the system section and `"off"` sends the 0.1.0 requests;
   `instruction_notices` and `action_notices` turn the notices off; and

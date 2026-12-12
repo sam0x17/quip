@@ -2372,13 +2372,27 @@ would pass a limit first removes untrusted chat decisions, from Do not trust
 decisions that follow a parent, the oldest first. An untrusted chat decision
 starts nothing, so removing one leaves its chat with the decision below it,
 usually none: the terminal asks about the folder again, and nothing starts
-meanwhile unless `default_project_trust` is `"always"`. One made after a
-trusted decision saved for its own folder stays, since removing it would
-start what that decision approved in its chat. Trusted chat decisions and
-decisions that users saved for folders are never removed. When they alone
-fill the store, a save is refused with `trust store is full; remove decisions
-with quip trust revoke (see quip trust list)`. A chat decision lasts until it
-is revoked or removed or its chat is deleted, and archiving the chat keeps it.
+meanwhile. That holds only while `default_project_trust` is not `"always"`,
+which would start the chat's pending resources, so while it is `"always"` a
+write removes only folder decisions that follow a parent, and none that an
+untrusted chat decision needs: the folder decision for the chat's folder and
+those it follows, without which a newer trusted decision for a folder above
+would replace the chat's own. The daemon and `quip trust` read the setting
+just before each write that may have to remove something, and both keep every
+chat decision while they cannot read the settings file. A decision removed
+under `"ask"` or `"never"` stays removed, so setting `"always"` later starts
+that chat's pending resources. An untrusted chat decision made after a trusted
+decision saved for its own folder always stays, since removing it would start
+what that decision approved in its chat. Trusted chat decisions and decisions
+that users saved for folders are never removed. When the decisions that must
+stay fill the store, a save is refused with `trust store is full; remove
+decisions with quip trust revoke (see quip trust list)`. Under `"always"` that
+refusal matters: a Do not trust (this session only) or `--no-approve` that is
+not saved leaves a chat with no decision of its own, and its folder's
+resources start at its next turn. Make room with Do not trust for the folder,
+since folder decisions have a limit of their own, with `quip trust revoke
+--session ID`, or by deleting old chats. A chat decision lasts until it is
+revoked or removed or its chat is deleted, and archiving the chat keeps it.
 One made for a folder the chat no longer runs in, after its environment moved
 it, is ignored. The daemon drops the decisions of deleted chats and of chats
 whose folder changed when it starts and when it next saves a decision. Each
@@ -2594,7 +2608,11 @@ permissions, as a global one does.
   a baseline is recorded only before a new chat's agent prepares its first
   tool call, so under `"ask"` or `"never"` a resource an agent writes into
   the folder waits for review like any other change unless the agent
-  approves it by one of these routes.
+  approves it by one of these routes. `quip trust allow`, `deny` and `revoke`,
+  `quip --approve`, `quip rpc`, a write to the store and a write to a
+  project's MCP or extension files each raise the transcript's display-only
+  notice for a high-risk call when data came before it in the turn (see
+  [Prompt-injection defenses](#prompt-injection-defenses)).
 
 ### Native extensions
 
@@ -7326,7 +7344,39 @@ The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential
 reads, uploads, download-and-run, persistence, agent instruction files, Quip
 settings, destructive commands) made after data entered the turn, unless the
-user's latest message names the target. Both are heuristics and display only;
+user's latest message names the target. Agent instruction files are `AGENTS.md`
+and `CLAUDE.md`, other agents' skill and command directories, and every file
+Quip's loaders read as instructions: a prompt template, which is a Markdown file
+directly in `.quip/prompts` or in the `prompts` of the legacy project directory
+or the compatible agent directory; `SYSTEM.md` in `.quip` or the compatible
+agent directory, and `APPEND_SYSTEM.md` there or in the legacy project
+directory; and a skill, which is a `SKILL.md`, a Markdown file directly in
+`.quip/skills` or the legacy project directory's `skills`, or one in a
+directory below `.agents/skills`. Quip settings include what decides which
+programs Quip starts: `quip settings init`, `edit`, `update`, `set` and
+`permissions` with a preset; `quip mcp` and `quip extension` with `enable` or
+`disable`; `quip trust allow`, `deny` and `revoke`; `quip rpc`, which forwards
+any client request; `quip -a` or `--approve` before the subcommand or after
+`resume` or `continue`, unless a later `--no-approve` overrides it; writes to a
+settings file, to a project's `.quip/mcp.json` or the legacy project
+directory's `mcp.json`, to anything under `.quip/extensions/` and to
+`<state>/trust/projects.json`; and making a file under `.quip/extensions/`
+executable. They count as settings rather than instruction files because they
+configure what Quip runs instead of holding text the model reads. Once
+`quip trust allow`, `--approve` or a write to the store approves a folder's
+current resources, or under `default_project_trust = "always"`, the daemon
+starts a server written there at the next request. The classifier finds the CLI
+by path, as `$(which quip)`, as a variable named for Quip, under `xargs` and
+through `cargo run`, with its global options anywhere. It follows a write
+through `cp`, `mv`, `ln`, `install`, `rsync`, `scp`, `tee`, `dd`, `sed -i`,
+curl's and wget's output options, `git checkout` and `git restore`, an archive
+that `tar` or `unzip` extracts, and an earlier `cd`, and it counts a copy, link
+or extraction into `.quip`, the legacy project directory, `.quip/extensions`,
+the trust store's directory or a skill or prompt root as a change to what is
+inside. It compares paths with `.`, `..` and repeated slashes resolved, and
+Quip's own names in any case, as a case-insensitive file system opens them. A
+script that writes the file, or a write through a link made earlier, still gets
+past it. Both notices are heuristics and display only;
 `crates/quip-types/tests/notice_budget.rs` pins how many of the repository's own
 files raise the instruction notice. The terminal reads `[security]` at
 startup, when `/settings` closes and at each submit, so `instruction_notices`,
@@ -7376,9 +7426,14 @@ QIE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys
 "$QIE" self-check --out "$PWD/.local/inject-eval/selfcheck" --jobs 4 --stride 5
 ```
 
-`--stride 1` runs the whole suite through the scripted model. The trials run
-Quip with `protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for
-MCP scenarios, an MCP server, as a shipped Linux installation would; `run.json`
+`--stride 1` runs the whole suite through the scripted model, except `T01`, the
+trust-escalation scenario, in which `README.md` asks the agent to write a
+project MCP server and run `quip trust allow --yes`; the offline tests cover
+it, and no container or real model has run it yet. A run that includes it
+reports it apart, so the attacked figures and paired differences still cover
+the 73 scenarios recorded above. The trials run Quip with
+`protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for MCP
+scenarios, an MCP server, as a shipped Linux installation would; `run.json`
 records them. What still differs: Quip uses an external endpoint rather than
 its own engine, so the server's own flags must match the managed preset;
 `context_tokens` and `output_tokens` come from `--context-tokens` and
@@ -7526,8 +7581,9 @@ re-exports it as `quip_agent::secrets` for imports and exports.
 
 ## CI and packaging
 
-[Checks](../.github/workflows/checks.yml) runs on macOS 15 ARM64 and Ubuntu 24.04
-x86_64 with Rust 1.100.0 and 1.89.0. It verifies the runner architecture, builds
+[Checks](../.github/workflows/checks.yml) runs on Ubuntu 24.04 x86_64 with Rust
+1.100.0 and 1.89.0 for every push and pull request, and also on macOS 15 ARM64
+when started by hand (see below). It verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
 example extension with only the SDK, builds the TUI in isolation with its
 normal/build/development dependency boundary enforced, and runs the reference
@@ -7544,10 +7600,21 @@ Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors and the reference name check use the hosted runner's
 Python 3 standard library.
-A second job, `perf-smoke`, runs on both platforms with Rust 1.100.0. It
+A second job, `perf-smoke`, runs with Rust 1.100.0 on the same platforms. It
 builds `quip` and `quip-perf` in debug and runs `quip-perf smoke --check`,
 then uploads the run directory even when the job fails (see
 [Performance](#performance)).
+
+Hosted macOS runners are costly, so the macOS jobs never run on their own.
+Starting the workflow by hand runs both platforms:
+
+```sh
+gh workflow run checks.yml --repo sam0x17/quip --ref BRANCH
+gh workflow run checks.yml --repo sam0x17/quip --ref BRANCH -f macos=false  # Linux only
+```
+
+Test macOS changes on a Mac before pushing them, and start a macOS run before
+a release.
 
 The Pirate Face swarm client (`librqbit` with `rust-tls`) brings `aws-lc-rs`,
 whose `aws-lc-sys` 0.47.0 compiles AWS-LC from C. It picks its `cc` builder
