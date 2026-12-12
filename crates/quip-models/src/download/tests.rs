@@ -1081,3 +1081,40 @@ fn present_bytes_counts_final_files_and_partial_slots() {
         manifest.total_bytes()
     );
 }
+
+/// An HTTP part is written in order, so its length counts, even where the
+/// file system reports its blocks late; a part the swarm claimed is written
+/// at piece offsets, so only its allocated blocks count.
+#[test]
+fn present_bytes_counts_an_http_part_by_length_and_a_swarm_part_by_blocks() {
+    let root = private_directory();
+    let destination = root.path().join("model");
+    let manifest = manifest(&[(
+        "weights.bin",
+        "https://example.com/weights.bin",
+        &[7; 64 * 1024],
+    )]);
+    let artifact = &manifest.artifacts()[0];
+    let staging = destination.join(cache::STAGING_DIR);
+    fs::create_dir_all(&staging).unwrap();
+    let key = cache::path_key(&artifact.path);
+    // A sparse part: its length is set, but no block holds data.
+    fs::File::create(staging.join(format!("{key}.part")))
+        .unwrap()
+        .set_len(48 * 1024)
+        .unwrap();
+    let record = |identity: &str| {
+        fs::write(
+            staging.join(format!("{key}.json")),
+            serde_json::json!({ "identity": identity, "etag": "\"etag\"" }).to_string(),
+        )
+        .unwrap();
+    };
+    record("an HTTP slot's identity");
+    assert_eq!(manifest.present_bytes(&destination).unwrap(), 48 * 1024);
+    // No sidecar is no swarm claim either.
+    fs::remove_file(staging.join(format!("{key}.json"))).unwrap();
+    assert_eq!(manifest.present_bytes(&destination).unwrap(), 48 * 1024);
+    record(&cache::swarm_identity(artifact));
+    assert!(manifest.present_bytes(&destination).unwrap() < 48 * 1024);
+}

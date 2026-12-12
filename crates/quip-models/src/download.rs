@@ -255,9 +255,11 @@ impl ArtifactManifest {
 
     /// Bytes of this manifest already at `destination`, for showing a
     /// partial download: each final file of its pinned length, else the
-    /// bytes its partial slot holds, at most the file's size. Nothing is
-    /// hashed, locked or created, so a file counted here may still fail
-    /// verification. A missing destination holds 0 bytes.
+    /// bytes its partial slot holds, at most the file's size: an HTTP
+    /// part's length, or the allocated blocks of a part the swarm writes at
+    /// piece offsets. Only metadata and the small partial records are read;
+    /// nothing is hashed, locked or created, so a file counted here may
+    /// still fail verification. A missing destination holds 0 bytes.
     pub fn present_bytes(&self, destination: &Path) -> io::Result<u64> {
         cache::present_bytes(destination, &self.artifacts)
     }
