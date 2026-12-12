@@ -21,7 +21,7 @@ use std::{
     process::{Child, Command as Process, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,9 +38,9 @@ struct Daemon {
     source: Option<(Session, Branch)>,
     /// How many forks to refuse first, as a daemon that drains to stop
     /// refuses new work.
-    drained_forks: AtomicUsize,
+    drained_forks: Mutex<usize>,
     /// How many import commits to refuse first, in the same way.
-    drained_imports: AtomicUsize,
+    drained_imports: Mutex<usize>,
     seen: Mutex<Vec<ClientAction>>,
 }
 
@@ -51,8 +51,8 @@ impl Daemon {
             branch,
             history: Vec::new(),
             source: None,
-            drained_forks: AtomicUsize::new(0),
-            drained_imports: AtomicUsize::new(0),
+            drained_forks: Mutex::new(0),
+            drained_imports: Mutex::new(0),
             seen: Mutex::default(),
         }
     }
@@ -93,13 +93,7 @@ impl Daemon {
             }
             ClientAction::Execute(request) => match &request.command {
                 Command::ForkSession { .. } if self.source.is_some() => {
-                    if self
-                        .drained_forks
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                            left.checked_sub(1)
-                        })
-                        .is_ok()
-                    {
+                    if take_one(&self.drained_forks) {
                         return Err(ProtocolError::new(
                             ErrorCode::Busy,
                             SHUTDOWN_ADMISSION_CLOSED,
@@ -143,13 +137,7 @@ impl Daemon {
                     }),
                 )),
                 SessionTransferAction::Commit { .. } => {
-                    if self
-                        .drained_imports
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                            left.checked_sub(1)
-                        })
-                        .is_ok()
-                    {
+                    if take_one(&self.drained_imports) {
                         return Err(ProtocolError::new(
                             ErrorCode::Busy,
                             SHUTDOWN_ADMISSION_CLOSED,
@@ -273,6 +261,14 @@ impl Daemon {
                 _ => None,
             })
     }
+}
+
+/// Takes one from `count` unless it is zero, and says whether it did.
+fn take_one(count: &Mutex<usize>) -> bool {
+    let mut count = count.lock().unwrap();
+    let took = *count > 0;
+    *count = count.saturating_sub(1);
+    took
 }
 
 fn receipt(request: &CommandRequest, session: Session) -> ServerResult {
@@ -626,7 +622,7 @@ fn a_session_file_import_refused_as_the_daemon_drains_is_sent_again() {
         binding: None,
     };
     let daemon = Arc::new(Daemon {
-        drained_imports: AtomicUsize::new(1),
+        drained_imports: Mutex::new(1),
         ..Daemon::new(session, branch)
     });
     let stop = Arc::new(AtomicBool::new(false));
@@ -790,7 +786,7 @@ fn fork_and_open(drained: bool) {
     let daemon = Arc::new(Daemon {
         history: vec![node],
         source: Some((source, source_branch)),
-        drained_forks: AtomicUsize::new(usize::from(drained)),
+        drained_forks: Mutex::new(usize::from(drained)),
         ..Daemon::new(copy, branch)
     });
     let stop = Arc::new(AtomicBool::new(false));
