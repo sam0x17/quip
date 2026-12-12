@@ -16,6 +16,7 @@
 //! unless `auto_probe = "off"`, a measurement repeated spills made suspect.
 
 use super::{
+    listing::wrap,
     models::grouped,
     settings::{CHECKED, UNCHECKED, checkbox, hint, push_choices, push_text},
     tree::summary::progress_row,
@@ -27,7 +28,7 @@ use quip_types::{
     CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, EngineBackend, MemoryMode,
 };
 use ratatui::{
-    style::Modifier,
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use std::path::{Path, PathBuf};
@@ -431,18 +432,18 @@ impl Probe {
         {
             return;
         }
-        let idle = if status.auto_probe == AutoProbe::Idle {
-            " The daemon measures it once nothing has run for 10 minutes;"
+        // One row at 120 columns and two at 80; `/probe` opens the plan,
+        // which says how long the probe may take and what it interrupts.
+        let measure = if status.auto_probe == AutoProbe::Idle {
+            "Measured after 10 idle min, or /probe now"
         } else {
-            ""
+            "/probe measures it"
         };
         self.banner_key = Some(BannerKey::Offer(generation.clone()));
         self.banner = Some(format!(
-            "This host's capacity is not measured: chats use a conservative {}-token context.{idle} \
-             /probe measures it{} ({}).",
+            "Capacity not measured: conservative {}-token context. {measure} ({}).",
             grouped(current.context_tokens),
-            if idle.is_empty() { "" } else { " now" },
-            duration(status.backend)
+            typical_duration(status.backend)
         ));
     }
 
@@ -956,6 +957,14 @@ fn duration(backend: EngineBackend) -> &'static str {
     }
 }
 
+/// The usual length of a full probe, for the banner.
+fn typical_duration(backend: EngineBackend) -> &'static str {
+    match backend {
+        EngineBackend::LlamaCpp => "about 2 min",
+        _ => "about 8 min",
+    }
+}
+
 fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars
@@ -998,7 +1007,16 @@ fn clock(seconds: u64) -> String {
 pub(super) fn banner_rows(text: &str, width: u16) -> Vec<Line<'static>> {
     let muted = role("muted");
     let mut rows = Vec::new();
-    push_text(&mut rows, text, " ", width, role("warning"));
+    // Rows break between words, after a one-column margin on each side.
+    let body = usize::from(width).saturating_sub(2).max(1);
+    for line in safe_text(text).lines() {
+        for row in wrap(&[Span::raw(line.to_owned())], body, Style::default()) {
+            rows.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(row.to_string(), role("warning")),
+            ]));
+        }
+    }
     rows.push(Line::from(vec![
         Span::raw(" "),
         Span::styled("/probe", muted),

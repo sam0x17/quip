@@ -399,7 +399,8 @@ fn the_probe_banner_shows_once_per_daemon_generation() {
     app.probe = crate::app::probe::Probe::new(Some(state.path()));
     let (actions, _messages) = mpsc::channel(8);
     capacity(&mut app, status(None));
-    let banner = "This host's capacity is not measured: chats use a conservative 262,144-token";
+    let banner = "Capacity not measured: conservative 262,144-token context. /probe measures it \
+                  (about 8 min).";
     let screen = drawn_screen(&mut app, 120, 30);
     assert!(screen.contains(banner), "{screen}");
     assert!(screen.contains(" /probe measure  esc dismiss"), "{screen}");
@@ -426,6 +427,70 @@ fn the_probe_banner_shows_once_per_daemon_generation() {
     assert!(later.probe.banner.is_none());
 }
 
+/// The offer takes one row at 120 columns and two at 80, which break
+/// between words, above its keys, with `auto_probe = "idle"` and on
+/// llama.cpp too.
+#[test]
+fn the_probe_offer_takes_one_row_at_120_columns_and_two_at_80() {
+    let rows = |auto_probe, backend, width| {
+        let mut app = attached();
+        let mut offer = status(None);
+        offer.auto_probe = auto_probe;
+        offer.backend = backend;
+        capacity(&mut app, offer);
+        let screen = drawn_screen(&mut app, width, 30);
+        let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        let start = rows
+            .iter()
+            .position(|row| row.starts_with(" Capacity not measured: "))
+            .unwrap_or_else(|| panic!("{screen}"));
+        let end = rows
+            .iter()
+            .position(|row| *row == " /probe measure  esc dismiss")
+            .unwrap_or_else(|| panic!("{screen}"));
+        rows[start..end]
+            .iter()
+            .map(|row| (*row).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (prompt, idle) = (AutoProbe::Prompt, AutoProbe::Idle);
+    assert_eq!(
+        rows(prompt, EngineBackend::Omlx, 120),
+        [
+            " Capacity not measured: conservative 262,144-token context. /probe measures it \
+             (about 8 min)."
+        ]
+    );
+    assert_eq!(
+        rows(idle, EngineBackend::Omlx, 120),
+        [
+            " Capacity not measured: conservative 262,144-token context. Measured after 10 idle \
+             min, or /probe now (about 8 min)."
+        ]
+    );
+    assert_eq!(
+        rows(idle, EngineBackend::LlamaCpp, 120),
+        [
+            " Capacity not measured: conservative 262,144-token context. Measured after 10 idle \
+             min, or /probe now (about 2 min)."
+        ]
+    );
+    assert_eq!(
+        rows(prompt, EngineBackend::Omlx, 80),
+        [
+            " Capacity not measured: conservative 262,144-token context. /probe measures it",
+            " (about 8 min).",
+        ]
+    );
+    assert_eq!(
+        rows(idle, EngineBackend::Omlx, 80),
+        [
+            " Capacity not measured: conservative 262,144-token context. Measured after 10",
+            " idle min, or /probe now (about 8 min).",
+        ]
+    );
+}
+
 /// `auto_probe = "off"` shows no offer and `"idle"` says the daemon
 /// measures by itself, then reports the automatic run once. The engine's
 /// capacity health shows first, each notice until dismissed; a suspect
@@ -445,9 +510,8 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
     assert_eq!(
         app.probe.banner.as_deref(),
         Some(
-            "This host's capacity is not measured: chats use a conservative 262,144-token \
-             context. The daemon measures it once nothing has run for 10 minutes; /probe \
-             measures it now (about 8 minutes, usually under 20, at most 45)."
+            "Capacity not measured: conservative 262,144-token context. Measured after 10 idle \
+             min, or /probe now (about 8 min)."
         )
     );
     let mut measured = idle.clone();
@@ -558,10 +622,7 @@ fn an_automatic_outcome_is_dismissed_for_every_terminal_and_ends_with_its_daemon
         requested: false,
     });
     let banner = next.probe.banner.clone().unwrap();
-    assert!(
-        banner.starts_with("This host's capacity is not measured"),
-        "{banner}"
-    );
+    assert!(banner.starts_with("Capacity not measured: "), "{banner}");
     // The dismissals before it are kept beside the offer's.
     press(&mut next, &actions, KeyCode::Esc);
     let saved = std::fs::read_to_string(state.path().join("probe-banner-dismissed")).unwrap();

@@ -5791,12 +5791,15 @@ the background once a chat opens, when `/model` opens, after a settings save
 and on a new connection, so a restarted daemon or a probe started elsewhere
 shows, and asks a running probe for its progress once a second however the
 daemon answers. A daemon that refuses a background read, such as an older
-one, is said once on the status line, not in the transcript. Once
-per daemon start, a chat on a managed engine whose
-automatic context is not measured shows `This host's capacity is not measured: chats use a conservative
-262,144-token context. /probe measures it (about 8 minutes, usually under 20,
-at most 45).` above the editor. Esc on an empty editor dismisses it for that
-daemon, also in terminals opened later.
+one, is said once on the status line, not in the transcript. Once per daemon
+start, a chat on a managed engine whose automatic context is not measured
+shows `Capacity not measured: conservative 262,144-token context. /probe
+measures it (about 8 min).` above the editor, in one row at 120 columns and
+two at 80. With `auto_probe = "idle"` it reads `Measured after 10 idle min,
+or /probe now` in place of `/probe measures it`. The plan `/probe` opens gives
+the full duration, about 8 minutes, usually under 20, at most 45, before
+anything starts. Esc on an empty editor dismisses it for that daemon, also in
+terminals opened later.
 
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
