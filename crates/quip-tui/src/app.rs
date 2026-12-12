@@ -17,6 +17,7 @@ mod environment;
 mod extensions;
 mod focus;
 mod frame_trace;
+mod git;
 #[cfg(test)]
 mod golden;
 mod input;
@@ -1414,7 +1415,7 @@ impl App {
                 self.usage = None;
                 self.totals = TokenUsage::default();
                 self.usage_tail = None;
-                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+                self.git_branch = git::branch(Path::new(session.effective_cwd()));
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
@@ -2098,7 +2099,7 @@ impl App {
             // Another client continued the chat in another directory, or a
             // refresh moved it: the footer's branch follows where it runs.
             if current.effective_cwd() != session.effective_cwd() {
-                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+                self.git_branch = git::branch(Path::new(session.effective_cwd()));
             }
             self.session = Some(session);
         }
@@ -2684,18 +2685,6 @@ impl App {
         self.editor.take();
         false
     }
-}
-
-fn git_branch(cwd: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 /// The path argument: a quoted path up to its closing quote, or the first

@@ -11245,6 +11245,30 @@ cargo test -p quip-bench --bench micro --locked
 cargo bench -p quip-bench --bench micro --locked --target-dir target/perf
 ```
 
+### Performance fixes
+
+Each fix to a path the harness measures lands with a run of the cases it
+affects before and after the change, on the same host and with the same
+options, published under `docs/performance/reports/`.
+
+**The footer's Git branch** (`quip-tui/src/app/git.rs`). The terminal reads
+the branch when a chat opens and when the chat's directory changes, on the
+thread that draws, without starting a process. From the chat's directory it
+walks up to the first `.git`. A directory is a repository; a file whose
+content starts with `gitdir: ` names a worktree's or submodule's directory,
+resolved from the file's directory by its path text, so `..` is not taken out
+of a symbolic link's target. A `.git` file without that prefix is passed over,
+and a repository whose `HEAD` is missing ends the walk with no branch. A
+`HEAD` reading `ref: refs/heads/NAME` shows `(NAME)`; any other `HEAD`, a
+commit ID or a ref outside `refs/heads/`, shows `(detached)`. A reftable
+repository's `HEAD` always names `.invalid`, so for it alone the terminal runs
+`git --no-optional-locks symbolic-ref --quiet --short HEAD` in the
+repository's directory, showing `(detached)` when git names no branch. The
+walk follows the directory as written, so a chat whose directory is gone shows
+the branch of the repository around it. Before this, every attach waited for
+`git symbolic-ref`, about 8 ms on the M5 Max, and a detached `HEAD` showed no
+branch.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

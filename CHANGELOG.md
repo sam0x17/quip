@@ -865,6 +865,14 @@ journal format or the library APIs.
 - An `edit` with a long patch writes the patch's spill file through a buffer.
   A patch of a few thousand lines made tens of thousands of system calls, and
   on a busy machine the edit took several seconds.
+- The footer shows `(detached)` after the directory when the chat's
+  repository has a detached `HEAD`; it showed no branch. The terminal now
+  reads the branch from the repository's `.git` and `HEAD` files instead of
+  running `git` each time a chat opens, which took about 8 ms on a Mac. A
+  worktree or submodule shows its own branch, and a directory that is gone
+  shows the branch of the repository around it. Only a reftable repository,
+  whose `HEAD` names no branch, still asks `git`.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
 
 ## [0.1.0] - 2026-12-10
 
