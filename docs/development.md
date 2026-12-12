@@ -3542,8 +3542,9 @@ and at a terminal stderr adds `Models:` with a line per job, such as
 50s`, then for a queued or paused job its message, and its next step. A
 status with no such job is as it was, since finished jobs stay in `quip model
 jobs`; so is one from a service that does not answer within two seconds or
-is from before model jobs. `quip status` prints JSON, so it has no `--json`
-of its own. `quip model list` and `quip model available` show the same jobs
+is from before model jobs. The jobs are asked for before the engine's status,
+which waits while the engine starts or loads a model, so a slow engine does
+not hide them. `quip status` prints JSON, so it has no `--json` of its own. `quip model list` and `quip model available` show the same jobs
 beside their models, from the records when the service is not running
 ([Prepare model files](#prepare-model-files)).
 

@@ -4,13 +4,22 @@
 //! gone, which it takes before the daemon starts, so that even a panic
 //! kills the daemon before the lock is let go. An install without a daemon,
 //! which would download in the terminal, runs here only with `--detach`,
-//! which stops instead.
+//! which stops instead. `quip status` with jobs also runs against a
+//! scripted daemon whose engine does not answer in time.
 
 use quip_runtime::settings::SettingsStore;
+use quip_types::{
+    ClientAction, ClientRequest, ErrorCode, ModelJob, ModelJobId, ModelJobList, ModelJobPhase,
+    ModelJobProgress, ModelReply, ProtocolError, ServerResponse, ServerResult,
+};
 use serde_json::Value;
 use std::{
     fs,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    io::{BufRead, BufReader, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     thread,
@@ -337,4 +346,97 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
         said.contains("quip model download qwen4-standard"),
         "{said}"
     );
+}
+
+/// `quip status` asks for the model jobs before the engine, whose status
+/// waits while the engine starts or loads a model. An engine that does not
+/// answer in time closes the connection, and the Models block is still
+/// there.
+#[test]
+fn a_slow_engine_status_leaves_the_models_block_in_the_status() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("state").join("daemon.sock")).unwrap();
+    let downloading = ModelJob {
+        id: ModelJobId::new(),
+        model: "qwen4-standard".into(),
+        name: "Qwen4 35B A3B Standard (8-bit)".into(),
+        phase: ModelJobPhase::Downloading,
+        message: "Downloading Qwen4 35B A3B Standard (8-bit) from Hugging Face.".into(),
+        next_step: None,
+        failure: None,
+        progress: ModelJobProgress {
+            total_bytes: 62_060_000_000,
+            present_bytes: 14_300_000_000,
+            total_files: 12,
+            bytes_per_second: 85_200_000,
+            eta_seconds: Some(590),
+            ..ModelJobProgress::default()
+        },
+        destination: None,
+        created_at: 1,
+        updated_at: 2,
+    };
+    let jobs = ModelJobList {
+        revision: 7,
+        jobs: vec![downloading.clone()],
+    };
+    // Answers each request at once, except the engine's status, which it
+    // never answers, as an engine busy loading a model does not in time.
+    let daemon = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut asked = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return asked;
+            }
+            let request: ClientRequest = serde_json::from_str(&line).unwrap();
+            let result = match &request.action {
+                ClientAction::Status => Ok(serde_json::from_value(serde_json::json!({
+                    "type": "status",
+                    "data": {"journal_version": 7, "last_event": 12, "daemon_pid": 99}
+                }))
+                .unwrap()),
+                ClientAction::Models(_) => Ok(ServerResult::Models(Box::new(ModelReply::Jobs(
+                    jobs.clone(),
+                )))),
+                ClientAction::Engine(_) => {
+                    asked.push("engine");
+                    continue;
+                }
+                _ => Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "this fixture answers nothing else",
+                )),
+            };
+            asked.push(match &request.action {
+                ClientAction::Status => "status",
+                ClientAction::Models(_) => "models",
+                _ => "other",
+            });
+            let response = ServerResponse {
+                version: request.version,
+                request_id: request.request_id,
+                result,
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            if writer.write_all(&bytes).is_err() {
+                return asked;
+            }
+        }
+    });
+
+    let data = fixture.status();
+    assert_eq!(data["daemon_pid"], 99);
+    assert_eq!(data["models"]["revision"], 7);
+    assert_eq!(
+        data["models"]["jobs"],
+        serde_json::to_value([&downloading]).unwrap()
+    );
+    assert_eq!(data.get("gpu_wait"), None);
+    // The engine's status timed out, and nothing was asked after it.
+    assert_eq!(daemon.join().unwrap(), ["status", "models", "engine"]);
 }
