@@ -319,61 +319,50 @@ pub(super) async fn execute_gated(
         .as_ref()
         .map_or(0, |guard| guard.group.as_raw_nonzero().get());
     let host = detachable.and(context.jobs.clone());
-    // A call that may detach writes stdout and stderr to one pipe, which a
-    // spooler can take over whole.
-    let merged = match host {
-        Some(_) => Some(io::pipe()?),
-        None => None,
+    // The pipes are made while no process starts, so no other start of this
+    // crate inherits them, and the command starts while no pipe is made, so
+    // it inherits no other call's; it would keep that call's output open.
+    let ((gate_reader, gate), (stdout, stdout_writer), stderr) =
+        super::spawning::exclusive(|| -> io::Result<_> {
+            // A call that may detach writes stdout and stderr to one pipe,
+            // which a spooler can take over whole.
+            let stderr = match host {
+                Some(_) => None,
+                None => Some(io::pipe()?),
+            };
+            Ok((io::pipe()?, io::pipe()?, stderr))
+        })?;
+    let (stderr, stderr_writer) = match stderr {
+        Some((reader, writer)) => (Some(reader), writer),
+        None => (None, stdout_writer.try_clone()?),
     };
-    let (stdout, stderr) = match &merged {
-        Some((_, writer)) => (
-            Stdio::from(writer.try_clone()?),
-            Stdio::from(writer.try_clone()?),
-        ),
-        None => (Stdio::piped(), Stdio::piped()),
-    };
-    let child = Command::new(&context.exec_helper)
-        .arg("__exec-gate")
-        .env_clear()
-        .envs(context.environment.iter().map(|(key, value)| (key, value)))
-        .env("PWD", &cwd)
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(stdout)
-        .stderr(stderr)
-        .process_group(group)
-        .spawn()?;
-    // Only the command may hold the pipe's write end, or it never closes.
-    let merged = merged.map(|(reader, _)| reader);
+    // The command takes the only ends it writes to: those the parent held
+    // close with the `Command`, or the pipes would never end.
+    let child = super::spawning::shared(|| {
+        Command::new(&context.exec_helper)
+            .arg("__exec-gate")
+            .env_clear()
+            .envs(context.environment.iter().map(|(key, value)| (key, value)))
+            .env("PWD", &cwd)
+            .current_dir(cwd)
+            .stdin(Stdio::from(gate_reader))
+            .stdout(Stdio::from(stdout_writer))
+            .stderr(Stdio::from(stderr_writer))
+            .process_group(group)
+            .spawn()
+    })?;
     // Install ownership before converting stdio to async handles: registration
     // can fail after spawn, and std::process::Child does not kill on drop.
     let mut process = OwnedProcess::new(child)?;
     process.guard = guard;
-    let gate = process
-        .child
-        .stdin
-        .take()
-        .ok_or_else(|| ToolError::Uncertain("spawned shell has no start gate".into()))?;
     process.gate = Some(
-        ChildStdin::from_std(gate)
+        ChildStdin::from_std(std::process::ChildStdin::from(OwnedFd::from(gate)))
             .map_err(|_| ToolError::Uncertain("could not register execution gate stdin".into()))?,
     );
-    let (stdout, stderr) =
-        match merged {
-            Some(reader) => (std::process::ChildStdout::from(OwnedFd::from(reader)), None),
-            None => (
-                process.child.stdout.take().ok_or_else(|| {
-                    ToolError::Uncertain("spawned shell has no stdout pipe".into())
-                })?,
-                Some(process.child.stderr.take().ok_or_else(|| {
-                    ToolError::Uncertain("spawned shell has no stderr pipe".into())
-                })?),
-            ),
-        };
-    let stdout = ChildStdout::from_std(stdout)
+    let stdout = ChildStdout::from_std(std::process::ChildStdout::from(OwnedFd::from(stdout)))
         .map_err(|_| ToolError::Uncertain("could not register shell stdout".into()))?;
     let stderr = stderr
-        .map(ChildStderr::from_std)
+        .map(|reader| ChildStderr::from_std(std::process::ChildStderr::from(OwnedFd::from(reader))))
         .transpose()
         .map_err(|_| ToolError::Uncertain("could not register shell stderr".into()))?;
 

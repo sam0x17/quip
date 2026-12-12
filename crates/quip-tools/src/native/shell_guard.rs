@@ -50,14 +50,16 @@ impl ShellGuard {
     ) -> Result<Self, ToolError> {
         let mut owner = GuardChild {
             ready: false,
-            process: Command::new(helper)
-                .arg("__shell-guard")
-                .env_clear()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()?,
+            process: super::spawning::exclusive(|| {
+                Command::new(helper)
+                    .arg("__shell-guard")
+                    .env_clear()
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+            })?,
         };
         let mut ready =
             ChildStdout::from_std(owner.process.stdout.take().expect("piped guard stdout"))?;

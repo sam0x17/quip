@@ -2,6 +2,7 @@ use super::{
     Cancellation, GitWorktree, ToolContext, ToolError, ToolResult, check_cancelled, entry_exists,
     invalid, validate_oid,
 };
+use crate::native::spawning;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -125,7 +126,7 @@ impl Git {
         limit: u64,
     ) -> Result<Option<(ExitStatus, Vec<u8>)>, ToolError> {
         self.within_deadline(async {
-            let mut process = self.command(cwd, args).spawn()?;
+            let mut process = spawning::exclusive(|| self.command(cwd, args).spawn())?;
             let stdout = process.stdout.take().expect("piped git stdout");
             let mut data = Vec::new();
             stdout
@@ -372,7 +373,8 @@ impl Git {
 
     async fn check_index_visibility(&self, cwd: &Path) -> Result<(), ToolError> {
         self.within_deadline(async {
-            let mut process = self.command(cwd, &["ls-files", "-v", "-z"]).spawn()?;
+            let mut process =
+                spawning::exclusive(|| self.command(cwd, &["ls-files", "-v", "-z"]).spawn())?;
             let mut output = process.stdout.take().expect("piped git stdout");
             let mut first = true;
             let mut chunk = [0u8; 8192];

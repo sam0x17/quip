@@ -8635,9 +8635,13 @@ result, not an unknown effect, once its whole process group is verified
 stopped and its output pipes are closed. The model reads the result, which
 says that changes made before the stop remain and that a process that left the
 group may still be running, and the turn continues. A process outside the group
-that still holds the output pipes keeps the call `outcome_unknown`. A user
-abort, a capture failure, and a stop whose cleanup cannot be verified still
-leave the call `outcome_unknown`. A `!` shell command stopped the same way
+that still holds the output pipes keeps the call `outcome_unknown`. On macOS a
+new pipe closes on `exec` only a moment after it is made, and a process started
+in that moment inherits it, so Quip's tools never make a pipe while they start
+a process: no command they start can hold another call's pipes. A process that
+other parts of Quip start, such as a model engine, still can.
+A user abort, a capture failure, and a stop whose cleanup cannot be verified
+still leave the call `outcome_unknown`. A `!` shell command stopped the same way
 reports that it did not finish normally.
 
 ### Session and run inspection

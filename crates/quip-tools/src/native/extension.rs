@@ -453,22 +453,24 @@ impl ExtensionSession {
                     .map_err(|_| ExtensionHostError::Spawn(std::io::ErrorKind::Other))??,
             }
         }
-        let child = Command::new(&self.launch.executable)
-            .args(&self.launch.args)
-            .current_dir(&self.launch.cwd)
-            .env_clear()
-            .envs(
-                self.launch
-                    .environment
-                    .iter()
-                    .map(|(key, value)| (key, value)),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|error| ExtensionHostError::Spawn(error.kind()))?;
+        let child = super::spawning::exclusive(|| {
+            Command::new(&self.launch.executable)
+                .args(&self.launch.args)
+                .current_dir(&self.launch.cwd)
+                .env_clear()
+                .envs(
+                    self.launch
+                        .environment
+                        .iter()
+                        .map(|(key, value)| (key, value)),
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+        })
+        .map_err(|error| ExtensionHostError::Spawn(error.kind()))?;
         let mut process =
             OwnedProcess::new(child).map_err(|error| ExtensionHostError::Spawn(error.kind()))?;
         let (stdin, stdout) = process

@@ -821,10 +821,23 @@ journal format or the library APIs.
 - On a busy machine, a `bash` call stopped at its timeout or output limit
   could report `outcome_unknown: true` and advise reconciling its effects
   although its process group had stopped and all its output had arrived.
-  Quip gives the stopped command's output pipes a quarter of a second to
-  end, and when it ran late it could stop waiting for pipes that had already
-  ended. It now reads them once more, without waiting, before deciding that
-  another process still holds them.
+  This had two causes, and the next entry describes the other. Quip gives
+  the stopped command's output pipes a quarter of a second to end, and when
+  it ran late it could stop waiting for pipes that had already ended. It now
+  reads them once more, without waiting, before deciding that another
+  process still holds them.
+- On macOS, a `bash` command could keep another `bash` call's output pipe
+  open. A new pipe there is not closed on `exec` until a moment after it is
+  made, and a command that another call started in that moment inherited the
+  pipe and kept it until it exited. The call that made the pipe, once stopped
+  at its timeout or output limit, then reported `outcome_unknown: true`
+  although its process group had stopped, and a call that finished could wait
+  for the other command to exit, up to its own timeout. Quip's tools no
+  longer make a pipe while they start a process, for `bash` commands, job
+  spoolers, Git, MCP servers, extensions and the Lightpanda browser. A
+  process that other parts of Quip start, such as a model engine, can still
+  inherit a pipe in that moment. Linux makes a pipe that closes on `exec` in
+  one step.
 - `quip goal SESSION_ID pause` and `quip goal SESSION_ID cancel` no longer
   fail with "conflict: goal changed; refresh its status and retry" when the
   goal starts or ends an attempt between the command's own status read and

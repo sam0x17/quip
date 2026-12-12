@@ -140,17 +140,19 @@ impl ServerTarget {
                         .await
                         .map_err(|_| McpError::Spawn(io::ErrorKind::Other))??;
                 }
-                let child = Command::new(executable)
-                    .args(args)
-                    .current_dir(cwd)
-                    .env_clear()
-                    .envs(environment.iter().map(|(name, value)| (name, value)))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .process_group(0)
-                    .spawn()
-                    .map_err(|error| McpError::Spawn(error.kind()))?;
+                let child = crate::native::spawning::exclusive(|| {
+                    Command::new(executable)
+                        .args(args)
+                        .current_dir(cwd)
+                        .env_clear()
+                        .envs(environment.iter().map(|(name, value)| (name, value)))
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .spawn()
+                })
+                .map_err(|error| McpError::Spawn(error.kind()))?;
                 let mut process =
                     OwnedProcess::new(child).map_err(|error| McpError::Spawn(error.kind()))?;
                 let (stdin, stdout) = process
