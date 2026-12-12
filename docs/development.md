@@ -7625,7 +7625,10 @@ request, because the chat's context ceiling, and so its recent tail, is known
 only once the request is routed. A turn reads both settings at each of these
 points, so `quip settings set steering_mode all` applies at the next one, also
 in a running turn, with no restart. Neither is written while it is
-`one-at-a-time`, the default.
+`one-at-a-time`, the default. The session RPC does not read or change them
+yet: its `get_state` reports `one-at-a-time` for both whatever is saved, and
+its `set_steering_mode` and `set_follow_up_mode` accept only that value and
+change nothing.
 
 Escape during a turn, or `/pause`, pauses it first, so it takes no more
 queued input. Once the daemon accepts the pause, the client takes the
