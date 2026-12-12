@@ -968,7 +968,9 @@ mod tests {
             ("hourly mail turns", delivery::HOURLY_MAIL_TURNS, false),
             ("inbox page", surfaces::INBOX_NEWEST, true),
             ("owed reply candidates", external::OWED_CANDIDATES, false),
-            ("read in an answer run", external::READ_IN_ANSWER_RUN, false),
+            ("owed reply consumption", external::CONSUMED_AT, false),
+            ("owed reply response", external::FIRST_RESPONSE, false),
+            ("owed reply answer run", external::ANSWER_RUN_BETWEEN, false),
         ] {
             let mut statement = store
                 .connection

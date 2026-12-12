@@ -44,9 +44,11 @@ pub(super) fn render(
         "Agent mail: {} message{plural}, delivered automatically. You do not need to check for mail.",
         items.len()
     );
-    // A one-turn answer run opens with its framing; it cannot use the tools
-    // of a service that delivered mail from outside Quip.
-    let answer_run = framing.is_some();
+    // A one-turn answer run cannot use the tools of a service that
+    // delivered mail from outside Quip. Its first mail opens with its
+    // framing; mail that reaches it at a later request has none, and its
+    // node's staging says whose it is.
+    let answer_run = framing.is_some() || envelope.staging == Some(MailStaging::AnswerRun);
     for (index, item) in items.iter().enumerate() {
         text.push('\n');
         if let Some(body) = entry(

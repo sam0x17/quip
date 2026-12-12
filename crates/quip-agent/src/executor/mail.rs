@@ -105,7 +105,10 @@ impl Executor {
     /// derives from the chat and the mail, and its existence ends the
     /// obligation, so each reply is asked for once, also across restarts.
     /// The turn keeps the chat's permissions and tools: the note grants
-    /// nothing. Returns whether it appended a note.
+    /// nothing. The note ends the obligation also when this turn lacks the
+    /// delivering service's tools, for good or only for now: Quip cannot
+    /// tell which server delivered the mail, and a chat restricted from MCP
+    /// would otherwise owe it forever. Returns whether it appended a note.
     pub(super) async fn restate_owed_replies(
         &self,
         lease: RunLease,

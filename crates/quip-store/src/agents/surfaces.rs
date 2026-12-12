@@ -94,13 +94,13 @@ impl Store {
             // External mail whose reply is owed at the next full turn is
             // still unread, though a one-turn answer run read it.
             let mut added = false;
-            for (mail, _) in external::owed_replies(&snapshot, id)? {
-                if items.iter().any(|item| item.item.mail.id == mail) {
+            for owed in external::owed_replies(&snapshot, id)? {
+                if items.iter().any(|item| item.item.mail.id == owed.mail) {
                     continue;
                 }
                 let item: AgentInboxItem = serde_json::from_str(&snapshot.query_row(
                     INBOX_ITEM,
-                    [mail.to_string()],
+                    [owed.mail.to_string()],
                     |row| row.get::<_, String>(0),
                 )?)?;
                 if item.item.sequence > query.after && item.item.sequence < before {
@@ -158,15 +158,24 @@ impl Store {
             unread.extend(line(c, mail)?);
         }
         // External mail whose reply is owed at the next full turn is still
-        // unread, though a one-turn answer run read it. It is older than
-        // anything unread above.
+        // unread, though a one-turn answer run read it. While that run's
+        // model request is open, the mail is past the read cursor and so
+        // listed and counted above already; once its model answered, it is
+        // older than anything unread above.
         let owed_replies = external::owed_replies(c, id)?;
-        for (mail, _) in owed_replies.iter().rev() {
+        for owed in owed_replies.iter().rev() {
             if unread.len() >= MailboxSummary::LINES {
                 break;
             }
-            unread.extend(line(c, *mail)?);
+            if unread.iter().any(|line| line.id == owed.mail) {
+                continue;
+            }
+            unread.extend(line(c, owed.mail)?);
         }
+        let read_but_owed = owed_replies
+            .iter()
+            .filter(|owed| owed.sequence <= cursor.read)
+            .count();
         let unread_count: u32 = c.query_row(
             concat!(
                 "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
@@ -177,7 +186,7 @@ impl Store {
             |row| row.get(0),
         )?;
         let unread_count =
-            unread_count.saturating_add(u32::try_from(owed_replies.len()).unwrap_or(u32::MAX));
+            unread_count.saturating_add(u32::try_from(read_but_owed).unwrap_or(u32::MAX));
         let state = Unread::new(c, id, view, &self.limits, now)?;
         let mut sent = Vec::new();
         for mail in ids(

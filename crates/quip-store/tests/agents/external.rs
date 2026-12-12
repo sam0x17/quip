@@ -487,6 +487,21 @@ fn stage(
     through: MailSequence,
     staging: MailStaging,
 ) {
+    stage_with(fixture, (session, branch), lease, through, staging, true);
+}
+
+/// Stages `session`'s unread mail through `through` in one mail node as
+/// `staging` stages it; with `answered`, appends the model's answer after it,
+/// and without it leaves the model request open, as a turn stopped then
+/// leaves it.
+fn stage_with(
+    fixture: &mut Fixture,
+    (session, branch): (SessionId, BranchId),
+    lease: RunLease,
+    through: MailSequence,
+    staging: MailStaging,
+    answered: bool,
+) {
     fixture
         .store
         .execute(
@@ -528,7 +543,10 @@ fn stage(
             NodePayload::Message(Message::text(Role::Assistant, "Read.")),
             None,
         ),
-    ] {
+    ]
+    .into_iter()
+    .take(if answered { 2 } else { 1 })
+    {
         append(
             fixture,
             (session, branch),
@@ -693,6 +711,255 @@ fn a_reply_an_answer_run_could_not_send_is_owed_until_a_full_turn_is_asked() {
             .is_empty()
     );
     assert_eq!(state(&fixture, later_receipt.mail_id), MailState::Read);
+}
+
+/// External mail that a full turn staged and was stopped before its model
+/// answered is first read by the one-turn answer run that other mail starts
+/// next: the reply is owed as if that run had staged it, whether the run
+/// staged new mail of its own or appended its framing after the stopped
+/// turn's mail. Mail a full turn's model answered owes nothing, whatever
+/// answer run comes later.
+#[test]
+fn a_reply_is_owed_when_an_answer_run_answers_mail_a_stopped_turn_staged() {
+    let kept = |fixture: &Fixture, mail| {
+        fixture
+            .store
+            .owed_external_replies(fixture.root)
+            .unwrap()
+            .into_iter()
+            .map(|(owed, _)| owed)
+            .collect::<Vec<_>>()
+            == vec![mail]
+    };
+    let state = |fixture: &Fixture, mail| {
+        fixture
+            .store
+            .external_mail_state(fixture.root, mail, ENGINE, 30)
+            .unwrap()
+            .unwrap()
+    };
+    for framed in [false, true] {
+        let mut fixture = Fixture::new();
+        let (root, branch) = (fixture.root, fixture.branch);
+        let owed = receipt(deliver(
+            &mut fixture,
+            &request(root, uuid::Uuid::now_v7(), "Can you review PR 12?"),
+            5,
+        ));
+        let lease = fixture.run(root, branch);
+        // The full turn stages it and is stopped with its request open.
+        stage_with(
+            &mut fixture,
+            (root, branch),
+            lease,
+            1,
+            MailStaging::Turn,
+            false,
+        );
+        let cursor = fixture.store.mailbox_cursor(root).unwrap();
+        assert_eq!((cursor.consumed, cursor.read), (1, 0));
+        assert!(
+            fixture
+                .store
+                .owed_external_replies(root)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(state(&fixture, owed.mail_id), MailState::Staged);
+
+        // An answer run's model is the first to answer it.
+        if framed {
+            // The run found nothing new to stage and framed the stopped
+            // turn's mail.
+            append(
+                &mut fixture,
+                (root, branch),
+                lease,
+                NodeId::new(),
+                NodePayload::CustomMessage {
+                    kind: "answer_framing".into(),
+                    content: vec![ContentBlock::text("Answer run.")],
+                    display: false,
+                },
+                None,
+            );
+            // While its request is open, the reply is owed already.
+            assert!(kept(&fixture, owed.mail_id), "framed");
+            append(
+                &mut fixture,
+                (root, branch),
+                lease,
+                NodeId::new(),
+                NodePayload::Message(Message::text(Role::Assistant, "Answered.")),
+                None,
+            );
+        } else {
+            // The question that started the run, which reads both.
+            let mut question = request(root, uuid::Uuid::now_v7(), "Status?");
+            question.expects_reply = false;
+            receipt(deliver(&mut fixture, &question, 6));
+            stage(
+                &mut fixture,
+                (root, branch),
+                lease,
+                2,
+                MailStaging::AnswerRun,
+            );
+        }
+        let cursor = fixture.store.mailbox_cursor(root).unwrap();
+        assert_eq!(cursor.read, cursor.consumed, "framed: {framed}");
+        assert!(kept(&fixture, owed.mail_id), "framed: {framed}");
+        assert_ne!(state(&fixture, owed.mail_id), MailState::Read);
+        assert_eq!(
+            unread(&fixture, root)
+                .iter()
+                .map(|item| item.item.mail.id)
+                .collect::<Vec<_>>(),
+            vec![owed.mail_id]
+        );
+        let summary = fixture.store.mailbox_summary(root, ENGINE, 30).unwrap();
+        assert_eq!(summary.unread_count, 1, "framed: {framed}");
+        assert_eq!(
+            summary
+                .unread
+                .iter()
+                .map(|line| line.id)
+                .collect::<Vec<_>>(),
+            vec![owed.mail_id]
+        );
+
+        // The full turn's note ends it.
+        append(
+            &mut fixture,
+            (root, branch),
+            lease,
+            quip_store::external_reply_node_id(root, owed.mail_id),
+            NodePayload::CustomMessage {
+                kind: "quip_external_reply".into(),
+                content: vec![ContentBlock::text("Reply now.")],
+                display: false,
+            },
+            None,
+        );
+        assert!(
+            fixture
+                .store
+                .owed_external_replies(root)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(state(&fixture, owed.mail_id), MailState::Read);
+    }
+
+    // Mail a full turn's model answered owes nothing, though an answer run
+    // reads other mail right after.
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let read = receipt(deliver(
+        &mut fixture,
+        &request(root, uuid::Uuid::now_v7(), "Can you review PR 12?"),
+        5,
+    ));
+    let lease = fixture.run(root, branch);
+    stage(&mut fixture, (root, branch), lease, 1, MailStaging::Turn);
+    let mut question = request(root, uuid::Uuid::now_v7(), "Status?");
+    question.expects_reply = false;
+    receipt(deliver(&mut fixture, &question, 6));
+    stage(
+        &mut fixture,
+        (root, branch),
+        lease,
+        2,
+        MailStaging::AnswerRun,
+    );
+    assert!(
+        fixture
+            .store
+            .owed_external_replies(root)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state(&fixture, read.mail_id), MailState::Read);
+}
+
+/// While the answer run that owes a reply has its model request open, the
+/// owed mail is past the read cursor: the mailbox summary lists it once and
+/// counts it once, as it does once that model answered.
+#[test]
+fn the_summary_counts_owed_mail_once_while_the_answer_run_reads_it() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let owed = receipt(deliver(
+        &mut fixture,
+        &request(root, uuid::Uuid::now_v7(), "Can you review PR 12?"),
+        5,
+    ));
+    let lease = fixture.run(root, branch);
+    stage_with(
+        &mut fixture,
+        (root, branch),
+        lease,
+        1,
+        MailStaging::AnswerRun,
+        false,
+    );
+    let later = receipt(deliver(
+        &mut fixture,
+        &request(root, uuid::Uuid::now_v7(), "And PR 14?"),
+        6,
+    ));
+    let cursor = fixture.store.mailbox_cursor(root).unwrap();
+    assert_eq!((cursor.read, cursor.consumed), (0, 1));
+    assert_eq!(
+        fixture
+            .store
+            .owed_external_replies(root)
+            .unwrap()
+            .into_iter()
+            .map(|(mail, _)| mail)
+            .collect::<Vec<_>>(),
+        vec![owed.mail_id]
+    );
+    let both = vec![owed.mail_id, later.mail_id];
+    let listed = |fixture: &Fixture| {
+        let summary = fixture.store.mailbox_summary(root, ENGINE, 30).unwrap();
+        (
+            summary.unread_count,
+            summary
+                .unread
+                .iter()
+                .map(|line| line.id)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (count, lines) = listed(&fixture);
+    assert_eq!(count, 2);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(both.iter().all(|mail| lines.contains(mail)), "{lines:?}");
+    assert_eq!(
+        unread(&fixture, root)
+            .iter()
+            .map(|item| item.item.mail.id)
+            .collect::<Vec<_>>(),
+        both
+    );
+
+    // Its model answers: the owed mail is behind the cursor and still
+    // counted once.
+    append(
+        &mut fixture,
+        (root, branch),
+        lease,
+        NodeId::new(),
+        NodePayload::Message(Message::text(Role::Assistant, "Answered.")),
+        None,
+    );
+    let cursor = fixture.store.mailbox_cursor(root).unwrap();
+    assert_eq!((cursor.read, cursor.consumed), (1, 1));
+    let (count, lines) = listed(&fixture);
+    assert_eq!(count, 2);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(both.iter().all(|mail| lines.contains(mail)), "{lines:?}");
 }
 
 /// Mail from outside Quip never starts a one-turn answer run, which could

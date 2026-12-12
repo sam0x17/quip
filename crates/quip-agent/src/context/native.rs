@@ -1119,6 +1119,44 @@ mod mail_formats {
             !text.contains("reply with the tools of the service"),
             "{text}"
         );
+        // Mail that reaches the answer run at a later request carries no
+        // framing; its node's staging tells the same. A work run's staging
+        // keeps the full turn's wording.
+        for staging in [
+            MailStaging::AnswerRun,
+            MailStaging::Turn,
+            MailStaging::FinalBoundary,
+        ] {
+            let staged = MailEnvelope {
+                staging: Some(staging),
+                ..envelope.clone()
+            };
+            let [_, response] =
+                mailbox_messages(NodeId::new(), &items, None, Some(&staged)).unwrap();
+            let later = body(&response);
+            let answer_run = staging == MailStaging::AnswerRun;
+            assert_eq!(
+                later.contains(&format!(
+                    "   This message expects a reply, which this one-turn run cannot send: it refuses the tools of the service that delivered it. Reply at your next full turn with those tools, giving message_id {message}. agent_send cannot reach this sender.\n"
+                )),
+                answer_run,
+                "{staging:?}: {later}"
+            );
+            assert_eq!(
+                later.contains("(reply at your next full turn, through its service)."),
+                answer_run,
+                "{staging:?}: {later}"
+            );
+            assert_eq!(
+                later.contains("reply with the tools of the service"),
+                !answer_run,
+                "{staging:?}: {later}"
+            );
+            if answer_run {
+                // The same text as the run's first mail, without the framing.
+                assert_eq!(Some(later), text.strip_prefix("Answer run.\n\n\n\n"));
+            }
+        }
 
         // A batch with no external mail keeps its authority line as it was.
         let agent = item(
@@ -1164,5 +1202,12 @@ mod mail_formats {
             )
         );
         assert!(is_quip_custom_kind(crate::executor::EXTERNAL_REPLY));
+        // quip-store tells an answer run's nodes by these names when it
+        // decides whether a reply is owed.
+        assert_eq!(crate::executor::ANSWER_FRAMING, "answer_framing");
+        assert_eq!(
+            serde_json::to_value(MailStaging::AnswerRun).unwrap(),
+            "answer_run"
+        );
     }
 }
