@@ -251,7 +251,7 @@ pub async fn open(
             match lookup(&mut client, &reference, cwd, fork, wait).await {
                 Ok(session) => break (session, false),
                 Err(Missed::Outage(error)) => client = daemon.recover(paths, error).await?,
-                Err(Missed::Stop(error)) => return Err(error),
+                Err(Missed::Stop(error)) => return Err(daemon.stop(error)),
             }
         },
         Named::File(path) => loop {
@@ -261,7 +261,7 @@ pub async fn open(
                 Err(error) if is_draining(&error) => {
                     client = daemon.recover(paths, error).await?;
                 }
-                Err(error) => return Err(failure(error)),
+                Err(error) => return Err(daemon.stop(failure(error))),
             }
         },
     };
@@ -280,7 +280,7 @@ pub async fn open(
                 return Ok(copy.id);
             }
             Err(error) if is_draining(&error) => client = daemon.recover(paths, error).await?,
-            Err(error) => return Err(failure(error)),
+            Err(error) => return Err(daemon.stop(failure(error))),
         }
     }
 }

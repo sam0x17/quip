@@ -2744,6 +2744,82 @@ fn a_session_launch_that_starts_during_an_update_waits_for_the_next_daemon() {
     }
 }
 
+/// A `--fork` launch that waited through an update and then finds no
+/// chat on the next daemon stops at once with the reference CLI's words,
+/// exit 1, without another wait, and says first that the daemon is back,
+/// as print mode says once its own connection is made: a line in text
+/// mode, a `daemon_reconnected` record in JSON mode.
+#[test]
+fn a_launch_that_waited_then_finds_no_chat_says_the_daemon_is_back_and_stops() {
+    for json in [false, true] {
+        let fixture = Fixture::new();
+        updating_service(&fixture);
+        let id = SessionId::new().to_string();
+        let mut command = fixture.base_command();
+        command
+            .args(if json {
+                ["--json"].as_slice()
+            } else {
+                ["--print", "--verbose"].as_slice()
+            })
+            .args(["--fork", &id, "test input"]);
+        let Fixture {
+            directory,
+            listener,
+            ..
+        } = fixture;
+        drop(listener);
+        let socket = directory.path().join("daemon.sock");
+        std::fs::remove_file(&socket).unwrap();
+        let mut launch = watch(command, json);
+        launch.first_line();
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut stream = accept(&listener);
+            let request = read(&mut stream);
+            assert!(
+                matches!(&request.action, ClientAction::ResolveSession { .. }),
+                "{:?}",
+                request.action
+            );
+            reply(&mut stream, &request, ServerResult::SessionMatch(None));
+            let mut line = String::new();
+            assert_eq!(stream.read_line(&mut line).unwrap(), 0, "{line}");
+            // No other connection follows.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(listener.accept().is_err());
+            drop(directory);
+        });
+        let (status, stdout, stderr) = launch.finish();
+        server.join().unwrap();
+        assert_eq!(status.code(), Some(1), "json: {json}: {stderr}");
+        let missing = format!("No session found matching '{id}'\n");
+        if json {
+            let records: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                records,
+                [
+                    serde_json::json!({"version": 1, "type": "status", "state": "daemon_updating", "revision": "1e0240e8"}),
+                    serde_json::json!({"version": 1, "type": "status", "state": "daemon_reconnected"}),
+                ]
+            );
+            assert_eq!(stderr, missing);
+        } else {
+            assert_eq!(stdout, "");
+            assert_eq!(
+                stderr,
+                format!(
+                    "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n{missing}"
+                )
+            );
+        }
+    }
+}
+
 #[test]
 fn print_mode_follows_its_turn_from_the_next_daemon_after_a_restart() {
     let fixture = Fixture::new();

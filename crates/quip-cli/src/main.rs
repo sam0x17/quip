@@ -1312,9 +1312,11 @@ async fn read_catalog(
 ) -> Result<ChatModelCatalog, Box<dyn std::error::Error>> {
     let mut client = daemon.connect(paths).await?;
     loop {
-        let read = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
-            .await
-            .map_err(|_| "the daemon did not list its models in time")?;
+        let Ok(read) =
+            tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client)).await
+        else {
+            return Err(daemon.stop("the daemon did not list its models in time".into()));
+        };
         match read {
             Ok(catalog) => {
                 daemon.done()?;
@@ -1323,7 +1325,7 @@ async fn read_catalog(
             Err(error) if launch_wait::is_outage(&error) => {
                 client = daemon.recover(paths, error).await?;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(daemon.stop(error.into())),
         }
     }
 }

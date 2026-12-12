@@ -132,6 +132,17 @@ impl LaunchWait {
         Ok(())
     }
 
+    /// Ends the wait for a step that failed with `error` on a daemon that
+    /// answered, such as for a chat that no daemon has, and returns the
+    /// error. Print mode says first that the daemon is back, as it says
+    /// once its own connection is made.
+    pub fn stop(&mut self, error: Box<dyn Error>) -> Box<dyn Error> {
+        // A report that cannot be written, as to a closed stdout, leaves the
+        // step's error to say why the launch stopped.
+        let _ = self.done();
+        error
+    }
+
     /// The error a launch exits with when it cannot reach the daemon. A
     /// wait that runs out on a daemon that still drains to stop exits 8
     /// with what to do, as one that runs out on a missing daemon does. A
