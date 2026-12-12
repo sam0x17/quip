@@ -272,9 +272,13 @@ mod tests {
         terminal.backend().buffer().clone()
     }
 
-    fn traced() -> &'static Trace {
-        let directory = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        Box::leak(Box::new(Trace::open(directory.path(), "tui").unwrap()))
+    /// A trace, with its directory, which is removed when the test drops
+    /// it. The frames take a `'static` trace, so the trace itself is leaked;
+    /// [`recorded`] finishes it, which closes its file.
+    fn traced() -> (&'static Trace, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let trace = Box::leak(Box::new(Trace::open(directory.path(), "tui").unwrap()));
+        (trace, directory)
     }
 
     /// The frames `trace` recorded, once it is finished.
@@ -299,7 +303,7 @@ mod tests {
 
     #[test]
     fn a_frame_counts_from_the_receipt_of_its_event_and_includes_its_handling() {
-        let trace = traced();
+        let (trace, _directory) = traced();
         let mut app = chat();
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut frames = Frames::new(Some(trace));
@@ -318,7 +322,7 @@ mod tests {
 
     #[test]
     fn the_earliest_event_whose_handling_made_a_frame_due_names_it() {
-        let trace = traced();
+        let (trace, _directory) = traced();
         let mut app = chat();
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut frames = Frames::new(Some(trace));
