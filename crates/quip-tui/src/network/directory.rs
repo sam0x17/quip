@@ -509,7 +509,7 @@ impl Worker {
                     }
                     result => {
                         let message = match result {
-                            Err(error) => error.to_string(),
+                            Err(error) => self.said(&error).await,
                             Ok(_) => "unexpected tool selection response".into(),
                         };
                         self.discard_snapshot(snapshot);

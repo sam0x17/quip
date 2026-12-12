@@ -210,6 +210,43 @@ async fn continue_and_session_send_the_prompt_after_the_chat_flags_apply() {
     .unwrap();
 }
 
+/// `quip -c hello` while the daemon is away for an update opens no chat, so
+/// the prompt returns to the editor, and the status names the update
+/// instead of the connection error.
+#[tokio::test]
+async fn a_continue_launch_during_an_update_returns_its_prompt_and_names_the_update() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        drop(listener);
+        record_update(&paths);
+        let _ = std::fs::remove_file(paths.socket());
+        let mode = LaunchMode::Continue {
+            cwd: directory.path().to_owned(),
+            initial_prompt: Some(hello()),
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        client
+            .until(|update| matches!(update, Update::Error { .. }))
+            .await;
+        let updates = client.stop().await;
+        assert_eq!(
+            errors(&updates),
+            [(
+                "Updating Quip to 1e0240e8\u{2026} Try again when the daemon is back.",
+                Some("hello")
+            )]
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, Update::Connection(Some(_)))),
+            "the progress row shows the update"
+        );
+    })
+    .await
+    .unwrap();
+}
+
 /// `quip -c hello` in a directory without a chat creates one there with the
 /// flags' tool selection and sends the prompt to it.
 #[tokio::test]

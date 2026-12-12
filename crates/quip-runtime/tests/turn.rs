@@ -777,6 +777,80 @@ async fn a_new_first_chat_is_created_with_the_flags_name() {
     }
 }
 
+/// A new saved chat's prepared selection holds one creation command, with
+/// the flags' tool selection and the first chat's name, so a client that
+/// selects it again after the daemon went away sends the same command,
+/// which a daemon that took it answers from its receipt.
+#[tokio::test]
+async fn a_prepared_new_chat_is_created_by_one_command_with_the_tool_flags_and_name() {
+    let here = tempfile::Builder::new()
+        .prefix("quip-turn-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    // The environment the command captures is saved in a private state
+    // directory.
+    let state = here.path().join("state");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&state)
+        .unwrap();
+    let paths = RuntimePaths::new(&state, here.path().join("config")).unwrap();
+    let flags = ToolFlags {
+        tools: Some(vec!["read".into()]),
+        ..ToolFlags::default()
+    };
+    let setup = PreparedSetup {
+        tools: Some(flags.clone()),
+        name: Some("Refactor auth".into()),
+        ..PreparedSetup::default()
+    };
+    let selection = turn::PreparedSelection::new(
+        &paths,
+        SessionSelection::New {
+            cwd: here.path().to_owned(),
+            ephemeral: false,
+        },
+        &setup,
+        true,
+    )
+    .unwrap();
+    let mut created = session(here.path(), 1);
+    created.name = "Refactor auth".into();
+    let mut commands = Vec::new();
+    for _ in 0..2 {
+        let replies = vec![Ok(ServerResult::Command(Box::new(CommandOutcome {
+            command_id: CommandId::new(),
+            first_event: 1,
+            last_event: 1,
+            result: CommandResult::Session(created.clone()),
+        })))];
+        let seen = scripted(replies, async |client| {
+            let mut warnings = Vec::new();
+            let chosen =
+                turn::select_prepared(client, &paths, &selection, &setup, true, &mut warnings)
+                    .await
+                    .unwrap();
+            assert_eq!(chosen, selected(created.clone(), false));
+            assert!(warnings.is_empty(), "{warnings:?}");
+        })
+        .await;
+        // The chat this call created needs no tool read, write or rename.
+        let [ClientAction::Execute(request)] = &seen[..] else {
+            panic!("expected only the creation, got {seen:?}");
+        };
+        commands.push(request.clone());
+    }
+    assert_eq!(commands[0], commands[1]);
+    assert!(
+        matches!(
+            &commands[0].command,
+            Command::CreateSession { tools: Some(tools), name, environment: Some(_), .. }
+                if *tools == flags && name == "Refactor auth"
+        ),
+        "{:?}",
+        commands[0].command
+    );
+}
+
 /// An existing chat opened without tool flags keeps its saved selection,
 /// and the selection comes back as a warning for the client to show.
 #[tokio::test]

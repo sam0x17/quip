@@ -2511,7 +2511,9 @@ impl Worker {
                 // A later chat stays open with the flags that did apply,
                 // and the error line says which did not, once for the chat.
                 None => {
-                    let message = error.to_string();
+                    // While the daemon is away, the service's state, as
+                    // the other requests the user made show it.
+                    let message = self.said(&error).await;
                     if self.chat_flags.unreported_error(id, &message) {
                         self.emit(Update::ChatFlagsFailed(message)).await;
                     }
