@@ -200,3 +200,54 @@ async fn a_project_env_cannot_forge_quips_identity_variables() {
     assert_eq!(environment["FAKE_KEEP"], "from the project");
     daemon.stop().await;
 }
+
+/// The tool names a model request offers.
+fn offered(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn servers_see_the_client_name_quip_and_the_model_sees_prefixed_tools() {
+    let fixture = Fixture::new();
+    let (executable, args) = StdioScript::new("relay")
+        .tool("send", json!({"type": "object"}))
+        .initialize_log(fixture.cwd.join("initialize.log"))
+        .command();
+    configure(
+        &fixture,
+        vec![(
+            "relay",
+            McpServerSettings::Stdio {
+                enabled: true,
+                executable,
+                args,
+                cwd: fixture.cwd.clone(),
+                inherit_environment: None,
+            },
+        )],
+    );
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request = quiet_turn(&listener, &mut client, &session).await;
+    assert!(
+        offered(&request).contains(&"mcp__relay__send".to_owned()),
+        "{:?}",
+        offered(&request)
+    );
+
+    let log = fs::read_to_string(fixture.cwd.join("initialize.log")).unwrap();
+    let initialize: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(initialize["method"], "initialize");
+    assert_eq!(
+        initialize["params"]["clientInfo"],
+        json!({"name": "quip", "version": env!("CARGO_PKG_VERSION")})
+    );
+    assert_eq!(initialize["params"]["protocolVersion"], "2025-11-25");
+    daemon.stop().await;
+}

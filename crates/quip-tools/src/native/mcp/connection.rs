@@ -1,4 +1,4 @@
-use super::{CALL_TIMEOUT, MAX_FRAME_BYTES, McpEndpoint, McpError};
+use super::{CALL_TIMEOUT, CLIENT_NAME, MAX_FRAME_BYTES, McpEndpoint, McpError};
 use crate::native::{
     launch_check::{self, LaunchFile},
     shell::OwnedProcess,
@@ -283,7 +283,7 @@ impl ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
         ClientConfig::new(
             ClientCapabilities::default(),
-            Implementation::new("quip", env!("CARGO_PKG_VERSION")),
+            Implementation::new(CLIENT_NAME, env!("CARGO_PKG_VERSION")),
         )
         .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
     }

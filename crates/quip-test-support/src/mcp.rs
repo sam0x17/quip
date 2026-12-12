@@ -142,6 +142,19 @@ pub struct StdioScript {
     schemas: Vec<Value>,
     stall_handshake: bool,
     notification_log: Option<PathBuf>,
+    initialize_log: Option<PathBuf>,
+    instructions: Instructions,
+}
+
+/// The `instructions` a [`StdioScript`] answers `initialize` with.
+#[derive(Clone, Debug, Default)]
+enum Instructions {
+    #[default]
+    None,
+    Text(String),
+    /// A file that holds the instructions as one JSON string literal, read
+    /// at each `initialize`.
+    File(PathBuf),
 }
 
 impl StdioScript {
@@ -154,7 +167,30 @@ impl StdioScript {
             schemas: Vec::new(),
             stall_handshake: false,
             notification_log: None,
+            initialize_log: None,
+            instructions: Instructions::None,
         }
+    }
+
+    /// Answers `initialize` with these `instructions`.
+    pub fn instructions(mut self, text: &str) -> Self {
+        self.instructions = Instructions::Text(text.into());
+        self
+    }
+
+    /// Answers `initialize` with the `instructions` this file holds as one
+    /// JSON string literal on one line, such as `serde_json::to_string` of
+    /// the text writes. Longer instructions than an argument can carry fit
+    /// this way.
+    pub fn instructions_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.instructions = Instructions::File(path.into());
+        self
+    }
+
+    /// Appends each `initialize` request line the client sends to this file.
+    pub fn initialize_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.initialize_log = Some(path.into());
+        self
     }
 
     /// Offers a tool with this input schema.
@@ -256,17 +292,36 @@ impl StdioScript {
 
         script += r#"*'"method":"initialize"'*)"#;
         script += "\n";
+        if let Some(path) = &self.initialize_log {
+            script += &format!("printf '%s\\n' \"$line\" >> {}\n", script::path_word(path));
+        }
+        let mut result = json!({
+            "protocolVersion": INITIALIZE_VERSION,
+            "capabilities": {"tools": {"listChanged": true}},
+            "serverInfo": {"name": self.server, "version": "1"},
+        });
+        if let Instructions::Text(text) = &self.instructions {
+            result["instructions"] = json!(text);
+        }
         if self.stall_handshake {
             script += ":\n";
+        } else if let Instructions::File(path) = &self.instructions {
+            // The result without its closing brace, the file's string,
+            // then the braces that close the result and the frame.
+            let text = serde_json::to_string(&json!({"jsonrpc": "2.0", "result": result}))
+                .expect("serialize a frame");
+            let open = text
+                .strip_prefix('{')
+                .and_then(|rest| rest.strip_suffix("}}"))
+                .expect("a frame ending with its result");
+            script += &format!(
+                "printf '%s%s%s' {} \"$id\" {}\n/bin/cat {}\nprintf '}}}}\\n'\n",
+                shell_quote("{\"id\":"),
+                shell_quote(&format!(",{open},\"instructions\":")),
+                script::path_word(path)
+            );
         } else {
-            script += &script::print_with_id(&json!({
-                "jsonrpc": "2.0",
-                "result": {
-                    "protocolVersion": INITIALIZE_VERSION,
-                    "capabilities": {"tools": {"listChanged": true}},
-                    "serverInfo": {"name": self.server, "version": "1"},
-                },
-            }));
+            script += &script::print_with_id(&json!({"jsonrpc": "2.0", "result": result}));
         }
         script += ";;\n";
 

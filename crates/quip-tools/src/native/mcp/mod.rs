@@ -25,6 +25,11 @@ use std::{
 };
 use tokio::time::{Instant, sleep_until};
 
+/// The `clientInfo.name` Quip sends in every MCP `initialize`, with its
+/// package version as `clientInfo.version`. Servers may rely on it to tell
+/// Quip from other hosts, so it does not change.
+pub const CLIENT_NAME: &str = "quip";
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 512 * 1024;

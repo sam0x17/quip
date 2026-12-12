@@ -933,3 +933,16 @@ fn quip_sets_its_own_identity_variables_over_every_other_source() {
     set_identity_environment(&mut unstamped, &[], false);
     assert_eq!(unstamped, pairs(&[("PATH", "/usr/bin")]));
 }
+
+#[test]
+fn quip_names_itself_quip_in_every_initialize() {
+    use rmcp::ClientHandler;
+    let info = connection::Handler::default().get_info();
+    assert_eq!(CLIENT_NAME, "quip");
+    assert_eq!(info.client_info.name, "quip");
+    assert_eq!(info.client_info.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        info.protocol_version,
+        rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE
+    );
+}
