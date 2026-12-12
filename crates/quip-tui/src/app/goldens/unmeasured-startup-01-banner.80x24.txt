@@ -8,7 +8,7 @@
 
  Loaded 8 skills, 2 context files
  1 problem loading skills · 2 skills have differing copies; first copies used
- ctrl+o for details
+ ctrl+o or click for details
 
 
 
