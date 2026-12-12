@@ -3368,13 +3368,32 @@ how a model becomes every chat's for the saved engine, as above. When the
 config directory is not the one a bare `quip` uses, every printed command adds
 `--config-dir PATH`.
 
+Both commands also show each model's unfinished
+[install job](#model-install-jobs). They ask the Quip service for its jobs,
+waiting at most 5 seconds, and read the jobs it recorded when it is not
+running or does not answer; a service from before model jobs has none. Only
+jobs that have not ended count: queued, checking, downloading, verifying and
+paused. A job whose destination is not the model's location belongs to
+another config directory and is left out. In `available`, a downloading or
+verifying job replaces the state with its progress, such as `downloading 19%,
+12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s`, and any other job puts its phase
+before the state of the files, such as `paused, partial, 12.3 GB present`. In
+`list` the state ends with `, install job PHASE`. A table with a job ends with
+a line naming `quip model jobs`, after one that says the jobs are the recorded
+ones when they are. Nothing about the service is an error: the listing stands
+without it.
+
 `--json` prints one object instead: `platform` (`macos-mlx`, `linux-gguf`, or
-`null` where Quip manages no engine) and `models`, each with `id`, `name`,
-`size_bytes`, `location` (`null` when the settings that place it cannot be
-read) and `in_use`. `list` adds `verification` (`verified` or `unknown`, with a
-`reason`); `available` adds `state` (`not_downloaded`, `partial`,
-`unverified`, `earlier_install` or `unknown`, with a `reason`),
-`present_bytes` (`null` for `unknown`), `command` and a top-level
+`null` where Quip manages no engine), `service` (`running`, `not_running`,
+`older`, or `unanswered` when its records were read because it did not
+answer) and `models`, each with `id`, `name`, `size_bytes`, `location` (`null`
+when the settings that place it cannot be read), `in_use` and `job` (the
+model's unfinished job as `quip model jobs --json` gives it, or `null`). The
+shape is the same whether the jobs came from the service or its records.
+`list` adds `verification` (`verified` or `unknown`, with a `reason`);
+`available` adds `state` (`not_downloaded`, `partial`, `unverified`,
+`earlier_install` or `unknown`, with a `reason`), `present_bytes` (the bytes
+in the model's directory; `null` for `unknown`), `command` and a top-level
 `external_endpoint`. Neither command writes anything or needs a daemon, and
 both exit 0. `/model` shows the same models in its **Available** section
 ([Terminal controls](#terminal-controls)).
@@ -3524,7 +3543,9 @@ and at a terminal stderr adds `Models:` with a line per job, such as
 status with no such job is as it was, since finished jobs stay in `quip model
 jobs`; so is one from a service that does not answer within two seconds or
 is from before model jobs. `quip status` prints JSON, so it has no `--json`
-of its own.
+of its own. `quip model list` and `quip model available` show the same jobs
+beside their models, from the records when the service is not running
+([Prepare model files](#prepare-model-files)).
 
 `quip model pause JOB` and `quip model resume JOB` take a job the same way.
 `pause` prints the paused job's message and next step (`Paused. 12.3 GB of

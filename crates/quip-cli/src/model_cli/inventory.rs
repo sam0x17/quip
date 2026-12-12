@@ -5,6 +5,11 @@
 //! receipts, small download records and file metadata are read, never the
 //! weights, so a check takes milliseconds, and what cannot be read is a
 //! model's state, not an error.
+//!
+//! `list` and `available` also show each model's unfinished install job
+//! (model-install MIA2b): the Quip service's when it answers, which has the
+//! running job's progress, and otherwise the jobs it recorded. Either way
+//! the output has the same shape.
 
 use quip_models::{
     catalog::{
@@ -24,6 +29,7 @@ use quip_runtime::{
 use quip_tui::settings::{
     CatalogModel, CatalogModelState, CuratedModels, InstallFacts, ModelCatalog, ModelSwitch,
 };
+use quip_types::{ModelJob, ModelJobPhase};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -186,6 +192,42 @@ pub(crate) struct Inventory {
     /// ` --config-dir PATH` when the commands Quip prints must name the
     /// config directory, which is not the one a bare `quip` uses.
     config_flag: String,
+    /// The install jobs `list` and `available` show beside the models.
+    jobs: ServiceJobs,
+}
+
+/// Where the install jobs beside the models come from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum JobSource {
+    /// The running Quip service.
+    Running,
+    /// The records of a Quip service that is not running, or of one nobody
+    /// asked, when its directories are unknown.
+    #[default]
+    NotRunning,
+    /// A service from before model jobs, which has none.
+    Older,
+    /// The records, because the service did not answer: why not.
+    Unanswered(String),
+}
+
+impl JobSource {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::NotRunning => "not_running",
+            Self::Older => "older",
+            Self::Unanswered(_) => "unanswered",
+        }
+    }
+}
+
+/// The Quip service's install jobs that have not ended, newest first, and
+/// where they come from.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ServiceJobs {
+    pub(crate) source: JobSource,
+    pub(crate) jobs: Vec<ModelJob>,
 }
 
 /// Every curated model `host` offers, in catalog order, with its state
@@ -216,6 +258,7 @@ pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
             backend,
             models: Vec::new(),
             config_flag,
+            jobs: ServiceJobs::default(),
         };
     };
     // Setup and `/settings` reuse the earlier install's copy only on a Mac.
@@ -260,6 +303,7 @@ pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
         backend,
         models,
         config_flag,
+        jobs: ServiceJobs::default(),
     }
 }
 
@@ -324,6 +368,12 @@ fn state(manifest: &ArtifactManifest, location: &Path, earlier: bool) -> ModelSt
     }
 }
 
+/// Whether `a` and `b` name the same directory, links resolved where both
+/// exist.
+fn same_place(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_owned();
@@ -332,8 +382,49 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 impl Inventory {
+    /// The inventory with `jobs` beside its models.
+    pub(crate) fn with_jobs(self, jobs: ServiceJobs) -> Self {
+        Self { jobs, ..self }
+    }
+
     fn in_use(&self, id: &str) -> bool {
         matches!(&self.backend, Backend::Managed(model) if model == id)
+    }
+
+    /// `model`'s unfinished install job, if it has one. A job whose files
+    /// go elsewhere is another config directory's, as when `--config-dir`
+    /// names one the service does not use, and is left out.
+    fn job(&self, model: &ModelRecord) -> Option<&ModelJob> {
+        self.jobs.jobs.iter().find(|job| {
+            job.model == model.entry.id
+                && match (&job.destination, &model.location) {
+                    (Some(destination), Some(location)) => same_place(destination, location),
+                    _ => true,
+                }
+        })
+    }
+
+    /// The lines after a table that shows install jobs: where they come
+    /// from when the service did not say, and where to see the rest.
+    fn job_lines(&self, shown: &[&ModelRecord]) -> Vec<String> {
+        if !shown.iter().any(|model| self.job(model).is_some()) {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        match &self.jobs.source {
+            JobSource::NotRunning => lines.push(
+                "The Quip service is not running: these install jobs are from its records, and \
+                 continue when it starts, a paused one once it is resumed."
+                    .to_owned(),
+            ),
+            JobSource::Unanswered(reason) => lines.push(crate::terminal_safe(&format!(
+                "The Quip service did not answer ({reason}): these install jobs are from its \
+                 records."
+            ))),
+            JobSource::Running | JobSource::Older => {}
+        }
+        lines.push("`quip model jobs` shows each install job with its next step.".to_owned());
+        lines
     }
 
     /// The command that downloads and verifies `entry`.
@@ -461,6 +552,7 @@ impl Inventory {
                         "location": model.location,
                         "verification": "verified",
                         "in_use": self.in_use(model.entry.id),
+                        "job": self.job(model),
                     });
                     if let ModelState::Unknown(reason) = &model.state {
                         record["verification"] = json!("unknown");
@@ -470,7 +562,11 @@ impl Inventory {
                 })
                 .collect();
             return write_json(
-                &json!({ "platform": self.platform.map(Platform::label), "models": models }),
+                &json!({
+                    "platform": self.platform.map(Platform::label),
+                    "service": self.jobs.source.as_str(),
+                    "models": models,
+                }),
                 output,
             );
         }
@@ -486,13 +582,16 @@ impl Inventory {
         let rows = listed
             .iter()
             .map(|model| {
-                let state = match (&model.state, self.in_use(model.entry.id)) {
+                let mut state = match (&model.state, self.in_use(model.entry.id)) {
                     (ModelState::Unknown(reason), _) => {
                         format!("could not check: {}", crate::terminal_safe(reason))
                     }
                     (_, true) => "verified, in use".to_owned(),
                     (_, false) => "verified".to_owned(),
                 };
+                if let Some(job) = self.job(model) {
+                    state.push_str(&format!(", install job {}", job.short_state()));
+                }
                 [
                     model.entry.id.to_owned(),
                     model.name.to_owned(),
@@ -511,6 +610,10 @@ impl Inventory {
             rows,
             &mut output,
         )?;
+        let jobs = self.job_lines(&listed);
+        if !jobs.is_empty() {
+            writeln!(output, "\n{}", jobs.join("\n"))?;
+        }
         if let Some(line) = self.unreadable_line() {
             writeln!(output, "\n{line}")?;
         }
@@ -547,6 +650,7 @@ impl Inventory {
                         "location": model.location,
                         "in_use": self.in_use(model.entry.id),
                         "command": self.download_command(model.entry),
+                        "job": self.job(model),
                     });
                     if let ModelState::Unknown(reason) = &model.state {
                         record["reason"] = json!(reason);
@@ -558,6 +662,7 @@ impl Inventory {
                 &json!({
                     "platform": self.platform.map(Platform::label),
                     "external_endpoint": external,
+                    "service": self.jobs.source.as_str(),
                     "models": models,
                 }),
                 output,
@@ -597,6 +702,24 @@ impl Inventory {
                         format!("could not check: {}", crate::terminal_safe(reason))
                     }
                 };
+                // A job that downloads or verifies says how far it is; the
+                // files of a queued, checking or paused one are as found.
+                let state = match self.job(model) {
+                    Some(job)
+                        if matches!(
+                            job.phase,
+                            ModelJobPhase::Downloading | ModelJobPhase::Verifying
+                        ) =>
+                    {
+                        crate::terminal_safe(&format!(
+                            "{}, {}",
+                            job.short_state(),
+                            job.progress_line()
+                        ))
+                    }
+                    Some(job) => format!("{}, {state}", job.phase.as_str()),
+                    None => state,
+                };
                 [
                     model.entry.id.to_owned(),
                     model.name.to_owned(),
@@ -611,6 +734,10 @@ impl Inventory {
             rows,
             &mut output,
         )?;
+        let jobs = self.job_lines(&available);
+        if !jobs.is_empty() {
+            writeln!(output, "\n{}", jobs.join("\n"))?;
+        }
         let switch = self.switch(platform);
         if matches!(switch, ModelSwitch::UnreadableSettings { .. }) {
             return Ok(());

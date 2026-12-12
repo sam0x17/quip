@@ -34,6 +34,10 @@ journal format or the library APIs.
   `quip model install` resumes its model's paused job.
 - `quip status` adds `data.models`, and at a terminal a Models block, while a
   model install job has not ended, with each job's state and progress.
+- `quip model list` and `quip model available` show each model's unfinished
+  install job, with a running download's progress, from the Quip service when
+  it answers and from its records otherwise. `--json` adds `service` and each
+  model's `job`, in the same shape either way.
 - `/model` installs curated models through the Quip service. Enter on an
   Available row, or `/model install ID`, opens **Install model** with the
   model's ID, repository and commit, its license (`Apache-2.0` for both

@@ -1127,3 +1127,59 @@ fn the_status_block_lists_only_jobs_that_have_not_ended() {
         serde_json::to_value([downloading, paused()]).unwrap()
     );
 }
+
+/// `quip model list` and `available` take the running service's jobs, the
+/// recorded ones when it is not running or does not answer, and none from a
+/// service from before model jobs; only jobs that have not ended, newest
+/// first. None of that is an error.
+#[tokio::test]
+async fn listings_take_the_unfinished_jobs_from_the_service_or_its_records() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = throwaway_paths(&root);
+    let downloading = job(ModelJobPhase::Downloading, "Downloading.", 10);
+    let mut running = Fake::new([listing(vec![
+        downloading.clone(),
+        installed(),
+        paused(),
+        job(ModelJobPhase::Unknown, "Unpacking.", 0),
+    ])]);
+    let jobs = listing_jobs_from(&mut running, &paths).await;
+    assert_eq!(jobs.source, JobSource::Running);
+    assert_eq!(jobs.jobs, [downloading, paused()]);
+    assert_eq!(
+        running.sent,
+        [ModelCommand::Jobs {
+            since_revision: None
+        }]
+    );
+
+    // No records yet: no jobs.
+    let mut gone = Fake::new([Err(Unanswered::Gone { coming_back: false })]);
+    let jobs = listing_jobs_from(&mut gone, &paths).await;
+    assert_eq!(jobs.source, JobSource::NotRunning);
+    assert!(jobs.jobs.is_empty());
+
+    let mut older = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        UNREADABLE,
+    )))]);
+    let jobs = listing_jobs_from(&mut older, &paths).await;
+    assert_eq!(jobs.source, JobSource::Older);
+    assert!(jobs.jobs.is_empty());
+
+    let mut refused = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
+        ErrorCode::Internal,
+        "the registry is busy",
+    )))]);
+    let jobs = listing_jobs_from(&mut refused, &paths).await;
+    assert_eq!(
+        jobs.source,
+        JobSource::Unanswered("the registry is busy".into())
+    );
+    let mut failed = Fake::new([Err(Unanswered::Failed("permission denied".into()))]);
+    let jobs = listing_jobs_from(&mut failed, &paths).await;
+    assert_eq!(
+        jobs.source,
+        JobSource::Unanswered("permission denied".into())
+    );
+}

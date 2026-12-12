@@ -108,6 +108,22 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    /// `quip model available --json`: where its jobs come from, and
+    /// qwen4-standard's record.
+    fn available(&self) -> (Value, Value) {
+        let output = self.quip(&["model", "available", "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let available: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let standard = available["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == "qwen4-standard")
+            .unwrap()
+            .clone();
+        (available["service"].clone(), standard)
+    }
+
     /// `quip status`'s `data`.
     fn status(&self) -> Value {
         let output = self.quip(&["status"]);
@@ -179,6 +195,24 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     let models = fixture.status()["models"].clone();
     assert_eq!(models["jobs"][0]["id"], id.as_str(), "{models}");
     assert_eq!(models["jobs"][0]["phase"], "queued");
+    // `quip model available` shows the running service's job by its model.
+    let (service, standard) = fixture.available();
+    assert_eq!(service, "running");
+    assert_eq!(standard["state"], "not_downloaded");
+    assert_eq!(standard["job"]["id"], id.as_str(), "{standard}");
+    assert_eq!(standard["job"]["phase"], "queued");
+    let shown = fixture.quip(&["model", "available"]);
+    let row = text(&shown.stdout)
+        .lines()
+        .find(|line| line.starts_with("qwen4-standard "))
+        .unwrap()
+        .to_owned();
+    assert!(row.contains("  queued, not downloaded  "), "{shown:?}");
+    assert!(
+        text(&shown.stdout)
+            .contains("\n`quip model jobs` shows each install job with its next step.\n"),
+        "{shown:?}"
+    );
     // A second install gets the same job.
     let again = fixture.quip(&["model", "install", "qwen4-standard", "--detach"]);
     assert!(text(&again.stdout).contains(&id), "{again:?}");
@@ -204,6 +238,18 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     );
     drop(daemon);
     assert_eq!(fixture.jobs()["jobs"][0]["phase"], "paused");
+    // Without the service, `available` reads its records: the same shape.
+    let (service, standard) = fixture.available();
+    assert_eq!(service, "not_running");
+    assert_eq!(standard["job"]["phase"], "paused", "{standard}");
+    let shown = fixture.quip(&["model", "available"]);
+    assert!(
+        text(&shown.stdout).contains(
+            "\nThe Quip service is not running: these install jobs are from its records, and \
+             continue when it starts, a paused one once it is resumed.\n"
+        ),
+        "{shown:?}"
+    );
     daemon = fixture.daemon();
     thread::sleep(Duration::from_millis(200));
     let listed = fixture.jobs();
@@ -267,6 +313,7 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
         None,
         "a finished job leaves the status"
     );
+    assert_eq!(fixture.available().1["job"], Value::Null, "and the listing");
 
     // The daemon goes before the lock, so nothing downloads.
     drop(daemon);

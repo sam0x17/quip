@@ -116,7 +116,8 @@ pub(crate) struct ModelDownload {
 
 /// Run a model command that works without the service. `service` names the
 /// directories of the Quip service, which `download` asks which job holds
-/// the model's lock when it cannot take it.
+/// the model's lock when it cannot take it, and `list` and `available` ask
+/// for its install jobs.
 pub(crate) async fn run(
     config: &Path,
     service: Option<&RuntimePaths>,
@@ -130,7 +131,12 @@ pub(crate) async fn run(
         | ModelAction::Pause(_)
         | ModelAction::Resume(_) => unreachable!("model jobs need the state directory"),
         ModelAction::List(listing) | ModelAction::Available(listing) => {
-            let inventory = inventory(config, &Host::current());
+            // The service's jobs when it answers, its records otherwise.
+            let jobs = match service {
+                Some(paths) => jobs::listing_jobs(paths).await,
+                None => inventory::ServiceJobs::default(),
+            };
+            let inventory = inventory(config, &Host::current()).with_jobs(jobs);
             let output = io::stdout().lock();
             let written = if matches!(action, ModelAction::List(_)) {
                 inventory.write_list(listing.json, output)

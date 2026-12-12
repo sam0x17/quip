@@ -17,7 +17,11 @@
 //! how to resume it. A service with model jobs but from before pausing
 //! refuses `pause` and `resume` unread, shown as the state that it is older.
 
-use super::{ModelAction, ModelDownload, ModelInstall, ModelJobTarget, ModelListing, model_name};
+use super::{
+    ModelAction, ModelDownload, ModelInstall, ModelJobTarget, ModelListing,
+    inventory::{JobSource, ServiceJobs},
+    model_name,
+};
 use crate::{
     asset_download::ProgressDisplay,
     exit::{CliExit, ExitCode, connect_error, is_no_daemon},
@@ -61,6 +65,9 @@ const GONE_WAIT: Duration = Duration::from_secs(10);
 const HOLDER_WAIT: Duration = Duration::from_secs(5);
 /// How long `quip status` waits for the jobs, as for its other reads.
 const STATUS_WAIT: Duration = Duration::from_secs(2);
+/// How long `quip model list` and `available` wait for the jobs before
+/// they read the recorded ones.
+const LISTING_WAIT: Duration = Duration::from_secs(5);
 /// How long one request may wait for its answer. A cancel takes the
 /// service up to ten seconds; a service that answers nothing for longer is
 /// treated as one that is restarting.
@@ -680,7 +687,7 @@ impl Source {
             Self::Running => None,
             Self::NotRunning => Some(
                 "The Quip service is not running; these are the jobs it recorded, and the \
-                 unfinished ones continue when it starts."
+                 unfinished ones continue when it starts, a paused one once it is resumed."
                     .into(),
             ),
             Self::Older(state) => Some(state.clone()),
@@ -712,6 +719,48 @@ pub(crate) async fn listed(
             None => Err(refusal(error, None)),
         },
         Err(Unanswered::Failed(error)) => Err(error),
+    }
+}
+
+/// The jobs `quip model list` and `available` show beside the models (design
+/// section R.4): those that have not ended, newest first, from the service
+/// at `paths` when it answers, which has a running job's progress, and from
+/// its records otherwise. Nothing here is an error: the listing stands
+/// without them.
+pub(crate) async fn listing_jobs(paths: &RuntimePaths) -> ServiceJobs {
+    let mut service = Service::new(paths);
+    service.wait = LISTING_WAIT;
+    listing_jobs_from(&mut service, paths).await
+}
+
+async fn listing_jobs_from(service: &mut impl JobService, paths: &RuntimePaths) -> ServiceJobs {
+    let recorded = || {
+        // Unreadable records are no jobs; `quip model jobs` says why.
+        let mut jobs = read_jobs(&paths.state).unwrap_or_default();
+        jobs.reverse();
+        jobs
+    };
+    let (source, jobs) = match service
+        .request(ModelCommand::Jobs {
+            since_revision: None,
+        })
+        .await
+    {
+        Ok(ModelReply::Jobs(list)) => (JobSource::Running, list.jobs),
+        Ok(_) => (
+            JobSource::Unanswered("it answered with something other than its jobs".into()),
+            recorded(),
+        ),
+        Err(Unanswered::Gone { .. }) => (JobSource::NotRunning, recorded()),
+        Err(Unanswered::Refused(error)) => match older_state(&error, None) {
+            Some(_) => (JobSource::Older, Vec::new()),
+            None => (JobSource::Unanswered(error.message), recorded()),
+        },
+        Err(Unanswered::Failed(error)) => (JobSource::Unanswered(error.to_string()), recorded()),
+    };
+    ServiceJobs {
+        source,
+        jobs: jobs.into_iter().filter(|job| !ends(job.phase)).collect(),
     }
 }
 
