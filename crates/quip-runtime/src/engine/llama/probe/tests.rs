@@ -4,8 +4,8 @@ use crate::{
     engine::llama::{
         engine_lease,
         fake_router::{
-            FakeGpu, FakeProc, FakeRouter, KEY, LoadScript, ROUTER_PID, RecallScript, memory,
-            split_memory, split_shares,
+            FIXTURE_COPY_BYTES_PER_TOKEN, FakeGpu, FakeProc, FakeRouter, KEY, LoadScript,
+            ROUTER_PID, RecallScript, memory, split_memory, split_shares,
         },
         gpu::ComputeApp,
         placement::Expectation,
@@ -500,6 +500,7 @@ impl Harness {
                     })
                     .collect(),
                 pipeline_context: Some(context),
+                copy_bytes_per_token: Some(FIXTURE_COPY_BYTES_PER_TOKEN),
             }),
         };
         Self::expecting(

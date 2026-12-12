@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::llama::fake_router::{
-    FakeRouter, MODEL, SPLIT_HOST_COMPUTE_FIXED, full_offload_memory, memory, split_memory,
-    split_shares,
+    FIXTURE_COPY_BYTES_PER_TOKEN, FakeRouter, MODEL, SPLIT_HOST_COMPUTE_FIXED, full_offload_memory,
+    memory, split_memory, split_shares,
 };
 use serde_json::json;
 
@@ -627,7 +627,8 @@ fn a_split_report_has_one_row_per_gpu() {
 
 /// What a full-offload split of the Q3_K_M weights into `counts` puts on
 /// each GPU, with pipeline parallelism expected at `context` tokens, or
-/// never checked with `None`.
+/// never checked with `None`, counted in copies of the fixture's `Host`
+/// bytes per token.
 fn split(counts: &[u32], pipeline_context: Option<u64>) -> Expectation {
     Expectation {
         weights: EXPECTED,
@@ -641,6 +642,7 @@ fn split(counts: &[u32], pipeline_context: Option<u64>) -> Expectation {
                 })
                 .collect(),
             pipeline_context,
+            copy_bytes_per_token: Some(FIXTURE_COPY_BYTES_PER_TOKEN),
         }),
     }
 }
@@ -713,9 +715,10 @@ fn a_split_load_is_full_when_each_gpu_holds_its_share() {
     ));
 }
 
-/// With pipeline parallelism expected, the `Host` row's compute bytes show
-/// whether llama.cpp kept it: four copies of the KQ mask with it, one after
-/// it fell back. Only a full load is checked, and a one-GPU load never is.
+/// With pipeline parallelism expected and one copy's size known, the `Host`
+/// row's compute bytes show whether llama.cpp kept it: four copies of the
+/// graph inputs with it, one after it fell back. Only a full load is
+/// checked, and a one-GPU load never is.
 #[test]
 fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
     let counts = [20, 22];
@@ -729,7 +732,11 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
             "{context}"
         );
         assert_eq!(
-            pipeline_fell_back(kept.as_ref().unwrap(), context),
+            pipeline_fell_back(
+                kept.as_ref().unwrap(),
+                context,
+                FIXTURE_COPY_BYTES_PER_TOKEN
+            ),
             Some(false)
         );
         assert_eq!(
@@ -739,7 +746,8 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
         );
         assert!(Verdict::FellBack.is_full());
         // Without the expectation, as under PipelineMode::Off or partial
-        // offload, nothing is checked.
+        // offload, nothing is checked, and neither is it without one
+        // copy's size.
         assert_eq!(
             check(
                 &split(&counts, None),
@@ -747,6 +755,12 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
                 Some(gib(0.55)),
                 None
             ),
+            Verdict::Full
+        );
+        let mut unmeasured = expected.clone();
+        unmeasured.split.as_mut().unwrap().copy_bytes_per_token = None;
+        assert_eq!(
+            check(&unmeasured, dropped.as_ref(), Some(gib(0.55)), None),
             Verdict::Full
         );
         // A spilled load is spilled, whatever its compute bytes.
@@ -759,18 +773,19 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
     }
     // The threshold sits at 2.5 copies.
     let context = 262_144;
+    let copy = FIXTURE_COPY_BYTES_PER_TOKEN;
     let at = |compute: u64| {
         let mut report = memory_report(split_memory(&counts, context, 4), 2).unwrap();
         report.host.compute = Some(compute);
-        pipeline_fell_back(&report, context)
+        pipeline_fell_back(&report, context, copy)
     };
-    assert_eq!(at(5 * 1_024 * context / 2), Some(false));
-    assert_eq!(at(5 * 1_024 * context / 2 - 1), Some(true));
-    const { assert!(SPLIT_HOST_COMPUTE_FIXED < 1_024 * 32_768) };
+    assert_eq!(at(5 * copy * context / 2), Some(false));
+    assert_eq!(at(5 * copy * context / 2 - 1), Some(true));
+    const { assert!(SPLIT_HOST_COMPUTE_FIXED < FIXTURE_COPY_BYTES_PER_TOKEN * 32_768) };
     // A row without compute bytes cannot tell, so the load is full.
     let mut unknown = memory_report(split_memory(&counts, context, 1), 2).unwrap();
     unknown.host.compute = None;
-    assert_eq!(pipeline_fell_back(&unknown, context), None);
+    assert_eq!(pipeline_fell_back(&unknown, context, copy), None);
     assert_eq!(
         check(
             &split(&counts, Some(context)),
@@ -791,12 +806,55 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
     );
 }
 
+/// The design counted one pipeline copy as the 1,024-byte-per-token KQ
+/// mask. The RTX 4090 qualification's one-GPU loads, which keep one copy,
+/// report `Host` compute of 21,105,984 bytes plus 271 bytes per context
+/// token, so four such copies would read as fallen back against that size,
+/// which fails every probe load of a split and shows a false notice. Until
+/// a split measures one copy, a launch's check abstains.
+#[test]
+fn the_pipeline_check_abstains_until_a_split_measures_one_copy() {
+    // One GPU, one sequence: the elastic-capacity matrix and the auto-probe
+    // key runs at 184,320 and 196,608 tokens.
+    let one_copy = |context: u64| 21_105_984 + 271 * context;
+    assert_eq!(one_copy(184_320), 71_056_704);
+    assert_eq!(one_copy(196_608), 74_386_752);
+    let counts = [20, 22];
+    for context in [184_320, 262_144, 765_952] {
+        let mut kept = memory_report(split_memory(&counts, context, 4), 2).unwrap();
+        kept.host.compute = Some(4 * one_copy(context));
+        assert_eq!(
+            pipeline_fell_back(&kept, context, 1_024),
+            Some(true),
+            "{context}"
+        );
+        let mut launch = split(&counts, Some(context));
+        launch.split.as_mut().unwrap().copy_bytes_per_token = PIPELINE_COPY_BYTES_PER_TOKEN;
+        for copies in [4, 1] {
+            let mut report = kept.clone();
+            report.host.compute = Some(copies * one_copy(context));
+            assert_eq!(
+                check(&launch, Some(&report), Some(gib(0.55)), None),
+                Verdict::Full,
+                "{context} with {copies} copies"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_split_rules_have_their_own_identity() {
     // A launch on several GPUs folds this text into its capacity preset
-    // digest; one GPU keeps rules_identity.
+    // digest; one GPU keeps rules_identity. The pipeline check is named
+    // only once one copy's size is measured.
     assert_eq!(
         rules_identity_multi(),
+        "quip-placement-multi-v1 memory_report:sum>=99%,each>=99%-of-share,host<=105% \
+         rss_file:<gpu/4 worker_vram:max(expected/200,128MiB) \
+         pipeline:unchecked full:all-agree-and-two-or-rss-only"
+    );
+    assert_eq!(
+        multi_rules_identity(Some(1_024)),
         "quip-placement-multi-v1 memory_report:sum>=99%,each>=99%-of-share,host<=105% \
          rss_file:<gpu/4 worker_vram:max(expected/200,128MiB) \
          pipeline:host_compute>=2.5x1024B/token full:all-agree-and-two-or-rss-only"

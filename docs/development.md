@@ -1032,7 +1032,8 @@ never prompts or replies:
 - A load split across several GPUs that llama.cpp ran without pipeline
   parallelism, because its compute buffers did not fit with it on. The model
   is still entirely on the GPUs, so the load is kept, and status and the TUI
-  carry its notice until a later load keeps parallelism
+  carry its notice until a later load keeps parallelism. No load reads this
+  way until the two-GPU qualification measures how the `Host` row shows it
   ([GPU placement](linux-feasibility.md#gpu-placement)). The notice lives in
   memory, and the load never counts toward a suspect receipt.
 

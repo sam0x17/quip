@@ -362,15 +362,21 @@ pub(super) fn split_shares(counts: &[u32]) -> Vec<u64> {
         .collect()
 }
 
-/// Host compute bytes besides the KQ mask copies in [`split_memory`].
+/// Host compute bytes besides the pipeline copies in [`split_memory`].
 pub(super) const SPLIT_HOST_COMPUTE_FIXED: u64 = 16 << 20;
+/// The `Host` compute bytes per context token of one pipeline copy in
+/// [`split_memory`]: the design's figure for the KQ mask, which no split has
+/// measured, so tests that expect the pipeline check pass it explicitly
+/// rather than reading the unmeasured
+/// [`PIPELINE_COPY_BYTES_PER_TOKEN`](super::placement::PIPELINE_COPY_BYTES_PER_TOKEN).
+pub(super) const FIXTURE_COPY_BYTES_PER_TOKEN: u64 = 1_024;
 
 /// The `memory` object a full load of the Q3_K_M weights split into
 /// `counts` slots at `context` tokens reports: a row per GPU with its share
 /// of the weights, the KV cache of its attention blocks and a compute
-/// buffer, and the `Host` row with the host-side weights and `copies` copies
-/// of the 1,024-byte-per-token KQ mask, four with pipeline parallelism and
-/// one after llama.cpp dropped it.
+/// buffer, and the `Host` row with the host-side weights and `copies`
+/// copies of [`FIXTURE_COPY_BYTES_PER_TOKEN`] per context token, four with
+/// pipeline parallelism and one after llama.cpp dropped it.
 pub(super) fn split_memory(counts: &[u32], context: u64, copies: u64) -> Value {
     let layout = q3_layout();
     let mut start = 0;
@@ -391,7 +397,7 @@ pub(super) fn split_memory(counts: &[u32], context: u64, copies: u64) -> Value {
         .collect();
     devices.push(json!({
         "kind": "host", "name": "Host", "model": 12_060_602_368_u64, "context": 0,
-        "compute": copies * 1_024 * context + SPLIT_HOST_COMPUTE_FIXED,
+        "compute": copies * FIXTURE_COPY_BYTES_PER_TOKEN * context + SPLIT_HOST_COMPUTE_FIXED,
     }));
     json!({"n_ctx": context, "devices": devices})
 }

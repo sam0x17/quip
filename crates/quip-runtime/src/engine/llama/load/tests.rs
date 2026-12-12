@@ -2,8 +2,9 @@ use super::*;
 use crate::engine::llama::{
     LlamaGate,
     fake_router::{
-        FREE_AFTER_MIB, FakeProc, FakeRouter, LoadScript, MODEL, ProgressScript, ROUTER_PID,
-        WORKER_MIB, alive, full_offload_memory, memory, split_memory, split_shares,
+        FIXTURE_COPY_BYTES_PER_TOKEN, FREE_AFTER_MIB, FakeProc, FakeRouter, LoadScript, MODEL,
+        ProgressScript, ROUTER_PID, WORKER_MIB, alive, full_offload_memory, memory, split_memory,
+        split_shares,
     },
     gpu::ComputeApp,
     idle,
@@ -235,6 +236,7 @@ impl Harness {
                     })
                     .collect(),
                 pipeline_context: Some(u64::from(context)),
+                copy_bytes_per_token: Some(FIXTURE_COPY_BYTES_PER_TOKEN),
             }),
         };
         let placement = PlacementCheck::expecting(expected, reports)

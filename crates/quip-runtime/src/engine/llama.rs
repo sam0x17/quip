@@ -264,8 +264,9 @@ impl GpuLayout {
 
     /// What a load with `compute` on `gpus` at `context` tokens must put
     /// where. A split's full offload checks each GPU's share and, with
-    /// pipeline parallelism on, whether llama.cpp kept it; under partial
-    /// offload llama.cpp's fit decides the shares.
+    /// pipeline parallelism on, whether llama.cpp kept it, once
+    /// [`placement::PIPELINE_COPY_BYTES_PER_TOKEN`] is measured; under
+    /// partial offload llama.cpp's fit decides the shares.
     fn expectation(
         &self,
         gpus: &GpuSet,
@@ -291,6 +292,7 @@ impl GpuLayout {
                     .collect(),
                 pipeline_context: (full && self.pipeline == PipelineMode::On)
                     .then_some(u64::from(context)),
+                copy_bytes_per_token: placement::PIPELINE_COPY_BYTES_PER_TOKEN,
             }),
         }
     }

@@ -37,18 +37,20 @@
 //! report is full when the GPUs together hold at least 99% of the weight
 //! bytes and each holds at least 99% of its own share: the blocks the split
 //! gives it, and the output layer on the last GPU. With pipeline
-//! parallelism expected, the `Host` row's compute bytes also show whether
-//! llama.cpp kept it: they hold four copies of the 1,024-byte-per-token KQ
-//! mask with it and one without, and below [`PIPELINE_DETECT_RATIO`] copies
-//! the load reads as [`Verdict::FellBack`]. These rules have their own
-//! identity, [`rules_identity_multi`], so a one-GPU receipt keeps its
-//! digest.
+//! parallelism expected, the `Host` row's compute bytes can also show
+//! whether llama.cpp kept it, since they hold the graph inputs once per
+//! pipeline copy, four with it and one without: below
+//! [`PIPELINE_DETECT_RATIO`] copies the load reads as
+//! [`Verdict::FellBack`]. How many bytes one copy takes is not measured on
+//! a split yet, so [`PIPELINE_COPY_BYTES_PER_TOKEN`] is `None` and the check
+//! abstains. These rules have their own identity, [`rules_identity_multi`],
+//! so a one-GPU receipt keeps its digest.
 
 #[cfg(test)]
 mod tests;
 
 use super::{CONTROL_TIMEOUT, Router};
-use crate::capacity::{grouped, host::linux::ProcessMemory, plan::split::MASK_BYTES_PER_TOKEN};
+use crate::capacity::{grouped, host::linux::ProcessMemory};
 use quip_models::catalog::LinuxFileBytes;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -88,12 +90,28 @@ const VRAM_TOLERANCE_DIVISOR: u64 = 200;
 const VRAM_TOLERANCE_MINIMUM_MIB: u64 = 128;
 /// The version of the rules for a launch split across several GPUs.
 const MULTI_RULES_VERSION: u32 = 1;
-/// A split's `Host` compute bytes below this many copies of the KQ mask,
-/// [`MASK_BYTES_PER_TOKEN`] per context token, mean llama.cpp dropped
-/// pipeline parallelism: midway between the one copy it keeps without it
-/// and the four with it. Provisional until the two-GPU qualification sets
-/// it from the measured `Host` rows.
+/// A split's `Host` compute bytes below this many pipeline copies of the
+/// graph inputs, [`PIPELINE_COPY_BYTES_PER_TOKEN`] per context token each,
+/// mean llama.cpp dropped pipeline parallelism: midway between the one copy
+/// it keeps without it and the four with it. Provisional until the two-GPU
+/// qualification sets it from the measured `Host` rows.
 pub(super) const PIPELINE_DETECT_RATIO: f64 = 2.5;
+/// The `Host` compute bytes per context token of one copy of a split's
+/// graph inputs, which the pipeline check counts copies in; `None` until
+/// the two-GPU qualification measures it, and until then no load reads as
+/// [`Verdict::FellBack`].
+///
+/// The design took one copy to be the F16 KQ mask, 1,024 bytes per context
+/// token, but the RTX 4090 qualification's one-GPU loads, which keep one
+/// copy, report `Host` compute of 21,105,984 bytes plus 271 bytes per
+/// context token: 71,056,704 bytes at 184,320 tokens, about 385 bytes per
+/// token. Four such copies stay below 2.5 × 1,024 bytes per token, so with
+/// that size every split load that kept pipeline parallelism would read as
+/// fallen back, failing every probe load and showing a false notice. A
+/// missed fallback only runs a context without pipeline parallelism, so the
+/// check abstains until measured two-GPU `Host` rows, with and without
+/// parallelism, give the size and confirm the copies show there.
+pub(super) const PIPELINE_COPY_BYTES_PER_TOKEN: Option<u64> = None;
 
 /// The llama.cpp source revision (`b13085`) these placement rules were
 /// measured on. The MTP exclusion, the tolerances and the file-backed RSS
@@ -117,13 +135,22 @@ pub(super) fn rules_identity() -> String {
 /// [`rules_identity`] for a launch split across several GPUs, which the
 /// capacity profile's preset digest of such a launch includes instead.
 pub(super) fn rules_identity_multi() -> String {
+    multi_rules_identity(PIPELINE_COPY_BYTES_PER_TOKEN)
+}
+
+/// [`rules_identity_multi`] with the pipeline check counting copies of
+/// `copy_bytes_per_token`, or with no pipeline check.
+fn multi_rules_identity(copy_bytes_per_token: Option<u64>) -> String {
+    let pipeline = copy_bytes_per_token.map_or_else(
+        || "unchecked".to_owned(),
+        |copy| format!("host_compute>={PIPELINE_DETECT_RATIO}x{copy}B/token"),
+    );
     format!(
         "quip-placement-multi-v{MULTI_RULES_VERSION} memory_report:sum>={MINIMUM_GPU_PERCENT}%,\
          each>={MINIMUM_GPU_PERCENT}%-of-share,host<={MAXIMUM_HOST_PERCENT}% \
          rss_file:<gpu/{FILE_RESIDENT_DIVISOR} \
          worker_vram:max(expected/{VRAM_TOLERANCE_DIVISOR},{VRAM_TOLERANCE_MINIMUM_MIB}MiB) \
-         pipeline:host_compute>={PIPELINE_DETECT_RATIO}x{MASK_BYTES_PER_TOKEN}B/token \
-         full:all-agree-and-two-or-rss-only"
+         pipeline:{pipeline} full:all-agree-and-two-or-rss-only"
     )
 }
 
@@ -214,8 +241,8 @@ pub(super) enum Verdict {
     Full,
     /// Every layer is on the GPUs of a split, but llama.cpp dropped the
     /// pipeline parallelism the preset expects, because its compute buffers
-    /// did not fit with it: the `Host` row holds about one copy of the KQ
-    /// mask instead of four.
+    /// did not fit with it: the `Host` row holds about one copy of the
+    /// graph inputs instead of four.
     FellBack,
     Spilled(Evidence),
     Unknown(Evidence),
@@ -353,6 +380,10 @@ pub(super) struct SplitExpectation {
     /// parallelism: a full-offload split under
     /// [`PipelineMode::On`](crate::capacity::plan::split::PipelineMode::On).
     pub pipeline_context: Option<u64>,
+    /// One pipeline copy's `Host` compute bytes per context token, which
+    /// the check counts copies in: [`PIPELINE_COPY_BYTES_PER_TOKEN`] for a
+    /// launch. Without it no load reads as [`Verdict::FellBack`].
+    pub copy_bytes_per_token: Option<u64>,
 }
 
 /// One GPU of a split.
@@ -486,13 +517,13 @@ pub(super) fn check(
         }
         _ => Verdict::Unknown(Evidence::NoSignals),
     };
-    let context = expected
+    let pipeline = expected
         .split
         .as_ref()
-        .and_then(|split| split.pipeline_context);
-    match (verdict, context.zip(report)) {
-        (Verdict::Full, Some((context, report)))
-            if pipeline_fell_back(report, context) == Some(true) =>
+        .and_then(|split| split.pipeline_context.zip(split.copy_bytes_per_token));
+    match (verdict, pipeline.zip(report)) {
+        (Verdict::Full, Some(((context, copy), report)))
+            if pipeline_fell_back(report, context, copy) == Some(true) =>
         {
             Verdict::FellBack
         }
@@ -502,11 +533,15 @@ pub(super) fn check(
 
 /// Whether llama.cpp dropped pipeline parallelism for a split load at
 /// `context` tokens, from the `Host` row's compute bytes, which hold one
-/// copy of the KQ mask per pipeline copy. `None` when the row carries no
-/// compute bytes.
-pub(super) fn pipeline_fell_back(report: &MemoryReport, context: u64) -> Option<bool> {
+/// copy of the graph inputs, `copy_bytes_per_token` per context token, per
+/// pipeline copy. `None` when the row carries no compute bytes.
+pub(super) fn pipeline_fell_back(
+    report: &MemoryReport,
+    context: u64,
+    copy_bytes_per_token: u64,
+) -> Option<bool> {
     let compute = report.host.compute?;
-    Some((compute as f64) < PIPELINE_DETECT_RATIO * (MASK_BYTES_PER_TOKEN as f64) * context as f64)
+    Some((compute as f64) < PIPELINE_DETECT_RATIO * (copy_bytes_per_token as f64) * context as f64)
 }
 
 /// Whether the memory report and the file-backed RSS each say full, for the
