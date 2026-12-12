@@ -2179,10 +2179,13 @@ keeps at most 16 KiB of them per server, cut at a character boundary and
 marked `[Instructions cut at 16 KiB.]`, and puts those of the global servers
 whose tools a request offers into a system prompt section after the rest:
 `MCP server instructions`, a sentence saying that the user configured these
-servers and that their notes do not override the user's instructions or the
-rules above, then `Server "<name>" (tools mcp__<name>__*):` and the text for
-each, in name order, at most 32 KiB in all, with any server that does not fit
-named as left out. The user wrote these servers into the settings, so their
+servers, that each server's notes sit in a tag of its own and that they do
+not override the user's instructions or the rules above, then each server's
+text, in name order, between `<mcp_server_instructions server="<name>"
+tools="mcp__<name>__*">` and `</mcp_server_instructions>`. A closing tag in
+the text is escaped, so a server's notes cannot end their own tag. The
+section holds at most 32 KiB in all, and a server that does not fit is named
+as left out. The user wrote these servers into the settings, so their
 notes rank as configuration, like `APPEND_SYSTEM.md`. A project server's
 instructions come from the repository and never reach the model. The section
 changes when a server's instructions do, and leaves with the tools: when the
