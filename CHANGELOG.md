@@ -10,6 +10,17 @@ journal format or the library APIs.
 
 ### Added
 
+- `quip deliver --session ID --from LABEL --message-id ID [--expects-reply]`
+  hands a message on stdin from outside Quip, such as a Gent host, to a chat
+  as external mail. It starts a turn in an idle chat, joins a running one
+  before its next model request, or waits, and prints one JSON line with the
+  receipt or a stable error code, exiting 0, 2, 3, 7 or 8. A resend with the
+  same message ID and content returns the original receipt, also after a
+  restart, and wakes nothing; other content under that ID is a conflict.
+- External mail names its self-reported sender everywhere and never reads as
+  the user: the model sees it as mail wrapped as untrusted data with
+  instructions for replying through the delivering service, and the terminal,
+  the inbox, JSONL output, exports and checkpoints mark it as external.
 - A second built-in skill, `theme-authoring`, has the model create, edit or
   install terminal themes and check each change with `quip theme check`. It
   ships the built-in `dark` and `light` themes as starting points and a JSON
