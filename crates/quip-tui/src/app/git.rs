@@ -367,6 +367,66 @@ mod tests {
         assert_eq!(branch(root.path()), None);
     }
 
+    /// Makes a named pipe at `path`.
+    fn pipe(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// `branch(dir)`, read on another thread, so a read that waits for a
+    /// pipe's writer fails the test instead of hanging it.
+    fn branch_without_waiting(dir: &Path) -> Option<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let label = dir.display().to_string();
+        let dir = dir.to_owned();
+        std::thread::spawn(move || sender.send(branch(&dir)));
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("reading the branch in {label} blocked"))
+    }
+
+    #[test]
+    fn a_pipe_in_place_of_head_or_commondir_shows_no_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+
+        // Opening a pipe for reading waits for a writer, so neither is opened.
+        let piped = root.join("piped");
+        pipe(&piped.join(".git/HEAD"));
+        assert_eq!(branch_without_waiting(&piped), None);
+        let linked = root.join("linked");
+        fs::create_dir_all(linked.join(".git")).unwrap();
+        std::os::unix::fs::symlink(piped.join(".git/HEAD"), linked.join(".git/HEAD")).unwrap();
+        assert_eq!(branch_without_waiting(&linked), None);
+
+        let admin = root.join("admin");
+        write(&admin.join("HEAD"), "ref: refs/heads/side\n");
+        let side = root.join("side");
+        write(
+            &side.join(".git"),
+            &format!("gitdir: {}\n", admin.display()),
+        );
+        pipe(&admin.join("commondir"));
+        assert_eq!(branch_without_waiting(&side), None);
+        fs::remove_file(admin.join("commondir")).unwrap();
+        std::os::unix::fs::symlink(piped.join(".git/HEAD"), admin.join("commondir")).unwrap();
+        assert_eq!(branch_without_waiting(&side), None);
+
+        // A pipe named `.git` is neither a repository nor a `.git` file, so
+        // the walk passes over it to the repository above.
+        let outer = root.join("outer");
+        repository(&outer, "ref: refs/heads/main\n");
+        let inner = outer.join("inner");
+        pipe(&inner.join(".git"));
+        assert_eq!(branch_without_waiting(&inner).as_deref(), Some("main"));
+    }
+
     #[test]
     fn white_space_and_byte_order_marks_around_the_files_are_trimmed() {
         let root = tempfile::tempdir().unwrap();
