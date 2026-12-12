@@ -8,6 +8,9 @@ use crate::service::ManagerCommand;
 use crate::service::{CommandRunner, SystemCommandRunner};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long an explicit unload may take: oMLX frees the model's memory
+/// before it answers.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 
 pub(crate) struct Control {
@@ -126,6 +129,43 @@ impl Control {
             queued_requests: status.waiting_requests,
             accounted_model_bytes: status.model_memory_used,
         })
+    }
+
+    /// Ask oMLX to unload the model it discovered in the instance directory
+    /// `directory`, which its admin routes name models by, and wait for the
+    /// answer. A model oMLX has not loaded (400) or does not list (404) is
+    /// already unloaded, and one whose requests it is still aborting (202)
+    /// unloads once they end. A model still loading (409) is busy.
+    pub(super) async fn unload(&self, directory: &str) -> Result<(), OmlxError> {
+        if directory.is_empty()
+            || !directory
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(OmlxError::Invalid("invalid oMLX model directory name"));
+        }
+        let request = self
+            .client
+            .post(format!(
+                "http://{}/admin/api/models/{directory}/unload",
+                self.address
+            ))
+            .timeout(UNLOAD_TIMEOUT);
+        let request = match &self.authorization {
+            Some(authorization) => {
+                request.header(reqwest::header::AUTHORIZATION, authorization.clone())
+            }
+            None => request,
+        };
+        let response = request.send().await.map_err(|_| OmlxError::Unreachable)?;
+        match response.status() {
+            StatusCode::OK
+            | StatusCode::ACCEPTED
+            | StatusCode::BAD_REQUEST
+            | StatusCode::NOT_FOUND => Ok(()),
+            StatusCode::CONFLICT => Err(OmlxError::Busy),
+            _ => Err(OmlxError::InvalidStatus),
+        }
     }
 
     pub(super) async fn check_aliases(&self, aliases: &[String]) -> Result<(), OmlxError> {

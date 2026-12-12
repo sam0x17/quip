@@ -102,6 +102,10 @@ pub struct ExecutionConfig {
     /// What a managed launch applied, for `capacity/applied.json`. Only a
     /// launched generation has one.
     pub(crate) launched: Option<crate::capacity::AppliedCapacity>,
+    /// The capacity of each other model a managed generation serves beside
+    /// the configured one, whose capacity is `capacity`. Empty while the
+    /// engine serves one model.
+    pub(crate) other_capacity: Vec<(String, crate::capacity::ContextCapacity)>,
     /// Large system prompts counted by the backend's tokenizer. One daemon
     /// shares them between its runs, its display profiles and its imports,
     /// since clones share the counts.
@@ -237,6 +241,8 @@ impl ExecutionConfig {
             output_tokens,
             capacity_target,
             launch_target: _,
+            other_targets: _,
+            local: _,
         } = backend;
         let mut config = Self::with_profile(
             endpoint,
@@ -294,6 +300,7 @@ impl ExecutionConfig {
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
             launched: None,
+            other_capacity: Vec::new(),
             system_tokens: SystemTokenCache::default(),
         };
         config.refresh_chat_model_limits();

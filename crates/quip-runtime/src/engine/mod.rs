@@ -7,6 +7,7 @@ pub mod linux_provision;
 pub mod llama;
 pub mod llama_weights;
 pub mod omlx;
+mod residency;
 mod verified_model;
 
 use crate::{Result, RuntimeError, execution::protocol};

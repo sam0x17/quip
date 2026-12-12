@@ -1494,7 +1494,8 @@ mod tests {
             let mut execution = plan.execution(endpoint.clone()).unwrap();
             execution.capacity = plan.resolve(&plan.state_dir);
             let generation = GenerationCapacity::new(&execution);
-            let listed = settings.chat_model_catalog(&plan.state_dir).unwrap();
+            let paths = crate::RuntimePaths::new(&plan.state_dir, root.path()).unwrap();
+            let listed = settings.chat_model_catalog(&paths).unwrap();
             assert_eq!(listed.models, generation.models.to_vec());
             let [model] = &listed.models[..] else {
                 panic!("one managed model");

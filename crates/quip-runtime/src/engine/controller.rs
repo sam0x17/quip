@@ -174,6 +174,11 @@ impl EnginePlan {
     }
 
     async fn disabled_execution(&self, paths: &RuntimePaths) -> Result<ExecutionConfig> {
+        if let Self::Omlx(plan) = self {
+            let endpoint = EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
+                .map_err(state_error)?;
+            return plan.next_execution(endpoint, &paths.state);
+        }
         let mut config = self.unbound_execution()?;
         // Chats see the capacity the next launch would use.
         config.capacity = self.next_capacity(&paths.state).await;
@@ -406,6 +411,15 @@ impl EngineRoutes {
         })
     }
 
+    /// The model the current generation has loaded, as far as Quip knows.
+    pub(crate) fn resident(&self) -> Option<String> {
+        self.current
+            .lock()
+            .expect("engine routes mutex")
+            .as_ref()
+            .and_then(|generation| generation.inference.resident())
+    }
+
     fn local_activity(&self) -> (u64, u64) {
         self.current
             .lock()
@@ -431,8 +445,9 @@ impl Drop for RunAdmission {
 
 impl EngineRoutes {
     /// Route a request to the current generation. `requested` is the chat's
-    /// stored context ceiling; the route carries it clamped to the
-    /// generation's limit, or the limit itself for a chat on automatic.
+    /// stored context ceiling; the route carries it clamped to the limit the
+    /// generation resolved for `model`, or that limit itself for a chat on
+    /// automatic.
     pub(crate) async fn route_model(
         &self,
         session: SessionId,
@@ -464,12 +479,11 @@ impl EngineRoutes {
         };
         // Repeated capacity errors hold every chat below a lower ceiling
         // until the engine launches again.
+        let (capacity, choices) = generation.capacity.of(model);
         let limit = self
             .health
             .cap()
-            .map_or(generation.capacity.capacity.limit, |cap| {
-                cap.min(generation.capacity.capacity.limit)
-            });
+            .map_or(capacity.limit, |cap| cap.min(capacity.limit));
         Some(InferenceRoute {
             estimator: None,
             provider: provider.into(),
@@ -480,7 +494,7 @@ impl EngineRoutes {
                 run: health_run,
             })),
             reasoning: None,
-            context_tokens: Some(generation.capacity.choices.effective(requested).min(limit)),
+            context_tokens: Some(choices.effective(requested).min(limit)),
             context_limit: Some(limit),
             model: None,
             policy: None,

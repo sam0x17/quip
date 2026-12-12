@@ -102,7 +102,7 @@ async fn daemon_models(paths: &RuntimePaths) -> Result<Option<Vec<ChatModel>>, S
 fn settings_models(paths: &RuntimePaths) -> (Vec<ChatModel>, Option<Diagnostic>) {
     let catalog = SettingsStore::open(&paths.config)
         .and_then(|store| store.load())
-        .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state));
+        .and_then(|snapshot| snapshot.settings.chat_model_catalog(paths));
     match catalog {
         Ok(catalog) => (catalog.models, None),
         Err(SettingsError::Missing) => (Vec::new(), None),

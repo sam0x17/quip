@@ -1073,26 +1073,37 @@ impl Settings {
 
     /// The models a daemon started from these settings lists, for a client
     /// that finds no daemon. Nothing starts and no credential is resolved. A
-    /// capacity receipt in `state_dir` lowers the ceilings as it does when
-    /// the daemon starts or, for a managed engine, when it next launches. A daemon started with endpoint options instead of
-    /// saved settings lists its own models.
+    /// capacity receipt in the state directory lowers the ceilings as it
+    /// does when the daemon starts or, for a managed engine, when it next
+    /// launches. Managed oMLX lists every model installed under the config
+    /// directory, as its next launch serves them. A daemon started with
+    /// endpoint options instead of saved settings lists its own models.
     pub fn chat_model_catalog(
         &self,
-        state_dir: &Path,
+        paths: &crate::RuntimePaths,
     ) -> SettingsResult<quip_types::ChatModelCatalog> {
         self.validate()?;
+        let state_dir = paths.state.as_path();
         let backend = match &self.execution {
             ExecutionSettings::JournalOnly => return Ok(Default::default()),
             ExecutionSettings::ExternalQwen(external) => {
                 BackendModels::external(external, &crate::capacity::host::HostFacts::detect())
             }
-            ExecutionSettings::ManagedOmlx(managed) => BackendModels::omlx(
-                catalog_entry(&managed.model)
-                    .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?,
-            )
-            .launching(crate::capacity::CapacityTarget::for_settings(
-                self, state_dir,
-            )),
+            ExecutionSettings::ManagedOmlx(managed) => {
+                let entry = catalog_entry(&managed.model)
+                    .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?;
+                let host = crate::capacity::host::HostFacts::detect();
+                let others = crate::engine::omlx::installed_models(self, &paths.config, entry.id);
+                BackendModels::omlx(entry)
+                    .launching(crate::capacity::CapacityTarget::for_settings(
+                        self, state_dir,
+                    ))
+                    .serving(others.into_iter().map(|model| {
+                        let target =
+                            crate::capacity::CapacityTarget::omlx_other(managed, model, &host);
+                        (model.to_owned(), target)
+                    }))
+            }
             ExecutionSettings::ManagedLlamaCpp(managed) => BackendModels::llama(
                 managed,
                 catalog_entry(&managed.model)

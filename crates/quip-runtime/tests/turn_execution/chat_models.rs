@@ -245,10 +245,7 @@ async fn settings_give_the_catalog_their_daemon_lists_without_a_credential() {
         daemon.stop().await;
         assert_eq!(listed.models[0].context_tokens, receipt.unwrap_or(200_000));
         for settings in [&configured, &unresolved] {
-            assert_eq!(
-                settings.chat_model_catalog(&fixture.paths.state).unwrap(),
-                listed
-            );
+            assert_eq!(settings.chat_model_catalog(&fixture.paths).unwrap(), listed);
         }
     }
     // The daemon itself needs the credential.
@@ -259,7 +256,7 @@ async fn settings_give_the_catalog_their_daemon_lists_without_a_credential() {
     );
     assert_eq!(
         Settings::default()
-            .chat_model_catalog(&fixture.paths.state)
+            .chat_model_catalog(&fixture.paths)
             .unwrap(),
         ChatModelCatalog::default()
     );

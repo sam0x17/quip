@@ -398,6 +398,28 @@ impl CapacityTarget {
         })
     }
 
+    /// The target of `model`, another installed catalog model a managed
+    /// oMLX generation with `managed` serves beside the configured one: one
+    /// instance, the settings' context pin, and PLE offload when the
+    /// settings read it from the SSD and the model is a Qwen4. Its receipt
+    /// is `<state>/capacity/omlx-<model>.json`, as a measurement of the
+    /// model as the configured one with one instance writes it.
+    pub(crate) fn omlx_other(
+        managed: &ManagedOmlxSettings,
+        model: &str,
+        host: &HostFacts,
+    ) -> Option<Self> {
+        let entry = quip_models::catalog::catalog_entry(model)?;
+        let other = ManagedOmlxSettings {
+            model: entry.id.into(),
+            instances: Some(std::num::NonZeroU32::MIN),
+            qwen4_ple_ssd_offload: managed.qwen4_ple_ssd_offload
+                && entry.family == quip_models::catalog::QWEN4_FAMILY,
+            ..managed.clone()
+        };
+        Self::omlx_with_maximum(&other, 1, host)
+    }
+
     /// The managed llama.cpp target on a host with the facts `host`. `tier`
     /// is the installed quantization tier of `managed.model`. Its id names
     /// the weights, and its files feed the preset digest.
