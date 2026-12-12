@@ -1536,9 +1536,9 @@ mod tests {
     #[test]
     fn a_split_load_needs_the_host_floor_with_its_pinned_inputs() {
         use crate::capacity::plan::split::PipelineMode;
-        // One copy at the 929,792 tokens two RTX 4090s hold.
-        let floor = MINIMUM_AVAILABLE_RAM_KIB + PipelineMode::Off.host_bytes(929_792) / 1024;
-        assert_eq!(floor, 17_043_895);
+        // One copy at the 933,888 tokens two RTX 4090s hold.
+        let floor = MINIMUM_AVAILABLE_RAM_KIB + PipelineMode::Off.host_bytes(933_888) / 1024;
+        assert_eq!(floor, 17_044_979);
         assert_eq!(
             crate::capacity::ram_gib(MINIMUM_AVAILABLE_RAM_KIB),
             "16 GiB"

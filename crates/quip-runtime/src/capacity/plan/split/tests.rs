@@ -113,10 +113,10 @@ fn llama_device(counts: &[u32], slot: u32) -> usize {
 }
 
 #[test]
-fn two_rtx_4090s_split_20_and_22_slots_at_929_792_tokens() {
+fn two_rtx_4090s_split_20_and_22_slots_at_933_888_tokens() {
     let split = plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::Off);
     assert_eq!(split.counts, [20, 22]);
-    assert_eq!(split.static_ceiling, Some(929_792));
+    assert_eq!(split.static_ceiling, Some(933_888));
     let [first, second] = [&split.devices[0], &split.devices[1]];
     assert_eq!((first.slots.clone(), first.blocks.clone()), (0..20, 0..20));
     assert_eq!(
@@ -134,15 +134,15 @@ fn two_rtx_4090s_split_20_and_22_slots_at_929_792_tokens() {
     assert!(first.load.projector && !first.load.output);
     assert!(!second.load.projector && second.load.output);
     assert_eq!(first.load.split, Some(PipelineMode::Off));
-    // 24,564 MiB less the 576 MiB driver allowance, the reserve and the
+    // 24,564 MiB less the 512 MiB driver allowance, the reserve and the
     // creep allowance.
-    assert_eq!(first.usable_bytes, 22_932 * MIB);
+    assert_eq!(first.usable_bytes, 22_996 * MIB);
     let predicted: Vec<u64> = split
         .devices
         .iter()
         .map(|share| whole_mib(share.predicted_bytes.unwrap()))
         .collect();
-    assert_eq!(predicted, [22_906, 21_904]);
+    assert_eq!(predicted, [22_964, 21_962]);
 
     // The alternatives hold less: proportional 21/21, 22/20 and 19/23.
     assert_eq!(
@@ -152,7 +152,7 @@ fn two_rtx_4090s_split_20_and_22_slots_at_929_792_tokens() {
             &[21, 21],
             PipelineMode::Off
         ),
-        (901_120, vec![22_875, 21_128])
+        (909_312, vec![22_990, 21_243])
     );
     assert_eq!(
         fixed(
@@ -161,7 +161,7 @@ fn two_rtx_4090s_split_20_and_22_slots_at_929_792_tokens() {
             &[22, 20],
             PipelineMode::Off
         ),
-        (876_544, vec![22_902, 20_409])
+        (880_640, vec![22_959, 20_467])
     );
     assert_eq!(
         fixed(
@@ -170,25 +170,25 @@ fn two_rtx_4090s_split_20_and_22_slots_at_929_792_tokens() {
             &[19, 23],
             PipelineMode::Off
         ),
-        (831_488, vec![19_122, 22_920])
+        (835_584, vec![19_169, 22_988])
     );
 
-    // With pipeline parallelism on, the same split holds 876,544 tokens:
+    // With pipeline parallelism on, the same split holds 880,640 tokens:
     // the qualification validated 765,952 and loaded 831,488 with it.
     let on = plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::On);
     assert_eq!(on.counts, [20, 22]);
-    assert_eq!(on.static_ceiling, Some(876_544));
+    assert_eq!(on.static_ceiling, Some(880_640));
     assert_eq!(on.devices[0].load.split, Some(PipelineMode::On));
     assert_eq!(
         fixed("Q3_K_M", &[RTX_4090, RTX_4090], &[21, 21], PipelineMode::On).0,
-        851_968
+        856_064
     );
 
     // Q4_K_M takes the same split.
     let q4 = plan("Q4_K_M", &[RTX_4090, RTX_4090], PipelineMode::Off);
     assert_eq!(
         (q4.counts, q4.static_ceiling),
-        (vec![20, 22], Some(753_664))
+        (vec![20, 22], Some(757_760))
     );
 }
 
@@ -461,7 +461,7 @@ fn without_room_for_32_768_tokens_the_counts_follow_the_memory() {
             .iter()
             .all(|share| share.predicted_bytes.is_none())
     );
-    // 6,560 and 10,656 MiB usable: 16.004 and 25.996 slots, rounded by
+    // 6,624 and 10,720 MiB usable: 16.04 and 25.96 slots, rounded by
     // largest remainder.
     assert_eq!(
         plan("Q3_K_M", &[8_192, 12_288], PipelineMode::On).counts,
@@ -516,13 +516,12 @@ fn one_gpu_predicts_exactly_the_single_gpu_model() {
                 .filter(|context| *context >= MINIMUM_CONTEXT)
         );
     }
-    // The 22,932 MiB a split plans on each 4090 hold 180,224 tokens of the
-    // whole model, a step below the 184,320 a launch on one GPU measures
-    // from its free memory: the split's driver allowance covers a display
-    // on any of its GPUs. A launch on one GPU never plans a split.
+    // The 22,996 MiB a split plans on each 4090 hold the 184,320 tokens of
+    // the whole model the one-GPU qualification measured. A launch on one
+    // GPU never plans a split.
     assert_eq!(
         plan("Q3_K_M", &[RTX_4090], PipelineMode::Off).static_ceiling,
-        Some(180_224)
+        Some(184_320)
     );
 }
 

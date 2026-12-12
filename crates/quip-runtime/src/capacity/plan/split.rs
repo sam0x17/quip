@@ -31,11 +31,13 @@ use std::ops::Range;
 mod tests;
 
 /// Memory each GPU of a split keeps for the driver and a display, besides
-/// the reserve and the creep allowance. In the two-GPU qualification of
-/// 2026-12-12 the RTX 4090 that drives the display had 493 of its 24,564
-/// MiB in use with nothing loaded and the other 482, so this leaves 83 MiB
-/// above the display card.
-pub const SPLIT_DRIVER_ALLOWANCE_BYTES: u64 = 576 * MIB;
+/// the reserve and the creep allowance. The RTX 4090 that drove a display
+/// in the one-GPU qualification had 498 of its 24,564 MiB in use with
+/// nothing loaded; in the two-GPU qualification of 2026-12-12 the card that
+/// drives the display had 493 in use and the other 482, which this still
+/// covers. A display that uses more lowers the live ceiling, which plans on
+/// free memory, not the split.
+pub const SPLIT_DRIVER_ALLOWANCE_BYTES: u64 = 512 * MIB;
 
 /// Copies of each input passed between GPUs that llama.cpp's scheduler
 /// keeps with pipeline parallelism on (`GGML_SCHED_MAX_COPIES`); one

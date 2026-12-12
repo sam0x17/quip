@@ -1458,9 +1458,9 @@ fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_933_888_tokens() {
     let split = choice.split.as_ref().unwrap();
     assert_eq!(split.plan.counts, [20, 22]);
     // The split is planned on each GPU's total memory less the driver
-    // allowance, 22,932 MiB; the live ceiling on the 23,010 MiB GPU 0 has
-    // free, one step higher.
-    assert_eq!(split.plan.static_ceiling, Some(929_792));
+    // allowance, 22,996 MiB, which holds the same context as the 23,010
+    // MiB GPU 0 has free.
+    assert_eq!(split.plan.static_ceiling, Some(933_888));
     // GPU 0 binds: one more step would need 23,021 MiB of its 23,010.
     assert_eq!(split.limited_by, Some(0));
     let devices: Vec<(&str, u64, u64, u64)> = split
@@ -1644,7 +1644,7 @@ fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
         small.chosen,
         Err(NoTier::Unfit {
             tier: "Q3_K_M".into(),
-            requirement: "needs 12,343 MiB of memory on GPU 0 (GPU-00000000…) for its share of \
+            requirement: "needs 12,279 MiB of memory on GPU 0 (GPU-00000000…) for its share of \
                           a 32,768-token context with Q3_K_M, more than its 8,192 MiB in total"
                 .into()
         })
@@ -2280,11 +2280,11 @@ fn a_plan_names_the_provisional_ceiling_of_a_measurement_on_fewer_gpus() {
     )
     .unwrap();
     let plan = build(&settings, &two, &listed_4090s(false), directory.path());
-    assert_eq!(plan.receipt.effective_context_tokens, Some(929_792));
+    assert_eq!(plan.receipt.effective_context_tokens, Some(933_888));
     assert_eq!(
         plan.receipt.explanation,
         "No saved receipt for this host and profile. A measurement on 1 GPU from 2025-12-10 \
-         sets a provisional ceiling of 929,792 tokens until a probe measures the GPUs this \
+         sets a provisional ceiling of 933,888 tokens until a probe measures the GPUs this \
          profile uses."
     );
 }

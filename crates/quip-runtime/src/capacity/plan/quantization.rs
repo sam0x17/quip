@@ -134,7 +134,7 @@ pub enum NoTier {
     /// No free memory would let these GPUs hold the tier: a GPU's share is
     /// larger than its total memory, a GPU's total memory is unknown, or
     /// the tier has no per-layer sizes for a split. `requirement` has the
-    /// same shape, such as `needs 12,343 MiB of memory on GPU 0 (…) for its
+    /// same shape, such as `needs 12,279 MiB of memory on GPU 0 (…) for its
     /// share of a 32,768-token context with Q3_K_M, more than its 8,192 MiB
     /// in total`.
     Unfit { tier: String, requirement: String },

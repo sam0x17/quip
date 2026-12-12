@@ -577,7 +577,7 @@ fn a_measurement_on_fewer_gpus_floors_an_automatic_context() {
     assert_eq!(
         pair.earlier(&state).floor,
         Some(SubsetFloor {
-            tokens: 929_792,
+            tokens: 933_888,
             ..floor
         })
     );
