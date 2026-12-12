@@ -1999,8 +1999,26 @@ struct Answers {
     bind_delay: Duration,
     read_delay: Duration,
     reload_delay: Duration,
+    /// When given, a chat's inventory and reload are answered once the test
+    /// releases this gate, after their delays.
+    gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     /// The daemon's refusal of a reload, if it refuses.
     reload_refusal: Option<ProtocolError>,
+}
+
+impl Answers {
+    /// Waits for the test to release [`Answers::gate`], if there is one.
+    async fn gated(&self) {
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+    }
+}
+
+/// A gate for [`Answers`] that the test releases once per answer it lets
+/// through.
+fn answer_gate() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(0))
 }
 
 fn serve_answers(
@@ -2047,12 +2065,14 @@ fn serve_answers(
                         ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
                         ClientAction::GetSessionResources { session_id } if *session_id == id => {
                             tokio::time::sleep(answers.read_delay).await;
+                            answers.gated().await;
                             Ok(ServerResult::SessionResources(inventory.clone()))
                         }
                         ClientAction::ReloadSessionResources { session_id }
                             if *session_id == id =>
                         {
                             tokio::time::sleep(answers.reload_delay).await;
+                            answers.gated().await;
                             match &answers.reload_refusal {
                                 Some(refusal) => Err(refusal.clone()),
                                 None => {
@@ -2240,7 +2260,20 @@ async fn a_reload_runs_on_its_own_connection_while_the_worker_keeps_answering() 
             instructions: vec!["/project/AGENTS.md".into()],
             ..Default::default()
         };
-        let (server, mut requests) = serve_slow_inventory(listener, &session, false, &inventory);
+        // The reload is answered only once the worker has answered again,
+        // and no sooner than SLOW after it was asked for.
+        let gate = answer_gate();
+        let (server, mut requests) = serve_answers(
+            listener,
+            &session,
+            &inventory,
+            Answers {
+                read_delay: SLOW,
+                reload_delay: SLOW,
+                gate: Some(gate.clone()),
+                ..Answers::default()
+            },
+        );
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
@@ -2258,11 +2291,11 @@ async fn a_reload_runs_on_its_own_connection_while_the_worker_keeps_answering() 
         });
         let started = Instant::now();
         worker.handle(Action::Reload(id)).await.unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(matches!(
             worker.ask(active_run.clone()).await,
             Ok(ServerResult::ActiveRun(None))
         ));
+        gate.add_permits(1);
         // The extensions are listed again with a restart.
         assert!(matches!(
             rx.recv().await,
@@ -2497,6 +2530,7 @@ async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_o
             instructions: vec!["/project/AGENTS.md".into()],
             ..Default::default()
         };
+        let gate = answer_gate();
         let (server, mut requests) = serve_answers(
             listener,
             &session,
@@ -2505,6 +2539,7 @@ async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_o
                 ephemeral: true,
                 bind_any: true,
                 read_delay: SLOW,
+                gate: Some(gate.clone()),
                 ..Answers::default()
             },
         );
@@ -2514,11 +2549,11 @@ async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_o
         assert!(worker.ask(active_run.clone()).await.is_ok());
         worker.run = Some(running_run(&session));
 
-        // The worker keeps polling the turn while the inventory is read.
-        let started = Instant::now();
+        // The worker keeps polling the turn while the inventory is read: the
+        // read is answered only once it has.
         worker.handle(Action::ReadResources(id)).await.unwrap();
         assert!(worker.ask(active_run).await.is_ok());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        gate.add_permits(1);
         assert!(matches!(
             next_resource_update(&mut rx).await,
             Update::Resources { session_id, inventory: received }
