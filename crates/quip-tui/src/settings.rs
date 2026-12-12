@@ -128,6 +128,48 @@ pub struct ModelSummary {
     pub name: &'static str,
 }
 
+/// The curated models `/model` lists beside the daemon's own, from
+/// [`Source::model_catalog`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelCatalog {
+    /// Quip manages the inference engine, or none is set up yet: every
+    /// curated model offered on this platform, in catalog order.
+    Managed(Vec<CatalogModel>),
+    /// The saved settings name an inference server Quip does not manage,
+    /// which serves its own models.
+    ExternalEndpoint,
+}
+
+/// One curated model for this platform and whether its files are on this
+/// host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogModel {
+    /// The catalog ID `quip model download` takes, such as `qwen4-standard`.
+    pub id: String,
+    /// Such as `Qwen4 35B A3B Standard (8-bit)`.
+    pub name: String,
+    /// The platform download's size, such as `62.1 GB`.
+    pub size: String,
+    pub state: CatalogModelState,
+}
+
+/// Where a curated model's files stand, as `quip model download` and the
+/// daemon judge them: from the verification receipt and the files' metadata,
+/// never by hashing them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogModelState {
+    /// The files match their verification receipt.
+    Installed,
+    /// No file of the model is in its directory yet.
+    NotDownloaded,
+    /// A download stopped part way, or its files are not verified yet: the
+    /// bytes present, such as `12.3 GB`.
+    Partial(String),
+    /// Its directory or the settings could not be read: a short reason,
+    /// such as `permission denied`.
+    Unknown(String),
+}
+
 /// What `quip probe --instances-only` decides for the saved settings
 /// before it asks the daemon for anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +261,15 @@ pub trait Source: Send + Sync {
         _enabled: bool,
     ) -> Result<Revision, String> {
         Err("Global settings are unavailable.".into())
+    }
+
+    /// The curated models for `/model`'s Installed and Available sections,
+    /// or `None` when this host offers none, such as on a platform without a
+    /// managed engine. It reads receipts and file metadata only and never
+    /// fails: what it cannot read is a model's state. Blocking: call it off
+    /// the UI thread.
+    fn model_catalog(&self, _paths: &RuntimePaths) -> Option<ModelCatalog> {
+        None
     }
 
     /// The agent permissions the saved settings allow now, as the daemon

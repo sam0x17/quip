@@ -311,7 +311,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.model_catalog_reading() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
                 let mut exit = false;
                 probe.tick(|event| {
                     frames.receive(Cause::of(&event), dirty);

@@ -41,6 +41,8 @@ impl App {
     ) -> Result<(), TuiError> {
         frames.receive(Cause::Settings, dirty);
         dirty |= self.poll_settings(actions);
+        frames.receive(Cause::Settings, dirty);
+        dirty |= self.poll_model_catalog();
         // A reload finishes when the daemon's and the background read's
         // halves have both arrived.
         frames.receive(Cause::Update, dirty);

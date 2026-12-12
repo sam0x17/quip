@@ -8,7 +8,12 @@
 //! in `/settings` on that level.
 
 use super::{App, completion::match_score, input::dialog_key, keys, render::format_tokens};
-use crate::{editor::Editor, network::Action, transcript::safe_text};
+use crate::{
+    editor::Editor,
+    network::Action,
+    settings::{CatalogModelState, ModelCatalog},
+    transcript::safe_text,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile,
@@ -18,7 +23,7 @@ use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthStr;
 
 // Without a probed terminal, the fallback styles give `dim`, `muted` and
@@ -51,6 +56,18 @@ pub(super) struct Controls {
     /// Why Ctrl+S in `/thinking` could not open `/settings`, which the
     /// receipt of the chat change it sent reports beside the chat's level.
     default_refused: Option<String>,
+    /// The curated models the panel lists beside the daemon's.
+    catalog: CatalogRead,
+}
+
+/// `/model`'s curated models, which the host reads again off the UI thread
+/// each time the panel opens.
+#[derive(Default)]
+struct CatalogRead {
+    /// The newest answer, shown while the next read runs. `None` before
+    /// the first answer and from a host that offers no catalog.
+    latest: Option<ModelCatalog>,
+    reading: Option<oneshot::Receiver<Option<ModelCatalog>>>,
 }
 
 pub(super) enum Request {
@@ -66,6 +83,12 @@ pub(super) struct Modal {
     mode: Mode,
     search: Editor,
     selected: usize,
+    /// The panel's curated models: Installed and Available sections, or a
+    /// note for an external endpoint. `None` lists the daemon's models
+    /// alone, as before the catalog.
+    catalog: Option<ModelCatalog>,
+    /// The host is reading the catalog for the first time.
+    checking: bool,
 }
 
 enum Mode {
@@ -108,14 +131,108 @@ enum Effect {
     /// Ctrl+S in the thinking selector: the chat's level or effort, and
     /// where `/settings` saves it as a default.
     OpenDefault(ChatModelChange),
+    /// Enter on a curated model the daemon does not serve: say how to get
+    /// it, since the panel cannot install or switch to it.
+    Catalog(CatalogRow),
 }
 
 struct Item {
-    value: ChatModelChange,
+    value: Value,
     label: String,
     description: String,
     marked: bool,
     search: String,
+    section: Section,
+}
+
+enum Value {
+    Change(ChatModelChange),
+    Catalog(CatalogRow),
+}
+
+/// A curated model the daemon does not serve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CatalogRow {
+    id: String,
+    name: String,
+    size: String,
+    state: CatalogModelState,
+}
+
+impl CatalogRow {
+    /// The command that downloads and verifies it.
+    fn command(&self) -> String {
+        format!("quip model download {}", self.id)
+    }
+
+    /// What the panel says under the list while the row is highlighted.
+    fn detail(&self) -> String {
+        let name = &self.name;
+        let command = self.command();
+        match &self.state {
+            CatalogModelState::Installed => format!(
+                "{name} is downloaded. Switch every chat to it in /settings under {SETTINGS_MODEL_ROW}."
+            ),
+            CatalogModelState::NotDownloaded => format!(
+                "{name} is not installed. Run `{command}` in a terminal to download and verify it \
+                 ({}). Then switch to it in /settings under {SETTINGS_MODEL_ROW}.",
+                self.size
+            ),
+            CatalogModelState::Partial(present) => format!(
+                "{name} is partly downloaded ({present} of {}). Run `{command}` in a terminal to \
+                 finish and verify it. Then switch to it in /settings under {SETTINGS_MODEL_ROW}.",
+                self.size
+            ),
+            CatalogModelState::Unknown(reason) => format!(
+                "Quip could not check the files of {name} ({reason}). Run `{command}` in a terminal \
+                 to download or verify it ({}).",
+                self.size
+            ),
+        }
+    }
+}
+
+/// The `/settings` row that switches every chat's local model.
+const SETTINGS_MODEL_ROW: &str = "Model for all Quip agents";
+
+/// A run of the panel's list under one header. Searching keeps the
+/// sections in this order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    /// The daemon's models without the catalog: no header.
+    Plain,
+    Installed,
+    /// One external provider's models, in the order the daemon lists the
+    /// providers, under the provider's name.
+    Provider(usize, String),
+    Available,
+}
+
+impl Section {
+    fn header(&self) -> Option<&str> {
+        match self {
+            Self::Plain => None,
+            Self::Installed => Some("Installed"),
+            Self::Provider(_, name) => Some(name),
+            Self::Available => Some("Available"),
+        }
+    }
+}
+
+impl Item {
+    fn change(&self) -> Option<&ChatModelChange> {
+        match &self.value {
+            Value::Change(change) => Some(change),
+            Value::Catalog(_) => None,
+        }
+    }
+
+    fn catalog(&self) -> Option<&CatalogRow> {
+        match &self.value {
+            Value::Catalog(row) => Some(row),
+            Value::Change(_) => None,
+        }
+    }
 }
 
 impl Controls {
@@ -324,10 +441,92 @@ impl App {
         };
         let panel = Panel::new(state, focus);
         self.open_model_modal(Mode::Panel(panel), query);
+        let checking = self.models.modal.is_some()
+            && self.read_model_catalog()
+            && self.models.catalog.latest.is_none();
         // A search query already moved the selection to its best match.
         if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) {
+            modal.catalog = self.models.catalog.latest.clone();
+            modal.checking = checking;
+            modal.select_current(state);
             modal.choose_highlighted(state);
         }
+    }
+
+    /// Ask the host for the curated models on a blocking thread, unless a
+    /// read already runs. Returns whether one runs now.
+    fn read_model_catalog(&mut self) -> bool {
+        if self.models.catalog.reading.is_some() {
+            return true;
+        }
+        let (Some(paths), Some(source)) = (self.paths.clone(), self.settings_source.clone()) else {
+            return false;
+        };
+        let (sender, receiver) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = sender.send(source.model_catalog(&paths));
+        });
+        self.models.catalog.reading = Some(receiver);
+        true
+    }
+
+    /// Stand in for the host's answer, as tests and goldens without a
+    /// settings source do.
+    #[cfg(test)]
+    pub(super) fn set_model_catalog(&mut self, catalog: Option<ModelCatalog>) {
+        self.models.catalog.latest = catalog;
+    }
+
+    /// Whether the host is still reading the curated models.
+    pub(super) fn model_catalog_reading(&self) -> bool {
+        self.models.catalog.reading.is_some()
+    }
+
+    /// Show the curated models the host read, in the panel when it is
+    /// open. Returns whether the screen changed.
+    pub(super) fn poll_model_catalog(&mut self) -> bool {
+        use oneshot::error::TryRecvError;
+        let Some(receiver) = &mut self.models.catalog.reading else {
+            return false;
+        };
+        let catalog = match receiver.try_recv() {
+            Ok(catalog) => catalog,
+            Err(TryRecvError::Empty) => return false,
+            // The read panicked: keep what the panel shows.
+            Err(TryRecvError::Closed) => self.models.catalog.latest.clone(),
+        };
+        self.models.catalog.reading = None;
+        self.models.catalog.latest = catalog;
+        if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state)
+            && matches!(modal.mode, Mode::Panel(_))
+        {
+            modal.set_catalog(state, self.models.catalog.latest.clone());
+        }
+        true
+    }
+
+    /// Enter on a curated model the panel cannot apply: how to install it,
+    /// with the command copied, or how to switch to it once it is.
+    fn catalog_notice(&mut self, actions: &mpsc::Sender<Action>, row: CatalogRow) {
+        self.models.modal = None;
+        self.status.clear();
+        let name = safe_text(&row.name);
+        if row.state == CatalogModelState::Installed {
+            self.notice(format!(
+                "{name} is downloaded but this daemon does not serve it. Switch every chat to it \
+                 in /settings under {SETTINGS_MODEL_ROW}."
+            ));
+            return;
+        }
+        let command = row.command();
+        // The worker copies, and the flash reports how that went.
+        let _ = actions.try_send(Action::CopyText(command.clone()));
+        self.notice(format!(
+            "To install {name} ({}), run `{}` in a terminal. The download stages and verifies \
+             the files; then switch to it in /settings under {SETTINGS_MODEL_ROW}.",
+            safe_text(&row.size),
+            safe_text(&command)
+        ));
     }
 
     fn open_model_modal(&mut self, mode: Mode, query: &str) {
@@ -348,6 +547,8 @@ impl App {
             mode,
             search: Editor::new(),
             selected: 0,
+            catalog: None,
+            checking: false,
         };
         let _ = modal.search.set_text(query);
         modal.select_current(state);
@@ -584,6 +785,7 @@ impl App {
                 }
             }
             Effect::OpenDefault(change) => self.set_default_thinking(actions, change),
+            Effect::Catalog(row) => self.catalog_notice(actions, row),
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
                 // The panel labels thinking as effort.
@@ -918,16 +1120,21 @@ impl Modal {
         self.selected = if self.search.is_empty() {
             items
                 .iter()
-                .position(|item| match &item.value {
-                    ChatModelChange::Model(id) => id == &state.display.model,
-                    ChatModelChange::Thinking(level) => level.as_str() == state.display.thinking,
-                    ChatModelChange::Effort(effort) => {
+                .position(|item| match item.change() {
+                    Some(ChatModelChange::Model(id)) => id == &state.display.model,
+                    Some(ChatModelChange::Thinking(level)) => {
+                        level.as_str() == state.display.thinking
+                    }
+                    Some(ChatModelChange::Effort(effort)) => {
                         effort.as_deref() == Some(state.display.thinking.as_str())
                     }
-                    ChatModelChange::Scope(_)
-                    | ChatModelChange::ScopedThinking(_)
-                    | ChatModelChange::Context(_)
-                    | ChatModelChange::Batch(_) => false,
+                    Some(
+                        ChatModelChange::Scope(_)
+                        | ChatModelChange::ScopedThinking(_)
+                        | ChatModelChange::Context(_)
+                        | ChatModelChange::Batch(_),
+                    )
+                    | None => false,
                 })
                 .unwrap_or(0)
         } else {
@@ -1005,12 +1212,66 @@ impl Modal {
         }
     }
 
+    /// The curated model the panel's list highlights, when the list has
+    /// focus and the daemon does not serve it.
+    fn highlighted_catalog(&self, state: &ChatModelState) -> Option<CatalogRow> {
+        match &self.mode {
+            Mode::Panel(panel) if panel.focus == Focus::List => self
+                .items(state)
+                .get(self.selected)
+                .and_then(Item::catalog)
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    /// Show a newly read catalog, keeping the highlighted row.
+    fn set_catalog(&mut self, state: &ChatModelState, catalog: Option<ModelCatalog>) {
+        let items = self.items(state);
+        let highlighted = items.get(self.selected).map(|item| {
+            (
+                model_id(item).cloned(),
+                item.catalog().map(|row| row.id.clone()),
+            )
+        });
+        self.catalog = catalog;
+        self.checking = false;
+        let items = self.items(state);
+        self.selected = highlighted
+            .and_then(|(model, row)| {
+                items.iter().position(|item| match (&model, &row) {
+                    (Some(id), _) => model_id(item) == Some(id),
+                    (None, Some(id)) => item.catalog().is_some_and(|row| row.id == *id),
+                    (None, None) => false,
+                })
+            })
+            .unwrap_or_else(|| self.selected.min(items.len().saturating_sub(1)));
+    }
+
+    /// The line under the list instead of the Available section: an
+    /// external endpoint's, or the first read still running.
+    fn catalog_note(&self) -> Option<&'static str> {
+        if matches!(&self.mode, Mode::Panel(panel) if panel.scoped) {
+            return None;
+        }
+        match (&self.catalog, self.checking) {
+            (Some(ModelCatalog::ExternalEndpoint), _) => {
+                Some("Models are managed by your inference server.")
+            }
+            (None, true) => Some("Checking downloaded models…"),
+            _ => None,
+        }
+    }
+
     fn items(&self, state: &ChatModelState) -> Vec<Item> {
         let mut items: Vec<_> = match &self.mode {
-            Mode::Panel(panel) => model_pool(state, panel.scoped)
-                .into_iter()
-                .map(|model| model_item(model, model.id == state.display.model))
-                .collect(),
+            Mode::Panel(panel) => match self.catalog.as_ref().filter(|_| !panel.scoped) {
+                Some(catalog) => sectioned_items(state, catalog),
+                None => model_pool(state, panel.scoped)
+                    .into_iter()
+                    .map(|model| model_item(model, model.id == state.display.model, Section::Plain))
+                    .collect(),
+            },
             Mode::Scope { enabled } => enabled
                 .iter()
                 .filter_map(|id| state.models.iter().find(|model| model.id == *id))
@@ -1020,7 +1281,7 @@ impl Modal {
                         .iter()
                         .filter(|model| !enabled.contains(&model.id)),
                 )
-                .map(|model| model_item(model, enabled.contains(&model.id)))
+                .map(|model| model_item(model, enabled.contains(&model.id), Section::Plain))
                 .collect(),
             Mode::Thinking
                 if current_model(state).is_some_and(|model| model.external.is_some()) =>
@@ -1031,11 +1292,12 @@ impl Modal {
                     .unwrap_or_default()
                     .iter()
                     .map(|effort| Item {
-                        value: ChatModelChange::Effort(Some(effort.id.clone())),
+                        value: Value::Change(ChatModelChange::Effort(Some(effort.id.clone()))),
                         label: effort.label.clone(),
                         description: effort.description.clone(),
                         marked: effort.id == state.display.thinking,
                         search: format!("{} {}", effort.id, effort.description).to_lowercase(),
+                        section: Section::Plain,
                     })
                     .collect()
             }
@@ -1048,11 +1310,12 @@ impl Modal {
                         description.push_str(" · default");
                     }
                     Item {
-                        value: ChatModelChange::Thinking(*level),
+                        value: Value::Change(ChatModelChange::Thinking(*level)),
                         label: level.as_str().into(),
                         search: format!("{} {description}", level.as_str()).to_lowercase(),
                         description,
                         marked: level.as_str() == state.display.thinking,
+                        section: Section::Plain,
                     }
                 })
                 .collect(),
@@ -1063,7 +1326,9 @@ impl Modal {
                 .into_iter()
                 .filter_map(|item| match_score(&query, &item.search).map(|score| (score, item)))
                 .collect();
-            matches.sort_by_key(|(score, _)| *score);
+            // Matches stay in their sections, best first within each.
+            matches
+                .sort_by(|(left, a), (right, b)| a.section.cmp(&b.section).then(left.cmp(right)));
             items = matches.into_iter().map(|(_, item)| item).collect();
         }
         items
@@ -1113,7 +1378,7 @@ impl Modal {
         // `app.thinking.save` (keys::THINKING_SAVE) sets the chat's level and
         // opens the default level for new chats in `/settings` on it.
         if matches!(self.mode, Mode::Thinking) && ctrl && !alt && key.code == KeyCode::Char('s') {
-            return match items.get(selected).map(|item| &item.value) {
+            return match items.get(selected).and_then(Item::change) {
                 Some(
                     change @ (ChatModelChange::Thinking(_) | ChatModelChange::Effort(Some(_))),
                 ) => Effect::OpenDefault(change.clone()),
@@ -1139,7 +1404,11 @@ impl Modal {
                 items
                     .into_iter()
                     .nth(selected)
-                    .map_or(Effect::Stay, |item| Effect::Change(item.value))
+                    .and_then(|item| match item.value {
+                        Value::Change(change) => Some(Effect::Change(change)),
+                        Value::Catalog(_) => None,
+                    })
+                    .unwrap_or(Effect::Stay)
             };
         }
         self.edit_search(key, state);
@@ -1164,6 +1433,9 @@ impl Modal {
         let has_context = context_view(state, target.as_ref()).is_some();
         // A probe measures the local engine only.
         let local_context = target.as_ref().is_none_or(|model| model.external.is_none());
+        // The effort and context rows do not apply to a curated model the
+        // daemon does not serve, so the list keeps focus on one.
+        let catalog = self.highlighted_catalog(state);
         let Mode::Panel(panel) = &mut self.mode else {
             unreachable!("panel keys require the panel");
         };
@@ -1186,20 +1458,21 @@ impl Modal {
                 if panel.focus == Focus::List && !state.preferences.scoped_models.is_empty() {
                     panel.scoped = !panel.scoped;
                     self.select_current(state);
-                } else {
+                } else if catalog.is_none() {
                     panel.focus = match panel.focus {
                         Focus::List => rows[0],
                         focus => next_row(focus, true).unwrap_or(Focus::List),
                     };
                 }
             }
-            KeyCode::BackTab if !ctrl && !alt => {
+            KeyCode::BackTab if !ctrl && !alt && catalog.is_none() => {
                 panel.focus = match panel.focus {
                     Focus::List => *rows.last().expect("effort row"),
                     focus => next_row(focus, false).unwrap_or(Focus::List),
                 };
             }
             KeyCode::Up if !ctrl && !alt => match panel.focus {
+                Focus::List if catalog.is_some() && selected == 0 => self.selected = count - 1,
                 Focus::List if selected == 0 || count == 0 => {
                     panel.focus = *rows.last().expect("effort row");
                 }
@@ -1207,6 +1480,7 @@ impl Modal {
                 focus => panel.focus = next_row(focus, false).unwrap_or(Focus::List),
             },
             KeyCode::Down if !ctrl && !alt => match panel.focus {
+                Focus::List if catalog.is_some() && selected + 1 >= count => self.selected = 0,
                 Focus::List if count == 0 || selected + 1 >= count => panel.focus = rows[0],
                 Focus::List => self.selected = selected + 1,
                 focus => {
@@ -1248,6 +1522,9 @@ impl Modal {
                 panel.automatic_context(state, target.as_ref());
             }
             KeyCode::Home | KeyCode::End if panel.focus == Focus::Effort => {}
+            KeyCode::Enter if catalog.is_some() => {
+                return catalog.map_or(Effect::Stay, Effect::Catalog);
+            }
             KeyCode::Enter => {
                 // A probe sets the local ceiling, so a local ceiling chosen
                 // while it runs is dropped.
@@ -1308,6 +1585,7 @@ impl Modal {
         let local_context = panel
             .and_then(|panel| panel.target(state))
             .is_none_or(|model| model.external.is_none());
+        let catalog = self.highlighted_catalog(state);
         let (title, context, hint) = match &self.mode {
             Mode::Panel(panel) => (
                 "Select Model",
@@ -1321,6 +1599,16 @@ impl Modal {
                 .to_owned(),
                 Line::styled(
                     match panel.focus {
+                        Focus::List
+                            if catalog
+                                .as_ref()
+                                .is_some_and(|row| row.state == CatalogModelState::Installed) =>
+                        {
+                            " ↑↓ navigate · enter how to switch · escape cancel"
+                        }
+                        Focus::List if catalog.is_some() => {
+                            " ↑↓ navigate · enter copy command · escape cancel"
+                        }
                         Focus::List => " ↑↓ navigate · enter apply · escape cancel",
                         Focus::Context if local_context && probing => {
                             " probing… · ↑↓ navigate · enter apply · escape cancel"
@@ -1374,8 +1662,9 @@ impl Modal {
         ];
         let cursor = (view.cursor.0.saturating_add(2), 3);
         let items = self.items(state);
+        let note = self.catalog_note();
         let chrome = if panel.is_some() {
-            PANEL_CHROME_ROWS
+            PANEL_CHROME_ROWS + u16::from(note.is_some())
         } else {
             10
         };
@@ -1383,8 +1672,9 @@ impl Modal {
         let total = items.len();
         let selected = self.selected.min(total.saturating_sub(1));
         // The panel marks only the model its rows apply to, which may be
-        // hidden by the search.
+        // hidden by the search, or the curated model the list highlights.
         let marked = match panel {
+            Some(_) if catalog.is_some() => Some(selected),
             Some(panel) => panel.target(state).and_then(|target| {
                 items
                     .iter()
@@ -1393,10 +1683,31 @@ impl Modal {
             None => Some(selected),
         };
         let list_focused = panel.is_none_or(|panel| panel.focus == Focus::List);
-        let start = selected
+        let lines = list_lines(&items, limit);
+        let at = lines
+            .iter()
+            .position(|line| matches!(line, ListLine::Item(index) if *index == selected))
+            .unwrap_or(0);
+        let start = at
             .saturating_sub(limit / 2)
-            .min(total.saturating_sub(limit));
-        for (index, item) in items.iter().enumerate().skip(start).take(limit) {
+            .min(lines.len().saturating_sub(limit));
+        let mut window = &lines[start..lines.len().min(start + limit)];
+        // A header whose rows are all below the window says nothing.
+        if let [rest @ .., ListLine::Header(_)] = window {
+            window = rest;
+        }
+        for line in window {
+            let index = match line {
+                ListLine::Header(header) => {
+                    rows.push(Line::styled(
+                        format!("  {}", safe_text(header)),
+                        muted.add_modifier(Modifier::BOLD),
+                    ));
+                    continue;
+                }
+                ListLine::Item(index) => *index,
+            };
+            let item = &items[index];
             // While a panel row has focus, a quieter marker keeps the model
             // that row applies to identifiable without color.
             let select = match (marked == Some(index), list_focused) {
@@ -1422,8 +1733,11 @@ impl Modal {
         }
         if total == 0 {
             rows.push(Line::styled("  No matches", muted));
-        } else if total > limit {
+        } else if lines.len() > limit {
             rows.push(Line::styled(format!("  ({}/{total})", selected + 1), muted));
+        }
+        if let Some(note) = note {
+            rows.push(Line::styled(format!("  {note}"), muted));
         }
         if let Mode::Scope { enabled } = &self.mode
             && enabled.is_empty()
@@ -1455,6 +1769,18 @@ impl Modal {
         let accent = role("accent");
         let selected_style = accent.add_modifier(Modifier::BOLD);
         let width = usize::from(width);
+        // A curated model the daemon does not serve has no effort or
+        // context of its own, so the rows dim while it is highlighted.
+        let catalog = self.highlighted_catalog(state);
+        let dimmed = |line: Line<'static>| match catalog {
+            Some(_) => Line::from(
+                line.spans
+                    .into_iter()
+                    .map(|span| Span::styled(span.content, role("dim")))
+                    .collect::<Vec<_>>(),
+            ),
+            None => line,
+        };
         let cursor =
             |focus: Focus| Span::styled(if panel.focus == focus { "→ " } else { "  " }, accent);
         let label = |text: &'static str, focus: Focus| {
@@ -1484,7 +1810,7 @@ impl Modal {
             }
             None => effort.push(Span::styled("not supported by this model", muted)),
         }
-        rows.push(Line::from(effort));
+        rows.push(dimmed(Line::from(effort)));
         let context = context_view(state, model);
         if let Some(view) = &context {
             let mut slider = vec![cursor(Focus::Context), label("Context", Focus::Context)];
@@ -1506,10 +1832,11 @@ impl Modal {
                     slider.push(Span::styled(format!(" {tag}"), muted));
                 }
             }
-            rows.push(Line::from(slider));
+            rows.push(dimmed(Line::from(slider)));
         }
         rows.push(Line::raw(""));
         let detail = match panel.focus {
+            Focus::List if catalog.is_some() => catalog.as_ref().map(CatalogRow::detail),
             Focus::List => model.map(|model| {
                 // Through the Codex pipe or the Claude-session transport the
                 // login is the CLI's own: say whose, and the plan usage it
@@ -1557,6 +1884,8 @@ impl Modal {
         };
         let mut notes: Vec<String> = detail.into_iter().collect();
         match &context {
+            // The ceiling notes are about the model the rows apply to.
+            _ if catalog.is_some() => {}
             Some(view) if view.external => notes.push(view.reason.clone()),
             Some(view) => {
                 // The chat-level fields describe the chat's current model.
@@ -1609,6 +1938,34 @@ impl Modal {
             }
         }
     }
+}
+
+/// One line of the panel's list.
+enum ListLine<'a> {
+    Header(&'a str),
+    Item(usize),
+}
+
+/// The list's lines: each section's header above its first row. When the
+/// headers alone would push rows out of a window of `limit` lines, as on a
+/// 24-row terminal, the rows go without them; each row's description still
+/// says whether its model is installed.
+fn list_lines(items: &[Item], limit: usize) -> Vec<ListLine<'_>> {
+    let mut lines = Vec::new();
+    let mut section = None;
+    for (index, item) in items.iter().enumerate() {
+        if section != Some(&item.section) {
+            section = Some(&item.section);
+            if let Some(header) = item.section.header() {
+                lines.push(ListLine::Header(header));
+            }
+        }
+        lines.push(ListLine::Item(index));
+    }
+    if lines.len() > limit && items.len() <= limit {
+        lines.retain(|line| matches!(line, ListLine::Item(_)));
+    }
+    lines
 }
 
 fn page(selected: usize, count: usize, up: bool) -> usize {
@@ -1939,7 +2296,7 @@ fn cycle_index(current: Option<usize>, count: usize, backwards: bool) -> Option<
     }
 }
 
-fn model_item(model: &ChatModel, marked: bool) -> Item {
+fn model_item(model: &ChatModel, marked: bool, section: Section) -> Item {
     let label = model.label();
     let name = if model.name == model.id || model.name == label {
         ""
@@ -1958,7 +2315,8 @@ fn model_item(model: &ChatModel, marked: bool) -> Item {
         ""
     };
     Item {
-        value: ChatModelChange::Model(model.id.clone()),
+        value: Value::Change(ChatModelChange::Model(model.id.clone())),
+        section,
         label: label.to_owned(),
         description: if name.is_empty() {
             format!("[{}]{untested}", model.provider)
@@ -1968,6 +2326,77 @@ fn model_item(model: &ChatModel, marked: bool) -> Item {
         marked,
         // The search covers `provider/label` and the name (EP §6.1).
         search: format!("{}/{} {}", model.provider, label, model.name).to_lowercase(),
+    }
+}
+
+/// The panel's rows with a catalog: the daemon's local models, then the
+/// downloaded curated models it does not serve, under Installed; each
+/// external provider's models under the provider's name; then, for a
+/// managed engine, the curated models not installed under Available.
+fn sectioned_items(state: &ChatModelState, catalog: &ModelCatalog) -> Vec<Item> {
+    let mut installed = Vec::new();
+    let mut providers: Vec<String> = Vec::new();
+    let mut external = Vec::new();
+    for model in &state.models {
+        let marked = model.id == state.display.model;
+        let Some(info) = &model.external else {
+            installed.push(model_item(model, marked, Section::Installed));
+            continue;
+        };
+        let name = info.provider_id.label().to_owned();
+        let index = match providers.iter().position(|provider| *provider == name) {
+            Some(index) => index,
+            None => {
+                providers.push(name.clone());
+                providers.len() - 1
+            }
+        };
+        external.push(model_item(model, marked, Section::Provider(index, name)));
+    }
+    let mut available = Vec::new();
+    if let ModelCatalog::Managed(models) = catalog {
+        let served = |id: &str| {
+            state
+                .models
+                .iter()
+                .any(|model| model.external.is_none() && model.id == id)
+        };
+        for model in models.iter().filter(|model| !served(&model.id)) {
+            let row = CatalogRow {
+                id: model.id.clone(),
+                name: model.name.clone(),
+                size: model.size.clone(),
+                state: model.state.clone(),
+            };
+            if row.state == CatalogModelState::Installed {
+                installed.push(catalog_item(row, Section::Installed));
+            } else {
+                available.push(catalog_item(row, Section::Available));
+            }
+        }
+    }
+    installed.extend(external);
+    installed.extend(available);
+    installed
+}
+
+fn catalog_item(row: CatalogRow, section: Section) -> Item {
+    // Short enough for an 80-column row: the highlighted row's detail line
+    // says the rest.
+    let state = match &row.state {
+        CatalogModelState::Installed => "downloaded".to_owned(),
+        CatalogModelState::NotDownloaded => "not installed".to_owned(),
+        CatalogModelState::Partial(present) => format!("partial {present}"),
+        CatalogModelState::Unknown(_) => "could not check".to_owned(),
+    };
+    let description = format!("{} · {} · {state}", row.name, row.size);
+    Item {
+        label: row.id.clone(),
+        search: format!("{} {}", row.id, row.name).to_lowercase(),
+        description,
+        marked: false,
+        section,
+        value: Value::Catalog(row),
     }
 }
 
@@ -2060,8 +2489,8 @@ fn edit_scope(
 }
 
 fn model_id(item: &Item) -> Option<&String> {
-    match &item.value {
-        ChatModelChange::Model(id) => Some(id),
+    match item.change() {
+        Some(ChatModelChange::Model(id)) => Some(id),
         _ => None,
     }
 }

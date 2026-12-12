@@ -1,0 +1,24 @@
+ extend Quip.
+
+
+────────────────────────────────────────────────────────────────────────────────
+
+ Select Model
+ Models available from this daemon
+>
+
+  ✓ qwen4-abliterated  Qwen4 35B A3B Uncensored (8-bit)  [oMLX]
+    claude-opus-5-5  Claude Opus 5.5  [Claude]
+→   qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · partial 12.3 GB
+
+  Effort   off · low · ●high · xhigh
+  Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)
+
+  Qwen4 35B A3B Standard (8-bit) is partly downloaded (12.3 GB of 62.1 GB).
+  Run `quip model download qwen4-standard` in a terminal to finish and verify
+  it. Then switch to it in /settings under Model for all Quip agents.
+
+ ↑↓ navigate · enter copy command · escape cancel
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                 (oMLX) qwen4-abliterated • high
