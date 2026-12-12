@@ -4524,23 +4524,26 @@ values in their own processes, and the model sees only what the tools print.
 
 `crates/quip-cli/tests/environment_privacy.rs` checks this end to end with
 the `quip` binary. Three terminals set random markers: two variables with the
-same value, a value with a quote, a line break and a brace, and a variable
-whose name holds a marker. A daemon started without them runs a chat through
-a turn, a refresh, a turn after it, a goal and its continuation, and an agent
-that pauses because its snapshot is gone, which wakes its parent; the bash
-tool, an MCP server and an extension each check that both variables match,
-without printing them. The CLI then lists and purges snapshots, is refused
-with typed details, and exports the chat as HTML, JSONL, and Claude Code and
-Codex sessions. The bytes on the daemon's socket in both directions, the
-requests the fake model received, the MCP server's and the extension's
-protocol messages, the daemon's standard output and error, every command's
-output, the journal's files and values read while the daemon runs after each
-stage, since stopping it empties the write-ahead log, and every file under
-the test's temporary root except the snapshot store are searched for the
-markers: raw, base64 encoded at each offset, and as the JSON array of numbers
-the snapshot store writes, and in the journal and its backups also value by
-value. The dry run's output may hold the marked
-name but no value. In the terminal client,
+same value, a value with a quote, a line break and a brace, a variable whose
+name holds a marker, and markers in the paths that `SHELL`, `PATH` and
+`TMPDIR` name, which the daemon and its tools use. A daemon started without
+them runs a chat through a turn, a refresh, a turn after it, a goal and its
+continuation, and an agent that pauses because its snapshot is gone, which
+wakes its parent; the bash tool, run by the marked shell, an MCP server and
+an extension each check that both variables match, without printing them.
+The CLI is then refused with typed details, among them a refresh whose
+`SHELL` names no file under a marked path and a chat whose marked shell is
+gone, whose goal blocks; lists and purges snapshots; and exports the chat as
+HTML, JSONL, and Claude Code and Codex sessions. The bytes on the daemon's
+socket in both directions, the requests the fake model received, the MCP
+server's and the extension's protocol messages, the daemon's standard output
+and error, every command's output, the journal's files and values read while
+the daemon runs after each stage, since stopping it empties the write-ahead
+log, and every file under the test's temporary root except the snapshot
+store are searched for the markers: raw, base64 encoded at each offset, and
+as the JSON array of numbers the snapshot store writes, and in the journal
+and its backups also value by value. The dry run's output may hold the
+marked name but no value. In the terminal client,
 `env_shows_no_name_or_value_of_the_snapshot_or_this_terminal` checks the
 `/env` screen the same way. The suite uses a temporary root under `/tmp`, for
 a short socket path, and a loopback fake model, and takes about ten seconds.

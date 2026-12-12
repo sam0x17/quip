@@ -1,15 +1,18 @@
 //! Environment snapshot values never leave the private environment store.
 //!
 //! Each terminal the test plays has random markers in its environment: two
-//! variables with the same value, a value that would break naive JSON, and a
-//! variable whose name holds a marker. A private daemon, started with none
-//! of them, runs a chat through a turn, a refresh, a turn after it, a goal
-//! and its continuation, and an agent that pauses because its snapshot is
-//! gone, which wakes its parent, and runs its turn once bound again. The
-//! bash tool, an MCP server and an extension each check the values without
-//! printing them. The CLI then lists and purges snapshots, is refused with
-//! typed details, and exports the chat as HTML, JSONL and Claude Code and
-//! Codex sessions.
+//! variables with the same value, a value that would break naive JSON, a
+//! variable whose name holds a marker, and markers in the paths that
+//! `SHELL`, `PATH` and `TMPDIR` name, which the daemon and its tools use. A
+//! private daemon, started with none of them, runs a chat through a turn, a
+//! refresh, a turn after it, a goal and its continuation, and an agent that
+//! pauses because its snapshot is gone, which wakes its parent, and runs its
+//! turn once bound again. The bash tool, run by the marked shell, an MCP
+//! server and an extension each check the values without printing them. The
+//! CLI is then refused with typed details, also for a refresh whose `SHELL`
+//! names no file and for a chat whose shell is gone, whose goal blocks; lists
+//! and purges snapshots; and exports the chat as HTML, JSONL and Claude Code
+//! and Codex sessions.
 //!
 //! Every byte that crossed the daemon's socket in either direction, every
 //! request the fake model endpoint received, the MCP server's and the
@@ -66,6 +69,9 @@ const BASH_CHECK: &str = r#"hostile=$(printf '"\n }%s' "$QUIP_PRIVACY_TAIL"); te
 /// The probes' check, which sets `verdict`.
 const PROBE_CHECK: &str = r#"if test -n "$QUIP_PRIVACY_MARKER" && test "$QUIP_PRIVACY_MARKER" = "$QUIP_PRIVACY_EXPECTED"; then verdict=env-ok; else verdict=env-missing; fi"#;
 
+/// The terminals' shell, at a path that holds a marker.
+const SHELL_SCRIPT: &str = "#!/bin/sh\nexec /bin/sh \"$@\"\n";
+
 /// 32 random hexadecimal digits.
 fn marker() -> String {
     let mut bytes = [0u8; 16];
@@ -77,13 +83,21 @@ fn marker() -> String {
 }
 
 /// The marker values of terminals A, B and C, the marker every terminal
-/// puts after its hostile value, and the marker in a variable's name.
+/// puts after its hostile value, the marker in a variable's name, and the
+/// markers in the paths that some variables name.
 struct Markers {
     a: String,
     b: String,
     c: String,
     tail: String,
     name: String,
+    /// In the path `SHELL` names, which the daemon checks at a refresh and
+    /// before each turn.
+    shell: String,
+    /// In the directory `PATH` names first.
+    path: String,
+    /// In the directory `TMPDIR` names.
+    tmp: String,
 }
 
 impl Markers {
@@ -95,16 +109,37 @@ impl Markers {
             tail: marker(),
             // Variable names are upper case.
             name: marker().to_uppercase(),
+            shell: marker(),
+            path: marker(),
+            tmp: marker(),
         }
     }
 
     /// Every marker that must stay in the snapshot store.
-    fn all(&self) -> [&str; 5] {
-        [&self.a, &self.b, &self.c, &self.tail, &self.name]
+    fn all(&self) -> [&str; 8] {
+        [
+            &self.a,
+            &self.b,
+            &self.c,
+            &self.tail,
+            &self.name,
+            &self.shell,
+            &self.path,
+            &self.tmp,
+        ]
     }
 
-    fn values(&self) -> [&str; 4] {
-        [&self.a, &self.b, &self.c, &self.tail]
+    /// Every marker in a value, which the refresh dry run must not print.
+    fn values(&self) -> [&str; 7] {
+        [
+            &self.a,
+            &self.b,
+            &self.c,
+            &self.tail,
+            &self.shell,
+            &self.path,
+            &self.tmp,
+        ]
     }
 
     fn named(&self) -> String {
@@ -295,10 +330,22 @@ impl Fixture {
             .tempdir_in("/tmp")
             .unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let markers = Markers::new();
         for name in [
             "work", "home", "bin", "tmp", "claude", "codex", "protocol", "exports", "logs",
             "config",
-        ] {
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain(
+            [
+                ("bin", &markers.path),
+                ("tmp", &markers.tmp),
+                ("shell", &markers.shell),
+                ("gone", &markers.shell),
+            ]
+            .map(|(name, marker)| format!("{name}-{marker}")),
+        ) {
             std::fs::create_dir(root.path().join(name)).unwrap();
         }
         std::fs::set_permissions(
@@ -306,14 +353,28 @@ impl Fixture {
             std::fs::Permissions::from_mode(0o700),
         )
         .unwrap();
-        for (name, script) in [("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX)] {
-            let path = root.path().join("bin").join(name);
+        let executable = |path: PathBuf, script: &str| {
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for directory in ["bin".to_owned(), format!("bin-{}", markers.path)] {
+            for (name, script) in [("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX)] {
+                executable(root.path().join(&directory).join(name), script);
+            }
+        }
+        // A shell of its own, so its path holds a marker; a script rather
+        // than a link keeps the marker in its canonical path too.
+        for directory in ["shell", "gone"] {
+            executable(
+                root.path()
+                    .join(format!("{directory}-{}", markers.shell))
+                    .join("sh"),
+                SHELL_SCRIPT,
+            );
         }
         let fixture = Self {
             root,
-            markers: Markers::new(),
+            markers,
             outputs: Mutex::new(Vec::new()),
             live_pages: Mutex::new(Vec::new()),
             live_values: Mutex::new(Vec::new()),
@@ -326,6 +387,18 @@ impl Fixture {
         std::fs::canonicalize(self.root.path().join(name)).unwrap()
     }
 
+    /// The canonical path of the terminals' directory `name`, whose name
+    /// holds its marker.
+    fn marked(&self, name: &str) -> PathBuf {
+        let marker = match name {
+            "bin" => &self.markers.path,
+            "tmp" => &self.markers.tmp,
+            "shell" | "gone" => &self.markers.shell,
+            _ => unreachable!("{name}"),
+        };
+        self.path(&format!("{name}-{marker}"))
+    }
+
     fn state(&self) -> PathBuf {
         self.root.path().join("state")
     }
@@ -334,7 +407,7 @@ impl Fixture {
         RuntimePaths::new(self.state(), self.root.path().join("config")).unwrap()
     }
 
-    /// What every process here has, with no marker.
+    /// What the daemon has, with no marker.
     fn plain(&self) -> Environment {
         let path = |name: &str| self.path(name).to_str().unwrap().to_owned();
         vec![
@@ -347,17 +420,15 @@ impl Fixture {
     /// The environment of a terminal whose snapshot is labelled `label` and
     /// whose marker variables hold `value`.
     fn terminal(&self, label: &str, value: &str) -> Environment {
-        let mut variables = self.plain();
-        variables.extend([
-            ("SHELL".into(), "/bin/sh".into()),
-            (
-                "CLAUDE_CONFIG_DIR".into(),
-                self.path("claude").to_str().unwrap().into(),
-            ),
-            (
-                "CODEX_HOME".into(),
-                self.path("codex").to_str().unwrap().into(),
-            ),
+        let marked = |name: &str| self.marked(name).to_str().unwrap().to_owned();
+        let path = |name: &str| self.path(name).to_str().unwrap().to_owned();
+        vec![
+            ("HOME".into(), path("home")),
+            ("PATH".into(), format!("{}:/usr/bin:/bin", marked("bin"))),
+            ("TMPDIR".into(), marked("tmp")),
+            ("SHELL".into(), format!("{}/sh", marked("shell"))),
+            ("CLAUDE_CONFIG_DIR".into(), path("claude")),
+            ("CODEX_HOME".into(), path("codex")),
             ("QUIP_PRIVACY_MARKER".into(), value.into()),
             ("QUIP_PRIVACY_EXPECTED".into(), value.into()),
             ("QUIP_PRIVACY_SNAPSHOT".into(), label.into()),
@@ -367,8 +438,18 @@ impl Fixture {
             ),
             ("QUIP_PRIVACY_TAIL".into(), self.markers.tail.clone()),
             (self.markers.named(), value.into()),
-        ]);
-        variables
+        ]
+    }
+
+    /// `terminal` with `SHELL` set to `shell`.
+    fn with_shell(terminal: &Environment, shell: &str) -> Environment {
+        let mut terminal = terminal.clone();
+        for (name, value) in &mut terminal {
+            if name == "SHELL" {
+                *value = shell.into();
+            }
+        }
+        terminal
     }
 
     fn command(&self, environment: &Environment) -> Process {
@@ -1200,8 +1281,8 @@ async fn a_child_pauses_and_resumes(scene: &Scene) -> String {
 }
 
 /// Refusals with a typed detail: a chat whose snapshot is gone, one whose
-/// directory is gone, and a refresh from a terminal whose `SHELL` is not a
-/// file.
+/// directory is gone, a refresh from a terminal whose `SHELL` is not a file,
+/// and a chat whose shell is gone, whose goal blocks instead.
 async fn refusals_carry_typed_details(scene: &Scene) {
     let (fixture, paths) = (&scene.fixture, &scene.paths);
     let broken = scene.new_chat(&scene.work).await;
@@ -1238,17 +1319,67 @@ async fn refusals_carry_typed_details(scene: &Scene) {
         "{error:?}"
     );
 
-    let mut no_shell = scene.terminal_b.clone();
-    for (name, value) in &mut no_shell {
-        if name == "SHELL" {
-            *value = "/nonexistent/shell".into();
-        }
-    }
+    let no_shell = Fixture::with_shell(
+        &scene.terminal_b,
+        &format!("/nonexistent/{}/sh", fixture.markers.shell),
+    );
     let output = fixture.run(
         &no_shell,
         &["session", "refresh-env", &scene.root.to_string()],
     );
     assert_eq!(output.status.code(), Some(3), "{output:?}");
+
+    // A chat whose shell is gone by its first turn.
+    let shell = fixture.marked("gone").join("sh");
+    let gone = Fixture::with_shell(&scene.terminal_b, shell.to_str().unwrap());
+    let receipt = fixture.json(
+        &gone,
+        &["session", "new", "--cwd", scene.work.to_str().unwrap()],
+    );
+    let shell_gone = chat(paths, receipt_id(&receipt)).await;
+    std::fs::remove_file(&shell).unwrap();
+    let error = refusal(paths, begin(&shell_gone)).await;
+    assert!(
+        matches!(
+            error.detail,
+            Some(ErrorDetail::EnvironmentUnavailable {
+                problem: EnvironmentProblem::InvalidShell,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    let id = shell_gone.id.to_string();
+    let output = fixture.run(&gone, &["session", "prompt", &id, "CHECK-ENV"]);
+    assert!(!output.status.success(), "{output:?}");
+    // Its goal blocks with the refusal's message as the detail.
+    fixture.json(&gone, &["goal", &id, "create", "CHECK-ENV without a shell"]);
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let ServerResult::Goal(Some(view)) = request(
+            paths,
+            ClientAction::GetGoal {
+                session_id: shell_gone.id,
+                goal_id: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected the goal");
+        };
+        let reason = view.reason.unwrap_or_default();
+        if reason.contains("DependencyId(3)") {
+            assert!(reason.contains("The captured SHELL"), "{reason}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the goal did not block: {reason}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fixture.json(&gone, &["goal", &id, "status"]);
+    fixture.json(&gone, &["goal", &id, "cancel"]);
 }
 
 /// Every regular file under `directory`, except under `skip`.
@@ -1472,6 +1603,7 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
         fixture.markers.b.as_str(),
         &fixture.markers.tail,
         &fixture.markers.name,
+        &fixture.markers.shell,
     ] {
         assert!(holds(&stored, &[marker]).is_some());
     }
