@@ -1381,20 +1381,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     )
                     .await
                 } else if let ClientAction::DeliverExternalMail(delivery) = &request.action {
-                    // gent-host: a daemon with no engine keeps the mail for
-                    // one that has.
-                    let delivery = delivery.as_ref().clone();
-                    journal
-                        .call(move |store| {
-                            store.deliver_external(
-                                &delivery,
-                                &crate::execution::external_mail_policy(),
-                                crate::now_ms(),
-                            )
-                        })
-                        .await
-                        .map(|outcome| ServerResult::ExternalMail(Box::new(outcome)))
-                        .map_err(store_error)
+                    crate::execution::deliver_external_without_engine(journal, delivery).await
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,

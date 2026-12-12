@@ -336,46 +336,77 @@ mod tests {
 
     #[test]
     fn only_a_chat_scoped_stdio_server_is_marked_as_serving_one_chat() {
-        let chat: Vec<(OsString, OsString)> = vec![
-            ("PATH".into(), "/usr/bin".into()),
-            ("QUIP_MCP_SCOPE".into(), "chat".into()),
-            (
-                "QUIP_SESSION_ID".into(),
-                "11111111-2222-4333-8444-555555555555".into(),
-            ),
-            ("QUIP_HOME".into(), "/state".into()),
-            ("QUIP_CONFIG_HOME".into(), "/config".into()),
-        ];
-        for (scope, marker) in [
-            (McpConnectionScope::Root, None),
-            (McpConnectionScope::Chat, Some("chat")),
-        ] {
-            for inherit_environment in [None, Some(vec!["QUIP_MCP_SCOPE".into()])] {
-                let server = McpServerSettings::Stdio {
-                    enabled: true,
-                    executable: "/bin/sh".into(),
-                    cwd: "/".into(),
-                    args: Vec::new(),
-                    inherit_environment,
-                    connection_scope: scope,
-                };
-                let McpEndpoint::Stdio { environment, .. } = server.endpoint(&chat).unwrap() else {
-                    panic!("a stdio endpoint");
-                };
-                let values: Vec<_> = environment
-                    .iter()
-                    .filter(|(key, _)| key == "QUIP_MCP_SCOPE")
-                    .map(|(_, value)| value.to_str().unwrap())
-                    .collect();
-                assert_eq!(values, marker.into_iter().collect::<Vec<_>>(), "{scope:?}");
-                assert!(
-                    environment
+        // The chat's environment forges the marker with every value, and an
+        // inherit_environment list may name it: a chat-scoped server gets
+        // exactly one `chat`, any other gets none.
+        for forged in ["chat", "root", "x", ""] {
+            let chat: Vec<(OsString, OsString)> = vec![
+                ("PATH".into(), "/usr/bin".into()),
+                ("QUIP_MCP_SCOPE".into(), forged.into()),
+                (
+                    "QUIP_SESSION_ID".into(),
+                    "11111111-2222-4333-8444-555555555555".into(),
+                ),
+                ("QUIP_HOME".into(), "/state".into()),
+                ("QUIP_CONFIG_HOME".into(), "/config".into()),
+            ];
+            for (scope, marker) in [
+                (McpConnectionScope::Root, None),
+                (McpConnectionScope::Chat, Some("chat")),
+            ] {
+                for inherit_environment in [
+                    None,
+                    Some(vec!["QUIP_MCP_SCOPE".into()]),
+                    Some(vec!["PATH".into(), "QUIP_MCP_SCOPE".into()]),
+                ] {
+                    let server = McpServerSettings::Stdio {
+                        enabled: true,
+                        executable: "/bin/sh".into(),
+                        cwd: "/".into(),
+                        args: Vec::new(),
+                        inherit_environment,
+                        connection_scope: scope,
+                    };
+                    let McpEndpoint::Stdio { environment, .. } = server.endpoint(&chat).unwrap()
+                    else {
+                        panic!("a stdio endpoint");
+                    };
+                    let values: Vec<_> = environment
                         .iter()
-                        .any(|(key, value)| key == "QUIP_SESSION_ID"
-                            && value == "11111111-2222-4333-8444-555555555555")
-                );
+                        .filter(|(key, _)| key == "QUIP_MCP_SCOPE")
+                        .map(|(_, value)| value.to_str().unwrap())
+                        .collect();
+                    assert_eq!(
+                        values,
+                        marker.into_iter().collect::<Vec<_>>(),
+                        "{scope:?} with {forged:?}"
+                    );
+                    assert!(
+                        environment
+                            .iter()
+                            .any(|(key, value)| key == "QUIP_SESSION_ID"
+                                && value == "11111111-2222-4333-8444-555555555555")
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_missing_stdio_field_is_named() {
+        let base = Settings::default().to_toml().unwrap();
+        let without_cwd = format!(
+            "{base}\n[mcp.servers.gent]\ntransport = \"stdio\"\nenabled = true\nexecutable = \"/bin/sh\"\n"
+        );
+        let error = Settings::from_toml(&without_cwd).err().unwrap();
+        assert!(
+            matches!(&error, SettingsError::MissingSetting(name) if name == "cwd"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "invalid settings: `cwd` is required but missing"
+        );
     }
 
     fn http(auth: Option<AuthReference>) -> McpServerSettings {

@@ -38,6 +38,20 @@ impl Supervisor {
                     .await
                     .ok()
                     .flatten();
+                // Where the mail stands after that pass: staged in the turn
+                // it started, or still pending when the daemon had no room
+                // for that turn yet, such as while the chat's working
+                // directory is busy.
+                let view = self.mail_views().view();
+                if let Ok(Some(state)) = self
+                    .journal
+                    .call(move |store| {
+                        store.external_mail_state(session, mail, view, crate::now_ms())
+                    })
+                    .await
+                {
+                    receipt.state = Some(state);
+                }
             }
         }
         Ok(ServerResult::ExternalMail(Box::new(
@@ -49,8 +63,22 @@ impl Supervisor {
 /// The policy a daemon with no engine accepts external mail under: it starts
 /// no turns, so mail to an idle chat is held until a daemon with an engine
 /// opens the journal.
-pub(crate) fn stopped_policy() -> AgentPolicy {
+fn stopped_policy() -> AgentPolicy {
     let mut policy = AgentPolicy::new(String::new());
     policy.engine_available = false;
     policy
+}
+
+/// Accept external mail in a daemon with no engine, which keeps it for one
+/// that has.
+pub(crate) async fn deliver_without_engine(
+    journal: &JournalHandle,
+    request: &ExternalMailRequest,
+) -> std::result::Result<ServerResult, ProtocolError> {
+    let request = request.clone();
+    journal
+        .call(move |store| store.deliver_external(&request, &stopped_policy(), crate::now_ms()))
+        .await
+        .map(|outcome| ServerResult::ExternalMail(Box::new(outcome)))
+        .map_err(store_error)
 }

@@ -18,7 +18,9 @@ use quip_runtime::{
 use quip_test_support::{mcp::StdioScript, script};
 use std::{collections::BTreeMap, path::Path};
 
-/// A chat whose captured environment forges every variable Quip owns.
+/// A chat whose captured environment forges every variable Quip owns. The
+/// forged scope marker is `root`, so a chat-scoped server's `chat` can only
+/// be Quip's own; a project's `env` forges `chat` below.
 async fn forged_chat(fixture: &Fixture, client: &mut Client) -> Session {
     fixture
         .session_with_environment(
@@ -30,7 +32,7 @@ async fn forged_chat(fixture: &Fixture, client: &mut Client) -> Session {
                 ("QUIP_SESSION_ID".into(), "forged-session".into()),
                 ("QUIP_HOME".into(), "/forged/state".into()),
                 ("QUIP_CONFIG_HOME".into(), "/forged/config".into()),
-                ("QUIP_MCP_SCOPE".into(), "chat".into()),
+                ("QUIP_MCP_SCOPE".into(), "root".into()),
             ],
         )
         .await
@@ -325,7 +327,9 @@ async fn configured_instructions_reach_the_model_and_leave_with_their_server() {
     )])
     .unwrap();
     assert!(section.starts_with("MCP server instructions\n\nThe user configured"));
-    assert!(section.contains("Server \"gent\" (tools mcp__gent__*):\n"));
+    assert!(section.contains(&format!(
+        "\n<mcp_server_instructions server=\"gent\" tools=\"mcp__gent__*\">\n{GENT_NOTES}\n</mcp_server_instructions>"
+    )));
     assert_eq!(system(&second), format!("{without}\n\n{section}"));
 
     // Switched off, the server takes its instructions with its tools.
@@ -366,15 +370,15 @@ async fn long_instructions_are_cut_and_the_section_has_a_limit() {
         section.len()
     );
     let (_, a) = section
-        .split_once("Server \"a\" (tools mcp__a__*):\n")
+        .split_once("<mcp_server_instructions server=\"a\" tools=\"mcp__a__*\">\n")
         .unwrap();
     let (kept, rest) = a.split_once('\n').unwrap();
     assert!(kept.len() < 16 * 1024 && kept.bytes().all(|byte| byte == b'x'));
     assert!(
-        rest.starts_with("[Instructions cut at 16 KiB.]"),
+        rest.starts_with("[Instructions cut at 16 KiB.]\n</mcp_server_instructions>"),
         "{rest:.80}"
     );
-    assert!(!section.contains("Server \"b\""));
+    assert!(!section.contains("server=\"b\""));
     assert!(section.ends_with("Instructions left out for lack of room: \"b\", \"c\"."));
     daemon.stop().await;
 }

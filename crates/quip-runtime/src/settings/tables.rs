@@ -30,7 +30,7 @@
 
 use super::{
     ExtensionsSettings, McpSettings, SETTINGS_SCHEMA_VERSION, Settings, SettingsError,
-    SettingsResult, SettingsStore, filesystem::FileKey, store::racy, unknown_setting,
+    SettingsResult, SettingsStore, decode_error, filesystem::FileKey, store::racy, unknown_setting,
 };
 use quip_types::{AgentFileAccess, AgentSettings, AgentWorkspaceChoice};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -621,13 +621,7 @@ fn parse_table<T: DeserializeOwned + Default>(bytes: &[u8], name: &str) -> Setti
     };
     let mut root = DocumentMut::new();
     *root.as_table_mut() = table;
-    toml_edit::de::from_document(root).map_err(|error| {
-        unknown_setting(error.message())
-            .map(SettingsError::UnknownSetting)
-            .unwrap_or(SettingsError::Invalid(
-                "unknown fields or invalid field types",
-            ))
-    })
+    toml_edit::de::from_document(root).map_err(|error| decode_error(error.message()))
 }
 
 fn syntax(text: &str, span: Option<Range<usize>>) -> String {

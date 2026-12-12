@@ -11,7 +11,7 @@ mod jobs;
 mod mcp_controls;
 pub(crate) mod reload;
 mod user_shell;
-pub(crate) use agents::{MailViews, external_mail_policy};
+pub(crate) use agents::{MailViews, deliver_external_without_engine};
 pub(crate) use branch_summary::SummaryHistory;
 pub(crate) use chat_models::{BackendModels, DaemonDisplay, GenerationCapacity, ImportDestination};
 pub use jobs::JobConfig;
