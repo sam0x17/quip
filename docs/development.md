@@ -6570,12 +6570,14 @@ link was never reported. Only a copy of the loaded file's length is read, and
 one discovery reads at most eight skill files' worth of bytes, 16 MiB at the
 default limit, and lists at most as many entries as discovery may to compare
 copies; a copy past those limits, or one that cannot be read, is reported as a
-collision. A project skill counts as a copy only in a folder a trust decision
-trusts, whose project roots come first. In any other folder each project skill
-that a skill of the same name found before it keeps out is reported, the same
-skill or not, so the listing names every skill that trusting the folder would
-let the repository replace. Passing over a copy never changes which one loads:
-that is always the first found.
+collision. In a folder no trust decision trusts, whose project roots come
+after the others, a project skill that a skill from outside them keeps out is
+reported, the same skill or not, so the listing names every skill that
+trusting the folder would let the repository replace. A project skill that
+another project root's copy keeps out is passed over when it is the same
+skill, whether the folder is trusted or not, since trust never changes which
+of the two loads. Passing over a copy never changes which one loads: that is
+always the first found.
 
 The user and project roots follow their own rules. A directory with a
 `SKILL.md` is one skill, and nothing below it is searched. Markdown files

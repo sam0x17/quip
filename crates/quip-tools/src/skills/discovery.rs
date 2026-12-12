@@ -32,11 +32,12 @@ const MAX_COMPARED_DEPTH: usize = 16;
 /// Duplicate names and aliases keep their first entry. A later file with the
 /// same name is reported as a collision unless it is a copy of the skill that
 /// loaded: the same bytes, from the same plugin, and for a `SKILL.md` a
-/// directory with the same files, by name and size. A project skill counts as
-/// a copy only when the project roots come first, so in a folder no trust
-/// decision trusts each project skill that a skill found before it keeps out
-/// is reported. Results are deterministic for a stable directory tree and
-/// settings snapshot.
+/// directory with the same files, by name and size. Unless the project roots
+/// come first, a project skill that a skill from outside them keeps out is
+/// reported even when it is a copy, since trusting the folder would let it
+/// replace that skill; one that another project root's copy keeps out is
+/// passed over, since trust never changes which of those two loads. Results
+/// are deterministic for a stable directory tree and settings snapshot.
 pub fn discover(
     paths: &SkillPaths,
     settings: &SkillSettings,
@@ -464,10 +465,13 @@ impl Walker<'_> {
     /// within [`COMPARED_SKILL_FILES`] skill files and
     /// [`DiscoveryLimits::max_entries`] listed entries for the whole
     /// discovery; a copy past them, or one that cannot be read, counts as
-    /// different. A project skill counts as a copy, or as the skill a copy
-    /// matches, only when the project roots come first, for a folder a trust
-    /// decision trusts; any other folder's project skills are always
-    /// reported. Either way the skill that loaded is the first one found.
+    /// different. In a folder no trust decision trusts, whose project roots
+    /// come after the others, a project skill that a skill from outside the
+    /// project roots keeps out counts as different, identical or not, so the
+    /// listing names each skill that trusting the folder would let the
+    /// project replace; a project skill that another project skill keeps
+    /// out is compared, since trust never changes which of the two loads.
+    /// Either way the skill that loaded is the first one found.
     fn same_as_loaded(
         &mut self,
         name: &str,
@@ -478,10 +482,8 @@ impl Walker<'_> {
         let Some(loaded) = self.catalog.skills.iter().find(|skill| skill.name == name) else {
             return false;
         };
-        let untrusted = |source: &SkillSource| {
-            !self.catalog.paths.project_first && matches!(source, SkillSource::Project { .. })
-        };
-        if untrusted(source) || untrusted(&loaded.source) {
+        let project = |source: &SkillSource| matches!(source, SkillSource::Project { .. });
+        if !self.catalog.paths.project_first && project(source) && !project(&loaded.source) {
             return false;
         }
         if loaded.plugin_root.as_deref() != plugin_root {

@@ -541,10 +541,11 @@ impl Listing<'_> {
         let legacy =
             inventory.prompt_diagnostics.is_empty() && inventory.context_diagnostics.is_empty();
         // The daemon reports a later copy of a skill or template only when
-        // it differs from the one that loaded, or for a skill, when either
-        // is a project's in a folder no trust decision trusts, which the row
-        // counts as differing too; the terminal reports every theme or
-        // keybinding name it finds again.
+        // it differs from the one that loaded, or for a skill, when it is a
+        // project's that a skill from outside the project roots keeps out in
+        // a folder no trust decision trusts, which the row counts as
+        // differing too; the terminal reports every theme or keybinding name
+        // it finds again.
         let differing = |one, many| Copies {
             one,
             many,

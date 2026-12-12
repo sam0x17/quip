@@ -356,8 +356,8 @@ journal format or the library APIs.
   its `SKILL.md` by path, kind and size, and the same plugin. A template file
   reached again through a link is skipped silently too, as a skill file
   already was. A copy that differs is still reported, and so is a project
-  skill in a folder no trust decision trusts, even a copy; the first copy is
-  still the one used.
+  skill that a skill from outside the project keeps out in a folder no trust
+  decision trusts, even a copy; the first copy is still the one used.
 - At 80 columns the startup header's intro wraps between words, and a key
   hint that does not fit beside the logo is left out rather than cut off.
 - `/reload` asks the daemon to reload the chat: it restarts the chat's MCP
