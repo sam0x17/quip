@@ -468,7 +468,13 @@ journal format or the library APIs.
   then uses the largest context that held. Under the default
   `[capacity] auto_probe = "prompt"`, doctor, `quip status`, the update notice
   and a terminal banner offer the probe; nothing runs without you. A
-  `context_tokens` pin keeps its value.
+  `context_tokens` pin keeps its value. The banner reads `Capacity not
+  measured: conservative 262,144-token context. /probe measures it (about 8
+  min).`, one row at 120 columns and two at 80, so the startup header and
+  logo stay on an 80x24 screen. A terminal chat that finds its daemon
+  restarted at a conservative ceiling, as after an automatic update, says
+  once in one row that a longer chat compacts at its next turn; at startup
+  it says so only for a chat already past the ceiling.
 - Model requests differ from 0.1.0 by default, since
   `untrusted_content = "mark"` is the default: the system prompt gains the
   `untrusted_data` section, data arrives inside delimiters, chat-template
