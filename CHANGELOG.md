@@ -37,19 +37,25 @@ journal format or the library APIs.
   `12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s` and `esc stop`, then
   **Verifying model**. Esc asks **Stop download?**: Yes stops the job and
   keeps its files, No goes back, and Keep in background closes the screen
-  while the job runs on. The job belongs to the service, so quitting the
-  terminal leaves it running; the footer shows
+  while the job runs on; Ctrl+C keeps it in the background at once, so a
+  second Ctrl+C quits and leaves the job running. The job belongs to the
+  service, so quitting the terminal leaves it running; the footer shows
   `models: qwen4-standard 23% · 9m`, and `/model` shows the job on its row,
   where Enter opens its progress. **Model installed** offers **Use for all
   agents**, which opens `/settings` on the Model row with the model selected
   (saving there restarts the service to load it), and, for the model the
   settings already run, **Measure capacity**. **Install failed** gives the
   reason and next step with **Try again**, and where Hugging Face failed,
-  **Download in this terminal** copies `quip model download ID`, which can
-  use the Pirate Face mirror that the service never uses. A restarting
-  service is waited for with the same request. An older service keeps the
-  earlier Enter, which copies the command, and says the service is older.
-  Protocol 10 is unchanged.
+  **Copy download command** copies `quip model download ID` to run in
+  another terminal, which can use the Pirate Face mirror that the service
+  never uses. A job that ends while no screen shows it, as one kept in the
+  background or started elsewhere, leaves a notice with how it ended and
+  what to do next, and a failed one shows on its `/model` row. A restarting
+  or stopped service is a state on the screen and in the footer, and an
+  install waits for it with the same request for up to two minutes, also
+  while a chat is open. An older service keeps the earlier Enter, which
+  copies the command, and says the service is older. Protocol 10 is
+  unchanged.
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and
