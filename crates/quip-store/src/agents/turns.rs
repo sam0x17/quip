@@ -967,6 +967,8 @@ mod tests {
             ("latest mail turn", delivery::LATEST_MAIL_TURN, false),
             ("hourly mail turns", delivery::HOURLY_MAIL_TURNS, false),
             ("inbox page", surfaces::INBOX_NEWEST, true),
+            ("owed reply candidates", external::OWED_CANDIDATES, false),
+            ("read in an answer run", external::READ_IN_ANSWER_RUN, false),
         ] {
             let mut statement = store
                 .connection

@@ -1520,8 +1520,9 @@ async fn a_shared_writer_answers_while_its_directory_is_busy_then_works() {
 /// Mail from outside Quip to a shared writer whose directory is busy starts
 /// no answer run: such a run could not reply through the service that
 /// delivered it. When the root's question starts one, it reads both and is
-/// told the reply waits; the work turn it owes then asks for that reply and
-/// does not tell the model to act on the external mail.
+/// told the reply waits; the work turn it owes then asks for that reply by
+/// message ID and sender, and does not tell the model to act on the
+/// external mail.
 #[tokio::test]
 async fn external_mail_read_in_a_busy_answer_run_is_answered_in_the_owed_turn() {
     use super::external_mail::{accepted, deliver, letter};
@@ -1590,8 +1591,12 @@ async fn external_mail_read_in_a_busy_answer_run_is_answered_in_the_owed_turn() 
         ),
         "{opening}"
     );
+    // A note of its own asks for the reply, by message ID and sender.
     assert!(
-        opening.contains("expects a reply could not be answered from that run"),
+        opening.contains(&format!(
+            "[Quip] External message {} from \\\"gent:alice\\\" was read in a one-turn run, which could not reply to it. This message expects a reply: reply now with the tools of the service that delivered it, giving message_id {},",
+            receipt.message_id, receipt.message_id
+        )),
         "{opening}"
     );
     assert!(!opening.contains("with what that mail said"), "{opening}");

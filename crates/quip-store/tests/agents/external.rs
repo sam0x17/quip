@@ -478,6 +478,223 @@ fn checkpoint_notes_restate_read_external_mail_that_expected_a_reply() {
     assert!(!notes.contains(&message.to_string()), "{notes}");
 }
 
+/// Stages `session`'s unread mail through `through` in one mail node as
+/// `staging` stages it, and appends the model's answer after it.
+fn stage(
+    fixture: &mut Fixture,
+    (session, branch): (SessionId, BranchId),
+    lease: RunLease,
+    through: MailSequence,
+    staging: MailStaging,
+) {
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::MarkMailDelivered {
+                session_id: session,
+                through,
+            }),
+            20,
+        )
+        .unwrap();
+    let (cursor, items) = fixture.store.pending_agent_context(session, 64).unwrap();
+    let items: Vec<AgentInboxItem> = items
+        .into_iter()
+        .filter(|item| item.item.sequence <= through)
+        .collect();
+    let envelope = fixture
+        .store
+        .mail_envelope(session, &items, 20)
+        .unwrap()
+        .map(|envelope| {
+            Box::new(MailEnvelope {
+                staging: Some(staging),
+                ..envelope
+            })
+        });
+    for (payload, consume_mail) in [
+        (
+            NodePayload::AgentMail {
+                items,
+                framing: (staging == MailStaging::AnswerRun).then(|| "Answer run.".to_owned()),
+                envelope,
+            },
+            Some(MailConsumption {
+                expected_consumed: cursor.consumed,
+                through,
+            }),
+        ),
+        (
+            NodePayload::Message(Message::text(Role::Assistant, "Read.")),
+            None,
+        ),
+    ] {
+        append(
+            fixture,
+            (session, branch),
+            lease,
+            NodeId::new(),
+            payload,
+            consume_mail,
+        );
+    }
+}
+
+fn append(
+    fixture: &mut Fixture,
+    (session, branch): (SessionId, BranchId),
+    lease: RunLease,
+    id: NodeId,
+    payload: NodePayload,
+    consume_mail: Option<MailConsumption>,
+) {
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: session,
+                branch_id: branch,
+                expected_revision: revision,
+                id,
+                payload,
+                lease: Some(lease),
+                consume_mail,
+            }),
+            21,
+        )
+        .unwrap();
+}
+
+/// The unread mail of `session`, as its inbox lists it.
+fn unread(fixture: &Fixture, session: SessionId) -> Vec<AgentInboxItem> {
+    fixture
+        .store
+        .agent_inbox_page(
+            session,
+            quip_store::InboxQuery {
+                limit: 16,
+                unread_only: true,
+                ..Default::default()
+            },
+            ENGINE,
+            30,
+        )
+        .unwrap()
+}
+
+/// External mail that expects a reply and that a one-turn answer run read
+/// stays unread, its reply owed, until a full turn is asked for it: the
+/// node that asks, whose ID derives from the chat and the mail, ends the
+/// obligation. Mail that expects no reply, and mail a full turn read, are
+/// read as other mail is.
+#[test]
+fn a_reply_an_answer_run_could_not_send_is_owed_until_a_full_turn_is_asked() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let owed = request(root, uuid::Uuid::now_v7(), "Can you review PR 12?");
+    let mut notice = request(root, uuid::Uuid::now_v7(), "FYI only.");
+    notice.expects_reply = false;
+    let owed_receipt = receipt(deliver(&mut fixture, &owed, 5));
+    let notice_receipt = receipt(deliver(&mut fixture, &notice, 6));
+    let lease = fixture.run(root, branch);
+    stage(
+        &mut fixture,
+        (root, branch),
+        lease,
+        2,
+        MailStaging::AnswerRun,
+    );
+    let cursor = fixture.store.mailbox_cursor(root).unwrap();
+    assert_eq!((cursor.consumed, cursor.read), (2, 2));
+
+    let sender = ExternalMail {
+        label: LABEL.into(),
+        message_id: owed.message_id,
+        expects_reply: true,
+    };
+    assert_eq!(
+        fixture.store.owed_external_replies(root).unwrap(),
+        vec![(owed_receipt.mail_id, sender)]
+    );
+    let state = |fixture: &Fixture, mail| {
+        fixture
+            .store
+            .external_mail_state(root, mail, ENGINE, 30)
+            .unwrap()
+            .unwrap()
+    };
+    // The run that read it is still live, so the next request takes it up.
+    assert_eq!(state(&fixture, owed_receipt.mail_id), MailState::Pending);
+    assert_eq!(state(&fixture, notice_receipt.mail_id), MailState::Read);
+    let listed = unread(&fixture, root);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|item| item.item.mail.id)
+            .collect::<Vec<_>>(),
+        vec![owed_receipt.mail_id]
+    );
+    assert_eq!(listed[0].state, Some(MailState::Pending));
+    let summary = fixture.store.mailbox_summary(root, ENGINE, 30).unwrap();
+    assert_eq!(summary.unread_count, 1);
+    assert_eq!(summary.unread.len(), 1);
+    assert_eq!(summary.unread[0].id, owed_receipt.mail_id);
+
+    // The node that asks the full turn for it ends the obligation.
+    append(
+        &mut fixture,
+        (root, branch),
+        lease,
+        quip_store::external_reply_node_id(root, owed_receipt.mail_id),
+        NodePayload::CustomMessage {
+            kind: "quip_external_reply".into(),
+            content: vec![ContentBlock::text("Reply now.")],
+            display: false,
+        },
+        None,
+    );
+    assert!(
+        fixture
+            .store
+            .owed_external_replies(root)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state(&fixture, owed_receipt.mail_id), MailState::Read);
+    assert!(unread(&fixture, root).is_empty());
+    assert_eq!(
+        fixture
+            .store
+            .mailbox_summary(root, ENGINE, 30)
+            .unwrap()
+            .unread_count,
+        0
+    );
+    // The ID is the chat's and the mail's own.
+    assert_ne!(
+        quip_store::external_reply_node_id(root, owed_receipt.mail_id),
+        quip_store::external_reply_node_id(SessionId::new(), owed_receipt.mail_id)
+    );
+    assert_ne!(
+        quip_store::external_reply_node_id(root, owed_receipt.mail_id),
+        quip_store::external_reply_node_id(root, notice_receipt.mail_id)
+    );
+
+    // A full turn that reads such mail owes nothing afterwards.
+    let later = request(root, uuid::Uuid::now_v7(), "And PR 14?");
+    let later_receipt = receipt(deliver(&mut fixture, &later, 22));
+    stage(&mut fixture, (root, branch), lease, 3, MailStaging::Turn);
+    assert!(
+        fixture
+            .store
+            .owed_external_replies(root)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state(&fixture, later_receipt.mail_id), MailState::Read);
+}
+
 /// Mail from outside Quip never starts a one-turn answer run, which could
 /// not reply through the service that delivered it: where other waking mail
 /// would start one, it is held until the chat's next full turn, and the

@@ -90,6 +90,32 @@ impl Store {
                 owed
             ],
         )?;
+        if query.unread_only {
+            // External mail whose reply is owed at the next full turn is
+            // still unread, though a one-turn answer run read it.
+            let mut added = false;
+            for (mail, _) in external::owed_replies(&snapshot, id)? {
+                if items.iter().any(|item| item.item.mail.id == mail) {
+                    continue;
+                }
+                let item: AgentInboxItem = serde_json::from_str(&snapshot.query_row(
+                    INBOX_ITEM,
+                    [mail.to_string()],
+                    |row| row.get::<_, String>(0),
+                )?)?;
+                if item.item.sequence > query.after && item.item.sequence < before {
+                    items.push(item);
+                    added = true;
+                }
+            }
+            if added {
+                items.sort_by_key(|item| item.item.sequence);
+                if query.newest_first {
+                    items.reverse();
+                }
+                items.truncate(query.limit as usize);
+            }
+        }
         let unread = Unread::new(&snapshot, id, view, &self.limits, now)?;
         for item in &mut items {
             item.state = Some(unread.state(&snapshot, &cursor, item)?);
@@ -131,6 +157,16 @@ impl Store {
         )? {
             unread.extend(line(c, mail)?);
         }
+        // External mail whose reply is owed at the next full turn is still
+        // unread, though a one-turn answer run read it. It is older than
+        // anything unread above.
+        let owed_replies = external::owed_replies(c, id)?;
+        for (mail, _) in owed_replies.iter().rev() {
+            if unread.len() >= MailboxSummary::LINES {
+                break;
+            }
+            unread.extend(line(c, *mail)?);
+        }
         let unread_count: u32 = c.query_row(
             concat!(
                 "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
@@ -140,6 +176,8 @@ impl Store {
             params![id.to_string(), sql_integer(cursor.read)?],
             |row| row.get(0),
         )?;
+        let unread_count =
+            unread_count.saturating_add(u32::try_from(owed_replies.len()).unwrap_or(u32::MAX));
         let state = Unread::new(c, id, view, &self.limits, now)?;
         let mut sent = Vec::new();
         for mail in ids(
@@ -241,6 +279,12 @@ macro_rules! inbox_page {
 }
 
 const INBOX_OLDEST: &str = inbox_page!("ASC");
+
+/// One message of an inbox page, by its ID `?1`.
+const INBOX_ITEM: &str = "SELECT json_object('item', json(m.record), 'context', json(a.record),
+                            'accepted_at', a.accepted_at)
+     FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+     WHERE m.id = ?1";
 
 pub(super) const INBOX_NEWEST: &str = inbox_page!("DESC");
 
@@ -409,6 +453,7 @@ pub(in crate::agents) fn mail_state(
 
 /// Why unread mail to one session waits, as of one read.
 struct Unread {
+    session: SessionId,
     /// The session was cancelled or deleted, so it reads nothing more.
     ended: Option<UndeliveredCause>,
     /// A live turn reads it before its next model request.
@@ -438,6 +483,7 @@ impl Unread {
         let ended = ended(c, id)?;
         if ended.is_some() {
             return Ok(Self {
+                session: id,
                 ended,
                 live: false,
                 hold: None,
@@ -495,6 +541,7 @@ impl Unread {
             delivery::deferral(c, limits, id, now)?
         };
         Ok(Self {
+            session: id,
             ended,
             live,
             hold,
@@ -531,13 +578,23 @@ impl Unread {
             }
         }
         let sequence = item.item.sequence;
-        if sequence <= cursor.read {
+        // gent-host: external mail that a one-turn answer run read, but
+        // could not reply to, waits for the chat's next full turn as mail
+        // that was never read does.
+        let owed = sequence <= cursor.consumed
+            && item
+                .context
+                .as_ref()
+                .and_then(|context| context.external.as_ref())
+                .is_some_and(|external| external.expects_reply)
+            && external::reply_owed(c, self.session, mail.id)?;
+        if sequence <= cursor.read && !owed {
             return Ok(MailState::Read);
         }
         if let Some(cause) = self.ended {
             return Ok(MailState::Undelivered { cause });
         }
-        if sequence <= cursor.consumed {
+        if sequence <= cursor.consumed && !owed {
             return Ok(MailState::Staged);
         }
         if self.live {

@@ -142,6 +142,15 @@ pub trait Journal: Send + Sync {
     fn controller_notes(&self, _id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
+    /// The replies the session owes at its next full turn: external mail
+    /// that expects one, read in a one-turn answer run that could not send
+    /// it and not restated since, oldest first.
+    fn owed_external_replies(
+        &self,
+        _id: SessionId,
+    ) -> JournalFuture<'_, Vec<(MailId, ExternalMail)>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Lets the engine track work from the moment an executor enters its inference
@@ -506,6 +515,9 @@ impl Executor {
         // stages its framing with its first mail, and bounds its requests.
         let mut unrun_settled = answer.is_none();
         let mut framed = false;
+        // A full turn asks for the replies its chat owes to external mail
+        // once, before its first model request (gent-host).
+        let mut replies_restated = answer.is_some();
         let mut requests: u8 = answer.map_or(0, |mode| mode.requests);
         let mut retry = RequestRetry::default();
         loop {
@@ -908,6 +920,22 @@ impl Executor {
                         "agent mail continued the run but could not be staged",
                     )
                     .await;
+            }
+            // External mail that a one-turn answer run read, and could not
+            // reply to through the service that delivered it, is owed a
+            // reply in the chat's next full turn, under its own permissions.
+            if !replies_restated {
+                replies_restated = true;
+                if self.restate_owed_replies(lease, &loaded.branch).await? {
+                    loaded = match self.load_context(run.branch_id).await {
+                        Ok(context) => context,
+                        Err(ExecutorError::Invariant(reason)) => {
+                            drop(permit);
+                            return self.block(lease, reason).await;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                }
             }
             let attempt = loop {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
@@ -1751,6 +1779,11 @@ fn compaction_off_reason(policy: CompactionPolicy, costs: &ContextCosts) -> Stri
 /// The custom message kind that frames an answer run whose mail an earlier
 /// turn staged.
 pub const ANSWER_FRAMING: &str = "answer_framing";
+
+/// The custom message kind of the hidden note that asks a full turn for a
+/// reply to external mail a one-turn answer run read but could not send
+/// (gent-host).
+pub const EXTERNAL_REPLY: &str = "quip_external_reply";
 
 /// Whether the context after its last final response already carries an
 /// answer run's framing, as a restarted answer run finds it.

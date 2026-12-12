@@ -38,12 +38,25 @@ impl Executor {
         payload: NodePayload,
         consume_mail: Option<MailConsumption>,
     ) -> Result<Branch, ExecutorError> {
+        self.append_node(lease, branch, NodeId::new(), payload, consume_mail)
+            .await
+    }
+
+    /// Appends `payload` as node `id`, consuming `consume_mail` with it.
+    pub(super) async fn append_node(
+        &self,
+        lease: RunLease,
+        branch: &Branch,
+        id: NodeId,
+        payload: NodePayload,
+        consume_mail: Option<MailConsumption>,
+    ) -> Result<Branch, ExecutorError> {
         let execution = self
             .command(Command::AppendNode {
                 session_id: branch.session_id,
                 branch_id: branch.id,
                 expected_revision: branch.context_revision,
-                id: NodeId::new(),
+                id,
                 payload,
                 lease: Some(lease),
                 consume_mail,

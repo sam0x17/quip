@@ -197,4 +197,11 @@ impl Journal for JournalHandle {
     fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(self.call(move |store| store.checkpoint_notes(id)))
     }
+
+    fn owed_external_replies(
+        &self,
+        id: SessionId,
+    ) -> JournalFuture<'_, Vec<(MailId, ExternalMail)>> {
+        Box::pin(self.call(move |store| store.owed_external_replies(id)))
+    }
 }

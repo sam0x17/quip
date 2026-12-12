@@ -44,17 +44,15 @@ impl Store {
     }
 
     /// Whether `session`'s newest one-turn answer run read mail from outside
-    /// Quip, and if so whether any of it expects a reply: `None` when it
-    /// read none. The turn a busy answer run owes words its instruction
-    /// from this, since that mail grants no authority and its reply could
-    /// not be sent from the answer run. The bound is generous: mail read
-    /// in the same millisecond the run began counts as read by it.
-    pub fn answer_run_external_mail(&self, session: SessionId) -> Result<Option<bool>> {
+    /// Quip. The turn a busy answer run owes words its instruction from
+    /// this, since that mail grants no authority. The bound is generous:
+    /// mail read in the same millisecond the run began counts as read by it.
+    pub fn answer_run_external_mail(&self, session: SessionId) -> Result<bool> {
         if !schema_available(&self.connection)? {
-            return Ok(None);
+            return Ok(false);
         }
-        let read: Option<bool> = self.connection.query_row(
-            "SELECT max(coalesce(json_extract(a.record, '$.external.expects_reply'), 0))
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1
              FROM mail m JOIN agent_mail a ON a.id = m.id
                  JOIN mailbox_cursors b ON b.session_id = m.recipient
              WHERE m.recipient = ?1 AND json_extract(a.record, '$.origin') = 'external'
@@ -66,11 +64,23 @@ impl Store {
                      AND e.recorded_at < (SELECT t.started_at FROM agent_turns t
                                           WHERE t.session_id = ?1 AND t.kind = 'answer'
                                           ORDER BY t.started_at DESC LIMIT 1)
-                   ORDER BY e.sequence DESC LIMIT 1), 0)",
+                   ORDER BY e.sequence DESC LIMIT 1), 0))",
             [session.to_string()],
             |row| row.get(0),
-        )?;
-        Ok(read)
+        )?)
+    }
+
+    /// The replies `session` owes at its next full turn, oldest first: each
+    /// external message that expects a reply, was read in a one-turn answer
+    /// run, which cannot use the tools of the service that delivered it, and
+    /// has not been restated to a full turn since (see
+    /// [`external_reply_node_id`]).
+    pub fn owed_external_replies(&self, session: SessionId) -> Result<Vec<(MailId, ExternalMail)>> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        if !schema_available(&snapshot)? {
+            return Ok(Vec::new());
+        }
+        owed_replies(&snapshot, session)
     }
 
     /// The run that external mail `mail` started, or the live mail-started
@@ -108,6 +118,140 @@ pub fn external_mail_id(session: SessionId, message_id: uuid::Uuid) -> MailId {
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);
     MailId(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+}
+
+/// The ID of the node that restates owed external mail `mail` to the first
+/// full turn of `session` after the one-turn answer run that read it. The
+/// node's existence records the restatement, so a chat is asked for each
+/// such reply once, also across restarts.
+pub fn external_reply_node_id(session: SessionId, mail: MailId) -> NodeId {
+    let digest = Sha256::new()
+        .chain_update(b"quip-external-reply\0")
+        .chain_update(session.0.as_bytes())
+        .chain_update(mail.0.as_bytes())
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    NodeId(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+}
+
+/// The most external messages that expect a reply one read of owed replies
+/// considers, newest first. Each was read; a reply is owed only until the
+/// chat's next full turn, so older ones were restated long ago.
+const OWED_SCAN: u32 = 256;
+
+/// Read external mail to `?1` that expects a reply, newest first, at most
+/// `?2` messages: its sequence, the event that accepted it and its sender.
+pub(in crate::agents) const OWED_CANDIDATES: &str = "SELECT m.id, m.sequence, a.first_event,
+        json_extract(a.record, '$.external')
+     FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
+         JOIN agent_mail a ON a.id = m.id
+     WHERE m.recipient = ?1 AND m.sequence <= b.consumed AND m.sender = m.recipient
+       AND json_extract(a.record, '$.origin') = 'external'
+       AND json_extract(a.record, '$.external.expects_reply') = 1
+     ORDER BY m.sequence DESC LIMIT ?2";
+
+/// A row when the mail node that consumed mail number `?3` of `?1`, accepted
+/// at event `?2`, was staged by a one-turn answer run. Appending a mail node
+/// records its `node_appended` event and then the `mail_consumed` event that
+/// moves the cursor past it, in one transaction, so the node is the
+/// session's event just before the first consumption to reach the mail.
+pub(in crate::agents) const READ_IN_ANSWER_RUN: &str = "SELECT 1 FROM events n
+     WHERE n.session_id = ?1
+       AND n.sequence = (
+           SELECT max(p.sequence) FROM events p
+           WHERE p.session_id = ?1 AND p.sequence < (
+               SELECT c.sequence FROM events c
+               WHERE c.session_id = ?1 AND c.sequence > ?2
+                 AND instr(c.event, '\"mail_consumed\"') > 0
+                 AND json_extract(c.event, '$.type') = 'mail_consumed'
+                 AND json_extract(c.event, '$.data.through') >= ?3
+               ORDER BY c.sequence LIMIT 1))
+       AND instr(n.event, '\"answer_run\"') > 0
+       AND json_extract(n.event, '$.type') = 'node_appended'
+       AND json_extract(n.event, '$.data.node.payload.type') = 'agent_mail'
+       AND json_extract(n.event, '$.data.node.payload.data.envelope.staging') = 'answer_run'";
+
+/// The replies `session` owes, oldest first (see
+/// [`Store::owed_external_replies`]).
+pub(in crate::agents) fn owed_replies(
+    c: &Connection,
+    session: SessionId,
+) -> Result<Vec<(MailId, ExternalMail)>> {
+    let rows: Vec<(String, i64, i64, Option<String>)> = {
+        let mut statement = c.prepare(OWED_CANDIDATES)?;
+        statement
+            .query_map(params![session.to_string(), OWED_SCAN], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut owed = Vec::new();
+    for (mail, sequence, first_event, external) in rows.into_iter().rev() {
+        let mail: MailId = mail
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?;
+        if !owes(c, session, mail, sequence, first_event)? {
+            continue;
+        }
+        let Some(external) = external else {
+            continue;
+        };
+        owed.push((mail, serde_json::from_str::<ExternalMail>(&external)?));
+    }
+    Ok(owed)
+}
+
+/// Whether `session` owes a reply to external mail `mail` at its next full
+/// turn (see [`Store::owed_external_replies`]).
+pub(in crate::agents) fn reply_owed(
+    c: &Connection,
+    session: SessionId,
+    mail: MailId,
+) -> Result<bool> {
+    let row: Option<(i64, i64)> = c
+        .query_row(
+            "SELECT m.sequence, a.first_event
+             FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
+                 JOIN agent_mail a ON a.id = m.id
+             WHERE m.id = ?1 AND m.recipient = ?2 AND m.sequence <= b.consumed
+               AND json_extract(a.record, '$.origin') = 'external'
+               AND json_extract(a.record, '$.external.expects_reply') = 1",
+            params![mail.to_string(), session.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((sequence, first_event)) => owes(c, session, mail, sequence, first_event),
+        None => Ok(false),
+    }
+}
+
+/// Whether read external mail `mail`, number `sequence` in `session`'s
+/// mailbox and accepted at event `first_event`, was read by a one-turn
+/// answer run and not restated to a full turn since.
+fn owes(
+    c: &Connection,
+    session: SessionId,
+    mail: MailId,
+    sequence: i64,
+    first_event: i64,
+) -> Result<bool> {
+    let restated: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1)",
+        [external_reply_node_id(session, mail).to_string()],
+        |row| row.get(0),
+    )?;
+    if restated {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        READ_IN_ANSWER_RUN,
+        params![session.to_string(), first_event, sequence],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
 }
 
 fn refused(refusal: ExternalMailRefusal, message: impl Into<String>) -> ExternalMailOutcome {

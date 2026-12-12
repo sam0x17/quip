@@ -98,4 +98,35 @@ impl Executor {
         .await?;
         Ok(true)
     }
+
+    /// Before the first model request of a full turn: asks the model for
+    /// each reply the chat owes to external mail that a one-turn answer run
+    /// read but could not send, in a hidden note of its own. The note's ID
+    /// derives from the chat and the mail, and its existence ends the
+    /// obligation, so each reply is asked for once, also across restarts.
+    /// The turn keeps the chat's permissions and tools: the note grants
+    /// nothing. Returns whether it appended a note.
+    pub(super) async fn restate_owed_replies(
+        &self,
+        lease: RunLease,
+        branch: &Branch,
+    ) -> Result<bool, ExecutorError> {
+        let owed = self
+            .journal
+            .owed_external_replies(branch.session_id)
+            .await?;
+        let mut branch = branch.clone();
+        for (mail, external) in &owed {
+            let payload = NodePayload::CustomMessage {
+                kind: EXTERNAL_REPLY.into(),
+                content: vec![ContentBlock::text(crate::context::owed_reply_notice(
+                    *mail, external,
+                ))],
+                display: false,
+            };
+            let id = quip_store::external_reply_node_id(branch.session_id, *mail);
+            branch = self.append_node(lease, &branch, id, payload, None).await?;
+        }
+        Ok(!owed.is_empty())
+    }
 }
