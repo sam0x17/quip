@@ -253,6 +253,15 @@ impl ArtifactManifest {
         Ok(needed)
     }
 
+    /// Bytes of this manifest already at `destination`, for showing a
+    /// partial download: each final file of its pinned length, else the
+    /// bytes its partial slot holds, at most the file's size. Nothing is
+    /// hashed, locked or created, so a file counted here may still fail
+    /// verification. A missing destination holds 0 bytes.
+    pub fn present_bytes(&self, destination: &Path) -> io::Result<u64> {
+        cache::present_bytes(destination, &self.artifacts)
+    }
+
     /// Verify a complete model in place without opening a writable cache or using the network.
     /// This performs blocking I/O. The returned path is canonical and can be reused by setup.
     pub fn verify_existing(

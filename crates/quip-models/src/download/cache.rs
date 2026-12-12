@@ -104,6 +104,56 @@ fn verify_source_directory(directory: &File) -> Result<(), DownloadError> {
     Ok(())
 }
 
+/// The name, without its extension, of an artifact path's partial slot and
+/// sidecar in the staging directory.
+fn path_key(path: &str) -> String {
+    identity(&[b"quip-artifact-path-v1", path.as_bytes()])
+}
+
+/// See [`ArtifactManifest::present_bytes`]. Reads metadata only, never
+/// following a symbolic link, and takes no lock, so a download running now
+/// may already have moved on.
+pub(super) fn present_bytes(destination: &Path, artifacts: &[Artifact]) -> io::Result<u64> {
+    let metadata = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
+        Ok(_) => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    };
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    }
+    let staging = destination.join(STAGING_DIR);
+    let mut bytes = 0_u64;
+    for artifact in artifacts {
+        let present = match metadata(&destination.join(&artifact.path))? {
+            Some(file) if file.len() == artifact.size => artifact.size,
+            // A swarm slot is written at piece offsets, so its length can
+            // run ahead of its data; its allocated blocks cannot.
+            _ => metadata(&staging.join(format!("{}.part", path_key(&artifact.path))))?.map_or(
+                0,
+                |part| {
+                    part.len()
+                        .min(part.blocks().saturating_mul(512))
+                        .min(artifact.size)
+                },
+            ),
+        };
+        bytes = bytes.saturating_add(present);
+    }
+    Ok(bytes)
+}
+
 /// The staging directory of one destination, held under its exclusive lock.
 pub(crate) struct Cache {
     /// The destination as opened, for the few consumers that need a path.
@@ -246,7 +296,7 @@ impl Cache {
         }
         // Reuse one partial slot per destination, but bind its bytes to the
         // reviewed revision, exact URL, and pin. URLs never enter the sidecar.
-        let path_key = identity(&[b"quip-artifact-path-v1", artifact.path.as_bytes()]);
+        let path_key = path_key(&artifact.path);
         let expected_identity = identity(&[
             b"quip-artifact-partial-v1",
             revision.as_bytes(),
@@ -561,7 +611,7 @@ impl Cache {
         for component in directories.split('/').filter(|part| !part.is_empty()) {
             parent = directory(&parent, component)?;
         }
-        let path_key = identity(&[b"quip-artifact-path-v1", artifact.path.as_bytes()]);
+        let path_key = path_key(&artifact.path);
         let identity = swarm_identity(artifact);
         let part_name = format!("{path_key}.part");
         let record_name = format!("{path_key}.json");
