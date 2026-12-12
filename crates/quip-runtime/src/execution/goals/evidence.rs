@@ -88,7 +88,11 @@ struct Observations {
 /// The settlement of `run`, the goal's attempt. Work that the settings
 /// held back (see [`super::permissions`]) blocks on the permission instead
 /// of being charged; `permissions` is what the session may use, as of the
-/// attempt's last check and now.
+/// attempt's last check and now. A final transient model failure is the
+/// exception: it is charged as an attempt without progress even when the
+/// settings refused one of the attempt's calls, and it never blocks on the
+/// permission, so its third in a row blocks the goal with `NoProgress`, which
+/// granting the permission does not lift.
 pub(super) fn settle(
     tx: &GoalTransaction<'_>,
     blobs: &BlobStore,
