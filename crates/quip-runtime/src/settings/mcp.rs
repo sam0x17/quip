@@ -30,6 +30,26 @@ impl McpSettings {
     }
 }
 
+/// Which chats share one connection to a server.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum McpConnectionScope {
+    /// One connection per root chat, which only that chat uses; child
+    /// agents never see the server.
+    #[default]
+    Root,
+    /// One connection per chat that may use MCP servers: each root chat and
+    /// each child agent with full permissions gets its own, with its own
+    /// `QUIP_SESSION_ID`, and a stdio process also gets `QUIP_MCP_SCOPE=chat`.
+    Chat,
+}
+
+impl McpConnectionScope {
+    fn is_root(&self) -> bool {
+        *self == Self::Root
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpServerSettings {
@@ -42,6 +62,8 @@ pub enum McpServerSettings {
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inherit_environment: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "McpConnectionScope::is_root")]
+        connection_scope: McpConnectionScope,
     },
     StreamableHttp {
         #[serde(default)]
@@ -49,6 +71,8 @@ pub enum McpServerSettings {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth: Option<AuthReference>,
+        #[serde(default, skip_serializing_if = "McpConnectionScope::is_root")]
+        connection_scope: McpConnectionScope,
     },
 }
 
@@ -137,6 +161,18 @@ impl McpServerSettings {
         }
     }
 
+    /// Which chats share one connection to this server.
+    pub fn connection_scope(&self) -> McpConnectionScope {
+        match self {
+            Self::Stdio {
+                connection_scope, ..
+            }
+            | Self::StreamableHttp {
+                connection_scope, ..
+            } => *connection_scope,
+        }
+    }
+
     pub fn transport(&self) -> McpTransport {
         match self {
             Self::Stdio { .. } => McpTransport::Stdio,
@@ -218,8 +254,13 @@ impl McpServerSettings {
                 };
                 environment.retain(|(key, _)| key != "PWD");
                 // Quip's own variables come from the chat, whatever the list
-                // or the snapshot's captured values say.
-                set_identity_environment(&mut environment, chat, false);
+                // or the snapshot's captured values say, and the scope
+                // marker only from the setting.
+                set_identity_environment(
+                    &mut environment,
+                    chat,
+                    self.connection_scope() == McpConnectionScope::Chat,
+                );
                 environment.push((OsString::from("PWD"), cwd.as_os_str().into()));
                 McpEndpoint::Stdio {
                     executable: executable.clone(),
@@ -249,13 +290,100 @@ impl McpServerSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Settings;
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn connection_scope_reads_root_or_chat_and_writes_only_chat() {
+        let base = Settings::default().to_toml().unwrap();
+        let document = |scope: &str| {
+            format!(
+                "{base}\n[mcp.servers.gent]\ntransport = \"stdio\"\nexecutable = \"/bin/sh\"\ncwd = \"/\"\n{scope}"
+            )
+        };
+        let read = |scope: &str| {
+            Settings::from_toml(&document(scope))
+                .map(|settings| settings.mcp.servers["gent"].connection_scope())
+        };
+        assert_eq!(read("").unwrap(), McpConnectionScope::Root);
+        assert_eq!(
+            read("connection_scope = \"root\"\n").unwrap(),
+            McpConnectionScope::Root
+        );
+        assert_eq!(
+            read("connection_scope = \"chat\"\n").unwrap(),
+            McpConnectionScope::Chat
+        );
+        assert!(read("connection_scope = \"child\"\n").is_err());
+        let http = format!(
+            "{base}\n[mcp.servers.web]\ntransport = \"streamable_http\"\nurl = \"https://example.com/mcp\"\nconnection_scope = \"chat\"\n"
+        );
+        assert_eq!(
+            Settings::from_toml(&http).unwrap().mcp.servers["web"].connection_scope(),
+            McpConnectionScope::Chat
+        );
+
+        // The default is left out of the file; `chat` is written.
+        let root = Settings::from_toml(&document("connection_scope = \"root\"\n")).unwrap();
+        assert!(!root.to_toml().unwrap().contains("connection_scope"));
+        let chat = Settings::from_toml(&document("connection_scope = \"chat\"\n")).unwrap();
+        assert!(
+            chat.to_toml()
+                .unwrap()
+                .contains("connection_scope = \"chat\"")
+        );
+    }
+
+    #[test]
+    fn only_a_chat_scoped_stdio_server_is_marked_as_serving_one_chat() {
+        let chat: Vec<(OsString, OsString)> = vec![
+            ("PATH".into(), "/usr/bin".into()),
+            ("QUIP_MCP_SCOPE".into(), "chat".into()),
+            (
+                "QUIP_SESSION_ID".into(),
+                "11111111-2222-4333-8444-555555555555".into(),
+            ),
+            ("QUIP_HOME".into(), "/state".into()),
+            ("QUIP_CONFIG_HOME".into(), "/config".into()),
+        ];
+        for (scope, marker) in [
+            (McpConnectionScope::Root, None),
+            (McpConnectionScope::Chat, Some("chat")),
+        ] {
+            for inherit_environment in [None, Some(vec!["QUIP_MCP_SCOPE".into()])] {
+                let server = McpServerSettings::Stdio {
+                    enabled: true,
+                    executable: "/bin/sh".into(),
+                    cwd: "/".into(),
+                    args: Vec::new(),
+                    inherit_environment,
+                    connection_scope: scope,
+                };
+                let McpEndpoint::Stdio { environment, .. } = server.endpoint(&chat).unwrap() else {
+                    panic!("a stdio endpoint");
+                };
+                let values: Vec<_> = environment
+                    .iter()
+                    .filter(|(key, _)| key == "QUIP_MCP_SCOPE")
+                    .map(|(_, value)| value.to_str().unwrap())
+                    .collect();
+                assert_eq!(values, marker.into_iter().collect::<Vec<_>>(), "{scope:?}");
+                assert!(
+                    environment
+                        .iter()
+                        .any(|(key, value)| key == "QUIP_SESSION_ID"
+                            && value == "11111111-2222-4333-8444-555555555555")
+                );
+            }
+        }
+    }
 
     fn http(auth: Option<AuthReference>) -> McpServerSettings {
         McpServerSettings::StreamableHttp {
             enabled: true,
             url: "https://catalog.example/mcp".into(),
             auth,
+            connection_scope: McpConnectionScope::Root,
         }
     }
 
@@ -318,6 +446,7 @@ mod tests {
             cwd: "/".into(),
             args: Vec::new(),
             inherit_environment: Some(vec!["CATALOG_TOKEN".into()]),
+            connection_scope: McpConnectionScope::Root,
         };
         for server in [file, http(None), stdio] {
             assert_eq!(server.credential_variable(), None);

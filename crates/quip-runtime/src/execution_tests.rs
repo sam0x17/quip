@@ -753,6 +753,7 @@ done
             cwd: cwd.clone(),
             args: vec!["-c".into(), SERVER.into()],
             inherit_environment: None,
+            connection_scope: Default::default(),
         },
     );
     let mut extension = ExtensionSettings::new("/bin/sh");

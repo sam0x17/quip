@@ -342,6 +342,7 @@ fn configure_label_server(fixture: &Fixture) {
             args: vec!["-c".into(), LABEL_SERVER.into()],
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+            connection_scope: Default::default(),
         },
     );
     SettingsStore::open(&fixture.paths.config)

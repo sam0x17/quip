@@ -12,7 +12,7 @@ mod tables;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
-pub use mcp::{McpServerSettings, McpSettings};
+pub use mcp::{McpConnectionScope, McpServerSettings, McpSettings};
 pub use providers::{
     CacheTtlSetting, ClaudeProviderSettings, CodexProviderSettings, MINIMUM_CLAUDE_CONTEXT,
     ProviderEnabled, ProvidersSettings, ReasoningSummarySetting, ThinkingDisplaySetting,

@@ -455,6 +455,7 @@ impl Fixture {
                 args: vec!["-c".into(), recording_mcp_server(&root.join("mcp-starts"))],
                 cwd: root.clone(),
                 inherit_environment: Some(vec!["QUIP_LABEL".into()]),
+                connection_scope: Default::default(),
             },
         );
         let mut extension = ExtensionSettings::new("/bin/sh");

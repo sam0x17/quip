@@ -18,6 +18,13 @@ pub(crate) const NO_ENDPOINT: &str =
     "This daemon has no inference endpoint, so it runs no MCP servers.";
 /// Why a child chat's rows are unavailable.
 pub(crate) const CHILD: &str = "MCP servers are available only to unrestricted root chats.";
+/// Why a child chat cannot use a server that keeps one connection per root
+/// chat.
+pub(crate) const ROOT_SCOPED: &str = "This server serves root chats only; with connection_scope = \"chat\" each agent gets its own connection.";
+/// Why a child chat whose own permissions are narrower than full access
+/// cannot use servers with one connection per chat.
+pub(crate) const CHILD_RESTRICTED: &str =
+    "MCP servers need full agent permissions, which this agent was not given.";
 /// Why a root chat without full agent permissions has unavailable rows.
 pub(crate) const RESTRICTED: &str = "MCP servers need full agent permissions in Quip settings.";
 /// Why a chat that would be the 129th to use MCP servers cannot connect yet.
@@ -349,6 +356,7 @@ mod tests {
             cwd: "/tmp".into(),
             args: vec!["--stdio".into(), "two words".into()],
             inherit_environment: None,
+            connection_scope: Default::default(),
         };
         assert_eq!(target(&stdio), "/opt/notes server --stdio two words");
         let long = McpServerSettings::Stdio {
@@ -357,6 +365,7 @@ mod tests {
             cwd: "/tmp".into(),
             args: vec!["é".repeat(MAX_TEXT_BYTES)],
             inherit_environment: None,
+            connection_scope: Default::default(),
         };
         let cut = target(&long);
         assert!(cut.len() <= MAX_TEXT_BYTES && cut.starts_with("/bin/sh éé"));

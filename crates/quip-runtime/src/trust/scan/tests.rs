@@ -742,6 +742,7 @@ fn an_http_summary_hides_what_the_url_carries_as_the_mcp_manager_does() {
             enabled: true,
             url: url.into(),
             auth: None,
+            connection_scope: Default::default(),
         })
     };
     // The MCP client refuses userinfo, so this entry can never start, but

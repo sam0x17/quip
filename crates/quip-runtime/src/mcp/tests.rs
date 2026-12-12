@@ -109,6 +109,7 @@ impl Fixture {
                     cwd: root.path().to_owned(),
                     args: vec!["-c".into(), (*script).to_owned()],
                     inherit_environment: None,
+                    connection_scope: Default::default(),
                 },
             );
         }
@@ -380,6 +381,7 @@ async fn a_connect_refused_before_a_session_opens_stays_while_a_turn_holds_the_c
             auth: Some(AuthReference::Environment {
                 name: "QUIP_TEST_MISSING_TOKEN".into(),
             }),
+            connection_scope: Default::default(),
         },
     );
     // Every connection permit is taken, so the notes server gets an empty
@@ -576,6 +578,7 @@ impl Fixture {
         Access::Full {
             environment: vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
             ephemeral,
+            child: false,
         }
     }
 
@@ -1118,6 +1121,7 @@ async fn a_reload_restarts_a_chats_connections_unless_a_turn_holds_it() {
             auth: Some(AuthReference::Environment {
                 name: "QUIP_TEST_MISSING_TOKEN".into(),
             }),
+            connection_scope: Default::default(),
         },
     );
     let session = SessionId::new();

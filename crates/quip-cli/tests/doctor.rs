@@ -742,6 +742,7 @@ fn doctor_names_chats_whose_snapshot_is_gone_old_unnamed_ones_and_missing_mcp_cr
                 auth: Some(AuthReference::Environment {
                     name: variable.into(),
                 }),
+                connection_scope: Default::default(),
             },
         );
     }

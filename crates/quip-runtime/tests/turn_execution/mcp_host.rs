@@ -1,13 +1,20 @@
-//! What a stdio MCP server learns about the chat it serves: the variables
-//! Quip owns in its environment, whatever the chat's captured environment,
-//! the server's `inherit_environment` list or a project's `env` say.
+//! What a stdio MCP server learns about the chat it serves, and what the
+//! model learns about the server: the variables Quip owns in the server's
+//! environment, whatever the chat's captured environment, the server's
+//! `inherit_environment` list or a project's `env` say; the client name in
+//! its `initialize`; its instructions in the system prompt; and a
+//! connection of its own for each chat, children included, when the server
+//! is configured with `connection_scope = "chat"`.
 
 use super::{
     mcp::{CONNECT, row, settled, view},
     project_trust::{choose, quiet_turn, trust_view},
     *,
 };
-use quip_runtime::{Settings, SettingsStore, settings::McpServerSettings};
+use quip_runtime::{
+    Settings, SettingsStore,
+    settings::{McpConnectionScope, McpServerSettings},
+};
 use quip_test_support::{mcp::StdioScript, script};
 use std::{collections::BTreeMap, path::Path};
 
@@ -43,6 +50,7 @@ fn dumping_server(fixture: &Fixture, name: &str, inherit: Option<&[&str]>) -> Mc
         cwd: fixture.cwd.clone(),
         inherit_environment: inherit
             .map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
+        connection_scope: Default::default(),
     }
 }
 
@@ -228,6 +236,7 @@ async fn servers_see_the_client_name_quip_and_the_model_sees_prefixed_tools() {
                 args,
                 cwd: fixture.cwd.clone(),
                 inherit_environment: None,
+                connection_scope: Default::default(),
             },
         )],
     );
@@ -268,6 +277,7 @@ fn server_with(fixture: &Fixture, script: StdioScript) -> McpServerSettings {
         args,
         cwd: fixture.cwd.clone(),
         inherit_environment: None,
+        connection_scope: Default::default(),
     }
 }
 
@@ -433,5 +443,278 @@ async fn narrowed_permissions_take_the_instructions_with_the_tools() {
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
     );
+    daemon.stop().await;
+}
+
+/// A server with one connection per chat: it starts only when Quip marks
+/// its process as serving one chat, records its PIDs in `<name>-pids` and
+/// its calls in `<name>-calls`, each tagged with the calling chat's id.
+fn per_chat_server(fixture: &Fixture, name: &str) -> McpServerSettings {
+    scoped_server(fixture, name, McpConnectionScope::Chat)
+}
+
+fn scoped_server(fixture: &Fixture, name: &str, scope: McpConnectionScope) -> McpServerSettings {
+    let script = StdioScript::new(name)
+        .tool("probe", json!({"type": "object"}))
+        .pid_file(fixture.cwd.join(format!("{name}-pids")))
+        .ledger(fixture.cwd.join(format!("{name}-calls")))
+        .ledger_tag("QUIP_SESSION_ID")
+        .env_dump(fixture.cwd.join(format!("{name}.env")));
+    let script = match scope {
+        McpConnectionScope::Chat => script.require_env("QUIP_MCP_SCOPE", "chat"),
+        _ => script.forbid_env("QUIP_MCP_SCOPE"),
+    };
+    let (executable, args) = script.command();
+    McpServerSettings::Stdio {
+        enabled: true,
+        executable,
+        args,
+        cwd: fixture.cwd.clone(),
+        inherit_environment: None,
+        connection_scope: scope,
+    }
+}
+
+fn started(fixture: &Fixture, name: &str) -> Vec<String> {
+    script::pids(&fixture.cwd.join(format!("{name}-pids")))
+        .into_iter()
+        .map(|pid| pid.to_string())
+        .collect()
+}
+
+fn calls(fixture: &Fixture, name: &str) -> Vec<String> {
+    quip_test_support::ledger::EffectLedger::new(fixture.cwd.join(format!("{name}-calls")))
+        .entries()
+}
+
+#[tokio::test]
+async fn a_per_chat_server_gives_a_child_its_own_process_and_id() {
+    use super::{
+        agents::{child_at, list},
+        child_permissions::delegated,
+        mcp::exited,
+    };
+    let fixture = Fixture::new();
+    configure(
+        &fixture,
+        vec![
+            ("gent", per_chat_server(&fixture, "gent")),
+            (
+                "shared",
+                scoped_server(&fixture, "shared", McpConnectionScope::Root),
+            ),
+        ],
+    );
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    // The client's own environment claims to be a per-chat process of
+    // another chat; Quip's values win for each server.
+    let root = forged_chat(&fixture, &mut client).await;
+    let run = super::permissions_live::begin(&mut client, &root).await;
+
+    // The root chat uses both servers, each through its own connection.
+    let (mut call, first) = request(&listener).await;
+    assert!(delegated(&first).is_none());
+    for name in ["mcp__gent__probe", "mcp__shared__probe"] {
+        assert!(offered(&first).contains(&name.to_owned()), "{name}");
+    }
+    reply(&mut call, &tool("root-gent", "mcp__gent__probe", json!({}))).await;
+    let (mut call, _) = request(&listener).await;
+    let spawn = json!({"objective": "Probe the fixture.", "workspace": "shared"});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let (mut call, _) = request(&listener).await;
+    let child = list(&mut client, root.id).await.pop().unwrap();
+    assert_eq!(child.permissions, AgentPermissions::FULL);
+    let wait = json!({"kind": "child", "agent_id": child.id});
+    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+
+    // The child sees only the per-chat server, through a process of its
+    // own that names the child.
+    let (mut call, from_child) = request(&listener).await;
+    assert_eq!(
+        delegated(&from_child).as_deref(),
+        Some("Probe the fixture.")
+    );
+    assert!(offered(&from_child).contains(&"mcp__gent__probe".to_owned()));
+    assert!(!offered(&from_child).contains(&"mcp__shared__probe".to_owned()));
+    reply(
+        &mut call,
+        &tool("child-gent", "mcp__gent__probe", json!({})),
+    )
+    .await;
+    // Nor can it call the root's connection to the other server.
+    let (mut call, _) = request(&listener).await;
+    reply(
+        &mut call,
+        &tool("child-shared", "mcp__shared__probe", json!({})),
+    )
+    .await;
+    let (mut call, refused) = request(&listener).await;
+    assert!(
+        refused
+            .to_string()
+            .contains("This MCP server serves root chats only."),
+        "{refused}"
+    );
+
+    // While it runs, its view lists the per-chat server and names why the
+    // other one is not its to use.
+    let shown = view(&mut client, child.id, super::mcp::LOOK).await;
+    assert_eq!(shown.restriction, None);
+    assert!(
+        matches!(&row(&shown, "shared").state, McpConnectionState::Unavailable { reason } if reason.contains("root chats only")),
+        "{shown:?}"
+    );
+    assert_eq!(row(&shown, "gent").state, McpConnectionState::Connected);
+
+    super::permissions_live::say(&mut call, "Probed.").await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    let (mut call, _) = request(&listener).await;
+    super::permissions_live::say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    assert_eq!(
+        calls(&fixture, "gent"),
+        [format!("probe {}", root.id), format!("probe {}", child.id)]
+    );
+    assert!(calls(&fixture, "shared").is_empty());
+    let gent = started(&fixture, "gent");
+    assert_eq!(gent.len(), 2, "one process each for the root and the child");
+    assert_ne!(gent[0], gent[1]);
+    assert_eq!(started(&fixture, "shared").len(), 1);
+    // The child's process ends with its agent; the root's stays for its
+    // chat.
+    exited(&gent[1]).await;
+    assert!(super::mcp::alive(&gent[0]));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_per_chat_server_starts_again_under_the_same_id_after_a_restart() {
+    let fixture = Fixture::new();
+    configure(&fixture, vec![("gent", per_chat_server(&fixture, "gent"))]);
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = forged_chat(&fixture, &mut client).await;
+    view(&mut client, session.id, CONNECT).await;
+    let shown = settled(&mut client, session.id).await;
+    assert_eq!(row(&shown, "gent").state, McpConnectionState::Connected);
+    let before = dumped(&fixture.cwd.join("gent.env"));
+    assert_identity(&fixture, &before, session.id, Some("chat"));
+    drop(client);
+    daemon.stop().await;
+    let first = started(&fixture, "gent");
+    super::mcp::exited(&first[0]).await;
+
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    view(&mut client, session.id, CONNECT).await;
+    let shown = settled(&mut client, session.id).await;
+    assert_eq!(row(&shown, "gent").state, McpConnectionState::Connected);
+    let pids = started(&fixture, "gent");
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1]);
+    let after = dumped(&fixture.cwd.join("gent.env"));
+    assert_identity(&fixture, &after, session.id, Some("chat"));
+    assert_eq!(before["QUIP_SESSION_ID"], after["QUIP_SESSION_ID"]);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_fork_gets_its_own_per_chat_connection_and_id() {
+    let fixture = Fixture::new();
+    configure(&fixture, vec![("gent", per_chat_server(&fixture, "gent"))]);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    quiet_turn(&listener, &mut client, &session).await;
+    let original = dumped(&fixture.cwd.join("gent.env"));
+    assert_identity(&fixture, &original, session.id, Some("chat"));
+
+    let ServerResult::Session(current) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the session");
+    };
+    let context = super::environment::context_revision(&mut client, &session).await;
+    let CommandResult::Session(fork) = command(
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::ForkSession {
+                source_session_id: session.id,
+                expected_revision: current.metadata_revision,
+                expected_context_revision: context,
+                target: SessionForkTarget::ActiveLeaf,
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                cwd: None,
+                environment: None,
+            }))),
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected the fork");
+    };
+    assert_eq!(fork.parent_id, None);
+    view(&mut client, fork.id, CONNECT).await;
+    let shown = settled(&mut client, fork.id).await;
+    assert_eq!(row(&shown, "gent").state, McpConnectionState::Connected);
+    let forked = dumped(&fixture.cwd.join("gent.env"));
+    assert_identity(&fixture, &forked, fork.id, Some("chat"));
+    let pids = started(&fixture, "gent");
+    assert_eq!(pids.len(), 2);
+    assert!(pids.iter().all(|pid| super::mcp::alive(pid)));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_research_child_gets_no_per_chat_connection() {
+    use super::{
+        agents::{child_at, list},
+        child_permissions::delegated,
+        permissions_live::{begin, say},
+    };
+    let fixture = Fixture::new();
+    configure(&fixture, vec![("gent", per_chat_server(&fixture, "gent"))]);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let run = begin(&mut client, &root).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(offered(&first).contains(&"mcp__gent__probe".to_owned()));
+    let spawn = json!({"objective": "Read the fixture.", "workspace": "research"});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let (mut call, _) = request(&listener).await;
+    let child = list(&mut client, root.id).await.pop().unwrap();
+    let wait = json!({"kind": "child", "agent_id": child.id});
+    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+
+    // MCP tools need full access, which a research workspace never has.
+    let (mut call, from_child) = request(&listener).await;
+    assert_eq!(delegated(&from_child).as_deref(), Some("Read the fixture."));
+    assert!(!offered(&from_child).contains(&"mcp__gent__probe".to_owned()));
+    let shown = view(&mut client, child.id, CONNECT).await;
+    assert_eq!(
+        shown.restriction.as_deref(),
+        Some("MCP servers need full agent permissions, which this agent was not given.")
+    );
+    say(&mut call, "Read.").await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(started(&fixture, "gent").len(), 1, "the root's only");
     daemon.stop().await;
 }
