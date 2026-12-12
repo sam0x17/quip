@@ -7619,7 +7619,10 @@ as the recent tail (`[context] keep_recent_tokens`, or its automatic value, at
 a token per byte plus one per eight bytes), and always at least one message,
 so compaction can still make room for the next request; the rest stay queued
 for the next point. A message with an image goes alone, because what an image
-costs depends on the model. A turn reads both settings at each of these
+costs depends on the model. A turn that resumes, after a pause or a daemon
+restart, takes one message at a point it reaches before its first model
+request, because the chat's context ceiling, and so its recent tail, is known
+only once the request is routed. A turn reads both settings at each of these
 points, so `quip settings set steering_mode all` applies at the next one, also
 in a running turn, with no restart. Neither is written while it is
 `one-at-a-time`, the default.

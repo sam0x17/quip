@@ -541,9 +541,10 @@ impl Executor {
         let mut skills_refreshed = false;
         let mut steering_checked = false;
         // The policy of the last request this execution sent, which bounds
-        // the queued input a boundary delivers in one batch. Before its
-        // first request, a resumed run's boundary uses the configured one.
-        let mut boundary_policy = self.policy;
+        // the queued input a boundary delivers in one batch. Until it sends
+        // one, the chat's ceiling is not known, so a resumed run's boundary
+        // takes one input.
+        let mut boundary_policy = None;
         let mut notice = Notice::default();
         // Set when unread mail continued the run at a final boundary, until
         // the response to that mail is appended.
@@ -1414,7 +1415,7 @@ impl Executor {
                     .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
                 notice.sent();
                 requests = requests.saturating_add(1);
-                boundary_policy = policy;
+                boundary_policy = Some(policy);
                 let generation = self
                     .generate(provider, request, &stop, revoked, progress)
                     .await;
@@ -1634,13 +1635,16 @@ impl Executor {
     /// How a boundary delivers queued input after a request under `policy`:
     /// the queue modes saved now, and batches no larger than the recent tail
     /// that compaction keeps under that policy, so compaction can still bring
-    /// the next request under the window.
-    fn queue_delivery(&self, policy: CompactionPolicy) -> QueueDelivery {
+    /// the next request under the window. Before this execution's first
+    /// request, `policy` is `None`: its route, and with it the chat's
+    /// ceiling, is not known yet, so the bound is zero and the boundary takes
+    /// one input.
+    fn queue_delivery(&self, policy: Option<CompactionPolicy>) -> QueueDelivery {
         let modes = self
             .queue_modes
             .as_ref()
             .map_or_else(QueueModes::default, |sample| sample());
-        QueueDelivery::new(modes, policy.recent_tail_bytes())
+        QueueDelivery::new(modes, policy.map_or(0, CompactionPolicy::recent_tail_bytes))
     }
 
     /// Take queued input or unread mail where the run would end, or end it.

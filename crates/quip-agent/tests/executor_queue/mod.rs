@@ -1,6 +1,6 @@
 //! Queued steering and follow-ups reach the run as the queue modes sampled
 //! at each input boundary say, in batches bounded by the recent tail of the
-//! policy the last request used.
+//! policy the last request used, and one at a time before the first.
 use super::*;
 
 fn queue(fixture: &Fixture, kind: QueuedInputKind, text: &str) {
@@ -160,6 +160,101 @@ async fn an_all_delivery_fits_the_recent_tail_of_the_last_request() {
             vec!["Write a file, read it, and report.".to_owned()],
             vec!["aaaa".into(), "bbbb".into()],
             vec!["cccc".into()],
+        ]
+    );
+}
+
+/// A chat ceiling below the configured window keeps a smaller recent tail.
+/// Steering after a tool group is bounded by the tail of the request before
+/// it, made under that ceiling, not by the configured policy's.
+#[tokio::test]
+async fn a_batch_follows_the_ceiling_of_the_request_before_it() {
+    let server = FakeServer::start(vec![
+        tool_reply("read-note", "read", json!({"path": "note.txt"})),
+        answer("Two read."),
+        answer("Third read."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    std::fs::write(fixture.root.path().join("note.txt"), "note\n").unwrap();
+    fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        provider: fixture.executor.provider.clone(),
+        ceiling: Some(65_536),
+        limit: None,
+        estimator: None,
+    }));
+    // The configured policy's tail would hold all three inputs; the
+    // ceiling's holds two.
+    let configured = fixture.executor.policy;
+    assert_eq!(configured.recent_tail_bytes(), 14_563);
+    let ceiling = configured.with_ceiling(Some(65_536)).unwrap();
+    assert_eq!(ceiling.recent_tail_bytes(), 3_640);
+    fixture.executor.queue_modes = Some(Arc::new(|| ALL_STEERING));
+    let texts = ["a", "b", "c"].map(|letter| letter.repeat(1_500));
+    for text in &texts {
+        queue(&fixture, QueuedInputKind::Steering, text);
+    }
+
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let requests = server.finish().await;
+    let delivered: Vec<Vec<String>> = requests.iter().map(trailing_user_texts).collect();
+    assert_eq!(
+        delivered,
+        [
+            vec!["Write a file, read it, and report.".to_owned()],
+            vec![texts[0].clone(), texts[1].clone()],
+            vec![texts[2].clone()],
+        ]
+    );
+}
+
+/// A run resumed after its final response takes queued input before it
+/// sends a request, when its route, and so the chat's ceiling, is not known
+/// yet: that boundary takes one input, and the next, after a request under
+/// the ceiling, takes the rest that fit its tail.
+#[tokio::test]
+async fn a_resumed_run_takes_one_input_before_its_first_request() {
+    let server = FakeServer::start(vec![answer("First done."), answer("Rest done.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        provider: fixture.executor.provider.clone(),
+        ceiling: Some(65_536),
+        limit: None,
+        estimator: None,
+    }));
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "Reported before the restart.",
+    )));
+    fixture.executor.queue_modes = Some(Arc::new(|| QueueModes {
+        steering: QueueMode::All,
+        follow_up: QueueMode::All,
+    }));
+    // The configured policy's tail would hold all three.
+    assert!(fixture.executor.policy.recent_tail_bytes() > 4_500);
+    let texts = ["a", "b", "c"].map(|letter| letter.repeat(1_500));
+    for text in &texts {
+        queue(&fixture, QueuedInputKind::FollowUp, text);
+    }
+
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let requests = server.finish().await;
+    let delivered: Vec<Vec<String>> = requests.iter().map(trailing_user_texts).collect();
+    assert_eq!(
+        delivered,
+        [
+            vec![texts[0].clone()],
+            vec![texts[1].clone(), texts[2].clone()],
         ]
     );
 }
