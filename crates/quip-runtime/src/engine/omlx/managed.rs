@@ -1,6 +1,6 @@
 use super::{
     OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, check_python,
-    config::{Staging, check_capacity, maximum_instances_for_memory},
+    config::{ReviewedCode, Staging, check_capacity, maximum_instances_for_memory},
     verified_model_path,
 };
 use crate::{
@@ -43,6 +43,8 @@ pub struct ManagedOmlxPlan {
     settings: Settings,
     managed: ManagedOmlxSettings,
     catalog: &'static CatalogEntry,
+    /// The model's reviewed repository code, which every staging checks.
+    reviewed: ReviewedCode,
     config_dir: PathBuf,
     exec_helper: PathBuf,
     weights: PathBuf,
@@ -87,11 +89,17 @@ impl ManagedOmlxPlan {
         let weights = settings
             .model_storage
             .destination(&config_dir, catalog.id)?;
-        verified_model_path(&config_dir, catalog.id, &weights)?;
+        let verified = verified_model_path(&config_dir, catalog.id, &weights)?;
+        // The receipt's file identities cannot show a reviewed file whose
+        // bytes changed in place, so the preflight hashes them as staging
+        // does, and `quip doctor` names a change.
+        let reviewed = ReviewedCode::of(catalog)?;
+        reviewed.check(&verified)?;
         Ok(Self {
             settings: settings.clone(),
             managed: managed.clone(),
             catalog,
+            reviewed,
             config_dir,
             exec_helper,
             weights,
@@ -218,6 +226,7 @@ impl ManagedOmlxPlan {
                         cache: Some(&cache),
                     },
                     self.managed.qwen4_ple_ssd_offload,
+                    &self.reviewed,
                 )
                 .map_err(engine_error)?;
             match prepared
@@ -331,6 +340,7 @@ impl ManagedOmlxPlan {
                     self.host_memory_bytes,
                     Staging::Probe,
                     ple_ssd_offload,
+                    &self.reviewed,
                 )
                 .map_err(engine_error)?;
             match prepared
@@ -385,10 +395,13 @@ impl ManagedOmlxPlan {
             .destination(&config_dir, catalog.id)
             .unwrap();
         super::verified_model::sparse_verified_fixture(&config_dir, catalog.id, &weights);
+        // The stand-ins' reviewed code is what is there.
+        let reviewed = ReviewedCode::fixture(catalog, &weights);
         Self {
             settings,
             managed,
             catalog,
+            reviewed,
             config_dir,
             exec_helper: "/fixture/quip-exec".into(),
             weights,
@@ -895,10 +908,12 @@ mod tests {
             execution: crate::settings::ExecutionSettings::ManagedOmlx(managed.clone()),
             ..Settings::default()
         };
+        let catalog = quip_models::catalog::catalog_entry(&managed.model).unwrap();
         let plan = ManagedOmlxPlan {
             settings: settings.clone(),
             managed: managed.clone(),
-            catalog: quip_models::catalog::catalog_entry(&managed.model).unwrap(),
+            catalog,
+            reviewed: ReviewedCode::of(catalog).unwrap(),
             config_dir: state.path().into(),
             exec_helper: std::env::current_exe().unwrap(),
             weights: state.path().into(),

@@ -1,0 +1,47 @@
+{
+  "version": 3,
+  "models": {
+    "qwen4-standard-instance-1": {
+      "model_alias": "local-qwen4",
+      "is_default": true,
+      "is_pinned": false,
+      "ttl_seconds": null,
+      "trust_remote_code": true,
+      "max_context_window": 524288,
+      "max_tokens": 32768,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "repetition_penalty": 1.0,
+      "mtp_enabled": false,
+      "mtp_adaptive_max_depth": 3,
+      "qwen4_ple_ssd_offload": true,
+      "turboquant_kv_enabled": false,
+      "chat_template_kwargs": {
+        "reasoning_effort": "high"
+      }
+    },
+    "qwen4-standard-instance-2": {
+      "model_alias": "local-qwen4-2",
+      "is_default": false,
+      "is_pinned": false,
+      "ttl_seconds": null,
+      "trust_remote_code": true,
+      "max_context_window": 524288,
+      "max_tokens": 32768,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "repetition_penalty": 1.0,
+      "mtp_enabled": false,
+      "mtp_adaptive_max_depth": 3,
+      "qwen4_ple_ssd_offload": true,
+      "turboquant_kv_enabled": false,
+      "chat_template_kwargs": {
+        "reasoning_effort": "high"
+      }
+    }
+  }
+}

@@ -3367,6 +3367,26 @@ read) and `in_use`. `list` adds `verification` (`verified` or `unknown`, with a
 both exit 0. `/model` shows the same models in its **Available** section
 ([Terminal controls](#terminal-controls)).
 
+Each Qwen4 snapshot carries four Python files that its configuration names for
+the tokenizer and processor: `encoding_qwen4.py`, `tokenization_qwen4.py`,
+`processing_qwen4.py` and `qwen4_detector.py`. The catalog lists them as the
+code reviewed for each model (`mac_remote_code`), and the embedded snapshot of
+the model's pinned revision gives each one's length and SHA-256. Every staging
+of an oMLX generation, for production or a probe, hashes them again. Each
+instance's entry in the staged `model_settings.json` gets `trust_remote_code:
+true` only while every listed file is a regular file directly in the model
+directory, not a link, whose length and digest match its pin; a model the
+catalog reviewed no code for stages `false`. The verification receipt records
+file identities, not contents, so a file changed in place still matches it,
+and this check is what finds the change. The engine then does not start: `quip
+doctor`'s `backend` line, a daemon start and `quip engine start` say
+`qwen4-standard's reviewed tokenizer code changed on disk; run quip model
+download qwen4-standard to repair it`, and nothing is staged. oMLX runs as
+`python -I` with `--no-hf-cache` and an emptied environment that holds only a
+private `HOME` (the generation directory), `PATH`, `HF_HUB_OFFLINE=1` and
+`TOKENIZERS_PARALLELISM=false`, so model code cannot fetch more code from the
+Hub.
+
 ### Model install jobs
 
 `quip model install ID` installs a curated model through the Quip service:
