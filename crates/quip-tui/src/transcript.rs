@@ -2884,8 +2884,6 @@ fn fragment_of(text: &str, limit: usize) -> String {
     text.replace('\n', " ")
 }
 
-/// Sanitize untrusted terminal content, with bounded input scanning and output.
-/// Newlines survive; tabs become four spaces. ANSI control sequences are removed.
 /// How many of `nodes`' first nodes are the last nodes of `shown`, when
 /// `nodes` continues `shown`: it begins inside `shown` and holds its last
 /// node. `None` when it does not, or either is empty.
@@ -2900,6 +2898,8 @@ fn continued(shown: &[ConversationNode], nodes: &[ConversationNode]) -> Option<u
         .then_some(kept)
 }
 
+/// Sanitize untrusted terminal content, with bounded input scanning and output.
+/// Newlines survive; tabs become four spaces. ANSI control sequences are removed.
 pub(crate) fn safe_text(text: &str) -> String {
     let mut scan = MAX_SCAN_BYTES;
     let (mut output, truncated) = sanitize(text, MAX_NODE_BYTES, &mut scan);
