@@ -2137,3 +2137,167 @@ fn a_pending_write_previews_its_content() {
     assert_eq!(rows.len(), 26, "{rows:#?}");
     assert_eq!(rows.last().map(String::as_str), Some(" line 25"));
 }
+
+/// Each row's text, and the text and target of each link on it, for the rows with links.
+fn linked_rows(transcript: &mut Transcript, width: u16) -> Vec<(String, Vec<(String, String)>)> {
+    let rows: Vec<String> = transcript
+        .rows(width)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let sources = transcript.row_sources().to_vec();
+    rows.iter()
+        .zip(&sources)
+        .filter_map(|(row, source)| {
+            let links = source.links.as_ref()?;
+            let mut cells = Vec::new();
+            for grapheme in row.graphemes(true) {
+                cells.push(grapheme.to_owned());
+                cells.extend((1..grapheme.width()).map(|_| String::new()));
+            }
+            let links = links
+                .iter()
+                .map(|link| {
+                    let end = usize::from(link.end).min(cells.len());
+                    (
+                        cells[usize::from(link.start)..end].concat(),
+                        link.target.to_string(),
+                    )
+                })
+                .collect();
+            Some((row.trim_end().to_owned(), links))
+        })
+        .collect()
+}
+
+fn file_tools() -> Chat {
+    let mut chat = Chat::default();
+    chat.user("Look around.")
+        .assistant(vec![call(
+            "r1",
+            "read",
+            serde_json::json!({"path": "src/main.rs", "offset": 3, "limit": 10}),
+        )])
+        .result("r1", "fn main() {}", false)
+        .assistant(vec![
+            said("Listing."),
+            call("l1", "ls", serde_json::json!({})),
+        ])
+        .result("l1", "src", false)
+        .assistant(vec![
+            said("Editing."),
+            call(
+                "e1",
+                "edit",
+                serde_json::json!({"path": "~/notes.md", "edits": []}),
+            ),
+        ])
+        .result("e1", "Replaced 1 block(s) in ~/notes.md.", false)
+        .assistant(vec![said("Running."), bash("b1", "ls src/main.rs")])
+        .result("b1", "src/main.rs", false);
+    chat
+}
+
+fn link(text: &str, target: &str) -> (String, String) {
+    (text.to_owned(), target.to_owned())
+}
+
+#[test]
+fn file_tool_paths_link_to_their_files_where_the_terminal_shows_links() {
+    let rows = |expand: bool, width: u16, hyperlinks: bool| {
+        let mut transcript = file_tools().transcript(Appearance {
+            expand_tool_output: expand,
+            ..Appearance::default()
+        });
+        transcript.set_links(hyperlinks, Some("/work"), Some("/home/me"));
+        linked_rows(&mut transcript, width)
+    };
+    let read = link("src/main.rs", "file:///work/src/main.rs");
+    let listed = link(".", "file:///work");
+    let edited = link("~/notes.md", "file:///home/me/notes.md");
+    // The row of a call links the path it names, but not a read's range; a command names no
+    // file.
+    assert_eq!(
+        rows(false, 80, true),
+        [
+            (" Read src/main.rs:3-12".to_owned(), vec![read.clone()]),
+            (" Listed .".to_owned(), vec![listed.clone()]),
+            (" Edited ~/notes.md".to_owned(), vec![edited.clone()]),
+        ]
+    );
+    // So does the title of its box.
+    assert_eq!(
+        rows(true, 80, true),
+        [
+            (" read src/main.rs:3-12".to_owned(), vec![read]),
+            (" ls .".to_owned(), vec![listed.clone()]),
+            (" edit ~/notes.md".to_owned(), vec![edited]),
+        ]
+    );
+    // A cut path links what is left of it, without the `…`, also when it is cut together with
+    // its verb.
+    assert_eq!(
+        rows(false, 16, true),
+        [
+            (
+                " Read src/main…".to_owned(),
+                vec![link("src/main", "file:///work/src/main.rs")]
+            ),
+            (" Listed .".to_owned(), vec![listed]),
+            (
+                " Edited ~/note…".to_owned(),
+                vec![link("~/note", "file:///home/me/notes.md")]
+            ),
+        ]
+    );
+    assert!(
+        rows(false, 9, true)
+            .iter()
+            .all(|(row, _)| !row.contains("Edit"))
+    );
+    // Where the terminal shows no links, nothing links.
+    assert_eq!(rows(false, 80, false), []);
+    assert_eq!(rows(true, 80, false), []);
+}
+
+#[test]
+fn a_running_call_links_its_path() {
+    let mut chat = Chat::default();
+    chat.user("Read it.").assistant(vec![call(
+        "r1",
+        "read",
+        serde_json::json!({"file_path": "/etc/hosts"}),
+    )]);
+    chat.fact(ToolSummary {
+        state: ToolState::Started,
+        is_error: None,
+        ..summary("r1", "read")
+    });
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_links(true, Some("/work"), None);
+    transcript.set_live(true);
+    transcript.rows(80);
+    let spinner = |_: Option<&str>| '⠋';
+    let since = |_: &str| None;
+    let live = Live {
+        spinner: &spinner,
+        elapsed: &since,
+    };
+    let rows: Vec<String> = transcript
+        .live_rows(80, &live)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let sources = transcript.live_row_sources();
+    let row = rows
+        .iter()
+        .position(|row| row.contains("Reading /etc/hosts"))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    let links = sources[row].links.as_deref().unwrap();
+    let start = rows[row].find("/etc/hosts").unwrap() - "⠋".len() + 1;
+    assert_eq!(
+        (usize::from(links[0].start), usize::from(links[0].end)),
+        (start, start + "/etc/hosts".len())
+    );
+    assert_eq!(&*links[0].target, "file:///etc/hosts");
+}

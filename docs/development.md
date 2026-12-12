@@ -6990,6 +6990,14 @@ the text already shows it. A target is drawn that way too when it cannot be a
 link: one without a scheme, such as a relative path, one longer than 8192
 bytes, or one with whitespace or a control character.
 
+Where the terminal shows links, the path a `read`, `write`, `edit` or `ls`
+call names also links to its file, in the call's row and in its box's title,
+wherever the row shows the path: a cut path links what is left of it, and a
+read's line range is not part of the link. The link is `file://` and the
+absolute path, percent-encoded, as the reference agent makes it: a relative
+path is taken from the chat's directory, `~` names the home directory, and
+`.` and `..` are resolved. `ls` without a path links the chat's directory.
+
 | Control | Behavior |
 | --- | --- |
 | Enter | Submit the draft or select a picker row |

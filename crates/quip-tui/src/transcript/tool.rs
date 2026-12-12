@@ -70,7 +70,11 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
         (call.detail.clone(), call.range.clone())
     };
     let mut title = vec![Span::styled(title_name, rows.theme.tool_title)];
+    // The path a file tool names links to the file.
+    let mut links = Vec::new();
     if !detail.is_empty() {
+        let link = call.path.as_deref().and_then(|path| rows.file_link(path));
+        links.extend([None, None, link]);
         title.push(Span::raw(" "));
         title.push(Span::styled(
             detail.as_str(),
@@ -91,7 +95,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             },
         ));
     }
-    rows.styled(&title, width, base, true);
+    rows.styled_linked(&title, &links, width, base, true);
     if agent {
         // A failure shows what was asked only when expanded, above the
         // error output; a success or pending call shows it with what the
@@ -372,6 +376,26 @@ fn render_write_body(rows: &mut Rows, width: u16, content: &str, expanded: bool,
             base,
         );
     }
+}
+
+/// The longest path a call's title links to, in bytes.
+const MAX_LINKED_PATH: usize = 4096;
+
+/// The path a read, write, edit or ls call names, which its title links to as a file, as the
+/// upstream `renderToolPath` links it: `ls` without a path lists `.`. A path over
+/// [`MAX_LINKED_PATH`] bytes links nowhere.
+pub(super) fn call_path(name: &str, args: &serde_json::Value) -> Option<String> {
+    let path = args
+        .get("file_path")
+        .or_else(|| args.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty());
+    let path = match name {
+        "read" | "write" | "edit" => path?,
+        "ls" => path.unwrap_or("."),
+        _ => return None,
+    };
+    (path.len() <= MAX_LINKED_PATH).then(|| path.to_owned())
 }
 
 pub(super) fn call_details(name: &str, args: &serde_json::Value) -> (String, String) {

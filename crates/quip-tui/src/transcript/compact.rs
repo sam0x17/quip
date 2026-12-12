@@ -7,7 +7,7 @@ use super::{
     EntryKind, Rows, TranscriptTheme, agent,
     group::{CallView, ToolKind},
 };
-use crate::row_source::RowSource;
+use crate::{links, row_source::RowSource};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -78,7 +78,7 @@ pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
         ToolKind::Write => "Wrote",
         _ => "Edited",
     };
-    let mut row = Row::target(verb, target);
+    let mut row = Row::target(verb, target).with_path(first);
     if row.phrase.is_empty() {
         row.phrase = vec![
             Phrase::text(&format!("{verb} ")),
@@ -167,7 +167,7 @@ pub(super) fn live(
         | ToolKind::Other => (calling.as_str(), calling.as_str()),
     };
     let mut row = match target {
-        Some(target) => Row::target(verb, Some(target)),
+        Some(target) => Row::target(verb, Some(target)).with_path(call),
         None => Row::new(vec![Phrase::text(unnamed)]),
     };
     row.spinner = Some(spinner);
@@ -193,13 +193,13 @@ fn single(call: &CallView<'_>) -> Row {
     let summary = call.summary;
     let lines = summary.and_then(|summary| summary.lines);
     let mut row = match call.kind() {
-        ToolKind::Read => Row::target("Read", target),
+        ToolKind::Read => Row::target("Read", target).with_path(call),
         ToolKind::Search => {
             let mut row = Row::target("Searched", target);
             row.lines = lines.map(|lines| plural(lines, "match", "matches"));
             row
         }
-        ToolKind::List => Row::target("Listed", target),
+        ToolKind::List => Row::target("Listed", target).with_path(call),
         ToolKind::WebSearch => Row::target("Searched the web for", target),
         ToolKind::WebFetch => Row::target("Fetched", target),
         ToolKind::Skill => Row::target("Loaded skill", target),
@@ -358,6 +358,17 @@ impl CallView<'_> {
         self.preview.target.clone()
     }
 
+    /// The columns of `target`, as a row names the call, that name its path: all of them but a
+    /// read's line range.
+    fn path_columns(&self, target: &str) -> usize {
+        let range = self.preview.range.as_str();
+        target
+            .strip_suffix(range)
+            .filter(|_| !range.is_empty())
+            .unwrap_or(target)
+            .width()
+    }
+
     /// Whether a read returned an image.
     fn image(&self) -> bool {
         self.result.is_some_and(|result| {
@@ -433,6 +444,9 @@ struct Row {
     ellipsis: bool,
     /// How long a live row's call has run, which goes with the time.
     elapsed: Option<String>,
+    /// The file or directory the target names, which the target's text links to while the row
+    /// shows it apart from the phrase, and how many of the target's columns name it.
+    path: Option<(String, usize)>,
 }
 
 impl Row {
@@ -448,7 +462,16 @@ impl Row {
             spinner: None,
             ellipsis: false,
             elapsed: None,
+            path: None,
         }
+    }
+
+    /// The row with its target linked to the path `call` names, if it names one.
+    fn with_path(mut self, call: &CallView<'_>) -> Self {
+        if let (Some(path), Some(target)) = (&call.preview.path, &self.target) {
+            self.path = Some((path.clone(), call.path_columns(target)));
+        }
+        self
     }
 
     /// `verb target`, or no phrase when the target is unknown, which the
@@ -496,6 +519,7 @@ impl Row {
                 break;
             }
         }
+        let link = self.link(rows, &phrase, target.as_deref(), columns);
         let mut spans = self.spans(theme);
         if self.width(theme) > columns {
             spans = clip(spans, columns);
@@ -503,7 +527,47 @@ impl Row {
         if pad {
             spans.insert(0, Span::raw(" "));
         }
-        rows.push_with(Line::from(spans), RowSource::from(u16::from(pad)));
+        let lead = usize::from(pad);
+        let source = RowSource {
+            links: link.and_then(|(target, text)| {
+                links::row_links([(lead + text.start, None), (text.len(), Some(&target))])
+            }),
+            ..RowSource::from(u16::from(pad))
+        };
+        rows.push_with(Line::from(spans), source);
+    }
+
+    /// The link of the row's target to its path, and the columns after the padding that the
+    /// path's text takes within the row's `columns`: the target as shown after the verb
+    /// `phrase`, on its own or cut together with it, less a read's range and the `…` of a cut.
+    fn link(
+        &self,
+        rows: &Rows,
+        phrase: &[Phrase],
+        uncut: Option<&str>,
+        columns: usize,
+    ) -> Option<(std::sync::Arc<str>, std::ops::Range<usize>)> {
+        let (path, path_columns) = self.path.as_ref()?;
+        let uncut = uncut?;
+        let target = rows.file_link(path)?;
+        let words = |phrase: &[Phrase]| phrase.iter().map(|part| part.text.width()).sum::<usize>();
+        let start = self
+            .spinner
+            .map_or(0, |spinner| spinner.to_string().width() + 1)
+            + words(phrase);
+        let (shown, whole) = match &self.target {
+            Some(shown) => (shown.width(), shown == uncut),
+            // The phrase holds the target since they were cut together.
+            None => {
+                let merged = words(&self.phrase);
+                let after = self.after.as_deref().map_or(0, UnicodeWidthStr::width);
+                let whole = merged == words(phrase) + uncut.width() + after;
+                (merged.saturating_sub(words(phrase)), whole)
+            }
+        };
+        let width = shown.saturating_sub(usize::from(!whole));
+        let end = (start + width.min(*path_columns)).min(columns);
+        (end > start).then_some((target, start..end))
     }
 
     fn width(&self, theme: TranscriptTheme) -> usize {

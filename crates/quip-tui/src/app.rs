@@ -616,6 +616,8 @@ struct App {
     picker_collapsed: HashSet<SessionId>,
     picker_sort: PickerSort,
     launch_cwd: PathBuf,
+    /// The home directory, which a tool's `~` path names in its link.
+    home: Option<String>,
     picker_rename: Option<(Session, String)>,
     /// The picker row awaiting a delete confirmation, and whether it is ephemeral.
     picker_delete: Option<(Session, bool)>,
@@ -787,6 +789,7 @@ impl Default for App {
             launch_cwd: std::env::current_dir()
                 .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
                 .unwrap_or_default(),
+            home: std::env::var("HOME").ok().filter(|home| !home.is_empty()),
             picker_rename: None,
             picker_delete: None,
             picker_notice: None,

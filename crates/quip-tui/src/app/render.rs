@@ -11,7 +11,7 @@ use crate::{
     links::{self, RowLinks},
     palette::{editor_border, logo, role},
     row_source::RowSource,
-    transcript::{Links, Live, safe_text, wrap_preview},
+    transcript::{Live, safe_text, wrap_preview},
 };
 use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
@@ -679,7 +679,9 @@ impl App {
         } else {
             self.capabilities().hyperlinks
         };
-        self.transcript.set_links(&Links { hyperlinks });
+        let cwd = self.session.as_ref().map(|session| session.effective_cwd());
+        self.transcript
+            .set_links(hyperlinks, cwd, self.home.as_deref());
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
         self.transcript.set_live(self.is_working() && !self.older);

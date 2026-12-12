@@ -398,6 +398,90 @@ fn domain_end(bytes: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// The `file:` URL a tool's `path` links to, as the reference agent's
+/// `pathToFileURL(resolvePath(path, cwd))` makes it: `~` and a leading `~/` name `home`, a
+/// `file://` URL names its decoded path, a relative path is taken from `cwd`, and `.`, `..`,
+/// repeated `/` and a trailing `/` are resolved away. Bytes other than ASCII letters, digits and
+/// `!$&'()*+,-.:;=@_` are percent-encoded in each part. `None` when the path cannot be made
+/// absolute, a `file://` URL names another host or does not decode, or the URL is not a
+/// [`valid_target`].
+pub(crate) fn file_target(path: &str, cwd: Option<&str>, home: Option<&str>) -> Option<String> {
+    let decoded;
+    let joined;
+    let path = if path == "~" {
+        home?
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        joined = format!("{}/{rest}", home?);
+        &joined
+    } else if let Some(url) = path.strip_prefix("file://") {
+        decoded = file_url_path(url)?;
+        &decoded
+    } else if path.starts_with('/') {
+        path
+    } else {
+        joined = format!("{}/{path}", cwd.filter(|cwd| cwd.starts_with('/'))?);
+        &joined
+    };
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut url = String::from("file://");
+    for part in &parts {
+        url.push('/');
+        for &byte in part.as_bytes() {
+            if byte.is_ascii_alphanumeric() || b"!$&'()*+,-.:;=@_".contains(&byte) {
+                url.push(char::from(byte));
+            } else {
+                url.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        url.push('/');
+    }
+    valid_target(&url).then_some(url)
+}
+
+/// The path a `file://` URL names, given what follows `file://`: its host must be empty or
+/// `localhost`, its query and fragment are dropped, and its percent-encoding must decode to
+/// UTF-8 without an encoded `/`.
+fn file_url_path(url: &str) -> Option<String> {
+    let slash = url.find('/')?;
+    if !matches!(&url[..slash], "" | "localhost") {
+        return None;
+    }
+    let path = &url[slash..];
+    let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if byte == b'/' {
+                return None;
+            }
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// Wrap each cell of the links on the rows of `area` in OSC 8, `rows` giving each screen row's
 /// links from the top, cut at the area's right edge. A wide character's cell is wrapped whole and
 /// keeps its width, which the cell's forced width tells the frame's diff; the cells it covers,

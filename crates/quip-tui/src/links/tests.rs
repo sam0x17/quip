@@ -359,3 +359,55 @@ fn long_runs_are_scanned_once() {
     assert_eq!(found(&text).len(), 1);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[test]
+fn tool_paths_link_to_file_urls_as_upstream_makes_them() {
+    let target = |path: &str| file_target(path, Some("/work/proj"), Some("/Users/me"));
+    for (path, url) in [
+        ("src/main.rs", "file:///work/proj/src/main.rs"),
+        ("./a/../b/", "file:///work/proj/b"),
+        (".", "file:///work/proj"),
+        ("~", "file:///Users/me"),
+        ("~/x/y", "file:///Users/me/x/y"),
+        ("~user/x", "file:///work/proj/%7Euser/x"),
+        ("../../../../..", "file:///"),
+        (
+            "/tmp/a b/é界~[x]",
+            "file:///tmp/a%20b/%C3%A9%E7%95%8C%7E%5Bx%5D",
+        ),
+        ("/tmp/!$&'()*+,-.:;=@_", "file:///tmp/!$&'()*+,-.:;=@_"),
+        (
+            "/tmp/?#%\\\"<>`{}|^",
+            "file:///tmp/%3F%23%25%5C%22%3C%3E%60%7B%7D%7C%5E",
+        ),
+        ("a\tb", "file:///work/proj/a%09b"),
+        ("/a//b/./c/", "file:///a/b/c"),
+        ("file:///tmp/a%20b", "file:///tmp/a%20b"),
+        ("file://localhost/tmp/x", "file:///tmp/x"),
+        ("file:///a/b?q#f", "file:///a/b"),
+        ("file:///a/../b", "file:///b"),
+        ("FILE://x/y", "file:///work/proj/FILE:/x/y"),
+    ] {
+        assert_eq!(target(path).as_deref(), Some(url), "{path:?}");
+    }
+    // A URL for another host, or one that does not decode, has no path here.
+    for path in [
+        "file://host/x",
+        "file:///a/%2F",
+        "file:///%E9",
+        "file:///%zz",
+    ] {
+        assert_eq!(target(path), None, "{path:?}");
+    }
+    // Without a cwd or home to resolve against, a path that needs one links nowhere.
+    assert_eq!(file_target("src", None, None), None);
+    assert_eq!(file_target("src", Some("relative"), None), None);
+    assert_eq!(file_target("~/x", Some("/w"), None), None);
+    assert_eq!(
+        file_target("/abs", None, None).as_deref(),
+        Some("file:///abs")
+    );
+    // A URL over the limit is no target.
+    let long = format!("/{}", "x".repeat(MAX_TARGET));
+    assert_eq!(file_target(&long, None, None), None);
+}

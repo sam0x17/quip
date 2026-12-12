@@ -175,6 +175,9 @@ journal format or the library APIs.
   target that cannot be a link, such as a relative path, the target follows
   the text in parentheses unless the text shows it. Inside tmux, the first
   chat with something in it asks tmux whether it forwards links.
+- Where the terminal shows links, the path a read, write, edit or ls call
+  names links to the file, from the chat's directory, in the call's row and
+  its box's title.
 - `[ui] skill_commands = false` leaves skills out of the slash menu; a typed
   `/skill:name` still sends the skill. A terminal reads it when it starts and
   at `/reload`. Earlier builds refuse a settings file with the key, even set

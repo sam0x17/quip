@@ -12,6 +12,7 @@ mod tool;
 mod word_diff;
 
 use crate::{
+    links,
     markdown::{MarkdownOptions, render_markdown_sourced},
     row_source::RowSource,
 };
@@ -33,7 +34,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use tool::{BoxState, call_details, render_tool, tool_argument_preview};
+use tool::{BoxState, call_details, call_path, render_tool, tool_argument_preview};
 
 pub(crate) use agent::{AgentNames, names_in};
 pub(crate) use diff::{DiffView, EditFile};
@@ -62,6 +63,10 @@ const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
 pub(crate) struct Links {
     /// The terminal shows OSC 8 links.
     pub(crate) hyperlinks: bool,
+    /// The chat's directory, which a tool's relative path is taken from.
+    pub(crate) cwd: Option<Arc<str>>,
+    /// The home directory, which a tool's `~` path names.
+    pub(crate) home: Option<Arc<str>>,
 }
 
 /// Styles shared by journal entries and the live preview, from the installed theme's tokens.
@@ -311,6 +316,8 @@ struct ToolPreview {
     range: String,
     /// What the call acts on, named as every view names it (`tool_target`).
     target: Option<String>,
+    /// The file or directory a read, write, edit or ls call names, which its title links to.
+    path: Option<String>,
     /// What an agent tool's arguments say.
     agent: Option<Box<agent::AgentCall>>,
     /// A high-risk action for this call and its rendered notice, shown only
@@ -1083,11 +1090,13 @@ impl Transcript {
             .as_ref()
             .and_then(|json| agent::AgentCall::parse(&name, json))
             .map(Box::new);
+        let path = parsed.as_ref().and_then(|json| call_path(&name, json));
         let preview = ToolPreview {
             id: None,
             detail,
             range,
             target,
+            path,
             agent,
             risk: None,
         };
@@ -1163,12 +1172,22 @@ impl Transcript {
         (finished.rows, finished.sources)
     }
 
-    /// Draw links as `links` says: a change draws every row again.
-    pub(crate) fn set_links(&mut self, links: &Links) {
-        if self.links != *links {
-            self.links = links.clone();
-            self.cached_width = None;
+    /// Draw links where the terminal shows `hyperlinks`, with tools' paths taken from `cwd` and
+    /// `home`: a change draws every row again.
+    pub(crate) fn set_links(&mut self, hyperlinks: bool, cwd: Option<&str>, home: Option<&str>) {
+        let links = &self.links;
+        if links.hyperlinks == hyperlinks
+            && links.cwd.as_deref() == cwd
+            && links.home.as_deref() == home
+        {
+            return;
         }
+        self.links = Links {
+            hyperlinks,
+            cwd: cwd.map(Arc::from),
+            home: home.map(Arc::from),
+        };
+        self.cached_width = None;
     }
 
     /// Rows drawn with the transcript's theme and links.
@@ -1778,6 +1797,7 @@ impl Entry {
                     detail: id.as_deref().map(fragment).unwrap_or_default(),
                     range: String::new(),
                     target: None,
+                    path: None,
                     agent: None,
                     risk: None,
                 };
@@ -1851,6 +1871,7 @@ fn failed_calls(builder: &mut Builder, partial_response: &serde_json::Value) {
             detail: String::new(),
             range: String::new(),
             target: None,
+            path: None,
             agent: None,
             risk: None,
         };
@@ -1959,7 +1980,14 @@ impl Rows {
 
     fn wrapped(&mut self, text: &str, width: u16, style: Style) {
         for logical in text.split('\n') {
-            self.wrap_spans(&[Span::styled(logical, style)], width, style, false, false);
+            self.wrap_spans(
+                &[Span::styled(logical, style)],
+                &[],
+                width,
+                style,
+                false,
+                false,
+            );
         }
     }
 
@@ -2043,12 +2071,36 @@ impl Rows {
     }
 
     fn styled(&mut self, spans: &[Span<'_>], width: u16, style: Style, word_wrap: bool) {
-        self.wrap_spans(spans, width, style, word_wrap, true);
+        self.wrap_spans(spans, &[], width, style, word_wrap, true);
+    }
+
+    /// [`Rows::styled`] with `links[i]` the target of `spans[i]`'s text; spans past the end of
+    /// `links` link nowhere.
+    fn styled_linked(
+        &mut self,
+        spans: &[Span<'_>],
+        links: &[Option<Arc<str>>],
+        width: u16,
+        style: Style,
+        word_wrap: bool,
+    ) {
+        self.wrap_spans(spans, links, width, style, word_wrap, true);
+    }
+
+    /// The `file:` link of a tool's `path`, while the terminal shows links and the path
+    /// resolves.
+    fn file_link(&self, path: &str) -> Option<Arc<str>> {
+        if !self.links.hyperlinks {
+            return None;
+        }
+        let Links { cwd, home, .. } = &self.links;
+        links::file_target(path, cwd.as_deref(), home.as_deref()).map(Arc::from)
     }
 
     fn wrap_spans(
         &mut self,
         spans: &[Span<'_>],
+        links: &[Option<Arc<str>>],
         width: u16,
         style: Style,
         word_wrap: bool,
@@ -2060,7 +2112,9 @@ impl Rows {
 
         let graphemes: Vec<_> = spans
             .iter()
-            .flat_map(|span| {
+            .enumerate()
+            .flat_map(|(index, span)| {
+                let link = links.get(index).and_then(Option::as_ref);
                 span.content.graphemes(true).map(move |text| {
                     let mut size = text.width();
                     let text = if size > width {
@@ -2069,7 +2123,7 @@ impl Rows {
                     } else {
                         text
                     };
-                    (text, size, span.style)
+                    (text, size, span.style, link)
                 })
             })
             .collect();
@@ -2079,7 +2133,7 @@ impl Rows {
             let mut columns = 0;
             let mut last_break = None;
             let mut seen_word = false;
-            for &(text, size, _) in &graphemes[start..] {
+            for &(text, size, _, _) in &graphemes[start..] {
                 if word_wrap && text == " " && seen_word {
                     last_break = Some(end);
                 } else if text != " " {
@@ -2109,7 +2163,7 @@ impl Rows {
             if pad > 0 {
                 line.push(Span::raw(" "));
             }
-            for &(text, _, span_style) in &graphemes[start..end] {
+            for &(text, _, span_style, _) in &graphemes[start..end] {
                 if let Some(last) = line.last_mut().filter(|last| last.style == span_style) {
                     last.content.to_mut().push_str(text);
                 } else {
@@ -2119,6 +2173,13 @@ impl Rows {
             // The spaces a word wrap dropped between this row and the next.
             let source = RowSource {
                 wraps: (next < graphemes.len()).then(|| (next - end) as u16),
+                links: links::row_links(
+                    std::iter::once((pad, None)).chain(
+                        graphemes[start..end]
+                            .iter()
+                            .map(|&(_, size, _, link)| (size, link)),
+                    ),
+                ),
                 ..RowSource::from(pad as u16)
             };
             if line.is_empty() {
@@ -2421,10 +2482,15 @@ impl Builder {
                         .filter(|_| !interrupted);
                     let agent = agent::AgentCall::parse(&name, arguments)
                         .filter(|agent| agent.bytes() + 256 <= self.remaining());
+                    let path = call_path(&name, arguments).filter(|path| {
+                        path.len() + detail.len() + range.len() + name.len() + 64
+                            <= self.remaining()
+                    });
                     self.bytes += id.as_ref().map_or(0, String::len)
                         + detail.len()
                         + range.len()
                         + target.as_ref().map_or(0, String::len)
+                        + path.as_ref().map_or(0, String::len)
                         + agent.as_ref().map_or(0, agent::AgentCall::bytes);
                     let risk = (!interrupted)
                         .then(|| quip_types::untrusted::classify(&name, arguments))
@@ -2440,6 +2506,7 @@ impl Builder {
                                 detail,
                                 range,
                                 target,
+                                path,
                                 agent: agent.map(Box::new),
                                 risk,
                             }),
@@ -2932,7 +2999,7 @@ pub(crate) fn text_lines(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
     }
     let mut rows = Rows::default();
     for spans in &logical {
-        rows.wrap_spans(spans, width, Style::default(), true, false);
+        rows.wrap_spans(spans, &[], width, Style::default(), true, false);
     }
     rows.finish(width)
 }

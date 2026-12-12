@@ -8,7 +8,7 @@ use crate::{
     terminal::Inline,
     terminal_caps::{Detector, Environment},
 };
-use quip_types::{ConversationNode, Message, NodeId, NodePayload, Role};
+use quip_types::{ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role};
 use ratatui::{Terminal, backend::TestBackend, buffer::CellDiffOption};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -195,4 +195,43 @@ fn inside_tmux_links_ask_it_once_the_chat_shows_something() {
     let rows = screen(&terminal);
     let row = rows.iter().position(|row| row.contains("Read ")).unwrap();
     assert_eq!(linked_cells(&terminal, row as u16, TARGET).len(), 8);
+}
+
+#[test]
+fn a_file_tool_links_its_path_from_the_chat_directory() {
+    let mut app = attached();
+    app.fullscreen = true;
+    app.capabilities.hyperlinks = true;
+    let mut call = Message::text(Role::Assistant, "");
+    call.content = vec![ContentBlock::tool_call(
+        "r1",
+        "read",
+        serde_json::json!({"path": "src/lib.rs"}),
+    )];
+    let mut result = Message::text(Role::Tool, "pub fn lib() {}");
+    result.tool_call_id = Some("r1".into());
+    let mut nodes = vec![reply(&app, ""), reply(&app, "")];
+    nodes[0].payload = NodePayload::Message(call);
+    nodes[1].payload = NodePayload::Message(result);
+    let branch = app.branch.clone().unwrap();
+    app.update(Update::History {
+        branch,
+        nodes,
+        older: false,
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+    let terminal = drawn(&mut app);
+    let rows = screen(&terminal);
+    let row = rows
+        .iter()
+        .position(|row| row.contains("Read "))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    let cells = linked_cells(
+        &terminal,
+        row as u16,
+        "file:///project%20with%20spaces/src/lib.rs",
+    );
+    let text: String = cells.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(text, "src/lib.rs");
 }
