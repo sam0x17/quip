@@ -11,6 +11,8 @@ use quip_runtime::{
     capacity::{
         HostFact, grouped,
         host::{DetectedGpus, Exclusion, GpuChoice, GpuSetFacts, HostFacts, NvidiaSmi},
+        installed_holdings,
+        plan::GpuHolding,
     },
 };
 
@@ -30,24 +32,33 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
     let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
         return;
     };
-    let (state, options, choice) = (
+    let (state, config, options, choice) = (
         paths.state.clone(),
+        paths.config.clone(),
         managed.gpu_options(),
         settings.capacity.gpus.clone(),
     );
+    let installed = settings.clone();
     let read = tokio::task::spawn_blocking(move || {
-        GpuSetFacts::detect(
+        let read = GpuSetFacts::detect(
             &state,
             &HostFacts::detect(),
             &NvidiaSmi::system(),
             options,
             &choice,
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        // The installed tier's split, which names each GPU's layers.
+        let holdings = installed_holdings(&installed, &config, &read.facts());
+        Ok((read, holdings))
     })
     .await
     .unwrap_or_else(|error| Err(error.to_string()));
-    let (status, detail) = describe(read, &settings.capacity.gpus);
+    let (read, holdings) = match read {
+        Ok((read, holdings)) => (Ok(read), holdings),
+        Err(error) => (Err(error), None),
+    };
+    let (status, detail) = describe(read, &settings.capacity.gpus, holdings.as_deref());
     report.record("gpus", status, detail);
 }
 
@@ -56,8 +67,14 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
 /// is split across, then each listed GPU in the driver's order with its
 /// CUDA index and part of the model, and each chosen GPU it does not list. It is a
 /// notice when a listed GPU cannot run the model, a chosen GPU is missing,
-/// no GPU can be used, or the GPUs cannot be listed.
-pub(super) fn describe(read: Result<DetectedGpus, String>, choice: &GpuChoice) -> (Status, String) {
+/// no GPU can be used, or the GPUs cannot be listed. `holdings`, what each
+/// used GPU holds in CUDA order, name each GPU's layers of a split; without
+/// them a split names only the projector and the output layer.
+pub(super) fn describe(
+    read: Result<DetectedGpus, String>,
+    choice: &GpuChoice,
+    holdings: Option<&[GpuHolding]>,
+) -> (Status, String) {
     let inventory = match read {
         Ok(inventory) => inventory,
         Err(error) => return (Status::Notice, format!("Could not list the GPUs: {error}.")),
@@ -115,7 +132,14 @@ pub(super) fn describe(read: Result<DetectedGpus, String>, choice: &GpuChoice) -
                     .details
                     .as_ref()
                     .is_some_and(|details| details.display_active == Some(true));
+                let holding = holdings
+                    .filter(|holdings| holdings.len() == used.len())
+                    .and_then(|holdings| holdings.get(index));
                 let holds = match (index, used.len()) {
+                    _ if holding.is_some() => format!(
+                        "CUDA{index}, {}",
+                        holding.map(GpuHolding::text).unwrap_or_default()
+                    ),
                     (_, 1) => {
                         "CUDA0, every layer, the vision projector and the output layer".to_owned()
                     }

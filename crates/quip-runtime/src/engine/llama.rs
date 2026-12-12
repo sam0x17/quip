@@ -275,6 +275,20 @@ impl GpuLayout {
         self.static_ceiling
     }
 
+    /// What each GPU holds of the model, in CUDA order: the whole model on
+    /// one GPU, each GPU's blocks with the projector on the first and the
+    /// output layer on the last of a split.
+    pub(crate) fn holdings(&self) -> Vec<crate::capacity::plan::GpuHolding> {
+        if self.gpus <= 1 {
+            return vec![crate::capacity::plan::GpuHolding::whole()];
+        }
+        self.blocks
+            .iter()
+            .zip(&self.loads)
+            .map(|(blocks, load)| crate::capacity::plan::GpuHolding::split(blocks.clone(), load))
+            .collect()
+    }
+
     /// [`Self::plan`] for the catalog model `entry` with the tier files
     /// `files`, as its launch plans it.
     pub(crate) fn for_tier(

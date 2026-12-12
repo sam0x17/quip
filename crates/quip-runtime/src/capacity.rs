@@ -299,16 +299,7 @@ impl CapacityTarget {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
             return Self::for_settings_on(settings, host, gpus);
         };
-        let entry = quip_models::catalog::catalog_entry(&managed.model)?;
-        let tier = settings
-            .model_storage
-            .destination(config_dir, &managed.model)
-            .ok()
-            .and_then(|weights| {
-                crate::engine::llama_weights::verified_weights(config_dir, &managed.model, &weights)
-                    .ok()
-            })
-            .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
+        let (_, tier) = installed_tier(settings, config_dir, managed)?;
         Self::llama(
             managed,
             tier,
@@ -532,6 +523,53 @@ impl CapacityTarget {
         let earlier = validations::resolve(state_dir, self, host_facts, self.lookup(state_dir));
         let capacity = self.resolve_with_floor(earlier.lookup.clone(), earlier.floor);
         (earlier.lookup, capacity)
+    }
+}
+
+/// The catalog model of `managed` and the quantization tier of its
+/// verified weights under `config_dir`, or the tier setup installs without
+/// them.
+fn installed_tier(
+    settings: &Settings,
+    config_dir: &Path,
+    managed: &ManagedLlamaSettings,
+) -> Option<(&'static quip_models::catalog::CatalogEntry, GgufTier)> {
+    let entry = quip_models::catalog::catalog_entry(&managed.model)?;
+    let tier = settings
+        .model_storage
+        .destination(config_dir, &managed.model)
+        .ok()
+        .and_then(|weights| {
+            crate::engine::llama_weights::verified_weights(config_dir, &managed.model, &weights)
+                .ok()
+        })
+        .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
+    Some((entry, tier))
+}
+
+/// What each GPU of `set`'s used GPUs, in CUDA order, holds of the model
+/// managed llama.cpp runs with these settings and the weights installed
+/// under `config_dir` (or the tier setup installs): the whole model on one
+/// GPU, and on several each GPU's layers of the split a launch plans.
+/// `None` for other backends, when a GPU's total memory is unknown or the
+/// weights pin no layer layout, which a split is planned from.
+pub fn installed_holdings(
+    settings: &Settings,
+    config_dir: &Path,
+    set: &GpuSetFacts,
+) -> Option<Vec<plan::GpuHolding>> {
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
+        return None;
+    };
+    match set.used.len() {
+        0 => None,
+        1 => Some(vec![plan::GpuHolding::whole()]),
+        _ => {
+            let (entry, tier) = installed_tier(settings, config_dir, managed)?;
+            crate::engine::llama::GpuLayout::for_tier(entry, tier.files, &set.split_devices()?)
+                .ok()
+                .map(|layout| layout.holdings())
+        }
     }
 }
 

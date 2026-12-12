@@ -59,7 +59,8 @@ fn one_gpu_carries_the_whole_model() {
     assert_eq!(
         describe(
             read(vec![rtx_4090(E97)], vec![row(E97, 0, true)], &all),
-            &all
+            &all,
+            None
         ),
         (
             Status::Ok,
@@ -85,7 +86,7 @@ fn two_gpus_split_the_model_or_use_the_chosen_one() {
         )
     };
     assert_eq!(
-        describe(two(&all), &all),
+        describe(two(&all), &all, None),
         (
             Status::Ok,
             "2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 \
@@ -97,7 +98,7 @@ fn two_gpus_split_the_model_or_use_the_chosen_one() {
     );
     let second = GpuChoice::listed([F3A]);
     assert_eq!(
-        describe(two(&second), &second),
+        describe(two(&second), &second, None),
         (
             Status::Ok,
             "2 GPUs listed; the model uses GPU 1 only (capacity.gpus lists 1). GPU 0 \
@@ -125,7 +126,7 @@ fn an_unusable_or_missing_gpu_is_a_notice() {
             choice,
         )
     };
-    let (status, detail) = describe(three(&all), &all);
+    let (status, detail) = describe(three(&all), &all, None);
     assert_eq!(status, Status::Notice);
     assert!(
         detail.starts_with("3 GPUs listed; the model is split across 2 (capacity.gpus = all)."),
@@ -140,7 +141,7 @@ fn an_unusable_or_missing_gpu_is_a_notice() {
     );
 
     let with_absent = GpuChoice::listed([E97, ABSENT]);
-    let (status, detail) = describe(three(&with_absent), &with_absent);
+    let (status, detail) = describe(three(&with_absent), &with_absent, None);
     assert_eq!(status, Status::Notice);
     assert!(
         detail.starts_with("3 GPUs listed; the model uses GPU 0 only (capacity.gpus lists 2)."),
@@ -154,7 +155,7 @@ fn an_unusable_or_missing_gpu_is_a_notice() {
     );
 
     let gone = GpuChoice::listed([ABSENT]);
-    let (status, detail) = describe(three(&gone), &gone);
+    let (status, detail) = describe(three(&gone), &gone, None);
     assert_eq!(status, Status::Notice);
     assert!(
         detail.starts_with(
@@ -167,7 +168,8 @@ fn an_unusable_or_missing_gpu_is_a_notice() {
     assert_eq!(
         describe(
             Err("could not run nvidia-smi: timed out after 2 seconds".into()),
-            &all
+            &all,
+            None
         ),
         (
             Status::Notice,
@@ -175,7 +177,7 @@ fn an_unusable_or_missing_gpu_is_a_notice() {
         )
     );
     assert_eq!(
-        describe(read(Vec::new(), Vec::new(), &all), &all),
+        describe(read(Vec::new(), Vec::new(), &all), &all, None),
         (
             Status::Notice,
             "The NVIDIA driver lists no GPU (capacity.gpus = all).".into()
@@ -195,6 +197,7 @@ fn every_gpu_of_three_holds_its_part() {
             &all,
         ),
         &all,
+        None,
     );
     assert_eq!(status, Status::Ok);
     assert_eq!(
@@ -204,5 +207,55 @@ fn every_gpu_of_three_holds_its_part() {
          NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA2 and the output layer; drives a display. \
          GPU 1 (GPU-d4e5f6a7…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0 and the vision \
          projector."
+    );
+}
+
+/// With the installed tier's layer layout, each GPU of a split names its
+/// layers; one GPU holds every layer whatever the layout.
+#[test]
+fn a_split_names_each_gpus_layers_from_the_installed_tier() {
+    use quip_runtime::{
+        ExecutionSettings, Settings, capacity::installed_holdings, settings::ManagedLlamaSettings,
+    };
+    let all = GpuChoice::All;
+    let config = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let two = || {
+        read(
+            vec![rtx_4090(E97), rtx_4090(F3A)],
+            vec![row(E97, 0, true), row(F3A, 1, false)],
+            &all,
+        )
+    };
+    // Without verified weights the tier is the one setup installs.
+    let holdings = installed_holdings(&settings, config.path(), &two().unwrap().facts()).unwrap();
+    assert_eq!(
+        describe(two(), &all, Some(&holdings)),
+        (
+            Status::Ok,
+            "2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 \
+             (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, layers 0–19 and the \
+             vision projector; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX \
+             4090, 24,564 MiB: CUDA1, layers 20–39 and the output layer."
+                .into()
+        )
+    );
+    // Holdings for another count of GPUs are not used.
+    assert_eq!(
+        describe(two(), &all, Some(&holdings[..1])).1,
+        describe(two(), &all, None).1
+    );
+    let one = read(vec![rtx_4090(E97)], vec![row(E97, 0, false)], &all).unwrap();
+    assert_eq!(
+        installed_holdings(&settings, config.path(), &one.facts()),
+        Some(vec![GpuHolding::whole()])
+    );
+    // Another backend has none.
+    assert_eq!(
+        installed_holdings(&Settings::default(), config.path(), &one.facts()),
+        None
     );
 }
