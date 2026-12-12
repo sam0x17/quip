@@ -1640,7 +1640,7 @@ What a terminal chat shows:
 While a turn waits before its model request, the daemon names the wait in
 the turn's preview once it has lasted 250 ms: `TurnPreview.wait` is
 `{"kind": "engine"}`, `{"kind": "queued", "ahead": 2}` or `{"kind":
-"model"}`. It is an optional field, so the daemon protocol stays at 9, and
+"model"}`. It is an optional field, so it needs no protocol bump, and
 any phase but `waiting_for_model` clears it. `ahead` counts the turns and
 branch summaries that began waiting for the same inference slots earlier
 and still wait; tokio's semaphore serves them first. The progress row says
@@ -5477,8 +5477,9 @@ The draft stays unchanged. Esc or Ctrl-Shift-F closes the search and keeps the
 current scroll position. The search field ignores Ctrl-C, so close
 the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. Search also closes when the client suspends or opens
 the external editor. Ctrl-Shift-F does not open search while a question, the
-rename or delete dialog, a settings, model or permissions panel, or the tree is
-open, so Escape reaches that first. The reference agent opens its search over
+project trust question, the `/login` selector, the `/probe` window, the `/mcp`
+manager, the `/reload` box, the rename or delete dialog, a settings, model or
+permissions panel, or the tree is open, so Escape reaches that first. The reference agent opens its search over
 them and the first Escape closes the search.
 
 While you are scrolled up in fullscreen, or after search selects a match, new

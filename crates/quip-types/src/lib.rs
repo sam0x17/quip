@@ -86,7 +86,9 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// older daemon would drop and so create a restricted chat unrestricted
 /// (cli-flags CF2). It also adds the `Environment` pause cause of an agent
 /// whose chat could not run, which an earlier client would show as a pause
-/// by the user (env-robustness ER4).
+/// by the user (env-robustness ER4), and accepts `BeginTurn.supersede`,
+/// which an earlier daemon refuses, so that a new turn starts in place of
+/// the chat's paused or interrupted one (env-robustness ER12).
 ///
 /// Capacity requests did not change it: an older daemon answers one with a
 /// decodable `invalid_request`, a newer client reads an older daemon's

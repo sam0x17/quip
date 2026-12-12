@@ -155,6 +155,11 @@ These flags open a chat or set it up, in the terminal and with `--print`. All bu
 | `-nt`, `--no-tools` | Turn every tool off unless `--tools` names it |
 | `-nbt`, `--no-builtin-tools` | Turn the built-in tools off and keep agent, Git, MCP, browser and extension tools |
 | `--no-mcp` | Start no MCP servers and offer none of their tools |
+| `-a`, `--approve` | Start the folder's current project MCP servers and extensions in each chat the command opens, for that chat only |
+| `-na`, `--no-approve` | Start none of the folder's project MCP servers and extensions in each chat the command opens |
+| `--theme PATH` | Load a theme file or directory for this run (terminal only) |
+| `--use-theme NAME` | Use a theme for this run without saving it (terminal only) |
+| `--no-themes` | Load no themes from the saved theme paths or the theme directories; `--theme` paths still load (terminal only) |
 
 `load_skill` stays on while `read` or `bash` does, so `--tools read` offers it too, unless `--exclude-tools` names it. A sub-agent, and a chat that can start sub-agents, always keeps the agent tools that carry messages between them, whatever the tool flags or `tools.exclude` say.
 

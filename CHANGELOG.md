@@ -359,7 +359,7 @@ journal format or the library APIs.
   `Waiting for the engine…`, and with managed llama.cpp `Waiting for the
   GPU…` or `Loading the model…`. The footer says when an update is
   installing or queued. The daemon names the wait in the turn's preview as
-  the optional `wait` field, so the protocol stays at version 9.
+  the optional `wait` field, so the wait needs no protocol bump.
 - Print mode writes those waits, the daemon's updates and restarts, and
   model retries as single `quip:` lines on stderr when stderr is a terminal,
   or with the new `--verbose` flag. `--json` writes the daemon's states as
@@ -466,9 +466,10 @@ journal format or the library APIs.
   their queue, and a queue too large for the editor stays queued.
   [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 - In fullscreen, Ctrl+Shift+F no longer opens transcript search over a
-  question, the rename or delete dialog, a settings, model or permissions
-  panel, or the tree, so Escape closes what is on screen instead of a search
-  opened over it.
+  question, the project trust question, the `/login` selector, the `/probe`
+  window, the `/mcp` manager, the `/reload` box, the rename or delete dialog,
+  a settings, model or permissions panel, or the tree, so Escape closes what
+  is on screen instead of a search opened over it.
 - A sub-agent whose directory or environment snapshot cannot be used pauses
   instead of failing, and its parent gets one message with the fix. It
   resumes on its own after a refresh or directory override, or within 30
