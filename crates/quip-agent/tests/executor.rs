@@ -102,6 +102,9 @@ mod measured_execution;
 #[path = "executor_queue/mod.rs"]
 mod queue_execution;
 
+#[path = "executor_blob_sections/mod.rs"]
+mod blob_section_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,

@@ -237,15 +237,16 @@ impl SystemState {
 
     /// Read the text of every blob section, verifying each against its
     /// reference. With `cache`, a text the run read before is taken from it
-    /// and the cache keeps this projection's texts afterwards. A missing or
-    /// corrupt blob is reported by the name of its section; the state keeps
-    /// what it read before.
+    /// and the cache keeps this projection's texts afterwards. A section
+    /// whose blob is missing or corrupt stays unread, and the first is
+    /// reported by the name of its section.
     pub fn resolve(
         &mut self,
         blobs: &BlobStore,
         cache: Option<&SectionCache>,
     ) -> Result<(), SectionUnavailable> {
         let mut read = BTreeMap::new();
+        let mut unavailable = None;
         {
             let cached = cache.map(SectionCache::texts);
             for (name, value) in &self.sections {
@@ -262,18 +263,21 @@ impl SystemState {
                     .or_else(|| cached.as_ref()?.get(&blob.sha256))
                     .filter(|text| text.len() as u64 == blob.byte_length)
                     .cloned();
-                let text = match known {
-                    Some(text) => text,
-                    None => read_text(blobs, name, blob)?,
-                };
-                read.insert(blob.sha256.clone(), text);
+                match known.map_or_else(|| read_text(blobs, name, blob), Ok) {
+                    Ok(text) => {
+                        read.insert(blob.sha256.clone(), text);
+                    }
+                    Err(error) => {
+                        unavailable.get_or_insert(error);
+                    }
+                }
             }
         }
         if let Some(cache) = cache {
             *cache.texts() = read.clone();
         }
         self.read = ReadTexts(read);
-        Ok(())
+        unavailable.map_or(Ok(()), Err)
     }
 
     /// The first blob section whose text is unread, with its name.
@@ -561,6 +565,17 @@ mod tests {
             format!("system section project_rules is unavailable (blob {sha256} missing)")
         );
         assert_eq!(state.render_prompt(&empty).unwrap_err(), error);
+        // A section that can be read is read even when another cannot.
+        let other = large("Another rule. ");
+        let mut patch = SystemPatch {
+            sections: vec![("other".into(), Some(other.as_str().into()))],
+            ..SystemPatch::default()
+        };
+        let partial = BlobStore::in_memory();
+        store_large_sections(&mut patch, &partial).unwrap();
+        state.apply(&patch);
+        assert_eq!(state.resolve(&partial, None).unwrap_err(), error);
+        assert_eq!(state.text_of(&state.sections[1].1), Some(other.as_str()));
         assert_eq!(
             state.unread_section().map(|(name, _)| name),
             Some("project_rules")

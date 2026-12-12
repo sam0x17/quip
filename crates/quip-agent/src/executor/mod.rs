@@ -59,7 +59,7 @@ use crate::{
     },
     context::{
         CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
-        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION, SectionCache,
+        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION, SectionCache, store_large_sections,
     },
     perf,
 };
@@ -640,7 +640,9 @@ impl Executor {
                 self.system_override_patch(&loaded.projection, &mut patch);
                 self.custom_prompt_patch(&loaded.projection, &mut patch, &security);
                 untrusted_section_patch(&loaded.projection, &mut patch, &security, self.delegated);
-                if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
+                // A long custom prompt or SYSTEM.md is stored as a blob, so
+                // the record holds its reference.
+                if !store_within_record_limit(&mut patch, &self.blobs)? {
                     return self
                         .block(
                             lease,
@@ -1912,6 +1914,25 @@ async fn wait_for_engine_revoke(revoked: Option<&Cancellation>) {
         Some(signal) => signal.cancelled().await,
         None => std::future::pending().await,
     }
+}
+
+/// Stores each long section of `patch` as a blob and says whether the
+/// patch then fits half a journal record. A section too long for a blob
+/// leaves the patch as it is, not fitting.
+fn store_within_record_limit(
+    patch: &mut SystemPatch,
+    blobs: &BlobStore,
+) -> Result<bool, ExecutorError> {
+    if patch
+        .sections
+        .iter()
+        .filter_map(|(_, text)| text.as_ref())
+        .any(|text| text.byte_length() > quip_types::MAX_SECTION_BLOB_BYTES as u64)
+    {
+        return Ok(false);
+    }
+    store_large_sections(patch, blobs)?;
+    Ok(serialized_size(patch, quip_store::MAX_RECORD_BYTES / 2).is_some())
 }
 
 fn serialized_size(value: &impl Serialize, limit: usize) -> Option<usize> {

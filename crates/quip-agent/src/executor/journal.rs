@@ -10,13 +10,13 @@ impl Executor {
             load_context(self.journal.as_ref(), branch_id, &self.request_options).await?;
         span.items(loaded.projection.messages.len());
         span.finish();
-        // Every estimate and request of the run reads the prompt's text, so
-        // a section whose blob is missing or corrupt blocks the run here.
-        loaded
+        // A section whose blob is missing or corrupt stays unread: a patch
+        // that replaces it needs no text, and the run's next request, which
+        // does, blocks the run with the section's name and digest.
+        let _unreadable = loaded
             .projection
             .system
-            .resolve(&self.blobs, Some(&self.section_texts))
-            .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
+            .resolve(&self.blobs, Some(&self.section_texts));
         Ok(loaded)
     }
 
@@ -50,15 +50,27 @@ impl Executor {
             .await
     }
 
-    /// Appends `payload` as node `id`, consuming `consume_mail` with it.
+    /// Appends `payload` as node `id`, consuming `consume_mail` with it. A
+    /// system section longer than
+    /// [`MAX_INLINE_SECTION_BYTES`](quip_types::MAX_INLINE_SECTION_BYTES),
+    /// in a system patch or a compaction checkpoint, is stored as a blob
+    /// first, so the record holds its reference.
     pub(super) async fn append_node(
         &self,
         lease: RunLease,
         branch: &Branch,
         id: NodeId,
-        payload: NodePayload,
+        mut payload: NodePayload,
         consume_mail: Option<MailConsumption>,
     ) -> Result<Branch, ExecutorError> {
+        if let NodePayload::SystemPatch(patch)
+        | NodePayload::Compaction {
+            system_checkpoint: patch,
+            ..
+        } = &mut payload
+        {
+            crate::context::store_large_sections(patch, &self.blobs)?;
+        }
         let execution = self
             .command(Command::AppendNode {
                 session_id: branch.session_id,

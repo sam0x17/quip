@@ -265,7 +265,7 @@ impl Executor {
         } else if existing.is_some() {
             patch.tools_removed.push("load_skill".into());
         }
-        if serialized_size(patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
+        if !store_within_record_limit(patch, &self.blobs)? {
             return Err(ExecutorError::Invariant("skill metadata exceeds the journal record limit; reduce the discovery index budget".into()));
         }
         Ok(())
