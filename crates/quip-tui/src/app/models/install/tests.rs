@@ -1057,6 +1057,9 @@ fn rows_an_install_does_not_change_keep_their_earlier_enter() {
         sent(&mut messages).copied,
         ["quip setup --model qwen4-standard"]
     );
+    // One copy runs at a time, as a selection's does: the next waits for
+    // the clipboard's answer.
+    app.update(Update::Copied(Ok(crate::terminal::Delivery::Clipboard)));
 
     app.set_model_catalog(Some(curated_with(
         CatalogModelState::NotDownloaded,

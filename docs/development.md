@@ -7590,8 +7590,12 @@ a notice, with "This Quip service is older than model installs; it updates at
 its next restart. Run quip restart to install from /model." added; an install
 kept in the background then leaves a notice that it did not install. Rows an install does not change keep that behaviour too: an
 installed model, an earlier install's copy, and a model whose settings cannot
-be read. The copy works as a fullscreen selection's, with the same `Copied!` or
-`Copy failed` flash; where the next step is in `/settings` it copies nothing.
+be read. The copy works as a copy key on a fullscreen selection: one copy runs
+at a time, so while another runs it copies nothing and fullscreen flashes
+` Copy already in progress `, and otherwise fullscreen shows the same ` Copying… `,
+` Copied N chars `, ` Copy sent to terminal · paste to verify ` or ` Copy failed ·
+try again ` flash. The notice names the command either way. Where the next
+step is in `/settings` it copies nothing.
 The protocol does not change: the requests are the additive
 `ClientAction::Models` family of protocol 11. The search filters
 every section and keeps their order. The selection goes to the best match among

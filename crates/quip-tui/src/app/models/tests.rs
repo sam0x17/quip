@@ -715,6 +715,9 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
         "{shown}"
     );
     assert!(app.flashes.is_empty());
+    // The clipboard's answer flashes as a selection's copy does.
+    app.update(Update::Copied(Ok(crate::terminal::Delivery::Clipboard)));
+    assert_eq!(flashes(&app), ["Copied 34 chars"]);
 
     // A copy the worker cannot take flashes, as a selection's copy does.
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
@@ -724,13 +727,48 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
     actions.try_send(Action::CopyText("full".into())).unwrap();
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     assert!(app.models.modal.is_none());
-    assert_eq!(
-        app.flashes
-            .iter()
-            .map(super::super::selection::Flash::text)
-            .collect::<Vec<_>>(),
-        ["Copy failed"]
+    assert_eq!(flashes(&app), ["Copy failed · try again"]);
+
+    // While a selection's copy runs, Enter copies nothing and says so, and
+    // the selection's copy reports for itself.
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    older_service(&mut app);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.editor.set_text("selected").unwrap();
+    app.editor.select(0, 8);
+    assert!(app.copy_text(
+        "selected".into(),
+        Some(super::super::selection::CopySource::Composer),
+        &actions
+    ));
+    messages.try_recv().unwrap();
+    app.command("/model qwen4-standard", &actions);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(app.models.modal.is_none());
+    assert!(messages.try_recv().is_err(), "nothing more is copied");
+    assert_eq!(flashes(&app), ["Copy already in progress"]);
+    assert!(
+        flat(&notices(&mut app).join("\n")).contains("quip model download qwen4-standard"),
+        "the notice still names the command"
     );
+    app.update(Update::Copied(Ok(crate::terminal::Delivery::Clipboard)));
+    assert_eq!(
+        flashes(&app),
+        ["Copy already in progress", "Copied 8 chars"]
+    );
+    assert_eq!(
+        app.editor.selection(),
+        None,
+        "the selection's copy cleared it"
+    );
+}
+
+/// The flashes showing, oldest first.
+fn flashes(app: &App) -> Vec<&str> {
+    app.flashes
+        .iter()
+        .map(super::super::selection::Flash::text)
+        .collect()
 }
 
 /// The search filters every section and keeps their order, so a query can

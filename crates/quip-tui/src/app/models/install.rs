@@ -37,6 +37,7 @@ use super::{CatalogRow, ModelSwitch, wrap};
 use crate::{
     app::{
         App,
+        selection::CopySource,
         settings::{hint, push_choices, push_text},
     },
     network::{Action, ModelJobs, ModelJobsUpdate, older_service_note},
@@ -1228,7 +1229,8 @@ impl App {
 
     /// Ask for the jobs once a chat is open, tell the worker whether a
     /// progress screen shows, and send what keys and updates queued. A
-    /// copy the worker cannot take flashes.
+    /// command to copy goes as an explicit copy of a selection does: one at
+    /// a time, with the same flashes.
     pub(in crate::app) fn send_install_requests(&mut self, actions: &mpsc::Sender<Action>) {
         let installs = &mut self.models.installs;
         if !installs.asked && self.session.is_some() && self.paths.is_some() {
@@ -1242,13 +1244,15 @@ impl App {
                 .outbox
                 .push(Action::ModelJobs(ModelJobs::Watch(watching)));
         }
-        let mut copy_failed = false;
         for action in std::mem::take(&mut installs.outbox) {
-            let copy = matches!(action, Action::CopyText(_));
-            copy_failed |= actions.try_send(action).is_err() && copy;
-        }
-        if copy_failed {
-            self.screen_flash("Copy failed", crate::app::selection::ERROR_FLASH_DURATION);
+            match action {
+                Action::CopyText(text) => {
+                    self.copy_text(text, Some(CopySource::Command), actions);
+                }
+                action => {
+                    let _ = actions.try_send(action);
+                }
+            }
         }
     }
 
