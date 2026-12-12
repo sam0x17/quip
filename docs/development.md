@@ -1195,8 +1195,9 @@ action (below), as `quip probe` and `quip setup` do:
   probe engine's footprint and lifetime peak from `proc_pid_rusage`, and the
   status of another local oMLX backend, such as the legacy Qwen harness's,
   through a reader
-  the probe supplies. A Linux sample, every second, has the selected GPU's
-  free memory, utilization and compute processes from `nvidia-smi`, split
+  the probe supplies. A Linux sample, every second, has each used GPU's
+  free memory, utilization and compute processes from one `nvidia-smi`
+  query of each kind, split
   into the probe router's process group and every other process,
   `MemAvailable`, memory pressure, the swap-in and swap-out counters, and
   the probe worker's resident memory and `/proc/<pid>/io` `read_bytes`. The
@@ -1208,7 +1209,8 @@ action (below), as `quip probe` and `quip setup` do:
 - Start gates over at least three samples spanning 10 seconds. A Mac probe
   needs at least 50% of memory free with the model unloaded, the other
   backend idle or absent, and swap grown by at most 64 MiB. A Linux probe
-  needs no other compute process on the GPU, utilization under 10%, at least
+  needs no other compute process and utilization under 10% on every GPU it
+  uses, at least
   16 GiB of `MemAvailable` and memory pressure `some avg10` under 5 in every
   sample; a kernel without pressure information skips that condition. An
   automatic probe also needs `fincore` to find at least 90% of the weights
@@ -1222,8 +1224,8 @@ action (below), as `quip probe` and `quip setup` do:
   processes used when the probe started. The peak is the kernel's lifetime
   maximum when it rose during the step, which also catches a spike between
   two samples, and otherwise the largest sampled footprint. A Linux step
-  stops when another compute process appears, free GPU memory falls under
-  the 1,024 MiB reserve, `MemAvailable` falls under 8 GiB, memory pressure
+  stops when another compute process appears on a GPU it uses, the free
+  memory of any of them falls under the 1,024 MiB reserve, `MemAvailable` falls under 8 GiB, memory pressure
   `full avg10` rises over 5, or swap-in stays above 2,048 pages a second
   for 10 seconds. Swap-out alone never stops a step, since cold loads in the
   qualification swapped out up to 5 GiB while over 37 GiB stayed available.
@@ -1249,7 +1251,7 @@ action (below), as `quip probe` and `quip setup` do:
   load that may be cold, it says how much the load may read and how much
   swap the last cold load caused. Its time budget runs on a clock that tests
   control: 20 minutes soft and 45 hard on a Mac, and 8 and 20 per
-  quantization tier on Linux.
+  quantization tier on Linux, 15 and 40 for a split across several GPUs.
 - The Mac search. After the start gate, the probe launches its engine,
   reads the engine's footprint before the load and takes the budget `B`
   from total memory, the lowest free level during the gate and that
@@ -1293,6 +1295,35 @@ action (below), as `quip probe` and `quip setup` do:
   load and needs the markers back, deep decode at least 75% of the load's short
   request, and the reserve kept throughout; a failure steps down 4,096
   tokens once.
+- A split across several GPUs. The probe's routers launch on every GPU the
+  engine uses, with the split production's preset carries, and the start
+  gate, the samples and the abort rules cover each GPU and name the one at
+  fault, such as `GPU 1 (GPU-f3a81c52…) has 900 MiB free, under the 1,024
+  MiB reserve`; a deferral asks to run `quip probe` again when the GPUs are
+  idle. A router starts and loads only when each GPU has its share's lower
+  bound free, its blocks with the projector on the first GPU and the output
+  layer on the last plus 512 MiB and the reserve, and system memory holds
+  16 GiB plus the pinned host copies of the split's inputs. The search keeps
+  a track per GPU with its own `A`: the first load is at the largest context
+  every GPU's share fits, 765,952 tokens on two RTX 4090s with 24,066 and
+  24,210 MiB free, a load passes only with 1,056 MiB free on every GPU, each
+  load's worker VRAM on a GPU corrects that GPU's line, a step up takes the
+  fewest steps any GPU has room for, and the limit names the GPU that binds,
+  `GPU memory: GPU 0 (GPU-e97ced9a…) has 1,113 MiB free at 765,952 tokens,
+  and 4,096 more tokens need about 67 MiB on it beyond the 1,056 MiB
+  reserve`. A load whose pipeline parallelism fell back fails like one out
+  of memory and adds no point. Each VRAM point keeps its GPU's
+  `cuda_index`, so a later run refits each GPU from its own. The method
+  reads `llama Q3_K_M on 2 GPUs` (`… with an unqualified GPU`) and lists
+  each GPU's worker and free memory in CUDA order, `worker 22,953 and
+  22,214 MiB, 1,113 and 1,996 MiB free`; the report adds `devices`,
+  `tensor_split`, `pipeline` and, for each load, `device_memory`,
+  `host_compute` and `pipeline_fell_back`. One GPU's report leaves them
+  out, and its method and texts are unchanged. The instance reasons start
+  `One copy is split by layers across 2 GPUs; a copy per GPU is not
+  supported yet.`, and `probe_duration_on` says `about 5 minutes, 80 seconds
+  more if the weights are read from disk, at most 40 minutes`. The budgets
+  and the duration are provisional until a two-GPU host qualifies them.
 - The probe controller. It refuses a run while `probe-run.json` holds an
   unfinished one, and records each phase there before it changes and the
   probe engine's identity once it starts. Each request carries its own
