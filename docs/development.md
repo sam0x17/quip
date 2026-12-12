@@ -5962,8 +5962,11 @@ reports.
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Click | Fullscreen only: show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
-| Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
-| Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
+| Mouse drag | Fullscreen only: select transcript or editor text and copy it, joined into its logical lines, when the button comes up |
+| Double / triple click | Fullscreen only: select a word or a whole wrapped line, in the transcript or the editor, and copy it. Keep the button down and drag to extend by words or lines |
+| Click in the editor | Fullscreen only: move the editor's cursor to the clicked character, or to the end of the row past its text |
+| Shift-click | Fullscreen only: extend the transcript selection from its anchor |
+| Right-click, Cmd-C, Ctrl-Shift-C, Ctrl-Insert | Fullscreen only: copy the selection again. Plain Ctrl-C does too while a selection shows; Esc clears a transcript selection |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
@@ -6262,25 +6265,63 @@ history window or that are off screen once the window's diffs no longer fit
 the cache, are not waited for. Fullscreen has no scrollback to reprint and
 changes at once.
 
-Fullscreen mode captures the mouse, so Quip selects text itself. Drag over the transcript to select it cell by cell; wide characters are
-selected whole. A double click selects a word and a triple click a line, and a
-fourth click starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and
-`.`, iTerm2's word characters, so a path or a hyphenated name is one word.
-Words follow Unicode's default word bounds, so in Japanese or Chinese text a
-double click selects one ideograph rather than a dictionary word.
-Dragging onto the first or last transcript row scrolls one row every 50 ms.
-The selection stays on its text while the view scrolls or output arrives, and
-the wheel still scrolls. When the button comes up, Quip copies the selected
-text with the clipboard tools `/copy` uses: one line per screen row, so wrapped
-lines stay separate, without trailing spaces. ` Copied! ` then shows for a second at the
-top right of the screen; a failed copy shows the clipboard's error, or `Copy
-failed`, for five seconds. A plain click, a press below the transcript,
-switching chats or branches, and suspending the client clear the selection. A
-resize keeps it on the same rows and columns, even when the
+Fullscreen mode captures the mouse, so Quip selects text itself, as Codex
+does in its fullscreen view. Drag over the transcript to select it cell by
+cell; wide characters are selected whole. A double click selects a word and a
+triple click the whole line, all of its wrapped rows, and a fourth click
+starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and `.`, iTerm2's
+word characters, so a path or a hyphenated name is one word. Words follow
+Unicode's default word bounds, so in Japanese or Chinese text a double click
+selects one ideograph rather than a dictionary word. A drag after a double or
+triple click extends by words or lines, and Shift+click extends a selection
+from its anchor. Dragging onto the first or last transcript row scrolls one row
+every 50 ms. The selection stays on its text while the view scrolls or output
+arrives, and the wheel still scrolls.
+
+When the button comes up, Quip copies the selection with the clipboard tools
+`/copy` uses, or OSC 52 where there are none, and keeps it highlighted. The copy
+is built from logical lines, as Codex builds it: the rows a soft wrap split are
+joined again with the spaces the wrap dropped, hard line breaks stay, and each
+line loses its trailing spaces. Code blocks and tool output keep their
+indentation without the fences, and a diff keeps its `+`, `-` or space column
+without the line numbers. Padding, box and quote borders, a list item's
+continuation indent, code fences and spacer rows are left out, so messages and
+boxes are one newline apart. List markers and a heading's `###` are part of
+their lines. Rows without a recorded source, such as a running call's row,
+the startup header and Markdown tables, are copied as drawn. A right click,
+Cmd-C (where the terminal sends it), Ctrl-Shift-C, Ctrl-Insert, or plain
+Ctrl-C while a selection shows copy it again, and once the clipboard confirms
+that copy the selection is cleared; Esc clears it. One copy runs at a time.
+The top right of the screen shows ` Copying… ` while it runs, then ` Copied N
+chars ` for a second, ` Copy sent to terminal · paste to verify ` after an
+OSC 52 copy, ` Copy already in progress `, or ` Copy failed · try again ` for
+five seconds, whose error `/debug` records. A plain click, a press below the
+transcript, switching chats or branches, and suspending the client clear the
+selection. A resize keeps it on the same rows and columns, even when the
 transcript wraps again under it. Fullscreen also asks the terminal to report
-focus changes: losing focus ends a drag in progress and drops what it
-selected, while a finished selection stays. Regular mode leaves the mouse to
-the terminal, whose own selection works as usual.
+focus changes: losing focus ends a drag in progress without copying and keeps
+what it selected, as Codex does.
+
+The prompt editor takes the mouse too. A click moves its cursor before the
+character drawn there, or to the end of the row when the click is past its
+text or in the padding, across wrapped rows and lines, with wide characters
+and emoji taken whole; the editor's rows stay where they are while the cursor
+stays among them. A drag selects from the press and scrolls the editor a row at
+a time past its top or bottom row, and a double or triple click selects a word
+or the logical line with its line break. The selection is drawn reversed,
+copied on release and kept, so typing, a paste, Backspace, Delete or a kill key
+replaces it, while any other key drops it. A press in the editor clears the
+transcript's selection, and a press in the transcript clears the editor's.
+Shift+click in the editor does nothing, as in Codex.
+
+Regular mode leaves the mouse to the terminal, whose own selection works as
+usual but copies wrapped rows as separate lines, as Codex's inline mode does.
+Inside tmux with its `mouse` option off, fullscreen does not capture the mouse
+either. Elsewhere, the terminal's own selection still works in fullscreen
+while a modifier is held: Shift in most terminals (Kitty, WezTerm, Alacritty,
+Ghostty, GNOME Terminal, Windows Terminal), Option in iTerm2, and Fn in
+Terminal.app, whose View ▸ Allow Mouse Reporting also turns reporting off. A
+terminal without mouse reporting keeps its own selection.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
