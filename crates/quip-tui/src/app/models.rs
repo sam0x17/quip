@@ -531,9 +531,9 @@ impl App {
 
     /// Say once per ceiling and reason that the daemon runs an unmeasured
     /// host's conservative automatic context, what it does to a longer chat
-    /// and how to measure. A daemon that an automatic update restarted with
-    /// a lower ceiling is announced at the next refresh, before the chat's
-    /// next turn compacts it.
+    /// and that `/probe` measures. A daemon that an automatic update
+    /// restarted with a lower ceiling is announced at the next refresh,
+    /// before the chat's next turn compacts it.
     fn announce_conservative_context(&mut self) {
         let Some(state) = self.models.state.as_ref() else {
             return;
@@ -547,14 +547,12 @@ impl App {
         if self.conservative_context.as_ref() == Some(&announced) {
             return;
         }
-        let limit = grouped(state.context_limit);
+        // One row at 120 columns and two at 80. Why the daemon chose the
+        // ceiling stays in `/model`, `/session` and `/settings`.
         let message = format!(
-            "Context ceiling: {limit} tokens, a conservative default until `quip probe` \
-             measures this hardware ({}). A chat longer than {limit} tokens compacts at its \
-             next turn, which replaces older messages with a summary. Run `quip probe` in a \
-             terminal to measure the largest context this hardware holds; the model stops \
-             while it measures.",
-            safe_text(&state.context_reason)
+            "Context ceiling: {} tokens, a conservative default until /probe measures. A \
+             longer chat compacts next turn.",
+            grouped(state.context_limit)
         );
         self.conservative_context = Some(announced);
         self.notice(message);

@@ -766,7 +766,7 @@ automatic:
   runs that build's update code, so the terminal chat says it instead: once
   for each such ceiling, when it attaches a chat or finds the relaunched
   daemon at its next refresh, it names the ceiling, the compaction of longer
-  chats and `quip probe`. Other clients, such as print mode, do not. A pin
+  chats and `/probe`. Other clients, such as print mode, do not. A pin
   keeps the old limit. Each launch writes the ceiling as every alias's
   `max_context_window` and the sampling default, with an output limit of an
   eighth of it, at most the model's 32,768 tokens; chat requests use the
