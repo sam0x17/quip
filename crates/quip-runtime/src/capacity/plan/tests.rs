@@ -2102,9 +2102,226 @@ fn a_plan_restores_an_earlier_measurement_of_its_profile() {
     assert_eq!(plan.receipt.effective_context_tokens, Some(741_376));
     assert_eq!(
         plan.receipt.explanation,
-        "No capacity measurement for this host and profile. An earlier measurement of 741,376 \
-         tokens from 2025-12-10 matches this host and profile; the next engine start restores \
-         it."
+        "No saved receipt for this host and profile. An earlier measurement of 741,376 tokens \
+         from 2025-12-10 matches this host and profile; the next engine start restores it."
     );
     assert!(!plan.fallback.applies);
+    assert_lines(
+        &plan.render(),
+        &[
+            "Fallback without a matching receipt: 32,768 tokens; the restored measurement sets \
+           this profile's ceiling.",
+        ],
+    );
+}
+
+/// The facts of a host whose NVIDIA kernel module lists `uuids` as RTX
+/// 4090s, as the fingerprint of a receipt's host names them.
+fn facts_listing(uuids: &[&str]) -> HostFacts {
+    let mut facts = linux_facts();
+    if let PlatformFacts::Linux(linux) = &mut facts.platform {
+        linux.gpus = uuids
+            .iter()
+            .map(|uuid| KernelGpu {
+                model: "NVIDIA GeForce RTX 4090".into(),
+                uuid: Some((*uuid).into()),
+            })
+            .collect();
+    }
+    facts
+}
+
+/// The receipt of a probe that measured `tokens` with `settings` on a host
+/// with `facts` and `gpus`, on 2025-12-10.
+fn receipt_on(
+    settings: &Settings,
+    facts: &HostFacts,
+    gpus: &FakeGpus,
+    tokens: u64,
+) -> CapacityReceipt {
+    use crate::capacity::host::{GpuFacts, GpuSetFacts};
+    let elsewhere = tempfile::tempdir().unwrap();
+    let detected = GpuSetFacts::detect(
+        elsewhere.path(),
+        facts,
+        gpus,
+        EligibilityOptions::default(),
+        &settings.capacity.gpus,
+    )
+    .unwrap();
+    let target = CapacityTarget::for_installation_on(
+        settings,
+        elsewhere.path(),
+        facts,
+        &GpuFacts::Known(detected.facts()),
+    )
+    .unwrap();
+    CapacityReceipt::new(target.profile, tokens, 1_765_324_800_000, "test")
+}
+
+/// A measurement on GPU 0 alone, before GPU 1 was added, sets a
+/// provisional ceiling for the split across both, as a stale receipt or an
+/// earlier measurement: the receipt section names it, and the fallback line
+/// says that it, not a receipt, sets the ceiling.
+#[test]
+fn a_plan_names_the_provisional_ceiling_of_a_measurement_on_fewer_gpus() {
+    use crate::capacity::{receipt_path, validations::record_validation};
+    let directory = tempfile::tempdir().unwrap();
+    let settings = llama_settings();
+    let one = facts_listing(&[FIRST]);
+    let two = facts_listing(&[FIRST, crate::capacity::host::gpu::tests::SECOND]);
+    let measured = receipt_on(&settings, &one, &qualified_gpu(24_066), 184_320);
+    write_receipt(directory.path(), &measured).unwrap();
+    write_report(directory.path(), &report_for(&measured, &one)).unwrap();
+    let fallback = "Fallback without a matching receipt: 32,768 tokens; a measurement on 1 GPU \
+                    sets a provisional ceiling until a probe measures these GPUs.";
+    let provisional = "A measurement on 1 GPU from 2025-12-10 sets a provisional ceiling of \
+                       184,320 tokens until a probe measures the GPUs this profile uses.";
+
+    let plan = build(&settings, &two, &listed_4090s(false), directory.path());
+    assert_eq!(plan.receipt.state, "stale");
+    assert_eq!(plan.receipt.effective_context_tokens, Some(184_320));
+    assert!(
+        plan.receipt
+            .explanation
+            .starts_with("The saved measurement of 184,320 tokens from 2025-12-10 is for another host or profile: "),
+        "{}",
+        plan.receipt.explanation
+    );
+    assert!(
+        plan.receipt
+            .explanation
+            .ends_with(&format!(". {provisional}")),
+        "{}",
+        plan.receipt.explanation
+    );
+    assert!(!plan.receipt.explanation.contains("Run quip probe"));
+    assert!(!plan.fallback.applies);
+    let text = plan.render();
+    assert_lines(&text, &[fallback]);
+    assert!(!text.contains("matching receipt sets"), "{text}");
+
+    // The same measurement from the validations file, with no receipt.
+    let host_facts = two.fingerprint_facts();
+    record_validation(
+        directory.path(),
+        &host_facts,
+        &measured,
+        &one.fingerprint_facts(),
+        None,
+        false,
+    )
+    .unwrap();
+    std::fs::remove_file(receipt_path(directory.path(), &measured.profile)).unwrap();
+    let plan = build(&settings, &two, &listed_4090s(false), directory.path());
+    assert_eq!(plan.receipt.state, "missing");
+    assert_eq!(plan.receipt.effective_context_tokens, Some(184_320));
+    assert_eq!(
+        plan.receipt.explanation,
+        format!("No saved receipt for this host and profile. {provisional}")
+    );
+    assert!(!plan.fallback.applies);
+    assert_eq!(
+        serde_json::to_value(&plan).unwrap()["fallback"]["applies"],
+        false
+    );
+    assert_lines(&plan.render(), &[fallback]);
+
+    // A measurement above the split's static ceiling sets that ceiling,
+    // which the section names as the ceiling, not as the measurement.
+    let directory = tempfile::tempdir().unwrap();
+    let above = receipt_on(&settings, &one, &qualified_gpu(24_066), 1_000_000);
+    record_validation(
+        directory.path(),
+        &host_facts,
+        &above,
+        &one.fingerprint_facts(),
+        None,
+        false,
+    )
+    .unwrap();
+    let plan = build(&settings, &two, &listed_4090s(false), directory.path());
+    assert_eq!(plan.receipt.effective_context_tokens, Some(765_952));
+    assert_eq!(
+        plan.receipt.explanation,
+        "No saved receipt for this host and profile. A measurement on 1 GPU from 2025-12-10 \
+         sets a provisional ceiling of 765,952 tokens until a probe measures the GPUs this \
+         profile uses."
+    );
+}
+
+/// GPU 1 added and left out of `capacity.gpus` carries GPU 0's measurement
+/// over, which the plan says is carried over rather than measured on this
+/// host; an earlier measurement of the split itself is restored in place
+/// of the stale receipt. Neither asks for a probe.
+#[test]
+fn a_plan_names_a_carried_over_or_restored_measurement_in_place_of_a_stale_receipt() {
+    use crate::capacity::{
+        host::{GpuChoice, gpu::tests::SECOND},
+        validations::record_validation,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let one = facts_listing(&[FIRST]);
+    let two = facts_listing(&[FIRST, SECOND]);
+    let measured = receipt_on(&llama_settings(), &one, &qualified_gpu(24_066), 184_320);
+    write_receipt(directory.path(), &measured).unwrap();
+    write_report(directory.path(), &report_for(&measured, &one)).unwrap();
+
+    let mut first = llama_settings();
+    first.capacity.gpus = GpuChoice::listed([FIRST]);
+    let plan = build(&first, &two, &listed_4090s(false), directory.path());
+    assert_eq!(plan.receipt.state, "stale");
+    assert_eq!(plan.receipt.effective_context_tokens, Some(184_320));
+    assert!(
+        plan.receipt.explanation.ends_with(
+            ". A measurement of 184,320 tokens from 2025-12-10 on the GPUs this profile uses is \
+             carried over; the host now lists more GPUs. The next engine start saves it for \
+             this profile."
+        ),
+        "{}",
+        plan.receipt.explanation
+    );
+    assert!(!plan.receipt.explanation.contains("Run quip probe"));
+    assert!(!plan.receipt.explanation.contains("matches this host"));
+    assert!(!plan.fallback.applies);
+    assert_lines(
+        &plan.render(),
+        &[
+            "Fallback without a matching receipt: 32,768 tokens; the carried-over measurement \
+           sets this profile's ceiling.",
+        ],
+    );
+
+    // An earlier measurement of both wins over the floor GPU 0's gives.
+    let settings = llama_settings();
+    let both = receipt_on(&settings, &two, &listed_4090s(false), 741_376);
+    let host_facts = two.fingerprint_facts();
+    record_validation(
+        directory.path(),
+        &host_facts,
+        &both,
+        &host_facts,
+        None,
+        true,
+    )
+    .unwrap();
+    let plan = build(&settings, &two, &listed_4090s(false), directory.path());
+    assert_eq!(plan.receipt.state, "stale");
+    assert_eq!(plan.receipt.effective_context_tokens, Some(741_376));
+    assert!(
+        plan.receipt.explanation.ends_with(
+            ". An earlier measurement of 741,376 tokens from 2025-12-10 matches this host and \
+             profile; the next engine start restores it."
+        ),
+        "{}",
+        plan.receipt.explanation
+    );
+    assert!(!plan.receipt.explanation.contains("Run quip probe"));
+    assert_lines(
+        &plan.render(),
+        &[
+            "Fallback without a matching receipt: 32,768 tokens; the restored measurement sets \
+           this profile's ceiling.",
+        ],
+    );
 }

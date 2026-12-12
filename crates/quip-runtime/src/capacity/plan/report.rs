@@ -372,9 +372,31 @@ pub struct PlanFallback {
     /// The conservative fallback of this host class for an automatic
     /// context, which `current` equals unless the context is pinned.
     pub planned: u64,
-    /// The profile is automatic and has no matching receipt, so the
-    /// fallback sets its ceiling now.
+    /// The profile is automatic and nothing measured sets its ceiling, so
+    /// the fallback does now.
     pub applies: bool,
+    /// What sets the ceiling instead of the fallback, for the text.
+    #[serde(skip)]
+    pub set_by: CeilingSource,
+}
+
+/// What sets a profile's ceiling in place of the fallback, apart from a
+/// context pin or an external endpoint's configured context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CeilingSource {
+    /// Nothing measured: an automatic context runs at the fallback.
+    Unmeasured,
+    /// The matching receipt.
+    Receipt,
+    /// An earlier measurement of the profile, which the next engine start
+    /// restores as its receipt.
+    Restored,
+    /// A measurement on the same GPUs while the host listed fewer, which
+    /// the next engine start carries over as the profile's receipt.
+    CarriedOver,
+    /// A measurement on `gpus` of the GPUs the profile uses: a provisional
+    /// ceiling until a probe measures them all.
+    Floor { gpus: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -692,27 +714,40 @@ impl ProbePlan {
             ));
         }
         line(String::new());
+        let planned = grouped(self.fallback.planned);
         let fallback = if self.fallback.applies {
             format!(
                 "{} tokens, which sets this profile's ceiling until a probe measures it",
                 grouped(self.fallback.current)
             )
         } else if self.backend.as_deref() == Some("external") {
-            format!(
-                "{} tokens, the endpoint's configured context",
-                grouped(self.fallback.planned)
-            )
+            format!("{planned} tokens, the endpoint's configured context")
         } else if self.pins.context_tokens.is_some() {
             format!(
-                "{} tokens for an automatic context; the saved context pin sets this \
-                 profile's ceiling",
-                grouped(self.fallback.planned)
+                "{planned} tokens for an automatic context; the saved context pin sets this \
+                 profile's ceiling"
             )
         } else {
-            format!(
-                "{} tokens; the matching receipt sets this profile's ceiling",
-                grouped(self.fallback.planned)
-            )
+            match self.fallback.set_by {
+                CeilingSource::Restored => {
+                    format!(
+                        "{planned} tokens; the restored measurement sets this profile's ceiling"
+                    )
+                }
+                CeilingSource::CarriedOver => format!(
+                    "{planned} tokens; the carried-over measurement sets this profile's ceiling"
+                ),
+                CeilingSource::Floor { gpus } => format!(
+                    "{planned} tokens; a measurement on {} sets a provisional ceiling until a \
+                     probe measures these GPUs",
+                    crate::capacity::gpu_count(gpus)
+                ),
+                // An automatic profile left unmeasured is the fallback's
+                // own line above; a plan without a backend comes here.
+                CeilingSource::Receipt | CeilingSource::Unmeasured => {
+                    format!("{planned} tokens; the matching receipt sets this profile's ceiling")
+                }
+            }
         };
         line(format!("Fallback without a matching receipt: {fallback}."));
         line(format!("Duration: {}", self.duration.disruption));
@@ -787,33 +822,79 @@ fn eligibility_section(eligibility: &Eligibility, free_mib: Option<u64>) -> Plan
     }
 }
 
-/// The receipt section and whether a measurement sets the profile's
-/// ceiling: a matching receipt or, with `earlier`, what the earlier
-/// measurements give a launch for a missing or stale one (a restored or
-/// carried-over receipt, or a provisional floor). `facts` are the plan's
-/// host facts, which a stale receipt's report is compared with.
+/// The receipt section and what sets the profile's ceiling: a matching
+/// receipt or, with `earlier`, what the earlier measurements give a launch
+/// for a missing or stale one (a restored or carried-over receipt, or a
+/// provisional floor). `facts` are the plan's host facts, which a stale
+/// receipt's report is compared with.
 fn receipt_section(
     target: &CapacityTarget,
     lookup: ReceiptLookup,
     report: Option<&CapacityProbeReport>,
     facts: &[HostFact],
     earlier: Option<Earlier>,
-) -> (PlanReceipt, bool) {
+) -> (PlanReceipt, CeilingSource) {
+    // What an earlier measurement gives in place of a missing or stale
+    // receipt, and the sentence that says so.
+    let substitute = earlier.as_ref().and_then(|earlier| {
+        if let Some(restored) = earlier.restored() {
+            let (tokens, date) = (
+                grouped(restored.context_tokens),
+                utc_date(restored.measured_at_ms),
+            );
+            return Some(if earlier.carried_over() {
+                (
+                    CeilingSource::CarriedOver,
+                    format!(
+                        "A measurement of {tokens} tokens from {date} on the GPUs this profile \
+                         uses is carried over; the host now lists more GPUs. The next engine \
+                         start saves it for this profile."
+                    ),
+                )
+            } else {
+                (
+                    CeilingSource::Restored,
+                    format!(
+                        "An earlier measurement of {tokens} tokens from {date} matches this \
+                         host and profile; the next engine start restores it."
+                    ),
+                )
+            });
+        }
+        // `floor.tokens` is the measurement at most the split's static
+        // ceiling, so the sentence names it as the ceiling.
+        earlier.floor.map(|floor| {
+            (
+                CeilingSource::Floor { gpus: floor.gpus },
+                format!(
+                    "A measurement on {} from {} sets a provisional ceiling of {} tokens until \
+                     a probe measures the GPUs this profile uses.",
+                    crate::capacity::gpu_count(floor.gpus),
+                    utc_date(floor.measured_at_ms),
+                    grouped(floor.tokens)
+                ),
+            )
+        })
+    });
     let mut section = PlanReceipt {
         state: "missing",
         context_tokens: None,
         instances: None,
         measured_on: None,
         changes: Vec::new(),
-        explanation: "No capacity measurement for this host and profile.".into(),
+        explanation: if substitute.is_some() {
+            "No saved receipt for this host and profile.".into()
+        } else {
+            "No capacity measurement for this host and profile.".into()
+        },
         effective_context_tokens: None,
         effective_cause: None,
     };
-    let mut matched = false;
+    let mut source = CeilingSource::Unmeasured;
     match &lookup {
         ReceiptLookup::Missing => {}
         ReceiptLookup::Matched(receipt) => {
-            matched = true;
+            source = CeilingSource::Receipt;
             section.state = "matched";
             section.explanation = format!(
                 "Measured {} tokens with {} instance{} on {}.",
@@ -834,14 +915,20 @@ fn receipt_section(
                 .map(ToString::to_string)
                 .collect();
             section.explanation = format!(
-                "The saved measurement of {} tokens from {} is for another host or profile: {}. \
-                 Run quip probe to measure this one.",
+                "The saved measurement of {} tokens from {} is for another host or profile: {}.{}",
                 grouped(receipt.context_tokens),
                 utc_date(receipt.measured_at_ms),
                 if section.changes.is_empty() {
                     "the profile changed".into()
                 } else {
                     section.changes.join("; ")
+                },
+                // An earlier measurement used in its place says itself
+                // whether a probe is still needed.
+                if substitute.is_some() {
+                    ""
+                } else {
+                    " Run quip probe to measure this one."
                 }
             );
         }
@@ -866,36 +953,18 @@ fn receipt_section(
         section.instances = Some(receipt.profile.instances);
         section.measured_on = Some(utc_date(receipt.measured_at_ms));
     }
+    if let Some((by, sentence)) = substitute {
+        source = by;
+        section.explanation.push(' ');
+        section.explanation.push_str(&sentence);
+    }
     let capacity = match earlier {
-        Some(earlier) => {
-            if let Some(restored) = earlier.restored() {
-                matched = true;
-                let _ = write!(
-                    section.explanation,
-                    " An earlier measurement of {} tokens from {} matches this host and \
-                     profile; the next engine start restores it.",
-                    grouped(restored.context_tokens),
-                    utc_date(restored.measured_at_ms)
-                );
-            } else if let Some(floor) = earlier.floor {
-                matched = true;
-                let _ = write!(
-                    section.explanation,
-                    " The measurement of {} tokens on {} GPU{} from {} sets a provisional \
-                     ceiling until a probe measures the GPUs this profile uses.",
-                    grouped(floor.tokens),
-                    floor.gpus,
-                    if floor.gpus == 1 { "" } else { "s" },
-                    utc_date(floor.measured_at_ms)
-                );
-            }
-            target.resolve_with_floor(earlier.lookup, earlier.floor)
-        }
+        Some(earlier) => target.resolve_with_floor(earlier.lookup, earlier.floor),
         None => target.resolve_lookup(lookup),
     };
     section.effective_context_tokens = Some(capacity.limit);
     section.effective_cause = Some(capacity.cause());
-    (section, matched)
+    (section, source)
 }
 
 fn empty_prediction() -> PlanPrediction {
@@ -938,7 +1007,7 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
-    let (receipt, matched) = receipt_section(
+    let (receipt, set_by) = receipt_section(
         &target,
         target.lookup(context.state_dir),
         report.as_ref(),
@@ -1041,7 +1110,8 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
                 },
                 target.configured,
             ),
-            applies: target.automatic && !matched,
+            applies: target.automatic && set_by == CeilingSource::Unmeasured,
+            set_by,
         },
         duration: PlanDuration {
             expected_seconds: MAC_EXPECTED_SECONDS,
@@ -1104,7 +1174,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     // A launch restores, carries over or floors from earlier measurements,
     // so the plan's effective ceiling does too, without writing.
     let earlier = validations::resolve(context.state_dir, &target, &host_facts, lookup.clone());
-    let (receipt, matched) =
+    let (receipt, set_by) =
         receipt_section(&target, lookup, report.as_ref(), &host_facts, Some(earlier));
     let eligibility = Eligibility::llama(
         context.facts,
@@ -1400,7 +1470,8 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         fallback: PlanFallback {
             current: target.fallback,
             planned: conservative_fallback(FallbackHost::Linux, target.configured),
-            applies: target.automatic && !matched,
+            applies: target.automatic && set_by == CeilingSource::Unmeasured,
+            set_by,
         },
         duration: PlanDuration {
             expected_seconds,
@@ -1470,7 +1541,7 @@ fn listed_gpus(
 
 fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> Option<ProbePlan> {
     let target = CapacityTarget::external(external, context.facts);
-    let (receipt, _) = receipt_section(
+    let (receipt, set_by) = receipt_section(
         &target,
         target.lookup(context.state_dir),
         None,
@@ -1508,6 +1579,7 @@ fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> 
             current: target.fallback,
             planned: conservative_fallback(FallbackHost::External, target.configured),
             applies: false,
+            set_by,
         },
         duration: PlanDuration {
             expected_seconds: 0,
@@ -1560,6 +1632,7 @@ fn unsupported(facts: &HostFacts) -> ProbePlan {
             current: 0,
             planned: 0,
             applies: false,
+            set_by: CeilingSource::Unmeasured,
         },
         duration: PlanDuration {
             expected_seconds: 0,

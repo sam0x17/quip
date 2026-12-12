@@ -364,6 +364,7 @@ fn an_earlier_measurement_of_the_profile_is_restored() {
         format!("{METHOD} (restored from the measurement of 2026-12-09)"),
     );
     assert_eq!(earlier.restored(), Some(&restored));
+    assert!(!earlier.carried_over());
     assert_eq!(earlier.lookup, ReceiptLookup::Matched(restored.clone()));
     assert_eq!(earlier.floor, None);
     // Resolving writes nothing; a launch does.
@@ -425,7 +426,9 @@ fn a_measurement_carries_over_when_the_host_lists_more_gpus() {
              GPUs)"
         ),
     );
-    assert_eq!(first.earlier(&state).restored(), Some(&carried));
+    let earlier = first.earlier(&state);
+    assert_eq!(earlier.restored(), Some(&carried));
+    assert!(earlier.carried_over());
     let capacity = first.launch(&state);
     assert_eq!(capacity.limit, 184_320);
     assert_eq!(capacity.cause(), "measured on 2026-12-09");
@@ -533,6 +536,7 @@ fn a_measurement_on_fewer_gpus_floors_an_automatic_context() {
     };
     assert_eq!(earlier.floor, Some(floor));
     assert_eq!(earlier.restored(), None);
+    assert!(!earlier.carried_over());
     assert!(matches!(earlier.lookup, ReceiptLookup::Stale { .. }));
     let capacity = pair.launch(&state);
     assert_eq!(capacity.limit, 184_320);

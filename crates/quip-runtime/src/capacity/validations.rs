@@ -377,6 +377,9 @@ pub struct Earlier {
     pub floor: Option<SubsetFloor>,
     /// The receipt a launch writes for its profile.
     restored: Option<CapacityReceipt>,
+    /// `restored` is carried over from a measurement on the same GPUs while
+    /// the host listed fewer, not an earlier measurement of the profile.
+    carried_over: bool,
     /// The stale receipt a launch records, with its host facts and GPUs:
     /// the one a restored receipt replaces, or the one a floor comes from.
     keep: Option<(CapacityReceipt, Vec<HostFact>, Vec<String>)>,
@@ -388,6 +391,7 @@ impl Earlier {
             lookup,
             floor: None,
             restored: None,
+            carried_over: false,
             keep: None,
         }
     }
@@ -395,6 +399,13 @@ impl Earlier {
     /// Whether a receipt was restored or carried over.
     pub fn restored(&self) -> Option<&CapacityReceipt> {
         self.restored.as_ref()
+    }
+
+    /// Whether the receipt of [`Earlier::restored`] is carried over from a
+    /// measurement on the same GPUs while the host listed fewer (rule 2),
+    /// rather than restored from one of the profile itself (rule 1).
+    pub fn carried_over(&self) -> bool {
+        self.carried_over
     }
 }
 
@@ -640,10 +651,11 @@ pub fn resolve(
     let keep = stale
         .as_ref()
         .map(|stale| (stale.receipt(), stale.facts.clone(), stale.used.clone()));
-    let restore = |receipt: CapacityReceipt, keep| Earlier {
+    let restore = |receipt: CapacityReceipt, carried_over, keep| Earlier {
         lookup: ReceiptLookup::Matched(receipt.clone()),
         floor: None,
         restored: Some(receipt),
+        carried_over,
         keep,
     };
 
@@ -660,7 +672,7 @@ pub fn resolve(
             entry.measured_at_ms,
             method,
         );
-        return restore(receipt, keep);
+        return restore(receipt, false, keep);
     }
 
     let current = Current {
@@ -689,7 +701,7 @@ pub fn resolve(
             candidate.measured_at_ms,
             method,
         );
-        return restore(receipt, keep);
+        return restore(receipt, true, keep);
     }
 
     // 3. Provisional floor.
@@ -699,6 +711,7 @@ pub fn resolve(
                 lookup,
                 floor: Some(floor),
                 restored: None,
+                carried_over: false,
                 keep: keep.filter(|_| candidate.stale),
             };
         }

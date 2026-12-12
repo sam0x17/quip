@@ -889,11 +889,21 @@ hardware ID. The receipt lookup uses the facts the plan shows. Without a saved m
 profile `quip setup` would install: managed oMLX on a Mac, managed llama.cpp on
 Linux. An external endpoint keeps its configured context and is not probed.
 The ceiling an engine start would use follows the earlier measurements a
-launch reads from the validations file above: one of this very
-profile, or one carried over, is restored, and the receipt section adds `An
-earlier measurement of 741,376 tokens from 2026-12-12 matches this host and
-profile; the next engine start restores it.`; one on fewer of the GPUs sets
-a provisional ceiling, which the section names too. Neither writes a file.
+launch reads from the validations file above, and the receipt section says
+which one sets it in place of the missing or stale receipt: one of this very
+profile, `An earlier measurement of 741,376 tokens from 2026-12-12 matches
+this host and profile; the next engine start restores it.`; one carried over,
+`A measurement of 184,320 tokens from 2026-12-09 on the GPUs this profile
+uses is carried over; the host now lists more GPUs. The next engine start
+saves it for this profile.`; or one on fewer of the GPUs, `A measurement on
+1 GPU from 2026-12-09 sets a provisional ceiling of 184,320 tokens until a
+probe measures the GPUs this profile uses.`, which names the ceiling, at most
+the split's static ceiling, rather than the measurement. A missing receipt
+then reads `No saved receipt for this host and profile.` and a stale one
+drops `Run quip probe to measure this one.`, and the fallback line names what
+sets the ceiling, such as `Fallback without a matching receipt: 32,768
+tokens; a measurement on 1 GPU sets a provisional ceiling until a probe
+measures these GPUs.`, with `fallback.applies` false. Neither writes a file.
 
 On a host that lists more than one GPU, the eligibility section lists every
 GPU in the driver's order with its memory and what it does for the model,
