@@ -18,19 +18,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod inventory;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod settings_transfer;
+pub(crate) use inventory::{Platform, inventory};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use settings_transfer::{Stage, stage_settings_model};
 
 pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
     if cfg!(target_os = "linux") {
-        match entry.variant {
-            quip_models::catalog::ModelVariant::Abliterated => "Qwen4 35B A3B Uncensored (Q3_K_M)",
-            quip_models::catalog::ModelVariant::Standard => "Qwen4 35B A3B Standard (Q3_K_M)",
-        }
+        Platform::LinuxGguf.model_name(entry)
     } else {
-        entry.name
+        Platform::MacMlx.model_name(entry)
     }
 }
 
@@ -50,6 +49,19 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) enum ModelAction {
     /// Download a pinned model for this platform into its private storage directory.
     Download(ModelDownload),
+    /// List the curated models installed on this host, where they are, and whether their files
+    /// match their verification receipt.
+    List(ModelListing),
+    /// List the curated models for this platform that are not installed, with their size and the
+    /// command that downloads each.
+    Available(ModelListing),
+}
+
+#[derive(Args)]
+pub(crate) struct ModelListing {
+    /// Print one JSON object instead of a table.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -67,7 +79,23 @@ pub(crate) struct ModelDownload {
 }
 
 pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
-    let ModelAction::Download(args) = action;
+    let args = match action {
+        ModelAction::Download(args) => args,
+        ModelAction::List(listing) | ModelAction::Available(listing) => {
+            let inventory = inventory(config, Platform::current());
+            let output = io::stdout().lock();
+            let written = if matches!(action, ModelAction::List(_)) {
+                inventory.write_list(listing.json, output)
+            } else {
+                inventory.write_available(listing.json, output)
+            };
+            // A reader that hangs up early, such as `head`, is not an error.
+            return match written {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                result => Ok(result?),
+            };
+        }
+    };
     let id = args
         .model
         .as_deref()

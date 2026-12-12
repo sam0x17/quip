@@ -205,6 +205,13 @@ jobs:
               enabled = features.removesuffix("]").split(",")
               assert "mirror" in enabled, f"quip-cli: quip-models without mirror: {row}"
               assert "test-fixtures" not in enabled, f"quip-cli: quip-models enables test-fixtures: {row}"
+          # Nor do the runtime's sparse model receipts, for the same tests.
+          rows = [row for row in output.splitlines() if row.split()[0] == "quip-runtime"]
+          assert rows, "quip-cli: missing dependency quip-runtime"
+          for row in rows:
+              features = row.removesuffix(" (*)").rpartition(" features=[")[2]
+              enabled = features.removesuffix("]").split(",")
+              assert "test-fixtures" not in enabled, f"quip-cli: quip-runtime enables test-fixtures: {row}"
           print("quip-cli: mirror fixtures stay out of the command")
 
           # The daemon is the same binary, so feature unification builds

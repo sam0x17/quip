@@ -284,7 +284,7 @@ enum Action {
         #[command(subcommand)]
         command: migration_cli::MigrationAction,
     },
-    /// Prepare pinned model files for a local inference backend.
+    /// List, and download, the curated models for a local inference backend.
     Model {
         #[command(subcommand)]
         command: model_cli::ModelAction,
