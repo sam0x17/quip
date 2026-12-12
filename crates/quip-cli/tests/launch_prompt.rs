@@ -21,7 +21,7 @@ use std::{
     process::{Child, Command as Process, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -36,6 +36,9 @@ struct Daemon {
     history: Vec<ConversationNode>,
     /// The chat a fork copies, with its branch.
     source: Option<(Session, Branch)>,
+    /// How many forks to refuse first, as a daemon that drains to stop
+    /// refuses new work.
+    drained_forks: AtomicUsize,
     seen: Mutex<Vec<ClientAction>>,
 }
 
@@ -46,6 +49,7 @@ impl Daemon {
             branch,
             history: Vec::new(),
             source: None,
+            drained_forks: AtomicUsize::new(0),
             seen: Mutex::default(),
         }
     }
@@ -86,6 +90,18 @@ impl Daemon {
             }
             ClientAction::Execute(request) => match &request.command {
                 Command::ForkSession { .. } if self.source.is_some() => {
+                    if self
+                        .drained_forks
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok()
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Busy,
+                            SHUTDOWN_ADMISSION_CLOSED,
+                        ));
+                    }
                     receipt(request, self.session())
                 }
                 Command::RenameSession {
@@ -521,9 +537,17 @@ fn a_session_launch_during_an_update_waits_for_the_next_daemon() {
 /// `quip --fork PREFIX --name copy` finds the chat by the start of its ID,
 /// copies it into the current directory with a snapshot of the client's
 /// environment, names the copy and shows its history with the new name in
-/// the footer.
+/// the footer. A fork that the daemon refuses because it drains to stop
+/// made no copy: the launch waits, saying so, and forks again on the daemon
+/// that answers next, and the refused fork's snapshot is removed.
 #[test]
 fn a_fork_opens_the_copy_with_its_history_and_new_name() {
+    for drained in [false, true] {
+        fork_and_open(drained);
+    }
+}
+
+fn fork_and_open(drained: bool) {
     use rustix::fs::{OFlags, fcntl_setfl};
     let state = tempfile::Builder::new()
         .prefix("quip-lp-")
@@ -576,6 +600,7 @@ fn a_fork_opens_the_copy_with_its_history_and_new_name() {
     let daemon = Arc::new(Daemon {
         history: vec![node],
         source: Some((source, source_branch)),
+        drained_forks: AtomicUsize::new(usize::from(drained)),
         ..Daemon::new(copy, branch)
     });
     let stop = Arc::new(AtomicBool::new(false));
@@ -606,9 +631,15 @@ fn a_fork_opens_the_copy_with_its_history_and_new_name() {
         .args(["--fork", &prefix, "--name", "copy"])
         .stdin(Stdio::from(terminal.try_clone().unwrap()))
         .stdout(Stdio::from(terminal.try_clone().unwrap()))
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = ChildGuard(command.spawn().unwrap());
     drop(command);
+    let stderr = child.0.stderr.take().unwrap();
+    let said = std::thread::spawn(move || {
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut said).unwrap();
+        said
+    });
     fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut buffer = [0; 4096];
@@ -633,6 +664,15 @@ fn a_fork_opens_the_copy_with_its_history_and_new_name() {
     }
     drop(child);
     stop.store(true, Ordering::Relaxed);
+    // A daemon that drains is restarting, whatever its records say.
+    assert_eq!(
+        said.join().unwrap(),
+        if drained {
+            "quip: Restarting the daemon…\n"
+        } else {
+            ""
+        }
+    );
     let seen = daemon.seen.lock().unwrap();
     let cwd = cwd.to_str().unwrap();
     assert!(
@@ -650,6 +690,31 @@ fn a_fork_opens_the_copy_with_its_history_and_new_name() {
             _ => None,
         })
         .collect();
+    let commands = if drained {
+        let Some(Command::ForkSession {
+            environment: Some(refused),
+            ..
+        }) = commands.first()
+        else {
+            panic!("expected the refused fork first: {commands:?}");
+        };
+        assert!(
+            !state
+                .path()
+                .join("environments")
+                .read_dir()
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(&refused.to_string())),
+            "the refused fork's snapshot is removed"
+        );
+        &commands[1..]
+    } else {
+        &commands[..]
+    };
     let [
         Command::ForkSession {
             source_session_id,

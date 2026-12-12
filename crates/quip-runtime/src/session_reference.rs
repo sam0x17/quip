@@ -122,7 +122,7 @@ pub async fn import(
 /// selection, as the reference CLI forks an empty session. The daemon's
 /// refusal, such as for a source that is still answering, comes back as
 /// [`RuntimeError::Remote`], and the snapshot is removed unless the copy may
-/// exist after all.
+/// exist after all; a daemon that drains to stop made none.
 pub async fn fork(
     client: &mut Client,
     paths: &RuntimePaths,
@@ -137,8 +137,10 @@ pub async fn fork(
     let snapshots = EnvironmentStore::open(&paths.state)?;
     let snapshot = snapshots.capture_current()?;
     let result = copy(client, source.clone(), cwd, snapshot).await;
+    // A daemon that drains to stop refuses as busy, but took nothing.
     if let Err(RuntimeError::Remote(error)) = &result
-        && !matches!(error.code, ErrorCode::Busy | ErrorCode::Internal)
+        && (!matches!(error.code, ErrorCode::Busy | ErrorCode::Internal)
+            || quip_types::is_shutdown_refusal(error))
     {
         let _ = snapshots.discard(snapshot);
     }

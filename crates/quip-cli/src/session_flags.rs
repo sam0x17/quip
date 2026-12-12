@@ -16,6 +16,7 @@ use crate::{
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
     chat_setup::Diagnostic,
+    daemon_state::is_draining,
     session_reference::{self, Reference},
 };
 use quip_types::{ClientAction, ServerResult, Session, SessionId};
@@ -226,8 +227,11 @@ async fn active_ephemeral(
 /// Without a daemon, `daemon` waits while the user service updates,
 /// restarts or starts one, saying so, and a chat looked up only now is
 /// looked up again on the next daemon when the one that answered goes away
-/// or drains to stop. A terminal launch passes `wait`, the most it waits
-/// for each request of that lookup.
+/// or drains to stop. An import or a fork that a daemon refuses because it
+/// drains to stop took nothing, so it is made again on the next daemon; a
+/// fork whose connection dropped may have been made, so it is not. A
+/// terminal launch passes `wait`, the most it waits for each request of
+/// that lookup.
 pub async fn open(
     paths: &RuntimePaths,
     named: Named,
@@ -250,21 +254,34 @@ pub async fn open(
                 Err(Missed::Stop(error)) => return Err(error),
             }
         },
-        Named::File(path) => (
-            session_reference::import(&mut client, paths, &path, fork.then_some(cwd))
-                .await
-                .map_err(failure)?,
-            true,
-        ),
+        Named::File(path) => loop {
+            match session_reference::import(&mut client, paths, &path, fork.then_some(cwd)).await
+            {
+                Ok(session) => break (session, true),
+                Err(error) if is_draining(&error) => {
+                    client = daemon.recover(paths, error).await?;
+                }
+                Err(error) => return Err(failure(error)),
+            }
+        },
     };
-    daemon.done()?;
-    match (fork, imported) {
-        (false, true) => opened_import(&source),
-        (false, false) => Ok(source.id),
-        (true, _) => session_reference::fork(&mut client, paths, &source, cwd)
-            .await
-            .map(|copy| copy.id)
-            .map_err(failure),
+    if !fork {
+        daemon.done()?;
+        return if imported {
+            opened_import(&source)
+        } else {
+            Ok(source.id)
+        };
+    }
+    loop {
+        match session_reference::fork(&mut client, paths, &source, cwd).await {
+            Ok(copy) => {
+                daemon.done()?;
+                return Ok(copy.id);
+            }
+            Err(error) if is_draining(&error) => client = daemon.recover(paths, error).await?,
+            Err(error) => return Err(failure(error)),
+        }
     }
 }
 
