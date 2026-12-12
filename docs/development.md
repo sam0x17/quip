@@ -11281,6 +11281,31 @@ chat's frame waits for the client's 33 ms draw tick, about 36 ms after its
 first frame in every run of either build, and the process ended within that
 wait.
 
+**Frame scheduling** (`quip-tui/src/app/schedule.rs`). The run loop draws
+when a frame is due, at a deadline, instead of on a fixed 33 ms tick. A key
+or a paste is drawn at once, even right after another frame, and ahead of a
+frame already waiting: a frame due when one arrives, whether its handling
+changed the screen or an earlier change did, is drawn before the loop waits
+again. Every other change, such as an update from the network worker, the
+logo's next face, a settings outcome, a new terminal size or the mouse, is
+drawn at most once per 16 ms: at once when the last frame is older, otherwise
+when it is 16 ms old, so changes that arrive within those 16 ms share a frame.
+While work is under way (a turn, a shell, a branch summary, a compaction or a
+probe's loader) or something is polled (terminal color replies, a settings
+save, the model catalog, a reload, a picker flash, patches the chat waits
+for), the loop also ticks 33 ms after its last tick or frame; the tick polls,
+and draws while work is under way so spinners and clocks move. With no frame
+due and nothing under way, the loop sets no timer, so an idle chat draws
+nothing. A deadline that has passed is ready without the runtime's timer,
+which would add up to a millisecond to a key's frame. The logo keeps its
+cadence: a 1,750 ms hold, then a face every 75 ms, each drawn when it is due.
+Before this, a key typed while a turn streamed waited up to 33 ms for the next
+tick. The schedule's unit tests drive it with a clock the test sets: a key
+drawn at once right after a frame and ahead of a waiting one, changes
+coalesced to 16 ms, a key that changed nothing asking for no frame, ticks
+while work is under way, no timer when idle and the logo's faces drawn on
+time.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

@@ -806,6 +806,12 @@ journal format or the library APIs.
   `git` each time a chat opens, which took about 7 ms on a Mac; only a
   reftable repository, whose `HEAD` names no branch, still asks `git`.
   [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
+- A key or a paste shows on screen at once, also while a turn streams or a
+  shell runs, where it waited up to 33 ms for the terminal's next draw tick.
+  Other changes, such as streamed text and a chat that opens, are drawn at
+  most every 16 ms instead of on that tick; spinners still turn on a 33 ms
+  tick while work is under way, and an idle chat still draws nothing.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
 - A chat open while Quip updates or restarts the daemon no longer shows a
   bare `No such file or directory (os error 2)`. It shows `Updating Quip to
   1e0240e8… (12s)`, `Restarting the daemon…` or `Starting the daemon…` while

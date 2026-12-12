@@ -35,6 +35,7 @@ mod probe;
 pub(crate) mod reload;
 pub(crate) mod render;
 mod retry;
+mod schedule;
 mod scroll;
 mod search;
 mod selection;
@@ -196,8 +197,7 @@ pub(crate) async fn run(
     app.theme.set_truecolor(app.truecolor);
     app.apply_theme();
     let mut events = EventStream::new();
-    let mut draw = tokio::time::interval(Duration::from_millis(33));
-    draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut schedule = schedule::Schedule::default();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
@@ -218,6 +218,7 @@ pub(crate) async fn run(
             dirty = true;
         }
         let pointer_deadline = app.pointer_deadline();
+        let tick_at = schedule.next(dirty, app.ticking(&probe), Instant::now());
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
@@ -292,6 +293,7 @@ pub(crate) async fn run(
                     let mut exit = false;
                     probe.filter(event, |event| {
                         frames.receive(Cause::of(&event), dirty);
+                        schedule.receive(&event);
                         let (quit, redraw) = app.event(event, &actions);
                         exit |= quit;
                         dirty |= redraw;
@@ -316,7 +318,8 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.model_catalog_reading() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
+            _ = schedule::until(tick_at), if tick_at.is_some() => {
+                schedule.ticked(Instant::now());
                 let mut exit = false;
                 probe.tick(|event| {
                     frames.receive(Cause::of(&event), dirty);
@@ -328,6 +331,7 @@ pub(crate) async fn run(
                 frames.receive(Cause::Palette, dirty);
                 dirty |= app.take_palette(&mut probe);
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
+                    schedule.drew(Instant::now());
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
                         frames.draw_inline(app, size, dirty, |lines| {
@@ -356,6 +360,7 @@ pub(crate) async fn run(
                 && let Some(event) = app.attachments.next_event()
             {
                 frames.receive(Cause::of(&event), dirty);
+                schedule.receive(&event);
                 let (exit, changed) = app.event(event, &actions);
                 if exit {
                     break 'ui;
