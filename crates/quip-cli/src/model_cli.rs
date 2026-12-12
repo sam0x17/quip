@@ -44,11 +44,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) enum ModelAction {
     /// Download a pinned model for this platform into its private storage directory.
     Download(ModelDownload),
-    /// List the curated models installed on this host, where they are, and whether their files
-    /// match their verification receipt.
+    /// List the curated models installed on this host, where they are, whether their files match
+    /// their verification receipt, and any unfinished install job.
     List(ModelListing),
-    /// List the curated models for this platform that are not installed, with their size and the
-    /// command that downloads each.
+    /// List the curated models for this platform that are not installed, with their size, any
+    /// unfinished install job and its progress, and the command that downloads each.
     Available(ModelListing),
     /// Install a curated model through the Quip service, which keeps downloading when this command
     /// stops. Without a running service the model downloads in this terminal.
