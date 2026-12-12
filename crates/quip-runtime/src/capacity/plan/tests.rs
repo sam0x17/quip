@@ -584,7 +584,7 @@ fn linux_names_one_copy_split_across_several_gpus() {
 fn a_probe_split_across_several_gpus_says_it_takes_longer() {
     assert_eq!(
         probe_duration_on("llama.cpp", 2),
-        "about 5 minutes, 80 seconds more if the weights are read from disk, at most 40 minutes"
+        "about 7 minutes, 80 seconds more if the weights are read from disk, at most 40 minutes"
     );
     assert_eq!(
         probe_duration("llama.cpp"),
@@ -1789,7 +1789,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
     );
     assert_eq!(
         (plan.duration.expected_seconds, plan.duration.worst_seconds),
-        (300, 2_400)
+        (420, 2_400)
     );
     let text = plan.render();
     assert_lines(
@@ -1814,7 +1814,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
             "  Coefficients: planning estimate from the RTX 4090 qualification of 2026-12-09, \
              with per-GPU shares from the GGUF layer sizes and the two-GPU qualification of \
              2026-12-12; a probe measures them.",
-            "Duration: a probe stops the model for about 5 minutes, 80 seconds more if the \
+            "Duration: a probe stops the model for about 7 minutes, 80 seconds more if the \
              weights are read from disk, at most 40 minutes; --plan stops nothing",
         ],
     );

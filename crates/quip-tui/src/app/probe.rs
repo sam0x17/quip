@@ -1011,7 +1011,7 @@ fn joined(labels: &[String]) -> String {
 fn duration(backend: EngineBackend, gpus: usize) -> String {
     match backend {
         EngineBackend::LlamaCpp if gpus > 1 => {
-            "about 5 minutes, 80 seconds more if the weights are read from disk, at most 40 \
+            "about 7 minutes, 80 seconds more if the weights are read from disk, at most 40 \
              minutes"
         }
         EngineBackend::LlamaCpp => {

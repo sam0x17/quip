@@ -47,10 +47,13 @@ const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
 const LINUX_COLD_LOAD_SECONDS: u64 = 80;
 const LINUX_WORST_SECONDS: u64 = 20 * 60;
 /// The same for one copy split across several GPUs, whose ceiling is
-/// several times one GPU's and takes longer to validate: the two-GPU
-/// qualification of 2026-12-12 estimated about 300 seconds from its loads
-/// and prefills, and a probe on a split host has yet to time one.
-const LINUX_SPLIT_EXPECTED_SECONDS: u64 = 5 * 60;
+/// several times one GPU's and takes longer to validate. From its loads
+/// and prefills the two-GPU qualification of 2026-12-12 estimated about
+/// 420 seconds at the ceiling without pipeline parallelism, the mode Quip
+/// splits with: a load, a 32K prefill and two near-full prefills of about
+/// 205 seconds each. With pipeline parallelism, at its lower ceiling, it
+/// estimated about 300. A probe on a split host has yet to time one.
+const LINUX_SPLIT_EXPECTED_SECONDS: u64 = 7 * 60;
 const LINUX_SPLIT_WORST_SECONDS: u64 = 40 * 60;
 
 /// How long a probe stops the model on `backend`, as the plan, settings
@@ -63,7 +66,7 @@ pub fn probe_duration(backend: &str) -> String {
 }
 
 /// [`probe_duration`] of a probe on `gpus` GPUs: llama.cpp split across
-/// several takes `about 5 minutes, 80 seconds more if the weights are read
+/// several takes `about 7 minutes, 80 seconds more if the weights are read
 /// from disk, at most 40 minutes`.
 pub fn probe_duration_on(backend: &str, gpus: usize) -> String {
     let (expected, worst) = if gpus > 1 {

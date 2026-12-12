@@ -927,7 +927,7 @@ fn the_probe_plan_and_banner_name_two_gpus_and_a_provisional_ceiling() {
         app.probe.banner.as_deref(),
         Some(
             "This host's capacity is not measured on its 2 GPUs: chats use a provisional \
-             184,320-token context measured on 1 GPU. /probe measures it (about 5 minutes, 80 \
+             184,320-token context measured on 1 GPU. /probe measures it (about 7 minutes, 80 \
              seconds more if the weights are read from disk, at most 40 minutes)."
         )
     );
@@ -936,7 +936,7 @@ fn the_probe_plan_and_banner_name_two_gpus_and_a_provisional_ceiling() {
     app.command("/probe", &actions);
     let screen = drawn_screen(&mut app, 200, 40);
     for expected in [
-        "About 5 minutes, 80 seconds more if the weights are read from disk, at most 40",
+        "About 7 minutes, 80 seconds more if the weights are read from disk, at most 40",
         " On 2 GPUs: GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…), one copy split by layers.",
         " Now: 184,320 tokens (provisional; measured 2026-12-09 on 1 GPU) · 1 instance · 2 GPUs \
          · SSD-backed embeddings",
