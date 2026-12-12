@@ -59,6 +59,10 @@ pub(super) struct TranscriptView {
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
     /// The document rows that hold the transcript.
     pub transcript: std::ops::Range<usize>,
+    /// The document rows of the loaded-resources listing below the startup
+    /// header, collapsed or expanded, its blank rows included. A click on
+    /// one of them that holds text expands or collapses it, as Ctrl+O does.
+    pub listing: std::ops::Range<usize>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
     /// The fullscreen frame's width, which the transcript was drawn at.
@@ -628,8 +632,10 @@ impl App {
             self.logo_frame,
             self.preferences.quiet_startup,
         );
+        let listing = lines.len();
         lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
+        self.view.listing = listing..offset;
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
         self.transcript.set_live(self.is_working() && !self.older);

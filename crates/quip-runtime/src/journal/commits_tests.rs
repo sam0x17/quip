@@ -36,6 +36,7 @@ fn create_session(id: SessionId) -> CommandRequest {
         cwd: "/synthetic/project".into(),
         name: "watched".into(),
         environment: None,
+        tools: None,
     })
 }
 

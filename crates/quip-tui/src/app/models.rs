@@ -7,15 +7,13 @@
 //! level, as Enter does, and opens the default thinking level for new chats
 //! in `/settings` on that level.
 
-use super::{
-    App, completion::match_score, input::dialog_key, keys, probe::compaction_trigger,
-    render::format_tokens,
-};
+use super::{App, input::dialog_key, keys, probe::compaction_trigger, render::format_tokens};
 use crate::{editor::Editor, network::Action, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile,
     ExternalProviderId, ProviderState, ReasoningLevel, SessionId, ThinkingLevel,
+    fuzzy::fuzzy_filter,
 };
 use ratatui::{
     style::Modifier,
@@ -44,6 +42,8 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
+    /// The pending model change came from Ctrl+P, so report it as a switch.
+    cycled: bool,
     /// A hardware probe runs, so the context row is read-only.
     pub(super) probing: bool,
     /// The memory mode production runs, from the daemon's capacity status.
@@ -193,6 +193,7 @@ impl App {
         };
         let scoped = !state.preferences.scoped_models.is_empty();
         let effort_request = matches!(request, Request::Effort(_));
+        let cycle_request = matches!(request, Request::CycleModel { .. });
         let change = match request {
             Request::Model(query) => {
                 let pool = model_pool(state, scoped);
@@ -287,7 +288,24 @@ impl App {
                     .into();
                     return;
                 };
-                ChatModelChange::Model(models[next].id.clone())
+                let next = models[next];
+                let switch = ChatModelChange::Model(next.id.clone());
+                // A level the chat's scope gives the model goes with it as
+                // one revision, clamped to the model's levels, as the
+                // reference CLI's scoped cycling applies it. Otherwise the
+                // daemon picks the level as for any model switch.
+                match state
+                    .preferences
+                    .scoped_thinking
+                    .get(&next.id)
+                    .copied()
+                    .and_then(|level| level.clamp(&next.thinking_levels))
+                {
+                    Some(level) => {
+                        ChatModelChange::Batch(vec![switch, ChatModelChange::Thinking(level)])
+                    }
+                    None => switch,
+                }
             }
             Request::CycleThinking
                 if current_model(state).is_some_and(|model| model.external.is_some()) =>
@@ -319,6 +337,7 @@ impl App {
         };
         self.set_chat_model(actions, change);
         self.models.effort_alias = effort_request && self.models.saving;
+        self.models.cycled = cycle_request && self.models.saving;
     }
 
     fn open_panel(&mut self, focus: Focus, query: &str) {
@@ -463,6 +482,7 @@ impl App {
         // Only an acknowledgment settles the pending wording; a refresh from
         // another client can arrive first.
         let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
+        let cycled = change.is_some() && std::mem::take(&mut self.models.cycled);
         let quiet = change.is_some() && std::mem::take(&mut self.models.quiet);
         let refused = change
             .as_ref()
@@ -492,6 +512,10 @@ impl App {
             return;
         };
         match change {
+            Some(ChatModelChange::Model(_) | ChatModelChange::Batch(_)) if cycled => {
+                self.models.modal = None;
+                self.status = switched(state);
+            }
             Some(ChatModelChange::Model(_)) => {
                 self.models.modal = None;
                 self.status = format!("Model: {}", safe_text(display_label(state)));
@@ -1020,8 +1044,10 @@ impl Modal {
         }
     }
 
+    /// The rows the search keeps, best match first, ranked by the slash
+    /// menu's fuzzy matcher.
     fn items(&self, state: &ChatModelState) -> Vec<Item> {
-        let mut items: Vec<_> = match &self.mode {
+        let items: Vec<_> = match &self.mode {
             Mode::Panel(panel) => model_pool(state, panel.scoped)
                 .into_iter()
                 .map(|model| model_item(model, model.id == state.display.model))
@@ -1072,16 +1098,7 @@ impl Modal {
                 })
                 .collect(),
         };
-        let query = self.search.text().trim().to_lowercase();
-        if !query.is_empty() {
-            let mut matches: Vec<_> = items
-                .into_iter()
-                .filter_map(|item| match_score(&query, &item.search).map(|score| (score, item)))
-                .collect();
-            matches.sort_by_key(|(score, _)| *score);
-            items = matches.into_iter().map(|(_, item)| item).collect();
-        }
-        items
+        fuzzy_filter(items, self.search.text(), |item| item.search.clone())
     }
 
     fn key(
@@ -1739,8 +1756,6 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// "66k" or "max (1.0M)" for status lines, in the footer's token format;
-/// "1M" or "default (400K)" for an external model.
 /// Whether a chat whose last request used `used` tokens of context compacts
 /// at its next turn, as the `/probe` result reckons it: past the compaction
 /// point the daemon reports for the chat's window, its own ceiling within
@@ -1763,6 +1778,8 @@ fn compacts_next_turn(state: &ChatModelState, used: u64) -> bool {
     used > trigger
 }
 
+/// "66k" or "max (1.0M)" for status lines, in the footer's token format;
+/// "1M" or "default (400K)" for an external model.
 fn context_summary(state: &ChatModelState) -> String {
     if let Some(model) = current_model(state).filter(|model| model.external.is_some()) {
         let tokens = short_tokens(state.display.context_tokens);
@@ -1933,6 +1950,33 @@ fn current_model(state: &ChatModelState) -> Option<&ChatModel> {
         .models
         .iter()
         .find(|model| model.id == state.display.model)
+}
+
+/// Ctrl+P's status after the daemon applied its switch, as the reference
+/// reports a cycled model: its name, else its ID, and the level when the
+/// model has levels and the level is not off.
+fn switched(state: &ChatModelState) -> String {
+    let model = current_model(state);
+    let name = model
+        .map(|model| model.name.as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&state.display.model);
+    let reasoning = model.is_some_and(|model| {
+        model
+            .thinking_levels
+            .iter()
+            .any(|level| *level != ReasoningLevel::Off)
+    });
+    let thinking = &state.display.thinking;
+    if reasoning && thinking != "off" {
+        format!(
+            "Switched to {} (thinking: {})",
+            safe_text(name),
+            safe_text(thinking)
+        )
+    } else {
+        format!("Switched to {}", safe_text(name))
+    }
 }
 
 /// The efforts of the chat's model when it is external; empty otherwise.

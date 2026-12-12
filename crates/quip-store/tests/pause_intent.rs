@@ -29,6 +29,7 @@ fn fixture() -> (tempfile::TempDir, Store, Run) {
             cwd: "/tmp".into(),
             name: "pause".into(),
             environment: None,
+            tools: None,
         },
     );
     let owned = run(execute(

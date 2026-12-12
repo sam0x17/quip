@@ -17,6 +17,7 @@ include = [
     # Tests that read the repository's shared fixtures/, use the workspace's
     # test harness or share quip-models' fake providers need the workspace;
     # they run in CI, not from the package.
+    "!tests/environment_privacy.rs",
     "!tests/external_export.rs",
     "!tests/fault_plans.rs",
     "!tests/foreign_import.rs",

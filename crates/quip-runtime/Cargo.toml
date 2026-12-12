@@ -49,6 +49,7 @@ quip-models = { workspace = true, optional = true }
 quip-tools = { workspace = true, features = ["mcp"], optional = true }
 reqwest = { version = "0.12.28", default-features = false, optional = true }
 base64 = "0.22.1"
+globset = { version = "0.4.22", optional = true }
 sha2 = { workspace = true, optional = true }
 quip-external-config = { workspace = true, optional = true }
 quip-external-session = { workspace = true, optional = true }
@@ -63,7 +64,7 @@ ruzstd = { version = "0.9.1", optional = true }
 
 [features]
 default = ["client"]
-client = ["dep:sha2", "dep:quip-external-config", "dep:quip-external-session", "dep:quip-secrets"]
+client = ["dep:sha2", "dep:quip-external-config", "dep:quip-external-session", "dep:quip-secrets", "dep:globset"]
 server = ["client", "quip-external-config/credentials", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:toml_edit", "dep:sysctl", "dep:libproc", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "dep:ruzstd", "tokio/process"]
 # The hidden `bench` module the performance harness opens journals through.
 bench = ["server"]

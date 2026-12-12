@@ -98,6 +98,7 @@ impl Fixture {
             cwd: self.work().to_str().unwrap().into(),
             name: "paged".into(),
             environment: None,
+            tools: None,
         })
     }
 

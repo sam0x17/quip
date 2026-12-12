@@ -96,9 +96,22 @@ impl Executor {
                 .await?;
             return Ok(None);
         }
-        loop {
+        // The chat's saved tool flags are read before each check here, so a
+        // selection narrowed while the call was held applies to it, and
+        // never after the start: a failed read leaves the call prepared, to
+        // be decided again, and the worker's check below reuses the last
+        // read, so nothing after the start can fail on a journal read. The
+        // settings are sampled again at each check.
+        let chain = loop {
+            let chain = match self.tool_flag_chain(branch.session_id).await {
+                Ok(chain) => chain,
+                Err(ExecutorError::Invariant(reason)) => {
+                    return self.block(lease, reason).await.map(Some);
+                }
+                Err(error) => return Err(error),
+            };
             let Some(decided) = self
-                .check_before_start(&name, &arguments, &cancellation)
+                .check_before_start(&name, &arguments, &self.tool_filter(&chain), &cancellation)
                 .await?
             else {
                 return self
@@ -107,7 +120,7 @@ impl Executor {
                     .map(Some);
             };
             match decided {
-                Dispatch::Run => break,
+                Dispatch::Run => break chain,
                 Dispatch::Refuse(result) => {
                     self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
                         .await?;
@@ -128,7 +141,7 @@ impl Executor {
                     dispatch_span = perf::span(perf::Kind::ToolDispatch);
                 }
             }
-        }
+        };
         let Some(started) = self
             .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
             .await?
@@ -183,7 +196,7 @@ impl Executor {
                 {
                     Some(answer_run_refusal(answer_refusal(tools)))
                 } else {
-                    match owner.dispatch_check(&name, &arguments) {
+                    match owner.dispatch_check(&name, &arguments, &owner.tool_filter(&chain)) {
                         Dispatch::Run => None,
                         Dispatch::Refuse(result) => Some(result),
                         Dispatch::Hold { capability, keys } => Some(permission_refusal(

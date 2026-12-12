@@ -9,6 +9,7 @@ mod archive;
 mod blobs;
 mod branch_summary;
 mod chat_models;
+mod chat_tools;
 mod commands;
 mod compact;
 mod environment_binding;
@@ -23,6 +24,7 @@ mod model_retry;
 mod schema;
 mod session_stats;
 mod session_tree;
+mod supersede;
 mod tool_patch;
 mod tool_summaries;
 mod transfer;
@@ -31,8 +33,8 @@ mod user_shell;
 pub use agents::delivery::MailLimits;
 pub use agents::turns::{AgentClaim, AgentTurnClaim};
 pub use agents::{
-    AgentActor, AgentExecution, AgentPolicy, FinalReply, InboxQuery, JobEnding, JobLimits,
-    MailView, NewJob, RunFence,
+    AgentActor, AgentExecution, AgentPolicy, BindingProblem, FinalReply, InboxQuery, JobEnding,
+    JobLimits, MailView, NewJob, RunFence,
 };
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
@@ -59,6 +61,7 @@ pub use legacy_import::{
 };
 pub use quip_types::AgentTurnTrigger;
 pub use schema::SCHEMA_VERSION;
+pub use supersede::{SUPERSEDED_CALL, SUPERSEDED_REASON};
 pub use tool_patch::{PatchSource, ToolPatchRecord, ToolPatchText};
 pub use transfer::{
     HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, MAX_EXPORT_BLOBS,
@@ -333,6 +336,62 @@ impl Store {
                 [limit],
             ),
         }
+    }
+
+    /// The chat `reference` names, as a command line names a chat by its
+    /// ID: the chat whose ID it is, deleted or not, and otherwise the most
+    /// recently updated chat that is not deleted and whose ID starts with
+    /// it, a root chat before a sub-agent's, then a chat stored in `cwd`
+    /// before any other. Case does not matter. A reference that cannot be
+    /// the start of an ID, such as an empty one or one with a character no
+    /// ID has, names none.
+    ///
+    /// Sub-agent chats come last because a root and the chats it spawns
+    /// within about a minute share the start of their IDs, so the start of
+    /// the user's own chat would otherwise name a newer sub-agent chat.
+    pub fn resolve_session(&self, reference: &str, cwd: &str) -> Result<Option<Session>> {
+        const ID_LENGTH: usize = 36;
+        let reference = reference.to_ascii_lowercase();
+        if reference.is_empty()
+            || reference.len() > ID_LENGTH
+            || !reference
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Ok(None);
+        }
+        let exact = self
+            .connection
+            .query_row(
+                "SELECT record FROM sessions WHERE id = ?1",
+                [&reference],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        // The pattern holds only hex digits and hyphens, so `*` is its one
+        // wildcard and the primary key's index serves the prefix.
+        let record = match exact {
+            Some(record) => Some(record),
+            None => self
+                .connection
+                .query_row(
+                    "SELECT record FROM sessions
+                     WHERE id GLOB ?1 AND archived = 0
+                     ORDER BY parent_id IS NULL DESC,
+                              json_extract(record, '$.cwd') = ?2 DESC,
+                              updated_at DESC, id DESC
+                     LIMIT 1",
+                    params![format!("{reference}*"), cwd],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?,
+        };
+        record
+            .map(|record| {
+                check_record(&record)?;
+                Ok(serde_json::from_str(&record)?)
+            })
+            .transpose()
     }
 
     /// Lists all run states in ascending UUID order, optionally within a session.
@@ -760,6 +819,8 @@ fn execute_command(
                 request.command,
                 Command::NavigateTree { .. }
                     | Command::TakeQueuedInputs { .. }
+                    // Unchanged tool flags are returned as they are.
+                    | Command::SetChatTools { .. }
                     // Success without a retry record changes nothing.
                     | Command::RecordModelRetry {
                         update: ModelRetryUpdate::Succeeded,

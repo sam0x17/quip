@@ -10,6 +10,7 @@ pub(crate) mod goals;
 mod jobs;
 mod mcp_controls;
 pub(crate) mod reload;
+mod supersede;
 mod user_shell;
 pub(crate) use agents::MailViews;
 pub(crate) use branch_summary::SummaryHistory;
@@ -79,6 +80,9 @@ pub struct ExecutionConfig {
     pub(crate) engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
     pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
+    /// The `[tools]` table the daemon started with, in force until the
+    /// saved file's table reads.
+    pub tools: ToolSettings,
     /// Rate limits on turns that agent mail starts. They are constants, not
     /// settings; tests override them here.
     pub mail_limits: MailLimits,
@@ -283,6 +287,7 @@ impl ExecutionConfig {
             engine_routes: None,
             chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
+            tools: ToolSettings::default(),
             mail_limits: MailLimits::default(),
             jobs: JobConfig::default(),
             agents_from_settings: false,
@@ -440,9 +445,13 @@ pub(crate) struct Supervisor {
     /// When the next agent notice is due: a wait timeout, a cycle notice or
     /// a reminder.
     agent_notice_at: Option<TimestampMs>,
-    /// When goals blocked on their chat's directory or snapshot next check
-    /// whether it came back; `None` while no such goal is known.
+    /// When goals blocked on their chat's directory or snapshot, and agents
+    /// paused for it, next check whether it came back; `None` while none is
+    /// known.
     binding_recheck_at: Option<TimestampMs>,
+    /// The root chats whose wake the agent scheduler skipped because the chat
+    /// could not run, by chat and problem kind, each logged once.
+    binding_skips: std::collections::HashSet<(SessionId, &'static str)>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
     user_shells: user_shell::UserShells,
@@ -475,6 +484,7 @@ impl Supervisor {
         let settings = crate::SettingsStore::open(&paths.config)
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         settings.start_with(config.agents);
+        settings.start_tools_with(config.tools.clone());
         // Written at start when the settings offer them, or else by the
         // first turn or inventory whose live settings do.
         let builtin_skills = BuiltinSkills::new(&paths.state);
@@ -562,6 +572,7 @@ impl Supervisor {
             agent_wake_at: None,
             agent_notice_at: None,
             binding_recheck_at: None,
+            binding_skips: std::collections::HashSet::new(),
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
             user_shells: Default::default(),
@@ -1106,10 +1117,10 @@ impl Supervisor {
         if let Command::ResumeRun { run_id, .. } = &request.command
             && self.active.contains_key(run_id)
         {
-            return Err(protocol(
-                ErrorCode::Busy,
-                "previous executor is still finishing; retry the same command ID",
-            ));
+            return Err(protocol(ErrorCode::Busy, EXECUTOR_FINISHING));
+        }
+        if let Some(refusal) = supersede::refusal(&request.command, &self.active) {
+            return Err(refusal);
         }
         let session_id = match request.command {
             Command::BeginTurn { session_id, .. } => session_id,
@@ -1505,6 +1516,10 @@ impl Supervisor {
                     }
                     ceiling
                 })
+            }),
+            tool_settings: Some({
+                let coordination = self.coordination.clone();
+                Arc::new(move || coordination.tools())
             }),
             quip_paths: Some(self.protected_paths.clone()),
             coordinated,

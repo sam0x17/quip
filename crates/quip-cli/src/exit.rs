@@ -9,6 +9,7 @@ use crate::print::PrintExitError;
 use quip_models::{download::DownloadError, mirror::FetchError};
 use quip_runtime::daemon_state::{DaemonTransition, daemon_transition};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
+use quip_types::{ErrorCode, ProtocolError};
 use std::{error::Error, fmt, io};
 
 /// Process exit codes. `AuthRejected` is reserved for external providers.
@@ -142,6 +143,21 @@ pub async fn connect(paths: &RuntimePaths) -> Result<Client, Box<dyn Error>> {
         .map_err(|error| connect_error(paths, error))
 }
 
+/// A daemon's refusal as a command exits with it: 7 for an unknown chat or
+/// snapshot, 3 when the request cannot be used, as when it is invalid, stale
+/// or unreadable to the daemon, and 1 when the daemon is busy or failed. The
+/// message is the daemon's, without its error code.
+pub fn refusal(error: ProtocolError) -> Box<dyn Error> {
+    let code = match error.code {
+        ErrorCode::NotFound => ExitCode::NotFound,
+        ErrorCode::InvalidRequest | ErrorCode::Conflict | ErrorCode::VersionMismatch => {
+            ExitCode::Blocked
+        }
+        ErrorCode::Busy | ErrorCode::Internal => ExitCode::Error,
+    };
+    CliExit::new(code, error.message).into()
+}
+
 /// The exit code for an error returned from a command.
 pub fn code_for(error: &(dyn Error + 'static)) -> ExitCode {
     if let Some(exit) = error.downcast_ref::<CliExit>() {
@@ -202,6 +218,22 @@ mod tests {
     fn codes_match_the_documented_table() {
         let codes: Vec<i32> = ExitCode::ALL.iter().map(|code| code.code()).collect();
         assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 130]);
+    }
+
+    #[test]
+    fn a_daemon_refusal_exits_by_its_code_with_its_message() {
+        for (code, exit) in [
+            (ErrorCode::NotFound, ExitCode::NotFound),
+            (ErrorCode::InvalidRequest, ExitCode::Blocked),
+            (ErrorCode::Conflict, ExitCode::Blocked),
+            (ErrorCode::VersionMismatch, ExitCode::Blocked),
+            (ErrorCode::Busy, ExitCode::Error),
+            (ErrorCode::Internal, ExitCode::Error),
+        ] {
+            let refused = refusal(ProtocolError::new(code, "refused"));
+            assert_eq!(code_for(refused.as_ref()), exit, "{code:?}");
+            assert_eq!(refused.to_string(), "refused");
+        }
     }
 
     #[test]

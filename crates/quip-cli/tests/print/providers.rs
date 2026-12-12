@@ -1556,9 +1556,13 @@ fn a_claude_model_and_effort_apply_to_the_chat_as_one_revision() {
         json!(["low", "medium", "high", "xhigh", "max"])
     );
     let server = std::thread::spawn(move || {
+        // The chat `--session` names is found before the catalog is read,
+        // and its tool selection is read before its models.
+        fixture.resolve();
         super::model_flags::serve_catalog(&fixture.listener);
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         let id = fixture.session.id;
         let request = read(&mut stream);
         assert!(matches!(request.action, ClientAction::GetChatModels { .. }));

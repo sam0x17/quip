@@ -265,6 +265,40 @@ async fn a_chat_continues_its_thread_only_while_the_history_grows() {
         .await;
 }
 
+/// A chat without tools, as one saved with `--no-tools`, starts its thread
+/// with an empty `dynamicTools` list and continues it while the history
+/// grows; a saved selection that then adds a tool starts a fresh thread
+/// that lists it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_without_tools_continues_its_thread_until_its_tools_change() {
+    let mut fake = Fake::start("text");
+    let provider = fake.provider(chat(&fake, "chat-untooled"));
+    let first = step(&provider, opening(), &[]).await;
+    assert_eq!(first.thread_use(), ThreadUse::Fresh);
+    let mut history = with_response(opening(), first.result().unwrap());
+    drop(first);
+    history.push(RequestMessage::user("again"));
+    let second = step(&provider, history.clone(), &[]).await;
+    assert_eq!(second.thread_use(), ThreadUse::Continued);
+    let mut history = with_response(history, second.result().unwrap());
+    drop(second);
+    history.push(RequestMessage::user("now read the file"));
+    let third = step(&provider, history, &["read"]).await;
+    assert!(
+        matches!(third.thread_use(), ThreadUse::Replaced(reason) if reason.contains("settings")),
+        "{:?}",
+        third.thread_use()
+    );
+    drop(third);
+    let record = fake.record();
+    no_violations(&record);
+    let starts = frames(&record, "thread/start");
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["params"]["dynamicTools"], json!([]));
+    let listed = starts[1]["params"]["dynamicTools"].to_string();
+    assert!(listed.contains("read"), "{listed}");
+}
+
 /// The step after a response with calls answers the held calls instead of
 /// starting a turn, after injecting the message the user queued meanwhile,
 /// which Codex records after the outputs (CP §5.3, D5). The request equals

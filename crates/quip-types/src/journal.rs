@@ -411,6 +411,10 @@ pub enum Event {
     ChatModelsChanged {
         preferences: ChatModelPreferences,
     },
+    /// The chat's saved tool flags changed.
+    ChatToolsChanged {
+        record: ToolFlagRecord,
+    },
     SessionRenamed {
         name: String,
         metadata_revision: Revision,

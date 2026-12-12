@@ -4,9 +4,9 @@ use super::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::AtomicBool,
 };
 
@@ -774,9 +774,9 @@ impl Walker<'_> {
         }
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
-            Err(error) if depth == 0 && error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) if depth == 0 && error.kind() == io::ErrorKind::NotFound => return,
             Err(error) => {
-                self.warn(path, SkillError::from(error).to_string());
+                self.warn(path, io_problem(path, "check this path", error.kind()));
                 return;
             }
         };
@@ -813,9 +813,9 @@ impl Walker<'_> {
                 self.add(&skill, source, plugin_root);
                 return;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                self.warn(&skill, SkillError::from(error).to_string());
+                self.warn(&skill, io_problem(&skill, "check this file", error.kind()));
                 return;
             }
         }
@@ -826,7 +826,7 @@ impl Walker<'_> {
         let children = match fs::read_dir(path) {
             Ok(children) => children,
             Err(error) => {
-                self.warn(path, SkillError::from(error).to_string());
+                self.warn(path, io_problem(path, "list this folder", error.kind()));
                 return;
             }
         };
@@ -848,7 +848,7 @@ impl Walker<'_> {
                     }
                     paths.push(path);
                 }
-                Err(error) => self.warn(path, SkillError::from(error).to_string()),
+                Err(error) => self.warn(path, io_problem(path, "list this folder", error.kind())),
             }
         }
         paths.sort();
@@ -869,7 +869,7 @@ impl Walker<'_> {
     /// Reads the skill at `origin`. A Markdown file other than `SKILL.md`
     /// that cannot be read as a skill, such as one without frontmatter or a
     /// description, is passed over without a diagnostic; one it cannot open
-    /// is still reported.
+    /// is still reported, a broken link as one.
     fn add(&mut self, origin: &Path, source: &SkillSource, plugin_root: Option<&Path>) {
         if super::check_cancelled(self.cancellation).is_err() {
             return;
@@ -878,7 +878,11 @@ impl Walker<'_> {
         match self.read(origin, source, plugin_root) {
             Ok(()) => {}
             Err(SkillError::Cancelled) => {}
-            Err(SkillError::Invalid(_) | SkillError::Limit(_)) if !declared => {}
+            Err(SkillError::Invalid(_) | SkillError::Frontmatter { .. } | SkillError::Limit(_))
+                if !declared => {}
+            Err(SkillError::Io(kind)) => {
+                self.warn(origin, io_problem(origin, "read this skill file", kind));
+            }
             Err(error) => self.warn(origin, error.to_string()),
         }
     }
@@ -1028,6 +1032,60 @@ impl Walker<'_> {
         }
         true
     }
+}
+
+/// What went wrong at `path` while discovery tried to `doing`, such as
+/// `list this folder`, in plain words. A symbolic link whose target does not
+/// exist is reported as broken, with where it leads.
+fn io_problem(path: &Path, doing: &str, kind: io::ErrorKind) -> String {
+    if kind == io::ErrorKind::NotFound
+        && let Some(target) = broken_link(path)
+    {
+        return format!(
+            "broken link: {} does not exist; remove the link or restore its target",
+            target.display()
+        );
+    }
+    format!("could not {doing}: {}", super::io_words(&kind))
+}
+
+/// Where the symbolic link at `path` leads when nothing is there, after any
+/// links it leads through, or `None` when `path` is not such a link. A
+/// relative target is resolved against its link's folder, whose own links
+/// are resolved first, so a `..` that starts it climbs where the system's
+/// does.
+fn broken_link(path: &Path) -> Option<PathBuf> {
+    let mut link = path.to_path_buf();
+    // At most as many links as macOS and Linux follow.
+    for _ in 0..40 {
+        if !fs::symlink_metadata(&link).ok()?.file_type().is_symlink() {
+            return None;
+        }
+        let target = fs::read_link(&link).ok()?;
+        let target = match link.parent() {
+            Some(folder) if target.is_relative() => {
+                let mut resolved =
+                    fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+                for component in target.components() {
+                    match component {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        other => resolved.push(other),
+                    }
+                }
+                resolved
+            }
+            _ => target,
+        };
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => link = target,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(target),
+            Ok(_) | Err(_) => return None,
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

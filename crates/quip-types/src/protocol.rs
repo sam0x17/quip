@@ -809,6 +809,26 @@ pub enum ClientAction {
     GetTurnPhase {
         run_id: RunId,
     },
+    // cli-flags
+    /// A chat's saved tool selection and its ancestors', as the daemon
+    /// reads them at the chat's next check. A journal read: a daemon without
+    /// a model answers it, and a connection bound to an ephemeral chat reads
+    /// that chat's journal. Change the selection with `SetChatTools`.
+    GetChatTools {
+        session_id: SessionId,
+    },
+    /// The persistent chat a command line names by its ID or the start of
+    /// it, as `--session` and `--fork` do: the chat with this ID, deleted or
+    /// not, else the most recently updated chat that is not deleted and
+    /// whose ID starts with it, a root chat before a sub-agent's, then one
+    /// stored in `cwd`. Case does not matter. An ephemeral chat is never
+    /// found, and a connection bound to one is refused, as for the other
+    /// operations that need a persistent chat. A journal read that a daemon
+    /// without a model answers.
+    ResolveSession {
+        reference: String,
+        cwd: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -931,6 +951,10 @@ pub enum ServerResult {
     // external-providers
     /// `None` when the daemon holds no preview of the run.
     TurnPhase(Option<TurnPhase>),
+    // cli-flags
+    ChatTools(ChatToolsState),
+    /// The chat a [`ClientAction::ResolveSession`] reference names, if any.
+    SessionMatch(Option<Session>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1087,3 +1111,18 @@ pub enum EnvironmentProblem {
 // env-robustness
 mod environments;
 pub use environments::*;
+
+// cli-flags: `ClientAction::GetChatTools`.
+
+/// A chat's saved tool selection, with what caps it from above.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatToolsState {
+    pub session_id: SessionId,
+    /// The chat's own selection and its revision, which `SetChatTools`
+    /// expects. A chat that never saved one has default flags at revision 0.
+    pub record: ToolFlagRecord,
+    /// Each ancestor's saved flags, the parent first and the root last, or
+    /// `None` for an ancestor without a selection. Empty for a root chat.
+    /// Every one of them caps the chat, as do the `[tools]` settings.
+    pub ancestors: Vec<Option<ToolFlags>>,
+}

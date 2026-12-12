@@ -330,15 +330,13 @@ fn the_fakes_refuse_other_invocations_and_non_empty_homes() {
     let home = sandbox.root.path().join("busy-home");
     std::fs::create_dir(&home).unwrap();
     let run = |program: &str, variable: &str, home: &Path, arguments: &[&str]| {
-        Command::new(sandbox.root.path().join("bin").join(program))
+        let mut command = Command::new(sandbox.root.path().join("bin").join(program));
+        command
             .args(arguments)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env(variable, home)
-            .output()
-            .unwrap()
-            .status
-            .code()
+            .env(variable, home);
+        retrying_busy(|| command.output()).status.code()
     };
     assert_eq!(
         run("claude", "CLAUDE_CONFIG_DIR", &home, &["--version"]),

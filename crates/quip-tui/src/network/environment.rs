@@ -80,7 +80,7 @@ pub(crate) enum SnapshotState {
 
 /// How snapshot `environment` in state directory `state` compares with
 /// `current` by name.
-fn compare(
+pub(crate) fn compare(
     state: &Path,
     environment: Option<EnvironmentId>,
     current: Vec<(OsString, OsString)>,
@@ -173,9 +173,15 @@ impl Worker {
 
     async fn commit_refresh(
         &mut self,
-        mut refresh: Refresh,
+        refresh: Refresh,
         expected_revision: Revision,
     ) -> Result<(), TuiError> {
+        self.stage_refresh(refresh, expected_revision);
+        self.finish_pending().await
+    }
+
+    /// Makes the refresh command pending.
+    fn stage_refresh(&mut self, mut refresh: Refresh, expected_revision: Revision) {
         // Each call sends a new command.
         refresh.unanswered = false;
         let action = ClientAction::SessionEnvironment(Box::new(CommandRequest::new(
@@ -191,30 +197,29 @@ impl Worker {
             action,
             after: After::Refresh(Box::new(refresh)),
         });
-        self.finish_pending().await
     }
 
     /// The daemon refused the refresh. A chat another client changed is read
     /// again and tried once more. Any other refusal is final, and deletes the
-    /// new snapshot unless the refresh may have committed after all.
+    /// new snapshot unless the refresh may have committed after all. True
+    /// when a new attempt is pending, for the caller to send.
     pub(super) async fn refresh_refused(
         &mut self,
         mut refresh: Refresh,
         error: ProtocolError,
-    ) -> Result<(), TuiError> {
+    ) -> Result<bool, TuiError> {
         let definite = definite(&error, refresh.unanswered);
         if definite && stale_revision(&error) && !refresh.retried {
             match self.session(refresh.session_id).await {
                 Ok(session) => {
                     refresh.retried = true;
-                    return self
-                        .commit_refresh(refresh, session.metadata_revision)
-                        .await;
+                    self.stage_refresh(refresh, session.metadata_revision);
+                    return Ok(true);
                 }
                 Err(error) => {
                     self.discard_snapshot(refresh.snapshot);
                     self.error(error, None).await;
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -246,7 +251,7 @@ impl Worker {
             draft: None,
         })
         .await;
-        Ok(())
+        Ok(false)
     }
 
     /// The refresh committed. The chat shown takes the new binding at once,

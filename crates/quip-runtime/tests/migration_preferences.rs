@@ -219,6 +219,85 @@ fn migration_keeps_destination_writes_out_of_the_source_tree_and_aliased_weights
     assert!(!paths.config.exists());
 }
 
+/// What a `defaultTools` value in the agent's settings gives
+/// `tools.default`, with the review's mapped and unmapped fields.
+fn default_tools_review(agent: &str) -> (Option<Vec<String>>, Vec<String>, Vec<String>) {
+    let root = tempfile::tempdir().unwrap();
+    let preferences = review_agent(root.path(), agent).unwrap();
+    let mut settings = Settings::default();
+    preferences.apply_global(&mut settings).unwrap();
+    let review = preferences.review;
+    (
+        settings.tools.default,
+        review.mapped_fields,
+        review.unmapped_fields,
+    )
+}
+
+/// A `defaultTools` list becomes `tools.default` only when it leaves out a
+/// built-in tool, so a list of every one keeps tools a later Quip adds.
+/// Names outside the built-in tools stay on in Quip whatever the list says,
+/// and the review names them as unmapped.
+#[test]
+fn default_tools_map_to_tools_default_only_when_they_leave_out_a_built_in_tool() {
+    for list in [
+        r#"["ls","find","grep","write","edit","bash","read","ext_tool"]"#,
+        r#"["+ext_tool","-bash","+bash"]"#,
+    ] {
+        let (default, mapped, unmapped) =
+            default_tools_review(&format!(r#"{{"defaultTools":{list}}}"#));
+        assert_eq!(default, None, "{list}");
+        assert_eq!(mapped, names(&["agent.defaultTools"]), "{list}");
+        assert_eq!(unmapped, names(&["agent.defaultTools.ext_tool"]), "{list}");
+    }
+
+    for (list, expected) in [
+        (
+            r#"["read","bash","edit","write"]"#,
+            &["read", "bash", "edit", "write"][..],
+        ),
+        // Only modifiers: kept as they are, so built-in tools a later Quip
+        // adds stay on, without those of other tools.
+        (r#"["-bash"]"#, &["-bash"]),
+        (
+            r#"["+ext_tool","-bash","-","+read","-grep"]"#,
+            &["-bash", "+read", "-grep"],
+        ),
+        (r#"["ext_tool","+read"]"#, &["read"]),
+        (r#"["grep","grep","+read"]"#, &["grep", "read"]),
+        ("[]", &[]),
+    ] {
+        let (default, mapped, _) = default_tools_review(&format!(r#"{{"defaultTools":{list}}}"#));
+        assert_eq!(default, Some(names(expected)), "{list}");
+        assert_eq!(mapped, names(&["agent.defaultTools"]), "{list}");
+    }
+
+    // No list leaves the defaults and is not reviewed.
+    let (default, mapped, unmapped) = default_tools_review("{}");
+    assert_eq!(default, None);
+    assert!(mapped.is_empty() && unmapped.is_empty());
+
+    // As the agent reads it, a value that is not a list, null included, is
+    // an empty list, and entries that are not text are skipped. The rest of
+    // the settings still import.
+    for (value, expected) in [
+        ("null", &[][..]),
+        (r#""read""#, &[]),
+        ("3", &[]),
+        (r#"["read",3,null]"#, &["read"]),
+    ] {
+        let (default, mapped, _) = default_tools_review(&format!(
+            r#"{{"defaultTools":{value},"externalEditor":"vi"}}"#
+        ));
+        assert_eq!(default, Some(names(expected)), "{value}");
+        assert_eq!(
+            mapped,
+            names(&["agent.defaultTools", "agent.externalEditor"]),
+            "{value}"
+        );
+    }
+}
+
 #[test]
 fn agent_preferences_map_onto_quip_settings_by_the_import_table() {
     let root = tempfile::tempdir().unwrap();
@@ -354,7 +433,11 @@ fn bundled_compaction_budgets_of_the_earlier_install_keep_quip_automatic() {
     // written for them.
     assert_eq!(
         preferences.review.mapped_fields,
-        names(&["agent.compaction.enabled", "agent.defaultThinkingLevel"])
+        names(&[
+            "agent.compaction.enabled",
+            "agent.defaultThinkingLevel",
+            "agent.defaultTools",
+        ])
     );
     assert_eq!(
         preferences.review.unmapped_fields,
@@ -366,7 +449,6 @@ fn bundled_compaction_budgets_of_the_earlier_install_keep_quip_automatic() {
             "agent.compaction.reserveTokens (previous setup's default)",
             "agent.defaultModel",
             "agent.defaultProvider",
-            "agent.defaultTools",
             "agent.enableAnalytics",
             "agent.enabledModels",
             "agent.extensions",

@@ -762,6 +762,25 @@ async fn a_changed_system_prompt_blocks_at_once() {
     refused(&run(&rig.provider("text")).await, CALIBRATION_FAILED);
 }
 
+/// A step without tools, as for a chat saved with `--no-tools`: Quip's MCP
+/// server lists none, Claude Code sends no `tools`, and a shape record
+/// without the key is no changed tool list, so the binary is not blocked
+/// for every chat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_without_tools_passes_the_audit_whatever_the_shape_records() {
+    let rig = Rig::new().await;
+    for scenario in ["text", "untooled_shape"] {
+        rig.fake.push(anthropic::text(MODEL, "Noon."));
+        let step = run(&rig.provider(scenario)).await;
+        assert!(step.result.is_ok(), "{scenario}: {:?}", step.result);
+        assert_eq!(step.report.audit.unwrap().findings, [], "{scenario}");
+    }
+    for request in rig.fake.requests() {
+        assert!(request.json().get("tools").is_none());
+    }
+    assert!(rig.records()[0].1.passed);
+}
+
 /// Claude Code's hidden resends (CT §11.2) are found in its records, or in
 /// its debug log: a strip after a 400 naming a signature strips the chat's
 /// seals and keeps the reply; another 400's resend keeps the reply with a

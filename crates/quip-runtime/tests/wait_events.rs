@@ -96,6 +96,7 @@ impl Fixture {
             cwd: self.directory.path().to_str().unwrap().into(),
             name: "waited on".into(),
             environment: None,
+            tools: None,
         })
     }
 

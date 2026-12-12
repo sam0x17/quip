@@ -244,7 +244,10 @@ pub(super) fn fallback_directory(
 /// picker, and enters fullscreen only once a chat is shown. A chat that
 /// cannot be read in time launches as usual, and the worker still asks.
 pub(crate) async fn asks_at_launch(client: &mut Client, mode: &LaunchMode) -> bool {
-    let LaunchMode::Resume { session: Some(id) } = mode else {
+    let LaunchMode::Resume {
+        session: Some(id), ..
+    } = mode
+    else {
         return false;
     };
     match tokio::time::timeout(
@@ -449,7 +452,16 @@ impl Worker {
         .await
     }
 
-    async fn commit_directory(&mut self, mut step: Step) -> Result<(), TuiError> {
+    async fn commit_directory(&mut self, step: Step) -> Result<(), TuiError> {
+        if self.stage_directory(step).await {
+            self.finish_pending().await?;
+        }
+        Ok(())
+    }
+
+    /// Makes the step's command pending. False when the step failed before
+    /// it had one, and said so.
+    async fn stage_directory(&mut self, mut step: Step) -> bool {
         // Each call sends a new command.
         step.unanswered = false;
         let fallback = step.question.fallback.clone();
@@ -478,7 +490,7 @@ impl Worker {
                         };
                         self.discard_snapshot(snapshot);
                         self.directory_failed(&step.question, message).await;
-                        return Ok(());
+                        return false;
                     }
                 };
                 ClientAction::Execute(Box::new(CommandRequest::new(Command::ForkSession {
@@ -493,6 +505,27 @@ impl Worker {
                 })))
             }
             StepKind::Empty { snapshot } => {
+                // The new chat keeps the chat's own tool selection, as a fork
+                // would; without it the chat would come back with every tool.
+                let tools = match self
+                    .durable(ClientAction::GetChatTools {
+                        session_id: source.id,
+                    })
+                    .await
+                {
+                    Ok(ServerResult::ChatTools(state)) if state.session_id == source.id => {
+                        Some(state.record.flags).filter(|flags| !flags.is_default())
+                    }
+                    result => {
+                        let message = match result {
+                            Err(error) => self.said(&error).await,
+                            Ok(_) => "unexpected tool selection response".into(),
+                        };
+                        self.discard_snapshot(snapshot);
+                        self.directory_failed(&step.question, message).await;
+                        return false;
+                    }
+                };
                 ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
                     id: SessionId::new(),
                     branch_id: BranchId::new(),
@@ -500,6 +533,7 @@ impl Worker {
                     cwd: fallback,
                     name: source.name.clone(),
                     environment: Some(snapshot),
+                    tools,
                 })))
             }
         };
@@ -507,24 +541,25 @@ impl Worker {
             action,
             after: After::Directory(Box::new(step)),
         });
-        self.finish_pending().await
+        true
     }
 
     /// The daemon refused the choice. A chat changed by another client is
     /// read again and tried once more; a chat with nothing to copy becomes a
     /// new empty chat; any other refusal is final and deletes the snapshot
-    /// captured for it, unless the fork may have committed after all.
+    /// captured for it, unless the fork may have committed after all. True
+    /// when a new attempt is pending, for the caller to send.
     pub(super) async fn directory_refused(
         &mut self,
         mut step: Step,
         error: ProtocolError,
-    ) -> Result<(), TuiError> {
+    ) -> Result<bool, TuiError> {
         if stale_revision(&error) && !step.retried && !matches!(step.kind, StepKind::Empty { .. }) {
             match self.durable_session(step.source.id).await {
                 Ok(source) => {
                     step.source = source;
                     step.retried = true;
-                    return self.commit_directory(step).await;
+                    return Ok(self.stage_directory(step).await);
                 }
                 Err(error) => {
                     if let Some(snapshot) = step.kind.snapshot() {
@@ -532,7 +567,7 @@ impl Worker {
                     }
                     let message = self.said(&error).await;
                     self.directory_failed(&step.question, message).await;
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -541,7 +576,7 @@ impl Worker {
             && refusal(&error) == "nothing to clone yet"
         {
             step.kind = StepKind::Empty { snapshot };
-            return self.commit_directory(step).await;
+            return Ok(self.stage_directory(step).await);
         }
         let mut message = refusal(&error);
         if let Some(snapshot) = step.kind.snapshot() {
@@ -557,7 +592,7 @@ impl Worker {
             }
         }
         self.directory_failed(&step.question, message).await;
-        Ok(())
+        Ok(false)
     }
 
     /// A snapshot captured for a fork or refresh the daemon definitely
@@ -603,6 +638,14 @@ impl Worker {
             }
         };
         self.directory.notice = (!question.startup).then_some((id, notice));
+        self.chat_flags.replaced(question.session_id, id);
+        // The command line's prompt for the chat goes to the one that
+        // replaced it.
+        if let Some((owner, _)) = &mut self.deferred_prompt
+            && *owner == question.session_id
+        {
+            *owner = id;
+        }
         self.attach(id).await
     }
 

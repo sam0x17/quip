@@ -26,7 +26,7 @@ cursor hidden
 9 1..77 fg=#a4a400
 9 77..80 fg=#7f7f7f
 9 80..103 fg=#a4a400
-10 1..19 fg=#7f7f7f
+10 1..28 fg=#7f7f7f
 12 1..114 fg=#a4a400
 35 0..120 fg=#d51dd4
 36 0..1 reversed

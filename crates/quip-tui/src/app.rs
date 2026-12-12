@@ -3,6 +3,8 @@ mod agent_mail_tests;
 mod attachments;
 #[cfg(feature = "bench")]
 pub mod bench;
+#[cfg(test)]
+mod chat_flags_tests;
 mod collate;
 mod compaction;
 pub(crate) mod completion;
@@ -18,6 +20,7 @@ mod frame_trace;
 #[cfg(test)]
 mod golden;
 mod input;
+mod interrupt;
 mod keys;
 pub(crate) mod listing;
 mod login;
@@ -38,6 +41,7 @@ mod service;
 mod settings;
 mod shell;
 mod steps;
+mod supersede;
 mod transfer;
 mod tree;
 mod trust;
@@ -113,7 +117,7 @@ pub(crate) async fn run(
             ..
         }
     );
-    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
+    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None, .. });
     // Read the settings before the terminal changes: `[ui].tui_mode` picks
     // the layout when the command line names none.
     let startup_settings = settings_source.as_deref().map(|source| source.open(&paths));
@@ -544,6 +548,8 @@ struct App {
     branch: Option<Branch>,
     run: Option<Run>,
     goal: Option<GoalCard>,
+    /// Whether the worker reported the goal card since the chat was shown.
+    goal_loaded: bool,
     agent: Option<AgentCard>,
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
@@ -570,6 +576,8 @@ struct App {
     pending: bool,
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     restoring_inputs: bool,
+    /// Escape's pause, followed until the turn's queue is back in the editor.
+    pause_restore: Option<interrupt::Restore>,
     /// The fullscreen transcript viewport.
     scroll: scroll::Scroll,
     thinking: bool,
@@ -726,6 +734,7 @@ impl Default for App {
             branch: None,
             run: None,
             goal: None,
+            goal_loaded: false,
             agent: None,
             mailbox: None,
             preview: None,
@@ -743,6 +752,7 @@ impl Default for App {
             pending: false,
             input_queue: None,
             restoring_inputs: false,
+            pause_restore: None,
             scroll: scroll::Scroll::default(),
             thinking: !quip_types::Appearance::default().hide_thinking,
             tools: quip_types::Appearance::default().expand_tool_output,
@@ -1298,14 +1308,31 @@ impl App {
     /// Show one more level of the transcript item at a fullscreen cell: a
     /// row opens into its boxes, and a settled tool box, thinking run, or
     /// skill, compaction or branch-summary card toggles as the upstream click does.
-    /// Returns whether one was there.
+    /// A row of the startup listing, collapsed or expanded, expands or
+    /// collapses it as Ctrl+O does. Returns whether one was there.
     fn click(&mut self, column: u16, row: u16) -> bool {
         let clickable = self.view.width - u16::from(self.view.scrollbar);
         if self.screen != Screen::Chat || !self.fullscreen || column >= clickable {
             return false;
         }
         let row = self.view.shown.start + usize::from(row);
-        if row >= self.view.shown.end || !self.view.transcript.contains(&row) {
+        if row >= self.view.shown.end {
+            return false;
+        }
+        if self.view.listing.contains(&row) {
+            // The rows as this frame drew them, so a blank row between the
+            // expanded sections, or after the collapsed rows, is not one.
+            let text = self.view.document.get(row).is_some_and(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| !span.content.trim().is_empty())
+            });
+            if text {
+                self.toggle_tool_output();
+            }
+            return text;
+        }
+        if !self.view.transcript.contains(&row) {
             return false;
         }
         self.transcript
@@ -1392,6 +1419,7 @@ impl App {
                 self.run = run;
                 self.input_queue = None;
                 self.goal = None;
+                self.goal_loaded = false;
                 self.agent = None;
                 self.mailbox = None;
                 self.transcript.set_agent_names(&names);
@@ -1806,6 +1834,9 @@ impl App {
                     }
                 }
             }
+            Update::RestoredAfterPause { branch_id, items } => {
+                self.restore_after_pause(branch_id, items);
+            }
             Update::GoalNotice(message) | Update::AgentNotice(message) => {
                 self.pending = false;
                 self.status.clear();
@@ -1819,6 +1850,7 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.goal = goal.clone();
+                    self.goal_loaded = true;
                 }
                 if let Some(row) = self
                     .rows
@@ -1908,6 +1940,10 @@ impl App {
                 self.directory_failed(message, startup);
             }
             Update::StatusNotice(message) => self.directory_notice(message),
+            Update::Warning(message) => self.transcript.add_warning(message),
+            Update::ChatFlagsFailed(message) => {
+                self.transcript.add_error(format!("Error: {message}"));
+            }
             Update::Environment(report) => self.show_environment(*report),
             Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
@@ -2292,30 +2328,11 @@ impl App {
             return false;
         }
         let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
-        let action = if let Some(run) = &self.run
-            && self.agent.is_none()
-            && !run.state.is_terminal()
-        {
-            if !self.is_working() || run.pause_requested {
-                self.status =
-                    "Use /run-resume to continue the unfinished turn. Your draft is preserved."
-                        .into();
+        let action = match self.prompt_action(session, branch, kind, text.clone(), files) {
+            Ok(action) => action,
+            Err(status) => {
+                self.status = status.into();
                 return false;
-            }
-            Action::QueueInput {
-                session_id: session.id,
-                branch_id: branch.id,
-                lease: run.lease(),
-                kind,
-                text: text.clone(),
-                attachments: files,
-            }
-        } else {
-            Action::Submit {
-                session,
-                branch,
-                text: text.clone(),
-                attachments: files,
             }
         };
         let queueing = matches!(action, Action::QueueInput { .. });
@@ -2351,6 +2368,7 @@ impl App {
             session_id: session.id,
             branch_id: branch.id,
             max_bytes: MAX_INPUT_BYTES.saturating_sub(occupied),
+            after_pause: false,
         };
         if self.send(actions, action) {
             self.pending = true;
@@ -2559,7 +2577,7 @@ impl App {
                     return false;
                 }
             },
-            "/pause" => self.pause(actions),
+            "/pause" => self.interrupt(actions),
             "/run-resume" => {
                 if let Some(run) = self.run.clone().filter(|run| {
                     matches!(
@@ -2724,7 +2742,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
-        let error = crate::run(paths, crate::LaunchMode::Resume { session: None })
+        let mode = crate::LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        };
+        let error = crate::run(paths, mode)
             .await
             .expect_err("no daemon is running");
         assert!(matches!(error, TuiError::Unreachable(_)), "{error}");
@@ -4843,6 +4865,8 @@ mod tests {
                 assert!(table.contains("Inspect items"));
                 assert!(table.contains("Fullscreen") && table.contains("Search transcript"));
                 assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
+                // A click on the startup listing toggles it, as Ctrl+O does.
+                assert!(table.contains("listing, expand or collapse it as Ctrl+O does"));
             }
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
         }
@@ -5487,6 +5511,35 @@ mod tests {
         assert!(!app.pending);
         app.key(key(KeyCode::Char('z'), KeyModifiers::NONE), &tx);
         assert_eq!(app.editor.text(), "z");
+    }
+
+    #[test]
+    fn questions_and_dialogs_take_keys_before_transcript_search() {
+        // Env-robustness 4.5: an open question or dialog owns Escape, so
+        // search cannot open over it and take Escape away.
+        for dialog in ["/import saved.jsonl", "/rename", "/delete"] {
+            let mut app = attached();
+            app.fullscreen = true;
+            let (tx, mut rx) = mpsc::channel(4);
+            app.command(dialog, &tx);
+            let open = |app: &App| {
+                app.import_prompt.is_some()
+                    || app.rename_dialog.is_some()
+                    || app.delete_dialog.is_some()
+            };
+            assert!(open(&app), "{dialog}");
+            app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+            assert!(app.search.is_none(), "{dialog}");
+            assert!(open(&app), "{dialog}");
+            app.event(Event::Paste("pasted".into()), &tx);
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+            assert!(!open(&app), "{dialog}");
+            assert!(rx.try_recv().is_err(), "{dialog}");
+            assert!(app.editor.is_empty(), "{dialog}");
+            // With the dialog gone, the same key opens search again.
+            app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+            assert!(app.search.is_some(), "{dialog}");
+        }
     }
 
     #[test]
