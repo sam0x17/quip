@@ -577,6 +577,26 @@ fn linux_names_one_copy_split_across_several_gpus() {
     assert!(plan.reasons[2].contains("--parallel 1"));
 }
 
+/// A probe of one copy split across several GPUs takes longer, as its
+/// ceiling is several times one GPU's; one GPU and the Mac keep their
+/// texts.
+#[test]
+fn a_probe_split_across_several_gpus_says_it_takes_longer() {
+    assert_eq!(
+        probe_duration_on("llama.cpp", 2),
+        "about 5 minutes, 80 seconds more if the weights are read from disk, at most 40 minutes"
+    );
+    assert_eq!(
+        probe_duration("llama.cpp"),
+        "about 2 minutes, 80 seconds more if the weights are read from disk, at most 20 minutes"
+    );
+    assert_eq!(
+        probe_duration_on("llama.cpp", 1),
+        probe_duration("llama.cpp")
+    );
+    assert_eq!(probe_duration_on("omlx", 2), probe_duration("omlx"));
+}
+
 #[test]
 fn fallback_ceilings_follow_the_host_class() {
     let mac = |gib: u64| FallbackHost::Mac {

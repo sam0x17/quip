@@ -2431,6 +2431,49 @@ async fn another_job_on_either_gpu_of_a_split_stops_the_probe() {
     assert_eq!(lock(&probe.world).running, None);
 }
 
+/// A split's first load at 25 minutes would spend one GPU's hard budget,
+/// but a split has 40 minutes: it validates and applies. At 45 minutes
+/// nothing validated in time, so nothing applies.
+#[tokio::test]
+async fn a_split_probe_runs_under_its_longer_budgets() {
+    let slow = |minutes: u64| Twist {
+        cancel: false,
+        slow: Some(Duration::from_secs(minutes * 60)),
+    };
+    let target = linux_target();
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        load_twists: vec![(0, slow(25))],
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-slow", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 765_952);
+
+    let (_root, state) = self::state();
+    let mut probe = linux_probe(LinuxScript {
+        load_twists: vec![(0, slow(45))],
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-spent", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert_eq!(current_receipt(&state, &target.profile), None);
+}
+
 // Decisions.
 
 #[test]

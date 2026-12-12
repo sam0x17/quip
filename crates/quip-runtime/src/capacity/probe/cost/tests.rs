@@ -356,6 +356,16 @@ fn a_time_budget_follows_its_clock() {
     let mac = TimeBudget::mac(clock.clone());
     assert!(mac.allows(Duration::from_secs(20 * 60)));
     assert_eq!(mac.remaining(), Duration::from_secs(45 * 60));
+    // One GPU keeps its budget; a split across several gets 15 minutes
+    // soft and 40 hard.
+    let one = TimeBudget::linux_on(clock.clone(), 1);
+    assert!(one.allows(Duration::from_secs(8 * 60)));
+    assert!(!one.allows(Duration::from_secs(8 * 60 + 1)));
+    assert_eq!(one.remaining(), Duration::from_secs(20 * 60));
+    let split = TimeBudget::linux_on(clock.clone(), 2);
+    assert!(split.allows(Duration::from_secs(15 * 60)));
+    assert!(!split.allows(Duration::from_secs(15 * 60 + 1)));
+    assert_eq!(split.remaining(), Duration::from_secs(40 * 60));
     // A hard budget under the soft one is raised to it.
     let short = TimeBudget::new(
         clock.clone(),

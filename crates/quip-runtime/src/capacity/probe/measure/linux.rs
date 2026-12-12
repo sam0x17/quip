@@ -979,7 +979,7 @@ where
         let stepper = Stepper::new(
             Arc::clone(&self.sampler),
             cx.cancel.clone(),
-            TimeBudget::linux(Arc::clone(&self.clock)),
+            TimeBudget::linux_on(Arc::clone(&self.clock), self.gpus()),
         );
         let result = self.run(&stepper, cx).await;
         self.stop_engine(cx).await;

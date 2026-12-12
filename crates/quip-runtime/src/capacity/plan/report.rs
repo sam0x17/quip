@@ -44,6 +44,11 @@ const MAC_WORST_SECONDS: u64 = 45 * 60;
 const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
 const LINUX_COLD_LOAD_SECONDS: u64 = 80;
 const LINUX_WORST_SECONDS: u64 = 20 * 60;
+/// The same for one copy split across several GPUs, whose ceiling is
+/// several times one GPU's and takes longer to validate. Provisional until
+/// a split host qualifies it.
+const LINUX_SPLIT_EXPECTED_SECONDS: u64 = 5 * 60;
+const LINUX_SPLIT_WORST_SECONDS: u64 = 40 * 60;
 
 /// How long a probe stops the model on `backend`, as the plan, settings
 /// and dialogs say it: `about 8 minutes, usually under 20, at most 45` on a
@@ -51,12 +56,24 @@ const LINUX_WORST_SECONDS: u64 = 20 * 60;
 /// and differs from a full one by at most a relaunch at another count, so
 /// both scopes take this long.
 pub fn probe_duration(backend: &str) -> String {
+    probe_duration_on(backend, 1)
+}
+
+/// [`probe_duration`] of a probe on `gpus` GPUs: llama.cpp split across
+/// several takes `about 5 minutes, 80 seconds more if the weights are read
+/// from disk, at most 40 minutes`.
+pub fn probe_duration_on(backend: &str, gpus: usize) -> String {
+    let (expected, worst) = if gpus > 1 {
+        (LINUX_SPLIT_EXPECTED_SECONDS, LINUX_SPLIT_WORST_SECONDS)
+    } else {
+        (LINUX_EXPECTED_SECONDS, LINUX_WORST_SECONDS)
+    };
     match backend {
         "llama.cpp" => format!(
             "about {} minutes, {LINUX_COLD_LOAD_SECONDS} seconds more if the weights are read \
              from disk, at most {} minutes",
-            LINUX_EXPECTED_SECONDS / 60,
-            LINUX_WORST_SECONDS / 60
+            expected / 60,
+            worst / 60
         ),
         _ => format!(
             "about {} minutes, usually under {}, at most {}",
