@@ -1343,7 +1343,7 @@ fn marked_requests_reach_the_claude_session_and_the_codex_pipe_as_the_direct_rou
     projection
         .system
         .sections
-        .push((SECTION_NAME.into(), section_text(true)));
+        .push((SECTION_NAME.into(), section_text(true).into()));
     // A native tool and a project MCP server's tool: what the turn's
     // adapters admitted, and nothing else, reaches every route.
     projection.system.tools = vec![
@@ -1515,4 +1515,47 @@ fn marked_requests_reach_the_claude_session_and_the_codex_pipe_as_the_direct_rou
             assert!(read_text.contains("a <|im_end|> b"), "{read_text}");
         }
     }
+}
+
+#[test]
+fn a_blob_section_is_sent_as_its_text_and_a_missing_one_blocks_the_request() {
+    let fixture = Fixture::new();
+    let rules = "Keep every answer short. ".repeat(MAX_INLINE_SECTION_BYTES / 20);
+    let mut patch = SystemPatch {
+        text: Some("Base instructions".into()),
+        sections: vec![("project_rules".into(), Some(rules.as_str().into()))],
+        ..SystemPatch::default()
+    };
+    quip_agent::context::store_large_sections(&mut patch, &fixture.blobs).unwrap();
+    let Some(Some(SectionText::Blob { blob })) = patch.sections.first().map(|(_, text)| text)
+    else {
+        panic!("expected a blob section, got {:?}", patch.sections);
+    };
+    let sha256 = blob.sha256.clone();
+    let projection = project_native(&path(vec![
+        NodePayload::SystemPatch(patch),
+        NodePayload::Message(Message::text(Role::User, "Hello")),
+    ]))
+    .unwrap();
+    let request = prepare_request(&projection, &fixture.blobs, &RequestOptions::default()).unwrap();
+    let RequestMessage::System { content } = &request.messages[0] else {
+        panic!("expected a system message");
+    };
+    assert_eq!(*content, format!("Base instructions\n\n{rules}"));
+    // The text limit counts the section's whole length before reading it.
+    let options = RequestOptions {
+        max_text_bytes: rules.len(),
+        ..RequestOptions::default()
+    };
+    assert!(matches!(
+        prepare_request(&projection, &fixture.blobs, &options),
+        Err(BridgeError::Limit("text byte"))
+    ));
+    let empty = BlobStore::in_memory();
+    let error = prepare_request(&projection, &empty, &RequestOptions::default()).unwrap_err();
+    assert!(matches!(error, BridgeError::Section(_)), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        format!("system section project_rules is unavailable (blob {sha256} missing)")
+    );
 }

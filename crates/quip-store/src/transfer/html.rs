@@ -11,7 +11,7 @@ mod skill;
 use super::*;
 use crate::session_tree;
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use std::{collections::BTreeSet, rc::Rc};
+use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 /// Images above this size are named instead of embedded.
 const MAX_HTML_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -1162,6 +1162,33 @@ impl<W: Write> Renderer<'_, W> {
         }
     }
 
+    /// The text of system section `name`: its own text, or the text of the
+    /// blob that holds it, verified, or a placeholder when that blob cannot
+    /// be read.
+    fn section_text<'a>(&self, name: &str, value: &'a SectionText) -> Cow<'a, str> {
+        let blob = match value {
+            SectionText::Inline(text) => return Cow::Borrowed(text),
+            SectionText::Blob { blob } => blob,
+        };
+        let read = || -> Option<String> {
+            let length = usize::try_from(blob.byte_length)
+                .ok()
+                .filter(|length| *length <= MAX_SECTION_BLOB_BYTES)?;
+            let mut bytes = Vec::with_capacity(length);
+            self.blobs
+                .open_reader(blob)
+                .ok()?
+                .take(blob.byte_length)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            String::from_utf8(bytes).ok()
+        };
+        read().map_or_else(
+            || Cow::Owned(format!("[system section {name} unavailable]")),
+            Cow::Owned,
+        )
+    }
+
     /// The system prompt block. Long prompts start collapsed.
     fn system_prompt(&mut self, title: &str, text: &str) -> Result<()> {
         if text.is_empty() {
@@ -1194,21 +1221,25 @@ impl<W: Write> Renderer<'_, W> {
     fn system_patch(&mut self, index: u32, patch: &SystemPatch) -> Result<()> {
         if self.tree.leading_system(index) {
             // A chat's SYSTEM.md replaces the recorded base text, as in its requests.
-            let base = patch
+            let base = match patch
                 .sections
                 .iter()
                 .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
-                .and_then(|(_, value)| value.as_deref())
-                .or(patch.text.as_deref());
+                .and_then(|(name, value)| Some((name, value.as_ref()?)))
+            {
+                Some((name, value)) => Some(self.section_text(name, value)),
+                None => patch.text.as_deref().map(Cow::Borrowed),
+            };
+            let sections = patch
+                .sections
+                .iter()
+                .filter(|(name, _)| name != SYSTEM_OVERRIDE_SECTION)
+                .filter_map(|(name, value)| Some(self.section_text(name, value.as_ref()?)))
+                .collect::<Vec<_>>();
             let text = base
-                .into_iter()
-                .chain(
-                    patch
-                        .sections
-                        .iter()
-                        .filter(|(name, _)| name != SYSTEM_OVERRIDE_SECTION)
-                        .filter_map(|(_, value)| value.as_deref()),
-                )
+                .iter()
+                .chain(&sections)
+                .map(|part| part.as_ref())
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n\n");
@@ -1221,7 +1252,10 @@ impl<W: Write> Renderer<'_, W> {
         }
         for (name, value) in &patch.sections {
             parts.push(match value {
-                Some(value) => format!("Updated system prompt section \"{name}\":\n\n{value}"),
+                Some(value) => format!(
+                    "Updated system prompt section \"{name}\":\n\n{}",
+                    self.section_text(name, value)
+                ),
                 None => format!("Removed system prompt section \"{name}\"."),
             });
         }

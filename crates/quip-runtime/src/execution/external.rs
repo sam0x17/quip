@@ -1757,11 +1757,7 @@ mod tests {
             .find(|model| model.row.id == "claude/claude-opus-5-5")
             .unwrap();
         assert_eq!(opus.policy(400_000).unwrap().trigger_tokens(), 367_000);
-        let system = SystemState {
-            content: "You are Quip.".into(),
-            sections: Vec::new(),
-            tools: Vec::new(),
-        };
+        let system = SystemState::new("You are Quip.", Vec::new(), Vec::new());
         let target = opus.target_capacity(400_000, &system).unwrap();
         assert_eq!(target.limit_tokens, 367_000);
         assert_eq!(target.first_turn_tokens, FIRST_TURN_TOKENS);

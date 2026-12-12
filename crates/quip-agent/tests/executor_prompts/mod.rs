@@ -6,7 +6,7 @@ fn section<'a>(system: &'a SystemState, name: &str) -> Option<&'a str> {
         .sections
         .iter()
         .find(|(key, _)| key == name)
-        .map(|(_, text)| text.as_str())
+        .map(|(_, text)| text.as_inline().unwrap())
 }
 
 fn section_updates<'a>(history: &'a [ConversationNode], name: &str) -> Vec<Option<&'a str>> {
@@ -18,7 +18,7 @@ fn section_updates<'a>(history: &'a [ConversationNode], name: &str) -> Vec<Optio
         })
         .flatten()
         .filter(|(section, _)| section == name)
-        .map(|(_, text)| text.as_deref())
+        .map(|(_, text)| text.as_ref().map(|text| text.as_inline().unwrap()))
         .collect()
 }
 
@@ -314,7 +314,10 @@ async fn system_override_replaces_the_base_text_and_reconciles_once_per_change()
             section(&projection.system, SYSTEM_OVERRIDE_SECTION),
             desired
         );
-        assert_eq!(projection.system.base_text(), desired.unwrap_or(&product));
+        assert_eq!(
+            projection.system.base_text(),
+            Some(desired.unwrap_or(&product))
+        );
     }
     let requests = server.finish().await;
     assert_eq!(requests.len(), overrides.len());

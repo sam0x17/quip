@@ -511,7 +511,7 @@ async fn skill_checkpoint_uses_captured_home_and_keeps_instruction_bodies_lazy()
                 .sections
                 .iter()
                 .find(|(name, _)| name == "skills")
-                .and_then(|(_, text)| text.as_ref()),
+                .and_then(|(_, text)| text.as_ref()?.as_inline()),
             _ => None,
         })
         .next_back()

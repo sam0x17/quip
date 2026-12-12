@@ -33,6 +33,8 @@ pub enum BridgeError {
     #[error(transparent)]
     Blob(#[from] quip_store::StoreError),
     #[error(transparent)]
+    Section(#[from] crate::context::SectionUnavailable),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
@@ -132,12 +134,9 @@ pub fn prepare_request_from(
         images: options.max_images,
         image_bytes: options.max_total_image_bytes,
     };
-    // Charge each existing string before allocating the combined prompt.
-    budget.text(projection.system.base_text().len())?;
-    for text in projection.system.prompt_sections() {
-        budget.text(text.len().saturating_add(2))?;
-    }
-    let prompt = projection.system.render_prompt();
+    // Charge the whole prompt, blob sections included, before allocating it.
+    budget.text(usize::try_from(projection.system.prompt_bytes()).unwrap_or(usize::MAX))?;
+    let prompt = projection.system.render_prompt(blobs)?;
     budget.text(conversation.len().saturating_add(1).saturating_mul(128))?;
     let mut messages = Vec::with_capacity(conversation.len() + 1);
     if !prompt.is_empty() {

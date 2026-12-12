@@ -1574,6 +1574,7 @@ impl Supervisor {
             retry_clock: None,
             queue_modes: self.queue_sampler(),
             system_tokens: self.config.system_tokens.clone(),
+            section_texts: Default::default(),
             secrets: Some(secrets),
             security: Some(self.security_sampler()),
             marker_key: self.marker_key.clone(),

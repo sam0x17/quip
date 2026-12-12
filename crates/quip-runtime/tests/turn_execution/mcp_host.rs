@@ -602,7 +602,10 @@ async fn the_only_server_switched_off_while_queued_takes_its_instructions_with_i
             .into_iter()
             .flat_map(|patch| &patch.sections)
             .filter(|(name, _)| name == SECTION_NAME)
-            .map(|(_, text)| text.clone())
+            .map(|(_, text)| {
+                text.as_ref()
+                    .map(|text| text.as_inline().unwrap().to_owned())
+            })
             .collect()
     };
     let discovered = sections(&history(&mut client, queued.active_branch).await);

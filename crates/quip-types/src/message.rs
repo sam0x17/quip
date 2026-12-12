@@ -455,10 +455,70 @@ pub struct ToolDefinition {
 /// The colon keeps the name apart from every section Quip generates or imports.
 pub const SYSTEM_OVERRIDE_SECTION: &str = "quip:system";
 
+/// The largest system section a journal record holds as text. A longer
+/// section is stored as a blob and the record holds its [`BlobRef`].
+pub const MAX_INLINE_SECTION_BYTES: usize = 64 * 1024;
+
+/// The largest system section stored as a blob.
+pub const MAX_SECTION_BLOB_BYTES: usize = 2 * 1024 * 1024;
+
+/// The media type of a system section stored as a blob.
+pub const SECTION_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
+
+/// A system section's value as a journal record holds it: the text itself,
+/// written as a plain JSON string, or a reference to a blob that holds it,
+/// written as `{"blob": {...}}`. Sections up to
+/// [`MAX_INLINE_SECTION_BYTES`] are always text, so records without large
+/// sections are unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SectionText {
+    Inline(String),
+    Blob { blob: BlobRef },
+}
+
+impl SectionText {
+    /// The length of the text in bytes, also for a blob.
+    pub fn byte_length(&self) -> u64 {
+        match self {
+            Self::Inline(text) => text.len() as u64,
+            Self::Blob { blob } => blob.byte_length,
+        }
+    }
+
+    /// The text, when the record holds it.
+    pub fn as_inline(&self) -> Option<&str> {
+        match self {
+            Self::Inline(text) => Some(text),
+            Self::Blob { .. } => None,
+        }
+    }
+
+    /// The blob that holds the text, when the record holds a reference.
+    pub fn blob(&self) -> Option<&BlobRef> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Blob { blob } => Some(blob),
+        }
+    }
+}
+
+impl From<String> for SectionText {
+    fn from(text: String) -> Self {
+        Self::Inline(text)
+    }
+}
+
+impl From<&str> for SectionText {
+    fn from(text: &str) -> Self {
+        Self::Inline(text.to_owned())
+    }
+}
+
 /// Ordered sections preserve prompt replay order. None removes a section.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemPatch {
-    pub sections: Vec<(String, Option<String>)>,
+    pub sections: Vec<(String, Option<SectionText>)>,
     pub text: Option<String>,
     pub tools_added: Vec<ToolDefinition>,
     pub tools_removed: Vec<String>,

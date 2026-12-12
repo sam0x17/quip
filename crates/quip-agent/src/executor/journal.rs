@@ -6,9 +6,17 @@ impl Executor {
         branch_id: BranchId,
     ) -> Result<LoadedContext, ExecutorError> {
         let mut span = perf::span(perf::Kind::LoadContext);
-        let loaded = load_context(self.journal.as_ref(), branch_id, &self.request_options).await?;
+        let mut loaded =
+            load_context(self.journal.as_ref(), branch_id, &self.request_options).await?;
         span.items(loaded.projection.messages.len());
         span.finish();
+        // Every estimate and request of the run reads the prompt's text, so
+        // a section whose blob is missing or corrupt blocks the run here.
+        loaded
+            .projection
+            .system
+            .resolve(&self.blobs, Some(&self.section_texts))
+            .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
         Ok(loaded)
     }
 
@@ -110,6 +118,8 @@ impl Executor {
 }
 
 /// Project the current checkpoint and retained history from a stable branch.
+/// System sections stored as blobs are not read; a caller that needs their
+/// text calls [`SystemState::resolve`](crate::context::SystemState::resolve).
 pub async fn load_context(
     journal: &dyn Journal,
     branch_id: BranchId,

@@ -745,7 +745,12 @@ async fn entry_bodies(
                 nodes
                     .iter()
                     .flat_map(|node| shape::node_blocks(&node.payload))
-                    .filter_map(shape::inline_blobs),
+                    .filter_map(shape::inline_blobs)
+                    .chain(
+                        nodes
+                            .iter()
+                            .flat_map(|node| shape::section_blobs(&node.payload)),
+                    ),
                 MAX_RPC_OUTPUT_RECORD_BYTES as u64,
                 hint,
             )

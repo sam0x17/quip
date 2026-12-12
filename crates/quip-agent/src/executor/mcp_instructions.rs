@@ -10,7 +10,7 @@ use super::{
     Executor, NativeProjection,
     browser::{MCP_TOOL_PREFIX, is_mcp_tool},
 };
-use quip_types::{SystemPatch, ToolDefinition};
+use quip_types::{SectionText, SystemPatch, ToolDefinition};
 use std::collections::BTreeSet;
 
 /// The section's name in the system prompt.
@@ -160,15 +160,14 @@ impl Executor {
 /// Puts the section's change into `patch` when `desired` differs from what
 /// the projection holds and the patch does not change it already.
 fn set_section(projection: &NativeProjection, patch: &mut SystemPatch, desired: Option<String>) {
-    let current = projection
+    if !projection
         .system
-        .sections
-        .iter()
-        .find(|(name, _)| name == SECTION_NAME)
-        .map(|(_, value)| value.as_str());
-    if current != desired.as_deref() && !patch.sections.iter().any(|(name, _)| name == SECTION_NAME)
+        .section_matches(SECTION_NAME, desired.as_deref())
+        && !patch.sections.iter().any(|(name, _)| name == SECTION_NAME)
     {
-        patch.sections.push((SECTION_NAME.into(), desired));
+        patch
+            .sections
+            .push((SECTION_NAME.into(), desired.map(SectionText::from)));
     }
 }
 

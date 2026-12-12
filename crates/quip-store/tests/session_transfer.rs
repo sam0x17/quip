@@ -1956,6 +1956,66 @@ fn html_shows_a_system_md_override_in_place_of_the_replaced_base_text() {
 }
 
 #[test]
+fn html_shows_the_text_of_a_blob_section_or_names_one_it_cannot_read() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Large prompt", EnvironmentId::new());
+    let rules = "Keep every answer short. ".repeat(MAX_INLINE_SECTION_BYTES / 20);
+    let stored = source
+        .blobs
+        .put(
+            rules.as_bytes(),
+            SECTION_MEDIA_TYPE,
+            MAX_SECTION_BLOB_BYTES as u64,
+        )
+        .unwrap();
+    let missing = BlobRef {
+        sha256: digest(b"never stored"),
+        byte_length: 12,
+        media_type: SECTION_MEDIA_TYPE.into(),
+    };
+    append(
+        &mut source.store,
+        chat.id,
+        NodePayload::SystemPatch(SystemPatch {
+            text: Some("Base policy".into()),
+            sections: vec![(
+                "custom_prompt".into(),
+                Some(SectionText::Blob { blob: stored }),
+            )],
+            ..SystemPatch::default()
+        }),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::User, vec![ContentBlock::text("Go")]),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        NodePayload::SystemPatch(SystemPatch {
+            sections: vec![(
+                "project_rules".into(),
+                Some(SectionText::Blob { blob: missing }),
+            )],
+            ..SystemPatch::default()
+        }),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "System Prompt",
+            "Base policy\n\nKeep every answer short. Keep",
+            "Go",
+            "[system section project_rules unavailable]",
+        ],
+    );
+    assert!(!page.contains("[system section custom_prompt unavailable]"));
+}
+
+#[test]
 fn html_renders_markdown_system_prompts_and_tools() {
     let mut source = journal();
     let chat = create(&mut source.store, "Prompted", EnvironmentId::new());

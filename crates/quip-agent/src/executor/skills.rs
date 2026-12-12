@@ -244,14 +244,13 @@ impl Executor {
             .transpose()
             .map_err(|error| ExecutorError::Invariant(error.to_string()))?
             .filter(|index| !index.is_empty());
-        let previous = projection
+        if !projection
             .system
-            .sections
-            .iter()
-            .find(|(name, _)| name == SKILLS_SECTION)
-            .map(|(_, value)| value);
-        if previous != index.as_ref() {
-            patch.sections.push((SKILLS_SECTION.into(), index));
+            .section_matches(SKILLS_SECTION, index.as_deref())
+        {
+            patch
+                .sections
+                .push((SKILLS_SECTION.into(), index.map(SectionText::from)));
         }
         let existing = projection
             .system

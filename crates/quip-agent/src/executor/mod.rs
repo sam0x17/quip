@@ -59,7 +59,7 @@ use crate::{
     },
     context::{
         CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
-        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION,
+        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION, SectionCache,
     },
     perf,
 };
@@ -393,6 +393,10 @@ pub struct Executor {
     /// a daemon shares between its runs so each prompt is counted once per
     /// model and request settings. See [`measure_system_costs`].
     pub system_tokens: SystemTokenCache,
+    /// The text of the system sections stored as blobs that this run has
+    /// read, so each load of the context reads and verifies them only when
+    /// they change. Give each run its own.
+    pub section_texts: SectionCache,
     /// Removes the chat's credential values from tool results before they
     /// are journaled (EP §10.3). `None` removes nothing.
     pub secrets: Option<Arc<crate::redact::SecretRedactor>>,
@@ -644,18 +648,16 @@ impl Executor {
                         )
                         .await;
                 }
-                let previous_goal = loaded
-                    .projection
-                    .system
-                    .sections
-                    .iter()
-                    .find(|(name, _)| name == "active_goal")
-                    .map(|(_, value)| value.as_str());
                 // An answer run leaves the goal section as its work left it.
-                if answer.is_none() && previous_goal != goal_prompt {
+                if answer.is_none()
+                    && !loaded
+                        .projection
+                        .system
+                        .section_matches("active_goal", goal_prompt)
+                {
                     patch
                         .sections
-                        .push(("active_goal".into(), goal_prompt.map(str::to_owned)));
+                        .push(("active_goal".into(), goal_prompt.map(SectionText::from)));
                 }
                 if let Err(error) =
                     self.skill_index_patch(&loaded.projection, &mut patch, permissions, &filter)
@@ -1092,7 +1094,7 @@ impl Executor {
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
                 self.mark_options(&mut options, &security, provider);
                 neutralised = options.control_tokens;
-                let fixed = FixedPrompt::new(
+                let fixed = match FixedPrompt::new(
                     provider,
                     route
                         .as_ref()
@@ -1100,7 +1102,14 @@ impl Executor {
                         .unwrap_or(provider.model()),
                     &loaded.projection.system,
                     &options,
-                );
+                    &self.blobs,
+                ) {
+                    Ok(fixed) => fixed,
+                    Err(error) => {
+                        drop(permit);
+                        return self.block(lease, error.to_string()).await;
+                    }
+                };
                 // A route with its own policy suggests among its model's
                 // choices; a local ceiling among powers of two up to the
                 // generation's ceiling.
@@ -1793,20 +1802,18 @@ impl Executor {
     }
 
     fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
-        let previous = projection
-            .system
-            .sections
-            .iter()
-            .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
-            .map(|(_, value)| value);
         let desired = self
             .system_override
-            .as_ref()
+            .as_deref()
             .filter(|text| !text.is_empty());
-        if previous != desired {
-            patch
-                .sections
-                .push((SYSTEM_OVERRIDE_SECTION.into(), desired.cloned()));
+        if !projection
+            .system
+            .section_matches(SYSTEM_OVERRIDE_SECTION, desired)
+        {
+            patch.sections.push((
+                SYSTEM_OVERRIDE_SECTION.into(),
+                desired.map(SectionText::from),
+            ));
         }
     }
 
@@ -1816,12 +1823,6 @@ impl Executor {
         patch: &mut SystemPatch,
         security: &SecurityPreferences,
     ) {
-        let previous = projection
-            .system
-            .sections
-            .iter()
-            .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
-            .map(|(_, value)| value.as_str());
         let instructions = self.project_instructions.form(security.marks());
         let desired = [self.custom_system_prompt.as_str(), instructions]
             .into_iter()
@@ -1829,8 +1830,13 @@ impl Executor {
             .collect::<Vec<_>>()
             .join("\n\n");
         let desired = (!desired.is_empty()).then_some(desired);
-        if previous != desired.as_deref() {
-            patch.sections.push((CUSTOM_PROMPT_SECTION.into(), desired));
+        if !projection
+            .system
+            .section_matches(CUSTOM_PROMPT_SECTION, desired.as_deref())
+        {
+            patch
+                .sections
+                .push((CUSTOM_PROMPT_SECTION.into(), desired.map(SectionText::from)));
         }
     }
 }
@@ -1845,12 +1851,6 @@ fn untrusted_section_patch(
     delegated: bool,
 ) {
     let name = crate::untrusted::SECTION_NAME;
-    let previous = projection
-        .system
-        .sections
-        .iter()
-        .find(|(section, _)| section == name)
-        .map(|(_, value)| value.as_str());
     let desired = security.section().then(|| {
         let mut text = crate::untrusted::section_text(security.marks());
         if delegated {
@@ -1859,8 +1859,10 @@ fn untrusted_section_patch(
         }
         text
     });
-    if previous != desired.as_deref() {
-        patch.sections.push((name.into(), desired));
+    if !projection.system.section_matches(name, desired.as_deref()) {
+        patch
+            .sections
+            .push((name.into(), desired.map(SectionText::from)));
     }
 }
 

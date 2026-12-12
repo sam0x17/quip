@@ -186,8 +186,8 @@ impl Journal for MemoryJournal {
                         .sections
                         .iter()
                         .find(|(name, _)| name == "custom_prompt")
-                        .map(|(_, text)| text),
-                    Some(expected),
+                        .and_then(|(_, text)| text.as_inline()),
+                    Some(expected.as_str()),
                     "the current custom prompt must be durable before preparing a tool"
                 );
             }
@@ -638,6 +638,7 @@ impl Fixture {
             marker_key: None,
             secrets: None,
             system_tokens: SystemTokenCache::default(),
+            section_texts: Default::default(),
         };
         Self {
             root,

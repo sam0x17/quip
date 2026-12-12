@@ -250,11 +250,11 @@ async fn context_choices_follow_a_saved_reserve() {
     let fixed = |prompt: &str| {
         let mut tools = quip_tools::native::NativeTools::new().definitions();
         tools.extend(coordinated_tool_definitions());
-        let system = SystemState {
-            content: config.base_system_prompt.clone(),
-            sections: vec![("custom".into(), prompt.into())],
+        let system = SystemState::new(
+            config.base_system_prompt.clone(),
+            vec![("custom".into(), prompt.into())],
             tools,
-        };
+        );
         FixedContextCosts::from_system(&system, 0, 0).total()
     };
     // About 22,500 tokens, two for every five bytes of the prompt. A

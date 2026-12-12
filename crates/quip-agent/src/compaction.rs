@@ -77,11 +77,7 @@ impl TokenEstimate {
 /// `SYSTEM.md` override when there is one, then each other section after a
 /// blank line.
 fn system_prompt_bytes(system: &SystemState) -> u64 {
-    system.base_text().len() as u64
-        + system
-            .prompt_sections()
-            .map(|value| value.len() as u64 + 2)
-            .sum::<u64>()
+    system.prompt_bytes()
 }
 
 fn tool_bytes(tool: &quip_types::ToolDefinition) -> u64 {
@@ -115,6 +111,12 @@ impl FixedText {
 
     fn pad(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// `bytes` of text not in memory, each charged as a digit.
+    fn add_digits(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.digits = self.digits.saturating_add(bytes);
     }
 
     /// The estimate of the system prompt and tool schemas when the engine
@@ -238,13 +240,23 @@ impl FixedContextCosts {
     /// prompt as it is sent: the base text, which is the `SYSTEM.md`
     /// override when there is one, then the other sections. Where the
     /// engine counts tokens, [`Self::with_counted_prompt`] replaces it.
+    ///
+    /// A section stored as a blob is charged by its text once
+    /// [`SystemState::resolve`] has read it, as the executor does for each
+    /// projection, so where it is stored does not change its cost. Before,
+    /// each of its bytes is charged as a digit, one token, the most any byte
+    /// costs here.
     pub fn from_system(system: &SystemState, image_tokens: u64, other_tokens: u64) -> Self {
         let mut prompt = FixedText::default();
-        prompt.add(system.base_text());
-        for value in system.prompt_sections() {
-            // The blank line that joins each section to the prompt.
-            prompt.add(value);
-            prompt.pad(2);
+        for (index, part) in system.prompt_texts().enumerate() {
+            if index > 0 {
+                // The blank line that joins each section to the prompt.
+                prompt.pad(2);
+            }
+            match part {
+                Ok(text) => prompt.add(text),
+                Err(bytes) => prompt.add_digits(bytes),
+            }
         }
         Self {
             // The system message's role and delimiters.
@@ -863,6 +875,9 @@ pub enum CompactionError {
     InvalidBlobContent(&'static str),
     #[error("compaction could not read verified blob content: {0}")]
     Blob(String),
+    /// A system section stored as a blob could not be read.
+    #[error(transparent)]
+    Section(#[from] crate::context::SectionUnavailable),
     #[error("compaction cancelled")]
     Cancelled,
     #[error("summary provider failed: {0}")]

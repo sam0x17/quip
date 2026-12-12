@@ -166,11 +166,11 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
     // text is charged.
     let projection = project_native(&nodes).unwrap();
     assert_eq!(projection.system.content, "product-policy");
-    assert_eq!(projection.system.render_prompt(), system_text(&body));
-    let sent = SystemState {
-        content: system_text(&body).to_owned(),
-        ..SystemState::default()
-    };
+    assert_eq!(
+        projection.system.prompt_text().as_deref(),
+        Some(system_text(&body))
+    );
+    let sent = SystemState::new(system_text(&body), Vec::new(), Vec::new());
     assert_eq!(
         FixedContextCosts::from_system(&projection.system, 0, 0).system_prompt,
         FixedContextCosts::from_system(&sent, 0, 0).system_prompt
