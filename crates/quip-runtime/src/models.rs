@@ -42,6 +42,7 @@ use crate::{
 use disk::{DiskSpace, RECHECK_BYTES, Shortfall, SystemDisk, shortfall};
 use quip_models::download::{
     DownloadCancellation, DownloadError, DownloadOptions, DownloadProgress, Downloader,
+    FallbackReason,
 };
 use quip_types::{
     ErrorCode, ModelCommand, ModelFailureKind, ModelInstallRequest, ModelJob, ModelJobFailure,
@@ -180,8 +181,12 @@ enum Outcome {
         next_step: Option<String>,
     },
     /// Hugging Face failed in a way the in-terminal download may get
-    /// around; the sentence says how it failed.
-    NeedsTerminal(String),
+    /// around: the sentence says how it failed, and `transient` whether it
+    /// may well work later, as after a dropped connection or a server error.
+    NeedsTerminal {
+        reason: String,
+        transient: bool,
+    },
     Cancelled,
     /// The daemon stopped; the job continues at its next start.
     Interrupted,
@@ -874,7 +879,9 @@ impl ModelService {
             Some(Ok(checked)) => checked,
             Some(Err(DownloadError::Busy)) => return Outcome::Busy,
             Some(Err(DownloadError::Cancelled)) => return self.stopped(&name, &model, &place),
-            Some(Err(error)) => return self.download_failure(&name, &model, &place, &error),
+            Some(Err(error)) => {
+                return self.download_failure(&name, &model, &place, &error).await;
+            }
             None => return stopped_unexpectedly(),
         };
         let space = match space {
@@ -901,7 +908,7 @@ impl ModelService {
         let _ = self.save(id).await;
         let downloader = match Downloader::new(environment.download.clone()) {
             Ok(downloader) => downloader,
-            Err(error) => return self.download_failure(&name, &model, &place, &error),
+            Err(error) => return self.download_failure(&name, &model, &place, &error).await,
         };
         let mut checked_at = present;
         let on_progress = {
@@ -911,16 +918,31 @@ impl ModelService {
                 destination.clone(),
             );
             let recheck = environment.recheck_bytes;
+            // One recheck at a time: a stalled volume does not pile them up.
+            let checking = Arc::new(std::sync::atomic::AtomicBool::new(false));
             move |sample: DownloadProgress| {
                 service.record_progress(id, sample, false);
-                if sample.available_bytes >= checked_at.saturating_add(recheck) {
+                if sample.available_bytes >= checked_at.saturating_add(recheck)
+                    && !checking.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
                     checked_at = sample.available_bytes;
                     let remaining = sample.total_bytes.saturating_sub(sample.available_bytes);
-                    if let Ok(space) = disk.space(&destination)
-                        && let Some(short) = shortfall(remaining, space)
-                    {
-                        service.stop_running(id, Stop::Disk(short));
-                    }
+                    // `statvfs` can stall on a network volume, so it runs
+                    // on a blocking thread, not the runtime's.
+                    let (service, disk, destination, checking) = (
+                        service.clone(),
+                        Arc::clone(&disk),
+                        destination.clone(),
+                        Arc::clone(&checking),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(space) = disk.space(&destination)
+                            && let Some(short) = shortfall(remaining, space)
+                        {
+                            service.stop_running(id, Stop::Disk(short));
+                        }
+                        checking.store(false, std::sync::atomic::Ordering::Release);
+                    });
                 }
             }
         };
@@ -938,7 +960,7 @@ impl ModelService {
             if token.is_cancelled() {
                 return self.stopped(&name, &model, &place);
             }
-            return self.download_failure(&name, &model, &place, &error);
+            return self.download_failure(&name, &model, &place, &error).await;
         }
 
         self.update(id, |entry| {
@@ -977,7 +999,7 @@ impl ModelService {
     }
 
     /// The outcome of a download that failed for `error`.
-    fn download_failure(
+    async fn download_failure(
         &self,
         name: &str,
         model: &str,
@@ -985,17 +1007,26 @@ impl ModelService {
         error: &DownloadError,
     ) -> Outcome {
         if let Some(reason) = error.fallback_reason() {
-            return Outcome::NeedsTerminal(format!("Hugging Face {reason}."));
+            let transient = matches!(
+                reason,
+                FallbackReason::Unreachable { .. } | FallbackReason::ServerError { .. }
+            );
+            return Outcome::NeedsTerminal {
+                reason: format!("Hugging Face {reason}."),
+                transient,
+            };
         }
         if matches!(error, DownloadError::Busy) {
             return Outcome::Busy;
         }
         if storage_full(error) {
-            let space = self.0.environment.disk.space(std::path::Path::new(place));
-            let short = Shortfall {
-                needed: 0,
-                free: space.map_or(0, |space| space.free),
-            };
+            // `statvfs` can stall on a network volume: off the runtime.
+            let (disk, directory) = (Arc::clone(&self.0.environment.disk), PathBuf::from(place));
+            let free = blocking(move || disk.space(&directory))
+                .await
+                .and_then(Result::ok)
+                .map_or(0, |space| space.free);
+            let short = Shortfall { needed: 0, free };
             return Outcome::Failed {
                 failure: ModelJobFailure {
                     kind: ModelFailureKind::DiskSpace,
@@ -1094,15 +1125,22 @@ impl ModelService {
                     job.progress.eta_seconds = None;
                 });
             }
-            Outcome::NeedsTerminal(reason) => {
+            Outcome::NeedsTerminal { reason, transient } => {
                 self.update(id, |entry| {
                     let job = &mut entry.record.job;
                     job.phase = ModelJobPhase::NeedsTerminal;
                     job.message = format!(
                         "{reason} The Quip service downloads models from Hugging Face only."
                     );
+                    // A dropped connection or a server error may well pass,
+                    // so the service is worth asking again.
+                    let later = if transient {
+                        format!("Run quip model install {model} again later, or download")
+                    } else {
+                        "Download".to_owned()
+                    };
                     job.next_step = Some(format!(
-                        "Download in this terminal with quip model download {model}, which can \
+                        "{later} in this terminal with quip model download {model}, which can \
                          continue from the Pirate Face mirror after a privacy notice; the files \
                          already downloaded are kept."
                     ));

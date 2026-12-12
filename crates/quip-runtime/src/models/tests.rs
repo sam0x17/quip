@@ -393,11 +393,15 @@ async fn refusals_the_mirror_could_get_around_end_as_needs_terminal() {
             "HTTP {status}: {}",
             job.message
         );
+        // A server error may pass, so it is worth asking the service again.
         let step = job.next_step.unwrap();
-        assert!(
-            step.starts_with("Download in this terminal with quip model download qwen4-standard"),
-            "{step}"
-        );
+        let expected = if status == 503 {
+            "Run quip model install qwen4-standard again later, or download in this terminal \
+             with quip model download qwen4-standard"
+        } else {
+            "Download in this terminal with quip model download qwen4-standard"
+        };
+        assert!(step.starts_with(expected), "HTTP {status}: {step}");
         // 5xx is retried first; refusals are not.
         let expected = if status == 503 { 3 } else { 1 };
         assert_eq!(fixture.hub.requests_for(&weights).len(), expected);
@@ -1235,7 +1239,9 @@ async fn a_full_disk_while_writing_is_a_disk_state() {
             failure,
             message,
             next_step,
-        } = service.download_failure("Fixture qwen4-standard", MODEL, "/models/here", &error)
+        } = service
+            .download_failure("Fixture qwen4-standard", MODEL, "/models/here", &error)
+            .await
         else {
             panic!("{error} is a failure");
         };
@@ -1251,19 +1257,22 @@ async fn a_full_disk_while_writing_is_a_disk_state() {
     }
     // Other local failures are not about the disk.
     let other = DownloadError::Io(io::Error::from(ErrorKind::PermissionDenied));
-    let Outcome::Failed { failure, .. } =
-        service.download_failure("Fixture qwen4-standard", MODEL, "/models/here", &other)
+    let Outcome::Failed { failure, .. } = service
+        .download_failure("Fixture qwen4-standard", MODEL, "/models/here", &other)
+        .await
     else {
         panic!("a failure");
     };
     assert_eq!(failure.kind, ModelFailureKind::Download);
     assert!(matches!(
-        service.download_failure(
-            "Fixture qwen4-standard",
-            MODEL,
-            "/models/here",
-            &DownloadError::Busy
-        ),
+        service
+            .download_failure(
+                "Fixture qwen4-standard",
+                MODEL,
+                "/models/here",
+                &DownloadError::Busy
+            )
+            .await,
         Outcome::Busy
     ));
     service.shutdown().await;
