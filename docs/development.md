@@ -1532,7 +1532,8 @@ so `quip settings set retry.enabled false` applies at the next failure, also
 in a running chat, with no restart. In `/settings`, the **Automatic model
 retry** checkbox after **Automatic Quip updates** is `retry.enabled`; set the
 counts and delays in the file or with `quip settings set`, and a save from the
-panel keeps them. A daemon started from saved settings, or
+panel keeps them. A save that changes only the checkbox reports `Retry setting
+saved.` and restarts nothing. A daemon started from saved settings, or
 by `quip daemon run` without them, retries by default. An `ExecutionConfig`
 that an embedder builds without settings retries nothing unless its `retry`
 field says so. A build from before `[retry]` refuses a file that contains the

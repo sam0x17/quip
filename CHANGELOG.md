@@ -508,7 +508,8 @@ journal format or the library APIs.
   when it is `0`.
 - `/settings` has an **Automatic model retry** checkbox after **Automatic
   Quip updates**. It turns `[retry] enabled` on or off without a restart and
-  keeps the retry counts and delays saved in the file.
+  keeps the retry counts and delays saved in the file; a save of only the
+  checkbox reports `Retry setting saved.`
 - A failed model request shows as a failed reply, with a red `Error:`
   line, and a scheduled retry counts down in the dock.
 - With automatic compaction off, a run that outgrows the model's context

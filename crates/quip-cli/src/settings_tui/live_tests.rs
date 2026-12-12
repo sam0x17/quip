@@ -347,7 +347,7 @@ async fn permissions_apply_while_a_model_download_holds_the_model_change() {
 async fn combined_saves_name_what_applied_and_what_waits() {
     type Edit = fn(&mut Draft);
     let model: Edit = |draft| draft.model_alias = Some("qwen4-standard".into());
-    let cases: [(Edit, Result<Rest, Unapplied>, &str, bool); 10] = [
+    let cases: [(Edit, Result<Rest, Unapplied>, &str, bool); 11] = [
         (
             model,
             Ok(Rest::ForegroundRestart),
@@ -393,6 +393,15 @@ async fn combined_saves_name_what_applied_and_what_waits() {
             },
             Err(Unapplied::Busy),
             "Agent permissions and appearance applied. The model change was not applied because the daemon is busy. Retry Save and apply after the current work finishes.",
+            true,
+        ),
+        (
+            |draft| {
+                draft.model_alias = Some("qwen4-standard".into());
+                draft.auto_retry = false;
+            },
+            Err(Unapplied::Busy),
+            "Agent permissions and retry setting applied. The model change was not applied because the daemon is busy. Retry Save and apply after the current work finishes.",
             true,
         ),
         (
@@ -452,7 +461,7 @@ async fn combined_saves_name_what_applied_and_what_waits() {
 #[tokio::test]
 async fn live_saves_say_when_the_permissions_apply() {
     type Edit = fn(&mut Draft);
-    let cases: [(AgentPermissions, Edit, &str); 9] = [
+    let cases: [(AgentPermissions, Edit, &str); 11] = [
         (
             AgentPermissions::RESEARCH,
             |draft| draft.agents.permissions = AgentPermissions::FULL,
@@ -508,6 +517,19 @@ async fn live_saves_say_when_the_permissions_apply() {
         ),
         (
             AgentPermissions::FULL,
+            |draft| draft.auto_retry = false,
+            "Retry setting saved.",
+        ),
+        (
+            AgentPermissions::FULL,
+            |draft| {
+                draft.auto_retry = false;
+                draft.auto_update = false;
+            },
+            "Settings saved.",
+        ),
+        (
+            AgentPermissions::FULL,
             |draft| {
                 draft.appearance.expand_tool_output = true;
                 draft.auto_update = false;
@@ -531,6 +553,30 @@ async fn live_saves_say_when_the_permissions_apply() {
         assert_eq!(saved.agents, panel.draft.agents);
         assert_eq!(saved.system_prompt, panel.draft.system_prompt);
     }
+}
+
+/// A save of only the retry checkbox writes `[retry]` at once and never
+/// reaches the restart that a managed engine's other settings need.
+#[tokio::test]
+async fn a_retry_save_on_a_managed_engine_restarts_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = paths(root.path());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    let initial = store.initialize(managed(AgentPermissions::FULL)).unwrap();
+    let (session, mut edited) = session(&paths);
+    assert!(edited.auto_retry);
+    edited.auto_retry = false;
+    let seen = Seen::default();
+    let applied = save_scripted(&session, &edited, &seen, Err(Unapplied::Busy))
+        .await
+        .unwrap();
+    assert_eq!(applied.message, "Retry setting saved.");
+    assert!(applied.retry.is_none());
+    assert!(seen.lock().unwrap().is_empty(), "the rest ran");
+    let saved = store.load().unwrap();
+    assert!(!saved.settings.retry.enabled);
+    assert_eq!(saved.settings.execution, initial.settings.execution);
+    assert_eq!(saved.settings.revision, initial.settings.revision + 1);
 }
 
 /// A permission save keeps a change another writer saved since the editor

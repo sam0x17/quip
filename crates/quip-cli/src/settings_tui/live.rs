@@ -221,6 +221,8 @@ enum Group {
     Skills,
     Appearance,
     AutoUpdate,
+    /// `[retry]`, which a run reads at its next failed model request.
+    Retry,
     /// Goal recovery, which reads its setting when a daemon starts.
     Goals,
     /// A setting the editor does not show.
@@ -240,6 +242,7 @@ impl Group {
             (Some("skills"), _) => Self::Skills,
             (Some("appearance"), _) => Self::Appearance,
             (Some("auto_update"), None) => Self::AutoUpdate,
+            (Some("retry"), _) => Self::Retry,
             (Some("goals"), _) => Self::Goals,
             _ => Self::Other,
         }
@@ -255,6 +258,7 @@ impl Group {
             Self::Skills => ("Skill settings", "skill settings"),
             Self::Appearance => ("Appearance", "appearance"),
             Self::AutoUpdate => ("Automatic update setting", "automatic update setting"),
+            Self::Retry => ("Retry setting", "retry setting"),
             Self::Goals => ("Goal recovery setting", "goal recovery setting"),
             Self::Other => ("Settings", "settings"),
         }
@@ -285,6 +289,7 @@ impl LiveChanges {
             Group::Skills,
             Group::Appearance,
             Group::AutoUpdate,
+            Group::Retry,
             Group::Goals,
             Group::Other,
         ];
@@ -329,6 +334,7 @@ impl LiveChanges {
             (None, [Group::Agents]) => "Agent settings saved.".into(),
             (None, [Group::Appearance]) => "Appearance saved.".into(),
             (None, [Group::Lightpanda]) => "Lightpanda setting saved.".into(),
+            (None, [Group::Retry]) => "Retry setting saved.".into(),
             (None, [Group::Goals]) => {
                 "Settings saved. Goal recovery uses it at the next daemon start.".into()
             }

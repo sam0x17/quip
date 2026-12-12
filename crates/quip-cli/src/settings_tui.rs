@@ -2174,7 +2174,9 @@ url = "https://example.invalid/mcp"
                 let mut panel = SettingsSource.open(&paths).unwrap();
                 assert_eq!(panel.draft.auto_retry, !enabled);
                 panel.draft.auto_retry = enabled;
-                panel.session.save(Some(panel.draft)).await.unwrap()
+                let applied = panel.session.save(Some(panel.draft)).await.unwrap();
+                assert_eq!(applied.message, "Retry setting saved.");
+                assert!(applied.retry.is_none());
             }
         };
         toggle(false).await;
