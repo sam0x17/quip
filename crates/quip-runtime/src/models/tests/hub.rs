@@ -2,6 +2,10 @@
 //! `/<model>/<path>`, with strong ETags and range resumes, and scripted
 //! refusals, cut transfers, stalls and redirects. The source that points
 //! the service at it verifies by hashing the small files it serves.
+//!
+//! The server is this file's own rather than the workspace's test harness:
+//! these are unit tests of a published crate, whose package Cargo builds
+//! without the harness.
 
 use super::super::{
     disk::{DiskSpace, Space},
@@ -11,17 +15,22 @@ use quip_models::{
     catalog::catalog_entry,
     download::{Artifact, ArtifactManifest, DownloadCancellation, DownloadProgress},
 };
-use quip_test_support::http::{Body, CapturedRequest, FakeHttp, Framing, Reply, WireFault};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     io,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    task::{JoinHandle, JoinSet},
 };
 
 /// A pause no test waits out.
@@ -54,7 +63,7 @@ struct Script {
 }
 
 pub(super) struct Hub {
-    pub(super) http: FakeHttp,
+    pub(super) http: Http,
     script: Arc<Mutex<Script>>,
 }
 
@@ -78,7 +87,7 @@ impl Hub {
     pub(super) async fn start() -> Self {
         let script = Arc::new(Mutex::new(Script::default()));
         let answers = Arc::clone(&script);
-        let http = FakeHttp::respond_with(move |request| answer(&answers, request)).await;
+        let http = Http::start(move |request| answer(&answers, request)).await;
         Self { http, script }
     }
 
@@ -106,7 +115,7 @@ impl Hub {
     }
 
     /// The requests for `path` so far.
-    pub(super) fn requests_for(&self, path: &str) -> Vec<CapturedRequest> {
+    pub(super) fn requests_for(&self, path: &str) -> Vec<Request> {
         self.http
             .requests()
             .into_iter()
@@ -115,24 +124,24 @@ impl Hub {
     }
 }
 
-fn answer(script: &Mutex<Script>, request: &CapturedRequest) -> Result<Reply, String> {
+fn answer(script: &Mutex<Script>, request: &Request) -> Reply {
     let path = request.path().to_owned();
     let fault = {
         let mut script = script.lock().unwrap();
         if let Some(status) = script.always.get(&path) {
-            return Ok(Reply::new(*status, Body::Raw(Vec::new())));
+            return Reply::new(*status, Vec::new());
         }
         script.once.get_mut(&path).and_then(VecDeque::pop_front)
     };
     if let Some(Fault::Redirect(target)) = &fault {
-        return Ok(Reply::new(302, Body::Raw(Vec::new())).with_header("Location", target));
+        return Reply::new(302, Vec::new()).with_header("Location", target);
     }
     let mut parts = path.trim_start_matches('/').splitn(2, '/');
     let (Some(model), Some(file)) = (parts.next(), parts.next()) else {
-        return Ok(Reply::new(404, Body::Raw(Vec::new())));
+        return Reply::new(404, Vec::new());
     };
     if !FILES.contains(&file) {
-        return Ok(Reply::new(404, Body::Raw(Vec::new())));
+        return Reply::new(404, Vec::new());
     }
     let bytes = content(model, file);
     let etag = format!("\"{}\"", sha256_hex(&bytes));
@@ -155,31 +164,203 @@ fn answer(script: &Mutex<Script>, request: &CapturedRequest) -> Result<Reply, St
         None => (200, bytes, None),
     };
     let mut reply = match fault {
-        Some(Fault::Pause(sent, pause)) => {
-            let sent = sent.min(body.len());
-            Reply::new(
-                status,
-                Body::Chunks(vec![body[..sent].to_vec(), body[sent..].to_vec()]),
-            )
-            .with_framing(Framing::ContentLength)
-            .with_header("Content-Type", "application/octet-stream")
-            .with_schedule(vec![Duration::ZERO, pause])
-        }
+        Some(Fault::Pause(sent, pause)) => Reply {
+            pause: Some((sent.min(body.len()), pause)),
+            ..Reply::new(status, body)
+        },
         Some(Fault::Corrupt) => {
             let mut body = body;
             body[0] ^= 0xff;
-            Reply::new(status, Body::Raw(body))
+            Reply::new(status, body)
         }
-        Some(Fault::Cut(sent)) => {
-            Reply::new(status, Body::Raw(body)).with_fault(WireFault::TruncateAfter(sent))
-        }
-        _ => Reply::new(status, Body::Raw(body)),
+        Some(Fault::Cut(sent)) => Reply {
+            cut: Some(sent),
+            ..Reply::new(status, body)
+        },
+        _ => Reply::new(status, body),
     };
     reply = reply.with_header("ETag", &etag);
     if let Some(range) = range {
         reply = reply.with_header("Content-Range", &range);
     }
-    Ok(reply)
+    reply
+}
+
+/// A request the hub read, in arrival order.
+#[derive(Clone, Debug)]
+pub(super) struct Request {
+    /// The path and any query.
+    pub(super) target: String,
+    /// Header names and values as sent.
+    headers: Vec<(String, String)>,
+}
+
+impl Request {
+    /// The target without its query.
+    pub(super) fn path(&self) -> &str {
+        self.target
+            .split_once('?')
+            .map_or(self.target.as_str(), |(path, _)| path)
+    }
+
+    /// The first header with this name, compared without case.
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A reply with a `Content-Length` for its whole body, sent whole unless
+/// `cut` or `pause` says otherwise.
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// Send this many body bytes, then close the connection.
+    cut: Option<usize>,
+    /// Send this many body bytes, then the rest after this long.
+    pause: Option<(usize, Duration)>,
+}
+
+impl Reply {
+    fn new(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+            body,
+            cut: None,
+            pause: None,
+        }
+    }
+
+    fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+type Answer = dyn Fn(&Request) -> Reply + Send + Sync;
+
+/// A loopback HTTP/1.1 server that reads one request from each connection,
+/// records it and sends the reply `answer` gives, then closes. Dropping it
+/// closes the listener and every connection, paused ones too.
+pub(super) struct Http {
+    address: SocketAddr,
+    requests: Arc<Mutex<Vec<Request>>>,
+    task: JoinHandle<()>,
+}
+
+impl Http {
+    async fn start(answer: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let answer: Arc<Answer> = Arc::new(answer);
+        let recorded = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.spawn(serve(stream, Arc::clone(&answer), Arc::clone(&recorded)));
+                while connections.try_join_next().is_some() {}
+            }
+        });
+        Self {
+            address,
+            requests,
+            task,
+        }
+    }
+
+    /// `http://127.0.0.1:<port><path>`.
+    pub(super) fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    /// Every request read so far, in arrival order.
+    pub(super) fn requests(&self) -> Vec<Request> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Http {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve(stream: TcpStream, answer: Arc<Answer>, requests: Arc<Mutex<Vec<Request>>>) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let target = line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    let request = Request { target, headers };
+    let length = request
+        .header("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if reader.read_exact(&mut vec![0; length]).await.is_err() {
+        return;
+    }
+    requests.lock().unwrap().push(request.clone());
+    let reply = answer(&request);
+    let mut stream = reader.into_inner();
+    let reason = match reply.status {
+        200 => "OK",
+        206 => "Partial Content",
+        302 => "Found",
+        403 => "Forbidden",
+        404 => "Not Found",
+        451 => "Unavailable For Legal Reasons",
+        503 => "Service Unavailable",
+        _ => "Fixture",
+    };
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", reply.status);
+    for (name, value) in &reply.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        reply.body.len()
+    ));
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    let body = &reply.body;
+    let written = match (reply.cut, reply.pause) {
+        (Some(sent), _) => stream.write_all(&body[..sent.min(body.len())]).await,
+        (None, Some((sent, pause))) => {
+            if stream.write_all(&body[..sent]).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(pause).await;
+            stream.write_all(&body[sent..]).await
+        }
+        (None, None) => stream.write_all(body).await,
+    };
+    if written.is_ok() && stream.flush().await.is_ok() {
+        let _ = stream.shutdown().await;
+    }
 }
 
 /// The catalog's models with fixture files on the hub, verified by hashing

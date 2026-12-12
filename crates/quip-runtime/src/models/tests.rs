@@ -19,14 +19,12 @@ use crate::{
     server::{ServeOptions, serve_with_options},
     settings::{SettingsError, SettingsStore},
 };
-use hub::{FILES, FakeDisk, Fault, Hub, HubSource, STALL, WEIGHTS, WEIGHTS_BYTES, content};
+use hub::{
+    FILES, FakeDisk, Fault, Hub, HubSource, Request, STALL, WEIGHTS, WEIGHTS_BYTES, content,
+};
 use quip_models::{
     catalog::catalog_entry,
     download::{DownloadCancellation, DownloadError, DownloadOptions, RetryPolicy},
-};
-use quip_test_support::{
-    bounded::{DEFAULT, bounded, bounded_for},
-    http::CapturedRequest,
 };
 use quip_types::*;
 use std::{
@@ -50,6 +48,22 @@ const PLENTY: u64 = 50 << 30;
 const TOTAL: u64 = 300 + WEIGHTS_BYTES as u64;
 /// Weights bytes a paused transfer sends before it pauses.
 const SENT: usize = 100_000;
+/// The bound for one fixture operation.
+const DEFAULT: Duration = Duration::from_secs(10);
+
+/// Awaits `future`, failing the test if it takes longer than [`DEFAULT`].
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    bounded_for(DEFAULT, "a fixture operation", future).await
+}
+
+/// Awaits `future`, failing the test with `what` if it takes longer than
+/// `timeout`.
+async fn bounded_for<T>(timeout: Duration, what: &str, future: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(timeout, future).await {
+        Ok(value) => value,
+        Err(_) => panic!("timed out after {timeout:?} waiting for {what}"),
+    }
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -288,7 +302,7 @@ async fn paused(service: &ModelService, id: ModelJobId) -> ModelJob {
 }
 
 /// The offset a request resumes from.
-fn resumed_from(request: &CapturedRequest) -> u64 {
+fn resumed_from(request: &Request) -> u64 {
     request
         .header("range")
         .and_then(|range| range.strip_prefix("bytes="))
