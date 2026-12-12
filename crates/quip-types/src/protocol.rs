@@ -801,6 +801,12 @@ pub enum ClientAction {
     /// Start, watch or cancel a capacity probe. Daemons from before it
     /// answer `invalid_request`.
     Capacity(Box<CapacityCommand>),
+    // gent-host
+    /// Hand one message from outside Quip to one chat as external waking
+    /// mail (`quip deliver`). Additive, so no protocol bump: a daemon from
+    /// before it cannot read the request and answers `InvalidRequest` with a
+    /// restart hint. Answers [`ServerResult::ExternalMail`].
+    DeliverExternalMail(Box<ExternalMailRequest>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -920,6 +926,9 @@ pub enum ServerResult {
     ResourcesReloaded(Box<ResourceReload>),
     // auto-probe
     Capacity(Box<CapacityStatus>),
+    // gent-host
+    /// The receipt of [`ClientAction::DeliverExternalMail`], or its refusal.
+    ExternalMail(Box<ExternalMailOutcome>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1076,3 +1085,7 @@ pub enum EnvironmentProblem {
 // env-robustness
 mod environments;
 pub use environments::*;
+
+// gent-host
+mod external_mail;
+pub use external_mail::*;

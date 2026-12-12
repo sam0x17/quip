@@ -196,12 +196,14 @@ macro_rules! answer_wanted {
 
 mod answers;
 pub(super) mod delivery;
+mod external;
 pub(crate) mod jobs;
 mod mail;
 mod notices;
 mod obligations;
 pub(super) mod recovery;
 mod surfaces;
+pub use external::external_mail_id;
 pub use jobs::{JobEnding, JobLimits, NewJob};
 pub use obligations::FinalReply;
 pub use surfaces::{InboxQuery, MailView};

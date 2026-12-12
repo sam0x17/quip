@@ -138,6 +138,7 @@ pub(crate) fn origin_label(origin: Option<AgentMailOrigin>) -> &'static str {
         Some(AgentMailOrigin::Agent) => "Agent",
         Some(AgentMailOrigin::User) => "User",
         Some(AgentMailOrigin::System) => "Quip",
+        Some(AgentMailOrigin::External) => "External",
         Some(AgentMailOrigin::Unknown) => "Unknown",
         None => "Legacy",
     }
@@ -349,6 +350,7 @@ mod tests {
             read: false,
             undelivered: None,
             waiting: false,
+            external: None,
         }
     }
 

@@ -293,13 +293,22 @@ fn ids(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<M
     .collect()
 }
 
-/// One message as a summary line, with its parties named.
+/// One message as a summary line, with its parties named. External mail
+/// names its sender by the label it gave.
 fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
-    type Row = (String, Option<String>, Option<i64>, bool, Option<String>);
+    type Row = (
+        String,
+        Option<String>,
+        Option<i64>,
+        bool,
+        Option<String>,
+        Option<String>,
+    );
     let row: Option<Row> = c
         .query_row(
             "SELECT m.record, json_extract(a.record, '$.origin'), a.accepted_at,
-                    m.sequence <= coalesce(b.read, 0), json_extract(a.record, '$.event')
+                    m.sequence <= coalesce(b.read, 0), json_extract(a.record, '$.event'),
+                    json_extract(a.record, '$.external')
              FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
                  LEFT JOIN mailbox_cursors b ON b.session_id = m.recipient
              WHERE m.id = ?1",
@@ -311,11 +320,12 @@ fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((record, origin, accepted_at, read, event)) = row else {
+    let Some((record, origin, accepted_at, read, event, external)) = row else {
         return Ok(None);
     };
     check_record(&record)?;
@@ -332,12 +342,20 @@ fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
         .map(|origin| serde_json::from_value(serde_json::Value::String(origin)))
         .transpose()?
         .unwrap_or(AgentMailOrigin::Unknown);
+    let external = external
+        .map(|external| serde_json::from_str::<ExternalMail>(&external))
+        .transpose()?
+        .filter(|_| origin == AgentMailOrigin::External);
+    let from_name = match &external {
+        Some(sender) => sender.label.clone(),
+        None => session_label(c, mail.from)?,
+    };
     Ok(Some(MailLine {
         id: mail.id,
         kind: mail.kind,
         origin,
         from: mail.from,
-        from_name: session_label(c, mail.from)?,
+        from_name,
         to: mail.to,
         to_name: session_label(c, mail.to)?,
         preview: job_line.unwrap_or_else(|| preview(&mail.body, MailboxSummary::PREVIEW)),
@@ -345,6 +363,7 @@ fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
         read,
         undelivered: if read { None } else { ended(c, mail.to)? },
         waiting: false,
+        external,
     }))
 }
 
@@ -559,11 +578,17 @@ impl Unread {
             return Ok(None);
         };
         let mut senders = Vec::new();
-        for sender in self.waking_from_agents() {
-            if sender == id {
-                continue;
-            }
-            let name = session_label(c, sender)?;
+        for (mail, sender) in self.waking_from_agents() {
+            // A chat's notes to itself name no sender; external mail names
+            // the one outside Quip.
+            let name = if sender == id {
+                match external_label(c, mail)? {
+                    Some(label) => label,
+                    None => continue,
+                }
+            } else {
+                session_label(c, sender)?
+            };
             if !senders.contains(&name) && senders.len() < MailboxSummary::LINES {
                 senders.push(name);
             }
@@ -571,16 +596,27 @@ impl Unread {
         Ok(Some(MailDeferral { until, senders }))
     }
 
-    /// The senders of waking mail the user did not write, one entry per
-    /// message.
-    fn waking_from_agents(&self) -> Vec<SessionId> {
+    /// The waking mail the user did not write, with its senders.
+    fn waking_from_agents(&self) -> Vec<(MailId, SessionId)> {
         let mut seen = HashSet::new();
         self.waking
             .iter()
             .filter(|(mail, _, user)| !user && seen.insert(*mail))
-            .map(|(_, sender, _)| *sender)
+            .map(|(mail, sender, _)| (*mail, *sender))
             .collect()
     }
+}
+
+/// The label of external mail `mail`'s sender, or `None` for other mail.
+fn external_label(c: &Connection, mail: MailId) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT json_extract(record, '$.external.label') FROM agent_mail
+         WHERE id = ?1 AND json_extract(record, '$.origin') = 'external'",
+        [mail.to_string()],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()?
+    .flatten())
 }
 
 /// Whether acceptance held `mail` because the chain of answer runs that

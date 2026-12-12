@@ -150,6 +150,9 @@ fn entry(
             format!("{kind} {id} from the user, acting as {sender}")
         }
         Some((AgentMailOrigin::Agent, _)) => format!("{kind} {id} from {sender}"),
+        Some((AgentMailOrigin::External, _)) => {
+            format!("{kind} {id} from an external sender (outside Quip)")
+        }
         Some((AgentMailOrigin::Unknown, _)) => {
             format!("{kind} {id} from {sender} (unknown origin)")
         }
@@ -241,6 +244,7 @@ pub fn whole_mail(reader: SessionId, items: &[AgentInboxItem]) -> String {
             Some(AgentMailOrigin::Agent) => "sent by an agent",
             Some(AgentMailOrigin::User) => "sent by the user acting as its sender",
             Some(AgentMailOrigin::System) => "sent by Quip",
+            Some(AgentMailOrigin::External) => "sent from outside Quip",
             Some(AgentMailOrigin::Unknown) | None => "origin unknown",
         };
         let _ = write!(

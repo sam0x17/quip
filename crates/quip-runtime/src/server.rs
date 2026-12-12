@@ -1686,7 +1686,8 @@ fn dispatch(
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
         | ClientAction::KillJob { .. }
-        | ClientAction::Mcp(_) => {
+        | ClientAction::Mcp(_)
+        | ClientAction::DeliverExternalMail(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));

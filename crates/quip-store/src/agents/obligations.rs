@@ -773,6 +773,30 @@ pub(super) fn checkpoint_notes(c: &Connection, id: SessionId) -> Result<Option<S
         }
         sections.push(text);
     }
+    // gent-host: replies to mail from outside Quip go through the sender's
+    // own tools, so Quip cannot tell whether they were sent.
+    let external: Vec<(String, String, String)> = {
+        let mut statement = c.prepare(EXTERNAL_REPLIES)?;
+        statement
+            .query_map(params![id.to_string(), EXTERNAL_ENTRIES], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if !external.is_empty() {
+        let mut text = String::from(
+            "External messages you read that expected a reply. Quip cannot see whether you replied; check with the delivering service's tools before replying again:\n",
+        );
+        for (label, message, body) in &external {
+            let _ = writeln!(
+                text,
+                "- message_id {message} from external sender \"{}\": \"{}\"",
+                external_label_for_display(label),
+                preview(body, 200)
+            );
+        }
+        sections.push(text);
+    }
     if sections.is_empty() {
         return Ok(None);
     }
@@ -781,6 +805,22 @@ pub(super) fn checkpoint_notes(c: &Connection, id: SessionId) -> Result<Option<S
         sections.join("\n").trim_end()
     )))
 }
+
+/// The most external messages a checkpoint's notes restate.
+const EXTERNAL_ENTRIES: u32 = 4;
+
+/// External mail to `?1` that expected a reply and that its model has
+/// already been shown, newest first: its sender's label, message id and body.
+const EXTERNAL_REPLIES: &str = "
+    SELECT json_extract(a.record, '$.external.label'),
+           json_extract(a.record, '$.external.message_id'),
+           json_extract(m.record, '$.mail.body')
+    FROM mail m JOIN agent_mail a ON a.id = m.id
+        JOIN mailbox_cursors b ON b.session_id = m.recipient
+    WHERE m.recipient = ?1 AND m.sequence <= b.consumed
+      AND json_extract(a.record, '$.origin') = 'external'
+      AND json_extract(a.record, '$.external.expects_reply') = 1
+    ORDER BY m.sequence DESC LIMIT ?2";
 
 /// Unread agent mail a session sent that is held, by recipient: held when
 /// it was accepted, or later reported held to the sender.

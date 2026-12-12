@@ -1096,6 +1096,24 @@ impl<W: Write> Renderer<'_, W> {
                 ))?;
                 for item in items {
                     self.page.raw("<div class=\"mail-item\">")?;
+                    // Mail from outside Quip names its sender and message.
+                    if let Some(sender) = item
+                        .context
+                        .as_ref()
+                        .filter(|context| context.origin == AgentMailOrigin::External)
+                        .and_then(|context| context.external.as_ref())
+                    {
+                        self.page
+                            .raw("<div class=\"custom-label\">External mail from ")?;
+                        self.page.text(&external_label_for_display(&sender.label))?;
+                        self.page.raw(" \u{b7} message ")?;
+                        self.page.text(&sender.message_id.to_string())?;
+                        self.page.raw(if sender.expects_reply {
+                            " \u{b7} expects a reply</div>"
+                        } else {
+                            "</div>"
+                        })?;
+                    }
                     self.page.markdown(&item.item.mail.body)?;
                     for source in &item.item.mail.attachments {
                         self.attachment(source, None)?;

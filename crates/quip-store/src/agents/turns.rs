@@ -854,7 +854,7 @@ fn question_parties(c: &Connection, question: MailId) -> Result<(SessionId, Sess
     Ok((mail.from, mail.to))
 }
 
-fn parse_run_id(raw: &str) -> Result<RunId> {
+pub(super) fn parse_run_id(raw: &str) -> Result<RunId> {
     raw.parse()
         .map_err(|_| StoreError::Corrupt("invalid coordinated run ID".into()))
 }
