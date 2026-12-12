@@ -39,6 +39,8 @@ struct Daemon {
     /// How many forks to refuse first, as a daemon that drains to stop
     /// refuses new work.
     drained_forks: AtomicUsize,
+    /// How many import commits to refuse first, in the same way.
+    drained_imports: AtomicUsize,
     seen: Mutex<Vec<ClientAction>>,
 }
 
@@ -50,6 +52,7 @@ impl Daemon {
             history: Vec::new(),
             source: None,
             drained_forks: AtomicUsize::new(0),
+            drained_imports: AtomicUsize::new(0),
             seen: Mutex::default(),
         }
     }
@@ -111,6 +114,54 @@ impl Daemon {
                     session.name = name.clone();
                     session.metadata_revision += 1;
                     receipt(request, session.clone())
+                }
+                _ => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        "not served by this fixture",
+                    ));
+                }
+            },
+            // A native import: the file is staged and inspected, then
+            // committed into this fixture's chat.
+            ClientAction::SessionTransfer(action) => match &**action {
+                SessionTransferAction::BeginImport { .. } | SessionTransferAction::Write { .. } => {
+                    ServerResult::SessionTransfer(Box::new(SessionTransferResult::Received {
+                        length: 0,
+                    }))
+                }
+                SessionTransferAction::Inspect => ServerResult::SessionTransfer(Box::new(
+                    SessionTransferResult::Inspected(SessionImportPreview {
+                        format: SessionImportFormat::Quip,
+                        sha256: "0".repeat(64),
+                        name: "earlier work".into(),
+                        cwd: Some(self.session().cwd),
+                        branches: 1,
+                        nodes: 0,
+                        existing: None,
+                        foreign: None,
+                    }),
+                )),
+                SessionTransferAction::Commit { .. } => {
+                    if self
+                        .drained_imports
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok()
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Busy,
+                            SHUTDOWN_ADMISSION_CLOSED,
+                        ));
+                    }
+                    ServerResult::SessionTransfer(Box::new(SessionTransferResult::Imported(
+                        SessionImportReceipt {
+                            session: self.session(),
+                            format: SessionImportFormat::Quip,
+                            applied: true,
+                        },
+                    )))
                 }
                 _ => {
                     return Err(ProtocolError::new(
@@ -530,6 +581,141 @@ fn a_session_launch_during_an_update_waits_for_the_next_daemon() {
     assert!(
         matches!(seen.first(), Some(ClientAction::ResolveSession { reference, .. }) if *reference == id.to_string()),
         "{seen:?}"
+    );
+    drop(terminal);
+}
+
+/// `quip --session FILE` whose import commit the daemon refuses because it
+/// drains to stop: nothing was imported, so the launch says it waits and
+/// imports the file again on the daemon that answers next, then opens that
+/// chat and sends the prompt. The refused commit's snapshot is removed.
+#[test]
+fn a_session_file_import_refused_as_the_daemon_drains_is_sent_again() {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    let state = tempfile::Builder::new()
+        .prefix("quip-lp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let project = tempfile::Builder::new()
+        .prefix("quip-lp-project-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cwd = project.path().canonicalize().unwrap();
+    std::fs::write(cwd.join("chat.jsonl"), "{\"type\":\"session\"}\n").unwrap();
+    let id = SessionId::new();
+    let branch = Branch {
+        id: BranchId::new(),
+        session_id: id,
+        head: None,
+        context_revision: 3,
+    };
+    let session = Session {
+        id,
+        root_id: id,
+        parent_id: None,
+        copied_from: None,
+        cwd: cwd.display().to_string(),
+        name: "earlier work".into(),
+        environment: None,
+        active_branch: branch.id,
+        metadata_revision: 1,
+        created_at: 1,
+        updated_at: 1,
+        archived: false,
+        binding: None,
+    };
+    let daemon = Arc::new(Daemon {
+        drained_imports: AtomicUsize::new(1),
+        ..Daemon::new(session, branch)
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = UnixListener::bind(state.path().join("daemon.sock")).unwrap();
+    listen(listener, daemon.clone(), stop.clone());
+
+    let (controller, terminal) = terminal();
+    rustix::termios::tcsetwinsize(
+        &terminal,
+        rustix::termios::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    let mut command = Process::new(env!("CARGO_BIN_EXE_quip"));
+    command
+        .env_remove("HOME")
+        .current_dir(&cwd)
+        .arg("--state-dir")
+        .arg(state.path())
+        .arg("--config-dir")
+        .arg(state.path().join("config"))
+        .args(["--session", "./chat.jsonl", "Run the tests again"])
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::piped());
+    let mut child = ChildGuard(command.spawn().unwrap());
+    drop(command);
+    let stderr = child.0.stderr.take().unwrap();
+    let said = std::thread::spawn(move || {
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut said).unwrap();
+        said
+    });
+    fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut buffer = [0; 4096];
+    let turn = loop {
+        if let Some(turn) = daemon.turn() {
+            break turn;
+        }
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("the client exited before sending the prompt: {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no turn: {:?}",
+            daemon.seen.lock().unwrap()
+        );
+        if rustix::io::read(&controller, &mut buffer).is_err() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    drop(child);
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(turn, (id, Message::text(Role::User, "Run the tests again")));
+    // A daemon that drains is restarting, whatever its records say.
+    assert_eq!(said.join().unwrap(), "quip: Restarting the daemon…\n");
+    let seen = daemon.seen.lock().unwrap();
+    let commits: Vec<Option<EnvironmentId>> = seen
+        .iter()
+        .filter_map(|action| match action {
+            ClientAction::SessionTransfer(action) => match &**action {
+                SessionTransferAction::Commit { environment, .. } => Some(*environment),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let [Some(refused), Some(kept)] = commits[..] else {
+        panic!("expected two commits, each with a snapshot: {commits:?}");
+    };
+    let snapshots: Vec<String> = state
+        .path()
+        .join("environments")
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !snapshots.iter().any(|name| name.contains(&refused.to_string())),
+        "the refused commit's snapshot is removed: {snapshots:?}"
+    );
+    assert!(
+        snapshots.iter().any(|name| name.contains(&kept.to_string())),
+        "{snapshots:?}"
     );
     drop(terminal);
 }
