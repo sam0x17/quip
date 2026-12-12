@@ -309,10 +309,10 @@ impl<'a> Items<'a> {
                             }
                             let mut message = output_item("message", item.as_deref(), paired);
                             message.insert("role".into(), json!("assistant"));
-                            message.insert(
-                                "content".into(),
-                                json!([{"type": "output_text", "text": text}]),
-                            );
+                            let content = replay_field(item.as_deref(), self.plan)
+                                .filter(Value::is_array)
+                                .unwrap_or_else(|| json!([{"type": "output_text", "text": text}]));
+                            message.insert("content".into(), content);
                             if let Some(phase) = item
                                 .as_deref()
                                 .and_then(|item| item.phase.as_deref())
@@ -323,10 +323,9 @@ impl<'a> Items<'a> {
                             Value::Object(message)
                         }
                         AssistantPart::ToolCall { call, item } => {
-                            let arguments = if call.arguments.is_object() {
-                                call.arguments.to_string()
-                            } else {
-                                "{}".to_owned()
+                            let arguments = match replay_field(item.as_deref(), self.plan) {
+                                Some(Value::String(raw)) => raw,
+                                _ => tool_arguments(&call.arguments),
                             };
                             let mut function =
                                 output_item("function_call", item.as_deref(), paired);
@@ -406,6 +405,27 @@ impl<'a> Items<'a> {
         };
         Ok(json!({"type": "input_image", "image_url": url, "detail": "auto"}))
     }
+}
+
+/// A call's arguments as Quip sends them: the object, compact, or `{}`.
+pub(crate) fn tool_arguments(arguments: &Value) -> String {
+    if arguments.is_object() {
+        arguments.to_string()
+    } else {
+        "{}".to_owned()
+    }
+}
+
+/// The field an item tag's replay record holds (CP §6.3), when this request
+/// may send it: the record is from this endpoint and model, and seals
+/// aren't stripped. Only a Codex pipe's items carry one, under the pipe's
+/// endpoint key, so no direct request ever matches.
+fn replay_field(item: Option<&ItemTag>, plan: &RequestPlan<'_>) -> Option<Value> {
+    let replay = item?.replay.as_deref()?;
+    if plan.strip_seals || replay.endpoint != plan.endpoint.as_str() || replay.model != plan.model {
+        return None;
+    }
+    serde_json::from_str(&replay.raw).ok()
 }
 
 /// A reasoning item exactly as the response returned it: its id, its

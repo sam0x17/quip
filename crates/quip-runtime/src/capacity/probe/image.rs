@@ -42,6 +42,7 @@ impl ProbeImage {
             ImageTokenProfile::AnthropicHighRes => 2_576,
             ImageTokenProfile::AnthropicStandard => 1_568,
             ImageTokenProfile::OpenAiResponses => 2_048,
+            ImageTokenProfile::OpenAiOriginal => 6_000,
         };
         let dimensions = ImageDimensions {
             width: side,

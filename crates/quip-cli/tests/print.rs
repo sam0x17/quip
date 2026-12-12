@@ -491,6 +491,7 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                notices: Vec::new(),
                 text_offset: 0,
                 thinking_offset: 0,
                 settings_keys: None,
@@ -535,6 +536,111 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
     assert_eq!(records.last().unwrap()["run"]["state"], "completed");
     assert!(!text.contains("never-echo-this-environment-value"));
     assert!(output.stderr.is_empty());
+}
+
+/// Plays a running run whose two previews both carry `notice`, then its
+/// end.
+fn serve_notice(fixture: Fixture, notice: &'static str) {
+    let (mut stream, run, _) = fixture.handshake();
+    for revision in [1, 2] {
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(&mut stream, &request, ServerResult::Events(Vec::new()));
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::GetRun { .. }));
+        reply(&mut stream, &request, ServerResult::Run(run.clone()));
+        let request = read(&mut stream);
+        assert!(matches!(
+            request.action,
+            ClientAction::GetTurnPreview { .. }
+        ));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::TurnPreview(Some(TurnPreview {
+                lease: run.lease(),
+                stream_id: "stream".into(),
+                revision,
+                phase: TurnPhase::Generating,
+                text: "draft".into(),
+                thinking: String::new(),
+                tools: Vec::new(),
+                usage: TokenUsage::default(),
+                truncated: false,
+                notices: vec![notice.into()],
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
+                wait: None,
+            })),
+        );
+    }
+    let request = read(&mut stream);
+    assert_events(&request);
+    reply(
+        &mut stream,
+        &request,
+        ServerResult::Events(vec![
+            node(
+                &run,
+                12,
+                NodePayload::Message(Message::text(Role::Assistant, "final")),
+            ),
+            ended(&run, 13, RunState::Completed),
+        ]),
+    );
+    // The last look after the run ends finds nothing new.
+    let request = read(&mut stream);
+    assert!(matches!(
+        request.action,
+        ClientAction::GetTurnPreview { .. }
+    ));
+    reply(&mut stream, &request, ServerResult::TurnPreview(None));
+}
+
+/// A provider's one-time notice, the Codex pipe's or the Claude-session
+/// transport's (CP §3.4, CT §3.3), is one `Warning:` line on stderr in
+/// print mode and one `notice` record in JSON mode, however many previews
+/// carry it, and the run goes on: it never waits for an answer.
+#[test]
+fn a_provider_notice_is_a_warning_on_stderr_once_in_print_mode_and_a_record_in_json() {
+    for notice in [
+        "Quip is using your Codex login through the Codex pipe",
+        "Quip is using your Claude Code login (Claude subscription, ~/.claude) through the \
+         Claude-session transport",
+    ] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(false);
+        let server = std::thread::spawn(move || serve_notice(fixture, notice));
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"final\n");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("Warning: {notice}\n")
+        );
+
+        let fixture = Fixture::new();
+        let mut command = fixture.command(true);
+        let server = std::thread::spawn(move || serve_notice(fixture, notice));
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let notices: Vec<_> = records
+            .iter()
+            .filter(|record| record["type"] == "notice")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["text"], notice);
+        assert_eq!(records.last().unwrap()["type"], "run_end");
+    }
 }
 
 /// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
@@ -1250,6 +1356,7 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                notices: Vec::new(),
                 text_offset: 0,
                 thinking_offset: 0,
                 settings_keys: None,

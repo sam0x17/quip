@@ -759,6 +759,7 @@ impl InferenceRouter for SmallContext {
                 larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
+                notices: Vec::new(),
             })
             .into())
         })

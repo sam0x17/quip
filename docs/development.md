@@ -3532,12 +3532,13 @@ Current limits:
   background jobs use protocol 4, those from before turns held for
   unreadable settings use protocol 5, those from before environment bindings
   use protocol 6, those from before the per-chat MCP and reload requests
-  use protocol 7, and those from before the Claude and Codex effort choice
-  and `/login`'s Recheck use protocol 8; this build uses protocol 9. Older
-  daemons still accept lifecycle requests such as `quip restart`. A protocol
-  3 to 8 daemon answers every other request from this client, new actions
-  included, with a version mismatch, which the client reports with a hint to
-  run `quip restart`. So a daemon from before the providers answers a
+  use protocol 7, those from before the Claude and Codex effort choice and
+  `/login`'s Recheck use protocol 8, and those from before the transports'
+  one-time notices in turn previews use protocol 9; this build uses protocol
+  10. Older daemons still accept lifecycle requests such as `quip restart`. A
+  protocol 3 to 9 daemon answers every other request from this client, new
+  actions included, with a version mismatch, which the client reports with a
+  hint to run `quip restart`. So a daemon from before the providers answers a
   Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
   with that mismatch and hint, as it answers this client's other requests. Only
   daemons from before protocol 3 close the connection on a request they cannot
@@ -3966,7 +3967,17 @@ order, id patterns, a summary only after its boundary) and report failures by
 entry index without content. The Claude writer covers text, images, tool use
 and results, signed and redacted thinking and the compact pair; the Codex
 writer covers prompts, assistant text, function calls and their outputs, in
-Codex's legacy item shapes.
+Codex's legacy item shapes. For the claude-session model transport the Claude
+writer also writes the attachment lines that open a session (environment,
+model and date context, each with a non-empty `rendered` text, refused after
+the first message), can write a one-text user entry or tool result as a
+one-block list (`SingleText::Block`) so the file holds what the request held,
+and returns every entry's line uuid for `--resume-session-at`. It refuses an
+empty or blank text block anywhere, a tool result's included, an assistant
+entry that holds only thinking (Claude Code drops that turn and merges the user
+entries around it), and thinking without its signature or redacted thinking
+without its data. It caps no line: a 28 MB line is written whole. Exports use
+none of this.
 
 `--json` prints one object:
 
@@ -4311,8 +4322,9 @@ max_concurrent_requests = 4
 - **Per chat.** A chat resolves from its own captured environment and
   working directory, as a `claude` started there would. The direct Messages
   API path takes an API key, a bearer token, a gateway, `apiKeyHelper` or an
-  Anthropic profile's `ant` token; a claude.ai login is reported as
-  unavailable until the Claude-session transport lands.
+  Anthropic profile's `ant` token; a claude.ai login or
+  `CLAUDE_CODE_OAUTH_TOKEN` goes through the Claude-session transport
+  (below).
   Resolutions are cached by snapshot, directory and settings generation for
   at most 15 seconds, so an edited Claude Code settings file applies within
   that, and a saved Quip setting at the chat's next model request.
@@ -4435,6 +4447,317 @@ max_concurrent_requests = 4
 The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
 these paths against `FakeAnthropic` with sentinel credentials.
 
+#### Claude-session steps
+
+The claude-session transport runs each model step as one `claude -p`
+resuming a temporary session file; "The Claude-session transport" below says
+what routes to it. It is
+`quip_models::wire::claude_session`, and `ModelProvider::ClaudeSession`
+(`ClaudeSessionProvider`) drives it. Everything lives under
+`$QUIP_STATE/claude-session/`, created owner-only:
+
+```text
+cwd/                          the neutral working directory, empty
+config/                       the isolated profile's CLAUDE_CONFIG_DIR
+calibration/<version>-<identity>.json
+                              one record per Claude Code binary, 0600,
+                              the newest two per binary path
+run/<instance>.lock           locked while its daemon lives
+run/<instance>/step-<uuidv7>/ s/<session id>.jsonl, system.txt, overlay.json,
+                              pid, debug.log
+run/<instance>/calibration-<uuidv7>/{home,config}
+```
+
+Each step also gets a scratch directory, `/tmp/quip-cs-<uid>/<instance>/<n>/`
+(`/private/tmp` on macOS), as its `CLAUDE_CODE_TMPDIR` and `XDG_RUNTIME_DIR`.
+Claude Code binds a messaging socket at `$XDG_RUNTIME_DIR/cc-socks/<pid>.sock`
+when that variable is set, else under `CLAUDE_CODE_TMPDIR`, and falls back to
+the shared `/tmp/cc-socks-<uid>/` when the path is longer than a socket path
+can be (103 bytes on macOS, 107 on Linux). A step directory under a long home
+is too long, and a socket in a shared directory outlives a killed step, so the
+scratch is short and Quip's own. Its directories are owner-only and must be
+owned by Quip's user; a missing root or instance directory is made again, and
+a step whose socket path would not fit is refused before anything starts. The
+scratch goes with its step, the instance's with the instance, and the root
+when it is empty.
+
+A step's command line is the design's fixed flag set with paths into its
+directory, the `--resume-session-at` uuid and the model id; the system prompt,
+the settings overlay and the session are files, so nothing secret or large is
+on it. With `audit = "debug-log"` Quip makes the step's `debug.log` empty and
+owner-only before the start: Claude Code 2.1.341 appends to a debug file that
+exists and keeps its mode, but makes a new one 0644. Its environment is
+computed per profile and replaces the daemon's: user-config and isolated pass
+the chat's snapshot without the variables a Claude Code session sets for its
+children (`CLAUDECODE`,
+`CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_*` and the rest of
+`REMOVED_VARIABLES`); calibration passes only `PATH`, `SHELL`, `LANG` and
+`CLAUDE_CODE_SHELL`, a fresh `HOME` and config dir, the loopback base URL and a dummy key. The
+control variables go last, in the environment and in the overlay's `env`.
+
+`claude` runs in its own process group. A missed startup (20 s, from spawn)
+or idle (120 s, from the last line) watchdog, a stdout line over 32 MiB or
+more than 64 MiB of output kills the group with `SIGKILL`. Reading a line is
+cancel safe: a read dropped mid-line keeps the partial line, and the watchdogs
+do not restart. A write to stdin runs under the same watchdog. Lines for stdin
+wait in the step until they are written whole (`queue`, `flush`), so a write
+dropped part way is finished by the next one, never torn or repeated, and
+closing stdin waits for them. Dropping a running
+`StepProcess` also kills the group; that is how a step is cancelled, and it
+removes the step directory at once. `finish` closes stdin, gives `claude` 3 s to exit, and kills whatever is
+left of the group before reaping the leader. Standard error is scrubbed before
+it is cut to 512 bytes. The leader's peak memory (`VmHWM` on Linux, the
+lifetime peak physical footprint on macOS) comes back with the exit; Claude
+Code 2.1.341 peaked at about 165 MiB in a text step.
+
+The workspace forbids `unsafe`, so there is no `PR_SET_PDEATHSIG`. When the
+daemon dies, `claude`'s stdin closes, but Claude Code finishes a request in
+flight before it exits, and a response that never ends keeps it alive. At the
+next start the daemon sweeps `run/` in the background, whatever the settings
+say: for each instance whose lock it can take, or directory without a lock
+file, it kills a step's group when the leader recorded in `pid` still runs and
+started when the record says, so a reused process id is never signalled, and
+removes the directories and the instance's scratch. A scratch root that is a
+link or another user's is left alone. The sweep also keeps the newest two
+backups in the isolated config dir. A `claude` killed with `SIGKILL` leaves
+`sessions/<pid>.json` and a `.key` file in its config dir, which Claude Code
+removes when it next starts there; Quip never touches the user's config dir.
+
+`crates/quip-models/tests/claude_session_process.rs` drives
+`quip-fake-claude` (`tests/fakes/claude/main.rs`), a binary that only the
+test-only `fake-claude` feature builds, so the tests run under
+`--all-features`. A `claude` symlink to it goes first on each test's `PATH`.
+The fake exits 97 on any other command line; 98 on a removed variable, an
+overlay variable the environment lacks or holds differently, or a
+`CLAUDE_CODE_TMPDIR` that is not an empty owner-only directory outside the
+step directory (naming the variable only); and 99 on a wrong file, mode or
+session chain. It answers `initialize`, asks Quip's MCP server for its tools,
+makes one request to `FakeAnthropic` on loopback, replays its stream, and logs
+its arguments and environment names, never values, to `$FAKE_CLAUDE_LOG`. Like Claude Code it binds `<pid>.sock`
+under `XDG_RUNTIME_DIR`, else `CLAUDE_CODE_TMPDIR`, or in
+`$FAKE_CLAUDE_SHARED_SOCKS` when that path is too long, and the tests check
+that it lands in the step's scratch. `FAKE_CLAUDE_SCENARIO` picks `text`,
+`crash_before_init`, `slow_init`, `hang_after_stop`, `stderr_flood` or
+`stderr_secret`; `FAKE_CLAUDE_GRANDCHILD=1` leaves a `sleep` in its group. The
+daemon-death tests run the test binary's ignored `daemon_stand_in` as a child,
+kill it mid-request and check what is left and what the next sweep does. One
+ignored test runs the real binary, offline and with zero tokens, in the
+calibration profile against `FakeAnthropic`, on macOS inside `sandbox-exec`
+with only loopback connections and no writes under `~/.claude`. It checks that
+the socket lands in the step's scratch with a decoy `XDG_RUNTIME_DIR` set, that
+no shared socket directory gains one, even after a step is killed, and that
+Claude Code keeps the debug log owner-only. It needs `QUIP_TEST_CLAUDE_BIN`
+and fails without it:
+
+```sh
+QUIP_TEST_CLAUDE_BIN="$(command -v claude)" cargo test -p quip-models --all-features \
+    --test claude_session_process the_real_claude -- --ignored --nocapture
+```
+
+Daemon start runs the sweep from `Supervisor::new`
+(`ExternalProviders::sweep_claude_sessions_at_start`).
+
+A request becomes a step in `ClaudeSessionProvider::stream`. `encode` builds
+the session from the direct path's projection, the Messages request builder's
+`messages` and system prompt: every message is one session entry, each
+assistant entry is stamped with the request model, only seals bound to the
+transport's endpoint key and the request model are replayed (`SealDrops`
+counts the rest), and the calibrated context lines open the session, so even
+a first message has a line before it to resume at. The final user message
+goes on stdin with the session's last uuid, as the file's last line holds it,
+with an empty text block after a last text block that starts with `/` (the
+slash escape). A final user message with a top-level image stays in the file
+instead: the step resumes at that line and stdin holds only
+`[{"type":"text","text":""}]` (`EMPTY_STDIN`), because Claude Code 2.1.341
+adds a `[Image: source: <path>]` block to an image it reads from stdin but
+sends images in the file as they are. `Encoded::request_messages` is what
+Claude Code sends: the file's messages with the context lines' system message
+after the first, a string, or a block list ending a one-message request. The
+goldens in `src/wire/claude_session/goldens/` hold it for the three canary
+rounds; `QUIP_BLESS_GOLDENS=1` rewrites them. The step sets `TZ=UTC`, so
+Claude Code's date is the UTC date Quip writes into the `date` line. The effort, the
+chat's, else `CLAUDE_CODE_EFFORT_LEVEL`'s (`ClaudeSessionSettings::effort_knob`,
+where `auto` sends none), else the model's default, as on the direct path,
+reaches Claude Code as `output_config.effort` in `CLAUDE_CODE_EXTRA_BODY`, and
+the request's output limit, capped by the model's, as
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS`. `[providers.claude] thinking_display` goes on
+the command line as `--thinking-display`; `summarized` reaches the request as
+on the direct path, while for `omitted` Claude Code 2.1.341 sends its own
+`updates`. The endpoint key,
+`EndpointKey::claude_session(config dir, profile, gateway host)`, hashes the
+config dir's real path, so a seal from this transport is never replayed to
+the Messages API and the reverse.
+
+On stdin the step writes the `initialize` control request, which registers
+Quip's in-process MCP server `quip`, then the user frame, and keeps stdin
+open for Claude Code's control requests (`protocol`): `mcp_message` gets the
+server's answer to `initialize`, `ping` and `tools/list` (the request's
+tools, sorted by name, as `{name, description, inputSchema}`), a notification
+gets an empty result, any other method "method not found", and a
+`tools/call` none at all; `can_use_tool` is held; anything else is refused.
+`ClaudeSessionStream` feeds each `stream_event` to the direct path's
+`EventMapper`, so the events and the result are those of the Messages API
+for the same response. Claude Code 2.1.341 asks about a tool call right after
+its block, before `message_stop`, and about the next call only once that ask
+is answered. At `message_stop` the stream denies the held asks with
+`{"behavior":"deny","message":"Tool calls are executed by Quip.","interrupt":true}`,
+never `updatedPermissions`; the interrupt ends the turn, so Claude Code asks
+about no other call and ends with `terminal_reason` `aborted_tools`, which is
+success. Stdin closes once every call is denied or held, or at `result`.
+After `message_stop` the idle watchdog drops to the 3 s post-stop grace: the
+step ends at `result`, at the end of stdout or when the grace kills the
+group, and the response stands. A stop reason other than `end_turn`,
+`tool_use`, `stop_sequence` or `pause_turn` kills the group at
+`message_stop`, before Claude Code continues by itself, and maps as on the
+direct path (`max_tokens` is `Truncated`); a second `message_start` kills it
+and keeps the first message. A step with `assistant` frames and no stream
+events, Claude Code's non-streaming fallback, is replayed through the mapper
+from those frames.
+
+`next_event` is cancel safe, since the executor races it with its progress
+flush in a `select!` and drops it routinely. Frames are handled without
+waiting: an answer is queued for stdin, which the next call writes first, and
+an ending step's exit (`StepProcess::finish`) is kept in the stream, so a
+dropped call never kills Claude Code as it exits after `result` or loses the
+exit, the step directory or the reason an early exit gives. Errors, the
+mapper's provider text and standard error are scrubbed with the snapshot's
+credentials and shapes, then with `ClaudeSessionSettings::scrub`, the
+resolution's scrubber, which knows the credentials of Claude Code's settings
+files and of credential commands; milestone T3 fills it.
+
+| Failure | Kind |
+|---|---|
+| No stdout within 20 s of the spawn | `Transport`, `Timeout` |
+| No stdout line for 120 s | `Transport` before any stream event, `UncertainResponse` after, `Timeout` |
+| A stdout line over 32 MiB, or 64 MiB of output | `LimitExceeded`, not retried |
+| `claude` ends before `system/init` | `Transport`, `Connect`, with its scrubbed standard error |
+| stdout ends before `message_stop` | `Transport` or `UncertainResponse`, `StreamTruncated` |
+| A `result` with `api_error_status` | the direct path's classifier for that status and type |
+| Another error `result` | `Transport` or `UncertainResponse`, its `terminal_reason` as the code |
+| `claude` not found | `Unsupported`, `claude.cli_missing` |
+
+`StepReport` keeps `system/init`'s labels (version, `apiKeySource`, tool
+names), the asks, denials and held `tools/call`s, the `terminal_reason`, the
+exit, the last `rate_limit_event`, the drift a well-behaved Claude Code never
+shows (`Drift`), and the audit.
+
+Claude Code's own failures map through `errors::step_failure`: a
+`startup_failure_reason` is `Transport`, transient `Connect`;
+`prompt_too_long`, `blocking_limit` and `model_context_window_exceeded` are
+`ContextOverflow`; 413 and `image_error` `LimitExceeded`; 401, 403 and the
+signed-out categories `Authentication` with `SIGNED_OUT`'s guidance; 402
+`QuotaExhausted`; 429 `QuotaExhausted` with `resets_at` when the step's
+`rate_limit_event` is `rejected` or the text names a usage limit, else
+`RateLimited` with a 5 s floor; 404 "<model> isn't available to your Claude
+Code login."; an unknown terminal reason `Transport`, not retried, with an
+`UnknownReason` drift. A spawn that fails with `ETXTBSY`, a binary being
+replaced, is retried once after 200 ms.
+
+**Calibration and audit.** A provider built `with_gate(ClaudeSessionGate)`
+checks every step. Before a binary's first step for a model,
+`ClaudeSessionGate::prepare` calibrates it (`calibrate`) against `Loopback`,
+an in-process Messages server on `127.0.0.1:0` that accepts only the dummy
+`x-api-key`, answers scripted SSE, and records request bodies, never headers.
+The calibration steps are ordinary steps under the calibration profile: one
+without context lines, whose `environment`, `model` and `date` attachment
+lines Claude Code writes into the file and which become the model's
+`Templates`; three canary rounds (`canary_requests`) whose requests must be
+exactly `request_messages` with Quip's system prompt, tools, effort and
+`max_tokens`, and whose audit must be clean; and, once per binary, a round
+answered with a signature 400 whose hidden strip the audit must see. It costs
+no tokens and a few seconds. The record is keyed by `BinaryIdentity` (real
+path, size and mtime) and the Quip version, and holds each model's
+calibration under `calibration_key`: the model and the snapshot's `SHELL` and
+`CLAUDE_CODE_SHELL`, which Claude Code's `environment` line names, so chats
+with different shells don't recalibrate each other. The store loads an
+identity's newest record and each save keeps the newest two of the binary's
+path. A failed record blocks the route
+with `ErrorKind::Refused` and `claude.session_calibration_failed`; a version
+below `MIN_CLAUDE_SESSION` gets `claude.session_version`; a version outside
+`TESTED_CLAUDE_SESSION` that passes gives a notice. An update behind a stable
+path, a version manager's shim or a wrapper script, keeps the identity, so
+each step compares the version `system/init` reports with its calibration's:
+another one ends the step before its request, transient (or
+`claude.session_version` when too old), and the binary calibrates afresh;
+a wrapper whose calibration and steps see different versions is refused
+with `claude.session_calibration_failed`. After each step the
+audit (`audit`) reads the request records Claude Code appended to the session
+it resumed (`api-request`, `-shape`, `-blob`, `-route`, `thinking_stripped`),
+or with `audit = "debug-log"` the debug log, and checks one request, Quip's
+system prompt, tools, model, `max_tokens`, thinking and `context_management`,
+and the message digests. The gate (`ClaudeSessionGate::observe`) blocks at
+once on a changed system prompt, tool list or model. A changed conversation
+fails the step transient (`ProviderFinishError`) and recalibrates the
+model's key once per calibration: steps prepared from the same calibration
+all retry on that one recalibration, a verdict from a calibration since
+replaced only retries, and only a change from a fresh recalibration before
+any clean step blocks (`claude.session_drift`). A `date` line Claude Code
+wrote because the UTC date turned while the step ran retries with nothing
+recalibrated. A step with nothing to audit, one that made no request, gets
+no report; missing records switch the binary to the debug log only after
+Claude Code answered and ended by itself, and for ten minutes
+(`RECORDS_RECHECK`), after which a step reads the records again. The gate
+keeps notices for a hidden resend, a credential label and drift
+(`take_notices`, or `ModelEvent::Notice` with `report_notices`). Blocks are
+saved in the record. A strip after a signature 400 sets the stream's
+`seals_stripped`. Claude Code's `JSON.parse` holds every number as a double,
+so a tool call's input goes into the session as JavaScript holds it
+(`js_normalized`), with an integer beyond 2^53 rounded as Claude Code would
+send it, the digests print numbers as JavaScript does, and tool schemas are
+compared after the same normalization; the canary carries both kinds.
+
+`crates/quip-models/tests/claude_session_provider.rs` runs the provider
+against the fake, which also answers the MCP handshake before `system/init`,
+sends the listed tools and `CLAUDE_CODE_EXTRA_BODY` in its request, prints an
+`assistant` frame per block, asks about calls one at a time and continues
+500 ms after a stop reason Claude Code would continue after. It writes its
+side of the protocol, labels and ids only, to `$FAKE_CLAUDE_PROTOCOL_LOG`:
+the tools listed, each ask and answer and whether it came after
+`message_stop`, each tool it ran (never, in these tests), each `tools/call`.
+More scenarios: `mcp_tools_call`, `late_asks`, `second_message_start`,
+`nonstreaming_fallback`, `api_retry` and `exit_mid_stream`;
+`FAKE_CLAUDE_EXIT_DELAY_MS` delays its exit after `result`, as Claude Code
+takes 15 to 100 ms, and `FAKE_CLAUDE_ECHO` is what `stderr_secret` prints
+instead of the key. One test checks that the same scripted response gives the
+direct path's events and result, another drains steps beside a 2 ms timer as
+the executor does. The ignored real-binary test runs the installed Claude Code
+the same way as the process test, through a `sandbox-exec` wrapper on macOS,
+behind a gate that calibrates it first. It also checks the request: Quip's
+system prompt after Claude Code's two blocks, the history with the calibrated
+context lines as one system message after the first user message, nothing
+after the final user message, a clean audit, the effort and the thinking
+display:
+
+```sh
+QUIP_TEST_CLAUDE_BIN="$(command -v claude)" cargo test -p quip-models --all-features \
+    --test claude_session_provider the_real_claude -- --ignored --nocapture
+```
+
+The fake models 2.1.341's request and records: it reads the session up to
+the resume point, merges the stdin message into a user message before it,
+adds the image path block, renders the context lines (folding them into the
+first message for Opus and Sonnet 4.6, as 2.1.341 does), adds its own context
+line and a notice for any object it computes differently, appends the
+request records, and resends once after a 400 or 422 with the debug-log line.
+`FAKE_CLAUDE_VERSION` sets its version. More scenarios: `startup_failure`,
+`blocking_limit`, `turn_setup_failed`, `rate_limit_warning`,
+`rate_limit_rejected`, `digest_drift`, `system_drift`, `missing_records` and
+`deferred_records` (its records are written only when it ends by itself, so
+a kill loses them). It reads the session, the stdin message and the tool list
+as `JSON.parse` does, each number the nearest double written back as
+JavaScript writes it. A calibration step passes the fake only `PATH`,
+`SHELL`, `LANG` and `CLAUDE_CODE_SHELL`, so
+`crates/quip-models/tests/claude_session_gate.rs` points a provider at a
+wrapper script that sets the fake's variables to stand for another binary. It
+covers the record per binary identity, a failed calibration blocking the
+route with nothing sent, the `[1m]` suffix, the version policy, a version
+changed behind the same path, a wrapper whose calibration sees another
+version, recalibrating once and then blocking, concurrent steps sharing one
+recalibration, templates per shell, an immediate block, hidden resends in
+the records and the debug log, missing records and their recheck, a step
+with nothing to audit, numbers beyond 2^53, the image file route and the
+error rows.
+
 ### Codex models in chats
 
 With `[providers.codex] enabled` set to `"on"` or `"auto"`, each chat also
@@ -4541,6 +4864,436 @@ The runtime tests in `crates/quip-runtime/tests/turn_execution/codex.rs` run
 these paths against `FakeResponses` with a temporary `CODEX_HOME` and
 sentinel credentials.
 
+`quip-codex-pipe` is the client for the Codex pipe transport, which nothing
+calls yet. It reaches the user's Codex 0.175 app-server daemon over WebSocket on
+`$CODEX_HOME/app-server-control/app-server-control.sock`, only when that is a
+symlink to exactly the socket Codex binds for this `CODEX_HOME`
+(`/tmp/codex-daemon-<uid>/` and the SHA-256 of the canonical link path, as
+Codex's own clients require), in a 0700 directory the user owns, at a socket
+they own, with a 500 ms connect, and only on the upgrade path `/`. Its
+requests are the variants of a private enum, one per allowlisted method
+(`initialize`, `account/read`, `modelProvider/list`, `thread/start`,
+`thread/inject_items`, `turn/start`, `turn/interrupt`, `thread/unsubscribe`,
+then `initialized`); `account/read` always says `refreshToken: false` and
+keeps only the account's type and plan. Frames are capped at 16 MiB each
+way, less outbound when the daemon advertises less. The router sends each
+notification and `item/tool/call` request to its thread. It answers only
+requests that name one of the connection's threads, since Codex sends some,
+such as its token refresh, to every connection and takes the first answer;
+it declines the rest on Quip's threads, and interrupts the turn of a tool
+call nobody can take instead of answering it. Dropping a thread's events
+interrupts its turn and unsubscribes it. Quip's `mcp__` tool names, which
+Codex reserves, travel as `mcp-` in a `quip` namespace. The daemon's own
+text in errors and turn errors loses the source lines it quotes and
+anything shaped like a credential, through `quip-external-config`'s scrub,
+before any cut. The crate caps the
+`log` crate at debug level, so tokio-tungstenite's trace logs of whole
+frames compile out of every binary that links it. Its tests
+(`crates/quip-codex-pipe/tests/`) run a fake daemon under a temporary
+stand-in for `/tmp` (through `socket::verify_in`, which only the crate's
+`test-support` feature has, so its connection and socket tests require that
+feature, which `--all-features` turns on) that answers and filters
+notifications as 0.175
+does and checks Codex's tool-name rules, the socket checks against wrong
+links, owners, modes and targets (the chown cases need root, so they run
+only in a Linux container as root), and a scan of the crate's source for
+any other method or endpoint, such as `getAuthStatus`, `config/read`, a
+login, logout, resume, fork or compaction, or the daemon's shutdown path.
+No test touches a real `CODEX_HOME` or `/tmp/codex-daemon-<uid>`.
+
+`quip-models`' `wire::codex_pipe` is the transport's model provider
+(`ModelProvider::CodexPipe`), which nothing routes to yet. A `CodexPipe` owns
+one `CODEX_HOME`'s connection, its session threads and its leases; providers
+for that home share it. A fresh thread gets `thread/start` with Quip's system
+prompt, its tools in the `quip` namespace, the per-thread overrides, the pure
+catalog (required: a model it doesn't list is refused before anything is
+sent) and an empty working directory under `$QUIP_STATE/codex-pipe/neutral`;
+the checks on the answer; a lease; the history injected in frames of at most
+8 MiB, with items over 12 MiB refused before anything is sent; a wait of at
+most 5 s for the echoes of the thread's scaffold and of every injected item
+(Codex numbers the echo turns `auto-compact-0`, `-1`, … per inject), during
+which an MCP server starting for the thread fails the step; the pre-flight
+audit of those echoes; and `turn/start` with empty input. Tool calls
+return to Quip's loop with their `item/tool/call` requests held. Any sign that
+Codex sampled again on the turn after the response completed ends the step at
+once and is recorded (`sampled_again`).
+
+With a session key in `CodexPipeSettings::session` (a chat and branch), the
+step's thread is parked when it ends, if it holds exactly what Quip would send
+a fresh one: no request or record Quip didn't expect, and Codex's output
+items equal, as the model sees them (`model_view`), to Quip's replay of the
+response. The chat's next step continues it when the controls digest (model,
+provider, effort, summary, verbosity, tier, images, prompt, tools, catalog,
+disabled MCP servers and the daemon's user agent) and the connection are
+unchanged and the projected history is what the thread holds plus new items:
+new messages are injected and a turn started; outputs for exactly the held
+calls, in order, are sent as the answers, after injecting any user or
+developer messages that follow them, which Codex queues on the open turn and
+records after the outputs (D5). Anything else releases the thread and starts
+a fresh one (`ThreadUse::Replaced` says why). Without a key, with
+`PipeOptions::session_threads` off, or when every one of the
+`max_live_threads` (4) is busy, the step's thread is released when it ends.
+Over the cap, the least recently used idle session goes first, then the oldest
+held one; a parked session unused for `idle_ttl` (10 min) is released, and
+once nothing lives the connection closes after `connection_idle` (60 s), by a
+background task holding only a weak reference to the pipe; a sweep counts as a
+step, so a connection opened only to sweep closes the same way. A response
+holding an output item of a type Quip doesn't replay, such as `compaction`, is
+never parked. Releasing a thread interrupts its open turn, waits at most
+`cancel_wait` (2 s) for the turn to end, then unsubscribes and deletes the
+lease. Only Codex's `thread not found`, `invalid thread id` and `no active
+turn to interrupt` refusals (-32600) and `notLoaded` mean nothing is left to
+release; a request refused as overloaded (-32001) is sent again up to three
+more times, 250 ms apart with jitter, and a turn that didn't end, any other
+refusal or a connection that failed keeps the lease. A turn the thread
+reported with `turn/started` goes in the lease before the release, even when
+`turn/start`'s answer never came. A cancel or a dropped stream releases the
+thread. Every daemon request has `rpc_watchdog` (10 s), after which the
+connection is closed at once, and the stream fails a step whose events stop
+for `stream_idle` (the direct path's 300 s). Leases are owner-only JSON files
+in `$QUIP_STATE/codex-pipe/leases/` (mode 0700) naming the home's key, the
+socket, the thread, its open turn and the connection's epoch; each pipe holds
+an exclusive `flock` on its own file in `leases/owners/`, so a lease whose
+owner's lock can be taken belongs to a dead Quip. On every new connection,
+before any step uses it, the sweep sends `turn/interrupt` for the lease's
+turn and `thread/unsubscribe` for each lease of this home that a dead owner
+left or that this pipe kept from an earlier connection, and deletes it, with
+the release's rules for refusals and retries. `CodexPipe::sweep` runs it on
+demand and `has_leftovers` checks for leftovers without creating anything.
+
+Before injecting, the step fits images to the detail Codex 0.175 gives the
+model (`encode::fit_images`, `ImageDetail`): a model whose catalog entry is on
+the Responses Lite shape or sets `supports_image_detail_original`, every model
+of the bundled catalog, has Codex's unified image budget, so its images are
+sent and recorded at `detail: "original"` and fitted to 6000 px and 10,000
+patches; any other model gets high detail, 2048 px and 2,500 patches. A PNG or
+JPEG over the limits is resized with the filter and size Codex uses, a JPEG at
+quality 85, and every image is labelled by its bytes, so Codex passes it on
+unchanged; GIF and oversized WebP are left to Codex. The step then refuses a
+call without its output or an output without its call (`check_pairs`), which
+Codex would otherwise patch silently. The pre-flight audit (`audit::audit`, CP
+§12.1) compares the echoes with what was sent, without the history metadata
+Codex 0.175 stamps on every recorded item
+(`internal_chat_message_metadata_passthrough`: the turn, a creation time,
+content kinds and provenance) and without ids. On a fresh thread the scaffold
+comes first, and only when Codex records the thread's tools and system prompt
+in its history (`audit::tools_in_history`: a model on the Responses Lite
+shape, the catalog's `use_responses_lite`, or the Bedrock and GCP built-in
+providers): an `additional_tools` item, when there are tools, holding exactly
+the `quip` namespace with Quip's tools sorted by name, then Quip's system
+prompt as the only developer message. Any other model gets the system prompt
+as the first item of each request and the tools in the request's `tools`, so
+its threads echo neither, and calibration checks that request instead. The
+global `AGENTS.md` follows when the `thread/start` answer named it. Each
+injected item must follow in order, equal apart from ids, Codex's metadata and
+the normalizations Codex is known to make: `content` and `encrypted_content`
+of `null` on reasoning, an image's `detail` left out, a GIF or oversized image
+re-encoded to the format and size Codex's rules give at the model's detail
+(`ImageFacts::as_codex_sends`); a status must be kept as sent. Any other
+difference, an extra item or a missing one fails the step with
+`codex.pipe_purity` before `turn/start`, so no request is made, and counts as
+drift. An MCP server Codex started that the route didn't list is turned off
+for the pipe's threads (`mcp_servers.<name>.enabled = false`) and the step
+retried once on a fresh thread, with `PipeNotice::McpServerDisabled`. Codex
+splits a config key on every dot, so only a name a key can address
+(`quip_codex_pipe::addressable`: the characters Codex allows in a server name
+but the dot) is turned off; a server whose name has a dot fails the step as
+impure and is never added to the pipe's list, and the route's own list leaves
+such names out. Codex's records of a held call's answers are audited after the
+fact: an output Codex changed fails the step as impure, though its request has
+gone out.
+
+A response's message content and call arguments that Quip's own replay would
+change, such as annotations or the model's spacing, are kept as an
+`ItemReplay` (at most 64 KiB) on the part's `ItemTag`, under the pipe's
+endpoint key and model, and the Responses builder sends them back only to the
+same endpoint and model and never with seals stripped (`replay::attach`).
+Turn errors map onto EP's classes (`errors::turn_error`): `unauthorized` is
+`Authentication` with `codex.pipe_login` and Codex's login message, a usage
+limit `QuotaExhausted` with Codex's message, a rate limit `RateLimited` after
+the message's "try again in" and at least 5 s, a bad request
+`InvalidRequest`, connection and stream failures transient, and a transient
+failure after output a `StreamReset`. At Codex's first `willRetry` the step
+fails as transient and interrupts its turn, so Quip's model-retry decides
+(D3); a custom provider's threads have Codex's retries off. A bad request
+whose message is about encrypted content or a reasoning item, on a step that
+replayed seals, is retried once on a fresh thread with every seal stripped,
+and the chat's `SealMemory` retires them (`CodexPipeStream::seals_stripped`).
+Replay records count toward the journal's bound on an assistant message, so
+when a message is too large for its record the executor drops them, largest
+first, before any seal (`executor::output::shed_replays_and_seals`).
+
+The version policy (CP §12.3, `PipeInner::check_version`) runs on each
+connection's first step and keeps its verdict per version. A daemon older than
+`MIN_CODEX_PIPE` is refused with `codex.pipe_version`; a version in
+`TESTED_CODEX_PIPE` runs. Any other version is calibrated once when a `codex`
+of that version is found (`PipeOptions::codex_binary`, else the first `codex`
+on `PipeOptions::codex_path`, each asked `--version` under a scratch
+`CODEX_HOME`): a pass runs with `PipeNotice::UntestedVersion`, a failure is
+refused with `codex.pipe_calibration_failed`, naming the failed check; with no
+binary of its version the version runs on the per-step audit alone, with the
+notice. A search for the binary whose `--version` runs past its 20 s, as the
+first run of a freshly updated binary can on a loaded machine, finds nothing
+for certain, so it is treated as a calibration that couldn't finish rather
+than as no binary. Calibration (`calibrate`, CP §12.2) starts `<codex>
+app-server` over stdio with a cleared environment: a scratch `CODEX_HOME`,
+`HOME` and `TMPDIR` under `$QUIP_STATE/codex-pipe/calibration/scratch` holding
+no credentials, `PATH=/usr/bin:/bin`, and a `config.toml` whose providers
+point at `Loopback`, Quip's fake Responses server on 127.0.0.1, and at a
+closed port, with retries off, a canary `notify` program and canary
+`developer_instructions`, and plugins and apps off. It runs the scenarios on
+threads started as the pipe starts them, with the route's pure catalog and
+model: the `thread/start` answer, the audited echoes of a fixed history, the
+first request equal to the echoes as Codex sends them to a provider other than
+OpenAI (the system prompt first unless the thread keeps it in its history,
+without the history metadata, without image `detail` on a Lite model) and
+carrying the tools in `tools` exactly when the thread doesn't keep them in its
+history, two held calls answered by call id, in whatever order Codex asks,
+making exactly one next request with the outputs in the calls' order, an
+inject on an idle thread extending the request exactly, an interrupt of a
+stalled response making no further request, a 429 making one request and no
+retry, an unreachable provider failing within 2 s, and the canaries never
+firing. No model call is made and nothing connects anywhere but loopback.
+`CalibrationStore` keeps each `CalibrationRecord` (version, binary digest,
+pass, raw events, failures by kind, the Quip version that ran it) owner-only
+in `calibration/<version>-<sha16>.json`, so a version and binary calibrate
+once per Quip version. A run that failed for its surroundings
+(`calibrate::environmental`: no scratch directory, loopback server or config,
+a private server that didn't start, initialize or stay up, or a wait that ran
+out of time) is never kept: the step is refused with
+`codex.pipe_calibration_unfinished`, and the first step after
+`PipeOptions::calibration_retry` (60 s), doubled for each such failure in a
+row up to an hour, calibrates again. `CodexPipe::recalibrate` forgets the
+daemon version's records and verdict, so the next step calibrates it again.
+Drift (echoes that differ, a refused `thread/start` field, an unknown method)
+makes the next step recalibrate the version, once, even a tested one. When
+`thread/start` refuses `experimentalRawEvents`, the pipe runs without it only
+on a version whose calibration passed without raw events: threads start
+without the field and without the echo audit, the stream builds the items from
+the deltas and the `item/tool/call` requests and ends each response at its
+token usage, and `PipeNotice::Degraded` is queued
+(`CodexPipeStream::degraded`); otherwise the version is refused with
+`codex.pipe_version`. `CodexPipe::take_notices` hands each notice out once per
+pipe.
+
+Its tests (`crates/quip-models/tests/codex_pipe.rs` for steps,
+`codex_pipe_sessions.rs` for sessions, cancel, watchdogs, the cap, the TTL,
+leases and the sweep, `codex_pipe_audit.rs` for the error mapping, the retry
+interrupt, replay records, the echo audit and the projection goldens, and
+`codex_pipe_calibration.rs` for the version policy, calibration and the
+degrade path, with the harness in `tests/support/codex_fake.rs`) drive
+`quip-fake-codex-appserver`, a binary of the crate that only the test-only
+`fake-codex-appserver` feature builds, so they run under `--all-features`. The
+fake binds its socket as a 0.175 daemon does, under a temporary stand-in for
+`/tmp`, and records as violations whatever Codex would refuse or the pipe must
+never send: a method outside the allowlist, a `jsonrpc` field, a refreshing
+`account/read`, a missing or changed override (`model_catalog_json` among
+them), a custom provider with its retries on, an impure catalog or one without
+the thread's model, input on `turn/start`. It counts the answers to held calls
+and the calls Codex would execute itself, which it answers itself and then
+samples again, as Codex does; it queues items injected during a turn, reports
+every item it records on a turn, refuses `turn/interrupt` with 0.175's -32600
+messages for a thread that isn't loaded, no active turn or another active
+turn, and unloads a thread once nobody subscribes and no turn runs, on
+unsubscribe, at turn end or when its subscriber disconnects, while a busy
+thread stays loaded. It mirrors what real Codex 0.175 was seen to do: every
+item it records carries the history metadata Codex stamps on its kind, which
+it leaves out of a request to any provider but `openai`; it keeps the tools
+and system prompt in a thread's history only for a Lite model, or a Bedrock or
+GCP provider, and otherwise sends the system prompt as the request's first
+item and the tools in its `tools`; images keep the detail they were sent with
+in its records. It plays scripted responses (`text`, `reasoning`,
+`tool_calls`, `codex_tool`, `undeclared_tool`, `mixed_undeclared_tool`,
+`follow_up`, `follow_up_retry`, `upstream_unauthorized`, `config_error`,
+`thread_start_drift`, `mcp_startup_status`, `mcp_startup_late`,
+`mcp_startup_after_turn`, `no_echoes`, `slow_inject`,
+`unresponsive_turn_start`, `stall`, `silent`, `slow_interrupt`,
+`overloaded_interrupt`, `overloaded_unsubscribe`, `turn_start_answer_lost`,
+`unknown_item`, `raw_items`, `bad_request_seals`, `usage_limit`,
+`rate_limited`, `stream_retry`, `mcp_startup_stubborn`,
+`echo_extra_developer`, `echo_functions_namespace`, `echo_changed`,
+`changed_output`, `raw_events_refused`, `notify_canary`,
+`leak_developer_instructions`, `held_calls_reversed`, `dies_first`,
+`mcp_startup_scoped`, `mcp_startup_dotted`) instead of calling an upstream,
+sends a call's `item/tool/call` request as soon as its item completes, as
+Codex does, and closes every connection on `drop`. `--fake-version` sets the
+version it reports. Run as `app-server`, it serves one client over standard
+input and output, as `codex app-server` does for calibration, and samples by
+posting to the `base_url` its home's `config.toml` gives the thread's
+provider, playing the server-sent events back with Codex's retries off;
+`Fake::codex` writes a `codex` script that reports a version and runs it that
+way, logging each run, so the calibration tests count runs and read the
+private server's violations. The crash test runs this test binary's ignored
+`crash_child` as a child process, kills it with `SIGKILL` while it holds a
+held session thread and an unleased idle thread, and checks that the idle
+thread unloaded with the connection and that a new pipe's sweep releases the
+busy one. The error scenarios put fake credentials in Codex's error text,
+which no Quip error may carry. `QUIP_UPDATE_GOLDENS=1` rewrites the goldens in
+`tests/fixtures/external/codex_pipe/`: `thread_start`, `projection` (a history
+with every element of CP §6.1, including replay records and seals for this
+endpoint and model, another model and another endpoint) and `codex_records`
+(Codex's records of it in the shapes the spike's captures of the real binary
+show, history metadata and original image detail included, with every
+normalization, which the audit must accept).
+
+`tests/codex_pipe_real.rs` is the real-binary offline gate (CP §19.3), opt-in
+and zero tokens: with `QUIP_CODEX_PIPE_REAL_CODEX` naming an installed
+`codex`, it takes the bundled catalog from `codex debug models --bundled`
+under a temporary `CODEX_HOME`, calibrates the first Lite model and the
+first other one, and on a private `codex app-server` with a temporary home
+holding a global `AGENTS.md` checks that a fresh thread echoes an injected
+message after exactly the scaffold the audit expects, each echo with the
+metadata fields the fake and the goldens give its kind. On macOS `codex` runs
+under `sandbox-exec` with every outbound connection denied but loopback and
+Unix sockets (`QUIP_CODEX_PIPE_REAL_UNSANDBOXED=1` turns that off), which
+checks that calibration needs nothing else. It never touches the real
+`CODEX_HOME`, daemon or account. Without the variable it passes at once.
+
+```sh
+QUIP_CODEX_PIPE_REAL_CODEX="$(command -v codex)" \
+    cargo test -p quip-models --all-features --test codex_pipe_real -- --nocapture
+```
+
+### The Codex pipe
+
+A login only Codex can use, a ChatGPT sign-in, an API key in Codex's
+credential store or an access-token login, goes through the Codex pipe
+while the user's Codex daemon runs (`codex app-server daemon start`); a
+credential Quip can send itself stays direct. `docs/providers/codex-pipe.md`
+is the user's page; the design is `codex-pipe-transport.md` (CP).
+
+```toml
+[providers.codex]
+transport = "auto"            # auto | direct | codex-pipe (forced, for testing)
+
+[providers.codex.pipe]
+enabled = true                # false: never connect to the daemon
+max_concurrent = 0            # 0: 2 for ChatGPT logins, 4 otherwise
+max_live_threads = 4
+idle_ttl = "10m"              # 10s to 24h
+session_threads = true
+service_tier = "default"      # default | inherit | fast | flex
+```
+
+- **Selection.** `quip_external_config::codex::transport::choose` is the
+  rule, over the resolver's code, the two settings and the daemon socket's
+  presence, which the runtime probes by files only, at most once every 10 s
+  per home (`codex_pipe::Pipes::presence`). Codex's default provider with
+  no visible credential is refined first: the chat's next model listing or
+  request reads `account/read {refreshToken: false}` through the pipe
+  (`ExternalProviders::prepare_codex`, at most 5 s; a failure stands 10 s),
+  then resolves again.
+- **Routes.** `ReadyCodex` holds either the direct `ResponsesProvider` or a
+  `PipeRoute`: the home's shared `CodexPipe`, the login kind, the provider
+  id, the pure catalog written under `$QUIP_STATE/codex-pipe/catalog` for
+  exactly the listed models, and the MCP servers to disable. A route builds
+  `CodexPipeSettings` with the chat's effort, summary, verbosity, tier,
+  seals and session key, and `report_notices` on.
+- **Notice.** The first route per `CODEX_HOME` realpath, kind and notice
+  version carries the one-time notice in `InferenceRoute.notices`; the
+  executor puts it, with the pipe's own notices, on `TurnPreview.notices`.
+  `$QUIP_STATE/provider-notices.json` holds only digests of what was shown
+  (`notices::NoticeStore`). A notice counts as shown once the daemon has
+  written an answer that hands a client the preview holding it: a
+  `GetTurnPreview` answer, or a `WaitEvents` answer whose page reached the
+  chat's head. `GetTurnPhase`, which `quip rpc`'s `get_state` uses, reads a
+  run's phase without handing the preview over. The TUI, print mode, JSON
+  mode and `quip rpc` each show every notice once per run attempt.
+- **Tests.** Selection, permits, the notice and refinement are unit tests
+  in `quip-runtime` with a fake presence and login (the test-only
+  `Pipes.fake`); a failed read is exercised against a temporary
+  `CODEX_HOME` with no socket. The account cache is tested against
+  `quip-fake-codex-appserver` (`crates/quip-models/tests/codex_pipe_login.rs`).
+  The CLI's lines are tested with a temporary HOME and state; nothing
+  connects to a real daemon.
+
+### The Claude-session transport
+
+A login only Claude Code can use, a claude.ai subscription or
+`CLAUDE_CODE_OAUTH_TOKEN`, goes through the claude-session steps above once
+`[providers.claude] enabled` is `auto` or `on`; a credential Quip can send
+itself stays direct. `docs/providers/claude-session.md` is the user's page;
+the design is `claude-cli-transport.md` (CT).
+
+```toml
+[providers.claude]
+transport = "auto"            # auto | direct | claude-session (forced, for testing)
+
+[providers.claude.session]
+enabled = "auto"              # auto: subscription and setup token | on: also the opt-in kinds | off
+setting_sources = "none"      # none | user (hooks and plugins off)
+max_concurrent = 0            # 0: 2 for subscription kinds, 4 otherwise
+audit = "records"             # records | debug-log
+```
+
+- **Selection.** `quip_external_config::claude::transport::choose` is the
+  rule, over the login kind, the two settings and whether a credential,
+  endpoint or transport variable comes from the user settings' `env`
+  block. `claude.no_usable_credential` is refined first: the chat's next
+  model listing or request runs `claude auth status --json` (labels only)
+  through `profile::ProfileChecks`, cached ten minutes per binary, config
+  dir and environment digest, then chooses again. A step of Claude Code's
+  own login (subscription, credential-store key) refused as
+  `claude.session_not_signed_in` marks the config dir (`Sessions::observer`),
+  bumps the session epoch so the cached resolution is rebuilt, and the next
+  route forgets that dir's answer and asks again. A refused setup token
+  (`claude.session_token_refused`) or forced credential
+  (`claude.session_credential_refused`) says how to fix that instead and
+  marks nothing, since `auth status` can't tell (`ClaudeSessionSettings::login_kind`). A failed `auth status`
+  leaves the verdict and its guidance. `off` never spawns `claude -p` and
+  refines nothing, so `claude auth status` runs for a chat only to settle an
+  Anthropic profile on disk (EP §4.2.4 step 3), as with the transport on;
+  the off sentence (`claude.session_off`) joins the reason once an explicit
+  check or Recheck has named the login. Direct kinds never spawn `claude
+  -p`. The CLI's reports apply the
+  same rule and refinement (`report.rs`), and, as the daemon, neither while
+  `[providers.claude] enabled = "off"`.
+- **Routes.** `ReadyClaude` holds either the direct `AnthropicProvider` or a
+  `SessionRoute` (`execution/external/claude_session.rs`): the login kind,
+  the plan, the binary, its version (`claude --version` through the shared
+  caching spawner), the config dir, the endpoint key, the user's
+  `cleanupPeriodDays` and enabled plugins, and the usage memory. A step
+  builds `ClaudeSessionSettings` with the chat's effort, display, output
+  limit and window, the profile, the setting sources, the audit, the
+  overlay values, the known secrets, the version, the chat's start date
+  (the session id's UUIDv7 time), the seals and an observer. The session
+  host and its gate are made on first use; a failure is
+  `claude.session_state`.
+- **Permits.** The transport's semaphores are apart from the direct
+  path's: one sized `max_concurrent` that every login shares when it is set,
+  else one of 2 for the subscription kinds and one of 4 for the others
+  (`PermitClass`), so subscription steps never get more than 2 however other
+  logins' routes interleave. Each is shared by chats, goals, subagents and
+  summaries; a new size takes effect for steps that start after it. The
+  Codex pipe's permits work the same way, with 2 for ChatGPT logins.
+- **Rate limits.** The observer keeps each `rate_limit_event`'s utilization
+  per config dir and puts it on `ProviderTransport.plan_usage` (the
+  five-hour window, then the most used weekly one), which `/login` and the
+  `/model` detail line show; the footer keeps its fixed fields. An
+  `allowed_warning` streams one notice per window and reset time, from the
+  first step whose events reach a user: a summary or compaction step
+  (`report_notices` off) keeps the usage and leaves the warning. A
+  `rejected` event fails the step `QuotaExhausted` with `resets_at`.
+- **Notice.** The first route per config dir, kind and notice version
+  carries the one-time notice (`claude.session_notice`), as does a route
+  that loads user settings (`claude.session_user_settings`, keyed by the
+  variable). `notices::Offers`, shared with the Codex pipe, keeps an offered
+  notice due until the daemon hands a client a `TurnPreview` holding it, as
+  for the Codex pipe, and records only digests in
+  `$QUIP_STATE/provider-notices.json`. `quip provider show`,
+  `session` and doctor repeat its text on request, and `quip setup` lists a
+  served login as `Claude: ready, Claude subscription via Claude session`
+  with the text under it, before asking whether to show Claude's models.
+- **Tests.** The selection matrix, the notice, the route's settings, the
+  `auth status` cache and its rerun, and rate-limit events are unit tests in
+  `quip-runtime` (`claude_session.rs`) against the fake `claude` with a
+  temporary `HOME`, `CLAUDE_CONFIG_DIR` and state; the observer is in
+  `crates/quip-models/tests/claude_session_gate.rs`; the CLI's lines and the
+  print and JSON notice are tested in `quip-cli` with temporary dirs. A
+  daemon test (`turn_execution/claude.rs`) takes the notice from a
+  subscription chat's route through the executor to the turn's preview and
+  `notices_delivered`, against the fake `claude` with a claude.ai answer.
+
 ### Provider commands
 
 `quip provider` reports what a chat started in the current directory would
@@ -4553,7 +5306,29 @@ query, never a credential value.
 quip provider list [--json]
 quip provider show claude|codex [--cwd DIR | --session ID] [--json]
 quip provider check [claude|codex] [--cwd DIR]
+quip provider session claude [--cwd DIR] [--json]
+quip provider doctor claude|codex [--cwd DIR] [--release]
 ```
+
+For Claude, `show` adds the Claude-session transport (`session` in
+`--json`: the rule's choice, the login kind and label, the profile, the
+binary and the one-time notice's text) and repeats the notice.
+`check` and `doctor` add `providers.claude.transport`, `.session_version`
+(older than 2.1.299 fails, untested is a notice), `.calibration` (the
+binary's record), `.hooks` (managed hooks run in every step), and
+`.leftovers` (an ended daemon's step directories, whatever the settings);
+`doctor` adds `.session_notice`. `session claude` gathers the status (in
+use, blocked, off, or why not used), the reason, the settings, the login,
+profile, binary, permits and audit, these lines, the notice, and how to
+turn the transport off, or on when it is off; it sends nothing.
+
+For Codex, `show` adds the transport, the daemon socket's state, the login
+the pipe read, the global AGENTS.md block (path, size, SHA-256 prefix) and
+any `[otel]` table, without connecting. `check` and `doctor` connect when
+the socket is there: `providers.codex.daemon` (version, tested or not),
+`.originator` (a notice when Quip set it), `.agents`, `.otel` and
+`.leftovers`; `doctor codex --release` releases the threads an ended Quip
+left (`providers.codex.release`).
 
 - `list` prints one row per provider: `enabled`, a status (`ready`,
   `disabled` or `unavailable`) and a detail, which is the credential and
@@ -4583,6 +5358,15 @@ quip provider check [claude|codex] [--cwd DIR]
   refused.
   It exits 3 when Claude is unusable or off in settings, 8 when the endpoint
   does not answer and 9 when it rejects the credential; a 5xx is a notice.
+  A login the Claude-session transport serves but whose every request its
+  gate refuses (a Claude Code older than 2.1.299, or a failed calibration
+  record that the detected version doesn't replace) is unusable too:
+  `ClaudeReport::gate_session` applies `claude_session::standing_block`, so
+  `check` exits 3 and `show`, `list`, `session`, `quip setup` and the
+  daemon's resolution (`/login`, `/model`) name `claude.session_version` or
+  `claude.session_calibration_failed` instead of ready. `check codex` exits
+  3 the same way when the pipe serves the login and the daemon is older
+  than the pipe's minimum (`codex.pipe_version`).
   With Claude off, `quip provider check` alone prints that it is disabled
   and runs nothing; `quip provider check claude` checks it anyway and still
   exits 3 when everything answers.
@@ -6304,7 +7088,9 @@ deltas taken exactly from the previews' byte offsets, with `resync {reason:
 each block with the stored content, giving a block no preview streamed its
 start there, and later previews of that stream are ignored. Records from the
 journal carry its `seq`. Quip's own records are `run_state` for a run waiting
-without a retry, `session_archived`, `session_unarchived`, `model_changed`,
+without a retry, `notice {level: "warning", text}` for each one-time notice of
+a provider transport that the live run's previews carry, once per run attempt,
+`session_archived`, `session_unarchived`, `model_changed`,
 `branch_changed`, followed by `resync {reason: "branch_changed"}` when a reply
 was streaming, `goal_changed` and, under `subscribe {journal: true}`,
 `journal_event` with each event in its native form. Images in events are blob
@@ -7610,13 +8396,14 @@ cargo tree -p quip-hello-extension --edges normal --prefix none --format '{p} fe
 Repeat the checks and isolated TUI build with `cargo +1.89.0` when changing
 features or dependencies.
 The runtime's normal client dependency tree must exclude `quip-store`,
-`quip-agent`, and `quip-models`. The SDK must also exclude
+`quip-agent`, `quip-models`, and `quip-codex-pipe`. The SDK must also exclude
 `quip-runtime`, the MCP client, and native search/process libraries. CI verifies
 these trees and checks that only the requested root feature is enabled. Keep the
 dependency exclusions current as native tools and MCP gain dependencies; the SDK
 must stay usable without either implementation. The example extension builds by
 itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
-the runtime, Tokio, the MCP client, and native search/process libraries.
+the runtime, the Codex pipe, Tokio, the MCP client, and native search/process
+libraries.
 
 `quip-cli` enables the `mirror` feature of `quip-models`, and the daemon
 (`quip daemon run`) is the same binary, so no feature boundary keeps the
@@ -7626,7 +8413,8 @@ Pirate Face fallback out of it. CI instead fails if `quip-cli`'s
 daemon job cannot show the privacy notice.
 
 The TUI's normal, build, and development dependency trees must exclude
-`quip-agent`, `quip-store`, `quip-models`, and `quip-tools`. Its
+`quip-agent`, `quip-store`, `quip-models`, `quip-tools`, and
+`quip-codex-pipe`. Its
 `quip-runtime` dependency must enable exactly the `client` feature. CI builds
 the TUI separately and checks all three dependency kinds so test helpers cannot
 silently pull execution back into the terminal client.

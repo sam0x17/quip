@@ -325,8 +325,8 @@ pub(super) enum Compacted {
     Transient(ModelFailure),
 }
 
-/// The text, reasoning or argument bytes of a model event. A block boundary
-/// and a thinking block's opaque seal carry none.
+/// The text, reasoning or argument bytes of a model event. A block boundary,
+/// a thinking block's opaque seal and a provider's notice carry none.
 fn event_bytes(event: &ModelEvent) -> usize {
     match event {
         ModelEvent::Text(text) | ModelEvent::Thinking(text) => text.len(),
@@ -334,7 +334,8 @@ fn event_bytes(event: &ModelEvent) -> usize {
         ModelEvent::Usage(_)
         | ModelEvent::Finish(_)
         | ModelEvent::Boundary(_)
-        | ModelEvent::Seal(_) => 0,
+        | ModelEvent::Seal(_)
+        | ModelEvent::Notice(_) => 0,
     }
 }
 

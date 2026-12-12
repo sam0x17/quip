@@ -131,22 +131,74 @@ impl EndpointKey {
         let port = base
             .port
             .unwrap_or(if base.scheme == "https" { 443 } else { 80 });
+        Self::of(
+            family,
+            &format!("{}://{}:{port}{}", base.scheme, base.host, base.path),
+        )
+    }
+
+    /// The codex-pipe transport's key (CP §6.3): the Responses family and
+    /// `codex-pipe://<sha16 of CODEX_HOME's real path>/<provider id>`. Two
+    /// homes, or two providers in one home, never share seals, and a pipe
+    /// seal never replays on the direct path, nor a direct one on the pipe.
+    pub fn codex_pipe(codex_home: &Path, provider_id: &str) -> Self {
+        let home = codex_home_key(codex_home);
+        Self::of(
+            Family::OpenAiResponses,
+            &format!("codex-pipe://{home}/{provider_id}"),
+        )
+    }
+
+    /// The claude-session transport's key (CT §6.2): the Anthropic family
+    /// and `claude-session://<sha16 of the config dir's real path>/<profile>/
+    /// <ANTHROPIC_BASE_URL host, or "default">`. Its seals never replay on
+    /// the direct path, nor a direct one on the transport, and two config
+    /// dirs, profiles or hosts never share them.
+    pub fn claude_session(config_dir: &Path, profile: &str, host: Option<&str>) -> Self {
+        let dir = realpath_key(config_dir);
+        let host = host.unwrap_or("default");
+        Self::of(
+            Family::Anthropic,
+            &format!("claude-session://{dir}/{profile}/{host}"),
+        )
+    }
+
+    fn of(family: Family, url: &str) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"quip-endpoint-v1\n");
         hasher.update(family.as_str().as_bytes());
         hasher.update(b"\n");
-        hasher.update(format!("{}://{}:{port}{}", base.scheme, base.host, base.path).as_bytes());
-        let digest = hasher.finalize();
-        let mut key = String::with_capacity(16);
-        for byte in &digest[..8] {
-            key.push_str(&format!("{byte:02x}"));
-        }
-        Self(key)
+        hasher.update(url.as_bytes());
+        Self(hex16(&hasher.finalize()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The first 16 hex characters of the SHA-256 of `codex_home`'s real path
+/// (the path itself when it can't be resolved): how the codex-pipe
+/// transport tells `CODEX_HOME`s apart in seals and leases (CP §6.3, §14.2).
+pub(crate) fn codex_home_key(codex_home: &Path) -> String {
+    realpath_key(codex_home)
+}
+
+/// The first 16 hex characters of the SHA-256 of `path`'s real path, or of
+/// the path itself when it can't be resolved.
+fn realpath_key(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    hex16(&Sha256::digest(real.as_os_str().as_bytes()))
+}
+
+/// The first 16 hex characters of a digest.
+fn hex16(digest: &[u8]) -> String {
+    let mut key = String::with_capacity(16);
+    for byte in &digest[..8] {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
 }
 
 impl fmt::Debug for EndpointKey {

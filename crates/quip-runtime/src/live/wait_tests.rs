@@ -162,18 +162,32 @@ impl Fixture {
     ) -> JoinHandle<Result<EventWait, ProtocolError>> {
         let fixture = self.clone();
         tokio::spawn(async move {
-            wait_events(&fixture.journal, Some(&fixture.previews), request).await
+            written(wait_events(&fixture.journal, Some(&fixture.previews), request).await)
         })
     }
 
     async fn wait(&self, request: WaitEvents) -> Result<EventWait, ProtocolError> {
-        timeout(
-            WAIT,
-            wait_events(&self.journal, Some(&self.previews), request),
+        written(
+            timeout(
+                WAIT,
+                wait_events(&self.journal, Some(&self.previews), request),
+            )
+            .await
+            .unwrap(),
         )
-        .await
-        .unwrap()
     }
+}
+
+/// The answer, delivering its notices as the daemon does once it is written.
+fn written(
+    answer: Result<(EventWait, Option<Delivery>), ProtocolError>,
+) -> Result<EventWait, ProtocolError> {
+    answer.map(|(wait, delivery)| {
+        if let Some(delivery) = delivery {
+            delivery.deliver();
+        }
+        wait
+    })
 }
 
 fn after(session_id: SessionId, after: EventSequence) -> WaitEvents {
@@ -213,6 +227,7 @@ fn preview(lease: RunLease, stream_id: &str, revision: u64) -> TurnPreview {
         tools: Vec::new(),
         usage: TokenUsage::default(),
         truncated: false,
+        notices: Vec::new(),
         text_offset: 0,
         thinking_offset: 0,
         settings_keys: None,
@@ -604,6 +619,57 @@ async fn a_preview_is_withheld_until_the_page_reaches_the_chats_head() {
     assert_eq!(heads.preview, Some(snapshot));
 }
 
+/// A preview withheld because the page stopped short of the chat's head
+/// hands its notices to nobody. The answer that holds it carries their
+/// delivery, which the run's receipt hears only once it is made.
+#[tokio::test]
+async fn only_an_answered_preview_carries_the_delivery_of_its_notices() {
+    let fixture = Fixture::new();
+    let id = fixture.create().await;
+    let renamed = fixture.rename(id, "renamed").await;
+    let lease = RunLease {
+        run_id: RunId::new(),
+        epoch: 1,
+    };
+    let heard = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let receipt: crate::live::NoticeReceipt = {
+        let heard = heard.clone();
+        Arc::new(move |notices: &[String]| heard.lock().unwrap().push(notices.to_vec()))
+    };
+    let snapshot = TurnPreview {
+        notices: vec!["Quip is using the Codex pipe.".into()],
+        ..preview(lease, "ahead", 1)
+    };
+    fixture
+        .previews
+        .begin_with(lease, Some(receipt))
+        .observe(&snapshot);
+    let watching = |after_event| WaitEvents {
+        limit: 1,
+        preview: Some(PreviewWatch {
+            run_id: lease.run_id,
+            after: None,
+        }),
+        ..after(id, after_event)
+    };
+    let answer = |request| {
+        timeout(
+            WAIT,
+            wait_events(&fixture.journal, Some(&fixture.previews), request),
+        )
+    };
+    let (partial, delivery) = answer(watching(0)).await.unwrap().unwrap();
+    assert!(partial.preview.is_none() && delivery.is_none());
+    let (rest, delivery) = answer(watching(renamed.last_event - 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rest.preview, Some(snapshot.clone()));
+    assert!(heard.lock().unwrap().is_empty());
+    delivery.expect("the answered preview's notices").deliver();
+    assert_eq!(*heard.lock().unwrap(), [snapshot.notices]);
+}
+
 #[tokio::test]
 async fn a_stopped_journal_ends_the_wait() {
     let fixture = Arc::new(Fixture::new());
@@ -632,7 +698,7 @@ async fn a_daemon_without_previews_waits_on_commits_alone() {
         run_id: RunId::new(),
         epoch: 1,
     };
-    let idle = timeout(
+    let (idle, delivery) = timeout(
         WAIT,
         wait_events(
             &fixture.journal,
@@ -650,5 +716,5 @@ async fn a_daemon_without_previews_waits_on_commits_alone() {
     .await
     .unwrap()
     .unwrap();
-    assert!(idle.timed_out && idle.preview.is_none());
+    assert!(idle.timed_out && idle.preview.is_none() && delivery.is_none());
 }

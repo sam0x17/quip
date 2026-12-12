@@ -257,6 +257,7 @@ async fn the_synthetic_conversation_matches_its_golden() {
                     item: ItemTag {
                         id: Some("msg_synth".into()),
                         phase: Some("commentary".into()),
+                        replay: None,
                     }
                     .boxed(),
                 },
@@ -269,6 +270,7 @@ async fn the_synthetic_conversation_matches_its_golden() {
                     item: ItemTag {
                         id: Some("fc_synth".into()),
                         phase: None,
+                        replay: None,
                     }
                     .boxed(),
                 },
