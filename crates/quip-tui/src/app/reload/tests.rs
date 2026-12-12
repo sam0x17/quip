@@ -1159,6 +1159,66 @@ fn a_reload_applies_the_keybindings_and_themes_before_its_status() {
 }
 
 #[test]
+fn a_reload_applies_the_saved_terminal_table_before_the_theme() {
+    use crate::terminal_caps::{Detector, Environment, ImageProtocol, TerminalCapabilities};
+    use quip_types::AutoBool;
+    let config = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = themed_chat(config.path());
+    app.detect_terminal(Detector::new(
+        Environment::of(&[("KITTY_WINDOW_ID", "1")]),
+        || panic!("tmux is asked only inside tmux"),
+    ));
+    app.apply_theme();
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0x00, 0xff, 0x88)));
+
+    // The saved table is read with the settings, and kept when they cannot
+    // be read.
+    assert_eq!(
+        client_load(config.path(), Some(&saved("mint"))).terminal,
+        Some(TerminalPreferences::default())
+    );
+    assert_eq!(client_load(config.path(), Some(&Unreadable)).terminal, None);
+    assert_eq!(client_load(config.path(), None).terminal, None);
+
+    let mut client = client_load(config.path(), Some(&saved("mint")));
+    let terminal = TerminalPreferences {
+        hyperlinks: AutoBool::Off,
+        true_color: AutoBool::Off,
+        ..TerminalPreferences::default()
+    };
+    client.terminal = Some(terminal);
+    reload_with(&mut app, &tx, client);
+    // Nothing changes before the daemon answers.
+    assert!(app.capabilities.true_color);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(app.preferences.ui.terminal, terminal);
+    assert_eq!(
+        app.capabilities,
+        TerminalCapabilities {
+            images: Some(ImageProtocol::Kitty),
+            true_color: false,
+            hyperlinks: false,
+        }
+    );
+    // The theme is drawn from the 256-color palette.
+    assert!(
+        matches!(role("accent").fg, Some(Color::Indexed(_))),
+        "{:?}",
+        role("accent").fg
+    );
+
+    // Settings that cannot be read keep the table in use.
+    let client = client_load(config.path(), Some(&Unreadable));
+    reload_with(&mut app, &tx, client);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(app.preferences.ui.terminal, terminal);
+    assert!(!app.capabilities.true_color);
+}
+
+#[test]
 fn a_reload_keeps_use_theme_and_the_setting_when_settings_cannot_be_read() {
     let config = tempfile::tempdir().unwrap();
     let (tx, _rx) = mpsc::channel(8);

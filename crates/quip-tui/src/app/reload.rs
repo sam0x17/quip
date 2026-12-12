@@ -24,7 +24,7 @@ use crate::{
 use quip_runtime::RuntimePaths;
 use quip_types::{
     Appearance, DiagnosticSeverity, McpReload, ResourceCollision, ResourceDiagnostic,
-    ResourceReload, ResourceScope, SessionId, TurnPhase,
+    ResourceReload, ResourceScope, SessionId, TerminalPreferences, TurnPhase,
 };
 use ratatui::text::Line;
 use std::{path::PathBuf, sync::Arc};
@@ -53,6 +53,9 @@ pub(crate) struct ClientLoad {
     /// The saved appearance with its theme setting, or `None` when the
     /// settings could not be read, which keeps the current one.
     pub(crate) appearance: Option<Appearance>,
+    /// The saved `[ui.terminal]`, or `None` when the settings could not be
+    /// read, which keeps the current one.
+    pub(crate) terminal: Option<TerminalPreferences>,
     /// The keybinding file read again.
     pub(crate) keybindings: Keybindings,
     /// The theme files loaded again, in precedence order.
@@ -90,6 +93,9 @@ impl ClientLoad {
     /// read, and the presentation files `loaded` with them.
     pub(crate) fn new(settings: Option<Snapshot>, loaded: presentation::Loaded) -> Self {
         Self {
+            terminal: settings
+                .as_ref()
+                .map(|settings| settings.preferences.ui.terminal),
             appearance: settings.map(|settings| settings.draft.appearance),
             keybindings: loaded.keybindings,
             resources: theme_resources(&loaded.themes),
@@ -378,6 +384,11 @@ impl App {
             // The keybinding file read again. A file that cannot be read
             // keeps the keymap in use.
             self.apply_keybindings(client.keybindings);
+            // What the terminal can show, with the saved `[ui.terminal]`, so
+            // the theme below draws with its 24-bit color.
+            if let Some(terminal) = client.terminal {
+                self.apply_terminal_preferences(terminal);
+            }
             // The theme files and the saved setting read again, with
             // `--use-theme` kept, and the terminal asked for its colors
             // again, keeping those it reported before.

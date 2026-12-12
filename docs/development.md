@@ -339,7 +339,7 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` except `ui.terminal.show_images` and `ui.terminal.image_width_cells`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` except `ui.terminal.show_images` and `ui.terminal.image_width_cells`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui.terminal]` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
@@ -6960,6 +6960,9 @@ startup, and again at `/reload`, for its foreground, background and 16 palette
 colors. It draws with ANSI fallback colors until they first arrive, then
 repaints everything, including saved Markdown, with colors solved from them. A
 color the terminal does not report again at `/reload` keeps its earlier value.
+Colors are drawn in 24-bit where the terminal shows it and from the 256-color
+palette otherwise; [Terminal preferences](#terminal-preferences) says how Quip
+tells and how to override it.
 Transcript notices and labels use these theme tokens: status and history
 notices, truncation notes and imported-entry notes use `dim`, interrupted
 output `error`, unexecuted tool fragments `warning`, and the labels of custom
@@ -7575,8 +7578,10 @@ and its styled text as a JSON string, then the messages of the loaded history
 page, one JSON object per line. Each row is recorded as drawn, cut at the
 terminal width, so no `w=` exceeds the width. It also records the
 client version, protocol,
-layout, `TERM`, `TERM_PROGRAM`, whether colors are 24-bit, and the attached
-chat, branch and run. Nothing is fetched for the log, so stored images and
+layout, `TERM`, `TERM_PROGRAM`, what the terminal can show as
+[Terminal preferences](#terminal-preferences) resolves it (the inline image
+protocol or `none`, and whether OSC 8 hyperlinks and 24-bit color are on), and
+the attached chat, branch and run. Nothing is fetched for the log, so stored images and
 large text stay blob references. A message whose line passes 1 MiB keeps only
 its ID and size, and the messages end with `<truncated>` at 64 MiB. The log is
 not redacted: it holds the transcript as shown, though no environment values
@@ -8215,7 +8220,8 @@ rebuilt: earlier status, warning and error lines leave the transcript, a Show
 thinking choice changed in the settings file since this terminal last applied
 or saved one takes effect, while a Ctrl+T choice whose save was refused (for
 example without a settings file) and the Ctrl+O state stay, the keymap and
-the theme files are replaced and the saved theme applies, with `--use-theme`
+the theme files are replaced, the saved `[ui.terminal]` applies and then the
+saved theme, with `--use-theme`
 kept and the fallback notice for a theme that cannot load, the terminal asks
 for its colors again and keeps the earlier value of any it does not report,
 and the startup listing, with its `[Theme conflicts]`, and the slash menu
@@ -8252,7 +8258,8 @@ Chat terminals read the `[ui]` table of `~/.quip/settings.toml` when they
 start. The **Terminal interface** page of `/settings` changes it at once in
 the terminal that uses it. `quip settings set`, as in `quip settings set
 ui.quiet_startup true`, or an edit of the file changes them for terminals
-started afterward; an open chat keeps the values it started with. If the
+started afterward; an open chat keeps the values it started with, except
+`[ui.terminal]`, which `/reload` reads again. If the
 settings cannot be read, the terminal uses the defaults and says why once a
 chat opens.
 
@@ -8264,6 +8271,54 @@ chat opens.
 | `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out the row that counts the loaded skills, prompts, extensions and context files, and their `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections even with Ctrl+O. It still shows a row of counts for each diagnostic section with something to report, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`, and the project trust's row, and Ctrl+O shows those sections in full. With `false` the listing also counts what loaded, and Ctrl+O lists every section |
 | `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
+
+`[ui.terminal]` says what the terminal can show, over what Quip detects:
+
+| Key | Values | Effect |
+|---|---|---|
+| `true_color` | `"auto"` (default), `true`, `false` | 24-bit color. Off, the theme's colors are drawn from the 256-color palette |
+| `hyperlinks` | `"auto"` (default), `true`, `false` | OSC 8 hyperlinks. The terminal draws no links yet; `/debug` reports the value |
+| `images` | `"auto"` (default), `"kitty"`, `"iterm2"`, `false` | The inline image protocol. Images are not drawn inline yet; `/debug` reports the value |
+| `show_images` | `true` (default), `false` | Whether tool results show their images inline. Saved for inline images; nothing reads it yet, so its apply class is `unused` |
+| `image_width_cells` | 1 to 512, default 60 | The widest an inline image is drawn, in cells. Saved likewise, apply class `unused` |
+
+When it starts, the terminal recognizes itself from its environment, in this
+order:
+
+- Inside tmux (`TMUX` set, or a `TERM` that starts with `tmux`): no images,
+  and links only when `tmux display-message -p '#{client_termfeatures}'` lists
+  `hyperlinks`. tmux is asked once, for at most 250 ms, and not at all when
+  `QUIP_HYPERLINKS` or `hyperlinks` decides.
+- Under screen (a `TERM` that starts with `screen`): neither images nor links,
+  and 24-bit color only with a `TERM` that ends in `-direct`, because screen
+  draws it only with its own `truecolor` option.
+- herdr (`TERM_PROGRAM=herdr`), checked before the variables an outer terminal
+  leaves in its panes: kitty images and links.
+- rex, Orca with `ORCA_IMAGE_PROTOCOL=kitty`, kitty (`KITTY_WINDOW_ID` or
+  `TERM_PROGRAM=kitty`), Ghostty (`TERM_PROGRAM`, a `TERM` with `ghostty`, or
+  `GHOSTTY_RESOURCES_DIR`), WezTerm (`WEZTERM_PANE` or `TERM_PROGRAM`) and Warp
+  (`TERM_PROGRAM=WarpTerminal`, `WARP_SESSION_ID` or
+  `WARP_TERMINAL_SESSION_UUID`): kitty images, links and 24-bit color.
+- iTerm2 (`ITERM_SESSION_ID` or `TERM_PROGRAM=iTerm.app`): iTerm2 images,
+  links and 24-bit color.
+- Windows Terminal (`WT_SESSION`), Alacritty (`TERM_PROGRAM`, a `TERM` that
+  starts with `alacritty`, or `ALACRITTY_WINDOW_ID`), VS Code and Zed: links
+  and 24-bit color.
+- JetBrains terminals (`TERMINAL_EMULATOR=JetBrains-JediTerm`): 24-bit color.
+- Any other terminal: neither images nor links, since a terminal that
+  swallows OSC 8 would hide a link's target.
+
+Inside tmux, under screen, under herdr and in an unknown terminal, 24-bit
+color needs `COLORTERM=truecolor` or `24bit`, or a `TERM` that ends in
+`-direct`. The values of `TERM`, `TERM_PROGRAM`, `TERMINAL_EMULATOR` and
+`COLORTERM` compare without case, and a variable set to nothing counts as
+unset.
+`QUIP_HYPERLINKS` and `QUIP_TRUE_COLOR` (`1` or `0`) and `QUIP_IMAGE_PROTOCOL`
+(`kitty`, `iterm2`, or `none` or `0` for no images, in any case) replace what
+was detected; other values are ignored. Each `[ui.terminal]` value other than
+`"auto"` replaces both, so a protocol named there applies even inside tmux or
+screen. `/reload` applies a changed `[ui.terminal]`, and a change of 24-bit
+color redraws the theme.
 
 Some rows of `/settings` save at once instead of with the draft. Each is the
 only writer of its key in the panel:

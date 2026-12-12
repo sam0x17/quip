@@ -55,6 +55,7 @@ use crate::{
     palette::Probe,
     presentation,
     terminal::TerminalGuard,
+    terminal_caps::{self, TerminalCapabilities},
     theme::{
         controller::{self, ThemeController},
         registry::Registry,
@@ -190,9 +191,10 @@ pub(crate) async fn run(
     );
     // `/reload` reads the theme files again with the same flags.
     app.presentation = presentation;
+    // What the terminal can show, from its environment and `[ui.terminal]`, before the first
+    // frame and the first theme.
+    app.detect_terminal(terminal_caps::Detector::current());
     let mut probe = Probe::query();
-    app.truecolor = probe.truecolor();
-    app.theme.set_truecolor(app.truecolor);
     app.apply_theme();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
@@ -672,8 +674,11 @@ struct App {
     /// Opening a chat clears the transcript's notices, so these are shown after that, ahead of
     /// the chat's history, where upstream shows them after its own picker.
     held_errors: Vec<String>,
-    /// Whether the terminal renders 24-bit color.
-    truecolor: bool,
+    /// What the terminal can show: inline images, OSC 8 links and 24-bit color.
+    capabilities: TerminalCapabilities,
+    /// Resolves `capabilities` again when `[ui.terminal]` changes. `run` sets it; without it,
+    /// as in tests, the capabilities stay as they are.
+    detector: Option<terminal_caps::Detector>,
     /// This run's theme flags, which `/reload` reads the theme files with again.
     presentation: crate::Presentation,
     /// The saved `theme_paths` the themes in use were loaded from, which `/reload` loads again
@@ -808,7 +813,8 @@ impl Default for App {
             copy_flash: false,
             theme: ThemeController::default(),
             held_errors: Vec::new(),
-            truecolor: false,
+            capabilities: TerminalCapabilities::default(),
+            detector: None,
             presentation: crate::Presentation::default(),
             theme_paths: Vec::new(),
             query_colors: false,
@@ -5152,8 +5158,8 @@ mod tests {
             names: Default::default(),
         });
         let mut probe = fixtures::probe(app.theme.reports().clone());
-        app.truecolor = probe.truecolor();
-        app.theme.set_truecolor(app.truecolor);
+        app.capabilities.true_color = true;
+        app.theme.set_truecolor(true);
         app.apply_theme();
         let fallback = cell_style(&mut app, 60, 20, "Prompt about opal");
         assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
@@ -5216,7 +5222,7 @@ mod tests {
             no_themes: false,
         });
         app.theme = ThemeController::new(themes, setting.map(str::to_owned), None, None);
-        app.truecolor = true;
+        app.capabilities.true_color = true;
         app.theme.set_truecolor(true);
         app.apply_theme();
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();

@@ -41,7 +41,11 @@ fn client(session: SessionId, branch: BranchId, run: RunId) -> Client {
         fullscreen: true,
         term: Some("xterm-kitty".into()),
         term_program: None,
-        truecolor: true,
+        capabilities: TerminalCapabilities {
+            images: Some(crate::terminal_caps::ImageProtocol::Kitty),
+            true_color: true,
+            hyperlinks: true,
+        },
         session: Some(session),
         branch: Some(branch),
         run: Some((run, RunState::Running)),
@@ -211,7 +215,7 @@ fn the_log_holds_the_upstream_three_parts_then_the_client_state() {
          \n\
          === Quip client state ===\n\
          version: {}  protocol: {PROTOCOL_VERSION}  mode: fullscreen\n\
-         term: TERM=xterm-kitty TERM_PROGRAM=  capabilities: images=none hyperlinks=false truecolor=true\n\
+         term: TERM=xterm-kitty TERM_PROGRAM=  capabilities: images=kitty hyperlinks=true truecolor=true\n\
          session: {session}  branch: {branch}  run: {run} running  scroll: 7  ephemeral: false\n",
         lines[0].width(),
         serde_json::to_string(&line_to_ansi(&lines[0], 100).0).unwrap(),
@@ -268,7 +272,7 @@ fn a_detached_client_names_no_session_and_escapes_its_terminal_variables() {
             fullscreen: false,
             term: Some("xterm\u{1b}[31m".into()),
             term_program: Some("iTerm.app".into()),
-            truecolor: false,
+            capabilities: TerminalCapabilities::default(),
             session: None,
             branch: None,
             run: None,

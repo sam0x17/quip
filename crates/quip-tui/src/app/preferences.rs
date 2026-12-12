@@ -6,8 +6,9 @@ use crate::{
     TerminalMode,
     editor::{Editor, EditorView},
     settings::Snapshot,
+    terminal_caps::Detector,
 };
-use quip_types::{QuietStartup, UiPreferences};
+use quip_types::{QuietStartup, TerminalPreferences, UiPreferences};
 use ratatui::text::{Line, Span};
 
 /// The `[ui]` preferences this terminal follows.
@@ -148,10 +149,46 @@ impl App {
     }
 
     /// Applies a `[ui]` table. The tree filter and the double-Escape action
-    /// are read when they are used, the editor padding at each frame.
+    /// are read when they are used, the editor padding at each frame. A
+    /// changed `[ui.terminal]` resolves what the terminal can show again, and
+    /// a change of 24-bit color draws the theme again.
     pub(super) fn apply_ui(&mut self, ui: UiPreferences) {
-        self.preferences.ui = ui;
+        let terminal = ui.terminal;
+        self.preferences.ui = UiPreferences {
+            terminal: self.preferences.ui.terminal,
+            ..ui
+        };
         self.input.menu.max_visible = MaxVisible::new(ui.autocomplete_max_visible);
+        if self.apply_terminal_preferences(terminal) {
+            self.apply_theme();
+        }
+    }
+
+    /// Detects what the terminal can show, with the `[ui.terminal]` read at
+    /// startup, and keeps `detector` to resolve it again when that changes.
+    /// The theme installed next uses its 24-bit color.
+    pub(super) fn detect_terminal(&mut self, detector: Detector) {
+        self.detector = Some(detector);
+        self.resolve_capabilities();
+    }
+
+    /// Applies a `[ui.terminal]` table. Returns whether 24-bit color changed,
+    /// which the theme takes the next time it is installed.
+    pub(super) fn apply_terminal_preferences(&mut self, terminal: TerminalPreferences) -> bool {
+        if terminal == self.preferences.ui.terminal {
+            return false;
+        }
+        self.preferences.ui.terminal = terminal;
+        let true_color = self.capabilities.true_color;
+        self.resolve_capabilities();
+        self.capabilities.true_color != true_color
+    }
+
+    fn resolve_capabilities(&mut self) {
+        if let Some(detector) = &mut self.detector {
+            self.capabilities = detector.resolve(&self.preferences.ui.terminal);
+            self.theme.set_truecolor(self.capabilities.true_color);
+        }
     }
 
     /// The status line takes a startup settings error once a chat opens.
@@ -303,6 +340,123 @@ mod tests {
         assert_eq!(MaxVisible::new(3).rows(), 3);
         assert_eq!(MaxVisible::new(20).rows(), 20);
         assert_eq!(MaxVisible::new(99).rows(), 20);
+    }
+
+    /// A chat drawn with the built-in `dark` theme, whose terminal is
+    /// recognized from `environment`, with tmux never asked.
+    fn chat_in(environment: &[(&'static str, &str)]) -> (tempfile::TempDir, App) {
+        use crate::{
+            terminal_caps::Environment,
+            theme::{
+                controller::ThemeController,
+                registry::{self, Sources},
+            },
+        };
+        let root = tempfile::tempdir().unwrap();
+        let registry = registry::build(&Sources {
+            config: &root.path().join("config"),
+            agent_dir: None,
+            home: None,
+            cwd: root.path(),
+            settings: &[],
+            cli: &[] as &[std::path::PathBuf],
+            no_themes: false,
+        });
+        let mut app = super::super::tests::attached();
+        app.theme = ThemeController::new(registry, Some("dark".into()), None, None);
+        app.detect_terminal(Detector::new(Environment::of(environment), || {
+            panic!("tmux is asked only inside tmux")
+        }));
+        app.apply_theme();
+        (root, app)
+    }
+
+    fn accent() -> Option<ratatui::style::Color> {
+        crate::palette::role("accent").fg
+    }
+
+    #[test]
+    fn the_terminal_table_resolves_what_the_terminal_shows_again_when_it_changes() {
+        use crate::terminal_caps::{ImageProtocol, TerminalCapabilities};
+        use quip_types::{AutoBool, ImageProtocolPreference};
+        use ratatui::style::Color;
+
+        // Before detection runs a table is kept, and changes nothing drawn.
+        let mut app = App::default();
+        let links = TerminalPreferences {
+            hyperlinks: AutoBool::On,
+            ..TerminalPreferences::default()
+        };
+        app.apply_ui(UiPreferences {
+            terminal: links,
+            ..UiPreferences::default()
+        });
+        assert_eq!(app.preferences.ui.terminal, links);
+        assert_eq!(app.capabilities, TerminalCapabilities::default());
+
+        let (_root, mut app) = chat_in(&[("TERM_PROGRAM", "iTerm.app")]);
+        assert_eq!(
+            app.capabilities,
+            TerminalCapabilities {
+                images: Some(ImageProtocol::Iterm2),
+                true_color: true,
+                hyperlinks: true,
+            }
+        );
+        let truecolor = accent();
+        assert!(matches!(truecolor, Some(Color::Rgb(..))), "{truecolor:?}");
+
+        // Turning 24-bit color off draws the theme from the 256-color palette
+        // at once, and the other keys apply over detection.
+        let ui = UiPreferences {
+            editor_padding_x: 1,
+            terminal: TerminalPreferences {
+                images: ImageProtocolPreference::Off,
+                hyperlinks: AutoBool::Off,
+                true_color: AutoBool::Off,
+                ..TerminalPreferences::default()
+            },
+            ..UiPreferences::default()
+        };
+        app.apply_ui(ui);
+        assert_eq!(app.preferences.ui, ui);
+        assert_eq!(app.capabilities, TerminalCapabilities::default());
+        assert!(
+            matches!(accent(), Some(Color::Indexed(_))),
+            "{:?}",
+            accent()
+        );
+
+        // A change elsewhere in `[ui]` leaves them, and `auto` detects again.
+        app.apply_ui(UiPreferences {
+            editor_padding_x: 2,
+            ..ui
+        });
+        assert_eq!(app.capabilities, TerminalCapabilities::default());
+        app.apply_ui(UiPreferences::default());
+        assert!(app.capabilities.true_color && app.capabilities.hyperlinks);
+        assert_eq!(accent(), truecolor);
+    }
+
+    #[test]
+    fn the_startup_table_applies_before_the_first_theme() {
+        let mut app = App::default();
+        let ui = UiPreferences {
+            terminal: TerminalPreferences {
+                true_color: quip_types::AutoBool::On,
+                ..TerminalPreferences::default()
+            },
+            ..UiPreferences::default()
+        };
+        app.apply_startup_settings(snapshot(ui));
+        // An unknown terminal draws 24-bit color because the settings say so.
+        app.detect_terminal(Detector::new(
+            crate::terminal_caps::Environment::of(&[("TERM", "xterm-256color")]),
+            || panic!("tmux is asked only inside tmux"),
+        ));
+        assert!(app.capabilities.true_color);
+        assert!(!app.capabilities.hyperlinks);
+        assert_eq!(app.capabilities.images, None);
     }
 
     #[test]

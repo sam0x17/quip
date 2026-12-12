@@ -22,6 +22,7 @@ mod presentation;
 mod row_source;
 pub mod settings;
 mod terminal;
+mod terminal_caps;
 mod theme;
 pub mod theme_files;
 mod transcript;

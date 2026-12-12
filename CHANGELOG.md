@@ -156,6 +156,19 @@ journal format or the library APIs.
   stored image.
 - `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
   messages, including the terminal client's state.
+- The `[ui.terminal]` settings table: `true_color`, `hyperlinks` and `images`
+  take `"auto"` or a value that replaces what Quip detects about the terminal,
+  and `show_images` and `image_width_cells` are saved for inline images. The
+  terminal recognizes itself from its environment, including tmux (links only
+  when tmux forwards them), screen, kitty, Ghostty, WezTerm, Warp, iTerm2,
+  Windows Terminal, Alacritty, VS Code, Zed and JetBrains terminals, and
+  `QUIP_TRUE_COLOR`, `QUIP_HYPERLINKS` (`1` or `0`) and `QUIP_IMAGE_PROTOCOL`
+  (`kitty`, `iterm2`, `none`) replace that. A terminal reads the table when it
+  starts and at `/reload`, and `true_color = false` draws the theme from the
+  256-color palette. `/debug` records the image protocol and whether links and
+  24-bit color are on. Earlier builds refuse a settings file with the table,
+  so remove it before rolling back.
+  [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
 - In fullscreen, dragging the mouse selects transcript text (double-click for a
   word, also one a wrap split, triple-click for a whole wrapped line,
   Shift-click to extend where the terminal passes it on) and copies it when

@@ -400,7 +400,6 @@ pub(crate) struct Probe {
     /// Whether the merged reports differ from `previous`.
     changed: bool,
     complete: bool,
-    truecolor: bool,
 }
 
 impl Probe {
@@ -429,7 +428,7 @@ impl Probe {
     }
 
     fn send(reports: Reports) -> Self {
-        let mut probe = Self::new(Instant::now(), supports_truecolor(), reports);
+        let mut probe = Self::new(Instant::now(), reports);
         let stdout = io::stdout();
         let mut output = stdout.lock();
         let result = (|| {
@@ -443,7 +442,7 @@ impl Probe {
         probe
     }
 
-    fn new(started: Instant, truecolor: bool, previous: Reports) -> Self {
+    fn new(started: Instant, previous: Reports) -> Self {
         Self {
             started,
             deadline: None,
@@ -454,13 +453,7 @@ impl Probe {
             received: 0,
             changed: false,
             complete: false,
-            truecolor,
         }
-    }
-
-    /// Whether the terminal renders 24-bit color, by the upstream environment checks.
-    pub(crate) fn truecolor(&self) -> bool {
-        self.truecolor
     }
 
     /// Forward every event outside a recognized, complete OSC report.
@@ -597,56 +590,6 @@ fn is_report_prefix(payload: &str) -> bool {
     })
 }
 
-fn supports_truecolor() -> bool {
-    let term = std::env::var("TERM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let program = std::env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let colorterm = std::env::var("COLORTERM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let direct = term.ends_with("-direct");
-    let hint = direct || matches!(colorterm.as_str(), "truecolor" | "24bit");
-    if std::env::var_os("TMUX").is_some() || term.starts_with("tmux") || program == "herdr" {
-        return hint;
-    }
-    if term.starts_with("screen") {
-        return direct;
-    }
-    hint || term.contains("ghostty")
-        || term.starts_with("alacritty")
-        || matches!(
-            program.as_str(),
-            "rex"
-                | "kitty"
-                | "ghostty"
-                | "wezterm"
-                | "warpterminal"
-                | "iterm.app"
-                | "alacritty"
-                | "vscode"
-                | "zed"
-        )
-        || (program == "orca"
-            && std::env::var("ORCA_IMAGE_PROTOCOL").is_ok_and(|value| value == "kitty"))
-        || std::env::var("TERMINAL_EMULATOR")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("jetbrains-jediterm"))
-        || [
-            "KITTY_WINDOW_ID",
-            "GHOSTTY_RESOURCES_DIR",
-            "WEZTERM_PANE",
-            "WARP_SESSION_ID",
-            "WARP_TERMINAL_SESSION_UUID",
-            "ITERM_SESSION_ID",
-            "WT_SESSION",
-            "ALACRITTY_WINDOW_ID",
-        ]
-        .into_iter()
-        .any(|name| std::env::var_os(name).is_some())
-}
-
 /// The upstream `rgbToAnsi256` when the terminal lacks truecolor.
 pub(crate) fn display_color(rgb: Rgb, truecolor: bool) -> Color {
     if truecolor {
@@ -750,9 +693,9 @@ pub(crate) mod fixtures {
         ActiveStyles::theme(table, &Reports::default(), true)
     }
 
-    /// A truecolor probe whose initial wait is over, without writing a query.
+    /// A probe whose initial wait is over, without writing a query.
     pub(crate) fn probe(previous: Reports) -> Probe {
-        Probe::new(Instant::now() - INITIAL_WAIT, true, previous)
+        Probe::new(Instant::now() - INITIAL_WAIT, previous)
     }
 
     /// The key events of OSC replies carrying `reports`, as crossterm parses them.
@@ -858,7 +801,7 @@ mod tests {
         let fallback = role("accent");
         assert_eq!(fallback.fg, Some(Color::Indexed(5)));
         let mut probe = fixtures::probe(Reports::default());
-        install(ActiveStyles::system(&Reports::default(), probe.truecolor()));
+        install(ActiveStyles::system(&Reports::default(), true));
         assert_eq!(role("accent"), fallback);
         assert_eq!(logo(), logo_styles(None, true));
 
@@ -873,7 +816,7 @@ mod tests {
             .expect("the replies changed the reports");
         assert_eq!(reports, fixtures::dark());
         assert_eq!(probe.take_changed(), None, "a change is reported once");
-        install(ActiveStyles::system(&reports, probe.truecolor()));
+        install(ActiveStyles::system(&reports, true));
         assert_eq!(role("accent").fg, Some(Color::Rgb(228, 91, 226)));
         assert_eq!(logo(), logo_styles(Some([16, 16, 21]), true));
         // Every color arrived, so later keys pass straight through.
@@ -886,7 +829,7 @@ mod tests {
     #[test]
     fn replies_wait_for_every_color_or_the_initial_wait() {
         let started = Instant::now();
-        let mut probe = Probe::new(started, true, Reports::default());
+        let mut probe = Probe::new(started, Reports::default());
         feed(&mut probe, fixtures::replies(&fixtures::light()));
         assert!(probe.needs_tick());
         assert_eq!(probe.take_changed_at(started), None);
@@ -895,7 +838,7 @@ mod tests {
             Some(fixtures::light())
         );
 
-        let mut probe = Probe::new(started, true, Reports::default());
+        let mut probe = Probe::new(started, Reports::default());
         feed(&mut probe, fixtures::replies(&fixtures::dark()));
         assert_eq!(probe.take_changed_at(started), Some(fixtures::dark()));
     }
@@ -1069,7 +1012,7 @@ mod tests {
 
     #[test]
     fn incomplete_or_unrecognized_osc_keeps_real_keys_in_order() {
-        let mut probe = Probe::new(Instant::now(), true, Reports::default());
+        let mut probe = Probe::new(Instant::now(), Reports::default());
         let mut delivered = Vec::new();
         let alt_bracket = Event::Key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT));
         let ordinary = |ch| Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -1102,7 +1045,7 @@ mod tests {
     #[test]
     fn color_reports_support_bel_and_st() {
         let started = Instant::now() + Duration::from_secs(60);
-        let mut probe = Probe::new(started, true, Reports::default());
+        let mut probe = Probe::new(started, Reports::default());
         let mut delivered = Vec::new();
         let replies = [
             ("10;rgb:ffff/0000/8888", 'g', KeyModifiers::CONTROL),

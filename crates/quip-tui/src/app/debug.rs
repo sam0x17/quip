@@ -6,6 +6,7 @@ use super::{App, Screen};
 use crate::{
     keymap::{KeyId, Platform},
     terminal::line_to_ansi,
+    terminal_caps::TerminalCapabilities,
     transcript::safe_text,
 };
 use crossterm::event::KeyEvent;
@@ -74,7 +75,8 @@ struct Client {
     fullscreen: bool,
     term: Option<String>,
     term_program: Option<String>,
-    truecolor: bool,
+    /// What the terminal can show, as detected and overridden.
+    capabilities: TerminalCapabilities,
     session: Option<SessionId>,
     branch: Option<BranchId>,
     run: Option<(RunId, RunState)>,
@@ -143,13 +145,14 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
             "regular"
         },
     )?;
-    // Inline images and OSC 8 links are not drawn yet.
     writeln!(
         out,
-        "term: TERM={} TERM_PROGRAM={}  capabilities: images=none hyperlinks=false truecolor={}",
+        "term: TERM={} TERM_PROGRAM={}  capabilities: images={} hyperlinks={} truecolor={}",
         variable(client.term.as_deref()),
         variable(client.term_program.as_deref()),
-        client.truecolor,
+        client.capabilities.images_name(),
+        client.capabilities.hyperlinks,
+        client.capabilities.true_color,
     )?;
     writeln!(
         out,
@@ -218,7 +221,7 @@ impl App {
                 fullscreen: self.fullscreen,
                 term: environment("TERM"),
                 term_program: environment("TERM_PROGRAM"),
-                truecolor: self.truecolor,
+                capabilities: self.capabilities,
                 session: self.session.as_ref().map(|session| session.id),
                 branch: self.branch.as_ref().map(|branch| branch.id),
                 run: self.run.as_ref().map(|run| (run.id, run.state)),

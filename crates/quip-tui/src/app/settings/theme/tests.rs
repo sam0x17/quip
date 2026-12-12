@@ -372,7 +372,7 @@ fn chat(setting: Option<&str>, run: Option<&str>, fail: bool) -> (tempfile::Temp
         run.map(str::to_owned),
         None,
     );
-    app.truecolor = true;
+    app.capabilities.true_color = true;
     app.theme.set_truecolor(true);
     app.apply_theme();
     let (_, mut modal): (_, Modal) = fixture(fail);

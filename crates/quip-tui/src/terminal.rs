@@ -532,34 +532,7 @@ fn tmux_allows_mouse(inside: bool, probe: impl FnOnce() -> Option<String>) -> bo
 
 /// The session's `mouse` option, read with `tmux display-message` within 100 ms.
 fn probe_tmux_mouse() -> Option<String> {
-    use std::{
-        process::{Command, Stdio},
-        time::{Duration, Instant},
-    };
-    let mut child = Command::new("tmux")
-        .args(["display-message", "-p", "#{mouse}"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_millis(100);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut output = String::new();
-    io::Read::read_to_string(&mut child.stdout.take()?, &mut output).ok()?;
-    Some(output)
+    crate::terminal_caps::tmux_display("#{mouse}", std::time::Duration::from_millis(100))
 }
 
 fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
