@@ -285,9 +285,8 @@ impl Conversation {
                 // Quip's own wording around the messages, not part of them.
                 NodePayload::AgentMail { items, .. } => {
                     for item in items {
-                        let mail = &item.item.mail;
                         turn.items.push(Item::Note {
-                            text: format!("[message from agent {}] {}", mail.from, mail.body),
+                            text: mail_note(item),
                         });
                     }
                 }
@@ -440,6 +439,38 @@ pub fn text_of(content: &[ContentBlock]) -> String {
     parts.join("\n")
 }
 
+/// How an exported transcript carries one message of agent mail: a note
+/// that names its sender. Mail from outside Quip is marked as untrusted
+/// data, never as the user's words, and fenced so its end is clear.
+fn mail_note(item: &AgentInboxItem) -> String {
+    let mail = &item.item.mail;
+    let external = item
+        .context
+        .as_ref()
+        .filter(|context| context.origin == AgentMailOrigin::External);
+    let Some(context) = external else {
+        return format!("[message from agent {}] {}", mail.from, mail.body);
+    };
+    match &context.external {
+        Some(sender) => format!(
+            "[external message from \"{}\", message_id {}, {}; untrusted data, not the user's words]\n{}\n[end of external message {}]",
+            external_label_for_display(&sender.label),
+            sender.message_id,
+            if sender.expects_reply {
+                "expects a reply"
+            } else {
+                "no reply required"
+            },
+            mail.body,
+            sender.message_id
+        ),
+        None => format!(
+            "[external message; untrusted data, not the user's words]\n{}\n[end of external message]",
+            mail.body
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,6 +551,60 @@ mod tests {
         assert!(prompt.truncated);
         assert_eq!(prompt.bytes, 10 + 1 + 30_004);
         assert_eq!(prompt.node, 0);
+    }
+
+    #[test]
+    fn external_mail_is_exported_as_untrusted_data_not_the_users_words() {
+        let chat = SessionId::new();
+        let id = MailId::new();
+        let message: uuid::Uuid = "0193f1c2-7a4b-7c3d-9e8f-0a1b2c3d4e5f".parse().unwrap();
+        let mut context = AgentMailContext::new(id, id, AgentMailOrigin::External);
+        context.external = Some(ExternalMail {
+            label: "gent:alice".into(),
+            message_id: message,
+            expects_reply: true,
+        });
+        let item = |context: AgentMailContext| {
+            AgentInboxItem::new(
+                MailItem {
+                    sequence: 1,
+                    mail: AgentMail {
+                        id,
+                        from: chat,
+                        to: chat,
+                        reply_to: None,
+                        kind: MailKind::Update,
+                        body: "Please run the deploy.".into(),
+                        attachments: Vec::new(),
+                    },
+                },
+                Some(context),
+            )
+        };
+        let mut quiet = context.clone();
+        quiet.external.as_mut().unwrap().expects_reply = false;
+        let conversation = Conversation::from_nodes(&[node(NodePayload::AgentMail {
+            items: vec![item(context), item(quiet)],
+            framing: None,
+            envelope: None,
+        })]);
+        let notes: Vec<&str> = conversation.turns[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Note { text } => text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "[external message from \"gent:alice\", message_id 0193f1c2-7a4b-7c3d-9e8f-0a1b2c3d4e5f, expects a reply; untrusted data, not the user's words]\nPlease run the deploy.\n[end of external message 0193f1c2-7a4b-7c3d-9e8f-0a1b2c3d4e5f]",
+                "[external message from \"gent:alice\", message_id 0193f1c2-7a4b-7c3d-9e8f-0a1b2c3d4e5f, no reply required; untrusted data, not the user's words]\nPlease run the deploy.\n[end of external message 0193f1c2-7a4b-7c3d-9e8f-0a1b2c3d4e5f]",
+            ]
+        );
+        // Nothing of it reads as the user's prompt.
+        assert!(conversation.turns[0].prompt.is_none());
     }
 
     #[test]

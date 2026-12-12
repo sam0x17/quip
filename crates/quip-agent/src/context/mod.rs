@@ -20,7 +20,7 @@ pub use groups::MessageGroup;
 pub use mail::whole_mail;
 pub(crate) use native::is_quip_custom_kind;
 pub use native::{
-    NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
+    MailBody, NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
 };
 pub use notices::ImportNotice;
 pub use system::{CUSTOM_PROMPT_SECTION, SYSTEM_OVERRIDE_SECTION, SystemState};
