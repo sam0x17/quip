@@ -439,8 +439,18 @@ impl CapacityView {
             "pins": self.pins.json(),
             "fallback": {
                 "context_tokens": self.capacity.fallback,
-                "applies": self.capacity.automatic && self.unmeasured(),
+                "applies": self.capacity.automatic
+                    && self.unmeasured()
+                    && self.capacity.floor.is_none(),
             },
+            // A measurement on fewer of the GPUs, which stands in for the
+            // fallback until a probe measures them all.
+            "floor": self.capacity.floor.map(|floor| json!({
+                "context_tokens": floor.tokens,
+                "measured_at": floor.measured_at_ms,
+                "gpus": floor.gpus,
+                "launch_gpus": self.capacity.gpus,
+            })),
             "stale_fields": self.changes.iter().map(|change| json!({
                 "field": change.label,
                 "before": change.before,
@@ -526,7 +536,7 @@ pub(crate) struct Parts {
 }
 
 /// `1 GPU` or `2 GPUs`.
-fn gpus(count: u32) -> String {
+pub(crate) fn gpus(count: u32) -> String {
     if count == 1 {
         "1 GPU".into()
     } else {
@@ -991,7 +1001,7 @@ pub(crate) mod tests {
 
     /// Managed llama.cpp on two RTX 4090s of a host that lists both, with
     /// an automatic context.
-    fn split_target() -> CapacityTarget {
+    pub(crate) fn split_target() -> CapacityTarget {
         use quip_runtime::capacity::host::{GpuFacts, GpuSetFacts};
         let mut target = mac_target(true);
         target.profile.backend = "llama.cpp".into();
@@ -1011,7 +1021,7 @@ pub(crate) mod tests {
     }
 
     /// A measurement on 1 of the 2 GPUs.
-    fn subset_floor() -> Parts {
+    pub(crate) fn subset_floor() -> Parts {
         Parts {
             floor: Some(SubsetFloor {
                 tokens: 184_320,
