@@ -161,9 +161,9 @@ journal format or the library APIs.
   WebP images are converted to PNG, upright by their EXIF orientation. In
   fullscreen, images scroll with the chat and are cut where the view cuts
   them, the search box hides those it overlaps, and leaving fullscreen
-  deletes them. In the regular layout, an image is printed with its rows once
-  it is read while they are on the screen. `show_images = false` keeps the
-  fallback lines.
+  deletes them; the rows an exit leaves print them again. In the regular
+  layout, an image is printed with its rows once it is read while they are on
+  the screen. `show_images = false` keeps the fallback lines.
 - `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
   messages, including the terminal client's state.
 - The `[ui.terminal]` settings table: `true_color`, `hyperlinks` and `images`

@@ -12,7 +12,8 @@
 //! once the client holds it while its rows are still on the screen. Rows in scrollback cannot
 //! change without reprinting everything, so an image read after its rows left the screen keeps
 //! its fallback line there, and an image once printed keeps its data, as the reference agent
-//! keeps every image it rendered, so that a reprint shows it again.
+//! keeps every image it rendered, so that a reprint shows it again. The rows an exit leaves
+//! print the images the client holds, from fullscreen too.
 
 use super::App;
 use crate::{
@@ -345,11 +346,11 @@ impl App {
         }
     }
 
-    /// Regular layout: the images the rows of `document`, a frame just built, show, with each
-    /// such row emptied of its fallback line. An image printed before is printed again where the
-    /// frame changes its rows. Another shows once the client holds it while its first row is at
-    /// or after `rewritable`, the first row the last frame left on the screen. Fullscreen keeps
-    /// what the regular document printed, for the exit to draw over it, and adds nothing.
+    /// The images the rows of `document`, a regular-mode frame or the rows left at exit, show,
+    /// with each such row emptied of its fallback line. An image printed before is printed again
+    /// where the rows change. Another shows once the client holds it while its first row is at
+    /// or after `rewritable`, the first row the last frame left on the screen. Leaving
+    /// fullscreen keeps what the regular document printed before it, which the exit draws over.
     pub(super) fn inline_images(
         &mut self,
         document: &mut [Line<'static>],
@@ -359,7 +360,7 @@ impl App {
         if self.dock_only() {
             return rows;
         }
-        let new = !self.fullscreen && self.image_display().shown;
+        let new = self.image_display().shown;
         let mut printed = std::mem::take(&mut self.images.printed);
         let mut kept = HashMap::new();
         let mut seen: HashMap<&str, usize> = HashMap::new();

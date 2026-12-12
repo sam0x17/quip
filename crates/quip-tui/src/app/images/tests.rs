@@ -533,3 +533,24 @@ fn the_regular_layout_shows_a_printed_image_again_without_reading_it() {
     assert_ne!(shown[1].id, first.id);
     assert!(Arc::ptr_eq(&shown[1].image, &first.image));
 }
+
+/// The rows an exit from fullscreen leaves in the terminal print the images the client holds,
+/// as the reference agent's do.
+#[test]
+fn the_rows_left_at_exit_print_the_images_the_client_holds() {
+    let (mut app, image, _, mut terminal) = ready('m');
+    redraw(&mut app, &mut terminal);
+    assert!(app.take_image_commands().contains("a=p,"));
+    app.release_images();
+    assert_eq!(app.take_image_commands(), kitty::DELETE_ALL);
+    let mut lines = app.exit_document(80, 40);
+    let images = app.inline_images(&mut lines, 0);
+    let first = anchor(&app);
+    let shown = images[first].as_ref().expect("the image");
+    assert_eq!(shown.fit, FIT);
+    assert_eq!(
+        shown.image.base64,
+        app.images.cache.get(&image.sha256).unwrap().1.base64
+    );
+    assert_eq!(lines[first].width(), 0);
+}
