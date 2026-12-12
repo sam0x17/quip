@@ -174,7 +174,9 @@ impl ProbeRouter {
             let mut state = read_gpu(read, std::process::id())
                 .await
                 .map_err(LlamaError::GpuRefused)?;
-            state.foreign.append(&mut state.owned);
+            for gpu in &mut state.devices {
+                gpu.foreign.append(&mut gpu.owned);
+            }
             admit(&state, load_need_mib(config.placement)).map_err(LlamaError::GpuRefused)?;
         }
         let Prepared {
@@ -423,13 +425,19 @@ async fn read_gpu(read: &GpuRead, router: u32) -> Result<GpuState, GpuRefusal> {
 
 /// Whether a probe may use the GPU as `state` shows it: no compute process
 /// outside the probe router's group, 16 GiB of available system memory, and
-/// `need_mib` free.
+/// `need_mib` free. The probe watches `CUDA0`, the first GPU of its set,
+/// until its start gate and sampler read each GPU of a split.
 fn admit(state: &GpuState, need_mib: u64) -> Result<(), GpuRefusal> {
-    if let Some(first) = state.foreign.first() {
+    let gpu = state
+        .devices
+        .first()
+        .filter(|gpu| !gpu.unlisted)
+        .ok_or(GpuRefusal::Unreadable)?;
+    if let Some(first) = gpu.foreign.first() {
         return Err(GpuRefusal::ForeignCompute {
             pid: first.pid,
             used_mib: first.used_mib,
-            processes: state.foreign.len(),
+            processes: gpu.foreign.len(),
         });
     }
     if state.available_ram_kib < MINIMUM_AVAILABLE_RAM_KIB {
@@ -437,9 +445,9 @@ fn admit(state: &GpuState, need_mib: u64) -> Result<(), GpuRefusal> {
             available_mib: state.available_ram_kib / 1024,
         });
     }
-    if state.free_mib < need_mib {
+    if gpu.free_mib < need_mib {
         return Err(GpuRefusal::InsufficientVram {
-            free_mib: state.free_mib,
+            free_mib: gpu.free_mib,
             need_mib,
         });
     }

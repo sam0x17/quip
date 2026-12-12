@@ -27,6 +27,7 @@ use crate::capacity::{
     plan::{
         OverheadEstimate, VramModel,
         split::{LayerLayout, PIPELINE_MODE, PipelineMode, SplitDevice, plan_split},
+        vram::DeviceLoad,
     },
 };
 use fs2::FileExt;
@@ -184,6 +185,11 @@ pub(crate) struct GpuLayout {
     /// The weight bytes each GPU holds with full offload: its blocks, and
     /// the output layer on the last. Empty for one GPU.
     shares: Vec<u64>,
+    /// Each GPU's part of the model with full offload, which sizes the free
+    /// memory a load needs on it. Empty for one GPU.
+    loads: Vec<DeviceLoad>,
+    /// The weights' layer layout the split divides; `None` for one GPU.
+    layer_layout: Option<LayerLayout>,
     pipeline: PipelineMode,
 }
 
@@ -194,6 +200,8 @@ impl GpuLayout {
             gpus: 1,
             counts: Vec::new(),
             shares: Vec::new(),
+            loads: Vec::new(),
+            layer_layout: None,
             pipeline: PIPELINE_MODE,
         }
     }
@@ -238,6 +246,8 @@ impl GpuLayout {
             gpus: devices.len(),
             counts: plan.counts,
             shares,
+            loads: plan.devices.iter().map(|device| device.load).collect(),
+            layer_layout: Some(*layout),
             pipeline: PIPELINE_MODE,
         })
     }
@@ -261,6 +271,23 @@ impl GpuLayout {
             .as_ref(),
             u64::from(entry.mac_profile.context_tokens),
         )
+    }
+
+    /// What each GPU holds of a split at `context` tokens, which sizes the
+    /// free memory a load needs on it and the host memory its pinned graph
+    /// inputs take; `None` for one GPU. The host memory counts
+    /// [`PIPELINE_MODE`]'s copies under partial offload too, since
+    /// llama.cpp's fit can put every layer on the GPUs, which turns
+    /// pipeline parallelism on.
+    fn split_load(&self, context: u32) -> Option<load::SplitLoad> {
+        if self.gpus <= 1 {
+            return None;
+        }
+        Some(load::SplitLoad {
+            layout: self.layer_layout?,
+            devices: self.loads.clone(),
+            host_bytes: self.pipeline.host_bytes(u64::from(context)),
+        })
     }
 
     /// What a load with `compute` on `gpus` at `context` tokens must put
@@ -322,7 +349,7 @@ struct LaunchedGpu {
 struct GpuSet {
     gpus: Vec<LaunchedGpu>,
     driver: String,
-    /// Reads the host and the first GPU.
+    /// Reads the host and every GPU of the set.
     read: GpuRead,
     /// Lists the GPUs the driver lists now, which a probe router checks
     /// the set against before it starts.
@@ -461,6 +488,9 @@ struct Prepared {
     /// among the GPUs, which the router's placement check judges its loads
     /// by; a launch without a GPU gets the one-GPU expectation.
     expected: placement::Expectation,
+    /// What each GPU of a split holds, which sizes what a production load
+    /// needs on it; `None` on one GPU or none.
+    split: Option<load::SplitLoad>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -617,6 +647,7 @@ impl LlamaEngine {
             lease_directory,
             preset_digest,
             expected,
+            split,
             ..
         } = config.prepare(device.as_ref()).await?;
         let Spawned {
@@ -655,6 +686,7 @@ impl LlamaEngine {
                     projector_bytes: config.placement.projector_bytes,
                     overhead,
                 }),
+                split,
             });
         let loader = load::Loader::new(
             router(),
@@ -1164,6 +1196,7 @@ impl LlamaConfig {
             preset_digest,
             probe_claim,
             expected,
+            split: device.and_then(|_| layout.split_load(self.context_tokens)),
         })
     }
 }

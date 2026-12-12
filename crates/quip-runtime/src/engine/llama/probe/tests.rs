@@ -7,7 +7,7 @@ use crate::{
             FIXTURE_COPY_BYTES_PER_TOKEN, FakeGpu, FakeProc, FakeRouter, KEY, LoadScript,
             ROUTER_PID, RecallScript, memory, split_memory, split_shares,
         },
-        gpu::ComputeApp,
+        gpu::{ComputeApp, DeviceState},
         placement::Expectation,
         tests::{FIXTURE_GPUS, device, fixture, listing, private_temp, two_gpus, unreadable_gpu},
     },
@@ -340,20 +340,24 @@ async fn a_probe_router_does_not_start_on_a_gpu_in_use() {
         name: Some("python3".into()),
         used_mib,
     };
-    let idle = || GpuState {
-        available_ram_kib: 64 * 1024 * 1024,
+    let idle = || DeviceState {
+        uuid: FIXTURE_GPUS[0].into(),
+        index: Some(0),
         free_mib: 24_066,
         total_mib: Some(24_564),
-        owned: Vec::new(),
-        foreign: Vec::new(),
+        ..DeviceState::default()
+    };
+    let host = |device| GpuState {
+        available_ram_kib: 64 * 1024 * 1024,
+        devices: vec![device],
     };
     let need = 17_221 + 512 + 1_024;
     let cases: Vec<(Option<GpuState>, GpuRefusal)> = vec![
         (
-            Some(GpuState {
+            Some(host(DeviceState {
                 foreign: vec![app(48_213, Some(2_600)), app(48_214, None)],
                 ..idle()
-            }),
+            })),
             GpuRefusal::ForeignCompute {
                 pid: 48_213,
                 used_mib: Some(2_600),
@@ -364,11 +368,11 @@ async fn a_probe_router_does_not_start_on_a_gpu_in_use() {
         // earlier router reads as Quip's own; it is still not the new
         // router's.
         (
-            Some(GpuState {
+            Some(host(DeviceState {
                 owned: vec![app(51_000, Some(22_944))],
                 free_mib: 1_122,
                 ..idle()
-            }),
+            })),
             GpuRefusal::ForeignCompute {
                 pid: 51_000,
                 used_mib: Some(22_944),
@@ -376,10 +380,10 @@ async fn a_probe_router_does_not_start_on_a_gpu_in_use() {
             },
         ),
         (
-            Some(GpuState {
+            Some(host(DeviceState {
                 free_mib: need - 1,
                 ..idle()
-            }),
+            })),
             GpuRefusal::InsufficientVram {
                 free_mib: need - 1,
                 need_mib: need,
@@ -388,7 +392,7 @@ async fn a_probe_router_does_not_start_on_a_gpu_in_use() {
         (
             Some(GpuState {
                 available_ram_kib: 8 * 1024 * 1024,
-                ..idle()
+                ..host(idle())
             }),
             GpuRefusal::HostMemory {
                 available_mib: 8 * 1024,
@@ -443,13 +447,17 @@ async fn a_probe_router_does_not_start_on_a_gpu_the_driver_no_longer_lists() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let foreign = GpuState {
         available_ram_kib: 64 * 1024 * 1024,
-        free_mib: 24_066,
-        total_mib: Some(24_564),
-        owned: Vec::new(),
-        foreign: vec![ComputeApp {
-            pid: 48_213,
-            name: Some("python3".into()),
-            used_mib: Some(2_600),
+        devices: vec![DeviceState {
+            uuid: FIXTURE_GPUS[0].into(),
+            index: Some(0),
+            free_mib: 24_066,
+            total_mib: Some(24_564),
+            foreign: vec![ComputeApp {
+                pid: 48_213,
+                name: Some("python3".into()),
+                used_mib: Some(2_600),
+            }],
+            ..DeviceState::default()
         }],
     };
     let second = FIXTURE_GPUS[1].to_uppercase();

@@ -650,11 +650,6 @@ impl PlacementCheck {
         &self.expected
     }
 
-    /// A launch split across several GPUs.
-    pub fn split(&self) -> bool {
-        self.expected.split.is_some()
-    }
-
     /// [`check`] against this check's expectation.
     pub fn classify(
         &self,

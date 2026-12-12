@@ -912,7 +912,7 @@ fn unqualified_notice(name: &str) -> String {
 }
 
 /// `a`, `a and b`, or `a, b and c`.
-fn and_list(items: &[String]) -> String {
+pub(crate) fn and_list(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [only] => only.clone(),

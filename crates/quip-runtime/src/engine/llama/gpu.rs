@@ -2,25 +2,34 @@ use super::LlamaError;
 #[cfg(test)]
 use crate::capacity::host::{EligibilityOptions, LLAMA_GPU};
 use crate::capacity::{
-    grouped,
+    HostFact, grouped,
     host::{
         DetectedGpus, GpuChoice, GpuSelection,
-        gpu::{GpuFreeMemory, GpuInventory, NvidiaSmi},
+        eligibility::and_list,
+        gpu::{GpuComputeApp, GpuFreeMemory, GpuInventory, NvidiaSmi},
         linux::MemInfo,
     },
 };
 use rustix::process::{Pid, getpgid};
-use std::{fs, sync::Arc};
+use std::{collections::BTreeSet, fs, sync::Arc};
 
 pub(super) const MINIMUM_AVAILABLE_RAM_KIB: u64 = 16 * 1024 * 1024;
 
-/// The first GPU full offload uses, the one the GPU reader watches, read
-/// through a [`GpuInventory`].
-pub(super) struct NvidiaGpu {
+/// One GPU of a launch, as the engine reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WatchedGpu {
     uuid: String,
-    driver: String,
+    /// The index `nvidia-smi` shows, when the detail query read it.
+    index: Option<u32>,
     total_mib: Option<u64>,
-    /// A qualified model, rather than one the
+}
+
+/// Every GPU full offload uses, in CUDA order, read through a
+/// [`GpuInventory`].
+pub(super) struct NvidiaGpu {
+    gpus: Vec<WatchedGpu>,
+    driver: String,
+    /// The first GPU is a qualified model, rather than one the
     /// [`EligibilityOptions::allow_unqualified_gpu`](crate::capacity::host::EligibilityOptions::allow_unqualified_gpu)
     /// setting accepts. A launch reads it from the selection.
     #[cfg(test)]
@@ -28,7 +37,7 @@ pub(super) struct NvidiaGpu {
     inventory: Arc<dyn GpuInventory>,
 }
 
-/// One compute process on the selected GPU.
+/// One compute process on a GPU of the launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ComputeApp {
     pub pid: u32,
@@ -43,18 +52,54 @@ pub(super) struct ComputeApp {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct GpuState {
     pub available_ram_kib: u64,
-    /// Free memory on the selected GPU.
+    /// Every GPU of the launch, in CUDA order: one, or each GPU the model is
+    /// split across.
+    pub devices: Vec<DeviceState>,
+}
+
+/// One GPU of a launch in a [`GpuState`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DeviceState {
+    pub uuid: String,
+    /// The index `nvidia-smi` shows, when known.
+    pub index: Option<u32>,
+    /// The driver no longer lists the GPU, as after it fell off the bus;
+    /// nothing else about it was read. Only a split reads this: on one GPU
+    /// the whole reading fails.
+    pub unlisted: bool,
     pub free_mib: u64,
-    /// The selected GPU's total memory, when the driver reports it.
+    /// The GPU's total memory, when the driver reports it.
     pub total_mib: Option<u64>,
     /// Compute processes in the router's process group: its worker.
     pub owned: Vec<ComputeApp>,
-    /// Every other compute process on the selected GPU.
+    /// Every other compute process on the GPU.
     pub foreign: Vec<ComputeApp>,
 }
 
-impl GpuState {
-    /// The VRAM of the router's worker with this PID, in MiB.
+impl DeviceState {
+    /// Such as `GPU 1 (GPU-f3a81c52…)`, how a message first names the GPU.
+    pub fn label(&self) -> String {
+        HostFact::gpu_label(self.index, &self.uuid)
+    }
+
+    /// Such as `GPU 1`, how a message names the GPU after its label.
+    pub fn short_label(&self) -> String {
+        HostFact::gpu_short_label(self.index, &self.uuid)
+    }
+
+    /// How `quip settings set capacity.gpus` takes the GPU: its index, or
+    /// the start of its UUID, such as `GPU-f3a81c52`, when the index is
+    /// unknown.
+    fn setting(&self) -> String {
+        match self.index {
+            Some(index) => index.to_string(),
+            None => HostFact::short_gpu_uuid(&self.uuid)
+                .trim_end_matches('…')
+                .to_owned(),
+        }
+    }
+
+    /// The VRAM of the router's worker with this PID on this GPU, in MiB.
     pub fn worker_mib(&self, pid: u32) -> Option<u64> {
         self.owned
             .iter()
@@ -63,14 +108,38 @@ impl GpuState {
     }
 }
 
+impl GpuState {
+    /// The VRAM of the router's worker with this PID on each GPU, in MiB
+    /// and CUDA order, when the driver reports it on every one.
+    pub fn worker_mib(&self, pid: u32) -> Option<Vec<u64>> {
+        self.devices
+            .iter()
+            .map(|device| device.worker_mib(pid))
+            .collect()
+    }
+
+    /// The other compute processes on every GPU, by CUDA index and PID.
+    pub fn foreign(&self) -> BTreeSet<(usize, u32)> {
+        self.devices
+            .iter()
+            .enumerate()
+            .flat_map(|(index, device)| device.foreign.iter().map(move |app| (index, app.pid)))
+            .collect()
+    }
+
+    /// Another compute process uses a GPU of the launch.
+    pub fn busy(&self) -> bool {
+        self.devices.iter().any(|device| !device.foreign.is_empty())
+    }
+}
+
 impl NvidiaGpu {
-    /// The first GPU the engine launches on from `reading`, the inventory a
-    /// launch read for its saved choice: the first used GPU of
+    /// The GPUs the engine launches on from `reading`, the inventory a
+    /// launch read for its saved choice: every used GPU of
     /// [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
-    /// which is the GPU eligibility checks. The router loads on every used
-    /// GPU of the reading, which the launch's capacity receipt was keyed
-    /// by. Later readings of this GPU's state use the system's
-    /// `nvidia-smi`.
+    /// in CUDA order, the first of which is the GPU eligibility checks. The
+    /// launch's capacity receipt was keyed by them. Later readings of their
+    /// state use the system's `nvidia-smi`.
     pub(super) fn launched_on(reading: &DetectedGpus) -> Result<Self, LlamaError> {
         Self::launched_from(
             Arc::new(NvidiaSmi::system()),
@@ -79,10 +148,10 @@ impl NvidiaGpu {
         )
     }
 
-    /// The first GPU the engine launches on in `inventory` with `options`
-    /// and `choice`, read now. The selection reads the best-effort details,
-    /// so a GPU in MIG mode or a Prohibited compute mode is never chosen;
-    /// when they cannot be read it ignores them, as the check does with its
+    /// The GPUs the engine launches on in `inventory` with `options` and
+    /// `choice`, read now. The selection reads the best-effort details, so
+    /// a GPU in MIG mode or a Prohibited compute mode is never chosen; when
+    /// they cannot be read it ignores them, as the check does with its
     /// notice that says so, and the first used GPU is then the legacy pick
     /// whenever `choice` includes it.
     #[cfg(test)]
@@ -99,24 +168,34 @@ impl NvidiaGpu {
         Self::launched_from(inventory, &selection, choice)
     }
 
-    /// The first used GPU of `selection`, sorted for `choice`, whose state
-    /// later readings take from `inventory`.
+    /// The used GPUs of `selection`, sorted for `choice`, whose state later
+    /// readings take from `inventory`.
     fn launched_from(
         inventory: Arc<dyn GpuInventory>,
         selection: &GpuSelection,
         choice: &GpuChoice,
     ) -> Result<Self, LlamaError> {
-        let Some(first) = selection.launched().first() else {
+        let used = selection.launched();
+        let Some(first) = used.first() else {
             return Err(selection.unusable_choice(choice).map_or(
                 LlamaError::GpuUnavailable,
                 LlamaError::ChosenGpusUnavailable,
             ));
         };
-        let device = &first.device;
         Ok(Self {
-            uuid: device.uuid.clone(),
-            driver: device.driver.clone().ok_or(LlamaError::GpuUnavailable)?,
-            total_mib: device.memory_total_mib,
+            gpus: used
+                .iter()
+                .map(|gpu| WatchedGpu {
+                    uuid: gpu.device.uuid.clone(),
+                    index: gpu.details.as_ref().and_then(|details| details.index),
+                    total_mib: gpu.device.memory_total_mib,
+                })
+                .collect(),
+            driver: first
+                .device
+                .driver
+                .clone()
+                .ok_or(LlamaError::GpuUnavailable)?,
             #[cfg(test)]
             qualified: !first.unqualified,
             inventory,
@@ -128,9 +207,10 @@ impl NvidiaGpu {
         self.qualified
     }
 
+    /// The first GPU's UUID.
     #[cfg(test)]
     pub(super) fn uuid(&self) -> &str {
-        &self.uuid
+        &self.gpus[0].uuid
     }
 
     pub(super) fn driver(&self) -> &str {
@@ -147,56 +227,86 @@ impl NvidiaGpu {
         Ok(rows.into_iter().map(|row| row.uuid).collect())
     }
 
-    /// Available system memory, free GPU memory and the compute processes on
-    /// the selected GPU, split by whether they belong to the router's process
-    /// group. Any unreadable fact fails the whole reading.
+    /// Available system memory, and the free memory and compute processes
+    /// of every GPU of the launch, split by whether they belong to the
+    /// router's process group: one free-memory query and one compute-process
+    /// query, whatever the number of GPUs. Any unreadable fact fails the
+    /// whole reading, and so does a launch's only GPU that the driver no
+    /// longer lists; a GPU of a split the driver no longer lists is
+    /// [`DeviceState::unlisted`].
     pub(super) fn state(&self, router_pid: u32) -> Result<GpuState, String> {
         let query_failed = || String::from("could not verify NVIDIA GPU admission");
         let memory = fs::read_to_string("/proc/meminfo").map_err(|_| query_failed())?;
         let available_ram_kib = available_ram_kib(&memory).ok_or_else(query_failed)?;
-        let free_mib = free_mib(
-            &self.inventory.free_memory().map_err(|_| query_failed())?,
-            &self.uuid,
-        )
-        .ok_or_else(query_failed)?;
+        let free = self.inventory.free_memory().map_err(|_| query_failed())?;
         let applications = self.inventory.compute_apps().map_err(|_| query_failed())?;
         let group = i32::try_from(router_pid)
             .ok()
             .and_then(Pid::from_raw)
             .ok_or_else(query_failed)?;
-        let (mut owned, mut foreign) = (Vec::new(), Vec::new());
-        for app in applications
-            .into_iter()
-            .filter(|app| app.gpu_uuid == self.uuid)
-        {
-            let (pid, used_mib) = (app.pid, app.used_mib);
-            // An unobservable pid is conservatively treated as a foreign job.
-            let ours = i32::try_from(pid)
+        // An unobservable pid is conservatively treated as a foreign job.
+        let ours = |pid: u32| {
+            i32::try_from(pid)
                 .ok()
                 .and_then(Pid::from_raw)
-                .is_some_and(|pid| getpgid(Some(pid)).ok() == Some(group));
-            if ours {
-                owned.push(ComputeApp {
-                    pid,
-                    name: None,
-                    used_mib,
-                });
-            } else {
-                foreign.push(ComputeApp {
-                    pid,
-                    name: process_name(pid),
-                    used_mib,
-                });
-            }
-        }
+                .is_some_and(|pid| getpgid(Some(pid)).ok() == Some(group))
+        };
+        let devices = devices(&self.gpus, &free, applications, ours).ok_or_else(query_failed)?;
         Ok(GpuState {
             available_ram_kib,
-            free_mib,
-            total_mib: self.total_mib,
-            owned,
-            foreign,
+            devices,
         })
     }
+}
+
+/// Each GPU of `gpus` as the free-memory rows `free` and the compute
+/// processes `apps` show it, with the processes `ours` says belong to the
+/// router's group as owned. `None` when a listed GPU's free memory is not
+/// reported, or when the driver no longer lists a launch's only GPU.
+fn devices(
+    gpus: &[WatchedGpu],
+    free: &[GpuFreeMemory],
+    apps: Vec<GpuComputeApp>,
+    ours: impl Fn(u32) -> bool,
+) -> Option<Vec<DeviceState>> {
+    let mut devices = Vec::with_capacity(gpus.len());
+    for gpu in gpus {
+        let mut device = DeviceState {
+            uuid: gpu.uuid.clone(),
+            index: gpu.index,
+            total_mib: gpu.total_mib,
+            ..DeviceState::default()
+        };
+        match free.iter().find(|row| row.uuid == gpu.uuid) {
+            Some(row) => device.free_mib = row.free_mib?,
+            None if gpus.len() == 1 => return None,
+            None => device.unlisted = true,
+        }
+        devices.push(device);
+    }
+    for app in apps {
+        let Some(device) = devices
+            .iter_mut()
+            .find(|device| !device.unlisted && device.uuid == app.gpu_uuid)
+        else {
+            continue;
+        };
+        let (pid, used_mib) = (app.pid, app.used_mib);
+        if ours(pid) {
+            device.owned.push(ComputeApp {
+                pid,
+                name: None,
+                used_mib,
+            });
+        } else {
+            device.foreign.push(ComputeApp {
+                pid,
+                name: process_name(pid),
+                used_mib,
+            });
+        }
+    }
+    Some(devices)
 }
 
 /// What the host allows a dispatch to do now.
@@ -207,17 +317,39 @@ pub(super) enum Admission {
     Wait(String),
     /// A condition Quip does not wait out before the dispatch first waits,
     /// and waits out after.
-    Refuse(String),
+    Refuse(Refusal),
     /// A condition no wait can change.
     Block(String),
 }
 
-/// The free GPU memory a load needs: the worker's expected VRAM plus the
-/// reserve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What [`Admission::Refuse`] refuses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// Less available system memory than llama.cpp needs.
+    HostMemory(String),
+    /// The driver no longer lists a GPU the model is split across. A
+    /// waiting dispatch keeps waiting with the message, which names the
+    /// restart that continues on the remaining GPUs; Quip never restarts
+    /// the engine itself, since a GPU that left the bus usually needs a
+    /// reboot the owner should see.
+    GpuGone(String),
+}
+
+impl Refusal {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::HostMemory(message) | Self::GpuGone(message) => message,
+        }
+    }
+}
+
+/// The free GPU memory a load needs on each GPU: the worker's expected VRAM
+/// there plus the reserve.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LoadNeed {
     pub context_tokens: u32,
-    pub mib: u64,
+    /// In MiB, one for each GPU of the launch in CUDA order.
+    pub mib: Vec<u64>,
     pub source: NeedSource,
 }
 
@@ -235,59 +367,104 @@ pub(super) enum NeedSource {
     LowerBound,
 }
 
-/// At most this many foreign compute processes are named in a message.
+/// At most this many foreign compute processes are named for a GPU.
 const LISTED_PROCESSES: usize = 4;
 
 /// Decide a dispatch from one reading. `need` is set only when the dispatch
-/// must load the model first. Quip never competes with another compute job,
-/// and never starts a load the free GPU memory cannot hold.
-pub(super) fn admission(state: &GpuState, need: Option<LoadNeed>) -> Admission {
-    if state.available_ram_kib < MINIMUM_AVAILABLE_RAM_KIB {
-        return Admission::Refuse("llama.cpp needs 16 GiB of available system memory".into());
+/// must load the model first, and the host must have `minimum_ram_kib` of
+/// system memory available. Quip never competes with another compute job,
+/// and never starts a load the free memory of a GPU cannot hold.
+///
+/// On one GPU the messages read as they always have. Across several, each
+/// GPU is judged on its own: a load blocks when the estimate for any GPU
+/// exceeds its total memory, and waits while any GPU has another compute
+/// job or less free memory than its share needs. The message names each
+/// GPU that holds the dispatch and how to run without it; Quip never falls
+/// back to fewer GPUs by itself, since the receipt belongs to the set.
+pub(super) fn admission(
+    state: &GpuState,
+    need: Option<&LoadNeed>,
+    minimum_ram_kib: u64,
+) -> Admission {
+    if let Some(gone) = state.devices.iter().find(|device| device.unlisted) {
+        return Admission::Refuse(Refusal::GpuGone(format!(
+            "{} is no longer listed by the NVIDIA driver, so the model cannot load on it. Run \
+             quip engine restart to continue on the remaining GPUs.",
+            gone.label()
+        )));
     }
-    let short = need.filter(|need| state.free_mib < need.mib);
+    if state.available_ram_kib < minimum_ram_kib {
+        return Admission::Refuse(Refusal::HostMemory(format!(
+            "llama.cpp needs {} of available system memory",
+            ram(minimum_ram_kib)
+        )));
+    }
+    match state.devices.as_slice() {
+        [device] => one_gpu(
+            device,
+            need.and_then(|need| Some((need, *need.mib.first()?))),
+        ),
+        devices => split(devices, need),
+    }
+}
+
+/// KiB of system memory as GiB: whole GiB as `16 GiB`, otherwise one
+/// decimal rounded up, so a need never reads as less than it is.
+fn ram(kib: u64) -> String {
+    const GIB_KIB: u64 = 1024 * 1024;
+    if kib.is_multiple_of(GIB_KIB) {
+        return format!("{} GiB", kib / GIB_KIB);
+    }
+    let tenths = (kib * 10).div_ceil(GIB_KIB);
+    format!("{}.{} GiB", tenths / 10, tenths % 10)
+}
+
+/// [`admission`] on the launch's only GPU, which `need` asks `mib` of.
+fn one_gpu(device: &DeviceState, need: Option<(&LoadNeed, u64)>) -> Admission {
+    let short = need.filter(|(_, mib)| device.free_mib < *mib);
     // An estimate above the GPU's total memory never fits, so waiting would
     // never end. A measured need fit before.
-    if let Some((need, total)) = short
-        .filter(|need| need.source == NeedSource::Estimated)
-        .zip(state.total_mib)
-        .filter(|(need, total)| need.mib > *total)
+    if let Some(((need, mib), total)) = short
+        .filter(|(need, _)| need.source == NeedSource::Estimated)
+        .zip(device.total_mib)
+        .filter(|((_, mib), total)| *mib > *total)
     {
         return Admission::Block(format!(
             "the {}-token context needs an estimated {} MiB of free GPU memory, more than the \
              GPU's {} MiB in total; lower context_tokens",
             grouped(u64::from(need.context_tokens)),
-            grouped(need.mib),
+            grouped(mib),
             grouped(total)
         ));
     }
-    if state.foreign.is_empty() && short.is_none() {
+    if device.foreign.is_empty() && short.is_none() {
         return Admission::Admit;
     }
     let mut message = match short {
-        Some(need) if need.source == NeedSource::LowerBound => format!(
+        Some((need, mib)) if need.source == NeedSource::LowerBound => format!(
             "GPU has {} MiB free; the weights and projector need at least {} MiB before the \
              {}-token context.",
-            grouped(state.free_mib),
-            grouped(need.mib),
+            grouped(device.free_mib),
+            grouped(mib),
             grouped(u64::from(need.context_tokens))
         ),
-        Some(need) => format!(
+        Some((need, mib)) => format!(
             "GPU has {} MiB free; the {}-token context needs {}{} MiB.",
-            grouped(state.free_mib),
+            grouped(device.free_mib),
             grouped(u64::from(need.context_tokens)),
             if need.source == NeedSource::Estimated {
                 "an estimated "
             } else {
                 ""
             },
-            grouped(need.mib)
+            grouped(mib)
         ),
         None => String::from("Another compute job is using the GPU."),
     };
-    if state.foreign.is_empty() {
-        let releasing: u64 = state.owned.iter().filter_map(|app| app.used_mib).sum();
-        if state.owned.is_empty() && short.is_some_and(|need| need.source == NeedSource::Estimated)
+    if device.foreign.is_empty() {
+        let releasing: u64 = device.owned.iter().filter_map(|app| app.used_mib).sum();
+        if device.owned.is_empty()
+            && short.is_some_and(|(need, _)| need.source == NeedSource::Estimated)
         {
             // Nothing Quip can see holds the memory: a display may release
             // it, or the estimate does not fit this GPU at all.
@@ -295,7 +472,7 @@ pub(super) fn admission(state: &GpuState, need: Option<LoadNeed>) -> Admission {
                 " No compute process uses the GPU. Unless a display or other non-compute use \
                  releases memory, the context does not fit this GPU; lower context_tokens.",
             );
-        } else if state.owned.is_empty() {
+        } else if device.owned.is_empty() {
             message.push_str(
                 " No compute process accounts for the memory in use: it is non-compute GPU \
                  memory use (display or graphics).",
@@ -307,23 +484,134 @@ pub(super) fn admission(state: &GpuState, need: Option<LoadNeed>) -> Admission {
             ));
         }
     }
-    for app in state.foreign.iter().take(LISTED_PROCESSES) {
+    name_processes(&mut message, &device.foreign, None);
+    Admission::Wait(message)
+}
+
+/// [`admission`] on the GPUs of a split, each of which `need` asks its own
+/// share of.
+fn split(devices: &[DeviceState], need: Option<&LoadNeed>) -> Admission {
+    let mib = |index: usize| need.and_then(|need| need.mib.get(index).copied());
+    if let Some(need) = need.filter(|need| need.source == NeedSource::Estimated) {
+        for (device, &mib) in devices.iter().zip(&need.mib) {
+            if let Some(total) = device.total_mib.filter(|total| mib > *total) {
+                return Admission::Block(format!(
+                    "the {}-token context needs an estimated {} MiB of free memory on {}, more \
+                     than its {} MiB in total; lower context_tokens or check more GPUs",
+                    grouped(u64::from(need.context_tokens)),
+                    grouped(mib),
+                    device.label(),
+                    grouped(total)
+                ));
+            }
+        }
+    }
+    let mut held = Vec::new();
+    let mut sentences = Vec::new();
+    for (index, device) in devices.iter().enumerate() {
+        let short = need
+            .zip(mib(index))
+            .filter(|(_, mib)| device.free_mib < *mib);
+        if short.is_none() && device.foreign.is_empty() {
+            continue;
+        }
+        held.push(index);
+        let (label, gpu) = (device.label(), device.short_label());
+        let mut message = match short {
+            Some((need, mib)) if need.source == NeedSource::LowerBound => format!(
+                "{label} has {} MiB free; its share of the weights{} needs at least {} MiB \
+                 before the {}-token context.",
+                grouped(device.free_mib),
+                if index == 0 { " and projector" } else { "" },
+                grouped(mib),
+                grouped(u64::from(need.context_tokens))
+            ),
+            Some((need, mib)) => format!(
+                "{label} has {} MiB free; its share of the {}-token context needs {}{} MiB.",
+                grouped(device.free_mib),
+                grouped(u64::from(need.context_tokens)),
+                if need.source == NeedSource::Estimated {
+                    "an estimated "
+                } else {
+                    ""
+                },
+                grouped(mib)
+            ),
+            None => format!("Another compute job is using {label}."),
+        };
+        if device.foreign.is_empty() {
+            if device.owned.is_empty()
+                && short.is_some_and(|(need, _)| need.source == NeedSource::Estimated)
+            {
+                message.push_str(&format!(
+                    " No compute process uses {gpu}. Unless a display or other non-compute use \
+                     releases memory, its share of the context does not fit {gpu}; lower \
+                     context_tokens."
+                ));
+            } else if device.owned.is_empty() {
+                message.push_str(&format!(
+                    " No compute process accounts for the memory in use on {gpu}: it is \
+                     non-compute GPU memory use (display or graphics)."
+                ));
+            } else {
+                let releasing: u64 = device.owned.iter().filter_map(|app| app.used_mib).sum();
+                message.push_str(&format!(
+                    " The previous llama.cpp worker still holds {} MiB on {gpu}.",
+                    grouped(releasing)
+                ));
+            }
+        }
+        name_processes(&mut message, &device.foreign, Some(&gpu));
+        sentences.push(message);
+    }
+    if held.is_empty() {
+        return Admission::Admit;
+    }
+    let mut message = sentences.join(" ");
+    let kept: Vec<String> = devices
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !held.contains(index))
+        .map(|(_, device)| device.setting())
+        .collect();
+    // The engine cannot run without every GPU, so only a GPU that leaves
+    // another behind has a way around it.
+    if !kept.is_empty() {
+        let without: Vec<String> = held
+            .iter()
+            .map(|&index| devices[index].short_label())
+            .collect();
+        message.push_str(&format!(
+            " To run without {}, run quip settings set capacity.gpus {}, then quip engine \
+             restart --force, which ends this turn.",
+            and_list(&without),
+            kept.join(",")
+        ));
+    }
+    Admission::Wait(message)
+}
+
+/// Append each of `foreign`, the other compute processes on a GPU, to
+/// `message`, up to [`LISTED_PROCESSES`], naming the GPU `on` of a split.
+fn name_processes(message: &mut String, foreign: &[ComputeApp], on: Option<&str>) {
+    let gpu = on.unwrap_or("the GPU");
+    let there = on.map(|gpu| format!(" on {gpu}")).unwrap_or_default();
+    for app in foreign.iter().take(LISTED_PROCESSES) {
         message.push_str(&format!(" Process {}", app.pid));
         if let Some(name) = &app.name {
             message.push_str(&format!(" ({name})"));
         }
         match app.used_mib {
-            Some(used) => message.push_str(&format!(" uses {} MiB.", grouped(used))),
-            None => message.push_str(" is using the GPU."),
+            Some(used) => message.push_str(&format!(" uses {} MiB{there}.", grouped(used))),
+            None => message.push_str(&format!(" is using {gpu}.")),
         }
     }
-    if state.foreign.len() > LISTED_PROCESSES {
+    if foreign.len() > LISTED_PROCESSES {
         message.push_str(&format!(
-            " {} more compute processes are using the GPU.",
-            state.foreign.len() - LISTED_PROCESSES
+            " {} more compute processes are using {gpu}.",
+            foreign.len() - LISTED_PROCESSES
         ));
     }
-    Admission::Wait(message)
 }
 
 /// A process's command name from `/proc`, with anything but printable ASCII
@@ -343,12 +631,6 @@ fn process_name(pid: u32) -> Option<String> {
         })
         .collect();
     (!name.is_empty()).then_some(name)
-}
-
-/// The selected GPU's free memory, when the driver reports it.
-fn free_mib(rows: &[GpuFreeMemory], uuid: &str) -> Option<u64> {
-    rows.iter()
-        .find_map(|row| (row.uuid == uuid).then_some(row.free_mib).flatten())
 }
 
 /// `MemAvailable` in KiB.
@@ -387,7 +669,18 @@ mod tests {
     }
 
     fn free_memory_mib(rows: &str, uuid: &str) -> Option<u64> {
-        free_mib(&inventory::parse_free_memory(rows), uuid)
+        let gpu = WatchedGpu {
+            uuid: uuid.into(),
+            index: None,
+            total_mib: None,
+        };
+        let devices = devices(
+            &[gpu],
+            &inventory::parse_free_memory(rows),
+            Vec::new(),
+            |_| false,
+        )?;
+        Some(devices[0].free_mib)
     }
 
     #[test]
@@ -537,7 +830,7 @@ mod tests {
                 let launched =
                     NvidiaGpu::select_from(Arc::new(inventory()), options, &GpuChoice::All)
                         .ok()
-                        .map(|gpu| gpu.uuid);
+                        .map(|gpu| gpu.uuid().to_owned());
                 assert_eq!(checked, launched, "{devices:?} {options:?}");
                 assert_eq!(launched.as_deref(), expected, "{devices:?} {options:?}");
             }
@@ -647,7 +940,7 @@ mod tests {
                 "none of the GPUs in capacity.gpus can run managed llama.cpp: GPU 1 \
                  (GPU-00000002…): MIG enabled; GPU-ffffffff… is not listed by the NVIDIA driver"
             ),
-            other => panic!("unexpected {:?}", other.map(|gpu| gpu.uuid)),
+            other => panic!("unexpected {:?}", other.map(|gpu| gpu.uuid().to_owned())),
         }
         // Every GPU of a host none of whose GPUs can run is today's error.
         let none = FakeGpus {
@@ -722,10 +1015,13 @@ mod tests {
         )
         .unwrap();
         let state = gpu.state(group).unwrap();
-        assert_eq!(state.free_mib, 1_104);
-        assert_eq!(state.worker_mib(ours), Some(22_944));
+        let [selected] = &state.devices[..] else {
+            panic!("one GPU reads one device: {state:?}");
+        };
+        assert_eq!(selected.free_mib, 1_104);
+        assert_eq!(state.worker_mib(ours), Some(vec![22_944]));
         assert_eq!(
-            state.foreign,
+            selected.foreign,
             [ComputeApp {
                 pid: u32::MAX,
                 name: None,
@@ -816,32 +1112,55 @@ mod tests {
         }
     }
 
+    /// One GPU with `free_mib` free and the `foreign` compute processes.
     fn reading(free_mib: u64, foreign: Vec<ComputeApp>) -> GpuState {
         GpuState {
             available_ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
-            free_mib,
-            total_mib: Some(24_564),
-            owned: Vec::new(),
-            foreign,
+            devices: vec![DeviceState {
+                uuid: SELECTED.into(),
+                index: Some(0),
+                free_mib,
+                total_mib: Some(24_564),
+                foreign,
+                ..DeviceState::default()
+            }],
         }
     }
 
-    const NEED: LoadNeed = LoadNeed {
+    /// A load's need on one GPU.
+    #[derive(Clone, Copy)]
+    struct Need {
+        context_tokens: u32,
+        mib: u64,
+        source: NeedSource,
+    }
+
+    const NEED: Need = Need {
         context_tokens: 184_320,
         mib: 23_968,
         source: NeedSource::Measured,
     };
 
+    /// [`admission`] on one GPU with the 16 GiB floor.
+    fn decide(state: &GpuState, need: Option<Need>) -> Admission {
+        let need = need.map(|need| LoadNeed {
+            context_tokens: need.context_tokens,
+            mib: vec![need.mib],
+            source: need.source,
+        });
+        admission(state, need.as_ref(), MINIMUM_AVAILABLE_RAM_KIB)
+    }
+
     #[test]
     fn a_load_waits_for_the_free_memory_it_needs() {
         assert_eq!(
-            admission(&reading(23_968, vec![]), Some(NEED)),
+            decide(&reading(23_968, vec![]), Some(NEED)),
             Admission::Admit
         );
         // A loaded model needs no free memory.
-        assert_eq!(admission(&reading(1_122, vec![]), None), Admission::Admit);
+        assert_eq!(decide(&reading(1_122, vec![]), None), Admission::Admit);
         assert_eq!(
-            admission(&reading(21_300, vec![]), Some(NEED)),
+            decide(&reading(21_300, vec![]), Some(NEED)),
             Admission::Wait(
                 "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. No compute \
                  process accounts for the memory in use: it is non-compute GPU memory use \
@@ -850,17 +1169,17 @@ mod tests {
             )
         );
         // Without a measured load the planning estimate sizes the need.
-        let estimated = LoadNeed {
+        let estimated = Need {
             mib: 24_000,
             source: NeedSource::Estimated,
             ..NEED
         };
         assert_eq!(
-            admission(&reading(24_000, vec![]), Some(estimated)),
+            decide(&reading(24_000, vec![]), Some(estimated)),
             Admission::Admit
         );
         assert_eq!(
-            admission(&reading(21_300, vec![]), Some(estimated)),
+            decide(&reading(21_300, vec![]), Some(estimated)),
             Admission::Wait(
                 "GPU has 21,300 MiB free; the 184,320-token context needs an estimated 24,000 \
                  MiB. No compute process uses the GPU. Unless a display or other non-compute \
@@ -869,7 +1188,7 @@ mod tests {
             )
         );
         // An estimate above the GPU's total memory never fits.
-        let oversized = LoadNeed {
+        let oversized = Need {
             context_tokens: 262_144,
             mib: 25_765,
             ..estimated
@@ -879,28 +1198,23 @@ mod tests {
              than the GPU's 24,564 MiB in total; lower context_tokens"
                 .into(),
         );
-        assert_eq!(
-            admission(&reading(24_066, vec![]), Some(oversized)),
-            blocked
-        );
+        assert_eq!(decide(&reading(24_066, vec![]), Some(oversized)), blocked);
         let python = app(48_213, Some("python3"), Some(2_600));
         assert_eq!(
-            admission(&reading(21_466, vec![python]), Some(oversized)),
+            decide(&reading(21_466, vec![python]), Some(oversized)),
             blocked
         );
         // A measured need fit before, and an unknown total blocks nothing.
-        let unknown = GpuState {
-            total_mib: None,
-            ..reading(24_066, vec![])
-        };
+        let mut unknown = reading(24_066, vec![]);
+        unknown.devices[0].total_mib = None;
         assert!(matches!(
-            admission(&unknown, Some(oversized)),
+            decide(&unknown, Some(oversized)),
             Admission::Wait(_)
         ));
         assert!(matches!(
-            admission(
+            decide(
                 &reading(24_066, vec![]),
-                Some(LoadNeed {
+                Some(Need {
                     source: NeedSource::Measured,
                     ..oversized
                 })
@@ -908,13 +1222,13 @@ mod tests {
             Admission::Wait(_)
         ));
         // A build without an estimate needs only a lower bound.
-        let weights = LoadNeed {
+        let weights = Need {
             mib: 18_757,
             source: NeedSource::LowerBound,
             ..NEED
         };
         assert_eq!(
-            admission(&reading(18_756, vec![]), Some(weights)),
+            decide(&reading(18_756, vec![]), Some(weights)),
             Admission::Wait(
                 "GPU has 18,756 MiB free; the weights and projector need at least 18,757 MiB \
                  before the 184,320-token context. No compute process accounts for the memory \
@@ -923,9 +1237,9 @@ mod tests {
             )
         );
         let mut exiting = reading(1_200, vec![]);
-        exiting.owned = vec![app(7, None, Some(22_900))];
+        exiting.devices[0].owned = vec![app(7, None, Some(22_900))];
         assert_eq!(
-            admission(&exiting, Some(NEED)),
+            decide(&exiting, Some(NEED)),
             Admission::Wait(
                 "GPU has 1,200 MiB free; the 184,320-token context needs 23,968 MiB. The previous \
                  llama.cpp worker still holds 22,900 MiB."
@@ -938,7 +1252,7 @@ mod tests {
     fn another_compute_job_is_waited_out_and_named() {
         let python = app(48_213, Some("python3"), Some(2_600));
         assert_eq!(
-            admission(&reading(21_300, vec![python.clone()]), Some(NEED)),
+            decide(&reading(21_300, vec![python.clone()]), Some(NEED)),
             Admission::Wait(
                 "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. Process \
                  48213 (python3) uses 2,600 MiB."
@@ -947,7 +1261,7 @@ mod tests {
         );
         // Even a loaded model does not compete with it.
         assert_eq!(
-            admission(&reading(20_000, vec![python, app(51, None, None)]), None),
+            decide(&reading(20_000, vec![python, app(51, None, None)]), None),
             Admission::Wait(
                 "Another compute job is using the GPU. Process 48213 (python3) uses 2,600 MiB. \
                  Process 51 is using the GPU."
@@ -955,7 +1269,7 @@ mod tests {
             )
         );
         let many = (1..=6).map(|pid| app(pid, None, Some(10))).collect();
-        let Admission::Wait(message) = admission(&reading(20_000, many), None) else {
+        let Admission::Wait(message) = decide(&reading(20_000, many), None) else {
             panic!("six compute jobs must wait");
         };
         assert!(message.contains("Process 4 uses 10 MiB."), "{message}");
@@ -970,9 +1284,11 @@ mod tests {
     fn low_system_memory_is_refused_rather_than_waited_out() {
         let mut low = reading(24_000, vec![]);
         low.available_ram_kib = MINIMUM_AVAILABLE_RAM_KIB - 1;
-        let refused = Admission::Refuse("llama.cpp needs 16 GiB of available system memory".into());
-        assert_eq!(admission(&low, Some(NEED)), refused);
-        assert_eq!(admission(&low, None), refused);
+        let refused = Admission::Refuse(Refusal::HostMemory(
+            "llama.cpp needs 16 GiB of available system memory".into(),
+        ));
+        assert_eq!(decide(&low, Some(NEED)), refused);
+        assert_eq!(decide(&low, None), refused);
     }
 
     #[test]
@@ -983,5 +1299,367 @@ mod tests {
         );
         assert_eq!(available_ram_kib("MemAvailable: 3 GB"), None);
         assert_eq!(available_ram_kib("MemFree: 2 kB"), None);
+    }
+
+    /// The GPUs of a split: each RTX 4090 of 24,564 MiB with `free` MiB
+    /// free, as `nvidia-smi` lists them at index 0, 1, and so on.
+    fn split_reading(free: &[u64]) -> GpuState {
+        GpuState {
+            available_ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
+            devices: free
+                .iter()
+                .enumerate()
+                .map(|(index, &free_mib)| DeviceState {
+                    uuid: format!("GPU-0000000{}-2345-6789-abcd-ef0123456789", index + 1),
+                    index: Some(index as u32),
+                    free_mib,
+                    total_mib: Some(24_564),
+                    ..DeviceState::default()
+                })
+                .collect(),
+        }
+    }
+
+    /// A load of 765,952 tokens split across two RTX 4090s, with each GPU's
+    /// planning estimate.
+    fn split_need(source: NeedSource, mib: &[u64]) -> LoadNeed {
+        LoadNeed {
+            context_tokens: 765_952,
+            mib: mib.to_vec(),
+            source,
+        }
+    }
+
+    fn split_wait(state: &GpuState, need: Option<&LoadNeed>) -> String {
+        match admission(state, need, MINIMUM_AVAILABLE_RAM_KIB) {
+            Admission::Wait(message) => message,
+            other => panic!("the split must wait: {other:?}"),
+        }
+    }
+
+    const REMEDY_0: &str = " To run without GPU 1, run quip settings set capacity.gpus 0, then \
+                            quip engine restart --force, which ends this turn.";
+
+    /// Each GPU of a split is judged on its own: its free memory against
+    /// its share's need, and other compute jobs on it. The wait names the
+    /// GPU, says what holds it there, and how to run without it.
+    #[test]
+    fn a_split_waits_for_each_gpus_share_and_names_the_gpu() {
+        let estimated = split_need(NeedSource::Estimated, &[24_008, 23_270]);
+        assert_eq!(
+            admission(
+                &split_reading(&[24_066, 24_210]),
+                Some(&estimated),
+                MINIMUM_AVAILABLE_RAM_KIB
+            ),
+            Admission::Admit
+        );
+        // A loaded split needs no free memory.
+        assert_eq!(
+            admission(
+                &split_reading(&[900, 1_200]),
+                None,
+                MINIMUM_AVAILABLE_RAM_KIB
+            ),
+            Admission::Admit
+        );
+        // Short on the second GPU only, with nothing computing there.
+        assert_eq!(
+            split_wait(&split_reading(&[24_066, 9_872]), Some(&estimated)),
+            format!(
+                "GPU 1 (GPU-00000002…) has 9,872 MiB free; its share of the 765,952-token \
+                 context needs an estimated 23,270 MiB. No compute process uses GPU 1. Unless a \
+                 display or other non-compute use releases memory, its share of the context does \
+                 not fit GPU 1; lower context_tokens.{REMEDY_0}"
+            )
+        );
+        // A measured need short because of a display, and because Quip's
+        // previous worker is still exiting.
+        let measured = split_need(NeedSource::Measured, &[23_976, 23_238]);
+        assert_eq!(
+            split_wait(&split_reading(&[24_066, 21_300]), Some(&measured)),
+            format!(
+                "GPU 1 (GPU-00000002…) has 21,300 MiB free; its share of the 765,952-token \
+                 context needs 23,238 MiB. No compute process accounts for the memory in use on \
+                 GPU 1: it is non-compute GPU memory use (display or graphics).{REMEDY_0}"
+            )
+        );
+        let mut exiting = split_reading(&[1_200, 24_210]);
+        exiting.devices[0].owned = vec![app(7, None, Some(22_900))];
+        assert_eq!(
+            split_wait(&exiting, Some(&measured)),
+            "GPU 0 (GPU-00000001…) has 1,200 MiB free; its share of the 765,952-token context \
+             needs 23,976 MiB. The previous llama.cpp worker still holds 22,900 MiB on GPU 0. To \
+             run without GPU 0, run quip settings set capacity.gpus 1, then quip engine restart \
+             --force, which ends this turn."
+        );
+        // A build without an estimate needs each GPU's weights, the
+        // projector on the first, before the context.
+        let lower = split_need(NeedSource::LowerBound, &[10_516, 9_778]);
+        assert_eq!(
+            split_wait(&split_reading(&[10_000, 24_210]), Some(&lower)),
+            "GPU 0 (GPU-00000001…) has 10,000 MiB free; its share of the weights and projector \
+             needs at least 10,516 MiB before the 765,952-token context. No compute process \
+             accounts for the memory in use on GPU 0: it is non-compute GPU memory use (display \
+             or graphics). To run without GPU 0, run quip settings set capacity.gpus 1, then \
+             quip engine restart --force, which ends this turn."
+        );
+        assert!(
+            split_wait(&split_reading(&[24_066, 9_000]), Some(&lower)).starts_with(
+                "GPU 1 (GPU-00000002…) has 9,000 MiB free; its share of the weights needs at \
+                 least 9,778 MiB before the 765,952-token context."
+            )
+        );
+        // When every GPU holds the dispatch, none can be left out.
+        assert_eq!(
+            split_wait(&split_reading(&[9_000, 9_000]), Some(&estimated)),
+            "GPU 0 (GPU-00000001…) has 9,000 MiB free; its share of the 765,952-token context \
+             needs an estimated 24,008 MiB. No compute process uses GPU 0. Unless a display or \
+             other non-compute use releases memory, its share of the context does not fit GPU \
+             0; lower context_tokens. GPU 1 (GPU-00000002…) has 9,000 MiB free; its share of \
+             the 765,952-token context needs an estimated 23,270 MiB. No compute process uses \
+             GPU 1. Unless a display or other non-compute use releases memory, its share of the \
+             context does not fit GPU 1; lower context_tokens."
+        );
+    }
+
+    /// Another compute job on the second GPU alone holds a split, loaded or
+    /// not, and is named on it; on three GPUs the remedy keeps the other
+    /// two, and without indexes it names them by UUID.
+    #[test]
+    fn a_compute_job_on_one_gpu_of_a_split_holds_it_and_is_named_there() {
+        let python = app(812_345, Some("python3"), Some(14_210));
+        let mut busy = split_reading(&[24_066, 9_872]);
+        busy.devices[1].foreign = vec![python.clone()];
+        assert_eq!(
+            split_wait(&busy, None),
+            format!(
+                "Another compute job is using GPU 1 (GPU-00000002…). Process 812345 (python3) \
+                 uses 14,210 MiB on GPU 1.{REMEDY_0}"
+            )
+        );
+        let estimated = split_need(NeedSource::Estimated, &[24_008, 23_270]);
+        assert_eq!(
+            split_wait(&busy, Some(&estimated)),
+            format!(
+                "GPU 1 (GPU-00000002…) has 9,872 MiB free; its share of the 765,952-token \
+                 context needs an estimated 23,270 MiB. Process 812345 (python3) uses 14,210 MiB \
+                 on GPU 1.{REMEDY_0}"
+            )
+        );
+        // Processes without memory, and more than are listed.
+        let mut many = split_reading(&[24_066, 24_210]);
+        many.devices[1].foreign = (1..=6).map(|pid| app(pid, None, None)).collect();
+        let message = split_wait(&many, None);
+        assert!(message.contains(" Process 4 is using GPU 1."), "{message}");
+        assert!(!message.contains("Process 5"), "{message}");
+        assert!(
+            message.contains(" 2 more compute processes are using GPU 1. To run without GPU 1,"),
+            "{message}"
+        );
+
+        let mut three = split_reading(&[24_066, 24_210, 24_210]);
+        three.devices[1].foreign = vec![python.clone()];
+        assert!(split_wait(&three, None).ends_with(
+            " To run without GPU 1, run quip settings set capacity.gpus 0,2, then quip engine \
+                 restart --force, which ends this turn."
+        ));
+        three.devices[2].foreign = vec![python.clone()];
+        assert!(split_wait(&three, None).ends_with(
+            " Process 812345 (python3) uses 14,210 MiB on GPU 2. To run without GPU 1 and GPU 2, \
+             run quip settings set capacity.gpus 0, then quip engine restart --force, which ends \
+             this turn."
+        ));
+
+        let mut unindexed = busy.clone();
+        for device in &mut unindexed.devices {
+            device.index = None;
+        }
+        assert_eq!(
+            split_wait(&unindexed, None),
+            "Another compute job is using GPU-00000002…. Process 812345 (python3) uses 14,210 \
+             MiB on GPU-00000002…. To run without GPU-00000002…, run quip settings set \
+             capacity.gpus GPU-00000001, then quip engine restart --force, which ends this turn."
+        );
+    }
+
+    /// An estimate above one GPU's total memory never fits there, so the
+    /// split is blocked naming it; a measured need fit before and waits.
+    #[test]
+    fn an_estimate_above_one_gpus_total_blocks_the_split() {
+        let oversized = split_need(NeedSource::Estimated, &[24_008, 25_100]);
+        let blocked = Admission::Block(
+            "the 765,952-token context needs an estimated 25,100 MiB of free memory on GPU 1 \
+             (GPU-00000002…), more than its 24,564 MiB in total; lower context_tokens or check \
+             more GPUs"
+                .into(),
+        );
+        assert_eq!(
+            admission(
+                &split_reading(&[24_066, 24_210]),
+                Some(&oversized),
+                MINIMUM_AVAILABLE_RAM_KIB
+            ),
+            blocked
+        );
+        let mut busy = split_reading(&[24_066, 24_210]);
+        busy.devices[0].foreign = vec![app(1, None, Some(10))];
+        assert_eq!(
+            admission(&busy, Some(&oversized), MINIMUM_AVAILABLE_RAM_KIB),
+            blocked
+        );
+        let measured = LoadNeed {
+            source: NeedSource::Measured,
+            ..oversized.clone()
+        };
+        assert!(matches!(
+            admission(
+                &split_reading(&[24_066, 24_210]),
+                Some(&measured),
+                MINIMUM_AVAILABLE_RAM_KIB
+            ),
+            Admission::Wait(_)
+        ));
+        let mut unknown = split_reading(&[24_066, 24_210]);
+        unknown.devices[1].total_mib = None;
+        assert!(matches!(
+            admission(&unknown, Some(&oversized), MINIMUM_AVAILABLE_RAM_KIB),
+            Admission::Wait(_)
+        ));
+    }
+
+    /// A split's load also needs its pinned graph inputs in system memory,
+    /// which the floor names in tenths of a GiB, rounded up.
+    #[test]
+    fn a_split_load_needs_the_host_floor_with_its_pinned_inputs() {
+        use crate::capacity::plan::split::PipelineMode;
+        let floor = MINIMUM_AVAILABLE_RAM_KIB + PipelineMode::On.host_bytes(765_952) / 1024;
+        assert_eq!(floor, 19_841_024);
+        assert_eq!(ram(MINIMUM_AVAILABLE_RAM_KIB), "16 GiB");
+        assert_eq!(ram(floor), "19.0 GiB");
+        assert_eq!(ram(MINIMUM_AVAILABLE_RAM_KIB + 1), "16.1 GiB");
+        let mut state = split_reading(&[24_066, 24_210]);
+        state.available_ram_kib = floor - 1;
+        assert_eq!(
+            admission(&state, None, floor),
+            Admission::Refuse(Refusal::HostMemory(
+                "llama.cpp needs 19.0 GiB of available system memory".into()
+            ))
+        );
+        state.available_ram_kib = floor;
+        assert_eq!(admission(&state, None, floor), Admission::Admit);
+    }
+
+    /// A GPU of a split that the driver no longer lists refuses the
+    /// dispatch, naming it and the restart that continues without it.
+    #[test]
+    fn a_gpu_of_a_split_the_driver_no_longer_lists_refuses_the_dispatch() {
+        let mut state = split_reading(&[24_066, 0]);
+        state.devices[1].unlisted = true;
+        state.available_ram_kib = 0;
+        let gone = Admission::Refuse(Refusal::GpuGone(
+            "GPU 1 (GPU-00000002…) is no longer listed by the NVIDIA driver, so the model cannot \
+             load on it. Run quip engine restart to continue on the remaining GPUs."
+                .into(),
+        ));
+        assert_eq!(admission(&state, None, MINIMUM_AVAILABLE_RAM_KIB), gone);
+        let estimated = split_need(NeedSource::Estimated, &[24_008, 23_270]);
+        assert_eq!(
+            admission(&state, Some(&estimated), MINIMUM_AVAILABLE_RAM_KIB),
+            gone
+        );
+    }
+
+    /// One free-memory query and one compute-process query read every GPU
+    /// of a launch: each GPU's free memory and total, and its processes,
+    /// the router's group's as owned. A GPU of a split missing from the
+    /// rows is unlisted; a launch's only GPU missing, or a listed GPU
+    /// without free memory, fails the reading.
+    #[test]
+    fn one_reading_covers_every_gpu_of_the_launch() {
+        use inventory::GpuComputeApp;
+        let watched = |uuid: &str, index| WatchedGpu {
+            uuid: uuid.into(),
+            index: Some(index),
+            total_mib: Some(24_564),
+        };
+        let gpus = [watched(SELECTED, 0), watched(OTHER, 1)];
+        let free = |rows: &[(&str, Option<u64>)]| {
+            rows.iter()
+                .map(|&(uuid, free_mib)| GpuFreeMemory {
+                    uuid: uuid.into(),
+                    free_mib,
+                })
+                .collect::<Vec<_>>()
+        };
+        let apps = vec![
+            GpuComputeApp {
+                gpu_uuid: SELECTED.into(),
+                pid: 7,
+                used_mib: Some(8_100),
+            },
+            GpuComputeApp {
+                gpu_uuid: OTHER.into(),
+                pid: 7,
+                used_mib: Some(7_600),
+            },
+            GpuComputeApp {
+                gpu_uuid: OTHER.into(),
+                pid: 812_345,
+                used_mib: Some(14_210),
+            },
+            GpuComputeApp {
+                gpu_uuid: "GPU-00000003-2345-6789-abcd-ef0123456789".into(),
+                pid: 9,
+                used_mib: Some(1),
+            },
+        ];
+        let ours = |pid| pid == 7;
+        let both = devices(
+            &gpus,
+            &free(&[(OTHER, Some(1_210)), (SELECTED, Some(15_966))]),
+            apps.clone(),
+            ours,
+        )
+        .unwrap();
+        let state = GpuState {
+            available_ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
+            devices: both.clone(),
+        };
+        assert_eq!(
+            both.iter()
+                .map(|device| device.free_mib)
+                .collect::<Vec<_>>(),
+            [15_966, 1_210]
+        );
+        assert_eq!(state.worker_mib(7), Some(vec![8_100, 7_600]));
+        assert_eq!(state.worker_mib(8), None);
+        assert_eq!(both[0].foreign, []);
+        assert_eq!(both[1].foreign, [app(812_345, None, Some(14_210))]);
+        assert_eq!(state.foreign(), BTreeSet::from([(1, 812_345)]));
+        assert!(state.busy());
+        assert_eq!(both[1].label(), "GPU 1 (GPU-00000002…)");
+
+        // The second GPU is gone from the driver's list.
+        let gone = devices(
+            &gpus,
+            &free(&[(SELECTED, Some(15_966))]),
+            apps.clone(),
+            ours,
+        )
+        .unwrap();
+        assert!(gone[1].unlisted && !gone[0].unlisted);
+        assert_eq!((gone[1].owned.len(), gone[1].foreign.len()), (0, 0));
+        // The only GPU gone, or a listed GPU without free memory, fails.
+        assert_eq!(devices(&gpus[..1], &free(&[]), apps.clone(), ours), None);
+        assert_eq!(
+            devices(
+                &gpus,
+                &free(&[(SELECTED, Some(15_966)), (OTHER, None)]),
+                apps,
+                ours
+            ),
+            None
+        );
     }
 }

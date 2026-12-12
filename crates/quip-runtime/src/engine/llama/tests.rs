@@ -103,10 +103,12 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         preset_digest,
         probe_claim,
         expected,
+        split,
     } = config
         .prepare_blocking(Some(&device(unreadable_gpu())))
         .unwrap();
     assert_eq!(expected, placement::Expectation::one(config.placement));
+    assert_eq!(split, None);
     assert!(probe_claim.is_none());
     assert_eq!(key.len(), 64);
     let root = &config.working_directory;
@@ -1087,10 +1089,11 @@ pub(crate) mod linux {
         Arc::new(|_| {
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
-                free_mib: 24_066,
-                total_mib: Some(24_564),
-                owned: Vec::new(),
-                foreign: Vec::new(),
+                devices: vec![gpu::DeviceState {
+                    free_mib: 24_066,
+                    total_mib: Some(24_564),
+                    ..gpu::DeviceState::default()
+                }],
             })
         })
     }
@@ -1380,18 +1383,20 @@ pub(crate) mod linux {
         let gpu = device(Arc::new(move |_| {
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
-                free_mib: 24_066,
-                total_mib: Some(24_564),
-                owned: Vec::new(),
-                foreign: if python.load(Ordering::Acquire) {
-                    vec![gpu::ComputeApp {
-                        pid: 48_213,
-                        name: Some("python3".into()),
-                        used_mib: Some(600),
-                    }]
-                } else {
-                    Vec::new()
-                },
+                devices: vec![gpu::DeviceState {
+                    free_mib: 24_066,
+                    total_mib: Some(24_564),
+                    foreign: if python.load(Ordering::Acquire) {
+                        vec![gpu::ComputeApp {
+                            pid: 48_213,
+                            name: Some("python3".into()),
+                            used_mib: Some(600),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    ..gpu::DeviceState::default()
+                }],
             })
         }));
         let mut engine = launch_router_on(config, Some(gpu)).await;
@@ -1469,10 +1474,11 @@ pub(crate) mod linux {
         let gpu = device(Arc::new(|_| {
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
-                free_mib: 19_000,
-                total_mib: Some(24_564),
-                owned: Vec::new(),
-                foreign: Vec::new(),
+                devices: vec![gpu::DeviceState {
+                    free_mib: 19_000,
+                    total_mib: Some(24_564),
+                    ..gpu::DeviceState::default()
+                }],
             })
         }));
         let mut engine = launch_router_on(config, Some(gpu)).await;
