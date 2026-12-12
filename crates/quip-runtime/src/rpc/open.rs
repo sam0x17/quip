@@ -36,8 +36,10 @@ pub(crate) struct Opened {
 
 /// Opens `target` on `control`, a connection to the daemon with process ID
 /// `daemon_pid`, as the process's `generation`th binding. The setup's tool
-/// and model flags apply to the chat, and its name only when `first`. Their
-/// warnings go to stderr, since stdout carries only the protocol.
+/// and model flags apply to the chat, and its name only when `first`: a chat
+/// this call creates gets the name in the command that creates it, and an
+/// existing one by a rename. Their warnings go to stderr, since stdout
+/// carries only the protocol.
 pub(crate) async fn open(
     control: &mut Client,
     paths: &RuntimePaths,
@@ -87,9 +89,20 @@ pub(crate) async fn open(
         ChatOrigin::Existing
     };
     let mut warnings = Vec::new();
-    let applied = chat_setup::apply(control, session_id, setup, first, origin, &mut warnings).await;
+    // A chat this call created has the name already, and naming it again
+    // could undo a rename another client made since.
+    let apply_name = first && !created_here;
+    let applied = chat_setup::apply(
+        control,
+        session_id,
+        setup,
+        apply_name,
+        origin,
+        &mut warnings,
+    )
+    .await;
     for warning in warnings {
-        eprintln!("{}", warning.message);
+        eprintln!("{warning}");
     }
     applied.map_err(daemon_error)?;
     let ServerResult::Session(session) = control
