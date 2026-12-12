@@ -337,6 +337,18 @@ fn the_retry_table_writes_only_changed_keys_and_bounds_its_values() {
     assert!(!restored.toml.contains("retry"), "{}", restored.toml);
     assert_eq!(restored.settings, plain_with_revision(&plain, &restored));
     assert!(restored.toml.contains("# End of local settings."));
+    let off = store
+        .set(&restored.stamp, "retry.enabled", Some("false"))
+        .unwrap();
+    assert!(
+        off.toml.contains("[retry]\nenabled = false\n"),
+        "{}",
+        off.toml
+    );
+    let restored = store
+        .set(&off.stamp, "retry.enabled", Some("true"))
+        .unwrap();
+    assert!(!restored.toml.contains("retry"), "{}", restored.toml);
 
     let before = fs::read(settings_file(root.path())).unwrap();
     for (addition, key) in [

@@ -341,7 +341,7 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `[retry]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
@@ -370,8 +370,8 @@ the newest valid saved revision whose other settings are in effect.
 restart: only `next_daemon_start` paths, so a permission or other live change
 saved since the daemon started never makes it look out of date. If the saved
 file becomes invalid or is removed, the daemon keeps its last valid
-`system_prompt`, `[skills]` and `[security]` and reports the error, which names
-keys but never values.
+`system_prompt`, `[skills]`, `[security]` and `[retry]` and reports the error,
+which names keys but never values.
 `[agents]`, the `lightpanda` switch, `[mcp]`, `[extensions]` and `[tools]` are
 read on their own. A removed file means their defaults: full access, the
 switch on, no MCP servers or extensions, and every tool. An invalid one follows
@@ -1498,6 +1498,46 @@ context to the model. After rolling back to one, continue only chats whose
 images may reach the model, and attach no images that must not.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
+
+`[retry]` sets how a run retries a model request that failed transiently: a
+refused or dropped connection, a timeout, a response cut off before its end, a
+408, a 429 without quota or billing wording, most 5xx errors, such as a 503
+while the engine reloads, a model the engine is still loading, or a model that
+does not fit in the memory free now. An invalid request, a refused credential,
+a quota or billing error and a context overflow, which compaction answers, are
+never retried. These are the keys and their defaults, which Quip never writes:
+
+```toml
+[retry]
+enabled = true         # false: the first failure blocks the turn
+max_retries = 2        # retries per failed request, at most 10
+base_delay_ms = 2000   # the first wait, from 100 ms to one minute
+max_delay_ms = 10000   # the longest wait, from base_delay_ms to ten minutes
+```
+
+Each wait is twice the one before, up to `max_delay_ms`, so the defaults wait 2
+seconds and then 4. A server's `Retry-After` lengthens a wait up to that cap,
+and one longer than the cap ends the retries at once. The retried request is
+the same request: the failed attempt stays in the chat's history, outside the
+model's context, and a tool call it had started never runs. An accepted
+response resets the count, and so do `/run-resume` and a new turn. When the
+retries run out, the turn blocks with the last error, and a goal counts the
+attempt as one without progress (see [Persistent goals](#persistent-goals)).
+While a run waits it holds no inference slot and no engine route, so other
+turns go first and an idle engine may unload. It keeps its active-run slot, as
+a run between tool rounds does: with `max_active_runs` runs active, a turn in
+another chat is refused with `active-run limit reached; retry the same command
+ID` until one of them ends. A run reads `[retry]` again at each failed request,
+so `quip settings set retry.enabled false` applies at the next failure, also
+in a running chat, with no restart. A daemon started from saved settings, or
+by `quip daemon run` without them, retries by default. An `ExecutionConfig`
+that an embedder builds without settings retries nothing unless its `retry`
+field says so. A build from before `[retry]` refuses a file that contains the
+table, even an empty one, so remove it before rolling back to one; a save that
+returns every key to its default, such as `quip settings set retry.enabled
+true`, removes a table that has no comment on it. A daemon of such a build
+that is still running reports the saved file as invalid and keeps the settings
+it read last.
 
 `theme` under `[appearance]` holds the theme setting: a theme name such as
 `"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
@@ -5112,9 +5152,9 @@ max_concurrent_requests = 4
   `quip provider check claude`." With more than one provider listed, the
   footer shows the provider before the model: `(Claude) claude-opus-5-5 •
   medium`. While a daemon retry waits, the working row reads
-  "Retrying (1/3) in 5s... (escape to cancel)", and a retry that fails adds
-  "Error: Retry failed after 3 attempts: <error>" to the transcript.
-  The daemon does not retry yet, so neither appears until retries are on.
+  "Retrying (1/2) in 5s... (escape to cancel)", since an overloaded
+  provider is waited for at least 5 seconds, and a retry that fails adds
+  "Error: Retry failed after 2 attempts: <error>" to the transcript.
 
 The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
 these paths against `FakeAnthropic` with sentinel credentials.
@@ -6206,7 +6246,9 @@ permission. A blocked goal's reason then ends with
 ` (after N retries)` when the request was retried, and each work item carries
 the failure that ended its latest attempt without progress as `last_failure`
 in `quip goal SESSION_ID status`, which `/goal status` prints after the item's
-unchanged attempts. `/goal resume` retries the work. A lasting failure, such
+unchanged attempts. `/goal resume` retries the work. With the default
+`[retry]`, a backend that stays down costs a goal nine requests, three per
+attempt, before it blocks; with retries off, three. A lasting failure, such
 as a refused credential or an invalid request, still blocks the goal at once,
 and an engine you stop is never charged: the goal waits for the engine.
 
@@ -8148,9 +8190,14 @@ cancels the wait as it interrupts any turn. When the retries end without an
 answer, an `Error: Retry failed after 2 attempts: …` line follows, or
 `… Retry cancelled` after Esc, below the attempt the run saved last. That
 line is not saved, so only a client that watched the retry shows it. The
-resume picker marks a chat that waits to retry `retrying`. The daemon does not
-retry failed requests yet, so today only the `Error:` lines appear, and a
-failed request blocks the turn as before.
+resume picker marks a chat that waits to retry `retrying`. The daemon retries
+as `[retry]` says, by default twice, after 2 and then 4 seconds (see
+[Saved settings and user services](#saved-settings-and-user-services)). Esc
+during the wait pauses the turn with `Retry cancelled` and sends no further
+request; `/run-resume` then sends the request again with a new count. In a
+chat whose goal is active, Esc also pauses the goal until `/goal resume`, as
+during any turn. With `retry.enabled = false`, a failed request blocks the turn
+at once, with only its `Error:` line.
 
 Use `--tui-mode=regular`, or `[ui] tui_mode = "regular"` in settings, to keep
 the chat on the main terminal screen. The flag wins over the setting.

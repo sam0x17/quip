@@ -570,6 +570,18 @@ journal format or the library APIs.
 
 ### Changed
 
+- The daemon retries a model request that failed transiently, such as a
+  dropped connection, a stream cut short or a 503 while the engine reloads,
+  twice by default, after 2 and then 4 seconds, as the dock's countdown
+  shows; before, the first such failure blocked the turn. The new `[retry]`
+  settings table (`enabled`, `max_retries` up to 10, `base_delay_ms` and
+  `max_delay_ms`) changes that, and a run reads it at each failure, so
+  `quip settings set retry.enabled false` applies without a restart. The
+  wait holds no inference slot or engine route, Esc ends it, and a goal
+  counts an attempt only once its retries have run out. An
+  `ExecutionConfig` built without settings still retries nothing unless its
+  new `retry` field says so. A build from before the table refuses a file
+  that has it, so remove `[retry]` before rolling back.
 - A goal whose model request fails transiently, such as a dropped connection
   or a 503 while the engine reloads, no longer blocks at once: the attempt
   counts as one without progress, so the goal waits 1 second, then 5, and

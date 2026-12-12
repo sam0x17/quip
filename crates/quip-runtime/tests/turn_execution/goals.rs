@@ -395,7 +395,7 @@ async fn refuse(stream: &mut TcpStream, status: &str, kind: &str, message: &str)
     bounded(stream.shutdown()).await.unwrap();
 }
 
-async fn unavailable(stream: &mut TcpStream) {
+pub(super) async fn unavailable(stream: &mut TcpStream) {
     refuse(
         stream,
         "503 Service Unavailable",

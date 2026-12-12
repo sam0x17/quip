@@ -31,7 +31,7 @@ use crate::{
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
     compaction::{CompactionPolicy, SystemTokenCache},
-    executor::{AnswerMode, Executor, Journal, RunOptions},
+    executor::{AnswerMode, Executor, Journal, RetryPolicy, RunOptions},
 };
 use quip_models::{
     EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits, vision::ImageTokenProfile,
@@ -72,6 +72,11 @@ pub struct ExecutionConfig {
     pub thinking: ThinkingPreferences,
     /// `[providers]`, when the daemon has no live settings.
     pub providers: crate::settings::ProvidersSettings,
+    /// The automatic retry of a transiently failed model request, when the
+    /// daemon has no live settings; with them, each failure reads `[retry]`
+    /// again. A configuration built here retries nothing; one built from
+    /// saved settings takes their `[retry]`.
+    pub retry: RetryPolicy,
     /// Explicit paths override captured HOME/CODEX_HOME/CLAUDE_CONFIG_DIR.
     pub skill_paths: Option<SkillPaths>,
     pub skill_limits: DiscoveryLimits,
@@ -280,6 +285,7 @@ impl ExecutionConfig {
             skill_settings: SkillSettings::default(),
             thinking: ThinkingPreferences::default(),
             providers: Default::default(),
+            retry: RetryPolicy::DISABLED,
             skill_paths: None,
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
             lightpanda: None,
@@ -1187,6 +1193,20 @@ impl Supervisor {
         Ok(ServerResult::Command(Box::new(execution.outcome)))
     }
 
+    /// The retry policy as each failed model request reads it.
+    fn retry_sampler(&self) -> Arc<dyn Fn() -> RetryPolicy + Send + Sync> {
+        match &self.live_settings {
+            Some(live) => {
+                let live = Arc::clone(live);
+                Arc::new(move || live.retry_policy())
+            }
+            None => {
+                let retry = self.config.retry;
+                Arc::new(move || retry)
+            }
+        }
+    }
+
     /// `[security]` as each model request reads it.
     fn security_sampler(&self) -> Arc<dyn Fn() -> quip_types::SecurityPreferences + Send + Sync> {
         match &self.live_settings {
@@ -1543,8 +1563,7 @@ impl Supervisor {
             mcp,
             extensions,
             image_policy: self.image_policy(),
-            // Daemon retries stay off until retry settings are wired in.
-            retry_policy: None,
+            retry_policy: Some(self.retry_sampler()),
             retry_clock: None,
             system_tokens: self.config.system_tokens.clone(),
             secrets: Some(secrets),

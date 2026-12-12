@@ -1223,6 +1223,7 @@ impl Settings {
         config.policy = config.policy.with_overrides(self.context.into());
         config.thinking = self.thinking.clone();
         config.request_options.block_images = self.images.block_images;
+        config.retry = self.retry.policy();
         config.skill_settings = self.skills.skill_settings();
         config.providers = self.providers.clone();
         config.lightpanda =

@@ -132,6 +132,8 @@ pub use execution::{ExecutionConfig, JobConfig};
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
 pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};
 pub use paths::RuntimePaths;
+#[cfg(feature = "server")]
+pub use quip_agent::executor::RetryPolicy;
 pub use quip_types::AgentSettings;
 #[cfg(feature = "server")]
 pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_with_options};

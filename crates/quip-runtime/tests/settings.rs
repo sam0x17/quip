@@ -1,8 +1,9 @@
 #![cfg(feature = "server")]
 
 use quip_runtime::{
-    AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, MAX_SETTINGS_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings, SettingsError, SettingsStore,
+    AuthReference, CredentialMode, ExecutionConfig, ExecutionSettings, ExternalQwenSettings,
+    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, RetryPolicy, RetrySettings,
+    Settings, SettingsError, SettingsStore,
 };
 use quip_types::{CommandId, DaemonIdentity};
 use std::{
@@ -1364,6 +1365,46 @@ fn execution_blocks_images_as_its_startup_settings_say() {
     assert!(!blocks(&settings));
     settings.images.block_images = true;
     assert!(blocks(&settings));
+}
+
+/// A daemon started from saved settings retries as their `[retry]` says,
+/// and live settings read it again at each failure. A configuration built
+/// without settings, as an embedder or a test builds one, retries nothing.
+#[test]
+fn execution_retries_as_its_startup_settings_say() {
+    let retry = |settings: &Settings| {
+        settings
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
+            .unwrap()
+            .unwrap()
+            .retry
+    };
+    let mut settings = external(None);
+    assert_eq!(retry(&settings), RetryPolicy::BASELINE);
+    settings.retry = RetrySettings {
+        enabled: false,
+        max_retries: 4,
+        base_delay_ms: 500,
+        max_delay_ms: 3_000,
+    };
+    assert_eq!(
+        retry(&settings),
+        RetryPolicy {
+            enabled: false,
+            max_retries: 4,
+            base_delay_ms: 500,
+            max_delay_ms: 3_000,
+        }
+    );
+    let plain = ExecutionConfig::qwen(
+        "http://127.0.0.1:9/v1/chat/completions",
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(plain.retry, RetryPolicy::DISABLED);
 }
 
 #[test]
