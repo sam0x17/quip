@@ -262,6 +262,84 @@ fn stdin_documents_carry_preference_tables_up_to_eight_mebibytes() {
     assert_eq!(store.load().unwrap().toml, stored.toml);
 }
 
+/// Exactly `bytes` bytes of prompt mixing what TOML must escape: quotes,
+/// backslashes, a control character, CRLF line ends and multi-byte UTF-8.
+fn mixed_prompt(bytes: usize) -> String {
+    let unit = "Quote \"names\" and C:\\paths\\ exactly.\u{7}\r\nCafé λ 🙂 stays.\n";
+    let mut prompt = unit.repeat(bytes / unit.len());
+    prompt.push_str(&"x".repeat(bytes - prompt.len()));
+    assert_eq!(prompt.len(), bytes);
+    prompt
+}
+
+/// The message for a prompt of `bytes` bytes, as the CLI prints it.
+fn refused_prompt(bytes: &str) -> String {
+    format!("quip: The custom prompt is {bytes} bytes; the limit is {LIMIT_TEXT}.\n")
+}
+
+const LIMIT_TEXT: &str = "65,536 bytes (64 KiB)";
+
+/// A custom prompt of exactly the limit, mixing what TOML escapes, saves
+/// through stdin and reads back byte for byte. One byte more is refused by
+/// its size and changes neither the file nor its revision, and so is a
+/// prompt longer than a settings document can hold, by the size counted.
+#[test]
+fn system_prompt_stdin_takes_the_limit_exactly_and_refuses_one_byte_more() {
+    use quip_runtime::{MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES};
+    let root = tempfile::tempdir().unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let path = root.path().join("config/settings.toml");
+
+    let prompt = mixed_prompt(MAX_SYSTEM_PROMPT_BYTES);
+    let saved = cli(
+        root.path(),
+        &["update", "--system-prompt-stdin"],
+        Some(&prompt),
+    );
+    success(&saved);
+    let receipt = receipt(&saved);
+    assert_eq!(receipt["activation"], "next_turn");
+    assert_eq!(
+        receipt["changes"],
+        serde_json::json!([{"path": "system_prompt", "class": "next_turn"}])
+    );
+    let snapshot = store.load().unwrap();
+    assert!(snapshot.settings.system_prompt == prompt);
+    assert!(snapshot.toml.len() < MAX_SETTINGS_BYTES);
+    let shown = cli(root.path(), &["show"], None);
+    success(&shown);
+    assert!(shown.stdout == snapshot.toml.as_bytes());
+    let before = std::fs::read(&path).unwrap();
+
+    let refused = cli(
+        root.path(),
+        &["update", "--system-prompt-stdin"],
+        Some(&format!("{prompt}x")),
+    );
+    assert!(!refused.status.success());
+    let size = quip_runtime::capacity::grouped(MAX_SYSTEM_PROMPT_BYTES as u64 + 1);
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        refused_prompt(&size)
+    );
+    assert!(std::fs::read(&path).unwrap() == before);
+    assert_eq!(store.load().unwrap().stamp, snapshot.stamp);
+
+    let endless = "x".repeat(MAX_SETTINGS_BYTES + 1);
+    let refused = cli(
+        root.path(),
+        &["update", "--system-prompt-stdin"],
+        Some(&endless),
+    );
+    assert!(!refused.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        refused_prompt("more than 8,388,608")
+    );
+    assert!(std::fs::read(&path).unwrap() == before);
+}
+
 #[test]
 fn a_stdin_document_saves_an_automatic_theme_for_the_terminal() {
     let root = tempfile::tempdir().unwrap();

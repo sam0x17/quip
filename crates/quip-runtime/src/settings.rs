@@ -27,8 +27,9 @@ pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, Agen
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, QueueMode, QueueModes,
-    SecurityPreferences, ThinkingPreferences, ToolSettings, UiPreferences, UntrustedContent,
+    ContextPreferences, GoalPreferences, ImagePreferences, MAX_SYSTEM_PROMPT_BYTES, PromptTooLarge,
+    QueueMode, QueueModes, SecurityPreferences, ThinkingPreferences, ToolSettings, UiPreferences,
+    UntrustedContent,
 };
 use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -49,11 +50,6 @@ pub const APPLIED_RECORD_VERSION: u32 = 1;
 /// The earlier install's configuration limit: eight times its 1 MiB prompt limit, which
 /// leaves room for TOML escaping of a long prompt.
 pub const MAX_SETTINGS_BYTES: usize = 8 * 1024 * 1024;
-/// Interim preview ceiling; larger custom prompts are rejected before saving.
-// Interim preview limit. TODO: restore the earlier install's 1 MiB prompt capacity with
-// blob-backed system sections that preserve compaction and replay before
-// settings migration is complete. Oversized imports must fail, never truncate.
-pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
 const DEFAULT_LIGHTPANDA_IDLE_SECONDS: u64 = 60;
 
 pub type SettingsResult<T> = Result<T, SettingsError>;
@@ -78,6 +74,9 @@ pub enum SettingsError {
     /// A required key's name, such as an MCP stdio server's `cwd`.
     #[error("invalid settings: `{0}` is required but missing")]
     MissingSetting(String),
+    /// A custom prompt over [`MAX_SYSTEM_PROMPT_BYTES`], named by its size.
+    #[error(transparent)]
+    PromptTooLarge(#[from] PromptTooLarge),
     #[error("model credential: {0}")]
     Credential(&'static str),
     #[error("managed llama.cpp: {0}")]
@@ -1001,10 +1000,9 @@ impl Settings {
                 "revision exceeds the supported range",
             ));
         }
-        if self.system_prompt.len() > MAX_SYSTEM_PROMPT_BYTES || self.system_prompt.contains('\0') {
-            return Err(SettingsError::Invalid(
-                "custom prompt exceeds its limit or contains NUL",
-            ));
+        PromptTooLarge::check(&self.system_prompt)?;
+        if self.system_prompt.contains('\0') {
+            return Err(SettingsError::Invalid("custom prompt contains NUL"));
         }
         if self
             .external_editor

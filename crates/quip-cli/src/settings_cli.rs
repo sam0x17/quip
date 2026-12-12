@@ -4,7 +4,10 @@ use quip_runtime::{
     AppliedState, ApplyClass, Client, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
     lifecycle_status,
-    settings::apply::{APPLY_CLASSES, activation, changes},
+    settings::{
+        PromptTooLarge,
+        apply::{APPLY_CLASSES, activation, changes},
+    },
 };
 use quip_tui::settings::PermissionsProblem;
 use quip_types::{AgentPermissions, LifecycleStatus};
@@ -232,8 +235,7 @@ async fn run_with(
             let expected = options.expected.check(&current.stamp)?;
             let updated = if options.system_prompt_stdin {
                 let mut settings = current.settings.clone();
-                settings.system_prompt =
-                    read_text(tokio::io::stdin(), MAX_SYSTEM_PROMPT_BYTES, "system prompt").await?;
+                settings.system_prompt = read_prompt(tokio::io::stdin()).await?;
                 store.update(&expected, settings)?
             } else {
                 let document = read_document(options.file).await?;
@@ -537,6 +539,26 @@ async fn read_document(path: Option<PathBuf>) -> Result<String> {
         }
         _ => read_text(tokio::io::stdin(), MAX_SETTINGS_BYTES, "settings document").await,
     }
+}
+
+/// Reads a custom prompt. One over [`MAX_SYSTEM_PROMPT_BYTES`] is refused
+/// by its size, counted up to the settings document's own limit, beyond
+/// which no prompt could be saved anyway.
+async fn read_prompt(reader: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_SETTINGS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_SYSTEM_PROMPT_BYTES {
+        return Err(PromptTooLarge {
+            bytes: bytes.len().min(MAX_SETTINGS_BYTES),
+            more: bytes.len() > MAX_SETTINGS_BYTES,
+        }
+        .into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| "system prompt must be UTF-8; settings were not changed".into())
 }
 
 async fn read_text(

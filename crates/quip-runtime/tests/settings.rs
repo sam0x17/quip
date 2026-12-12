@@ -781,9 +781,37 @@ fn byte_limits_reject_oversized_updates_without_losing_the_previous_document() {
         MAX_SYSTEM_PROMPT_BYTES
     );
     settings.system_prompt.push('x');
+    let refused = store.update(&maximum.stamp, settings.clone()).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            SettingsError::PromptTooLarge(quip_runtime::settings::PromptTooLarge {
+                bytes,
+                more: false,
+            }) if bytes == MAX_SYSTEM_PROMPT_BYTES + 1
+        ),
+        "{refused}"
+    );
+    assert!(refused.to_string().starts_with(&format!(
+        "The custom prompt is {} bytes; the limit is ",
+        quip_runtime::capacity::grouped(MAX_SYSTEM_PROMPT_BYTES as u64 + 1)
+    )));
+    // A single-key write is refused the same way.
+    let refused = store
+        .set(
+            &maximum.stamp,
+            "system_prompt",
+            Some(&settings.system_prompt),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(refused, SettingsError::PromptTooLarge(_)),
+        "{refused}"
+    );
+    settings.system_prompt = "short\0prompt".into();
     assert!(matches!(
         store.update(&maximum.stamp, settings),
-        Err(SettingsError::Invalid(_))
+        Err(SettingsError::Invalid("custom prompt contains NUL"))
     ));
     let oversized_document = format!("{}\n#{}", maximum.toml, "x".repeat(MAX_SETTINGS_BYTES));
     assert!(matches!(

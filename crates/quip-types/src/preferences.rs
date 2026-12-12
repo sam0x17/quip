@@ -19,6 +19,65 @@ pub const MAX_THINKING_MODEL_ID_BYTES: usize = 256;
 /// A `[thinking.models]` value is a level or provider effort of at most this
 /// many bytes.
 pub const MAX_THINKING_LEVEL_BYTES: usize = 32;
+/// The custom system prompt (`system_prompt`) holds at most this many bytes.
+/// A longer prompt is refused with its size, never truncated.
+// Interim preview limit. TODO: restore the earlier install's 1 MiB prompt capacity with
+// blob-backed system sections that preserve compaction and replay before
+// settings migration is complete. Oversized imports must fail, never truncate.
+pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
+
+/// A custom system prompt longer than [`MAX_SYSTEM_PROMPT_BYTES`]. It names
+/// the prompt's size, never its text: `The custom prompt is 65,537 bytes;
+/// the limit is 65,536 bytes (64 KiB).` With `more`, the reader stopped
+/// counting at `bytes`, and the prompt is longer still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptTooLarge {
+    pub bytes: usize,
+    pub more: bool,
+}
+
+impl PromptTooLarge {
+    /// Refuses `prompt` when it is longer than the limit.
+    pub fn check(prompt: &str) -> Result<(), Self> {
+        match prompt.len() {
+            bytes if bytes > MAX_SYSTEM_PROMPT_BYTES => Err(Self { bytes, more: false }),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for PromptTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let more = if self.more { "more than " } else { "" };
+        let limit = MAX_SYSTEM_PROMPT_BYTES;
+        let unit = if limit.is_multiple_of(1 << 20) {
+            format!("{} MiB", limit >> 20)
+        } else {
+            format!("{} KiB", limit >> 10)
+        };
+        write!(
+            f,
+            "The custom prompt is {more}{} bytes; the limit is {} bytes ({unit}).",
+            grouped(self.bytes),
+            grouped(limit)
+        )
+    }
+}
+
+impl std::error::Error for PromptTooLarge {}
+
+/// `1048576` as `1,048,576`.
+fn grouped(value: usize) -> String {
+    let digits = value.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
