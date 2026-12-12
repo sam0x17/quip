@@ -1,7 +1,8 @@
 //! Codex: `CODEX_HOME`, configuration layers, the provider, the model
-//! catalog, the models Quip lists and the context-window formula of Codex
-//! 0.175; with the `credentials` feature, the provider's endpoint and
-//! credential and the destination guards.
+//! catalog, the models Quip lists, the context-window formula of Codex 0.175
+//! and the transport rule (direct or the Codex pipe); with the `credentials`
+//! feature, the provider's endpoint and credential and the destination
+//! guards.
 
 pub mod catalog;
 #[cfg(feature = "credentials")]
@@ -12,6 +13,7 @@ pub mod layers;
 pub mod login;
 pub mod models;
 pub mod provider;
+pub mod transport;
 
 use crate::{DirSource, EnvView, FileKind, Fs, HomeError, home_dir, label};
 use std::path::PathBuf;

@@ -15,8 +15,8 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
-    ChatModelState, CheckLevel, ExternalProviderId, ProviderAuth, ProviderCheckReport,
-    ProviderState, ProviderStatus, SessionId, fuzzy::fuzzy_filter,
+    ChatModelState, CheckLevel, ExternalProviderId, PlanUsage, ProviderAuth, ProviderCheckReport,
+    ProviderState, ProviderStatus, ProviderTransport, SessionId, fuzzy::fuzzy_filter,
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -281,6 +281,15 @@ fn status_phrase(status: &ProviderStatus) -> String {
     };
     match status.state {
         ProviderState::Ready => {
+            if let Some(transport) = &status.transport {
+                let usage = transport
+                    .plan_usage
+                    .as_ref()
+                    .and_then(PlanUsage::label)
+                    .map(|label| format!(", {label}"))
+                    .unwrap_or_default();
+                return format!("ready: {} via {}{usage}", transport.login, status.endpoint);
+            }
             let credential = if status.credentials.is_empty() {
                 "no credential".to_owned()
             } else {
@@ -294,6 +303,16 @@ fn status_phrase(status: &ProviderStatus) -> String {
         ProviderState::Disabled => format!("not configured ({code})"),
         ProviderState::Unavailable => format!("unavailable ({code})"),
         ProviderState::Unknown => "status unknown to this version of Quip".into(),
+    }
+}
+
+/// A login through a transport, with the plan usage it draws on once the
+/// provider reported it: `ChatGPT login (plus), plan 12%/40%` (CP §11.3).
+/// The footer keeps its fixed fields, so `/login` and `/model` carry it.
+pub(super) fn transport_login(transport: &ProviderTransport) -> String {
+    match transport.plan_usage.as_ref().and_then(PlanUsage::label) {
+        Some(usage) => format!("{}, {usage}", transport.login),
+        None => transport.login.clone(),
     }
 }
 

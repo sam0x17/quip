@@ -33,9 +33,11 @@ impl JournalHandle {
         action: impl FnOnce(&mut Store) -> quip_store::Result<T> + Send + 'static,
     ) -> quip_store::Result<T> {
         let (reply, receive) = oneshot::channel();
+        let job = crate::perf_trace::daemon::Job::begin();
         self.0
             .send(Box::new(move |store| {
-                let _ = reply.send(action(store));
+                let result = crate::perf_trace::daemon::Job::run(job, || action(store));
+                let _ = reply.send(result);
             }))
             .await
             .map_err(|_| stopped())?;
@@ -194,5 +196,11 @@ impl Journal for JournalHandle {
 
     fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(self.call(move |store| store.checkpoint_notes(id)))
+    }
+
+    /// Read from this handle's own store, so a temporary chat's flags come
+    /// from the memory journal that holds the chat.
+    fn tool_flag_chain(&self, id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
+        Box::pin(self.call(move |store| store.tool_flag_chain(id)))
     }
 }

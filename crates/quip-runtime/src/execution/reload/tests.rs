@@ -127,6 +127,7 @@ async fn a_slow_reload_answers_on_its_own_connection_and_holds_up_no_other() {
                 cwd: cwd.to_string_lossy().into_owned(),
                 name: "slow skills".into(),
                 environment: Some(environment),
+                tools: None,
             }))),
         )
         .await,
@@ -145,6 +146,7 @@ async fn a_slow_reload_answers_on_its_own_connection_and_holds_up_no_other() {
                     cwd: cwd.to_string_lossy().into_owned(),
                     name: String::new(),
                     environment: None,
+                    tools: None,
                 })),
                 environment: InlineEnvironment(String::new()),
             },

@@ -15,6 +15,8 @@
 //!   stable hashes, so a `tool_use` and its `tool_result` always agree.
 //! - Betas are sent only with the field that needs them. Sampling is never
 //!   sent.
+//! - A tool's top-level `oneOf`, `anyOf` or `allOf`, which the API refuses,
+//!   is folded into its schema and description ([`super::tools`]).
 
 use super::memory::{SealMemory, seal_key};
 use super::model::{Thinking, ThinkingDisplay};
@@ -113,6 +115,21 @@ impl MessagesRequest {
     }
 }
 
+/// Whether a tool result's text reports a failed tool: it starts with
+/// [`TOOL_ERROR_PREFIX`], or its data does when the injection defenses
+/// enclosed the result in an `<untrusted-…>` header line and footer.
+fn reports_error(content: &str) -> bool {
+    let content = content.trim_start();
+    let data = match content.strip_prefix(UNTRUSTED_HEADER) {
+        Some(header) => header.split_once('\n').map_or("", |(_, data)| data),
+        None => content,
+    };
+    data.trim_start().starts_with(TOOL_ERROR_PREFIX)
+}
+
+/// How the header of a wrapped tool result starts.
+const UNTRUSTED_HEADER: &str = "<untrusted-";
+
 /// Builds the Messages request for `request`.
 pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<MessagesRequest> {
     if request.ignore_eos {
@@ -157,6 +174,7 @@ pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Mess
             .iter()
             .enumerate()
             .map(|(index, tool)| {
+                let tool = super::tools::api_tool(tool);
                 let mut value = json!({
                     "name": tool.name,
                     "description": tool.description,
@@ -329,10 +347,13 @@ impl<'a> Messages<'a> {
                     self.append(Role::Assistant, blocks);
                 }
             }
+            // Images stay in the tool result after its text, wrapped or not,
+            // so a frame for images sent apart is not needed here.
             RequestMessage::Tool {
                 call_id,
                 content,
                 images,
+                ..
             } => {
                 let mut result = Vec::with_capacity(images.len() + 1);
                 if !content.trim().is_empty() {
@@ -348,7 +369,7 @@ impl<'a> Messages<'a> {
                 if !result.is_empty() {
                     block["content"] = Value::Array(result);
                 }
-                if content.trim_start().starts_with(TOOL_ERROR_PREFIX) {
+                if reports_error(content) {
                     block["is_error"] = json!(true);
                 }
                 self.user(vec![block]);

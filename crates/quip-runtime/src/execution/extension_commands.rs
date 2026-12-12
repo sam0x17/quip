@@ -54,7 +54,7 @@ impl Supervisor {
                     None => ServerResult::ExtensionCommands(ExtensionCommandList::default()),
                     Some(request) => ServerResult::ExtensionCommand(Box::new(failure(
                         request,
-                        "no extensions are enabled in global settings",
+                        "extension is disabled or not configured",
                     ))),
                 }));
                 return None;
@@ -104,18 +104,17 @@ impl Supervisor {
         None
     }
 
-    /// Chats without a launchable extension and child chats have no
-    /// extensions, so listing their commands is not an error. While a turn
-    /// of the chat runs, its processes keep that turn's directory and
-    /// environment, so the chat's current binding is read only when none does.
+    /// Child chats have no extensions, so listing their commands is not an
+    /// error. Any root chat's folder may hold project extensions, so a root
+    /// chat gets a scope whether or not a global extension may launch. While
+    /// a turn of the chat runs, its processes keep that turn's directory and
+    /// environment, so the chat's current binding is read only when none
+    /// does.
     async fn extension_scope(
         &mut self,
         session_id: SessionId,
         ephemeral: Option<Arc<EphemeralChat>>,
     ) -> Result<ChatScope, Unavailable> {
-        if !self.extensions.any_launchable() {
-            return Err(Unavailable::Quietly);
-        }
         let journal = ephemeral
             .as_ref()
             .map_or(&self.journal, |chat| &chat.journal);
@@ -141,29 +140,34 @@ impl Supervisor {
                 },
             )));
         }
-        let private = ephemeral.is_some();
+        let grant = ephemeral.as_ref().map(|chat| chat.trust_grant.clone());
         // A refresh or directory override made during the turn applies from
         // the first request after it, as it does for the turn's own tools.
-        if let Some(scope) = self.extensions.running_turn_scope(session_id, private) {
+        if let Some(scope) = self
+            .extensions
+            .running_turn_scope(session_id, grant.clone())
+        {
             return Ok(scope);
         }
-        let prepared = self
-            .prepare_scoped_execution(session, ephemeral)
-            .map_err(Unavailable::Diagnostic)?;
+        let global = self.extensions.any_launchable();
+        let prepared = match self.prepare_scoped_execution(session, ephemeral) {
+            Ok(prepared) => prepared,
+            // A binding that cannot run anything starts none of the folder's
+            // extensions either, so without a global one there is nothing
+            // to report.
+            Err(_) if !global => return Err(Unavailable::Quietly),
+            Err(error) => return Err(Unavailable::Diagnostic(error)),
+        };
         let context = &prepared.tool_context;
-        self.extensions
-            .scope(session_id, &context.cwd, &context.environment, private)
-            .ok_or_else(|| {
-                Unavailable::Diagnostic(protocol(
-                    ErrorCode::Busy,
-                    crate::extensions::TOO_MANY_CHATS,
-                ))
-            })
+        Ok(self
+            .extensions
+            .scope(session_id, &context.cwd, &context.environment, grant))
     }
 }
 
 enum Unavailable {
-    /// No configured extension may launch.
+    /// No global extension may launch, and the chat's binding cannot run
+    /// any of its folder's.
     Quietly,
     /// Child chats never get extensions.
     Child,

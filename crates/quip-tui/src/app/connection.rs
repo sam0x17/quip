@@ -1,0 +1,306 @@
+//! The progress row while the daemon does not answer, and while a turn waits
+//! before its model request: the state, how long it has lasted, and what the
+//! user can do, as `Updating Quip to 1e0240e8… (9s)` or `Queued (2
+//! ahead)… (5s · escape to interrupt)`.
+
+use super::{App, retry::INTERRUPT_KEY_LABEL};
+use crate::network::ConnectionView;
+use quip_runtime::daemon_state::elapsed_label;
+use quip_types::{TURN_WAIT_GRACE_MS, TurnPreview, TurnWait};
+use std::{mem::Discriminant, time::Duration};
+
+/// When the attached run's current wait was first seen, by its kind, so a
+/// queue position that changes keeps its elapsed time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaitSeen(Option<(Discriminant<TurnWait>, u64)>);
+
+impl App {
+    fn since(&self, since_ms: u64) -> String {
+        elapsed_label(Duration::from_millis(
+            self.clock.now_ms().saturating_sub(since_ms),
+        ))
+    }
+
+    /// The progress row while the daemon does not answer, with the role of
+    /// its spinner. Past the state's patience the row says the daemon is
+    /// unavailable, and the status line says what to do.
+    pub(super) fn connection_progress(&self) -> Option<(&'static str, String)> {
+        let view: &ConnectionView = self.connection.as_ref()?;
+        let elapsed = self.since(view.since_ms);
+        let waited = Duration::from_millis(self.clock.now_ms().saturating_sub(view.since_ms));
+        if !view.draining && waited >= view.transition.patience() {
+            return Some((
+                "error",
+                format!("The Quip daemon is unavailable ({elapsed} · reconnecting)"),
+            ));
+        }
+        let detail = if self.pending {
+            " · your prompt is sent when it is back"
+        } else {
+            ""
+        };
+        Some(("warning", format!("{}… ({elapsed}{detail})", view.label())))
+    }
+
+    /// Notes when the attached run's wait began, from a new preview.
+    pub(super) fn note_wait(&mut self, preview: &TurnPreview) {
+        let kind = preview.wait.as_ref().map(std::mem::discriminant);
+        self.wait_seen = match (kind, self.wait_seen.0) {
+            (Some(kind), Some((seen, since))) if seen == kind => WaitSeen(Some((seen, since))),
+            // The daemon names a wait once it has lasted its grace.
+            (Some(kind), _) => WaitSeen(Some((
+                kind,
+                self.clock.now_ms().saturating_sub(TURN_WAIT_GRACE_MS),
+            ))),
+            (None, _) => WaitSeen(None),
+        };
+    }
+
+    /// The progress row for what the attached run waits for before its
+    /// model request, if the daemon names a wait this build knows.
+    pub(super) fn wait_progress(&self) -> Option<String> {
+        let wait = self.preview.as_ref()?.wait?;
+        let label = match wait {
+            TurnWait::Queued { ahead: 0 } => "Queued".to_owned(),
+            TurnWait::Queued { ahead } => format!("Queued ({ahead} ahead)"),
+            TurnWait::Engine => "Waiting for the engine".into(),
+            TurnWait::Model if self.gpu_wait.is_some() => "Waiting for the GPU".into(),
+            TurnWait::Model => "Loading the model".into(),
+            TurnWait::Unknown => return None,
+        };
+        let elapsed = self
+            .wait_seen
+            .0
+            .map_or_else(|| "0s".to_owned(), |(_, since)| self.since(since));
+        Some(format!(
+            "{label}… ({elapsed} · {INTERRUPT_KEY_LABEL} to interrupt)"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::render::Clock;
+    use super::*;
+    use crate::network::Update;
+    use quip_runtime::daemon_state::DaemonTransition;
+    use quip_types::*;
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn app() -> App {
+        let mut app = super::super::tests::attached();
+        app.clock = Clock::Fixed {
+            since_start: Duration::ZERO,
+            now_ms: NOW,
+        };
+        app.status.clear();
+        app
+    }
+
+    /// The inline document, whose last rows are the dock.
+    fn document(app: &mut App) -> String {
+        app.inline_document(100, 30)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn outage(transition: DaemonTransition, seconds: u64) -> Update {
+        Update::Connection(Some(ConnectionView {
+            transition,
+            since_ms: NOW - seconds * 1000,
+            draining: false,
+        }))
+    }
+
+    #[test]
+    fn the_progress_row_says_what_the_service_does_while_the_daemon_is_away() {
+        let mut app = app();
+        assert_eq!(app.connection_progress(), None);
+        app.update(outage(
+            DaemonTransition::Updating {
+                revision: Some("1e0240e8".into()),
+            },
+            9,
+        ));
+        assert_eq!(
+            app.connection_progress(),
+            Some(("warning", "Updating Quip to 1e0240e8… (9s)".into()))
+        );
+        app.pending = true;
+        assert_eq!(
+            app.connection_progress().unwrap().1,
+            "Updating Quip to 1e0240e8… (9s · your prompt is sent when it is back)"
+        );
+        app.pending = false;
+        app.update(outage(DaemonTransition::Restarting, 72));
+        assert_eq!(
+            app.connection_progress().unwrap().1,
+            "Restarting the daemon… (1m 12s)"
+        );
+        // A daemon that drains to stop is restarting, whatever the records say.
+        app.update(Update::Connection(Some(ConnectionView {
+            transition: DaemonTransition::NoService,
+            since_ms: NOW - 2_000,
+            draining: true,
+        })));
+        assert_eq!(
+            app.connection_progress().unwrap().1,
+            "Restarting the daemon… (2s)"
+        );
+        // Past the state's patience the row turns into an error.
+        app.update(outage(DaemonTransition::Restarting, 151));
+        assert_eq!(
+            app.connection_progress(),
+            Some((
+                "error",
+                "The Quip daemon is unavailable (2m 31s · reconnecting)".into()
+            ))
+        );
+        app.update(Update::Connection(None));
+        assert_eq!(app.connection_progress(), None);
+    }
+
+    /// The owner's report after the first fix, drawn: Enter during an
+    /// update sends the prompt and the background capacity read, and the
+    /// worker, with no daemon to reach, answers them. The dock shows the
+    /// update and the waiting prompt, and nothing shows the connection
+    /// error.
+    #[tokio::test]
+    async fn enter_during_an_update_shows_the_update_and_no_connection_error() {
+        let directory = tempfile::Builder::new()
+            .prefix("quip-ui-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths =
+            quip_runtime::RuntimePaths::new(directory.path(), directory.path().join("config"))
+                .unwrap();
+        let mut app = app();
+        // The worker stamps the outage with the wall clock.
+        app.clock = Clock::Fixed {
+            since_start: Duration::ZERO,
+            now_ms: quip_runtime::now_ms(),
+        };
+        app.paths = Some(paths.clone());
+        app.editor.set_text("during the update").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        app.event(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            &tx,
+        );
+        let actions: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, crate::network::Action::Submit { .. }))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, crate::network::Action::CapacityCheck))
+        );
+        let session = app.session.clone().unwrap();
+        let branch = app.branch.clone().unwrap();
+        let (updates, pending) =
+            crate::network::during_an_update(paths, session, branch, actions).await;
+        assert!(pending);
+        for update in updates {
+            app.update(update);
+        }
+        let dock = document(&mut app);
+        assert!(
+            dock.contains("Updating Quip to 1e0240e8… (0s · your prompt is sent when it is back)"),
+            "{dock}"
+        );
+        assert!(
+            !dock.contains("os error") && !dock.contains("could not connect"),
+            "{dock}"
+        );
+        // The status line keeps the terminal's own word for the prompt.
+        assert_eq!(app.status, "Submitting prompt...");
+    }
+
+    #[test]
+    fn the_connection_state_is_drawn_above_the_editor() {
+        let mut app = app();
+        app.update(outage(DaemonTransition::Starting, 4));
+        let dock = document(&mut app);
+        assert!(dock.contains("Starting the daemon… (4s)"), "{dock}");
+    }
+
+    fn running_app() -> App {
+        let mut app = app();
+        let run = super::super::tests::running(&app);
+        app.update(Update::Run(Some(run)));
+        app
+    }
+
+    fn preview_with(app: &App, wait: Option<TurnWait>) -> TurnPreview {
+        TurnPreview {
+            lease: app.run.as_ref().unwrap().lease(),
+            stream_id: "stream".into(),
+            revision: 1,
+            phase: TurnPhase::WaitingForModel,
+            text: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+            notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+            wait,
+        }
+    }
+
+    #[test]
+    fn a_turn_names_what_it_waits_for_and_since_when() {
+        let mut app = running_app();
+        let preview = preview_with(&app, Some(TurnWait::Queued { ahead: 2 }));
+        app.update(Update::Preview(preview));
+        assert_eq!(
+            app.wait_progress().unwrap(),
+            "Queued (2 ahead)… (0s · escape to interrupt)"
+        );
+        // The position moves; the wait keeps its start.
+        app.clock = Clock::Fixed {
+            since_start: Duration::ZERO,
+            now_ms: NOW + 5_000,
+        };
+        app.update(Update::Preview(preview_with(
+            &app,
+            Some(TurnWait::Queued { ahead: 0 }),
+        )));
+        assert_eq!(
+            app.wait_progress().unwrap(),
+            "Queued… (5s · escape to interrupt)"
+        );
+        app.update(Update::Preview(preview_with(&app, Some(TurnWait::Model))));
+        assert_eq!(
+            app.wait_progress().unwrap(),
+            "Loading the model… (0s · escape to interrupt)"
+        );
+        app.update(Update::GpuWait(Some("GPU 0 is in use by pid 4242".into())));
+        assert_eq!(
+            app.wait_progress().unwrap(),
+            "Waiting for the GPU… (0s · escape to interrupt)"
+        );
+        app.update(Update::Preview(preview_with(&app, Some(TurnWait::Engine))));
+        assert_eq!(
+            app.wait_progress().unwrap(),
+            "Waiting for the engine… (0s · escape to interrupt)"
+        );
+        let dock = document(&mut app);
+        assert!(dock.contains("Waiting for the engine… (0s"), "{dock}");
+        app.update(Update::Preview(preview_with(&app, None)));
+        assert_eq!(app.wait_progress(), None);
+        let dock = document(&mut app);
+        assert!(dock.contains("Working"), "{dock}");
+    }
+}

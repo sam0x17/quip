@@ -38,6 +38,7 @@ fn chat_journal(
                 cwd: "/synthetic/project".into(),
                 name: "projected".into(),
                 environment: None,
+                tools: None,
             }),
             1000,
         )

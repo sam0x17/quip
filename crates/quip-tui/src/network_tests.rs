@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine;
+use quip_runtime::chat_setup::{self, PreparedSetup};
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -40,7 +41,7 @@ fn worker(paths: RuntimePaths) -> Worker {
     let (updates, _) = mpsc::channel(8);
     Worker {
         paths,
-        launch_setup: None,
+        chat_flags: Default::default(),
         ephemeral_launch: false,
         private_scope: None,
         client: None,
@@ -58,6 +59,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
+        launch_prompt: None,
         launch_prefix: None,
         deferred_tree: None,
         summary: None,
@@ -76,6 +78,8 @@ fn worker(paths: RuntimePaths) -> Worker {
         patches: Default::default(),
         agent_names: Default::default(),
         directory: Default::default(),
+        trust: Default::default(),
+        link: Default::default(),
     }
 }
 
@@ -235,6 +239,7 @@ async fn incorrect_private_upload_receipt_restores_the_typed_template_without_st
         worker.private_scope = Some(session.id);
         worker.handle(Action::Submit {
             session, branch, text: original.into(), attachments: vec![image],
+            supersede: None,
         }).await.unwrap();
         assert!(worker.pending.is_none());
         assert!(matches!(rx.recv().await, Some(Update::Error { message, draft: Some(draft) })
@@ -334,6 +339,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
         });
         worker.handle(Action::Submit {
             session: child, branch, text: format!("{prefix}{draft}"), attachments: vec![image],
+            supersede: None,
         }).await.unwrap();
         worker.finish_pending().await.unwrap();
         assert!(matches!(
@@ -363,6 +369,7 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
             session.clone(),
             branch.clone(),
             &"preserve λ input".into(),
+            None,
             None,
         )
         .unwrap();
@@ -438,8 +445,14 @@ async fn a_prompt_held_by_a_capacity_probe_says_so_and_retries_the_same_command(
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
         let pending =
-            prompt_pending(session.clone(), branch.clone(), &"after the probe".into(), None)
-                .unwrap();
+            prompt_pending(
+                session.clone(),
+                branch.clone(),
+                &"after the probe".into(),
+                None,
+                None,
+            )
+            .unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {
             panic!()
         };
@@ -547,6 +560,42 @@ async fn reply_session_name(
     session.id = id;
     session.name = name.into();
     reply(stream, &request, ServerResult::Session(session)).await;
+}
+
+/// A chat folder that defines no project resources: nothing to ask or warn.
+pub(super) fn quiet_trust(session_id: SessionId) -> ServerResult {
+    ServerResult::ProjectTrust(Box::new(ProjectTrustView {
+        session_id,
+        root: "/".into(),
+        parent: None,
+        saved: None,
+        session_grant: None,
+        folder: FolderDecision {
+            trusted: true,
+            source: DecisionSource::Undecided,
+        },
+        effective_trusted: true,
+        child_of: None,
+        policy: DefaultProjectTrust::Ask,
+        prompt: None,
+        manifest_digest: "sha256:empty".into(),
+        resources: Vec::new(),
+        omitted_resources: 0,
+        diagnostics: Vec::new(),
+        store_problem: None,
+    }))
+}
+
+/// Answers the trust read of an attach, after the bind and the launch
+/// flags, with a folder that has nothing to decide.
+pub(super) async fn answer_trust(stream: &mut BufReader<tokio::net::UnixStream>, id: SessionId) {
+    let request = read_request(stream).await;
+    assert!(
+        matches!(request.action, ClientAction::GetProjectTrust { session_id } if session_id == id),
+        "expected the attach's trust read, got {:?}",
+        request.action
+    );
+    reply(stream, &request, quiet_trust(id)).await;
 }
 
 async fn read_request(stream: &mut BufReader<tokio::net::UnixStream>) -> ClientRequest {
@@ -1007,6 +1056,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
         let command = CommandRequest::new(Command::CreateSession {
             id, branch_id: branch.id, parent_id: None, cwd: session.cwd.clone(),
             name: session.name.clone(), environment: None,
+            tools: None,
         });
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1024,14 +1074,15 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             let mut stream = BufReader::new(stream);
             // The inventory is read on its own connection, which this
             // fixture never answers.
-            for step in 0..6 {
+            for step in 0..7 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action, step) {
                     (ClientAction::BindSession { .. }, 0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
-                    (ClientAction::GetBranch { .. }, 1) => ServerResult::Branch(branch.clone()),
-                    (ClientAction::ReadBranch { .. }, 2) => ServerResult::Nodes(Vec::new()),
-                    (ClientAction::GetActiveRun { .. }, 3) => ServerResult::ActiveRun(None),
-                    (ClientAction::GetChatModels { session_id }, 4) if *session_id == id => ServerResult::ChatModels(ChatModelState {
+                    (ClientAction::GetProjectTrust { .. }, 1) => quiet_trust(id),
+                    (ClientAction::GetBranch { .. }, 2) => ServerResult::Branch(branch.clone()),
+                    (ClientAction::ReadBranch { .. }, 3) => ServerResult::Nodes(Vec::new()),
+                    (ClientAction::GetActiveRun { .. }, 4) => ServerResult::ActiveRun(None),
+                    (ClientAction::GetChatModels { session_id }, 5) if *session_id == id => ServerResult::ChatModels(ChatModelState {
                         session_id: id,
                         preferences: ChatModelPreferences::default(),
                         models: Vec::new(),
@@ -1050,7 +1101,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         switch_thinking: Default::default(),
                         providers: Vec::new(),
                     }),
-                    (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+                    (ClientAction::GetQueuedInputs { .. }, 6) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
                 };
                 reply(&mut stream, &request, result).await;
@@ -1095,6 +1146,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             branch: worker.branch.clone().unwrap(),
             text: corrected.clone(),
             attachments: Vec::new(),
+            supersede: None,
         }).await.unwrap();
         assert!(matches!(rx.recv().await, Some(Update::Error {draft: Some(draft), ..}) if draft == corrected));
         server.await.unwrap();
@@ -1234,6 +1286,7 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
                 branch,
                 text: draft.into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -3031,6 +3084,22 @@ fn serve_imports(
                         ClientAction::ListExtensionCommands { .. } => Ok(
                             ServerResult::ExtensionCommands(ExtensionCommandList::default()),
                         ),
+                        // The imported chat keeps a saved selection.
+                        ClientAction::GetChatTools { session_id } => {
+                            let flags = if *session_id == imported.id {
+                                no_tools()
+                            } else {
+                                ToolFlags::default()
+                            };
+                            Ok(ServerResult::ChatTools(ChatToolsState {
+                                session_id: *session_id,
+                                record: ToolFlagRecord {
+                                    revision: u64::from(!flags.is_default()),
+                                    flags,
+                                },
+                                ancestors: Vec::new(),
+                            }))
+                        }
                         ClientAction::SessionTransfer(action) => {
                             staging = true;
                             Ok(ServerResult::SessionTransfer(Box::new(match &**action {
@@ -4124,6 +4193,7 @@ fn submit(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
         branch,
         text: typed.into(),
         attachments: Vec::new(),
+        supersede: None,
     }
 }
 
@@ -5257,6 +5327,7 @@ async fn typed_input_in_a_child_chat_sends_an_update() {
                 branch,
                 text: "Keep the old API.".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -6048,6 +6119,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                 assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
                 reply(&mut stream, &bind, ServerResult::BoundSession { session: session.clone(), ephemeral: false }).await;
                 if first {
+                    answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
                     let read = read_request(&mut stream).await;
                     assert!(matches!(read.action, ClientAction::GetChatModels { session_id } if session_id == id));
                     reply(&mut stream, &read, ServerResult::ChatModels(launch_chat_models(id, 3))).await;
@@ -6062,6 +6134,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                     ]));
                     reply(&mut stream, &write, ServerResult::ChatModels(launch_chat_models(id, 4))).await;
                 }
+                answer_trust(&mut stream, id).await;
                 for step in 0..5 {
                     let request = read_request(&mut stream).await;
                     let result = match (&request.action, step) {
@@ -6081,15 +6154,18 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
         // `minimal` is clamped to the chosen model's lowest level above off.
-        worker.launch_setup = Some(PreparedSetup {
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
                 thinking: Some(ThinkingLevel::Minimal),
+                scope: None,
             },
             name: None,
-        });
+            tools: None,
+            approve: None,
+        }, Vec::new());
         worker.attach(id).await.unwrap();
-        assert!(worker.launch_setup.is_none());
+        assert!(worker.chat_flags.target.is_none());
         worker.attach(id).await.unwrap();
         server.await.unwrap();
         drop(worker);
@@ -6118,12 +6194,14 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
             let mut stream = BufReader::new(socket);
             let bind = read_request(&mut stream).await;
             reply(&mut stream, &bind, ServerResult::BoundSession { session, ephemeral: false }).await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
             let read = read_request(&mut stream).await;
             reply(&mut stream, &read, ServerResult::ChatModels(launch_chat_models(id, 3))).await;
             let write = read_request(&mut stream).await;
             assert!(matches!(write.action, ClientAction::SetChatModels(_)));
             reply_result(&mut stream, &write, Err(ProtocolError::new(ErrorCode::InvalidRequest, "fixture refusal"))).await;
             // The chat still opens on the same connection.
+            answer_trust(&mut stream, id).await;
             let request = read_request(&mut stream).await;
             assert!(matches!(request.action, ClientAction::GetBranch { .. }));
             reply(&mut stream, &request, ServerResult::Branch(branch)).await;
@@ -6137,13 +6215,16 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(PreparedSetup {
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
                 thinking: None,
+                scope: None,
             },
             name: None,
-        });
+            tools: None,
+            approve: None,
+        }, Vec::new());
         // The fixture stops answering after the chat is shown.
         let _ = worker.attach(id).await;
         server.await.unwrap();
@@ -6155,7 +6236,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
         assert!(
             matches!(rx.recv().await, Some(Update::Error { message, draft: None }) if message.contains("fixture refusal"))
         );
-        assert!(worker.launch_setup.is_none());
+        assert!(worker.chat_flags.target.is_none());
     })
     .await
     .expect("a refused launch flag must not stop the chat from opening");
@@ -6166,14 +6247,52 @@ fn launch_model_setup() -> PreparedSetup {
         models: chat_setup::ModelChoice {
             model: Some("qwen4-standard".into()),
             thinking: None,
+            scope: None,
         },
         name: None,
+        tools: None,
+        approve: None,
     }
 }
 
-/// Answers the requests that show a bound chat after its launch flags. The
-/// inventory is read on a connection of its own, which is never answered.
+/// Answers the read of a chat's tool selection, which applying the launch
+/// flags makes first, with `flags` saved.
+async fn answer_saved_tools(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    flags: ToolFlags,
+) {
+    let request = read_request(stream).await;
+    assert!(
+        matches!(request.action, ClientAction::GetChatTools { session_id } if session_id == id),
+        "expected the tool selection read, got {:?}",
+        request.action
+    );
+    let state = ChatToolsState {
+        session_id: id,
+        record: ToolFlagRecord {
+            revision: u64::from(!flags.is_default()),
+            flags,
+        },
+        ancestors: Vec::new(),
+    };
+    reply(stream, &request, ServerResult::ChatTools(state)).await;
+}
+
+/// Answers the requests that show a bound chat after its launch flags: its
+/// trust, then its history and state. The inventory is read on a connection
+/// of its own, which is never answered.
 async fn answer_attach(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    branch: &Branch,
+) {
+    answer_trust(stream, id).await;
+    answer_shown(stream, id, branch).await;
+}
+
+/// Answers the requests that show a bound chat whose trust step passed.
+pub(super) async fn answer_shown(
     stream: &mut BufReader<tokio::net::UnixStream>,
     id: SessionId,
     branch: &Branch,
@@ -6219,6 +6338,7 @@ async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused
                 },
             )
             .await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
             let read = read_request(&mut stream).await;
             assert!(matches!(read.action, ClientAction::GetChatModels { .. }));
             reply(
@@ -6250,14 +6370,14 @@ async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(launch_model_setup());
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_model_setup(), Vec::new());
         worker.deferred_prompt = Some((id, prompt.clone()));
         worker.attach(id).await.unwrap();
         assert!(
             worker.pending.is_none(),
             "the launch prompt must not start a turn"
         );
-        assert!(worker.deferred_prompt.is_none() && worker.launch_setup.is_none());
+        assert!(worker.deferred_prompt.is_none() && worker.chat_flags.target.is_none());
         // Submitting the restored draft keeps the CLI file boundary.
         assert_eq!(worker.launch_prefix, Some((id, prefix.to_owned())));
         drop(worker);
@@ -6309,6 +6429,7 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
                 },
             )
             .await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
             let read = read_request(&mut stream).await;
             reply(
                 &mut stream,
@@ -6327,6 +6448,7 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
                 )),
             )
             .await;
+            answer_trust(&mut stream, id).await;
             let request = read_request(&mut stream).await;
             assert!(matches!(request.action, ClientAction::GetBranch { .. }));
             drop(stream);
@@ -6346,6 +6468,7 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
                 },
             )
             .await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
             let read = read_request(&mut stream).await;
             reply(
                 &mut stream,
@@ -6372,15 +6495,15 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(launch_model_setup());
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_model_setup(), Vec::new());
         worker.deferred_prompt = Some((id, UserPrompt::from("launch prompt")));
         assert!(worker.attach(id).await.is_err());
         assert_eq!(worker.pending_attach, Some(id));
-        assert!(worker.launch_setup.is_some() && worker.deferred_prompt.is_some());
+        assert!(worker.chat_flags.target.is_some() && worker.deferred_prompt.is_some());
         assert!(worker.pending.is_none());
         worker.refresh().await.unwrap();
         server.await.unwrap();
-        assert!(worker.launch_setup.is_none() && worker.deferred_prompt.is_none());
+        assert!(worker.chat_flags.target.is_none() && worker.deferred_prompt.is_none());
         assert!(matches!(
             worker.pending.as_ref().map(|pending| &pending.action),
             Some(ClientAction::StartTurn(_))
@@ -6398,6 +6521,522 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
     })
     .await
     .expect("the retried launch flags must apply within the timeout");
+}
+
+fn launch_tools_setup(tools: ToolFlags) -> PreparedSetup {
+    PreparedSetup {
+        tools: Some(tools),
+        ..PreparedSetup::default()
+    }
+}
+
+/// The launch chat is created with the launch flags' tool selection, in the
+/// command that creates it, so applying the flags after it is bound neither
+/// reads nor writes the selection.
+#[tokio::test]
+async fn the_launch_chat_is_created_with_the_launch_tool_selection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let selection = ToolFlags {
+            tools: Some(vec!["read".into()]),
+            ..ToolFlags::default()
+        };
+        let expected = selection.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            let ClientAction::Execute(created) = &request.action else {
+                panic!("expected the chat creation, got {:?}", request.action);
+            };
+            let Command::CreateSession { tools, .. } = &created.command else {
+                panic!("expected the chat creation, got {:?}", created.command);
+            };
+            assert_eq!(tools.as_ref(), Some(&expected));
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: created.id,
+                    first_event: 1,
+                    last_event: 1,
+                    result: CommandResult::Session(session.clone()),
+                })),
+            )
+            .await;
+            let bind = read_request(&mut stream).await;
+            assert!(
+                matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id)
+            );
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.chat_flags =
+            chat_flags::ChatFlags::launch(launch_tools_setup(selection), Vec::new());
+        worker
+            .handle(Action::New {
+                cwd: directory.path().to_owned(),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(worker.chat_flags.target.is_none());
+        drop(worker);
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Warning(message) => panic!("unexpected warning: {message}"),
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the launch chat must be created within the timeout");
+}
+
+/// Launch tool flags replace a different selection the chat saved, and the
+/// warning that names both comes after the chat is shown.
+#[tokio::test]
+async fn launch_tool_flags_replace_a_saved_selection_with_a_warning_after_the_chat() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let saved = ToolFlags {
+            exclude: vec!["foo".into()],
+            ..ToolFlags::default()
+        };
+        let launch = ToolFlags {
+            no_tools: Some(NoTools::All),
+            ..ToolFlags::default()
+        };
+        let written = launch.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, saved).await;
+            let write = read_request(&mut stream).await;
+            let ClientAction::Execute(command) = &write.action else {
+                panic!("expected the tool selection write, got {:?}", write.action);
+            };
+            assert_eq!(
+                command.command,
+                Command::SetChatTools {
+                    session_id: id,
+                    expected_revision: 1,
+                    flags: written.clone(),
+                }
+            );
+            reply(
+                &mut stream,
+                &write,
+                ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: command.id,
+                    first_event: 2,
+                    last_event: 2,
+                    result: CommandResult::ChatTools(ToolFlagRecord {
+                        revision: 2,
+                        flags: written,
+                    }),
+                })),
+            )
+            .await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_tools_setup(launch), Vec::new());
+        worker.attach(id).await.unwrap();
+        server.await.unwrap();
+        drop(worker);
+        assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        assert!(
+            matches!(rx.recv().await, Some(Update::Status(status)) if status == environment::NOT_BOUND)
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Warning(message))
+                if message == "Saved tool selection for this chat replaced: --exclude-tools foo \u{2192} --no-tools"
+        ));
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Warning(message) => panic!("unexpected warning: {message}"),
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the launch tool flags must apply within the timeout");
+}
+
+/// A chat opened at launch without any chat flag keeps its saved tool
+/// selection, and the warning that names it and how to clear it comes after
+/// the chat, as print mode writes it on stderr. Nothing is written.
+#[tokio::test]
+async fn a_chat_opened_without_launch_flags_names_the_selection_it_keeps() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, no_tools()).await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        // The client as `quip --session ID` starts it, with no chat flag.
+        let (actions, receiver) = mpsc::channel(8);
+        let (updates, mut rx) = mpsc::channel(64);
+        let client = tokio::spawn(work(
+            paths,
+            Launch {
+                mode: LaunchMode::Resume {
+                    session: Some(id),
+                    initial_prompt: None,
+                },
+                setup: PreparedSetup::default(),
+                warnings: Vec::new(),
+            },
+            receiver,
+            updates,
+        ));
+        let mut attached = false;
+        let warning = loop {
+            match rx.recv().await.expect("the client stopped") {
+                Update::Attached { .. } => attached = true,
+                Update::Warning(message) => {
+                    assert!(attached, "the warning comes after the chat");
+                    break message;
+                }
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        };
+        assert_eq!(
+            warning,
+            format!(
+                "This chat keeps its saved tool selection: --no-tools. Run quip session tools {id} --reset to clear it."
+            )
+        );
+        drop(actions);
+        client.await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .expect("the kept selection must be named within the timeout");
+}
+
+/// A launch chat made without any chat flag is created with no selection,
+/// and nothing about its tools or models is read or written before it is
+/// shown.
+#[tokio::test]
+async fn a_launch_chat_made_without_flags_sends_nothing_before_it_is_shown() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            let ClientAction::Execute(created) = &request.action else {
+                panic!("expected the chat creation, got {:?}", request.action);
+            };
+            assert!(matches!(
+                &created.command,
+                Command::CreateSession { tools: None, .. }
+            ));
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: created.id,
+                    first_event: 1,
+                    last_event: 1,
+                    result: CommandResult::Session(session.clone()),
+                })),
+            )
+            .await;
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup::default(), Vec::new());
+        worker
+            .handle(Action::New {
+                cwd: directory.path().to_owned(),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        drop(worker);
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Warning(message) => panic!("unexpected warning: {message}"),
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the launch chat must be shown within the timeout");
+}
+
+/// Answers the write that replaces the chat's tool selection with `flags`
+/// under `expected_revision`.
+async fn answer_tools_write(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    expected_revision: Revision,
+    flags: ToolFlags,
+) {
+    let write = read_request(stream).await;
+    let ClientAction::Execute(command) = &write.action else {
+        panic!("expected the tool selection write, got {:?}", write.action);
+    };
+    assert_eq!(
+        command.command,
+        Command::SetChatTools {
+            session_id: id,
+            expected_revision,
+            flags: flags.clone(),
+        }
+    );
+    reply(
+        stream,
+        &write,
+        ServerResult::Command(Box::new(CommandOutcome {
+            command_id: command.id,
+            first_event: 2,
+            last_event: 2,
+            result: CommandResult::ChatTools(ToolFlagRecord {
+                revision: expected_revision + 1,
+                flags,
+            }),
+        })),
+    )
+    .await;
+}
+
+const REPLACED_FOO: &str =
+    "Saved tool selection for this chat replaced: --exclude-tools foo \u{2192} --no-tools";
+
+fn exclude_foo() -> ToolFlags {
+    ToolFlags {
+        exclude: vec!["foo".into()],
+        ..ToolFlags::default()
+    }
+}
+
+fn no_tools() -> ToolFlags {
+    ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    }
+}
+
+/// A selection the launch flags replaced is still named when a later launch
+/// flag is refused: the chat opens with the new selection, and the warning
+/// comes before the refusal.
+#[tokio::test]
+async fn a_replaced_selection_is_named_when_a_later_launch_flag_is_refused() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, exclude_foo()).await;
+            answer_tools_write(&mut stream, id, 1, no_tools()).await;
+            let read = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &read,
+                ServerResult::ChatModels(launch_chat_models(id, 3)),
+            )
+            .await;
+            let write = read_request(&mut stream).await;
+            assert!(matches!(write.action, ClientAction::SetChatModels(_)));
+            reply_result(
+                &mut stream,
+                &write,
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "fixture refusal",
+                )),
+            )
+            .await;
+            answer_trust(&mut stream, id).await;
+            for _ in 0..3 {
+                let request = read_request(&mut stream).await;
+                let result = match &request.action {
+                    ClientAction::GetBranch { .. } => ServerResult::Branch(branch.clone()),
+                    ClientAction::ReadBranch { .. } => ServerResult::Nodes(Vec::new()),
+                    ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
+                    other => panic!("unexpected attach request {other:?}"),
+                };
+                reply(&mut stream, &request, result).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
+            tools: Some(no_tools()),
+            ..launch_model_setup()
+        }, Vec::new());
+        // The fixture stops answering after the chat is shown.
+        let _ = worker.attach(id).await;
+        server.await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        assert!(
+            matches!(rx.recv().await, Some(Update::Status(status)) if status == environment::NOT_BOUND)
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Warning(message)) if message == REPLACED_FOO
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Error { message, draft: None }) if message.contains("fixture refusal")
+        ));
+        assert!(worker.chat_flags.target.is_none() && worker.chat_flags.held.is_none());
+    })
+    .await
+    .expect("a refused launch flag must not hide the replaced selection");
+}
+
+/// When the chat is not shown after the launch flags replaced its
+/// selection, the retried bind finds the new selection saved and writes
+/// nothing, and the warning still comes, once, when the chat is shown.
+#[tokio::test]
+async fn a_replaced_selection_is_named_after_a_retried_bind() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session: session.clone(),
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, exclude_foo()).await;
+            answer_tools_write(&mut stream, id, 1, no_tools()).await;
+            answer_trust(&mut stream, id).await;
+            // The connection closes while the history is read.
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GetBranch { .. }));
+            drop(stream);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, no_tools()).await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.chat_flags =
+            chat_flags::ChatFlags::launch(launch_tools_setup(no_tools()), Vec::new());
+        assert!(worker.attach(id).await.is_err());
+        assert_eq!(worker.pending_attach, Some(id));
+        worker.refresh().await.unwrap();
+        server.await.unwrap();
+        assert!(worker.chat_flags.target.is_none() && worker.chat_flags.held.is_none());
+        drop(worker);
+        let mut warnings = Vec::new();
+        let mut attached = false;
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Attached { .. } => attached = true,
+                Update::Warning(message) => {
+                    assert!(attached, "the warning comes after the chat");
+                    warnings.push(message);
+                }
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(warnings, [REPLACED_FOO]);
+    })
+    .await
+    .expect("the retried bind must show the chat within the timeout");
 }
 
 #[tokio::test]
@@ -6478,6 +7117,7 @@ async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
             branch,
             Message::text(Role::User, "hello"),
             "hello".into(),
+            None,
         ));
         worker
             .handle(Action::ImageDimensions(sources.clone()))
@@ -6684,8 +7324,24 @@ mod names;
 #[path = "network/patches_tests.rs"]
 mod patches;
 
-/// The chats a fake daemon serves while a missing directory is answered,
-/// and the refusals it gives the next commands, in order.
+#[path = "network/chat_flags_tests.rs"]
+mod chat_flags_tests;
+
+#[path = "network/launch_prompt_tests.rs"]
+mod launch_prompt_tests;
+
+#[path = "network/supersede_tests.rs"]
+mod supersede_tests;
+
+#[path = "network/interrupt_tests.rs"]
+mod interrupt_tests;
+
+#[path = "network/trust_tests.rs"]
+mod project_trust;
+
+/// The chats a fake daemon serves while a missing directory is answered or
+/// the chat flags apply, and the refusals it gives the next commands, in
+/// order.
 #[derive(Default)]
 struct DirectoryDaemon {
     chats: Vec<(Session, Branch)>,
@@ -6696,7 +7352,33 @@ struct DirectoryDaemon {
     /// What an environment refresh's receipt reports.
     live_run: bool,
     descendants: Vec<SessionId>,
+    /// Chats' saved tool selections; the others have none.
+    tools: Vec<(SessionId, ToolFlags)>,
+    /// The refusal the next tool selection read gets.
+    tools_refusal: Option<ProtocolError>,
+    /// Each chat model change, in order.
+    model_changes: Vec<(SessionId, ChatModelChange)>,
+    /// The refusal the next chat model change gets.
+    models_refusal: Option<ProtocolError>,
+    /// Each rename, in order.
+    renames: Vec<(SessionId, String)>,
+    /// Whether a turn starts. Otherwise a prompt is refused as unknown.
+    accept_turns: bool,
+    /// Each turn started, by chat, with its user message.
+    turns: Vec<(SessionId, Message)>,
+    /// The chats' unfinished runs; the other chats have none.
+    runs: Vec<Run>,
+    /// Sub-agent records, by their chats' IDs.
+    agents: Vec<AgentRecord>,
+    /// Each mail the user sent, by the chat it was sent from.
+    mail: Vec<(SessionId, AgentSendArgs)>,
+    /// Refusals for the next requests of some kinds: the first request a
+    /// pattern matches gets its refusal, once, in order.
+    failures: Vec<Failure>,
 }
+
+/// A pattern of requests, and the refusal the first one it matches gets.
+type Failure = (fn(&ClientAction) -> bool, ProtocolError);
 
 type SharedDaemon = std::sync::Arc<std::sync::Mutex<DirectoryDaemon>>;
 
@@ -6727,6 +7409,9 @@ impl DirectoryDaemon {
         let chat = |chats: &[(Session, Branch)], id: SessionId| {
             chats.iter().find(|(session, _)| session.id == id).cloned()
         };
+        if let Some(at) = self.failures.iter().position(|(fails, _)| fails(action)) {
+            return Err(self.failures.remove(at).1);
+        }
         match action {
             ClientAction::BindSession { session_id } => {
                 let (session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;
@@ -6752,8 +7437,92 @@ impl DirectoryDaemon {
                 .map(|(_, branch)| ServerResult::Branch(branch.clone()))
                 .ok_or_else(missing),
             ClientAction::ReadBranch { .. } => Ok(ServerResult::Nodes(Vec::new())),
-            ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
+            // Every chat, on the first page.
+            ClientAction::ListSessionPage { before, .. } => Ok(ServerResult::Sessions(
+                before
+                    .is_none()
+                    .then(|| self.chats.iter().map(|(session, _)| session.clone()))
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )),
+            ClientAction::GetActiveRun { session_id } => Ok(ServerResult::ActiveRun(
+                self.runs
+                    .iter()
+                    .find(|run| run.session_id == *session_id)
+                    .cloned(),
+            )),
+            ClientAction::GetTurnPreview { .. } => Ok(ServerResult::TurnPreview(None)),
+            ClientAction::GetAgent { agent_id } => self
+                .agents
+                .iter()
+                .find(|agent| agent.id == *agent_id)
+                .map(|agent| ServerResult::Agent(Box::new(agent.clone())))
+                .ok_or_else(missing),
+            ClientAction::AgentCommand(request) => {
+                let AgentUserCommand::Send(args) = &request.command else {
+                    return Err(missing());
+                };
+                self.mail.push((request.session_id, (**args).clone()));
+                let to = args.recipient.ok_or_else(missing)?;
+                Ok(mail_receipt(request, to, None, "Sent."))
+            }
             ClientAction::GetQueuedInputs { .. } => Ok(ServerResult::QueuedInputs(Vec::new())),
+            ClientAction::GetSessionResources { .. } => {
+                Ok(ServerResult::SessionResources(Default::default()))
+            }
+            ClientAction::ListExtensionCommands { .. } => Ok(ServerResult::ExtensionCommands(
+                ExtensionCommandList::default(),
+            )),
+            ClientAction::GetSessionNode {
+                session_id,
+                node_id,
+            } => {
+                let (_, branch) = chat(&self.chats, *session_id).ok_or_else(missing)?;
+                Ok(ServerResult::SessionNode(Box::new(ConversationNode {
+                    id: *node_id,
+                    session_id: *session_id,
+                    branch_id: branch.id,
+                    parent: None,
+                    payload: NodePayload::Message(Message::text(Role::Assistant, "earlier")),
+                    created_at: 1,
+                })))
+            }
+            ClientAction::GetChatModels { session_id } => {
+                chat(&self.chats, *session_id).ok_or_else(missing)?;
+                Ok(ServerResult::ChatModels(launch_chat_models(*session_id, 1)))
+            }
+            ClientAction::SetChatModels(update) => {
+                if let Some(refusal) = self.models_refusal.take() {
+                    return Err(refusal);
+                }
+                self.model_changes
+                    .push((update.session_id, update.change.clone()));
+                Ok(ServerResult::ChatModels(launch_chat_models(
+                    update.session_id,
+                    2,
+                )))
+            }
+            ClientAction::GetChatTools { session_id } => {
+                if let Some(refusal) = self.tools_refusal.take() {
+                    return Err(refusal);
+                }
+                chat(&self.chats, *session_id).ok_or_else(missing)?;
+                let flags = self
+                    .tools
+                    .iter()
+                    .find(|(id, _)| id == session_id)
+                    .map(|(_, flags)| flags.clone())
+                    .unwrap_or_default();
+                Ok(ServerResult::ChatTools(ChatToolsState {
+                    session_id: *session_id,
+                    record: ToolFlagRecord {
+                        revision: u64::from(!flags.is_default()),
+                        flags,
+                    },
+                    ancestors: Vec::new(),
+                }))
+            }
             ClientAction::SessionEnvironment(command) => {
                 if let Some(refusal) = self.refusals.pop_front() {
                     return Err(refusal);
@@ -6818,6 +7587,47 @@ impl DirectoryDaemon {
                     },
                 ))
             }
+            ClientAction::StartTurn(command) if self.accept_turns => {
+                if let Some(refusal) = self.refusals.pop_front() {
+                    return Err(refusal);
+                }
+                let Command::BeginTurn {
+                    id,
+                    session_id,
+                    branch_id,
+                    message,
+                    ..
+                } = &command.command
+                else {
+                    return Err(missing());
+                };
+                // As the store, which allows one unfinished turn per chat,
+                // on whichever branch.
+                if self
+                    .runs
+                    .iter()
+                    .any(|run| run.session_id == *session_id && !run.state.is_terminal())
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Busy,
+                        "session already has a live run",
+                    ));
+                }
+                self.turns.push((*session_id, message.clone()));
+                let run = Run {
+                    id: *id,
+                    session_id: *session_id,
+                    branch_id: *branch_id,
+                    epoch: 1,
+                    state: RunState::Running,
+                    reason: None,
+                    pause_requested: false,
+                    pause_reason: None,
+                    final_response: None,
+                    model_retry: None,
+                };
+                Ok(command_receipt(command, CommandResult::Run(run)))
+            }
             ClientAction::StartTurn(_)
             | ClientAction::ResumeTurn(_)
             | ClientAction::UserShell(_)
@@ -6832,7 +7642,31 @@ impl DirectoryDaemon {
                     let (session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;
                     return Ok(command_receipt(command, CommandResult::Session(session)));
                 }
-                let (id, branch_id, cwd, name, environment) = match &command.command {
+                if let Command::SetChatTools {
+                    session_id, flags, ..
+                } = &command.command
+                {
+                    chat(&self.chats, *session_id).ok_or_else(missing)?;
+                    self.tools.retain(|(id, _)| id != session_id);
+                    self.tools.push((*session_id, flags.clone()));
+                    return Ok(command_receipt(
+                        command,
+                        CommandResult::ChatTools(ToolFlagRecord {
+                            revision: 2,
+                            flags: flags.clone(),
+                        }),
+                    ));
+                }
+                if let Command::RenameSession {
+                    session_id, name, ..
+                } = &command.command
+                {
+                    let (mut session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;
+                    self.renames.push((*session_id, name.clone()));
+                    session.name = name.clone();
+                    return Ok(command_receipt(command, CommandResult::Session(session)));
+                }
+                let (id, branch_id, cwd, name, environment, tools) = match &command.command {
                     Command::ForkSession {
                         source_session_id,
                         id,
@@ -6843,12 +7677,19 @@ impl DirectoryDaemon {
                     } => {
                         let (source, _) =
                             chat(&self.chats, *source_session_id).ok_or_else(missing)?;
+                        // A fork keeps the source chat's own selection.
+                        let tools = self
+                            .tools
+                            .iter()
+                            .find(|(id, _)| id == source_session_id)
+                            .map(|(_, flags)| flags.clone());
                         (
                             *id,
                             *branch_id,
-                            cwd.clone().unwrap(),
+                            cwd.clone().unwrap_or(source.cwd),
                             source.name,
                             *environment,
+                            tools,
                         )
                     }
                     Command::CreateSession {
@@ -6857,13 +7698,24 @@ impl DirectoryDaemon {
                         cwd,
                         name,
                         environment,
+                        tools,
                         ..
-                    } => (*id, *branch_id, cwd.clone(), name.clone(), *environment),
+                    } => (
+                        *id,
+                        *branch_id,
+                        cwd.clone(),
+                        name.clone(),
+                        *environment,
+                        tools.clone(),
+                    ),
                     _ => return Err(missing()),
                 };
                 let (mut session, branch) = new_chat(id, branch_id, &cwd, &name);
                 session.environment = environment;
                 self.chats.push((session.clone(), branch));
+                if let Some(tools) = tools {
+                    self.tools.push((id, tools));
+                }
                 Ok(command_receipt(command, CommandResult::Session(session)))
             }
             _ => Err(missing()),
@@ -7314,6 +8166,7 @@ async fn forking_a_chat_with_nothing_to_copy_creates_an_empty_chat_with_its_name
                 cwd,
                 name,
                 environment: Some(created),
+                tools: None,
                 ..
             },
         ] = &commands[..]
@@ -7329,6 +8182,78 @@ async fn forking_a_chat_with_nothing_to_copy_creates_an_empty_chat_with_its_name
             [format!("Forked into new session {id} in {}", case.here)]
         );
         assert_eq!(case.snapshots(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+/// A chat with nothing to fork is replaced by a new chat with its own tool
+/// selection, as a fork copies it, so it never comes back with every tool.
+/// If the selection cannot be read, no chat is made.
+#[tokio::test]
+async fn an_empty_chat_replaced_in_another_directory_keeps_its_tool_selection() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let nothing_to_clone = || {
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "invalid operation: nothing to clone yet",
+            )
+        };
+        let selection = ToolFlags {
+            tools: Some(vec!["read".into()]),
+            exclude: vec!["mcp__*".into()],
+            ..ToolFlags::default()
+        };
+        let mut case = directory_case(false).await;
+        {
+            let mut daemon = case.daemon.lock().unwrap();
+            daemon.tools.push((case.gone.id, selection.clone()));
+            daemon.refusals.push_back(nothing_to_clone());
+        }
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        let seen = drain_seen(&mut case.seen);
+        assert!(seen.iter().any(|action| matches!(action,
+            ClientAction::GetChatTools { session_id } if *session_id == case.gone.id)));
+        let commands: Vec<Command> = seen
+            .into_iter()
+            .filter_map(|action| match action {
+                ClientAction::Execute(command) => Some(command.command),
+                _ => None,
+            })
+            .collect();
+        let [
+            Command::ForkSession { .. },
+            Command::CreateSession {
+                id,
+                name,
+                tools: Some(tools),
+                ..
+            },
+        ] = &commands[..]
+        else {
+            panic!("expected a fork, then a new chat with the selection: {commands:?}");
+        };
+        assert_eq!(tools, &selection);
+        assert_eq!(name, "old work");
+        assert_eq!(shown(&updates).unwrap().id, *id);
+        assert_eq!(case.snapshots(), 1);
+
+        let mut case = directory_case(false).await;
+        {
+            let mut daemon = case.daemon.lock().unwrap();
+            daemon.tools.push((case.gone.id, selection.clone()));
+            daemon.refusals.push_back(nothing_to_clone());
+            daemon.tools_refusal = Some(ProtocolError::new(ErrorCode::Internal, "storage failed"));
+        }
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        assert!(shown(&updates).is_none());
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::DirectoryFailed { message, startup: false }
+                if message.contains("storage failed"))));
+        let created = drain_seen(&mut case.seen).into_iter().any(|action| matches!(action,
+            ClientAction::Execute(command) if matches!(command.command, Command::CreateSession { .. })));
+        assert!(!created, "no chat is made without the selection");
+        assert_eq!(case.snapshots(), 0, "the unused snapshot is gone");
     })
     .await
     .unwrap();
@@ -7414,14 +8339,25 @@ async fn only_a_launch_into_a_chat_whose_directory_is_gone_draws_in_place() {
         let case = directory_case(true).await;
         let shown_chat = case.daemon.lock().unwrap().chats[1].0.id;
         let mut client = Client::connect(&case.worker.paths).await.unwrap();
-        let resume = |id| LaunchMode::Resume { session: Some(id) };
+        let resume = |id| LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: None,
+        };
         assert!(asks_at_launch(&mut client, &resume(case.gone.id)).await);
         assert!(!asks_at_launch(&mut client, &resume(shown_chat)).await);
         // An unknown chat, the picker and the other launches start as usual.
         assert!(!asks_at_launch(&mut client, &resume(SessionId::new())).await);
-        assert!(!asks_at_launch(&mut client, &LaunchMode::Resume { session: None }).await);
+        let picker = LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        };
+        assert!(!asks_at_launch(&mut client, &picker).await);
         let cwd = std::env::current_dir().unwrap();
-        assert!(!asks_at_launch(&mut client, &LaunchMode::Continue { cwd: cwd.clone() }).await);
+        let continued = LaunchMode::Continue {
+            cwd: cwd.clone(),
+            initial_prompt: None,
+        };
+        assert!(!asks_at_launch(&mut client, &continued).await);
         assert!(
             !asks_at_launch(
                 &mut client,
@@ -7633,6 +8569,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 branch: branch.clone(),
                 text: "draft text".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -7721,6 +8658,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 branch: branch.clone(),
                 text: "again".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -7740,6 +8678,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 branch: branch.clone(),
                 text: "private".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -7963,6 +8902,7 @@ async fn an_environment_refusal_shows_the_daemons_message_and_keeps_the_command(
                 branch: branch.clone(),
                 text: "draft text".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -8356,4 +9296,336 @@ async fn a_refresh_whose_outcome_is_unknown_is_sent_again_and_keeps_its_snapshot
     })
     .await
     .unwrap();
+}
+
+/// The owner's incident on December 11, 2026: an automatic update stopped
+/// the daemon while a chat was open, and the chat printed `No such file or
+/// directory (os error 2)`. A prompt sent while the daemon drains, and
+/// while no daemon listens, stays pending with the service's state in the
+/// progress row, and the same command goes to the daemon that starts next.
+/// Writes the records of a user service updating the daemon to build
+/// `1e0240e8`, as the service writes them before it stops the daemon.
+pub(crate) fn record_update(paths: &RuntimePaths) {
+    let service = paths.config.join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    let digest = "b3eb849f5e13ec24cda96b188bc5336383677b16ea47004a5307f33457dbc899";
+    std::fs::write(
+        service.join("owner.json"),
+        serde_json::json!({
+            "current": {"installed": true, "enabled": true, "inhibited": false},
+            "pending": "stopping",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        service.join("update.json"),
+        serde_json::json!({
+            "candidate": {"executable": service.join("bin").join(digest).join("quip")},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        paths.config.join(format!("source-update-{digest}.rev")),
+        "1e0240e8bf3d5156d7f26d8d4d7cbfc599012a06\n",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_prompt_sent_during_an_update_waits_for_the_next_daemon() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        record_update(&paths);
+        let (session, branch) = session();
+        let pending = prompt_pending(
+            session.clone(),
+            branch.clone(),
+            &"during the update".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        let ClientAction::StartTurn(request) = &pending.action else {
+            panic!()
+        };
+        let expected = request.clone();
+        let Command::BeginTurn { id: run_id, .. } = request.command else {
+            panic!()
+        };
+        let socket = paths.socket();
+        let (gone_tx, gone_rx) = oneshot::channel();
+        let (back_tx, back_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // The old daemon drains to stop, refusing the turn, and goes.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let first = read_request(&mut stream).await;
+            assert!(
+                matches!(&first.action, ClientAction::StartTurn(command) if **command == *expected)
+            );
+            reply_result(
+                &mut stream,
+                &first,
+                Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    SHUTDOWN_ADMISSION_CLOSED,
+                )),
+            )
+            .await;
+            drop(stream);
+            drop(listener);
+            std::fs::remove_file(&socket).unwrap();
+            gone_tx.send(()).unwrap();
+            // The next daemon takes the same command.
+            back_rx.await.unwrap();
+            let listener = UnixListener::bind(&socket).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let retry = read_request(&mut stream).await;
+            let ClientAction::StartTurn(command) = &retry.action else {
+                panic!("expected the same turn again");
+            };
+            assert_eq!(**command, *expected);
+            let run = Run {
+                id: run_id,
+                session_id: session.id,
+                branch_id: branch.id,
+                epoch: 1,
+                state: RunState::Running,
+                reason: None,
+                pause_requested: false,
+                pause_reason: None,
+                final_response: None,
+                model_retry: None,
+            };
+            reply(
+                &mut stream,
+                &retry,
+                command_receipt(command, CommandResult::Run(run)),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(32);
+        worker.updates = updates;
+        worker.pending = Some(pending);
+
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some());
+        let Some(Update::Connection(Some(draining))) = rx.recv().await else {
+            panic!("expected the connection state");
+        };
+        assert!(draining.draining);
+        assert_eq!(draining.label(), "Updating Quip to 1e0240e8");
+
+        gone_rx.await.unwrap();
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some());
+        let Some(Update::Connection(Some(gone))) = rx.recv().await else {
+            panic!("expected the connection state");
+        };
+        assert!(!gone.draining);
+        assert_eq!(gone.since_ms, draining.since_ms);
+        // Attempts wait with a growing delay instead of failing anew.
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some());
+        assert!(rx.try_recv().is_err(), "no error while the daemon is away");
+
+        back_tx.send(()).unwrap();
+        while worker.pending.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            worker.finish_pending().await.unwrap();
+        }
+        assert_eq!(worker.run.as_ref().unwrap().id, run_id);
+        let updates = drain(&mut rx);
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, Update::Connection(None))),
+            "the outage ends with the first answer"
+        );
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, Update::Error { .. })),
+            "no error is shown"
+        );
+        server.await.unwrap();
+    })
+    .await
+    .expect("the prompt must reach the next daemon");
+}
+
+/// A daemon newer than the chat refuses it for good; the chat says to
+/// start Quip again instead of the bare version mismatch.
+#[tokio::test]
+async fn a_daemon_updated_while_the_chat_was_open_says_to_reopen_it() {
+    let (_directory, paths, _listener) = fixture();
+    let (session, _) = session();
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(session.clone());
+    let refusal = ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        format!(
+            "protocol 3 is unsupported; daemon uses 9; upgrade client/daemon together{}",
+            quip_runtime::NEWER_DAEMON_HINT
+        ),
+    );
+    worker.error(refusal.into(), None).await;
+    let Some(Update::Error { message, .. }) = rx.recv().await else {
+        panic!("expected an error");
+    };
+    assert_eq!(
+        message,
+        format!(
+            "Quip was updated while this chat was open, and this terminal cannot talk to the new daemon. Quit with Ctrl+C, then run `quip resume {}` to continue with the updated build.",
+            session.id
+        )
+    );
+}
+
+/// What the status line, a reply or an error says in `update`, if anything.
+fn said(update: &Update) -> Option<&str> {
+    match update {
+        Update::Error { message, .. } => Some(message),
+        Update::Status(message) => Some(message),
+        Update::Capacity {
+            status: Err(message),
+            ..
+        } => Some(message),
+        Update::ChatModels {
+            error: Some(message),
+            ..
+        } => Some(message),
+        _ => None,
+    }
+}
+
+/// What a worker attached to `session` emits for `actions` while no daemon
+/// listens at its socket and the records say an update is installing, and
+/// whether a prompt still waits to be sent. The terminal sends these when
+/// the user presses Enter.
+pub(crate) async fn during_an_update(
+    paths: RuntimePaths,
+    session: Session,
+    branch: Branch,
+    actions: Vec<Action>,
+) -> (Vec<Update>, bool) {
+    record_update(&paths);
+    let _ = std::fs::remove_file(paths.socket());
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(64);
+    worker.updates = updates;
+    worker.attached = Some(session);
+    worker.branch = Some(branch);
+    for action in actions {
+        if let Err(error) = worker.handle(action).await
+            && !worker.connection_failed(&error).await
+        {
+            worker.error(error, None).await;
+        }
+    }
+    (drain(&mut rx), worker.pending.is_some())
+}
+
+/// The owner's report after the first fix: pressing Enter during an update
+/// sent the background capacity read the terminal makes, and its
+/// connection error reached the status line above the update's progress
+/// row. Background reads now say nothing while the daemon is away; reads
+/// the user asked for name the service's state.
+#[tokio::test]
+async fn reads_during_an_update_name_the_update_instead_of_the_connection_error() {
+    let (_directory, paths, listener) = fixture();
+    drop(listener);
+    let (session, branch) = session();
+    let away = "Updating Quip to 1e0240e8… Try again when the daemon is back.";
+    let (updates, pending) = during_an_update(
+        paths,
+        session.clone(),
+        branch.clone(),
+        vec![
+            Action::ReadChatModels(session.id),
+            Action::CapacityCheck,
+            Action::Capacity(CapacityCommand::Status),
+            Action::Submit {
+                session,
+                branch,
+                text: "during the update".into(),
+                attachments: Vec::new(),
+                supersede: None,
+            },
+            Action::CapacityCheck,
+        ],
+    )
+    .await;
+    assert!(pending, "the prompt waits for the next daemon");
+    let states: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            Update::Connection(Some(view)) => Some(view.label()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, ["Updating Quip to 1e0240e8"]);
+    let said: Vec<_> = updates.iter().filter_map(said).collect();
+    // The chat model read and the probe status the user opened, in order;
+    // neither background capacity read says anything.
+    assert_eq!(said, [away, away]);
+    assert!(updates.iter().any(|update| matches!(
+        update,
+        Update::Capacity {
+            status: Err(_),
+            requested: true,
+            ..
+        }
+    )));
+    assert!(
+        !updates
+            .iter()
+            .any(|update| matches!(update, Update::Error { .. } | Update::Status(_))),
+        "no error and no status line"
+    );
+}
+
+/// A request on a connection of its own, as extension commands and
+/// resource reads make, names the service's state too; a daemon nobody
+/// starts keeps the error, with what to do.
+#[tokio::test]
+async fn side_requests_name_the_update_and_a_stopped_service_says_what_to_do() {
+    let (_directory, paths, listener) = fixture();
+    drop(listener);
+    std::fs::remove_file(paths.socket()).unwrap();
+    let missing = || {
+        TuiError::Runtime(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "could not connect to the Quip daemon at /x/daemon.sock: No such file or directory (os error 2)",
+        )))
+    };
+    let draining = TuiError::Runtime(RuntimeError::Remote(ProtocolError::new(
+        ErrorCode::Busy,
+        SHUTDOWN_ADMISSION_CLOSED,
+    )));
+    assert_eq!(
+        away_from_tui(&paths, &TuiError::Message("other".into())),
+        None
+    );
+    // No service: the error and the foreground daemon to start.
+    assert_eq!(
+        away_from_tui(&paths, &missing()).unwrap(),
+        "could not connect to the Quip daemon at /x/daemon.sock: No such file or directory (os error 2); start `quip daemon run --endpoint <chat-completions-url>` first."
+    );
+    // A draining daemon is restarting, whatever the records say.
+    assert_eq!(
+        away_from_tui(&paths, &draining).unwrap(),
+        "Restarting the daemon… Try again when the daemon is back."
+    );
+    record_update(&paths);
+    assert_eq!(
+        away_from_tui(&paths, &missing()).unwrap(),
+        "Updating Quip to 1e0240e8… Try again when the daemon is back."
+    );
 }

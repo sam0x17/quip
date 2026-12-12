@@ -29,12 +29,17 @@ async fn inventory(client: &mut Client, session_id: SessionId) -> ResourceInvent
     resources
 }
 
-/// The inventory's skills before the built-in one, which comes last and
-/// which the built-in skill tests check.
+/// The inventory's skills before the built-in ones, which come last, in
+/// the order Quip writes them, and which the built-in skill tests check.
 pub(super) fn own_skills(skills: &[SkillInfo]) -> &[SkillInfo] {
-    match skills.split_last() {
-        Some((last, own)) if last.name == "conversation-transfer" => own,
-        _ => skills,
+    let builtin: Vec<&str> = quip_tools::skills::BUILTIN_SKILLS
+        .iter()
+        .map(|skill| skill.name)
+        .collect();
+    let listed: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    match listed.strip_suffix(builtin.as_slice()) {
+        Some(own) => &skills[..own.len()],
+        None => skills,
     }
 }
 
@@ -470,6 +475,17 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
         "name: edit\ndescription: |\n  Edit prose.\n  Keep it short.",
     );
     let broken = skill(&home, ".claude/skills/broken", "name: broken");
+    // A skill whose frontmatter is not valid YAML, and a link to a skill
+    // directory that is gone, which the listing shows as the daemon sends
+    // them.
+    let colon = skill(
+        &home,
+        ".claude/skills/colon",
+        "name: colon\ndescription: Use when: needed",
+    );
+    let gone = home.join(".codex/skills/gone");
+    let deleted = home.join("deleted");
+    std::os::unix::fs::symlink(&deleted, &gone).unwrap();
     let skipped = skill(
         &home,
         ".claude/skills/edit",
@@ -529,8 +545,25 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
         [
             ResourceDiagnostic {
                 severity: DiagnosticSeverity::Warning,
+                path: Some(gone.to_string_lossy().into_owned()),
+                message: format!(
+                    "broken link: {} does not exist; remove the link or restore its target",
+                    deleted.display()
+                ),
+                collision: None,
+            },
+            ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
                 path: Some(broken),
                 message: "skill description is missing".into(),
+                collision: None,
+            },
+            ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                path: Some(colon),
+                message: "invalid YAML frontmatter at line 3: a value contains ': '; \
+                          quote the value"
+                    .into(),
                 collision: None,
             },
             ResourceDiagnostic {
@@ -818,6 +851,140 @@ async fn project_and_legacy_user_skills_are_listed_with_their_scope_and_expand()
     daemon.stop().await;
 }
 
+/// The skills the model was offered in `request`: each one's name, source
+/// kind and canonical file.
+fn offered_skills(request: &Value) -> Vec<(String, String, PathBuf)> {
+    let system = super::settings::system(request);
+    let (_, index) = system
+        .split_once("rediscovery at a turn boundary.\n\n")
+        .expect("the request offers skills");
+    let index: Vec<Value> = serde_json::Deserializer::from_str(index)
+        .into_iter()
+        .next()
+        .expect("the skill index")
+        .unwrap();
+    index
+        .iter()
+        .map(|skill| {
+            (
+                skill["name"].as_str().unwrap().to_owned(),
+                skill["source"]["kind"].as_str().unwrap().to_owned(),
+                PathBuf::from(skill["path"].as_str().unwrap()),
+            )
+        })
+        .collect()
+}
+
+/// A folder's project skill and a user's skill of the same name: the user's
+/// keeps the name until a trust decision trusts the folder, and from the
+/// next turn on the project's replaces it, in the model's index, the
+/// listing and `/skill:`, until the folder is no longer trusted.
+#[tokio::test]
+async fn a_trusted_folders_project_skill_replaces_the_users_from_the_next_turn() {
+    use super::project_trust::{choose, quiet_turn, trust_view};
+
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    let user = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let project = f.cwd.join(".agents/skills/edit/SKILL.md");
+    write(
+        &project,
+        "---\nname: edit\ndescription: Edit here\n---\nThe project's way.",
+    );
+    let project = project.to_string_lossy().into_owned();
+    fs::create_dir(f.cwd.join(".git")).unwrap();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = f.start(&endpoint).await;
+    let session = f
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("HOME".into(), home.into_os_string()),
+                ("SHELL".into(), "/bin/sh".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ],
+        )
+        .await;
+    let edit = |request: &Value| {
+        offered_skills(request)
+            .into_iter()
+            .find(|(name, _, _)| name == "edit")
+            .map(|(_, kind, path)| (kind, path))
+            .expect("the model is offered edit")
+    };
+    let canonical = |path: &str| fs::canonicalize(path).unwrap();
+    // The inventory's `edit`, and the copy listed as its collision.
+    let listed = |inventory: ResourceInventory| {
+        let edit = inventory
+            .skills
+            .iter()
+            .find(|skill| skill.name == "edit")
+            .map(|skill| (skill.path.clone(), skill.scope))
+            .unwrap();
+        let collision = inventory
+            .skill_diagnostics
+            .iter()
+            .find_map(|diagnostic| diagnostic.collision.clone())
+            .map(|collision| (collision.winner_path, collision.loser_path))
+            .unwrap();
+        (edit, collision)
+    };
+
+    // Until the folder is trusted, the user's skill keeps the name.
+    assert_eq!(
+        edit(&quiet_turn(&listener, &mut client, &session).await),
+        ("codex".to_owned(), canonical(&user))
+    );
+    let users = (
+        (user.clone(), ResourceScope::User),
+        (user.clone(), project.clone()),
+    );
+    assert_eq!(listed(inventory(&mut client, session.id).await), users);
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:edit").await,
+        Ok(Some(expected_block("edit", &user, "body", "")))
+    );
+
+    // A folder with no executables has nothing to ask about, but a saved
+    // decision trusts it, and the project's skill takes the name from the
+    // next turn and the next listing on.
+    let view = trust_view(&mut client, session.id).await;
+    assert_eq!(view.prompt, None);
+    let trusted = choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+    assert!(trusted.effective_trusted);
+    assert_eq!(
+        edit(&quiet_turn(&listener, &mut client, &session).await),
+        ("project".to_owned(), canonical(&project))
+    );
+    assert_eq!(
+        listed(inventory(&mut client, session.id).await),
+        (
+            (project.clone(), ResourceScope::Project),
+            (project.clone(), user.clone()),
+        )
+    );
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:edit").await,
+        Ok(Some(expected_block(
+            "edit",
+            &project,
+            "The project's way.",
+            ""
+        )))
+    );
+
+    // Not trusting it any more gives the name back to the user's skill.
+    let untrusted = choose(&mut client, &trusted, ProjectTrustChoice::Untrust).await;
+    assert!(!untrusted.effective_trusted);
+    assert_eq!(listed(inventory(&mut client, session.id).await), users);
+    assert_eq!(
+        edit(&quiet_turn(&listener, &mut client, &session).await),
+        ("codex".to_owned(), canonical(&user))
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn extensions_are_listed_only_in_chats_where_they_may_launch() {
     let f = Fixture::new();
@@ -847,6 +1014,7 @@ async fn extensions_are_listed_only_in_chats_where_they_may_launch() {
             cwd: f.cwd.to_str().unwrap().into(),
             name: "child".into(),
             environment: root.environment,
+            tools: None,
         }))),
     )
     .await;

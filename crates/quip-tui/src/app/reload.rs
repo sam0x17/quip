@@ -419,6 +419,10 @@ impl App {
                     self.status = QUEUE_BUSY.into();
                 }
             }
+            // Resources that changed since the folder's decision wait for
+            // review, which the trust question asks about.
+            self.trust_reloaded(session_id);
+            self.send_trust_reads(actions);
         }
     }
 

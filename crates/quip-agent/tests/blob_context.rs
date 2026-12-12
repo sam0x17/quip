@@ -28,6 +28,7 @@ impl Fixture {
                     cwd: "/tmp".into(),
                     name: "blobs".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )

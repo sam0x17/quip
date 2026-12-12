@@ -39,6 +39,14 @@ pub(crate) enum SummaryRequest {
 }
 
 impl SummaryRequest {
+    /// The root span of the summary's work in the performance trace.
+    fn span_kind(&self) -> quip_agent::perf::Kind {
+        match self {
+            Self::Branch(_) => quip_agent::perf::Kind::BranchSummary,
+            Self::Compaction(_) => quip_agent::perf::Kind::Compaction,
+        }
+    }
+
     fn id(&self) -> CommandId {
         match self {
             Self::Branch(request) => request.id,
@@ -355,10 +363,12 @@ impl Supervisor {
             .chat_inference_for(&journal, &turn)
             .with_external(external);
         let system_tokens = self.config.system_tokens.clone();
+        let security = self.security_sampler();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
-        let task = self.branch_summaries.tasks.spawn(async move {
+        let kind = request.span_kind();
+        let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
             // Summaries respect the generation's and the chat's own context
             // ceilings, like its turns.
             let base = policy;
@@ -420,12 +430,16 @@ impl Supervisor {
             let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
                 if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
             })?;
+            // A turn queued for the same slots counts this summary among
+            // the work ahead of it while it waits.
+            let place = quip_agent::executor::queue_place(&permit);
             let _permit = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(summary_cancelled()),
                 _ = revoked.cancelled() => return Err(engine_disabled()),
                 result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
             };
+            drop(place);
             if let Some(gate) = gate {
                 tokio::select! {
                     biased;
@@ -435,7 +449,8 @@ impl Supervisor {
                 }
             }
             let summarization_cancel = compaction::Cancellation::default();
-            let mut summarizer = ProviderSummarizer(&provider);
+            let marks = security().marks();
+            let mut summarizer = ProviderSummarizer::new(&provider).marking(marks);
             let estimator = estimator
                 .as_deref()
                 .unwrap_or(LocalEstimator::for_policy(policy));
@@ -470,7 +485,7 @@ impl Supervisor {
                 result = &mut summary => result,
             };
             result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))
-        });
+        }));
         if let Some(chat) = &ephemeral {
             chat.set_active(true);
         }
@@ -596,13 +611,15 @@ async fn summarize_source(
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
         SummarySource::Branch(entries) => {
-            let mut result = compaction::summarize_abandoned_branch(
+            let marks = provider.marks;
+            let mut result = compaction::summarize_abandoned_branch_marked(
                 &entries.nodes,
                 blobs,
                 policy,
                 instructions,
                 provider,
                 cancellation,
+                marks,
             )
             .await?;
             if entries.omitted_older
@@ -620,7 +637,7 @@ async fn summarize_source(
                 context_costs(
                     &loaded.projection,
                     blobs,
-                    provider.0.image_tokens(),
+                    provider.provider.image_tokens(),
                     estimator,
                     &mut ImageSizes::default(),
                 )
@@ -661,8 +678,11 @@ async fn summarize_source(
             else {
                 return Ok(PreparedSummary::Compaction(None));
             };
+            let marks = provider.marks;
             let checkpoint = compaction::prepare_checkpoint(
-                plan.with_blob_store(blobs).with_instructions(instructions),
+                plan.with_blob_store(blobs)
+                    .with_instructions(instructions)
+                    .with_data_marking(marks),
                 provider,
                 cancellation,
             )

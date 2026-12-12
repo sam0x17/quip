@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::InlineEnvironment;
 use quip_types::{
     BranchId, ClientAction, Command, CommandRequest, EnvironmentId, EnvironmentProblem, SessionId,
+    ToolFlags,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,6 +55,21 @@ impl VariableLimits {
 
 fn invalid_environment() -> RuntimeError {
     RuntimeError::State("environment is invalid or exceeds the snapshot limit".into())
+}
+
+/// The performance trace's directory variable. It is defined here, where
+/// every build takes snapshots, and `perf_trace::VARIABLE`, which only the
+/// `client` feature builds, is this constant.
+pub(crate) const PERF_TRACE_VARIABLE: &str = "QUIP_PERF_TRACE";
+
+/// This process's environment as a snapshot records it. A test build's fault
+/// plan variables stay out, so a plan for the daemon or a CLI never reaches the
+/// tools, servers and extensions that the snapshot launches, and so does the
+/// performance trace's directory, so a traced client's chat never traces them.
+fn current_variables() -> impl Iterator<Item = (OsString, OsString)> {
+    std::env::vars_os().filter(|(name, _)| {
+        !quip_types::fault::reserved(name) && name.as_os_str() != PERF_TRACE_VARIABLE
+    })
 }
 
 fn inline_environment(variables: RawVariables) -> InlineEnvironment {
@@ -158,6 +174,10 @@ pub struct SessionCreation {
     pub id: Option<SessionId>,
     /// Applied in the same command that creates the chat. Empty for none.
     pub name: String,
+    /// The tool selection the chat is created with, saved in the same
+    /// command, so the chat never exists with wider tools. `None`, or
+    /// default flags, for none.
+    pub tools: Option<ToolFlags>,
 }
 
 impl EnvironmentStore {
@@ -180,9 +200,9 @@ impl EnvironmentStore {
         Self::create_session_with(state, cwd, ephemeral, SessionCreation::default())
     }
 
-    /// [`EnvironmentStore::create_session`] with a reserved ID or a name. The
-    /// request is idempotent by its command ID, which the caller resends on a
-    /// retry.
+    /// [`EnvironmentStore::create_session`] with a reserved ID, a name or a
+    /// tool selection. The request is idempotent by its command ID, which the
+    /// caller resends on a retry.
     pub fn create_session_with(
         state: &Path,
         cwd: &Path,
@@ -206,11 +226,14 @@ impl EnvironmentStore {
             cwd,
             name: creation.name,
             environment,
+            // Default flags save nothing, so the request keeps the shape and
+            // hash of one without them.
+            tools: creation.tools.filter(|tools| !tools.is_default()),
         }));
         if ephemeral {
             Ok(ClientAction::OpenEphemeral {
                 request,
-                environment: inline_environment(encode_variables(std::env::vars_os())?),
+                environment: inline_environment(encode_variables(current_variables())?),
             })
         } else {
             Ok(ClientAction::Execute(request))
@@ -219,7 +242,13 @@ impl EnvironmentStore {
 
     /// Capture on the client that creates the session, never on its login daemon.
     pub fn capture_current(&self) -> Result<EnvironmentId> {
-        self.save(std::env::vars_os())
+        self.save(current_variables())
+    }
+
+    /// This process's environment as [`Self::capture_current`] records it,
+    /// to compare with a snapshot what a capture would save.
+    pub fn current_variables() -> Vec<(OsString, OsString)> {
+        current_variables().collect()
     }
 
     pub fn save(
@@ -511,6 +540,92 @@ mod tests {
                 .to_string()
                 .contains("secret-marker")
         );
+    }
+
+    const CAPTURE_STATE: &str = "QUIP_TEST_CAPTURE_STATE";
+    const CAPTURE_CONTROL: &str = "QUIP_TEST_CAPTURE_CONTROL";
+
+    // Started by snapshots_leave_out_fault_plan_variables: creates a
+    // persistent and an ephemeral chat request from this process's
+    // environment and writes the QUIP_ names each one captured, then those
+    // of the environment a comparison with a snapshot uses. Any other run
+    // passes over it.
+    #[test]
+    #[ignore = "subprocess helper for snapshots_leave_out_fault_plan_variables"]
+    fn capture_helper() {
+        let Some(state) = std::env::var_os(CAPTURE_STATE) else {
+            return;
+        };
+        let state = PathBuf::from(state);
+        let names = |variables: Vec<(OsString, OsString)>| {
+            variables
+                .into_iter()
+                .map(|(name, _)| name.into_string().unwrap())
+                .filter(|name| name.starts_with("QUIP_"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let persistent = match EnvironmentStore::create_session(&state, &state, false).unwrap() {
+            ClientAction::Execute(request) => match request.command {
+                Command::CreateSession {
+                    environment: Some(id),
+                    ..
+                } => EnvironmentStore::open(&state).unwrap().load(id).unwrap(),
+                _ => panic!("expected a session with an environment"),
+            },
+            _ => panic!("expected a persistent session request"),
+        };
+        let ephemeral = match EnvironmentStore::create_session(&state, &state, true).unwrap() {
+            ClientAction::OpenEphemeral { environment, .. } => {
+                decode_ephemeral_environment(environment).unwrap()
+            }
+            _ => panic!("expected an ephemeral session request"),
+        };
+        // What a refresh's dry run and `/env` compare with a snapshot.
+        let compared = EnvironmentStore::current_variables();
+        fs::write(
+            state.join("captured"),
+            format!(
+                "{}\n{}\n{}\n",
+                names(persistent),
+                names(ephemeral),
+                names(compared)
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn snapshots_leave_out_fault_plan_variables() {
+        // This crate's tests enable the feature; without it nothing is
+        // reserved, and no plan is ever read to need filtering.
+        const { assert!(quip_types::fault::ENABLED) };
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        // The helper's libtest name, without the crate.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let helper = format!("{module}::capture_helper");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &helper, "--ignored", "--nocapture"])
+            .env("QUIP_FAULTS", "daemon:tool.dispatch.after_start=pause")
+            .env("QUIP_FAULT_MARKERS", directory.path())
+            .env(PERF_TRACE_VARIABLE, directory.path())
+            .env(CAPTURE_CONTROL, "kept")
+            .env(CAPTURE_STATE, directory.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let captured = fs::read_to_string(directory.path().join("captured")).unwrap();
+        let lines: Vec<_> = captured.lines().collect();
+        assert_eq!(lines.len(), 3, "{captured}");
+        for line in lines {
+            let names: Vec<_> = line.split(',').collect();
+            assert!(names.contains(&CAPTURE_CONTROL), "{line}");
+            assert!(names.contains(&CAPTURE_STATE), "{line}");
+            assert!(!names.contains(&"QUIP_FAULTS"), "{line}");
+            assert!(!names.contains(&"QUIP_FAULT_MARKERS"), "{line}");
+            assert!(!names.contains(&PERF_TRACE_VARIABLE), "{line}");
+        }
     }
 
     #[test]

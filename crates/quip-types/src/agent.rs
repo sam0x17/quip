@@ -439,6 +439,11 @@ pub enum PauseCause {
     Parent,
     Ancestor,
     System,
+    /// Its chat could not run: the working directory is missing or the
+    /// environment snapshot cannot be used. Quip resumes it once its chat
+    /// can run again; the user or its parent may resume it before that. A
+    /// build that predates it reads it as `Unknown`, a pause by the user.
+    Environment,
     #[serde(other)]
     Unknown,
 }
@@ -450,7 +455,7 @@ impl PauseCause {
         match self {
             Self::User | Self::Unknown => 3,
             Self::Parent => 2,
-            Self::System => 1,
+            Self::System | Self::Environment => 1,
             Self::Ancestor => 0,
         }
     }
@@ -471,6 +476,7 @@ impl PauseCause {
             Self::Parent => "parent",
             Self::Ancestor => "ancestor",
             Self::System => "system",
+            Self::Environment => "environment",
         }
     }
 
@@ -481,6 +487,7 @@ impl PauseCause {
             "parent" => Some(Self::Parent),
             "ancestor" => Some(Self::Ancestor),
             "system" => Some(Self::System),
+            "environment" => Some(Self::Environment),
             _ => None,
         }
     }

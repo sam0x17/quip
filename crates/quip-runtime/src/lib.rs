@@ -3,6 +3,9 @@
 #[cfg(not(unix))]
 compile_error!("quip-runtime currently supports macOS and Linux");
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 pub mod binding;
 mod environment;
 #[cfg(any(feature = "client", test))]
@@ -21,6 +24,8 @@ pub mod chat_setup;
 mod client;
 #[cfg(feature = "server")]
 mod context_page;
+#[cfg(feature = "client")]
+pub mod daemon_state;
 #[cfg(feature = "server")]
 pub mod engine;
 #[cfg(feature = "server")]
@@ -51,6 +56,8 @@ mod mcp;
 pub mod migration;
 #[cfg(feature = "client")]
 pub mod model_select;
+#[cfg(feature = "client")]
+pub mod perf_trace;
 #[cfg(feature = "server")]
 mod preparation;
 #[cfg(feature = "client")]
@@ -69,13 +76,20 @@ pub mod providers {
     pub use crate::execution::external::checks::*;
     pub use crate::execution::external::codex_report::*;
     pub use crate::execution::external::report::*;
+    pub use quip_external_config::claude::transport::{
+        LoginKind as ClaudeLoginKind, SessionEnabled as ClaudeSessionEnabled, SessionHint,
+        SessionPlan, SessionProfile, SettingSources, TransportChoice as ClaudeTransportChoice,
+    };
     pub use quip_external_config::codex::catalog::CatalogSource;
     pub use quip_external_config::command::stop_all as stop_credential_commands;
     pub use quip_external_config::{EnvView, Notice, ProcessSpawner, Spawner};
     pub use quip_models::wire::anthropic::Reachability;
+    pub use quip_models::wire::claude_session::STATE_DIR as CLAUDE_SESSION_STATE_DIR;
 }
 #[cfg(feature = "server")]
 pub mod service;
+#[cfg(feature = "client")]
+pub mod session_reference;
 #[cfg(feature = "server")]
 pub mod settings;
 #[cfg(feature = "server")]
@@ -97,7 +111,10 @@ pub mod update_queue;
 pub use browser::LightpandaConfig;
 pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc, reconciliation, refused_unread};
+pub use client::{
+    Client, NEWER_DAEMON_HINT, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc,
+    reconciliation, refused_as_older, refused_unread,
+};
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
 pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};
@@ -113,10 +130,11 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 #[cfg(feature = "server")]
 pub use settings::{
     APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
-    CapacitySettings, CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings,
-    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION,
-    Settings, SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
-    SettingsStamp, SettingsStore, SkillPreferences, applied_state,
+    CapacitySettings, CredentialMode, ExecutionSettings, ExternalProtocol, ExternalQwenSettings,
+    LiveSettings, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings,
+    SETTINGS_SCHEMA_VERSION, Settings, SettingsBaseline, SettingsChange, SettingsError,
+    SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    applied_state,
 };
 #[cfg(feature = "server")]
 pub use state::{RebindChange, RebindOptions, RebindReport, StateGuard};

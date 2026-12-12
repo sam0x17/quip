@@ -152,9 +152,11 @@ fn model_flags_apply_to_the_selected_chat_as_one_revision_before_its_turn() {
         "test input",
     ]);
     let server = std::thread::spawn(move || {
+        fixture.resolve();
         serve_catalog(&fixture.listener);
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         expect_change(
             &fixture,
             &mut stream,
@@ -176,6 +178,196 @@ fn model_flags_apply_to_the_selected_chat_as_one_revision_before_its_turn() {
     assert!(output.stderr.is_empty());
 }
 
+/// A model flag that a launch resolves after an update has stopped the old
+/// daemon waits for the next one to list its models, saying so as print
+/// mode says its own waits, instead of exiting 8 at once. The chat
+/// `--session` names is then looked up on that daemon too.
+#[test]
+fn a_model_flag_during_an_update_waits_for_the_next_daemon_s_catalog() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "--verbose",
+        "--model",
+        "standard",
+        "--session",
+        &fixture.session.id.to_string(),
+        "test input",
+    ]);
+    // No daemon listens when the launch starts.
+    let Fixture {
+        directory,
+        listener,
+        session,
+        branch,
+    } = fixture;
+    drop(listener);
+    let socket = directory.path().join("daemon.sock");
+    std::fs::remove_file(&socket).unwrap();
+    let mut launch = watch(command, false);
+    // The next daemon listens only once the launch says it waits.
+    assert_eq!(launch.first_line(), "quip: Updating Quip to 1e0240e8…");
+    let server = std::thread::spawn(move || {
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let fixture = Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        };
+        serve_catalog(&fixture.listener);
+        let mut stream = fixture.open();
+        fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
+        expect_change(
+            &fixture,
+            &mut stream,
+            ChatModelChange::Model("qwen4-standard".into()),
+        );
+        complete_turn(&fixture, stream);
+        drop(fixture);
+    });
+    let (status, stdout, stderr) = launch.finish();
+    server.join().unwrap();
+    assert!(status.success(), "{stderr}");
+    assert_eq!(stdout, "done\n");
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+}
+
+/// A model list read that the daemon refuses because it drains to stop is
+/// read again from the daemon that starts next, after the launch says it
+/// waits, and the chat found before it opens there with the flag applied.
+#[test]
+fn a_catalog_read_refused_as_the_daemon_drains_is_read_again_on_the_next_daemon() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "--verbose",
+        "--model",
+        "standard",
+        "--session",
+        &fixture.session.id.to_string(),
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        fixture.resolve();
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::ListChatModels));
+        refuse(
+            &mut stream,
+            &request,
+            ProtocolError::new(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED),
+        );
+        drop(stream);
+        let Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let fixture = Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        };
+        serve_catalog(&fixture.listener);
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
+        expect_change(
+            &fixture,
+            &mut stream,
+            ChatModelChange::Model("qwen4-standard".into()),
+        );
+        complete_turn(&fixture, stream);
+        drop(fixture);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+}
+
+/// `--models` warns on stderr before the turn while stdout keeps only the
+/// answer, and the chat, which has no history, gets the scope and starts on
+/// its first model, since the scope leaves out the daemon's default, in the
+/// same revision.
+#[test]
+fn a_model_scope_warns_on_stderr_and_reaches_the_chat_before_its_turn() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "--models",
+        "nomatch*, standard:low",
+        "--session",
+        &fixture.session.id.to_string(),
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        fixture.resolve();
+        serve_catalog(&fixture.listener);
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
+        // Whether the chat has history decides whether the scope picks its
+        // model.
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetSession { session_id } if session_id == fixture.session.id),
+            "{:?}",
+            request.action
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Session(fixture.session.clone()),
+        );
+        fixture.branch(&mut stream);
+        expect_change(
+            &fixture,
+            &mut stream,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Scope(vec!["qwen4-standard".into()]),
+                ChatModelChange::ScopedThinking(
+                    [("qwen4-standard".to_owned(), ThinkingLevel::Low)].into(),
+                ),
+                ChatModelChange::Model("qwen4-standard".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Low),
+            ]),
+        );
+        complete_turn(&fixture, stream);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "Warning: No models match pattern \"nomatch*\"\n"
+    );
+}
+
 #[test]
 fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
     let fixture = Fixture::new();
@@ -189,9 +381,11 @@ fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
         "test input",
     ]);
     let server = std::thread::spawn(move || {
-        // The first request is the chat binding, not a catalog read.
-        let mut stream = accept(&fixture.listener);
+        // After the chat lookup, the first request is the chat binding,
+        // not a catalog read.
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         expect_change(
             &fixture,
             &mut stream,
@@ -321,6 +515,7 @@ fn a_missing_stored_directory_is_reported_before_a_bad_model_flag() {
         ]);
         let needs_catalog = flags.contains(&"--model");
         let server = std::thread::spawn(move || {
+            fixture.resolve();
             if needs_catalog {
                 serve_catalog(&fixture.listener);
             }

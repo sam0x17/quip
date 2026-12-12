@@ -225,16 +225,20 @@ impl Executor {
 
     /// The discovery snapshot is fixed for this turn. Only metadata enters the
     /// system prompt; instruction bodies arrive through explicit tool results.
+    /// `load_skill` and the skills section come and go together: both need
+    /// file reads in `permissions`, and `filter` to select `load_skill`,
+    /// which it does with `read` or `bash` unless told otherwise.
     pub(super) fn skill_index_patch(
         &self,
         projection: &NativeProjection,
         patch: &mut SystemPatch,
         permissions: Option<AgentPermissions>,
+        filter: &ToolFilter,
     ) -> Result<(), ExecutorError> {
         let catalog = self
             .skill_catalog
             .as_ref()
-            .filter(|_| self.tool_permitted("load_skill", permissions));
+            .filter(|_| self.tool_enabled(LOAD_SKILL_TOOL, permissions, filter));
         let index = catalog
             .map(|catalog| catalog.prompt_index())
             .transpose()

@@ -4,6 +4,7 @@ use quip_types::{
     BlobRef, ChatModelPreferences, ChatModelState, GoalCard, GoalCheckpoint, GoalRecord,
     GoalRevision, GoalRevisionKind, ModelRetry, NodeId, PreviewToolCall, QueuedInputPreview,
     ReasoningLevel, RunLease, Session, SystemPatch, TokenUsage, ToolInvocationId, ToolOutcome,
+    TurnWait,
 };
 use serde_json::json;
 
@@ -215,9 +216,11 @@ impl Chat {
             tools: preview.tools,
             usage: TokenUsage::default(),
             truncated: false,
+            notices: preview.notices.into_iter().map(String::from).collect(),
             text_offset: preview.text_offset,
             thinking_offset: 0,
             settings_keys: None,
+            wait: preview.wait,
         };
         records(self.translator.preview(&preview, self.seq))
     }
@@ -230,6 +233,8 @@ struct Preview {
     text_offset: u64,
     thinking: &'static str,
     tools: Vec<PreviewToolCall>,
+    wait: Option<TurnWait>,
+    notices: Vec<&'static str>,
 }
 
 fn text(stream: &'static str, text: &'static str, text_offset: u64) -> Preview {
@@ -240,7 +245,13 @@ fn text(stream: &'static str, text: &'static str, text_offset: u64) -> Preview {
         text_offset,
         thinking: "",
         tools: Vec::new(),
+        wait: None,
+        notices: Vec::new(),
     }
+}
+
+fn notice(text: &str) -> Value {
+    json!({"type": "notice", "level": "warning", "text": text})
 }
 
 fn records(out: Vec<Out>) -> Vec<Value> {
@@ -681,6 +692,104 @@ fn waiting_without_a_retry_writes_the_run_state_and_does_not_end_the_agent() {
     let running = chat.run(RunState::Running);
     assert_eq!(running[0]["state"], "running");
     assert_eq!(kinds(&running), ["run_state"]);
+}
+
+#[test]
+fn a_waiting_turn_writes_each_change_of_its_wait_and_the_end_of_it() {
+    let mut chat = Chat::new();
+    chat.start();
+    let waiting = |wait| Preview {
+        phase: TurnPhase::WaitingForModel,
+        wait,
+        ..text("s1", "", 0)
+    };
+    let run_id = chat.run.id;
+    let queued = chat.preview(waiting(Some(TurnWait::Queued { ahead: 2 })));
+    assert_eq!(
+        queued,
+        [json!({"type": "run_wait", "runId": run_id, "wait": {"kind": "queued", "ahead": 2}})]
+    );
+    // The same wait again writes nothing; a wait a newer daemon names is
+    // no wait here.
+    assert!(
+        chat.preview(waiting(Some(TurnWait::Queued { ahead: 2 })))
+            .is_empty()
+    );
+    assert_eq!(
+        chat.preview(waiting(Some(TurnWait::Queued { ahead: 1 })))[0]["wait"]["ahead"],
+        1
+    );
+    assert_eq!(
+        chat.preview(waiting(Some(TurnWait::Unknown))),
+        [json!({"type": "run_wait", "runId": run_id, "wait": null})]
+    );
+    assert_eq!(
+        chat.preview(waiting(Some(TurnWait::Model)))[0]["wait"],
+        json!({"kind": "model"})
+    );
+    // Generating ends the wait before the reply's first record.
+    let generating = chat.preview(text("s1", "Hi", 0));
+    assert_eq!(
+        generating[0],
+        json!({"type": "run_wait", "runId": run_id, "wait": null})
+    );
+    assert_eq!(kinds(&generating)[1], "message_start");
+}
+
+const PIPE_NOTICE: &str = "Quip is using your Codex login through the Codex pipe.";
+
+/// A provider notice comes before the preview's own records and is written
+/// once per run attempt, however many of its previews carry it.
+#[test]
+fn each_provider_notice_is_written_once_per_run_attempt() {
+    let mut chat = Chat::new();
+    chat.start();
+    let first = chat.preview(Preview {
+        notices: vec![PIPE_NOTICE],
+        ..text("s1", "Hi", 0)
+    });
+    assert_eq!(first[0], notice(PIPE_NOTICE));
+    assert_eq!(kinds(&first)[1], "message_start");
+    // A later preview of the attempt carries it too; only a new one is
+    // written.
+    let untested = "Codex 0.200.0 is newer than the versions Quip was tested with.";
+    let later = chat.preview(Preview {
+        notices: vec![PIPE_NOTICE, untested],
+        ..text("s1", "Hi there", 0)
+    });
+    let written: Vec<&Value> = later
+        .iter()
+        .filter(|record| record["type"] == "notice")
+        .collect();
+    assert_eq!(written, [&notice(untested)]);
+    // The next attempt writes it again.
+    chat.reply(vec![text_block("Hi there")]);
+    chat.run(RunState::Completed);
+    chat.start();
+    let waiting = Preview {
+        phase: TurnPhase::WaitingForModel,
+        notices: vec![PIPE_NOTICE],
+        ..text("s2", "", 0)
+    };
+    assert_eq!(chat.preview(waiting), [notice(PIPE_NOTICE)]);
+}
+
+/// The daemon counts a notice as shown once this process has the preview,
+/// so a preview that comes with the page that ended its run still writes
+/// it, and nothing else.
+#[test]
+fn a_notice_in_a_preview_after_its_run_ended_is_still_written() {
+    let mut chat = Chat::new();
+    chat.start();
+    let attempt = chat.run.epoch;
+    chat.run(RunState::Completed);
+    // The preview is the ended attempt's.
+    chat.run.epoch = attempt;
+    let late = chat.preview(Preview {
+        notices: vec![PIPE_NOTICE],
+        ..text("s1", "Hi", 0)
+    });
+    assert_eq!(late, [notice(PIPE_NOTICE)]);
 }
 
 #[test]

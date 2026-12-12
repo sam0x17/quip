@@ -105,13 +105,15 @@ fn gate(
 
 /// Run before an interactive chat opens, after the Git updater's launch
 /// hook. `updated` is set when **Update now** re-executed this process,
-/// which then checks but does not ask. It cannot fail: an error or a panic
-/// here opens the chat.
-pub(crate) async fn before_chat(paths: &RuntimePaths, updated: bool) {
+/// which then checks but does not ask. `Some(code)` when the process must
+/// exit with `code` instead of opening the chat. It cannot fail: an error or
+/// a panic here opens the chat.
+pub(crate) async fn before_chat(paths: &RuntimePaths, updated: bool) -> Option<i32> {
     let paths = paths.clone();
-    if let Ok(Some(code)) = tokio::spawn(async move { launch(&paths, updated).await }).await {
-        std::process::exit(code);
-    }
+    tokio::spawn(async move { launch(&paths, updated).await })
+        .await
+        .ok()
+        .flatten()
 }
 
 /// `Some(code)` when Quip should exit instead of opening the chat. A

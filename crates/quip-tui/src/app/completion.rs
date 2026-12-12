@@ -8,6 +8,7 @@ use super::{
     dialog::{Columns, ListView, SelectItem},
 };
 use crate::editor::{EditError, Editor};
+use quip_types::fuzzy::fuzzy_filter;
 use ratatui::{style::Style, text::Line};
 use std::sync::LazyLock;
 
@@ -127,6 +128,12 @@ pub(super) struct Menu {
     pub(super) max_visible: super::preferences::MaxVisible,
     templates: Vec<(String, String)>,
     extensions: Vec<(String, String)>,
+    /// The chat's extension commands as listed, which [`Menu::extensions`]
+    /// tags from [`Menu::project_extensions`].
+    extension_commands: Vec<quip_types::ExtensionCommandInfo>,
+    /// The extensions the chat's inventory lists from an admitted project
+    /// folder, whose commands are tagged `[p]`.
+    project_extensions: Vec<String>,
     /// `skill:<name>` commands, which the reference agent lists last.
     skills: Vec<(String, String)>,
     paths: Option<paths::Search>,
@@ -144,6 +151,8 @@ impl Default for Menu {
             max_visible: Default::default(),
             templates: Vec::new(),
             extensions: Vec::new(),
+            extension_commands: Vec::new(),
+            project_extensions: Vec::new(),
             skills: Vec::new(),
             paths: None,
             arguments: None,
@@ -269,23 +278,50 @@ impl Menu {
             .collect();
     }
 
-    /// The commands a chat's inventory gives the menu: its prompt templates
-    /// and its skills' `skill:<name>` commands.
+    /// The commands a chat's inventory gives the menu: its prompt templates,
+    /// its skills' `skill:<name>` commands, and the scope of each extension
+    /// whose commands the menu lists.
     pub(super) fn set_inventory(&mut self, inventory: &quip_types::ResourceInventory) {
         self.set_templates(&inventory.templates);
         self.set_skills(&inventory.skills);
+        self.project_extensions = inventory
+            .extensions
+            .iter()
+            .filter(|extension| extension.scope == quip_types::ResourceScope::Project)
+            .map(|extension| extension.name.clone())
+            .collect();
+        self.tag_extension_commands();
     }
 
     /// Extension commands follow built-ins and templates, as upstream does. The caller
-    /// has already removed names that collide with built-ins. Upstream tags commands
-    /// from user-scope extensions `[u]` and shows no argument hint for them;
-    /// every Quip extension comes from the user's global settings.
+    /// has already removed names that collide with built-ins.
     pub(super) fn set_extension_commands(&mut self, commands: &[quip_types::ExtensionCommandInfo]) {
         self.close();
-        self.extensions = commands
+        self.extension_commands = commands.to_vec();
+        self.tag_extension_commands();
+    }
+
+    /// Upstream tags a command from a project extension `[p]` and one from a
+    /// user's `[u]`, and shows no argument hint for either. A command is a
+    /// project extension's when the chat's inventory lists its extension with
+    /// the project scope, as it lists an admitted project extension, also in
+    /// place of a global one of the same name; any other comes from the
+    /// global settings. The command list and the inventory arrive
+    /// separately, so each retags the commands.
+    fn tag_extension_commands(&mut self) {
+        let extensions = self
+            .extension_commands
             .iter()
-            .map(|command| (command.name.clone(), tagged("u", &command.description)))
+            .map(|command| {
+                let tag = if self.project_extensions.contains(&command.extension) {
+                    "p"
+                } else {
+                    "u"
+                };
+                (command.name.clone(), tagged(tag, &command.description))
+            })
             .collect();
+        self.extensions = extensions;
     }
 
     /// The reference agent registers each skill as `skill:<name>`, described
@@ -336,7 +372,18 @@ impl Menu {
         }
     }
 
+    /// Offers the commands whose names match the text after a leading slash,
+    /// best first, through the shared fuzzy matcher: a name matches when every
+    /// whitespace-separated token appears in it in order, ignoring case. Equal
+    /// scores keep the menu's order of built-ins, templates, extension
+    /// commands, the built-in extension commands, then skills, and an empty
+    /// query lists them all in that order.
+    ///
+    /// A name that starts with `skill:` is ranked by the rest of the name,
+    /// and those that match only with the prefix follow all other matches,
+    /// ranked among themselves by the whole name, as in the reference agent.
     pub(super) fn refresh(&mut self, before_cursor: &str) {
+        const SKILL: &str = "skill:";
         self.close();
         let trimmed = before_cursor.trim_start();
         let Some(prefix) = trimmed.strip_prefix('/').filter(|prefix| {
@@ -345,20 +392,26 @@ impl Menu {
             return;
         };
         self.start = before_cursor.len() - trimmed.len();
-        let needle = prefix.to_lowercase();
         let count = COMMANDS.len()
             + self.templates.len()
             + self.extensions.len()
             + EXTENSION_BUILTINS.len()
             + self.skills.len();
-        let mut ranked: Vec<_> = (0..count)
-            .filter_map(|index| {
-                match_score(&needle, &self.command(index).0.to_lowercase())
-                    .map(|score| (score, index))
-            })
+        let mut matches = fuzzy_filter((0..count).collect(), prefix, |&index| {
+            let name = self.command(index).0;
+            name.strip_prefix(SKILL).unwrap_or(name)
+        });
+        let mut matched = vec![false; count];
+        for &index in &matches {
+            matched[index] = true;
+        }
+        let prefixed = (0..count)
+            .filter(|&index| !matched[index] && self.command(index).0.starts_with(SKILL))
             .collect();
-        ranked.sort_unstable();
-        self.matches = ranked.into_iter().map(|(_, index)| index).collect();
+        matches.extend(fuzzy_filter(prefixed, prefix, |&index| {
+            self.command(index).0
+        }));
+        self.matches = matches;
         self.selected = 0;
     }
 
@@ -545,58 +598,6 @@ impl Menu {
     }
 }
 
-// Upstream ranks both the first subsequence and each contiguous match.
-// Integer tenths avoid floating-point ties.
-pub(super) fn match_score(needle: &str, name: &str) -> Option<i64> {
-    needle
-        .split_whitespace()
-        .map(|part| token_score(part, name))
-        .sum()
-}
-
-fn token_score(needle: &str, name: &str) -> Option<i64> {
-    let mut cursor = 0;
-    let mut positions = Vec::new();
-    for byte in needle.bytes() {
-        let index = name.as_bytes()[cursor..]
-            .iter()
-            .position(|value| *value == byte)?
-            + cursor;
-        positions.push(index);
-        cursor = index + 1;
-    }
-    let mut best = score_alignment(name, positions);
-    for (index, _) in name.match_indices(needle) {
-        best = best.min(score_alignment(name, index..index + needle.len()));
-    }
-    Some(best - if needle == name { 1000 } else { 0 })
-}
-
-fn score_alignment(name: &str, positions: impl IntoIterator<Item = usize>) -> i64 {
-    let mut score = 0;
-    let mut previous = -1;
-    let mut consecutive = 0;
-    for at in positions {
-        let index = at as i64;
-        let gap = index - previous - 1;
-        if gap == 0 {
-            consecutive += 1;
-            score -= consecutive * 50;
-        } else {
-            consecutive = 0;
-            if previous >= 0 {
-                score += gap * 20;
-            }
-        }
-        if at == 0 || b" -_./:".contains(&name.as_bytes()[at - 1]) {
-            score -= 100;
-        }
-        score += index;
-        previous = index;
-    }
-    score
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,6 +765,69 @@ mod tests {
         menu.set_extension_commands(&[]);
         menu.refresh("/hello");
         assert_eq!(menu.count(), 1);
+    }
+
+    #[test]
+    fn project_extension_commands_are_tagged_like_upstream_project_scope() {
+        use quip_types::ResourceScope::{Project, User};
+        let command = |extension: &str, name: &str| quip_types::ExtensionCommandInfo {
+            extension: extension.into(),
+            name: name.into(),
+            description: format!("Run {name}"),
+            argument_hint: Some("[path]".into()),
+        };
+        let extension = |name: &str, scope| quip_types::ExtensionInfo {
+            name: name.into(),
+            path: format!("/bin/{name}"),
+            scope,
+        };
+        let inventory = quip_types::ResourceInventory {
+            extensions: vec![extension("hello", User), extension("lint", Project)],
+            ..Default::default()
+        };
+        let commands = [command("hello", "hello"), command("lint", "lint")];
+        let listed = |menu: &Menu| -> Vec<(String, String)> {
+            (COMMANDS.len()..COMMANDS.len() + 2)
+                .map(|index| {
+                    let (name, description) = menu.command(index);
+                    (name.to_owned(), description.to_owned())
+                })
+                .collect()
+        };
+        let expected = [
+            ("hello".to_owned(), "[u] Run hello".to_owned()),
+            ("lint".to_owned(), "[p] Run lint".to_owned()),
+        ];
+
+        // The command list and the inventory arrive in either order.
+        let mut menu = Menu::default();
+        menu.set_extension_commands(&commands);
+        assert_eq!(
+            listed(&menu)[1],
+            ("lint".to_owned(), "[u] Run lint".to_owned()),
+            "until the inventory arrives, a command is tagged as global"
+        );
+        menu.set_inventory(&inventory);
+        assert_eq!(listed(&menu), expected);
+        let mut menu = Menu::default();
+        menu.set_inventory(&inventory);
+        menu.set_extension_commands(&commands);
+        assert_eq!(listed(&menu), expected);
+        menu.refresh("/lint");
+        assert!(rows(&menu, 100)[0].starts_with("→ lint "));
+        assert!(rows(&menu, 100)[0].ends_with(" [p] Run lint"));
+
+        // A project extension that hides a global one of the same name is
+        // listed once, from the project.
+        menu.set_inventory(&quip_types::ResourceInventory {
+            extensions: vec![extension("hello", Project), extension("lint", Project)],
+            ..Default::default()
+        });
+        menu.refresh("/");
+        assert_eq!(
+            listed(&menu)[0],
+            ("hello".to_owned(), "[p] Run hello".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -1275,5 +1339,302 @@ mod tests {
         press(&mut app, KeyCode::Char('r'));
         assert!(!app.input.menu.open());
         assert!(app.argument_items("model", "r").is_none());
+    }
+
+    /// A menu that offers `names` as extension commands after the built-ins.
+    fn menu_with(names: &[&str]) -> Menu {
+        let commands: Vec<_> = names
+            .iter()
+            .map(|name| quip_types::ExtensionCommandInfo {
+                extension: "fixture".into(),
+                name: (*name).into(),
+                description: String::new(),
+                argument_hint: None,
+            })
+            .collect();
+        let mut menu = Menu::default();
+        menu.set_extension_commands(&commands);
+        menu
+    }
+
+    /// The extension commands the menu offers, in its order, without the
+    /// built-in extension commands and skills that follow them.
+    fn offered_extensions(menu: &Menu) -> Vec<&str> {
+        menu.matches
+            .iter()
+            .filter_map(|index| index.checked_sub(COMMANDS.len() + menu.templates.len()))
+            .filter_map(|index| menu.extensions.get(index))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// The shared matcher's captured rows from the types crate's tests, or
+    /// `None` outside a Git checkout, such as in this crate's package, which
+    /// does not include them; the caller then skips. The rows are the one
+    /// fixture whose name ends in `-fuzzy.json`, so a rename that keeps that
+    /// ending needs no change here.
+    fn captured_fuzzy_rows() -> Option<serde_json::Value> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let directory = root.join("crates/quip-types/tests/fixtures");
+        let paths: Vec<_> = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with("-fuzzy.json"))
+                })
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read {}: {error}", directory.display()),
+        };
+        match paths.as_slice() {
+            [path] => {
+                let text = std::fs::read_to_string(path)
+                    .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+                Some(serde_json::from_str(&text).unwrap())
+            }
+            [] if !root.join(".git").exists() => None,
+            _ => panic!(
+                "expected one file ending in -fuzzy.json in {}, found {paths:?}",
+                directory.display()
+            ),
+        }
+    }
+
+    /// The texts of each query's captured rows, offered together, come out
+    /// in the order of their captured scores, ties in menu order, and only
+    /// those the rows say match. Swapped letters and digits, positions
+    /// counted in UTF-16 units and every kind of whitespace as a word
+    /// boundary all show here.
+    #[test]
+    fn menu_ranks_names_by_the_captured_match_scores() {
+        let Some(fixture) = captured_fuzzy_rows() else {
+            return;
+        };
+        let rows = fixture["matches"].as_array().unwrap();
+        let mut queries: Vec<&str> = Vec::new();
+        for row in rows {
+            let query = row["query"].as_str().unwrap();
+            if !queries.contains(&query) {
+                queries.push(query);
+            }
+        }
+        let mut ranked = 0;
+        for query in queries {
+            // A space ends the command name, and a slash closes the menu.
+            assert!(!query.contains([' ', '/']), "{query:?}");
+            let group: Vec<_> = rows.iter().filter(|row| row["query"] == query).collect();
+            let text = |row: &serde_json::Value| row["text"].as_str().unwrap().to_owned();
+            let names: Vec<String> = group.iter().map(|row| text(row)).collect();
+            let mut expected: Vec<(f64, String)> = group
+                .iter()
+                .filter(|row| row["matches"] == true)
+                .map(|row| {
+                    let bits = u64::from_str_radix(row["bits"].as_str().unwrap(), 16).unwrap();
+                    (f64::from_bits(bits), text(row))
+                })
+                .collect();
+            // Stable, so equal scores keep the order the names were offered in.
+            expected.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut menu = menu_with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            menu.refresh(&format!("/{query}"));
+            assert_eq!(
+                offered_extensions(&menu),
+                expected
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>(),
+                "/{query}"
+            );
+            ranked += usize::from(expected.len() > 1);
+        }
+        assert!(ranked >= 3, "only {ranked} queries rank several names");
+    }
+
+    /// The captured filter rows, offered as extension commands, come out in
+    /// the captured order. A space ends the command name and a slash closes
+    /// the menu, so these queries separate their words with tabs, which the
+    /// matcher splits on as it does on spaces and slashes.
+    #[test]
+    fn menu_orders_names_as_the_captured_filter_rows_do() {
+        let Some(fixture) = captured_fuzzy_rows() else {
+            return;
+        };
+        let strings = |value: &serde_json::Value| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let rows = fixture["filters"].as_array().unwrap();
+        assert!(rows.len() > 10);
+        for row in rows {
+            let query = row["query"].as_str().unwrap();
+            let names = strings(&row["items"]);
+            let mut menu = menu_with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            menu.refresh(&format!("/{}", query.replace([' ', '/'], "\t")));
+            assert_eq!(
+                offered_extensions(&menu),
+                strings(&row["expected"]),
+                "{query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_letters_and_digits_query_also_finds_its_swapped_form_below_direct_matches() {
+        let mut menu = menu_with(&["4o-notes", "o4-notes", "notes"]);
+        menu.refresh("/o4");
+        assert_eq!(offered_extensions(&menu), ["o4-notes", "4o-notes"]);
+        menu.refresh("/4o");
+        assert_eq!(offered_extensions(&menu), ["4o-notes", "o4-notes"]);
+        // Only one run of letters and one of digits is swapped.
+        menu.refresh("/notes4o");
+        assert!(!menu.open());
+    }
+
+    /// Every built-in, `mcp` and the inventory's skills rank together:
+    /// for `/s` and `/se` the names that start with the letters come first,
+    /// in the menu's order when they score alike, then the skills ranked
+    /// by the rest of their names, then the names that hold the letters
+    /// later. The built-ins the trust, effort and permissions batches added
+    /// take their places among them.
+    #[test]
+    fn the_merged_built_ins_and_skills_rank_together_for_s_and_se() {
+        use quip_types::ResourceScope::User;
+        let mut menu = Menu::default();
+        menu.set_inventory(&quip_types::ResourceInventory {
+            skills: vec![
+                skill("fix-slop", "", User),
+                skill("security-review", "", User),
+                skill("simplify", "", User),
+            ],
+            ..Default::default()
+        });
+        let mut offered = |draft: &str| -> Vec<String> {
+            menu.refresh(draft);
+            menu.matches
+                .iter()
+                .map(|&index| menu.command(index).0.to_owned())
+                .collect()
+        };
+        assert_eq!(
+            offered("/s"),
+            [
+                "settings",
+                "scoped-models",
+                "share",
+                "session",
+                "skill:security-review",
+                "skill:simplify",
+                "skill:fix-slop",
+                "resume",
+                "trust",
+                "jobs",
+                "agents",
+                "permissions",
+                "hotkeys",
+            ]
+        );
+        assert_eq!(
+            offered("/se"),
+            [
+                "settings",
+                "session",
+                "skill:security-review",
+                "scoped-models",
+                "share",
+                "resume",
+            ]
+        );
+    }
+
+    /// A `skill:` name ranks by the rest of the name, and the ones that
+    /// match only with the prefix follow every other match. The orders are
+    /// the ones the reference agent's 1.8 autocomplete gives for these names
+    /// after the menu's built-ins.
+    #[test]
+    fn skill_names_rank_by_the_rest_of_the_name_and_prefix_only_matches_come_last() {
+        let template = |name: &str| quip_types::PromptTemplateInfo {
+            name: name.into(),
+            description: String::new(),
+            argument_hint: None,
+            path: "fixture.md".into(),
+            scope: None,
+        };
+        let mut menu = Menu::default();
+        menu.set_templates(
+            &[
+                "skill:fix-slop",
+                "skill:security-review",
+                "skill:simplify",
+                "skillful",
+            ]
+            .map(template),
+        );
+        let mut offered = |draft: &str| -> Vec<String> {
+            menu.refresh(draft);
+            menu.matches
+                .iter()
+                .map(|&index| menu.command(index).0.to_owned())
+                .collect()
+        };
+        // No bare name holds a `k`, so the three skills come last. Ranked
+        // by whole names, they would come first.
+        assert_eq!(
+            offered("/k"),
+            [
+                "skillful",
+                "hotkeys",
+                "fork",
+                "thinking",
+                "skill:fix-slop",
+                "skill:security-review",
+                "skill:simplify",
+            ]
+        );
+        assert_eq!(
+            offered("/kf"),
+            ["skillful", "skill:fix-slop", "skill:simplify"]
+        );
+        assert_eq!(
+            offered("/skill:"),
+            ["skill:fix-slop", "skill:security-review", "skill:simplify"]
+        );
+        assert_eq!(offered("/fix"), ["skill:fix-slop"]);
+        // An empty query keeps the menu's order, with the built-in
+        // extension command after the templates.
+        assert_eq!(
+            offered("/")[COMMANDS.len()..],
+            [
+                "skill:fix-slop",
+                "skill:security-review",
+                "skill:simplify",
+                "skillful",
+                "mcp",
+            ]
+        );
+        let rows = offered("/s");
+        assert_eq!(
+            rows[..7],
+            [
+                "settings",
+                "scoped-models",
+                "share",
+                "session",
+                "skill:security-review",
+                "skill:simplify",
+                "skillful",
+            ]
+        );
+        let position = |name: &str| rows.iter().position(|row| row == name).unwrap();
+        assert!(position("skill:fix-slop") < position("resume"));
+        assert_eq!(
+            offered("/se")[..3],
+            ["settings", "session", "skill:security-review"]
+        );
     }
 }

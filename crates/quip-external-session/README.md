@@ -31,3 +31,15 @@ partial line from a live writer are counted, never parsed. Files are opened with
 `O_NOFOLLOW`, and symlinked files and directories inside a store are skipped.
 Lines are deserialized through structs that name only the listing fields, so
 account identifiers and other fields are skipped unread.
+
+The writers, `claude::write::render` and `codex::write::render`, are pure: a
+header and typed entries in, validated bytes out, with no environment, clock or
+file read (only the Claude writer's `LineIds::Random` draws ids at random). A
+failure names the entry index, never content. `fs::create_new`
+writes the bytes to `.<name>.quip-tmp` (`O_EXCL`, `O_NOFOLLOW`, mode 0600),
+flushes them and moves them into place with a rename that never replaces, or
+`link` and `unlink` where the file system lacks one; a name already taken is
+reported with whether it holds the same bytes. Besides the conversation
+exports, the Claude writer serves a model transport that resumes a temporary
+session: attachment lines that open the session, one-block lists in place of
+one-text strings, and each entry's line uuid.

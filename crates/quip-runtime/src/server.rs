@@ -287,6 +287,11 @@ async fn serve_inner(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
+    // Declared first, so the trace ends after everything below has stopped.
+    let trace = crate::perf_trace::start("daemon");
+    if let Some(error) = trace.error() {
+        eprintln!("quip: {error}");
+    }
     if [
         options.execution.is_some(),
         options.managed_omlx.is_some(),
@@ -435,6 +440,10 @@ async fn serve_inner(
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
         let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
         let admission = lifecycle.admission.clone();
+        // Stale project trust grants go before the socket accepts anyone, so
+        // the serve loop starts as soon as it does.
+        let resources = crate::resources::SessionResources::new(&paths, turns);
+        resources.trust().collect_garbage(&journal).await;
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         let meta = std::fs::symlink_metadata(&socket_path)?;
@@ -445,7 +454,6 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
-        let resources = crate::resources::SessionResources::new(&paths, turns);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -461,7 +469,7 @@ async fn serve_inner(
                 if admission.is_open() {
                     engine_change = Some(engine_command(engine.take().expect("engine controller"), &paths, control, command));
                 } else {
-                    let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                    let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                 }
                 continue;
             }
@@ -600,7 +608,7 @@ async fn serve_inner(
                         }
                         EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
-                                let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                                let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
                             }
                             let controller = engine.take().expect("engine controller");
@@ -633,7 +641,7 @@ async fn serve_inner(
                         continue;
                     }
                     if !admission.is_open() {
-                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                         continue;
                     }
                     let controller = engine.take().expect("engine controller");
@@ -721,8 +729,8 @@ async fn serve_inner(
                         || matches!(&control.action, ClientAction::Mcp(request)
                             if matches!(request.action, McpSessionAction::View { connect: false, .. }));
                     if !admission.is_open() && !may_drain {
-                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
-                    } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
+                    } else if let Some(supervisor) = &mut supervisor { control.caller.clone().scope(|| supervisor.handle(control)).await; }
                 },
                 Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
@@ -773,7 +781,9 @@ async fn serve_inner(
                         },
                         state: paths.state.clone(),
                     };
-                    clients.spawn(async move { let _ = connection(stream, services).await; });
+                    clients.spawn(async move {
+                        let _ = crate::perf_trace::daemon::connection(|| connection(stream, services)).await;
+                    });
                 }
             }
         };
@@ -885,6 +895,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         let Some(frame) = frame else {
             return Ok(());
         };
+        let mut traced = crate::perf_trace::daemon::Request::begin(&frame);
         let request: ClientRequest = match serde_json::from_slice(&frame) {
             Ok(request) => request,
             Err(error) => {
@@ -900,6 +911,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 continue;
             }
         };
+        if let Some(traced) = &mut traced {
+            traced.decoded();
+        }
         let journal = bound.as_ref().map_or(&durable, |chat| &chat.journal);
         let blobs = bound.as_ref().map_or(&durable_blobs, |chat| &chat.blobs);
         let previews = bound
@@ -907,6 +921,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             .map(|chat| &chat.previews)
             .or(durable_previews.as_ref());
         let mut written = None;
+        // The notices of a preview this answer hands over, delivered once
+        // it is written (CP §3.4).
+        let mut delivery = None;
+        let creates_chat = crate::trust::creates_chat(&request.action, bound.is_some());
         let mut activity = if matches!(
             &request.action,
             ClientAction::OpenEphemeral { .. }
@@ -967,6 +985,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         {
             match ephemeral_chats.open(*request, environment, &durable).await {
                 Ok((chat, receipt)) => {
+                    resources.trust().begin_opened(&chat, &receipt, &durable);
                     bound = Some(chat);
                     Ok(receipt)
                 }
@@ -1059,11 +1078,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 session_id,
             )
             .await?
-        } else if matches!(
-            request.action,
-            ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_)
-        ) {
-            Err(crate::trust::not_available())
+        } else if let ClientAction::GetProjectTrust { session_id } = request.action {
+            resources
+                .trust()
+                .view(journal, bound.as_ref(), session_id)
+                .await
+        } else if let ClientAction::SetProjectTrust(update) = request.action {
+            resources
+                .trust()
+                .choose(&durable, journal, bound.as_ref(), *update)
+                .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
@@ -1100,9 +1124,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 )),
             }
         } else if let ClientAction::GetTurnPreview { run_id, after } = &request.action {
-            Ok(ServerResult::TurnPreview(previews.as_ref().and_then(
-                |previews| previews.get(*run_id, after.as_ref()),
-            )))
+            let fetched = previews.and_then(|previews| previews.fetch(*run_id, after.as_ref()));
+            Ok(ServerResult::TurnPreview(fetched.map(|fetched| {
+                delivery = fetched.delivery;
+                fetched.preview
+            })))
+        } else if let ClientAction::GetTurnPhase { run_id } = &request.action {
+            Ok(ServerResult::TurnPhase(
+                previews.and_then(|previews| previews.phase(*run_id)),
+            ))
         } else if let ClientAction::WaitEvents {
             session_id,
             after,
@@ -1122,7 +1152,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             };
             tokio::select! {
                 result = wait_events(journal, previews, request) => {
-                    result.map(|wait| ServerResult::EventWait(Box::new(wait)))
+                    result.map(|(wait, handed)| {
+                        delivery = handed;
+                        ServerResult::EventWait(Box::new(wait))
+                    })
                 }
                 () = hung_up(&mut stream) => return Ok(()),
             }
@@ -1316,6 +1349,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         ephemeral: bound.clone(),
                         reply,
                         _activity: activity.as_mut().expect("admitted control").take(),
+                        caller: crate::perf_trace::daemon::Caller::current(),
                     }) {
                         Ok(()) if cancel_on_hangup => tokio::select! {
                             response = response => response.map_err(|_| RuntimeError::WorkerStopped)?,
@@ -1367,10 +1401,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 } else {
                     quip_store::MailView::STOPPED
                 };
+                let job = crate::perf_trace::daemon::Job::begin();
                 match journal.0.try_send(Box::new(move |store| {
                     let _activity = activity;
-                    let _ = reply
-                        .send(dispatch(store, &blobs, view, request.action).map_err(store_error));
+                    let result = crate::perf_trace::daemon::Job::run(job, || {
+                        dispatch(store, &blobs, view, request.action).map_err(store_error)
+                    });
+                    let _ = reply.send(result);
                 })) {
                     Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                     Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
@@ -1383,6 +1420,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 }
             }
         };
+        if creates_chat {
+            resources.trust().begin_created(&result, &durable);
+        }
         let result = match (result, &settings_hold) {
             (Ok(ServerResult::Goal(Some(mut view))), Some(hold)) => {
                 goals::add_settings_reason(&mut view, hold);
@@ -1399,14 +1439,24 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             request_id: request.request_id,
             result,
         };
+        if let Some(traced) = &mut traced {
+            traced.handled();
+        }
+        let encoded = framing::encode_frame(&response)?;
+        if let Some(traced) = traced.take() {
+            traced.finish(encoded.len().saturating_sub(1));
+        }
         tokio::time::timeout(
             Duration::from_secs(30),
-            framing::write_frame(stream.get_mut(), &response),
+            framing::write_encoded(stream.get_mut(), &encoded),
         )
         .await
         .map_err(|_| RuntimeError::State("slow local client timed out".into()))??;
         if let Some(written) = written {
             let _ = written.send(());
+        }
+        if let Some(delivery) = delivery {
+            delivery.deliver();
         }
     }
 }
@@ -1477,7 +1527,8 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::SetTreeLabel { session_id, .. }
             | Command::QueueInput { session_id, .. }
             | Command::TakeQueuedInputs { session_id, .. }
-            | Command::NavigateTree { session_id, .. } => Some(*session_id),
+            | Command::NavigateTree { session_id, .. }
+            | Command::SetChatTools { session_id, .. } => Some(*session_id),
             _ => None,
         },
         ClientAction::GetChatModels { session_id }
@@ -1517,6 +1568,9 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
         | ClientAction::SessionEnvironment(_) => true,
+        // It names persistent chats only, so a connection bound to an
+        // ephemeral chat, whose journal holds just that chat, cannot ask.
+        ClientAction::ResolveSession { .. } => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
@@ -1815,6 +1869,7 @@ fn dispatch(
             ServerResult::Sessions(store.list_archived_sessions_page(before, limit)?)
         }
         ClientAction::GetTurnPreview { .. }
+        | ClientAction::GetTurnPhase { .. }
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }
         | ClientAction::ReadBlob { .. }
@@ -1827,6 +1882,12 @@ fn dispatch(
         }
         ClientAction::GetSession { session_id } => {
             ServerResult::Session(store.get_session(session_id)?)
+        }
+        ClientAction::GetChatTools { session_id } => {
+            ServerResult::ChatTools(store.chat_tools(session_id)?)
+        }
+        ClientAction::ResolveSession { reference, cwd } => {
+            ServerResult::SessionMatch(store.resolve_session(&reference, &cwd)?)
         }
         ClientAction::GetBranch { branch_id } => ServerResult::Branch(store.get_branch(branch_id)?),
         ClientAction::ReadBranch {

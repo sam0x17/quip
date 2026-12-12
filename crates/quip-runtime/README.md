@@ -72,6 +72,15 @@ daemon's models without a chat, each with the effective context ceiling, the
 request output limit and image support, and the model a chat without a saved
 model uses. A daemon without an inference backend returns an empty catalog.
 
+`GetChatTools` reads a chat's saved tool selection, with the revision that
+`SetChatTools` expects, and the selections of the ancestors that cap it. It is
+a journal read, like `GetSession`: a daemon without an inference backend
+answers it, and a connection bound to an ephemeral chat reads that chat's
+journal. `ResolveSession` finds the chat that `--session` or `--fork` names by
+its ID or the start of it. It reads the persistent journal, so an ephemeral
+chat is never found, and a connection bound to an ephemeral chat is refused,
+as for the other operations that need a persistent chat.
+
 Clients resolve model flags with `model_select` over the daemon's catalog: an
 exact id or external label without case, then a `provider/id` or
 `provider/label` hint for a known provider, longest first, then a substring of
@@ -113,6 +122,16 @@ chat's environment until the next Recheck, and the chat's resolution narrows
 provider's status code says whether it is off in settings
 (`claude.disabled`, `codex.disabled`) or what `auto` found missing.
 
+`session_reference` holds the steps behind `--session` and `--fork`. A value
+with a path separator, or ending with `.jsonl`, names a session file, which
+`import` imports as `quip session import` does, without asking, or finds
+when the same file was imported before; that import stands in for the file.
+Any other value resolves through `ResolveSession`. `fork` copies a chat's
+active path into the current directory, bound to a new snapshot of this
+process's environment: a chat changed meanwhile is read again once, a chat
+with nothing to copy becomes a new empty chat with its name and tool
+selection, and a definite refusal removes the snapshot.
+
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,
 settings persistence, and launchd and systemd user-service adapters. The service
@@ -138,21 +157,25 @@ The settings store uses a revision and content digest to detect concurrent
 edits. The applied record identifies the daemon instance that loaded the saved
 configuration. The current execution profile connects to an external endpoint.
 `settings::apply` holds one table that assigns every settings path an apply
-class: `client`, `immediate` (the agent permissions, the Lightpanda switch and
-`default_project_trust`, read at every check), `next_use`, `next_turn`,
-`next_daemon_start` or `unused`.
+class: `client`, `immediate` (the agent permissions, the Lightpanda switch,
+`default_project_trust` and `[security]`, read at every check), `next_use`,
+`next_turn`, `next_daemon_start` or `unused`.
 Receipts, `settings show --json`, the settings editor and the daemon's restart
 report all read it. Readers that run on every use read the file only when it
 may have changed: while its inode, size and timestamps are those of the last
 read, and that read began over two seconds after the file was modified, they
 reuse the last parse. `SettingsStore::load_cached` does this for the whole
-file. `load_agents`, `load_mcp` and `load_extensions`, which the permission
-checks, the agent policies and mail views, and the MCP and extension tools
-call, do it for their own tables. Given a `SettingsBaseline` in
+file. `load_agents`, `load_mcp`, `load_extensions` and `load_tools`, which the
+permission checks, the agent policies and mail views, the MCP and extension
+tools and each chat's tool selection call, do it for their own tables. A file
+this build cannot read whole never widens `[tools]`, as it never widens the
+agent tables, and a `[tools]` table that cannot be read holds turns, as
+unreadable agent tables do. Given a `SettingsBaseline` in
 `ServeOptions`, the daemon's `LiveSettings` gives each run it prepares,
-including a child run, the saved custom prompt and skill settings, keeps the
-last valid values when the file is invalid, and reports both applied revisions
-in lifecycle inspections, which read the file on a blocking thread.
+including a child run, the saved custom prompt and skill settings, and
+`[security]` before each of the run's model requests and tool calls. It keeps
+the last valid values when the file is invalid, and reports both applied
+revisions in lifecycle inspections, which read the file on a blocking thread.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)

@@ -115,7 +115,7 @@ Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compar
 
 Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. `/delete` deletes the current chat after a confirmation that defaults to No: only `y` deletes. In the resume picker, Ctrl-D asks the same question for the selected chat. Deleting archives the chat with its delegated agent chats and cancels any paused work; it refuses while the chat is still working. The transcript stays in the journal. List deleted chats with `quip session list --archived` and restore one with `quip session unarchive ID`. An ephemeral chat exists only in memory, so deleting it discards it and it cannot be restored.
 
-While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Double Ctrl-C detaches the terminal.
+While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Escape stops the turn; outside a goal it also brings the queued text back, and Enter then sends it as a new turn in place of the stopped one. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Double Ctrl-C detaches the terminal.
 
 ### Goals and agents
 
@@ -133,6 +133,40 @@ With `[providers.claude] enabled`, `/model`, `--model` and `--list-models` also 
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
+### Chat flags
+
+These flags open a chat or set it up, in the terminal and with `--print`. All but `-c`, `-r`, `--session`, `--fork` and `--ephemeral` also follow `quip resume` and `quip continue`. The last of a repeated flag wins.
+
+| Flag | Effect |
+| --- | --- |
+| `-c`, `--continue` | Continue the most recent chat in this directory |
+| `-r`, `--resume` | Open the cross-project picker (terminal only) |
+| `--session ID\|PREFIX\|FILE` | Open a chat by its ID, the start of one, or a session file, which is imported first |
+| `--fork ID\|PREFIX\|FILE` | Copy a chat's active path into a new chat in this directory |
+| `-n`, `--name NAME` | Name the chat the command opens |
+| `--ephemeral`, `--no-session` | Keep the chat in daemon memory only |
+| `--model PATTERN[:LEVEL]` | Start the chat on a model, optionally with a thinking level |
+| `--provider NAME` | Search for `--model` in one provider |
+| `--thinking LEVEL` | Set the thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
+| `--models PATTERNS` | Save the models Ctrl+P cycles in this chat, with an optional `:LEVEL` each |
+| `--list-models [SEARCH]` | Print the daemon's models and exit |
+| `-t`, `--tools LIST` | Enable only these tools, or with `+name` and `-name` entries add or remove built-in tools |
+| `-xt`, `--exclude-tools LIST` | Turn these tools off, MCP tools included |
+| `-nt`, `--no-tools` | Turn every tool off unless `--tools` names it |
+| `-nbt`, `--no-builtin-tools` | Turn the built-in tools off and keep agent, Git, MCP, browser and extension tools |
+| `--no-mcp` | Start no MCP servers and offer none of their tools |
+| `-a`, `--approve` | Start the folder's current project MCP servers and extensions in each chat the command opens, for that chat only |
+| `-na`, `--no-approve` | Start none of the folder's project MCP servers and extensions in each chat the command opens |
+| `--theme PATH` | Load a theme file or directory for this run (terminal only) |
+| `--use-theme NAME` | Use a theme for this run without saving it (terminal only) |
+| `--no-themes` | Load no themes from the saved theme paths or the theme directories; `--theme` paths still load (terminal only) |
+
+`load_skill` stays on while `read` or `bash` does, so `--tools read` offers it too, unless `--exclude-tools` names it. A sub-agent, and a chat that can start sub-agents, always keeps the agent tools that carry messages between them, whatever the tool flags or `tools.exclude` say.
+
+A prompt after `-c`, `-r`, `--session` or `--fork` is sent to that chat once it opens: `quip -c 'Run the tests again'`. An unknown option, a flag's invalid value, an unknown model or a chat that cannot be found is reported on stderr, and the command exits 1 before the terminal changes. Two of `-c`, `-r`, `--session` and `--ephemeral` (`--no-session`) given together keep the parser's own error and exit 2.
+
+The tool flags save a selection with the chat, so its later turns, goals and sub-agents keep it, and sub-agents cannot widen it. Opening a chat without tool flags keeps its saved selection and says so; `quip session tools ID` shows it, replaces it or, with `--reset`, clears it. `[tools]` in `settings.toml` narrows every chat: `tools.default` sets the built-in tools each root chat starts from and `tools.exclude` turns tools off everywhere. A change to either reaches running chats at their next tool call, without a restart. A tool selection never widens the agent permissions. [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
+
 ### Export and import
 
 `/export` saves the chat as a self-contained HTML page in the working directory, with every branch, a tree of entries, rendered Markdown, and the system prompt and tools. `/export chat.jsonl` writes a file that keeps every branch and attachment but not the captured environment. `/import chat.jsonl` asks for confirmation, then opens a Quip export or a v3 session file as a new chat bound to the current environment. If the recorded directory does not exist here, it offers to use the current one instead. Paths accept `~/` and `file://`. Nothing in the file runs, and importing the same file again returns the same chat. From a shell, use `quip session export ID [PATH]`, `quip session import PATH`, or `quip --export FILE` to render a session file without the daemon. [Export and import](https://github.com/sam0x17/quip/blob/main/docs/development.md#export-and-import-chats)
@@ -145,7 +179,7 @@ Quip compacts context automatically as a chat fills up. In an idle chat, use `/c
 
 `quip session export CHAT --to claude` writes a chat as a new Claude Code session recorded in the current folder and prints the `claude --resume` command that continues it; `--to codex` writes a new Codex thread for `codex resume`. Quip sizes the history for the model your Claude Code or Codex would use there, keeps the newest turns and summarizes the rest within half its usable window (`--fill` and `--budget-tokens` change that), and writes tool calls and their output as text. A Codex thread is stamped with the provider Codex is configured to use; if your recent threads use another, Quip warns and `--codex-provider ID` picks a configured one. Credential values from the chat's environment are redacted, and an existing file is never overwritten. Add `--dry-run` to see the plan and `--yes` to write without the confirmation prompt. [Exporting a session](https://github.com/sam0x17/quip/blob/main/docs/development.md#exporting-a-session)
 
-In a chat, ask Quip to bring in a Claude Code or Codex conversation, or to hand the chat over to one. The built-in `conversation-transfer` skill runs these commands, reports how much of the history fits, and asks before it writes anything. Processes Quip starts for a chat, such as its shell commands, find the chat's id in `QUIP_SESSION_ID`, and its daemon's directories in `QUIP_HOME` and `QUIP_CONFIG_HOME`. Set `builtin = false` under `[skills]` to turn the skill off. [Moving conversations](https://github.com/sam0x17/quip/blob/main/docs/interchange.md)
+In a chat, ask Quip to bring in a Claude Code or Codex conversation, or to hand the chat over to one. The built-in `conversation-transfer` skill runs these commands, reports how much of the history fits, and asks before it writes anything. Processes Quip starts for a chat, such as its shell commands, find the chat's id in `QUIP_SESSION_ID`, and its daemon's directories in `QUIP_HOME` and `QUIP_CONFIG_HOME`. Set `disabled_skills = ["conversation-transfer"]` under `[skills]` to turn this skill off, or `builtin = false` to turn off all of Quip's built-in skills. [Moving conversations](https://github.com/sam0x17/quip/blob/main/docs/interchange.md)
 
 ### Extensions
 
@@ -182,6 +216,7 @@ The workspace pins Rust 1.100.0 and supports a minimum of Rust 1.89. The [develo
 | [`quip-types`](https://crates.io/crates/quip-types) | Shared protocol and journal types |
 | [`quip-external-session`](https://crates.io/crates/quip-external-session) | Claude Code and Codex session formats |
 | [`quip-external-config`](https://crates.io/crates/quip-external-config) | What Claude Code and Codex configuration selects |
+| [`quip-codex-pipe`](https://crates.io/crates/quip-codex-pipe) | Client for the user's Codex app-server daemon |
 | [`quip-secrets`](https://crates.io/crates/quip-secrets) | Secret redaction |
 
 ## License

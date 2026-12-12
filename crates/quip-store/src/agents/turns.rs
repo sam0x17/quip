@@ -919,6 +919,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     name: "Plan".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )

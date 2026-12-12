@@ -1005,6 +1005,7 @@ async fn begin_turn(client: &mut Client, paths: &RuntimePaths, root: &Path, text
             cwd: cwd.to_str().unwrap().into(),
             name: "live permissions".into(),
             environment: Some(environment),
+            tools: None,
         }))),
     )
     .await;

@@ -1,4 +1,5 @@
 use super::*;
+use quip_models::ModelEvent;
 
 impl Executor {
     pub(super) async fn generate(
@@ -9,12 +10,13 @@ impl Executor {
         revoked: Option<&Cancellation>,
         progress: &mut Progress,
     ) -> Generation {
+        let mut span = perf::span(perf::Kind::Generate);
         progress.generation();
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return interrupted_cancel(PartialResponse::default()),
             _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(PartialResponse::default()),
-            result = provider.stream(request) => result,
+            result = span.send(|| provider.stream(request)) => result,
         };
         let mut stream = match result {
             Ok(stream) => stream,
@@ -25,16 +27,20 @@ impl Executor {
                 };
             }
         };
+        span.opened();
         loop {
             let event = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return interrupted_cancel(stream.partial().clone()),
                 _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(stream.partial().clone()),
-                _ = progress.wait_for_flush() => { progress.flush(); continue; }
-                event = stream.next_event() => event,
+                _ = progress.wait_for_flush() => { span.preview(|| progress.flush()); continue; }
+                event = span.poll(|| stream.next_event()) => event,
             };
             match event {
-                Ok(Some(event)) => progress.event(&event),
+                Ok(Some(event)) => {
+                    span.event(event_bytes(&event));
+                    span.preview(|| progress.event(&event));
+                }
                 Ok(None) => break,
                 Err(error) => {
                     return Generation::Interrupted {
@@ -45,9 +51,12 @@ impl Executor {
             }
         }
         let partial = stream.partial().clone();
-        progress.flush();
+        span.preview(|| progress.flush());
         match stream.into_result() {
-            Ok(response) => Generation::Complete(response),
+            Ok(response) => {
+                span.finish();
+                Generation::Complete(response)
+            }
             Err(error) => Generation::Interrupted { partial, error },
         }
     }
@@ -69,6 +78,7 @@ impl Executor {
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
+        let span = perf::span(perf::Kind::Compaction);
         let mut costs = costs.clone();
         if !costs.system_counted {
             match self
@@ -118,11 +128,15 @@ impl Executor {
             error => ExecutorError::Invariant(error.to_string()),
         })?;
         let Some(plan) = plan else {
+            span.finish();
             return Ok(Compacted::Skipped);
         };
-        let plan = plan.with_blob_store(&self.blobs);
+        // The summarizer's input is marked like an agent request, so data
+        // cannot forge its turns or pass as the user's request.
+        let marks = self.current_security().marks();
+        let plan = plan.with_blob_store(&self.blobs).with_data_marking(marks);
         let summary_cancellation = compaction::Cancellation::default();
-        let mut summarizer = InTurnSummarizer::new(provider);
+        let mut summarizer = InTurnSummarizer::new(provider).marking(marks);
         let prepared = {
             let preparation =
                 compaction::prepare_checkpoint(plan, &mut summarizer, &summary_cancellation);
@@ -137,7 +151,14 @@ impl Executor {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                let failure = ExecutorError::Invariant(error.to_string());
+                // A model that refuses even the smallest chunk blocks the
+                // turn with its own refusal, which says why.
+                let failure = match error {
+                    CompactionError::CapacityExhausted { .. } => {
+                        ExecutorError::Context(error.to_string())
+                    }
+                    _ => ExecutorError::Invariant(error.to_string()),
+                };
                 // The old projection and raw journal stay intact; the retried
                 // request plans compaction again from a stable revision.
                 if matches!(error, CompactionError::Provider(_))
@@ -161,6 +182,7 @@ impl Executor {
         }
         self.append(lease, &loaded.branch, prepared.into_payload())
             .await?;
+        span.finish();
         Ok(Compacted::Committed)
     }
 
@@ -303,11 +325,30 @@ pub(super) enum Compacted {
     Transient(ModelFailure),
 }
 
+/// The text, reasoning or argument bytes of a model event. A block boundary,
+/// a thinking block's opaque seal and a provider's notice carry none.
+fn event_bytes(event: &ModelEvent) -> usize {
+    match event {
+        ModelEvent::Text(text) | ModelEvent::Thinking(text) => text.len(),
+        ModelEvent::ToolCallFragment { arguments, .. } => arguments.len(),
+        ModelEvent::Usage(_)
+        | ModelEvent::Finish(_)
+        | ModelEvent::Boundary(_)
+        | ModelEvent::Seal(_)
+        | ModelEvent::Notice(_) => 0,
+    }
+}
+
+/// Whether `error` says the request is too large for the model's context or
+/// for the memory its prompt needs, which compaction answers. A model that
+/// does not fit in the memory free now, a [`TransientCause::Memory`]
+/// refusal, is not: the turn waits and sends the request again, as for any
+/// transient failure, and it never lowers the engine's context cap.
 pub(super) fn is_capacity(error: &ModelError) -> bool {
     matches!(
         error.kind,
         ErrorKind::ContextOverflow | ErrorKind::MemoryAdmission
-    )
+    ) && error.transient != Some(TransientCause::Memory)
 }
 pub(super) fn has_partial(partial: &PartialResponse) -> bool {
     !partial.text.is_empty() || !partial.thinking.is_empty() || !partial.tool_calls.is_empty()

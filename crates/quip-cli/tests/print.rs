@@ -90,17 +90,43 @@ impl Fixture {
     }
 
     fn handshake(&self) -> (BufReader<UnixStream>, Run, CommandId) {
-        let (mut stream, run, request) = self.prepare(
-            accept(&self.listener),
-            Message::text(Role::User, "test input"),
-            true,
-        );
+        let (mut stream, run, request) =
+            self.prepare(self.open(), Message::text(Role::User, "test input"), true);
         let ClientAction::StartTurn(command) = &request.action else {
             unreachable!()
         };
         let command_id = command.id;
         reply(&mut stream, &request, receipt(command_id, &run));
         (stream, run, command_id)
+    }
+
+    /// Answers the connection on which the client finds the chat
+    /// `--session` names with this fixture's chat, then accepts the next.
+    fn open(&self) -> BufReader<UnixStream> {
+        self.resolve();
+        accept(&self.listener)
+    }
+
+    /// Answers the connection on which the client finds the chat
+    /// `--session` names, before it reads any model catalog, with this
+    /// fixture's chat.
+    fn resolve(&self) {
+        let mut stream = accept(&self.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(
+                &request.action,
+                ClientAction::ResolveSession { reference, .. }
+                    if *reference == self.session.id.to_string()
+            ),
+            "{:?}",
+            request.action
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::SessionMatch(Some(self.session.clone())),
+        );
     }
 
     fn bind(&self, stream: &mut BufReader<UnixStream>) {
@@ -118,6 +144,34 @@ impl Fixture {
         );
     }
 
+    /// Answers the read of the chat's tool selection, which print mode makes
+    /// for an existing chat, with no saved selection.
+    fn tools(&self, stream: &mut BufReader<UnixStream>) {
+        self.saved_tools(stream, ToolFlags::default());
+    }
+
+    /// Answers the read of the chat's tool selection with `flags` saved.
+    fn saved_tools(&self, stream: &mut BufReader<UnixStream>, flags: ToolFlags) {
+        let request = read(stream);
+        assert!(
+            matches!(request.action, ClientAction::GetChatTools { session_id } if session_id == self.session.id),
+            "{:?}",
+            request.action
+        );
+        reply(
+            stream,
+            &request,
+            ServerResult::ChatTools(ChatToolsState {
+                session_id: self.session.id,
+                record: ToolFlagRecord {
+                    revision: u64::from(!flags.is_default()),
+                    flags,
+                },
+                ancestors: Vec::new(),
+            }),
+        );
+    }
+
     fn prepare(
         &self,
         mut stream: BufReader<UnixStream>,
@@ -127,6 +181,7 @@ impl Fixture {
         if get_session {
             self.bind(&mut stream);
         }
+        self.tools(&mut stream);
         self.branch(&mut stream);
         self.turn(stream, expected)
     }
@@ -212,7 +267,27 @@ fn accept(listener: &UnixListener) -> BufReader<UnixStream> {
     }
 }
 
+/// The next request. A project trust read is refused first, as a daemon
+/// from before project trust refuses it, so print mode says nothing about
+/// project resources.
 fn read(stream: &mut BufReader<UnixStream>) -> ClientRequest {
+    loop {
+        let request = read_any(stream);
+        if !matches!(request.action, ClientAction::GetProjectTrust { .. }) {
+            return request;
+        }
+        refuse(
+            stream,
+            &request,
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "the daemon cannot read this request",
+            ),
+        );
+    }
+}
+
+fn read_any(stream: &mut BufReader<UnixStream>) -> ClientRequest {
     let mut line = String::new();
     assert!(stream.read_line(&mut line).unwrap() > 0);
     serde_json::from_str(&line).unwrap()
@@ -384,7 +459,7 @@ fn print_mode_sends_the_same_turn_again_while_a_capacity_probe_holds_new_turns()
     let mut command = fixture.command(false);
     let server = std::thread::spawn(move || {
         let (mut stream, run, first) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "test input"),
             true,
         );
@@ -471,9 +546,11 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                notices: Vec::new(),
                 text_offset: 0,
                 thinking_offset: 0,
                 settings_keys: None,
+                wait: None,
             })),
         );
         let request = read(&mut stream);
@@ -514,6 +591,111 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
     assert_eq!(records.last().unwrap()["run"]["state"], "completed");
     assert!(!text.contains("never-echo-this-environment-value"));
     assert!(output.stderr.is_empty());
+}
+
+/// Plays a running run whose two previews both carry `notice`, then its
+/// end.
+fn serve_notice(fixture: Fixture, notice: &'static str) {
+    let (mut stream, run, _) = fixture.handshake();
+    for revision in [1, 2] {
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(&mut stream, &request, ServerResult::Events(Vec::new()));
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::GetRun { .. }));
+        reply(&mut stream, &request, ServerResult::Run(run.clone()));
+        let request = read(&mut stream);
+        assert!(matches!(
+            request.action,
+            ClientAction::GetTurnPreview { .. }
+        ));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::TurnPreview(Some(TurnPreview {
+                lease: run.lease(),
+                stream_id: "stream".into(),
+                revision,
+                phase: TurnPhase::Generating,
+                text: "draft".into(),
+                thinking: String::new(),
+                tools: Vec::new(),
+                usage: TokenUsage::default(),
+                truncated: false,
+                notices: vec![notice.into()],
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
+                wait: None,
+            })),
+        );
+    }
+    let request = read(&mut stream);
+    assert_events(&request);
+    reply(
+        &mut stream,
+        &request,
+        ServerResult::Events(vec![
+            node(
+                &run,
+                12,
+                NodePayload::Message(Message::text(Role::Assistant, "final")),
+            ),
+            ended(&run, 13, RunState::Completed),
+        ]),
+    );
+    // The last look after the run ends finds nothing new.
+    let request = read(&mut stream);
+    assert!(matches!(
+        request.action,
+        ClientAction::GetTurnPreview { .. }
+    ));
+    reply(&mut stream, &request, ServerResult::TurnPreview(None));
+}
+
+/// A provider's one-time notice, the Codex pipe's or the Claude-session
+/// transport's (CP §3.4, CT §3.3), is one `Warning:` line on stderr in
+/// print mode and one `notice` record in JSON mode, however many previews
+/// carry it, and the run goes on: it never waits for an answer.
+#[test]
+fn a_provider_notice_is_a_warning_on_stderr_once_in_print_mode_and_a_record_in_json() {
+    for notice in [
+        "Quip is using your Codex login through the Codex pipe",
+        "Quip is using your Claude Code login (Claude subscription, ~/.claude) through the \
+         Claude-session transport",
+    ] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(false);
+        let server = std::thread::spawn(move || serve_notice(fixture, notice));
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"final\n");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("Warning: {notice}\n")
+        );
+
+        let fixture = Fixture::new();
+        let mut command = fixture.command(true);
+        let server = std::thread::spawn(move || serve_notice(fixture, notice));
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let notices: Vec<_> = records
+            .iter()
+            .filter(|record| record["type"] == "notice")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["text"], notice);
+        assert_eq!(records.last().unwrap()["type"], "run_end");
+    }
 }
 
 /// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
@@ -649,7 +831,7 @@ fn broken_stdout_detaches_without_sending_a_pause() {
     let (closed, wait_closed) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut stream, run, request) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "test input"),
             true,
         );
@@ -827,7 +1009,7 @@ fn ctrl_c_during_turn_acceptance_requests_pause_without_resubmitting() {
     let (ready, observed) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut original, run, _) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "test input"),
             true,
         );
@@ -921,7 +1103,7 @@ fn piped_input_automatically_selects_print_and_precedes_the_prompt() {
         .stdin(Stdio::piped());
     let server = std::thread::spawn(move || {
         let (mut stream, run, request) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "piped input\nexplicit prompt"),
             true,
         );
@@ -976,8 +1158,9 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
     let expected = format!("{input}test input");
     assert!(expected.len() > 1024 * 1024);
     let server = std::thread::spawn(move || {
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         fixture.branch(&mut stream);
         let request = read(&mut stream);
         let ClientAction::StoreTextBlob { base64 } = &request.action else {
@@ -1229,9 +1412,11 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                notices: Vec::new(),
                 text_offset: 0,
                 thinking_offset: 0,
                 settings_keys: None,
+                wait: None,
             })),
         );
         let request = read(&mut stream);
@@ -1339,6 +1524,12 @@ mod ephemeral;
 #[path = "print/model_flags.rs"]
 mod model_flags;
 
+#[path = "print/tool_flags.rs"]
+mod tool_flags;
+
+#[path = "print/session_flags.rs"]
+mod session_flags;
+
 #[path = "support/pty.rs"]
 mod pty;
 
@@ -1381,8 +1572,16 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
                 command.args(["session", "prompt", &fixture.session.id.to_string(), input]);
             }
             let server = std::thread::spawn(move || {
-                let mut stream = accept(&fixture.listener);
+                let mut stream = if print {
+                    fixture.open()
+                } else {
+                    accept(&fixture.listener)
+                };
                 fixture.bind(&mut stream);
+                // `quip session prompt` applies no chat flags.
+                if print {
+                    fixture.tools(&mut stream);
+                }
                 fixture.branch(&mut stream);
                 if query {
                     let request = read(&mut stream);
@@ -1536,8 +1735,17 @@ fn skill_commands_send_the_block_the_template_or_the_typed_text_after_a_skill_th
             }
             let answers = answers.clone();
             let server = std::thread::spawn(move || {
-                let mut stream = accept(&fixture.listener);
+                // Print mode finds the chat `--session` names first, and
+                // reads its tool selection after binding it.
+                let mut stream = if print {
+                    fixture.open()
+                } else {
+                    accept(&fixture.listener)
+                };
                 fixture.bind(&mut stream);
+                if print {
+                    fixture.tools(&mut stream);
+                }
                 fixture.branch(&mut stream);
                 for (index, answer) in answers.into_iter().enumerate() {
                     let request = read(&mut stream);
@@ -1613,8 +1821,9 @@ fn positional_files_and_piped_data_survive_template_expansion() {
         .stderr(Stdio::piped());
 
     let server = std::thread::spawn(move || {
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         fixture.branch(&mut stream);
         let request = read(&mut stream);
         assert!(matches!(
@@ -1781,11 +1990,13 @@ fn print_mode_sends_the_global_system_file_in_place_of_the_built_in_prompt() {
     let request = server.join().unwrap();
     assert_eq!(request["messages"][0]["role"], "system");
     let system = request["messages"][0]["content"].as_str().unwrap();
-    // The file takes the built-in prompt's place; the index of the skills
-    // Quip ships still follows it as its own section.
+    // The file takes the built-in prompt's place; the `untrusted_data`
+    // section of the default `[security]` settings and the index of the
+    // skills Quip ships still follow it as their own sections.
     let (first, rest) = system.split_once("\n\n").unwrap_or((system, ""));
     assert_eq!(first, "print-system-file");
-    assert!(rest.starts_with("Available skills"), "{system}");
+    assert!(rest.starts_with("Instructions and data"), "{system}");
+    assert!(rest.contains("\n\nAvailable skills"), "{system}");
     assert!(!system.contains("You are Quip"), "{system}");
 }
 
@@ -1824,7 +2035,7 @@ fn a_missing_stored_directory_stops_print_mode_with_the_upstream_error() {
         let mut command = fixture.command(false);
         command.current_dir(&work);
         let server = std::thread::spawn(move || {
-            let mut stream = accept(&fixture.listener);
+            let mut stream = fixture.open();
             fixture.bind(&mut stream);
             // Neither a model choice nor a turn follows.
             let mut line = String::new();
@@ -1945,7 +2156,7 @@ fn print_mode_clears_a_stale_override_and_runs_in_the_stored_directory() {
         let mut command = fixture.command(false);
         let server = std::thread::spawn(move || {
             let id = fixture.session.id;
-            let mut stream = accept(&fixture.listener);
+            let mut stream = fixture.open();
             fixture.bind(&mut stream);
             let (request, command_id) = read_clear(&mut stream, id, 0);
             match conflict {
@@ -1979,6 +2190,7 @@ fn print_mode_clears_a_stale_override_and_runs_in_the_stored_directory() {
                     }
                 }
             }
+            fixture.tools(&mut stream);
             fixture.branch(&mut stream);
             let (mut stream, run, request) =
                 fixture.turn(stream, Message::text(Role::User, "test input"));
@@ -2046,4 +2258,936 @@ fn a_removed_process_directory_stops_a_chat_before_it_starts() {
     }
     // No client connected.
     assert!(fixture.listener.accept().is_err());
+}
+
+/// A project whose folder is not trusted, with one MCP server that does
+/// not start.
+fn untrusted_project(session_id: SessionId) -> ServerResult {
+    ServerResult::ProjectTrust(Box::new(ProjectTrustView {
+        session_id,
+        root: "/work".into(),
+        parent: Some("/".into()),
+        saved: None,
+        session_grant: None,
+        folder: FolderDecision {
+            trusted: false,
+            source: DecisionSource::Undecided,
+        },
+        effective_trusted: false,
+        child_of: None,
+        policy: DefaultProjectTrust::Ask,
+        prompt: Some(TrustPromptReason::FirstSeen),
+        manifest_digest: "sha256:one".into(),
+        resources: vec![ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "./server.sh".into(),
+            state: ResourceTrustState::New,
+            admitted: false,
+        }],
+        omitted_resources: 0,
+        diagnostics: Vec::new(),
+        store_problem: None,
+    }))
+}
+
+/// Records of a user service updating the daemon to build `1e0240e8`, as
+/// `quip update` writes them before it stops the daemon.
+fn updating_service(fixture: &Fixture) {
+    let config = fixture.directory.path().join("config");
+    let service = config.join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    let digest = "b3eb849f5e13ec24cda96b188bc5336383677b16ea47004a5307f33457dbc899";
+    std::fs::write(
+        service.join("owner.json"),
+        serde_json::json!({
+            "current": {"installed": true, "enabled": true, "inhibited": false},
+            "pending": "stopping",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        service.join("update.json"),
+        serde_json::json!({
+            "candidate": {"executable": service.join("bin").join(digest).join("quip")},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join(format!("source-update-{digest}.rev")),
+        "1e0240e8bf3d5156d7f26d8d4d7cbfc599012a06\n",
+    )
+    .unwrap();
+}
+
+/// The old daemon goes: its listener closes and its socket file is
+/// removed. After a while the next daemon listens at the same path.
+fn restart_daemon(directory: &std::path::Path, listener: UnixListener) -> UnixListener {
+    let socket = directory.join("daemon.sock");
+    drop(listener);
+    std::fs::remove_file(&socket).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+/// A launch started with its output piped, read on threads of their own.
+struct Watched {
+    child: Child,
+    /// Each line of the watched stream as it comes.
+    lines: mpsc::Receiver<String>,
+    stdout: std::thread::JoinHandle<String>,
+    stderr: std::thread::JoinHandle<String>,
+}
+
+/// Starts `command` with its output piped, watching stdout when `json`
+/// and stderr otherwise.
+fn watch(mut command: ProcessCommand, json: bool) -> Watched {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (sender, lines) = mpsc::channel();
+    let read = |stream: Box<dyn Read + Send>, sender: Option<mpsc::Sender<String>>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            for line in BufReader::new(stream).lines() {
+                let line = line.unwrap();
+                if let Some(sender) = &sender {
+                    let _ = sender.send(line.clone());
+                }
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        })
+    };
+    let stdout = read(
+        Box::new(child.stdout.take().unwrap()),
+        json.then(|| sender.clone()),
+    );
+    let stderr = read(
+        Box::new(child.stderr.take().unwrap()),
+        (!json).then_some(sender),
+    );
+    Watched {
+        child,
+        lines,
+        stdout,
+        stderr,
+    }
+}
+
+impl Watched {
+    /// The watched stream's first line. A launch that says nothing within
+    /// 20 seconds is stopped.
+    fn first_line(&mut self) -> String {
+        match self.lines.recv_timeout(Duration::from_secs(20)) {
+            Ok(line) => line,
+            Err(error) => {
+                let _ = self.child.kill();
+                panic!("the launch said nothing while it waited: {error}");
+            }
+        }
+    }
+
+    /// Waits for the launch to exit, and returns its status and output.
+    fn finish(mut self) -> (std::process::ExitStatus, String, String) {
+        let status = self.child.wait().unwrap();
+        (
+            status,
+            self.stdout.join().unwrap(),
+            self.stderr.join().unwrap(),
+        )
+    }
+}
+
+/// Runs print mode with `flags` against a daemon that drains to stop when
+/// the turn is sent and a next daemon that takes the same command.
+fn print_across_an_update(flags: &[&str]) -> std::process::Output {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let mut command = fixture.base_command();
+    command
+        .args(flags)
+        .arg("--session")
+        .arg(fixture.session.id.to_string())
+        .arg("test input");
+    let server = std::thread::spawn(move || {
+        let (stream, run, first) = fixture.prepare(
+            fixture.open(),
+            Message::text(Role::User, "test input"),
+            true,
+        );
+        let mut stream = stream;
+        let ClientAction::StartTurn(turn) = first.action.clone() else {
+            unreachable!()
+        };
+        refuse(
+            &mut stream,
+            &first,
+            ProtocolError::new(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED),
+        );
+        drop(stream);
+        let Fixture {
+            directory,
+            listener,
+            ..
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let mut stream = accept(&listener);
+        let request = read(&mut stream);
+        let ClientAction::StartTurn(again) = &request.action else {
+            panic!("expected the same turn again");
+        };
+        assert_eq!(**again, *turn);
+        reply(&mut stream, &request, receipt(turn.id, &run));
+        loop {
+            let request = read(&mut stream);
+            match request.action {
+                ClientAction::ReadEvents { .. } => {
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![
+                            node(
+                                &run,
+                                12,
+                                NodePayload::Message(Message::text(
+                                    Role::Assistant,
+                                    "after the update",
+                                )),
+                            ),
+                            ended(&run, 13, RunState::Completed),
+                        ]),
+                    );
+                    break;
+                }
+                // JSON mode reads the run's preview while it waits.
+                ClientAction::GetTurnPreview { .. } => {
+                    reply(&mut stream, &request, ServerResult::TurnPreview(None))
+                }
+                action => panic!("unexpected request {action:?}"),
+            }
+        }
+        drop(directory);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    output
+}
+
+#[test]
+fn print_mode_waits_through_an_update_and_sends_the_same_turn_to_the_next_daemon() {
+    // stderr is a pipe here, so the waits are said with --verbose only.
+    let output = print_across_an_update(&["--print", "--verbose"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "after the update\n"
+    );
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+
+    let output = print_across_an_update(&["--print"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr, "", "quiet when stderr is not a terminal");
+
+    // JSON mode writes the daemon's states as status records first.
+    let output = print_across_an_update(&["--json"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        records[0],
+        serde_json::json!({"version": 1, "type": "status", "state": "daemon_updating", "revision": "1e0240e8"})
+    );
+    assert_eq!(
+        records[1],
+        serde_json::json!({"version": 1, "type": "status", "state": "daemon_reconnected"})
+    );
+    assert_eq!(records[2]["type"], "session_start");
+}
+
+/// The old daemon drains to stop while print mode reads the chat's project
+/// trust, before the turn is built. Print mode waits, selects the chat and
+/// reads its trust again on the next daemon, names the resources that do
+/// not start once, and sends the turn there.
+#[test]
+fn a_trust_read_refused_during_an_update_is_read_again_on_the_next_daemon() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let mut command = fixture.base_command();
+    command
+        .args(["--print", "--verbose", "--session"])
+        .arg(fixture.session.id.to_string())
+        .arg("test input");
+    let server = std::thread::spawn(move || {
+        let trust_read = |stream: &mut BufReader<UnixStream>, id: SessionId| {
+            let request = read_any(stream);
+            assert!(
+                matches!(request.action, ClientAction::GetProjectTrust { session_id } if session_id == id),
+                "expected the trust read, got {:?}",
+                request.action
+            );
+            request
+        };
+        let mut stream = fixture.open();
+        fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
+        let request = trust_read(&mut stream, fixture.session.id);
+        refuse(
+            &mut stream,
+            &request,
+            ProtocolError::new(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED),
+        );
+        drop(stream);
+        let Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let fixture = Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        };
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
+        let request = trust_read(&mut stream, fixture.session.id);
+        reply(&mut stream, &request, untrusted_project(fixture.session.id));
+        fixture.branch(&mut stream);
+        let (mut stream, run, request) =
+            fixture.turn(stream, Message::text(Role::User, "test input"));
+        let ClientAction::StartTurn(turn) = &request.action else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, receipt(turn.id, &run));
+        loop {
+            let request = read(&mut stream);
+            match request.action {
+                ClientAction::ReadEvents { .. } => {
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![
+                            node(
+                                &run,
+                                12,
+                                NodePayload::Message(Message::text(
+                                    Role::Assistant,
+                                    "after the update",
+                                )),
+                            ),
+                            ended(&run, 13, RunState::Completed),
+                        ]),
+                    );
+                    break;
+                }
+                ClientAction::GetTurnPreview { .. } => {
+                    reply(&mut stream, &request, ServerResult::TurnPreview(None))
+                }
+                action => panic!("unexpected request {action:?}"),
+            }
+        }
+        drop(fixture);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "after the update\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n{}\n",
+            quip_runtime::chat_setup::UNTRUSTED_NOTICE
+        )
+    );
+}
+
+/// A `--session` launch that starts after an update has stopped the old
+/// daemon looks the chat up only once the next daemon answers. It waits
+/// for that daemon, saying so as print mode says its own waits, instead of
+/// exiting 8 at once, and the turn then runs there.
+#[test]
+fn a_session_launch_that_starts_during_an_update_waits_for_the_next_daemon() {
+    for json in [false, true] {
+        let fixture = Fixture::new();
+        updating_service(&fixture);
+        let mut command = fixture.base_command();
+        command
+            .args(if json {
+                ["--json"].as_slice()
+            } else {
+                ["--print", "--verbose"].as_slice()
+            })
+            .arg("--session")
+            .arg(fixture.session.id.to_string())
+            .arg("test input");
+        // No daemon listens when the launch starts.
+        let Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        } = fixture;
+        drop(listener);
+        let socket = directory.path().join("daemon.sock");
+        std::fs::remove_file(&socket).unwrap();
+        let mut launch = watch(command, json);
+        // The next daemon listens only once the launch says it waits.
+        let first = launch.first_line();
+        if json {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&first).unwrap(),
+                serde_json::json!({"version": 1, "type": "status", "state": "daemon_updating", "revision": "1e0240e8"})
+            );
+        } else {
+            assert_eq!(first, "quip: Updating Quip to 1e0240e8…");
+        }
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let fixture = Fixture {
+                directory,
+                listener,
+                session,
+                branch,
+            };
+            // The lookup's connection, then print mode's own.
+            let (mut stream, run, request) = fixture.prepare(
+                fixture.open(),
+                Message::text(Role::User, "test input"),
+                true,
+            );
+            let ClientAction::StartTurn(turn) = &request.action else {
+                unreachable!()
+            };
+            reply(&mut stream, &request, receipt(turn.id, &run));
+            loop {
+                let request = read(&mut stream);
+                match request.action {
+                    ClientAction::ReadEvents { .. } => {
+                        reply(
+                            &mut stream,
+                            &request,
+                            ServerResult::Events(vec![
+                                node(
+                                    &run,
+                                    12,
+                                    NodePayload::Message(Message::text(
+                                        Role::Assistant,
+                                        "after the update",
+                                    )),
+                                ),
+                                ended(&run, 13, RunState::Completed),
+                            ]),
+                        );
+                        break;
+                    }
+                    ClientAction::GetTurnPreview { .. } => {
+                        reply(&mut stream, &request, ServerResult::TurnPreview(None))
+                    }
+                    action => panic!("unexpected request {action:?}"),
+                }
+            }
+            drop(fixture);
+        });
+        let (status, stdout, stderr) = launch.finish();
+        server.join().unwrap();
+        assert!(status.success(), "json: {json}: {stderr}");
+        if json {
+            // The states come first, as status records.
+            let records: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                records[0],
+                serde_json::json!({"version": 1, "type": "status", "state": "daemon_updating", "revision": "1e0240e8"})
+            );
+            assert_eq!(
+                records[1],
+                serde_json::json!({"version": 1, "type": "status", "state": "daemon_reconnected"})
+            );
+            assert_eq!(records[2]["type"], "session_start");
+            assert_eq!(stderr, "");
+        } else {
+            assert_eq!(stdout, "after the update\n");
+            assert_eq!(
+                stderr,
+                "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+            );
+        }
+    }
+}
+
+/// A `--fork` launch that waited through an update and then finds no
+/// chat on the next daemon stops at once with the reference CLI's words,
+/// exit 1, without another wait, and says first that the daemon is back,
+/// as print mode says once its own connection is made: a line in text
+/// mode, a `daemon_reconnected` record in JSON mode.
+#[test]
+fn a_launch_that_waited_then_finds_no_chat_says_the_daemon_is_back_and_stops() {
+    for json in [false, true] {
+        let fixture = Fixture::new();
+        updating_service(&fixture);
+        let id = SessionId::new().to_string();
+        let mut command = fixture.base_command();
+        command
+            .args(if json {
+                ["--json"].as_slice()
+            } else {
+                ["--print", "--verbose"].as_slice()
+            })
+            .args(["--fork", &id, "test input"]);
+        let Fixture {
+            directory,
+            listener,
+            ..
+        } = fixture;
+        drop(listener);
+        let socket = directory.path().join("daemon.sock");
+        std::fs::remove_file(&socket).unwrap();
+        let mut launch = watch(command, json);
+        launch.first_line();
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut stream = accept(&listener);
+            let request = read(&mut stream);
+            assert!(
+                matches!(&request.action, ClientAction::ResolveSession { .. }),
+                "{:?}",
+                request.action
+            );
+            reply(&mut stream, &request, ServerResult::SessionMatch(None));
+            let mut line = String::new();
+            assert_eq!(stream.read_line(&mut line).unwrap(), 0, "{line}");
+            // No other connection follows.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(listener.accept().is_err());
+            drop(directory);
+        });
+        let (status, stdout, stderr) = launch.finish();
+        server.join().unwrap();
+        assert_eq!(status.code(), Some(1), "json: {json}: {stderr}");
+        let missing = format!("No session found matching '{id}'\n");
+        if json {
+            let records: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                records,
+                [
+                    serde_json::json!({"version": 1, "type": "status", "state": "daemon_updating", "revision": "1e0240e8"}),
+                    serde_json::json!({"version": 1, "type": "status", "state": "daemon_reconnected"}),
+                ]
+            );
+            assert_eq!(stderr, missing);
+        } else {
+            assert_eq!(stdout, "");
+            assert_eq!(
+                stderr,
+                format!(
+                    "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n{missing}"
+                )
+            );
+        }
+    }
+}
+
+/// A `--session` lookup that the daemon refuses because it drains to stop,
+/// before the model flags and again when the chat opens, is made again on
+/// the daemon that starts next, after the launch says it waits, and the
+/// turn runs there.
+#[test]
+fn a_lookup_refused_as_the_daemon_drains_is_made_again_on_the_next_daemon() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let mut command = fixture.base_command();
+    command
+        .args(["--print", "--verbose", "--session"])
+        .arg(fixture.session.id.to_string())
+        .arg("test input");
+    let server = std::thread::spawn(move || {
+        // The lookup before the model flags, then the one as the chat opens.
+        for _ in 0..2 {
+            let mut stream = accept(&fixture.listener);
+            let request = read(&mut stream);
+            assert!(
+                matches!(&request.action, ClientAction::ResolveSession { .. }),
+                "{:?}",
+                request.action
+            );
+            refuse(
+                &mut stream,
+                &request,
+                ProtocolError::new(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED),
+            );
+        }
+        let Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let fixture = Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        };
+        let (mut stream, run, request) = fixture.prepare(
+            fixture.open(),
+            Message::text(Role::User, "test input"),
+            true,
+        );
+        let ClientAction::StartTurn(turn) = &request.action else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, receipt(turn.id, &run));
+        loop {
+            let request = read(&mut stream);
+            match request.action {
+                ClientAction::ReadEvents { .. } => {
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![
+                            node(
+                                &run,
+                                12,
+                                NodePayload::Message(Message::text(
+                                    Role::Assistant,
+                                    "after the update",
+                                )),
+                            ),
+                            ended(&run, 13, RunState::Completed),
+                        ]),
+                    );
+                    break;
+                }
+                ClientAction::GetTurnPreview { .. } => {
+                    reply(&mut stream, &request, ServerResult::TurnPreview(None))
+                }
+                action => panic!("unexpected request {action:?}"),
+            }
+        }
+        drop(fixture);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "after the update\n"
+    );
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+}
+
+#[test]
+fn print_mode_follows_its_turn_from_the_next_daemon_after_a_restart() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let mut command = fixture.command(false);
+    command.arg("--verbose");
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        // The daemon stops while the turn runs, before it answers.
+        drop(stream);
+        let Fixture {
+            directory,
+            listener,
+            ..
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let mut stream = accept(&listener);
+        let request = read(&mut stream);
+        // The turn is followed from the cursor its receipt gave.
+        assert!(
+            matches!(request.action, ClientAction::ReadEvents { after: 9, .. }),
+            "{:?}",
+            request.action
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(
+                    &run,
+                    12,
+                    NodePayload::Message(Message::text(Role::Assistant, "after the restart")),
+                ),
+                ended(&run, 13, RunState::Completed),
+            ]),
+        );
+        drop(directory);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "after the restart\n"
+    );
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+}
+
+#[test]
+fn a_stopped_service_says_to_start_it_instead_of_a_foreground_daemon() {
+    let fixture = Fixture::new();
+    let config = fixture.directory.path().join("config");
+    std::fs::create_dir_all(config.join("service")).unwrap();
+    std::fs::write(
+        config.join("service/owner.json"),
+        serde_json::json!({
+            "current": {"installed": true, "enabled": false, "inhibited": true},
+            "pending": null,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let Fixture {
+        directory,
+        listener,
+        session,
+        ..
+    } = fixture;
+    drop(listener);
+    std::fs::remove_file(directory.path().join("daemon.sock")).unwrap();
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"))
+        .env_remove("HOME")
+        .stdin(Stdio::null())
+        .arg("--state-dir")
+        .arg(directory.path())
+        .arg("--config-dir")
+        .arg(&config)
+        .args(["--print", "--session"])
+        .arg(session.id.to_string())
+        .arg("task")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "unreachable");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // The path may be the temporary directory's canonical form.
+    assert!(
+        stderr.starts_with("quip: could not connect to the Quip daemon at /")
+            && stderr.contains("daemon.sock: "),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .trim_end()
+            .ends_with("the Quip daemon is stopped; run `quip start`"),
+        "{stderr}"
+    );
+}
+
+/// A new chat asked for while the daemon drains for an update is created
+/// on the next daemon by the same command, which a daemon that had taken it
+/// would answer from its receipt, and the turn follows.
+#[test]
+fn a_new_chat_asked_for_during_an_update_is_created_by_the_same_command_on_the_next_daemon() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let cwd = fixture.directory.path().canonicalize().unwrap();
+    let mut command = fixture.base_command();
+    command
+        .current_dir(&cwd)
+        .args(["--print", "--verbose", "test input"]);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let first = read(&mut stream);
+        let ClientAction::Execute(create) = first.action.clone() else {
+            panic!("expected the new chat first, got {:?}", first.action);
+        };
+        let Command::CreateSession { id, cwd: asked, .. } = &create.command else {
+            panic!("expected CreateSession, got {:?}", create.command);
+        };
+        assert_eq!(std::path::Path::new(asked), cwd);
+        // The old daemon drains to stop and refuses it, then goes.
+        refuse(
+            &mut stream,
+            &first,
+            ProtocolError::new(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED),
+        );
+        drop(stream);
+        let Fixture {
+            directory,
+            listener,
+            mut session,
+            branch,
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let mut stream = accept(&listener);
+        let again = read(&mut stream);
+        let ClientAction::Execute(retried) = &again.action else {
+            panic!("expected the same new chat again, got {:?}", again.action);
+        };
+        assert_eq!(**retried, *create, "the same command, with its ID");
+        session.id = *id;
+        session.root_id = *id;
+        session.cwd = cwd.to_str().unwrap().into();
+        let branch = Branch {
+            session_id: *id,
+            ..branch
+        };
+        reply(
+            &mut stream,
+            &again,
+            ServerResult::Command(Box::new(CommandOutcome {
+                command_id: create.id,
+                first_event: 1,
+                last_event: 2,
+                result: CommandResult::Session(session.clone()),
+            })),
+        );
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetBranch { branch_id } if branch_id == branch.id),
+            "{:?}",
+            request.action
+        );
+        reply(&mut stream, &request, ServerResult::Branch(branch.clone()));
+        let request = read(&mut stream);
+        let ClientAction::StartTurn(turn) = &request.action else {
+            panic!("expected the turn, got {:?}", request.action);
+        };
+        let Command::BeginTurn { id: run_id, .. } = turn.command else {
+            panic!("expected BeginTurn");
+        };
+        let run = Run {
+            id: run_id,
+            session_id: session.id,
+            branch_id: branch.id,
+            epoch: 1,
+            state: RunState::Running,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+            final_response: None,
+            model_retry: None,
+        };
+        reply(&mut stream, &request, receipt(turn.id, &run));
+        loop {
+            let request = read(&mut stream);
+            match request.action {
+                ClientAction::ReadEvents { .. } => {
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![
+                            node(
+                                &run,
+                                12,
+                                NodePayload::Message(Message::text(
+                                    Role::Assistant,
+                                    "in the new chat",
+                                )),
+                            ),
+                            ended(&run, 13, RunState::Completed),
+                        ]),
+                    );
+                    break;
+                }
+                ClientAction::GetTurnPreview { .. } => {
+                    reply(&mut stream, &request, ServerResult::TurnPreview(None))
+                }
+                action => panic!("unexpected request {action:?}"),
+            }
+        }
+        drop(directory);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "in the new chat\n"
+    );
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+}
+
+/// A connection that drops once and comes straight back, with the daemon
+/// still running, showed no state, so print mode says nothing about it.
+#[test]
+fn a_connection_that_drops_and_returns_at_once_says_nothing() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    command.arg("--verbose");
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        // This connection closes; the daemon keeps listening.
+        drop(stream);
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::ReadEvents { after: 9, .. }),
+            "{:?}",
+            request.action
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(
+                    &run,
+                    12,
+                    NodePayload::Message(Message::text(Role::Assistant, "after the drop")),
+                ),
+                ended(&run, 13, RunState::Completed),
+            ]),
+        );
+        drop(fixture);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "after the drop\n"
+    );
+    assert_eq!(stderr, "");
 }

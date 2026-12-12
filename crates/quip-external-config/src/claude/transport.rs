@@ -4,7 +4,8 @@
 //!
 //! The rule reads the resolver's reason code, the first credential,
 //! endpoint or transport variable that comes from the env block of the
-//! user's Claude settings, and Quip's own settings. It runs nothing;
+//! user's Claude settings (or their `apiKeyHelper`, when it fills a slot),
+//! and Quip's own settings. It runs nothing;
 //! [`TransportChoice::Refine`] asks the caller for an explicit
 //! `claude auth status --json` check first.
 
@@ -141,6 +142,48 @@ impl LoginKind {
     pub fn on_by_default(self) -> bool {
         matches!(self, Self::Subscription | Self::SetupToken)
     }
+
+    /// The kind as the status and `quip provider` name it: `subscription`,
+    /// `setup_token`, `keychain_key`, …, and `forced` for a usable
+    /// credential the transport serves because `transport =
+    /// "claude-session"` asks for it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Direct => "forced",
+            Self::Subscription => "subscription",
+            Self::SetupToken => "setup_token",
+            Self::KeychainKey => "keychain_key",
+            Self::HelperNotYet => "helper_not_yet",
+            Self::ProfileNotYet => "profile_not_yet",
+            Self::NoUsableCredential => "no_usable_credential",
+            Self::Unknown => "unknown",
+            Self::SignedOut => "signed_out",
+            Self::NotEligible => "not_eligible",
+        }
+    }
+
+    /// The login the transport uses, as `/model`, `/login` and `quip
+    /// provider show` name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "your Claude Code configuration, forced",
+            Self::Subscription => "Claude subscription",
+            Self::SetupToken => "Claude subscription token (CLAUDE_CODE_OAUTH_TOKEN)",
+            Self::KeychainKey => "API key in Claude Code's credential store",
+            Self::HelperNotYet => "apiKeyHelper, run by Claude Code",
+            Self::ProfileNotYet => "Anthropic profile, read by Claude Code",
+            Self::NoUsableCredential | Self::Unknown => "no login Quip can name",
+            Self::SignedOut => "signed out",
+            Self::NotEligible => "not usable on this transport",
+        }
+    }
+
+    /// Model requests across chats when `max_concurrent` is 0 (CT §13): 2
+    /// for the subscription kinds, whose plan limits agents and goals
+    /// could exhaust, 4 otherwise.
+    pub fn default_permits(self) -> u32 {
+        if self.on_by_default() { 2 } else { 4 }
+    }
 }
 
 /// How to run one session.
@@ -152,7 +195,8 @@ pub struct SessionPlan {
     pub notice: bool,
     /// Set when the session loads user settings, with the user-config
     /// profile, because this variable comes from the env block of user
-    /// settings and the user's `setting_sources` would leave it out:
+    /// settings, or `apiKeyHelper` from user settings fills a slot, and
+    /// the user's `setting_sources` would leave it out:
     /// [`crate::guidance::CLAUDE_SESSION_USER_SETTINGS`].
     pub user_settings: Option<&'static str>,
 }
@@ -194,7 +238,8 @@ impl SessionHint {
 
 /// Chooses the transport. `user_settings` is the first credential, endpoint
 /// or transport variable whose value comes from the env block of user
-/// settings (`ClaudeCredentials::session_user_settings`): a session without
+/// settings, or `apiKeyHelper` when the helper of user settings fills a
+/// slot (`ClaudeCredentials::session_user_settings`): a session without
 /// user setting sources wouldn't see it, and would use another credential or
 /// endpoint than the user's `claude`.
 pub fn choose(
@@ -247,9 +292,10 @@ fn plan(
         _ => (SessionProfile::UserConfig, policy.setting_sources),
     };
     // So does a credential, endpoint or transport value that comes from
-    // them, or the session would send another credential, or send it
-    // elsewhere, than the user's `claude` does. Only the user's own config
-    // dir has those settings.
+    // them, and a usable credential from their helper (forced), or the
+    // session would send another credential, or send it elsewhere, than the
+    // user's `claude` does. Only the user's own config dir has those
+    // settings.
     let (profile, setting_sources, user_settings) = match user_settings {
         Some(variable) if setting_sources == SettingSources::None => (
             SessionProfile::UserConfig,

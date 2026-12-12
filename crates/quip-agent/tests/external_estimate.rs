@@ -26,6 +26,8 @@ fn projection(messages: Vec<Message>) -> NativeProjection {
         excerpted_mail: None,
         import_notices: Vec::new(),
         import_ends: Vec::new(),
+        provenance: Vec::new(),
+        mail_bodies: Default::default(),
     }
 }
 

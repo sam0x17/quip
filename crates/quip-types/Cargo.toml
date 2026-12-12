@@ -11,10 +11,24 @@ documentation = "https://docs.rs/quip-types"
 keywords = ["agent", "llm", "protocol", "coding-agent", "quip"]
 categories = ["development-tools", "artificial-intelligence"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # The notice budget test scans the repository's files and needs the
+    # workspace; it runs in CI, not from the package.
+    "!tests/notice_budget.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true
+
+[features]
+# Test-only fault points (src/fault.rs). Enable it only from a development
+# dependency, so that no ordinary build of a product crate contains it.
+fault-injection = []
 
 [dependencies]
 base64 = "0.22.1"

@@ -122,6 +122,7 @@ impl Fixture {
                 cwd: self.directory.path().to_str().unwrap().into(),
                 name: "supervisor test".into(),
                 environment: Some(environment),
+                tools: None,
             })
             .await
         else {
@@ -721,15 +722,21 @@ done
         },
     );
     let cancellation = Cancellation::new();
+    let trust = crate::trust::TrustContext {
+        session_id: session,
+        cwd: cwd.clone(),
+        environment: environment.to_vec(),
+        ephemeral: None,
+    };
     let mcp = fixture
         .supervisor
         .mcp
-        .for_turn(session, lease, &environment, false);
+        .for_turn(session, lease, &environment, false, trust);
     let extensions =
         fixture
             .supervisor
             .extensions
-            .for_turn(session, lease, &cwd, &environment, false);
+            .for_turn(session, lease, &cwd, &environment, None);
     for tools in [&mcp, &extensions] {
         assert!(tools.definitions(&cancellation).await.is_empty());
         assert_eq!(tools.revision(), None);
@@ -846,6 +853,7 @@ impl PermissionGoal {
                 cwd: fixture.directory.path().to_str().unwrap().into(),
                 name: "permission watch".into(),
                 environment: None,
+                tools: None,
             })
             .await
         else {

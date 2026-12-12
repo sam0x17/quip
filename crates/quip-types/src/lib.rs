@@ -25,9 +25,11 @@ mod tool_selection;
 mod tool_target;
 mod transfer;
 mod trust;
+pub mod untrusted;
 
 pub mod skill_block;
 
+pub mod fault;
 pub mod image;
 pub mod rpc;
 
@@ -78,16 +80,43 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// handshake to know its daemon serves them. Version 9 adds the Claude and
 /// Codex models' effort choice, `ChatModelChange::Effort`, a new variant of
 /// a change that the existing `SetChatModels` request carries, along with
-/// `/login`'s Recheck (`CheckProvider`, `ProviderCheck`).
+/// `/login`'s Recheck (`CheckProvider`, `ProviderCheck`). Version 10 adds
+/// the Claude and Codex transports' one-time notices
+/// (`TurnPreview::notices`), which the daemon counts as shown once it hands a
+/// client a preview that holds them, so it relies on the handshake: an older
+/// client would drop a notice that then never comes again. It also adds the
+/// provider's transport, login and plan usage (`ProviderStatus::transport`)
+/// and a Codex pipe item's replay record (`ItemTag::replay`). Version 11
+/// adds per-chat tool flags: the `SetChatTools` command, its `ChatTools`
+/// result, the `ChatToolsChanged` journal event and `CreateSession.tools`,
+/// which an older daemon would drop and so create a restricted chat
+/// unrestricted (cli-flags CF2), and the `GetChatTools` and
+/// `ResolveSession` reads. It also adds the `Environment` pause cause
+/// of an agent whose chat could not run, which an earlier client would show
+/// as a pause by the user (env-robustness ER4), and accepts
+/// `BeginTurn.supersede`, which an earlier daemon refuses, so that a new
+/// turn starts in place of the chat's paused or interrupted one
+/// (env-robustness ER12).
 ///
 /// Capacity requests did not change it: an older daemon answers one with a
 /// decodable `invalid_request`, a newer client reads an older daemon's
 /// engine status without the probe, and an older client ignores it. A bump
 /// would instead refuse every request between a new client and an older
 /// daemon.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
+
+/// The `Busy` refusal of a daemon that has closed admission to stop, as for
+/// an update or `quip restart`. Every daemon with user services words it
+/// this way, so a client can tell it from other busy replies: nothing was
+/// accepted, and the same command ID can go to the daemon that starts next.
+pub const SHUTDOWN_ADMISSION_CLOSED: &str = "daemon admission is closed for shutdown";
+
+/// Whether `error` is a daemon's refusal while it drains to stop.
+pub fn is_shutdown_refusal(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Busy && error.message.starts_with(SHUTDOWN_ADMISSION_CLOSED)
+}
 
 /// Milliseconds since the Unix epoch; supplied by the caller for deterministic tests.
 pub type TimestampMs = u64;

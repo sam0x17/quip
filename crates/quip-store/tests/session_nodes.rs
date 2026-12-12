@@ -19,6 +19,7 @@ fn create(store: &mut Store, name: &str) -> Session {
             cwd: "/synthetic/project".into(),
             name: name.into(),
             environment: Some(EnvironmentId::new()),
+            tools: None,
         },
     ) {
         CommandResult::Session(session) => session,

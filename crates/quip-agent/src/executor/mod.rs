@@ -14,8 +14,10 @@ mod preview;
 mod quip_paths;
 mod refusal;
 mod retry;
+mod selection;
 mod skills;
 mod tools;
+mod waits;
 
 pub use browser::{
     ExternalToolFuture, ExternalToolFuture as BrowserFuture, ExternalTools,
@@ -34,6 +36,7 @@ use model::{Compacted, has_partial, is_capacity};
 pub use model::{ImageSizes, blocked_image_costs, context_costs};
 use notice::Notice;
 pub use notice::PERMISSIONS_NOTE;
+pub(crate) use notice::appends_note;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -45,6 +48,7 @@ use retry::{Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 pub use tools::{answer_permits, tool_effect};
 use tools::{latest_tool_group, pending_calls};
+pub use waits::{QueuePlace, queue_place};
 
 use crate::{
     bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
@@ -56,6 +60,7 @@ use crate::{
         CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
         ProjectionBuilder, SYSTEM_OVERRIDE_SECTION,
     },
+    perf,
 };
 use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelProvider, PartialResponse,
@@ -137,6 +142,13 @@ pub trait Journal: Send + Sync {
     fn controller_notes(&self, _id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
+    /// The saved tool flags of the session and of each of its ancestors, the
+    /// session first and its root last, `None` where a level saved none, as
+    /// [`ToolFilter::resolve`] takes them. An empty chain is a root session
+    /// without flags.
+    fn tool_flag_chain(&self, _id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Lets the engine track work from the moment an executor enters its inference
@@ -194,6 +206,10 @@ pub struct InferenceRoute {
     pub larger_policies: Vec<CompactionPolicy>,
     pub revoked: Cancellation,
     pub assignment: Box<dyn Send>,
+    /// One-time notices for the user, shown before the request goes out,
+    /// such as the Codex pipe's first-use notice (CP §3.4). They never
+    /// block the request.
+    pub notices: Vec<String>,
 }
 
 /// What a router decided for one request.
@@ -294,6 +310,16 @@ pub struct Executor {
     /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
     /// custom prompt; `None` removes the section and restores the base text.
     pub system_override: Option<String>,
+    /// Whether the chat is a delegated agent, whose `untrusted_data`
+    /// section ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+    /// so the sentence comes and goes with the section as `[security]`
+    /// changes before each model request.
+    pub delegated: bool,
+    /// The project instruction files, which follow `custom_system_prompt` in
+    /// its section. Their secured form, with each body's
+    /// `</project_instructions>` escaped, is sent while `[security]` marks
+    /// data, chosen before each model request.
+    pub project_instructions: crate::untrusted::SecuredText,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
@@ -309,6 +335,10 @@ pub struct Executor {
     /// immediately before each tool dispatch. While it is held, the turn
     /// waits without an inference slot until it is ready again.
     pub permission_ceiling: Option<Arc<dyn Fn() -> Ceiling + Send + Sync>>,
+    /// The global `[tools]` settings, sampled with the chat's saved tool
+    /// flags before each model request and each tool dispatch. `None` uses
+    /// the defaults.
+    pub tool_settings: Option<Arc<dyn Fn() -> ToolSettings + Send + Sync>>,
     /// Quip's settings and state directories and the programs it starts
     /// for tools, which `write` and `edit` refuse to change while the
     /// effective permissions are narrower than full access, except the
@@ -325,6 +355,13 @@ pub struct Executor {
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
+    /// `[security]`, sampled before each model request and each tool
+    /// dispatch, so a change applies at the next check. `None` turns every
+    /// defense off (the 0.1.0 request bytes).
+    pub security: Option<Arc<dyn Fn() -> SecurityPreferences + Send + Sync>>,
+    /// The secret behind delimiter IDs. `None` uses a key made for this
+    /// process, so IDs change after a restart.
+    pub marker_key: Option<crate::untrusted::MarkerKey>,
     /// a daemon shares between its runs so each prompt is counted once per
     /// model and request settings. See [`measure_system_costs`].
     pub system_tokens: SystemTokenCache,
@@ -408,9 +445,8 @@ impl Executor {
         options: RunOptions<'_>,
     ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
-        let result = self
-            .execute_inner(lease, cancellation, options, &mut progress)
-            .await;
+        let execution = || self.execute_inner(lease, cancellation, options, &mut progress);
+        let result = perf::run(perf::Kind::Run, execution).await;
         progress.finish(&result);
         result
     }
@@ -459,7 +495,21 @@ impl Executor {
             return self.block(lease, error.to_string()).await;
         }
         let mut image_sizes = ImageSizes::default();
-        let mut initialized_permissions = None;
+        // The permissions and tool selection the context's tools were last
+        // patched for.
+        let mut initialized_scope = None;
+        let mut initialized_security = None;
+        // The control-token spellings the request that wrote the pending
+        // calls neutralised, which their arguments get back before dispatch:
+        // none on a route whose provider neutralises nothing, such as Claude
+        // or Codex. Calls an earlier execution's request wrote, as after a
+        // restart, take the executor's own provider's, since their route is
+        // not known until this execution routes a request.
+        let mut neutralised = if self.current_security().marks() {
+            self.provider.control_tokens()
+        } else {
+            None
+        };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
         let mut notice = Notice::default();
@@ -500,6 +550,12 @@ impl Executor {
                 },
             };
             progress.settings_unread(self.settings_unread().as_deref());
+            let filter = match self.current_tool_filter(run.session_id).await {
+                Ok(filter) => filter,
+                Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
+                Err(error) => return Err(error),
+            };
+            let security = self.current_security();
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -529,7 +585,9 @@ impl Executor {
                         .await;
                 }
             }
-            if initialized_permissions != Some(permissions) {
+            if initialized_scope.as_ref() != Some(&(permissions, filter.clone()))
+                || initialized_security != Some(security)
+            {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
                 } else {
@@ -540,7 +598,8 @@ impl Executor {
                     }
                 };
                 self.system_override_patch(&loaded.projection, &mut patch);
-                self.custom_prompt_patch(&loaded.projection, &mut patch);
+                self.custom_prompt_patch(&loaded.projection, &mut patch, &security);
+                untrusted_section_patch(&loaded.projection, &mut patch, &security, self.delegated);
                 if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
                     return self
                         .block(
@@ -563,12 +622,18 @@ impl Executor {
                         .push(("active_goal".into(), goal_prompt.map(str::to_owned)));
                 }
                 if let Err(error) =
-                    self.skill_index_patch(&loaded.projection, &mut patch, permissions)
+                    self.skill_index_patch(&loaded.projection, &mut patch, permissions, &filter)
                 {
                     return self.block(lease, error.to_string()).await;
                 }
-                self.tool_scope_patch(&loaded.projection, &mut patch, permissions);
-                initialized_permissions = Some(permissions);
+                self.tool_scope_patch(
+                    &loaded.projection,
+                    &mut patch,
+                    (permissions, &filter),
+                    initialized_scope.as_ref(),
+                );
+                initialized_scope = Some((permissions, filter.clone()));
+                initialized_security = Some(security);
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                         .await?;
@@ -609,6 +674,7 @@ impl Executor {
                             prior_tools.pending.get(&call_id),
                             (cancellation.clone(), &stop),
                             answer_tools,
+                            neutralised,
                             progress,
                         )
                         .await?
@@ -640,7 +706,7 @@ impl Executor {
             }
             let external_seen = self.external_revisions();
             let external_patch = self
-                .external_tools_patch(&loaded.projection, &cancellation, permissions)
+                .external_tools_patch(&loaded.projection, &cancellation, permissions, &filter)
                 .await;
             if cancellation.is_cancelled() {
                 return self
@@ -667,9 +733,10 @@ impl Executor {
                     .last()
                     .is_some_and(|message| message.role != Role::User)
                     && matches!(
-                        self.journal
-                            .advance_input(lease, InputBoundary::Request)
-                            .await?,
+                        perf::timed(perf::Kind::Commit, || {
+                            self.journal.advance_input(lease, InputBoundary::Request)
+                        })
+                        .await?,
                         InputAdvance::Appended
                     )
                 {
@@ -680,6 +747,7 @@ impl Executor {
                 return self.end_answer(lease).await;
             }
             progress.phase(TurnPhase::WaitingForModel);
+            let admission_span = perf::span(perf::Kind::Admission);
             // A boundary pause that arrives while the request waits for the
             // engine or a slot stops it there, before it stages mail it would
             // not answer.
@@ -690,7 +758,11 @@ impl Executor {
                         return self.pause(lease, "turn cancelled while waiting for the engine").await;
                     }
                     _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
-                    route = router.route(run.session_id, Some(run.id), self.private) => {
+                    route = waits::named(
+                        progress,
+                        TurnWait::Engine,
+                        router.route(run.session_id, Some(run.id), self.private),
+                    ) => {
                         match route? {
                             Routing::Ready(route) => Some(route),
                             Routing::Blocked(reason) => return self.block(lease, reason).await,
@@ -699,6 +771,9 @@ impl Executor {
                 },
                 None => None,
             };
+            if let Some(route) = &route {
+                progress.notices(route.notices.iter().map(String::as_str));
+            }
             let provider = route
                 .as_ref()
                 .map_or(&self.provider, |route| &route.provider);
@@ -742,7 +817,7 @@ impl Executor {
                 _ = wait_for_engine_revoke(revoked) => {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
-                permit = admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
+                permit = waits::queued(progress, admission) => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
             let mut permit = (slot, inference_lease);
             // Settings that broke while the request waited send it back to
@@ -751,12 +826,27 @@ impl Executor {
                 drop(permit);
                 continue;
             };
-            // Tools of a browser, MCP server or extension allowed, enabled or
-            // changed while the request waited are discovered at the loop
-            // top, never under a permit, so the request then queues again.
-            // Removing those of one switched off needs no discovery: every
-            // pass below does it under the permit.
-            if self.external_tools_changed(permissions, latest, &external_seen) {
+            // Tools of a browser, MCP server or extension allowed, selected,
+            // enabled or changed while the request waited are discovered at
+            // the loop top, never under a permit, so the request then queues
+            // again. Removing those of one switched off needs no discovery:
+            // every pass below does it under the permit.
+            if self
+                .external_tools_changed(
+                    run.session_id,
+                    (permissions, &filter),
+                    latest,
+                    &external_seen,
+                )
+                .await
+            {
+                drop(permit);
+                continue;
+            }
+            // A `[security]` change made while the request waited reaches it
+            // too: the loop top reconciles the system section first, and the
+            // request then queues again.
+            if self.current_security() != security {
                 drop(permit);
                 continue;
             }
@@ -768,12 +858,13 @@ impl Executor {
                     _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     _ = wait_for_engine_revoke(revoked) =>
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
-                    result = gate.check_dispatch() => result,
+                    result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
                 };
                 if let Err(reason) = dispatch {
                     return self.block(lease, reason).await;
                 }
             }
+            admission_span.finish();
             if stop.is_cancelled() {
                 drop(permit);
                 return self.pause(lease, BOUNDARY_PAUSE).await;
@@ -885,11 +976,11 @@ impl Executor {
                 // Every pass: after admission, after a compaction and after a
                 // capacity retry, so a change made while the request waited
                 // reaches it.
-                let prepared_permissions = match self
-                    .recheck_permissions(lease, &mut loaded, &mut initialized_permissions)
+                let (prepared_permissions, prepared_filter) = match self
+                    .recheck_permissions(lease, &mut loaded, &mut initialized_scope)
                     .await?
                 {
-                    coordinated::Recheck::Ready(permissions) => permissions,
+                    coordinated::Recheck::Ready(permissions, filter) => (permissions, filter),
                     coordinated::Recheck::Blocked(reason) => {
                         drop(permit);
                         return self.block(lease, reason).await;
@@ -920,17 +1011,19 @@ impl Executor {
                     .await?;
                 // The request and its costs read the setting once per pass.
                 let block_images = self.images_blocked();
-                let mut costs = if block_images {
-                    blocked_image_costs(&loaded.projection, estimator)
-                } else {
-                    context_costs(
-                        &loaded.projection,
-                        &self.blobs,
-                        provider.image_tokens(),
-                        estimator,
-                        &mut image_sizes,
-                    )
-                };
+                let mut costs = perf::time(perf::Kind::ContextCosts, || {
+                    if block_images {
+                        blocked_image_costs(&loaded.projection, estimator)
+                    } else {
+                        context_costs(
+                            &loaded.projection,
+                            &self.blobs,
+                            provider.image_tokens(),
+                            estimator,
+                            &mut image_sizes,
+                        )
+                    }
+                });
                 let mut options = self.request_options.clone();
                 options.block_images = block_images;
                 if let Some(route) = &route {
@@ -938,6 +1031,8 @@ impl Executor {
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                self.mark_options(&mut options, &security, provider);
+                neutralised = options.control_tokens;
                 let fixed = FixedPrompt::new(
                     provider,
                     route
@@ -1037,10 +1132,12 @@ impl Executor {
                         }
                     }
                 }
+                let mut prepare_span = perf::span(perf::Kind::PrepareRequest);
                 let request =
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
                         Err(error) => {
+                            drop(prepare_span);
                             if matches!(error, bridge::BridgeError::Limit(_))
                                 && !retry.recovered_capacity
                             {
@@ -1098,6 +1195,8 @@ impl Executor {
                     };
                 let estimate = estimator.request_tokens(&loaded.projection, &costs);
                 let fallback = estimate.tokens;
+                prepare_span.items(usize::try_from(fallback).unwrap_or(usize::MAX));
+                prepare_span.finish();
                 let mut input_tokens = fallback;
                 // An external model is counted only without a usage anchor,
                 // and a failed count falls back to the estimate (EP §5.5).
@@ -1110,7 +1209,7 @@ impl Executor {
                         biased;
                         _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
-                        count = provider.count_tokens(&request) => count,
+                        count = perf::timed_with(perf::Kind::CountTokens, || provider.count_tokens(&request), |count| count.input_tokens) => count,
                     };
                     if let (Err(error), Some(gate)) = (&count, gate)
                         && is_capacity(error)
@@ -1244,7 +1343,10 @@ impl Executor {
                     };
                     return self.block(lease, reason).await;
                 }
-                if !self.still_prepared(&loaded.projection, prepared_permissions) {
+                if !self
+                    .still_prepared(&loaded, prepared_permissions, &prepared_filter)
+                    .await
+                {
                     // They changed while the request was prepared or counted.
                     continue;
                 }
@@ -1471,11 +1573,8 @@ impl Executor {
     /// The store checks both and completes the run in one transaction, and
     /// counts the step that ended toward update-only exchanges.
     async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
-        match self
-            .journal
-            .advance_input(lease, InputBoundary::Final)
-            .await?
-        {
+        let advance = || self.journal.advance_input(lease, InputBoundary::Final);
+        match perf::timed(perf::Kind::Commit, advance).await? {
             InputAdvance::Appended => Ok(FinalBoundary::Steered),
             InputAdvance::Mail => Ok(FinalBoundary::Mail),
             InputAdvance::Finished(run) => Self::completed(run).map(FinalBoundary::Finished),
@@ -1575,6 +1674,39 @@ impl Executor {
         }
     }
 
+    /// `[security]` now: the sampler's value, or every defense off.
+    pub(crate) fn current_security(&self) -> SecurityPreferences {
+        self.security
+            .as_ref()
+            .map_or(SecurityPreferences::OFF, |current| current())
+    }
+
+    fn marker_key(&self) -> crate::untrusted::MarkerKey {
+        static PROCESS_KEY: std::sync::OnceLock<crate::untrusted::MarkerKey> =
+            std::sync::OnceLock::new();
+        self.marker_key.clone().unwrap_or_else(|| {
+            PROCESS_KEY
+                .get_or_init(crate::untrusted::MarkerKey::random)
+                .clone()
+        })
+    }
+
+    /// Adds data marking and control-token neutralisation to a request's
+    /// options under `[security]`.
+    fn mark_options(
+        &self,
+        options: &mut RequestOptions,
+        security: &SecurityPreferences,
+        provider: &ModelProvider,
+    ) {
+        options.marking = crate::untrusted::Marking::from_preferences(security, &self.marker_key());
+        options.control_tokens = if security.marks() {
+            provider.control_tokens()
+        } else {
+            None
+        };
+    }
+
     fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
         let previous = projection
             .system
@@ -1593,19 +1725,57 @@ impl Executor {
         }
     }
 
-    fn custom_prompt_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+    fn custom_prompt_patch(
+        &self,
+        projection: &NativeProjection,
+        patch: &mut SystemPatch,
+        security: &SecurityPreferences,
+    ) {
         let previous = projection
             .system
             .sections
             .iter()
             .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
-            .map(|(_, value)| value);
-        let desired = (!self.custom_system_prompt.is_empty()).then_some(&self.custom_system_prompt);
-        if previous != desired {
-            patch
-                .sections
-                .push((CUSTOM_PROMPT_SECTION.into(), desired.cloned()));
+            .map(|(_, value)| value.as_str());
+        let instructions = self.project_instructions.form(security.marks());
+        let desired = [self.custom_system_prompt.as_str(), instructions]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let desired = (!desired.is_empty()).then_some(desired);
+        if previous != desired.as_deref() {
+            patch.sections.push((CUSTOM_PROMPT_SECTION.into(), desired));
         }
+    }
+}
+
+/// Reconciles the `untrusted_data` section with `[security]`. A delegated
+/// agent's ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+/// so the sentence comes and goes with the section.
+fn untrusted_section_patch(
+    projection: &NativeProjection,
+    patch: &mut SystemPatch,
+    security: &SecurityPreferences,
+    delegated: bool,
+) {
+    let name = crate::untrusted::SECTION_NAME;
+    let previous = projection
+        .system
+        .sections
+        .iter()
+        .find(|(section, _)| section == name)
+        .map(|(_, value)| value.as_str());
+    let desired = security.section().then(|| {
+        let mut text = crate::untrusted::section_text(security.marks());
+        if delegated {
+            text.push_str("\n\n");
+            text.push_str(crate::untrusted::CHILD_SENTENCE);
+        }
+        text
+    });
+    if previous != desired.as_deref() {
+        patch.sections.push((name.into(), desired));
     }
 }
 

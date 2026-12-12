@@ -292,6 +292,144 @@ fn the_pirate_face_fallback_is_on_unless_the_file_turns_it_off() {
     assert!(restored.settings.pirate_face_fallback);
 }
 
+/// `[tools]` joins schema 1 as an addition: absent and default it is never
+/// written, `settings set` edits its leaves in place, and a list that names
+/// a tool other than a built-in one in `tools.default`, or an unknown key,
+/// is refused with the file left as it was.
+#[test]
+fn the_tools_table_is_an_addition_set_by_leaf_and_checked_before_saving() {
+    assert!(Settings::default().tools.is_default());
+    let plain = Settings::from_toml(COMMENTED).unwrap();
+    assert!(plain.tools.is_default());
+    assert!(!plain.to_toml().unwrap().contains("[tools]"));
+    let document = format!(
+        "{COMMENTED}\n# Tools every chat may use.\n[tools]\ndefault = [\"read\", \"+grep\", \"-read\"]\nexclude = [\"mcp__github__*\"] # No GitHub.\n"
+    );
+    let settings = Settings::from_toml(&document).unwrap();
+    assert_eq!(
+        settings.tools.default.as_deref(),
+        Some(&["read".to_owned(), "+grep".into(), "-read".into()][..])
+    );
+    assert_eq!(settings.tools.exclude, ["mcp__github__*"]);
+    assert_eq!(settings.tools.default_tools(), ["grep"]);
+    assert_eq!(
+        Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
+        settings
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), COMMENTED);
+    let excluded = store
+        .set(&saved.stamp, "tools.exclude", Some(r#"["bash"]"#))
+        .unwrap();
+    assert_eq!(excluded.settings.tools.exclude, ["bash"]);
+    assert!(excluded.toml.contains("[tools]\nexclude = [\"bash\"]\n"));
+    assert!(excluded.toml.contains("# End of local settings."));
+    let empty_default = store
+        .set(&excluded.stamp, "tools.default", Some("[]"))
+        .unwrap();
+    assert_eq!(empty_default.settings.tools.default, Some(Vec::new()));
+    assert!(empty_default.settings.tools.default_tools().is_empty());
+
+    let before = fs::read(settings_file(root.path())).unwrap();
+    for value in [r#"["agent_spawn"]"#, r#"["+mcp__x"]"#, r#"["Read"]"#] {
+        let error = store
+            .set(&empty_default.stamp, "tools.default", Some(value))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid settings: tools.default names built-in tools (read, bash, edit, write, \
+             grep, find, ls); use tools.exclude for other tools",
+            "{value}"
+        );
+    }
+    for (value, message) in [
+        (
+            r#"[" bash"]"#,
+            "tools.exclude entries must not start or end with whitespace",
+        ),
+        (
+            r#"[""]"#,
+            "tools.exclude entries must be nonempty single lines of at most 256 bytes",
+        ),
+    ] {
+        let error = store
+            .set(&empty_default.stamp, "tools.exclude", Some(value))
+            .unwrap_err();
+        assert_eq!(error.to_string(), format!("invalid settings: {message}"));
+    }
+    let unknown = format!("{}allow = [\"read\"]\n", empty_default.toml);
+    let error = store
+        .update_document(&empty_default.stamp, &unknown)
+        .unwrap_err();
+    assert!(
+        matches!(&error, SettingsError::UnknownSetting(key) if key == "allow"),
+        "{error}"
+    );
+    assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
+
+    // Unsetting both keys keeps the table's header, and any comment on it,
+    // as for the other tables, and the defaults apply.
+    let commented = store
+        .update_document(
+            &empty_default.stamp,
+            &empty_default
+                .toml
+                .replace("[tools]\n", "# Tools every chat may use.\n[tools]\n"),
+        )
+        .unwrap();
+    let cleared = store.set(&commented.stamp, "tools.default", None).unwrap();
+    let cleared = store.set(&cleared.stamp, "tools.exclude", None).unwrap();
+    assert!(cleared.settings.tools.is_default());
+    assert!(
+        cleared
+            .toml
+            .contains("# Tools every chat may use.\n[tools]\n"),
+        "{}",
+        cleared.toml
+    );
+    assert!(!cleared.toml.contains("exclude"));
+    assert!(cleared.toml.contains("# End of local settings."));
+
+    // Without a comment, unsetting the last key removes the header too, as
+    // a build before `[tools]` refuses even an empty one, and a later whole
+    // save does not bring it back.
+    let excluded = store
+        .set(&cleared.stamp, "tools.exclude", Some(r#"["bash"]"#))
+        .unwrap();
+    let bare = store
+        .update_document(
+            &excluded.stamp,
+            &excluded
+                .toml
+                .replace("# Tools every chat may use.\n[tools]\n", "[tools]\n"),
+        )
+        .unwrap();
+    assert!(bare.toml.contains("[tools]\nexclude"), "{}", bare.toml);
+    let unset = store.set(&bare.stamp, "tools.exclude", None).unwrap();
+    assert!(!unset.toml.contains("[tools]"), "{}", unset.toml);
+    assert!(unset.toml.contains("# End of local settings."));
+    let mut settings = unset.settings.clone();
+    settings.external_editor = Some("vi".into());
+    let saved = store.update(&unset.stamp, settings).unwrap();
+    assert!(!saved.toml.contains("[tools]"), "{}", saved.toml);
+    // A whole save that leaves an empty, uncommented `[tools]` drops it.
+    let empty = store
+        .update_document(
+            &saved.stamp,
+            &saved.toml.replace(
+                "# End of local settings.",
+                "[tools]\n\n# End of local settings.",
+            ),
+        )
+        .unwrap();
+    assert!(empty.toml.contains("[tools]"));
+    let mut settings = empty.settings.clone();
+    settings.external_editor = Some("nano".into());
+    let saved = store.update(&empty.stamp, settings).unwrap();
+    assert!(!saved.toml.contains("[tools]"), "{}", saved.toml);
+}
+
 #[test]
 fn documents_up_to_eight_mebibytes_are_accepted() {
     assert_eq!(MAX_SETTINGS_BYTES, 8 * 1024 * 1024);
@@ -353,4 +491,29 @@ fn applied_records_keep_their_own_format_version() {
     fs::write(&path, &bytes).unwrap();
     assert!(store.load_applied(&state).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn an_external_endpoint_can_name_the_llama_cpp_wire_format() {
+    use quip_runtime::{ExecutionSettings, ExternalProtocol};
+    let base = "schema_version = 1\nrevision = 0\n\n[execution]\nmode = \"external_qwen\"\nendpoint = \"http://127.0.0.1:8090/v1/chat/completions\"\nmodel = \"m\"\n";
+    let plain = Settings::from_toml(base).unwrap();
+    let ExecutionSettings::ExternalQwen(external) = &plain.execution else {
+        panic!("external settings");
+    };
+    assert_eq!(external.protocol, ExternalProtocol::OpenAi);
+    // The default is never written, so older binaries still read the file.
+    assert!(!plain.to_toml().unwrap().contains("protocol"));
+    let llama = Settings::from_toml(&format!("{base}protocol = \"llama_cpp\"\n")).unwrap();
+    let ExecutionSettings::ExternalQwen(external) = &llama.execution else {
+        panic!("external settings");
+    };
+    assert_eq!(external.protocol, ExternalProtocol::LlamaCpp);
+    assert!(
+        llama
+            .to_toml()
+            .unwrap()
+            .contains("protocol = \"llama_cpp\"")
+    );
+    assert!(Settings::from_toml(&format!("{base}protocol = \"grpc\"\n")).is_err());
 }

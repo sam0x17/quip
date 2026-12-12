@@ -2,8 +2,12 @@
 #![doc = include_str!("../README.md")]
 
 mod assembler;
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 pub mod catalog;
 mod classify;
+pub mod control_tokens;
 pub mod download;
 pub mod external;
 #[cfg(feature = "mirror")]
@@ -23,5 +27,7 @@ pub mod wire;
 pub use classify::MAX_RETRY_AFTER_MS;
 pub use model_provider::ModelProvider;
 pub use provider::{CompletionStream, EndpointConfig, OpenAiProvider, ProxyPolicy};
-pub use request::{ChatAssistant, CompletionRequest, ImageSource, RequestMessage, UserContent};
+pub use request::{
+    ChatAssistant, CompletionRequest, ImageFrame, ImageSource, RequestMessage, UserContent,
+};
 pub use types::*;

@@ -28,6 +28,8 @@ mod browser;
 mod builtin_skills;
 #[path = "turn_execution/chat_models.rs"]
 mod chat_models;
+#[path = "turn_execution/chat_references.rs"]
+mod chat_references;
 #[path = "turn_execution/chat_setup.rs"]
 mod chat_setup;
 #[path = "turn_execution/child_permissions.rs"]
@@ -56,6 +58,8 @@ mod permission_goals;
 mod permission_notes;
 #[path = "turn_execution/permissions_live.rs"]
 mod permissions_live;
+#[path = "turn_execution/project_trust.rs"]
+mod project_trust;
 #[path = "turn_execution/provider_checks.rs"]
 mod provider_checks;
 #[path = "turn_execution/quip_paths.rs"]
@@ -72,12 +76,34 @@ mod retry;
 mod settings;
 #[path = "turn_execution/settings_reads.rs"]
 mod settings_reads;
+#[path = "turn_execution/supersede.rs"]
+mod supersede;
 #[path = "turn_execution/system_files.rs"]
 mod system_files;
 #[path = "turn_execution/tool_patch.rs"]
 mod tool_patch;
+#[path = "turn_execution/tool_selection.rs"]
+mod tool_selection;
 #[path = "turn_execution/tool_summaries.rs"]
 mod tool_summaries;
+
+/// What a tool result's model-visible `text` holds without the
+/// `<untrusted-ID …>` and `</untrusted-ID>` delimiters that enclose every
+/// tool result Quip does not write itself under the default `[security]`
+/// settings: the data, then anything Quip put after the footer, such as an
+/// agent permissions note. Text without a delimiter is returned as it is.
+fn without_delimiters(text: &str) -> String {
+    let Some(rest) = text.strip_prefix("<untrusted-") else {
+        return text.to_owned();
+    };
+    let id = &rest[..rest.find([' ', '>']).expect("delimiter header")];
+    let footer = format!("\n</untrusted-{id}>");
+    let (_, body) = rest.split_once('\n').expect("delimiter header line");
+    let (data, after) = body
+        .split_once(&footer)
+        .unwrap_or_else(|| panic!("unclosed delimiter: {text}"));
+    format!("{data}{after}")
+}
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)
@@ -210,6 +236,7 @@ impl Fixture {
                 cwd: self.cwd.to_string_lossy().into_owned(),
                 name: String::new(),
                 environment: None,
+                tools: None,
             })),
             environment: InlineEnvironment(String::new()),
         }
@@ -248,6 +275,7 @@ impl Fixture {
                 cwd: self.cwd.to_str().unwrap().into(),
                 name: "daemon turn fixture".into(),
                 environment: Some(environment),
+                tools: None,
             }))),
         )
         .await;

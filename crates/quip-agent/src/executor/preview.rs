@@ -9,6 +9,9 @@ pub const PREVIEW_TEXT_BYTES: usize = 16 * 1024;
 pub const PREVIEW_THINKING_BYTES: usize = 16 * 1024;
 pub const PREVIEW_ARGUMENT_BYTES: usize = 2 * 1024;
 pub const MAX_PREVIEW_TOOLS: usize = 8;
+/// The most notices an attempt's preview keeps, and the bytes of each.
+pub const MAX_PREVIEW_NOTICES: usize = 8;
+pub const PREVIEW_NOTICE_BYTES: usize = 8 * 1024;
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Observers receive complete, bounded, ephemeral snapshots. Implementations
@@ -48,9 +51,11 @@ impl Progress {
                     tools: Vec::new(),
                     usage: TokenUsage::default(),
                     truncated: false,
+                    notices: Vec::new(),
                     text_offset: 0,
                     thinking_offset: 0,
                     settings_keys: None,
+                    wait: None,
                 },
                 published: None,
                 dirty: false,
@@ -82,6 +87,31 @@ impl Progress {
         state.preview.thinking_offset = 0;
     }
 
+    /// Adds one-time notices for the user, kept across streams for the
+    /// whole attempt: a notice already there is not added again, and past
+    /// [`MAX_PREVIEW_NOTICES`] the rest are dropped.
+    pub(super) fn notices<'a>(&mut self, notices: impl IntoIterator<Item = &'a str>) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        let mut added = false;
+        for notice in notices {
+            let notice = truncate_notice(notice);
+            let preview = &mut state.preview;
+            if notice.is_empty()
+                || preview.notices.len() >= MAX_PREVIEW_NOTICES
+                || preview.notices.contains(&notice)
+            {
+                continue;
+            }
+            preview.notices.push(notice);
+            added = true;
+        }
+        if added {
+            self.publish(true);
+        }
+    }
+
     pub(super) fn phase(&mut self, phase: TurnPhase) {
         let Some(state) = &mut self.state else {
             return;
@@ -90,7 +120,22 @@ impl Progress {
         if phase != TurnPhase::WaitingForSettings {
             state.preview.settings_keys.clone_from(&state.unread);
         }
+        // A wait is named only while the turn waits for its model request.
+        state.preview.wait = None;
         state.preview.phase = phase;
+        self.publish(true);
+    }
+
+    /// What the turn waits for before its model request goes out, or
+    /// `None`. Publishes only a change.
+    pub(super) fn wait(&mut self, wait: Option<TurnWait>) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        if state.preview.wait == wait {
+            return;
+        }
+        state.preview.wait = wait;
         self.publish(true);
     }
 
@@ -192,6 +237,10 @@ impl Progress {
                 preview.thinking_offset = preview.thinking_offset.saturating_add(dropped);
                 preview.truncated |= dropped != 0;
             }
+            ModelEvent::Notice(notice) => {
+                self.notices([notice.as_str()]);
+                return;
+            }
             // Tool fragments carry their own index, and a seal is never shown.
             ModelEvent::Boundary(_) | ModelEvent::Seal(_) => return,
         }
@@ -284,6 +333,15 @@ impl Progress {
             self.state = None;
         }
     }
+}
+
+/// A notice cut to [`PREVIEW_NOTICE_BYTES`] at a character boundary.
+fn truncate_notice(notice: &str) -> String {
+    let mut end = notice.len().min(PREVIEW_NOTICE_BYTES);
+    while !notice.is_char_boundary(end) {
+        end -= 1;
+    }
+    notice[..end].to_owned()
 }
 
 /// Appends `text`, keeping at most `limit` bytes from the end and cutting on
@@ -514,5 +572,50 @@ mod tests {
             let encoded = serde_json::to_string(preview).unwrap();
             assert!(!encoded.contains("SIG-NEVER-PREVIEWED"));
         }
+    }
+
+    #[test]
+    fn notices_are_kept_once_bounded_and_across_streams_and_publish_at_once() {
+        let recorder = Arc::new(Snapshots::default());
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let mut progress = Progress::new(lease, Some(recorder.clone()));
+        progress.notices(["Quip is using the Codex pipe.", ""]);
+        let first = recorder.0.lock().unwrap().last().unwrap().notices.clone();
+        assert_eq!(first, ["Quip is using the Codex pipe."]);
+
+        progress.generation();
+        progress.event(&ModelEvent::Text("partial".into()));
+        // A stream's notice publishes at once, past the publish interval.
+        progress.event(&ModelEvent::Notice("Codex 0.176.0 is untested.".into()));
+        assert_eq!(
+            recorder.0.lock().unwrap().last().unwrap().notices,
+            [
+                "Quip is using the Codex pipe.",
+                "Codex 0.176.0 is untested."
+            ]
+        );
+        // A retried stream keeps them, and a repeat isn't added again.
+        progress.clear_stream();
+        progress.event(&ModelEvent::Notice("Codex 0.176.0 is untested.".into()));
+        let long = "é".repeat(PREVIEW_NOTICE_BYTES);
+        let many: Vec<String> = (0..MAX_PREVIEW_NOTICES).map(|n| format!("n{n}")).collect();
+        progress.notices(std::iter::once(long.as_str()).chain(many.iter().map(String::as_str)));
+        progress.flush();
+        let last = recorder.0.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last.text, "");
+        assert_eq!(last.notices.len(), MAX_PREVIEW_NOTICES);
+        assert_eq!(
+            last.notices[..2],
+            [
+                "Quip is using the Codex pipe.",
+                "Codex 0.176.0 is untested."
+            ]
+        );
+        assert_eq!(last.notices[2].len(), PREVIEW_NOTICE_BYTES);
+        assert!(last.notices[2].chars().all(|c| c == 'é'));
+        assert_eq!(last.notices[3..], many[..MAX_PREVIEW_NOTICES - 3]);
     }
 }

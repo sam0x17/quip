@@ -145,6 +145,15 @@ impl Source for SettingsSource {
         }
     }
 
+    fn security(&self, paths: &RuntimePaths) -> Option<quip_types::SecurityPreferences> {
+        let store = SettingsStore::open(&paths.config).ok()?;
+        match store.load() {
+            Ok(snapshot) => Some(snapshot.settings.security),
+            Err(SettingsError::Missing) => Some(quip_types::SecurityPreferences::default()),
+            Err(_) => None,
+        }
+    }
+
     fn set_mcp_enabled(
         &self,
         paths: &RuntimePaths,

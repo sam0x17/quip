@@ -140,6 +140,7 @@ fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {
                 item: Some(Box::new(ItemTag {
                     id: Some("msg_synth".into()),
                     phase: Some("final_answer".into()),
+                    replay: None,
                 })),
             },
         ]
@@ -155,6 +156,7 @@ fn tag(id: Option<&str>, phase: Option<&str>) -> Option<Box<ItemTag>> {
     ItemTag {
         id: id.map(str::to_owned),
         phase: phase.map(str::to_owned),
+        replay: None,
     }
     .boxed()
 }

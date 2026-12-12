@@ -14,10 +14,12 @@ readme = "../../README.md"
 include = [
     "src/**",
     "tests/**",
-    # Tests that read the repository's shared fixtures/, or share
-    # quip-models' fake providers, need the workspace; they run in CI, not
-    # from the package.
+    # Tests that read the repository's shared fixtures/, use the workspace's
+    # test harness or share quip-models' fake providers need the workspace;
+    # they run in CI, not from the package.
+    "!tests/environment_privacy.rs",
     "!tests/external_export.rs",
+    "!tests/fault_plans.rs",
     "!tests/foreign_import.rs",
     "!tests/print.rs",
     "!tests/print/**",
@@ -63,6 +65,8 @@ time = { workspace = true, features = ["local-offset"] }
 quip-models = { workspace = true, features = ["mirror", "test-fixtures"] }
 quip-external-session.workspace = true
 quip-store.workspace = true
+# Bounded child processes for the fault plan tests, which the package leaves out.
+quip-test-support = { path = "../quip-test-support" }
 rusqlite.workspace = true
 ruzstd = "0.9.1"
 # Pseudo-terminals for tests that start the CLI as a terminal client.

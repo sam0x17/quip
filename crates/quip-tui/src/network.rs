@@ -2,33 +2,44 @@
 
 mod agents;
 pub(crate) mod binding;
+mod chat_flags;
 mod clipboard;
 mod directory;
 mod environment;
 mod extensions;
 mod goals;
 mod images;
+mod interrupt;
+mod launch_prompt;
 mod mcp;
 mod names;
+mod outage;
 mod patches;
 mod picker;
 mod providers;
 mod resources;
 mod shell;
 mod summaries;
+mod supersede;
 mod tree;
+pub(crate) mod trust;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
+#[cfg(test)]
+pub(crate) use environment::compare;
 pub(crate) use environment::{EnvironmentReport, SnapshotState};
 #[cfg(test)]
 pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
+pub(crate) use outage::ConnectionView;
+use outage::{away_from, away_from_tui};
 pub(crate) use picker::PickerRow;
+#[cfg(test)]
+pub(crate) use tests::during_an_update;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
-use quip_runtime::chat_setup::{self, PreparedSetup};
 use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
-use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
+use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, SessionCreation};
 use quip_types::*;
 use std::collections::VecDeque;
 use std::{
@@ -39,9 +50,9 @@ use tokio::sync::mpsc;
 
 const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
-/// Applying the launch flags reads and writes the chat's models, rereading
-/// and retrying once after another client's change.
-const LAUNCH_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The status while the attached chat has a turn it has not finished on a
+/// branch other than its active one.
+const OTHER_BRANCH_RUN: &str = "An unfinished turn belongs to another branch of this chat. Select that branch before resuming it.";
 
 pub(crate) enum Action {
     New {
@@ -140,6 +151,8 @@ pub(crate) enum Action {
         branch: Branch,
         text: String,
         attachments: Vec<Attachment>,
+        /// The paused or interrupted turn the new one replaces.
+        supersede: Option<RunLease>,
     },
     QueueInput {
         session_id: SessionId,
@@ -153,6 +166,8 @@ pub(crate) enum Action {
         session_id: SessionId,
         branch_id: BranchId,
         max_bytes: usize,
+        /// Taken after Escape paused the turn, rather than with Alt+Up.
+        after_pause: bool,
     },
     Rename {
         ephemeral: bool,
@@ -225,6 +240,22 @@ pub(crate) enum Action {
     ShowEnvironment(SessionId),
     /// `/env refresh`: bind the chat to this client's environment.
     RefreshEnvironment(SessionId),
+    /// A project trust choice from the question or `/trust`.
+    TrustChoice(Box<trust::Choice>),
+    /// Escape at the trust question for these resources: nothing is saved,
+    /// the chat is shown, and this client does not ask about them again.
+    TrustCancel {
+        session_id: SessionId,
+        digest: String,
+    },
+    /// `/trust`: read the chat's project trust for its dialog.
+    OpenTrust(SessionId),
+    /// Read the attached chat's project trust again, after a run ended or
+    /// `/reload`.
+    ReadTrust {
+        session_id: SessionId,
+        read: trust::Read,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,11 +437,21 @@ pub(crate) enum Update {
         items: Vec<QueuedInputPreview>,
     },
     RestoredInputs(Vec<QueuedInput>),
+    /// The branch's queue, taken after Escape paused its turn.
+    RestoredAfterPause {
+        branch_id: BranchId,
+        items: Vec<QueuedInput>,
+    },
     Error {
         message: String,
         draft: Option<String>,
     },
     Status(String),
+    /// The daemon stopped answering, or (`None`) answered again.
+    Connection(Option<ConnectionView>),
+    /// The footer's note on the user service's update queue: an update that
+    /// is installing or one that waits for the daemon to be free.
+    ServiceNotice(Option<String>),
     /// An export or import finished; upstream reports this as a status line.
     Transferred(String),
     /// An export or import failed; upstream reports this as an error line.
@@ -437,6 +478,12 @@ pub(crate) enum Update {
     DirectoryMissing(Box<DirectoryQuestion>),
     /// The upstream status line after the chat a choice opened is shown.
     StatusNotice(String),
+    /// A warning line, such as a saved tool selection the chat flags
+    /// replaced, shown after the chat it concerns.
+    Warning(String),
+    /// The chat flags did not all apply to a chat opened after the launch
+    /// chat, which stays open; the message says why, for an error line.
+    ChatFlagsFailed(String),
     /// No choice could be made. In a chat the message is the status; at
     /// launch the client exits 1 and prints it in red, as upstream does.
     DirectoryFailed {
@@ -447,6 +494,30 @@ pub(crate) enum Update {
     Environment(Box<EnvironmentReport>),
     /// `/env refresh` committed; the status says when it applies.
     EnvironmentRefreshed(String),
+    /// The chat's folder has project resources waiting for a decision: ask,
+    /// or draw the question again for a folder or resources that changed.
+    /// `status` says why it is drawn again.
+    TrustQuestion {
+        view: Box<ProjectTrustView>,
+        status: Option<String>,
+    },
+    /// The trust question for this chat closed.
+    TrustAnswered(SessionId),
+    /// `/trust`'s dialog, or the dialog again after a refused choice.
+    TrustDialog {
+        view: Box<ProjectTrustView>,
+        status: Option<String>,
+    },
+    /// A `/trust` choice was saved.
+    TrustSaved {
+        session_id: SessionId,
+        trusted: bool,
+    },
+    /// The chat's project trust, read for `read`.
+    Trust {
+        view: Box<ProjectTrustView>,
+        read: trust::Read,
+    },
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -482,6 +553,10 @@ enum After {
         uncertain: bool,
     },
     TakeQueuedInputs,
+    /// The take after Escape paused the turn on this branch.
+    TakeAfterPause {
+        branch_id: BranchId,
+    },
     Goal {
         draft: String,
         uncertain: bool,
@@ -552,9 +627,13 @@ fn prompt_pending(
     branch: Branch,
     prompt: &UserPrompt,
     expanded: Option<&str>,
+    supersede: Option<RunLease>,
 ) -> Result<Pending, TuiError> {
     let (message, uploads) = prompt.prepare_with_text(expanded)?;
-    Ok(start_pending(session, branch, message, prompt.text.clone()).with_uploads(uploads.into()))
+    Ok(
+        start_pending(session, branch, message, prompt.text.clone(), supersede)
+            .with_uploads(uploads.into()),
+    )
 }
 
 fn freeze_template(
@@ -564,7 +643,13 @@ fn freeze_template(
     Ok(expanded.map(|text| prompt.expand_body(text)).transpose()?)
 }
 
-fn start_pending(session: Session, branch: Branch, message: Message, draft: String) -> Pending {
+fn start_pending(
+    session: Session,
+    branch: Branch,
+    message: Message,
+    draft: String,
+    supersede: Option<RunLease>,
+) -> Pending {
     Pending {
         action: ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
             id: RunId::new(),
@@ -573,7 +658,7 @@ fn start_pending(session: Session, branch: Branch, message: Message, draft: Stri
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message,
-            supersede: None,
+            supersede,
         }))),
         after: After::Submit { draft },
     }
@@ -585,10 +670,22 @@ pub(crate) async fn work(
     mut actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) {
-    let Launch { mode, setup } = launch;
+    let Launch {
+        mode,
+        setup,
+        warnings,
+    } = launch;
+    let picker = matches!(mode, LaunchMode::Resume { session: None, .. });
+    // `--approve` and `--no-approve` apply through the trust state, once to
+    // each chat the client opens; the other flags through `chat_flags`.
+    let approve = setup.approve;
+    let setup = quip_runtime::chat_setup::PreparedSetup {
+        approve: None,
+        ..setup
+    };
     let mut worker = Worker {
         paths,
-        launch_setup: (setup != PreparedSetup::default()).then_some(setup),
+        chat_flags: chat_flags::ChatFlags::launch(setup, warnings),
         ephemeral_launch: matches!(
             mode,
             LaunchMode::New {
@@ -612,6 +709,7 @@ pub(crate) async fn work(
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
+        launch_prompt: None,
         launch_prefix: None,
         deferred_tree: None,
         summary: None,
@@ -630,6 +728,8 @@ pub(crate) async fn work(
         patches: Default::default(),
         agent_names: Default::default(),
         directory: Default::default(),
+        trust: trust::State::new(approve),
+        link: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -644,12 +744,48 @@ pub(crate) async fn work(
                 })
                 .await
         }
-        LaunchMode::Resume { session: Some(id) } => worker.attach(id).await,
-        LaunchMode::Resume { session: None } => worker.picker().await,
-        LaunchMode::Continue { cwd } => worker.continue_at(cwd).await,
+        LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt,
+        } => {
+            worker.deferred_prompt = initial_prompt.map(|prompt| (id, prompt));
+            worker.attach(id).await
+        }
+        LaunchMode::Resume {
+            session: None,
+            initial_prompt,
+        } => {
+            worker.launch_prompt = initial_prompt;
+            worker.picker().await
+        }
+        LaunchMode::Continue {
+            cwd,
+            initial_prompt,
+        } => {
+            worker.launch_prompt = initial_prompt;
+            worker.continue_at(cwd).await
+        }
     };
+    worker.chat_flags.launch_step_done(picker);
     if let Err(error) = initial {
-        worker.error(error, None).await;
+        // A launch prompt that no chat will get returns to the editor. The
+        // startup picker keeps its prompt for the chat chosen there, and a
+        // chat whose bind is retried still gets it.
+        let draft = if picker || worker.pending_attach.is_some() {
+            None
+        } else {
+            worker
+                .launch_prompt
+                .take()
+                .or_else(|| worker.deferred_prompt.take().map(|(_, prompt)| prompt))
+                .map(|prompt| prompt.text)
+        };
+        // A daemon that is away shows in the progress row. A returned prompt
+        // still comes with a status, which then says to try again once the
+        // daemon is back.
+        if draft.is_some() || !worker.connection_failed(&error).await {
+            worker.error(error, draft).await;
+        }
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -669,10 +805,13 @@ pub(crate) async fn work(
                 if result.is_ok() {
                     worker.retry_image_dimensions().await;
                 }
+                worker.poll_service().await;
                 result
             },
         };
-        if let Err(error) = result {
+        if let Err(error) = result
+            && !worker.connection_failed(&error).await
+        {
             worker.error(error, None).await;
         }
         if worker.updates.is_closed() {
@@ -683,9 +822,9 @@ pub(crate) async fn work(
 
 struct Worker {
     paths: RuntimePaths,
-    /// The launch flags, until the first chat the client attaches to is
-    /// shown with them, or with the error that refused them.
-    launch_setup: Option<PreparedSetup>,
+    /// The chat flags the client was started with, and the chat they apply
+    /// to next.
+    chat_flags: chat_flags::ChatFlags,
     ephemeral_launch: bool,
     private_scope: Option<SessionId>,
     client: Option<Client>,
@@ -693,7 +832,9 @@ struct Worker {
     attached: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
-    goal_card: Option<GoalCard>,
+    /// The attached chat's goal card as last reported, or `None` until it
+    /// is first read after the attach.
+    goal_card: Option<Option<GoalCard>>,
     agent_card: Option<AgentCard>,
     mailbox: Option<Box<MailboxSummary>>,
     goal_refresh: Option<Instant>,
@@ -703,6 +844,10 @@ struct Worker {
     pending: Option<Pending>,
     pending_attach: Option<SessionId>,
     deferred_prompt: Option<(SessionId, UserPrompt)>,
+    /// The command line's prompt while the launch has yet to find its chat:
+    /// the chat `--continue` finds, or the one chosen in the startup picker,
+    /// which keeps it until a chat is shown, since a choice can fail.
+    launch_prompt: Option<UserPrompt>,
     /// CLI file wrappers can precede a slash template in the recovered editor draft.
     launch_prefix: Option<(SessionId, String)>,
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
@@ -722,6 +867,9 @@ struct Worker {
     patches: patches::Patches,
     agent_names: names::Names,
     directory: directory::State,
+    trust: trust::State,
+    /// The daemon connection's health and the update queue's footer note.
+    link: outage::Link,
 }
 
 /// How often a running capacity probe is asked for its progress.
@@ -761,6 +909,19 @@ struct GpuWaitPoll {
     /// waits for the GPU, so other engines are not asked again on this
     /// connection.
     backend: Option<EngineBackend>,
+}
+
+/// What a chat says when the daemon was updated while it was open and no
+/// longer speaks this process's protocol. `saved` is the attached chat when
+/// it is saved, which `quip resume` opens again.
+fn updated_while_open(saved: Option<&Session>) -> String {
+    let resume = match saved {
+        Some(session) => format!("`quip resume {}`", session.id),
+        None => "`quip`".into(),
+    };
+    format!(
+        "Quip was updated while this chat was open, and this terminal cannot talk to the new daemon. Quit with Ctrl+C, then run {resume} to continue with the updated build."
+    )
 }
 
 /// The directory upstream offers for an import whose recorded one is missing.
@@ -830,6 +991,11 @@ impl Worker {
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
         );
         if self.client.is_none() {
+            // While the daemon is away, connections are tried with a
+            // growing delay rather than on every refresh.
+            if let Some(error) = self.link.hold() {
+                return Err(error);
+            }
             // A new connection may reach a daemon with another engine.
             self.gpu_wait.backend = None;
             self.capacity.generation = None;
@@ -856,6 +1022,15 @@ impl Worker {
         }) {
             self.client = None;
         }
+        // Any answer but the refusal of a draining daemon ends an outage.
+        let answered = match &result {
+            Ok(_) => true,
+            Err(TuiError::Runtime(RuntimeError::Remote(error))) => !is_shutdown_refusal(error),
+            Err(_) => false,
+        };
+        if answered {
+            self.answered().await;
+        }
         result
     }
 
@@ -863,15 +1038,27 @@ impl Worker {
     /// the background, and report the answer. A refusal is the daemon's
     /// sentence; the daemon generation is read once per connection for the
     /// banner. Every answer counts toward the poll interval, so a daemon
-    /// that keeps refusing is asked once a second at most.
+    /// that keeps refusing is asked once a second at most. While the daemon
+    /// is away, as during an update, a background read reports nothing: the
+    /// progress row already says what the service is doing, and a request
+    /// the user made says that instead of the connection error.
     async fn capacity(&mut self, command: CapacityCommand, requested: bool) {
         self.capacity.asked = true;
         let answer = self.ask(ClientAction::Capacity(Box::new(command))).await;
         let status = match answer {
             Ok(ServerResult::Capacity(status)) => Ok(status),
             Ok(_) => Err("The daemon answered the probe request with something else.".into()),
-            Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
-            Err(error) => Err(error.to_string()),
+            Err(error) => match self.away(&error).await {
+                Some(_) if !requested => {
+                    self.capacity.checked = Some(Instant::now());
+                    return;
+                }
+                Some(away) => Err(away),
+                None => Err(match error {
+                    TuiError::Runtime(RuntimeError::Remote(error)) => refusal(&error),
+                    error => error.to_string(),
+                }),
+            },
         };
         self.capacity.checked = Some(Instant::now());
         self.capacity.reconnected = false;
@@ -928,7 +1115,7 @@ impl Worker {
             }
             result => {
                 let message = match result {
-                    Err(error) => error.to_string(),
+                    Err(error) => self.said(&error).await,
                     Ok(_) => "Unexpected chat model response.".into(),
                 };
                 // A competing client may have changed the revision, or the
@@ -1096,6 +1283,7 @@ impl Worker {
                 };
                 // A file imported before returns its chat, which may since
                 // have been deleted; the refusal says how to restore it.
+                self.chat_flags.chosen(receipt.session.id);
                 let update = match self.attach(receipt.session.id).await {
                     Ok(()) => Update::Transferred(done),
                     Err(error) => Update::TransferFailed(format!("{done}. {error}")),
@@ -1117,12 +1305,24 @@ impl Worker {
     async fn emit(&self, update: Update) {
         let _ = self.updates.send(update).await;
     }
-    async fn error(&self, error: TuiError, draft: Option<String>) {
-        self.emit(Update::Error {
-            message: error.to_string(),
-            draft,
-        })
-        .await;
+    async fn error(&mut self, error: TuiError, draft: Option<String>) {
+        // A daemon updated while this chat was open speaks a protocol this
+        // process cannot; only a new process can talk to it.
+        let message = match &error {
+            TuiError::Runtime(RuntimeError::Remote(remote))
+                if quip_runtime::refused_as_older(remote) =>
+            {
+                updated_while_open(
+                    self.attached
+                        .as_ref()
+                        .filter(|session| self.private_scope != Some(session.id)),
+                )
+            }
+            // While the daemon is away the progress row shows the service's
+            // state, and the status line says to try again.
+            _ => self.said(&error).await,
+        };
+        self.emit(Update::Error { message, draft }).await;
     }
 
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
@@ -1227,6 +1427,22 @@ impl Worker {
             self.refresh_extension_commands(session_id);
             return Ok(());
         }
+        // Project trust answers its question while the attach waits for it.
+        match action {
+            Action::TrustChoice(choice) => return self.trust_choice(*choice).await,
+            Action::TrustCancel { session_id, digest } => {
+                return self.trust_cancel(session_id, digest).await;
+            }
+            Action::OpenTrust(session_id) => {
+                self.open_trust(session_id).await;
+                return Ok(());
+            }
+            Action::ReadTrust { session_id, read } => {
+                self.reread_trust(session_id, read).await;
+                return Ok(());
+            }
+            _ => {}
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -1274,15 +1490,39 @@ impl Worker {
         }
         match action {
             Action::New { cwd, prompt } => {
+                self.chat_flags.user_opens();
                 let ephemeral = self.ephemeral_launch || self.private_scope.is_some();
-                let action = EnvironmentStore::create_session(&self.paths.state, &cwd, ephemeral)?;
+                // A chat made before the launch flags applied, the launch chat,
+                // is created with their tool selection, so it never runs
+                // without it, and with their name.
+                let creation = SessionCreation {
+                    tools: self.chat_flags.creation_tools(),
+                    name: self.chat_flags.creation_name(),
+                    ..SessionCreation::default()
+                };
+                let action = EnvironmentStore::create_session_with(
+                    &self.paths.state,
+                    &cwd,
+                    ephemeral,
+                    creation,
+                )?;
                 self.pending = Some(Pending {
                     action,
                     after: After::Create { prompt },
                 });
                 self.finish_pending().await?;
             }
-            Action::Attach(id) => self.attach(id).await?,
+            // `/resume ID` or a picker choice.
+            Action::Attach(id) => {
+                self.chat_flags.chosen(id);
+                // The startup picker's choice gets the command line's prompt.
+                if self.chat_flags.opens_launch_chat()
+                    && let Some(prompt) = &self.launch_prompt
+                {
+                    self.deferred_prompt = Some((id, prompt.clone()));
+                }
+                self.attach(id).await?;
+            }
             Action::AnswerDirectory { question, choice } => {
                 self.answer_directory(*question, choice).await?;
             }
@@ -1506,7 +1746,13 @@ impl Worker {
             }
             Action::SummarizeBranch(request) => self.start_branch_summary(request).await?,
             Action::Compact(request) => self.start_compaction(request).await?,
-            Action::RunShell(_) | Action::CancelShell { .. } | Action::CancelSummary(_) => {
+            Action::RunShell(_)
+            | Action::CancelShell { .. }
+            | Action::CancelSummary(_)
+            | Action::TrustChoice(_)
+            | Action::TrustCancel { .. }
+            | Action::OpenTrust(_)
+            | Action::ReadTrust { .. } => {
                 unreachable!("handled before action admission")
             }
             Action::Submit {
@@ -1514,6 +1760,7 @@ impl Worker {
                 branch,
                 text,
                 attachments,
+                supersede,
             } => {
                 let prompt = self.editor_prompt(session.id, text, attachments);
                 let expanded = match self
@@ -1541,8 +1788,13 @@ impl Worker {
                         self.attach_agent_guidance(&session, prompt, expanded)
                             .await?
                     }
-                    Ok(None) => match prompt_pending(session, branch, &prompt, expanded.as_deref())
-                    {
+                    Ok(None) => match prompt_pending(
+                        session,
+                        branch,
+                        &prompt,
+                        expanded.as_deref(),
+                        supersede,
+                    ) {
                         Ok(pending) => {
                             self.pending = Some(pending);
                             self.finish_pending().await?;
@@ -1613,6 +1865,7 @@ impl Worker {
                 session_id,
                 branch_id,
                 max_bytes,
+                after_pause,
             } => {
                 self.pending = Some(Pending {
                     action: ClientAction::Execute(Box::new(CommandRequest::new(
@@ -1622,7 +1875,11 @@ impl Worker {
                             max_bytes,
                         },
                     ))),
-                    after: After::TakeQueuedInputs,
+                    after: if after_pause {
+                        After::TakeAfterPause { branch_id }
+                    } else {
+                        After::TakeQueuedInputs
+                    },
                 });
                 self.finish_pending().await?;
             }
@@ -1785,9 +2042,21 @@ impl Worker {
         self.ask(pending.action.clone()).await
     }
 
+    /// Sends the pending command and handles its reply. A refused directory
+    /// choice or environment refresh that is tried again stages its next
+    /// command, which this loop sends instead of a nested call, so a retry
+    /// adds no stack: in a debug build a nested retry under `handle`
+    /// overflowed the 2 MiB thread stack.
     async fn finish_pending(&mut self) -> Result<(), TuiError> {
+        while self.finish_pending_once().await? {}
+        Ok(())
+    }
+
+    /// One command and its reply. True when a retry is staged in
+    /// `self.pending` to go at once.
+    async fn finish_pending_once(&mut self) -> Result<bool, TuiError> {
         let Some(mut pending) = self.pending.take() else {
-            return Ok(());
+            return Ok(false);
         };
         let reply = match self.send_pending(&pending).await {
             Ok(reply) => reply,
@@ -1810,11 +2079,11 @@ impl Worker {
                         && !transient_busy(&error)) =>
             {
                 if let After::Directory(step) = pending.after {
-                    // A retry commits again through this function.
-                    return Box::pin(self.directory_refused(*step, error)).await;
+                    // A retry stages its next command for the loop above.
+                    return self.directory_refused(*step, error).await;
                 }
                 if let After::Refresh(refresh) = pending.after {
-                    return Box::pin(self.refresh_refused(*refresh, error)).await;
+                    return self.refresh_refused(*refresh, error).await;
                 }
                 let refused = match (&pending.after, &pending.action) {
                     (After::Submit { draft }, _) => Some(Refused::Turn(draft.clone())),
@@ -1827,7 +2096,13 @@ impl Worker {
                 {
                     self.emit(Update::DirectoryMissing(Box::new(question)))
                         .await;
-                    return Ok(());
+                    return Ok(false);
+                }
+                if let Some(update) = supersede::refused(&pending, &error)
+                    .or_else(|| interrupt::refused(&pending, &error))
+                {
+                    self.emit(update).await;
+                    return Ok(false);
                 }
                 if let After::Delete { session, .. } = pending.after {
                     // An ephemeral chat refuses rebinding once deleted, so a
@@ -1837,7 +2112,7 @@ impl Worker {
                     {
                         let mut session = *session;
                         session.archived = true;
-                        return self.deleted(session).await;
+                        return self.deleted(session).await.map(|()| false);
                     }
                     // An archive refusal is final: show the daemon's advice
                     // without codes. Transient queue replies retry below.
@@ -1846,14 +2121,14 @@ impl Worker {
                         draft: None,
                     })
                     .await;
-                    return Ok(());
+                    return Ok(false);
                 }
                 let draft = pending.rejected_draft();
                 match environment::unavailable(&error) {
                     Some(message) => self.emit(Update::Error { message, draft }).await,
                     None => self.error(error.into(), draft).await,
                 }
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => {
                 if let After::Goal { uncertain, .. }
@@ -1867,6 +2142,13 @@ impl Worker {
                 }
                 if let After::Refresh(refresh) = &mut pending.after {
                     refresh.went_unanswered();
+                }
+                // A daemon that is gone or draining keeps the command for
+                // the next one, and the progress row says what happens.
+                if self.is_outage(&error) {
+                    self.connection_failed(&error).await;
+                    self.pending = Some(pending);
+                    return Ok(false);
                 }
                 let status = match (&pending.after, &error) {
                     (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
@@ -1882,11 +2164,16 @@ impl Worker {
                             .trim_end_matches("; retry the same command ID");
                         format!("Waiting: {doing}; retrying…")
                     }
+                    (After::Submit { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
+                        if supersede::waits_for_executor(&pending, error) =>
+                    {
+                        supersede::WAITING.to_owned()
+                    }
                     _ => format!("{error}. Command receipt pending; reconnecting."),
                 };
                 self.pending = Some(pending);
                 self.emit(Update::Status(status)).await;
-                return Ok(());
+                return Ok(false);
             }
         };
         if let ClientAction::GoalCommand(request) = &pending.action {
@@ -1908,7 +2195,7 @@ impl Worker {
                 ))
                 .await;
             }
-            return Ok(());
+            return Ok(false);
         }
         if let ClientAction::AgentCommand(request) = &pending.action {
             if let ServerResult::AgentCommand(receipt) = reply
@@ -1935,7 +2222,7 @@ impl Worker {
                 self.pending = Some(pending);
                 self.emit(Update::Status("Agent receipt did not match the request. Reconnecting to retry the same command.".into())).await;
             }
-            return Ok(());
+            return Ok(false);
         }
         if let After::Upload {
             expected,
@@ -1952,7 +2239,7 @@ impl Worker {
                 )
                 .await;
             }
-            return Ok(());
+            return Ok(false);
         }
         let ServerResult::Command(receipt) = reply else {
             return Err(TuiError::Message(
@@ -1965,6 +2252,7 @@ impl Worker {
                     self.private_scope = Some(session.id);
                 }
                 self.deferred_prompt = prompt.map(|text| (session.id, text));
+                self.chat_flags.created(session.id);
                 self.attach(session.id).await?;
             }
             (After::Rename { .. }, CommandResult::Session(session)) => {
@@ -1992,6 +2280,9 @@ impl Worker {
                 self.deleted(session).await?;
             }
             (After::Tree { mutation, draft }, CommandResult::Session(session)) => {
+                if matches!(mutation, TreeMutation::Fork(_) | TreeMutation::Clone) {
+                    self.chat_flags.chosen(session.id);
+                }
                 self.deferred_tree = Some((session.id, mutation, draft));
                 self.attach(session.id).await?;
             }
@@ -2020,6 +2311,11 @@ impl Worker {
                 self.emit(Update::RestoredInputs(items)).await;
                 self.refresh().await?;
             }
+            (After::TakeAfterPause { branch_id }, CommandResult::TakenInputs(items)) => {
+                self.emit(Update::RestoredAfterPause { branch_id, items })
+                    .await;
+                self.refresh().await?;
+            }
             (After::Directory(step), result) => self.directory_done(*step, result).await?,
             (After::Refresh(refresh), result) => self.refresh_done(*refresh, result).await?,
             _ => {
@@ -2028,7 +2324,7 @@ impl Worker {
                 ));
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn session(&mut self, id: SessionId) -> Result<Session, TuiError> {
@@ -2115,10 +2411,59 @@ impl Worker {
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
-        let setup_error = match self.launch_setup.clone() {
-            Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
+        let flags_error = match self.chat_flags.application(&session) {
+            Some(application) => match self.apply_chat_flags(id, application).await {
+                Ok(()) => None,
+                // Shown without the flags' tool selection, the chat could
+                // run with tools they exclude. So it waits, and the bind is
+                // tried again, as after a failed bind, with the reason in
+                // the status meanwhile.
+                Err(chat_flags::FlagsFailure::Tools(error)) => return Err(error),
+                Err(chat_flags::FlagsFailure::Later(error)) => Some((application, error)),
+            },
             None => None,
         };
+        // `--approve` and `--no-approve` apply once to each chat the client
+        // opens, before its trust is read.
+        let setup_error = match self.trust.approve_for(id) {
+            Some(trusted) => {
+                let applied = self.apply_trust_flags(id, trusted).await;
+                if applied.is_ok() {
+                    self.trust.flags_applied(id);
+                }
+                applied.err()
+            }
+            None => None,
+        };
+        let held = trust::Held {
+            session,
+            ephemeral,
+            flags_error,
+            setup_error,
+        };
+        let Some((held, view)) = self.trust_gate(held).await else {
+            return Ok(());
+        };
+        self.finish_attach(held, view, None).await
+    }
+
+    /// Shows a bound chat whose trust step passed: its history, then its
+    /// models, resources and extension commands, then the deferred tree
+    /// change and launch prompt. `view` gives the chat's trust warnings,
+    /// and `status` follows them.
+    async fn finish_attach(
+        &mut self,
+        held: trust::Held,
+        view: Option<ProjectTrustView>,
+        status: Option<String>,
+    ) -> Result<(), TuiError> {
+        let trust::Held {
+            session,
+            ephemeral,
+            flags_error,
+            setup_error,
+        } = held;
+        let id = session.id;
         self.leave_extension_command(Some(id));
         self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
@@ -2132,11 +2477,22 @@ impl Worker {
         self.mailbox = None;
         self.preview = None;
         self.viewing_older = false;
-        self.refresh_runs().await?;
+        let unfinished = self.refresh_runs().await?;
         let summaries = self.summaries_for(id, &nodes).await;
         let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
-        self.launch_setup = None;
+        let warnings = self.chat_flags.shown(id);
+        // The launch has its chat now, and the command line's prompt is this
+        // chat's or no chat's: one meant for another was not shown.
+        self.launch_prompt = None;
+        let mut prompt = self
+            .deferred_prompt
+            .take()
+            .filter(|(owner, _)| *owner == id)
+            .map(|(_, prompt)| prompt);
+        // A refusal of the flags is shown with the chat, which then keeps
+        // whatever the user decides after it.
+        self.trust.flags_applied(id);
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
@@ -2153,19 +2509,46 @@ impl Worker {
         {
             self.emit(Update::Status(warning.into())).await;
         }
-        if let Some(error) = setup_error {
+        // After the restored history and before any launch prompt is sent,
+        // with the error of a later step when one failed.
+        for warning in warnings {
+            self.emit(Update::Warning(warning)).await;
+        }
+        if let Some((application, error)) = flags_error {
             // As upstream does, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.
-            match self
-                .deferred_prompt
-                .take_if(|(session_id, _)| *session_id == id)
-            {
-                Some((_, prompt)) => {
-                    self.stage_launch_prompt(id, &prompt).await;
-                    self.error(error, Some(prompt.text)).await;
+            match prompt.take() {
+                Some(prompt) => self.return_launch_prompt(id, prompt, error).await,
+                None if application.launch => self.error(error, None).await,
+                // A later chat stays open with the flags that did apply,
+                // and the error line says which did not, once for the chat.
+                None => {
+                    // While the daemon is away, the service's state, as
+                    // the other requests the user made show it.
+                    let message = self.said(&error).await;
+                    if self.chat_flags.unreported_error(id, &message) {
+                        self.emit(Update::ChatFlagsFailed(message)).await;
+                    }
                 }
+            }
+        }
+        if let Some(error) = setup_error {
+            // A chat whose trust flag did not apply keeps the launch message
+            // in the editor, as for the other flags.
+            match prompt.take() {
+                Some(prompt) => self.return_launch_prompt(id, prompt, error).await,
                 None => self.error(error, None).await,
             }
+        }
+        if let Some(view) = view {
+            self.emit(Update::Trust {
+                view: Box::new(view),
+                read: trust::Read::Attached,
+            })
+            .await;
+        }
+        if let Some(status) = status {
+            self.emit(Update::Status(status)).await;
         }
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
@@ -2173,8 +2556,17 @@ impl Worker {
         self.list_extension_commands(id, false);
         self.mcp_attached(id);
         self.input_queue = None;
-        self.refresh_input_queue(session.id, session.active_branch)
-            .await?;
+        if let Err(error) = self
+            .refresh_input_queue(session.id, session.active_branch)
+            .await
+        {
+            // The chat is shown, so its prompt returns to the editor now.
+            let Some(prompt) = prompt else {
+                return Err(error);
+            };
+            self.return_launch_prompt(id, prompt, error).await;
+            return Ok(());
+        }
         self.refresh_agent_card(&session).await;
         self.goal_refresh = Some(Instant::now());
         if self
@@ -2190,29 +2582,11 @@ impl Worker {
             })
             .await;
         }
-        if self
-            .deferred_prompt
-            .as_ref()
-            .is_some_and(|(session_id, _)| *session_id == id)
-            && let Some((_, prompt)) = self.deferred_prompt.take()
-        {
+        if let Some(prompt) = prompt {
             self.stage_launch_prompt(id, &prompt).await;
-            let result = self
-                .expand_template(id, session.active_branch, &prompt, false)
-                .await
-                .and_then(|expanded| {
-                    prompt_pending(
-                        session,
-                        self.branch.clone().expect("attached branch"),
-                        &prompt,
-                        expanded.as_deref(),
-                    )
-                });
-            match result {
-                Ok(pending) => self.pending = Some(pending),
-                Err(error) => self.error(error, Some(prompt.text)).await,
-            }
+            self.send_launch_prompt(session, prompt, unfinished).await?;
         }
+        quip_runtime::perf_trace::mark("attach_done");
         Ok(())
     }
 
@@ -2230,46 +2604,21 @@ impl Worker {
         }
     }
 
-    /// Gives a just-bound chat the launch flags' model and level, as one
-    /// revision, on the connection that bound it.
-    async fn apply_launch_setup(
-        &mut self,
-        session_id: SessionId,
-        setup: &PreparedSetup,
-    ) -> Result<(), TuiError> {
-        let Some(client) = self.client.as_mut() else {
-            return Err(TuiError::Message(
-                "the daemon connection closed before the launch flags applied".into(),
-            ));
-        };
-        let applied = tokio::time::timeout(
-            LAUNCH_SETUP_TIMEOUT,
-            chat_setup::apply(client, session_id, setup, true),
-        )
-        .await
-        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))
-        .and_then(|result| result.map_err(TuiError::from));
-        if applied
-            .as_ref()
-            .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))
-        {
-            self.client = None;
-        }
-        applied
-    }
-
-    async fn refresh_runs(&mut self) -> Result<(), TuiError> {
+    /// Reads the attached chat's unfinished run, which the client shows
+    /// when it is on the active branch, and returns it on whichever branch:
+    /// the daemon allows one per chat.
+    async fn refresh_runs(&mut self) -> Result<Option<Run>, TuiError> {
         let Some(session) = &self.attached else {
-            return Ok(());
+            return Ok(None);
         };
         let id = session.id;
         let branch_id = session.active_branch;
         let run = self.active_run(id).await?;
         if run.as_ref().is_some_and(|run| run.branch_id != branch_id) {
-            self.emit(Update::Status("An unfinished turn belongs to another branch of this chat. Select that branch before resuming it.".into())).await;
+            self.emit(Update::Status(OTHER_BRANCH_RUN.into())).await;
         }
-        self.run = run.filter(|run| run.branch_id == branch_id);
-        Ok(())
+        self.run = run.clone().filter(|run| run.branch_id == branch_id);
+        Ok(run)
     }
 
     /// Report a delete. Only leaving the attached chat reloads the picker; a
@@ -2279,8 +2628,8 @@ impl Worker {
             .attached
             .as_ref()
             .is_some_and(|current| current.id == session.id || current.root_id == session.id);
-        if attached {
-            self.forget_attached();
+        if attached && let Some(id) = self.forget_attached() {
+            self.forget_trust(id).await;
         }
         self.emit(Update::Deleted(session)).await;
         if attached {
@@ -2290,12 +2639,11 @@ impl Worker {
         }
     }
 
-    /// Drop every per-chat cache after the attached chat was deleted. An
-    /// ephemeral chat also releases its private connection scope.
-    fn forget_attached(&mut self) {
-        let Some(session) = self.attached.take() else {
-            return;
-        };
+    /// Drop every per-chat cache after the attached chat was deleted, and
+    /// return the chat's id. An ephemeral chat also releases its private
+    /// connection scope.
+    fn forget_attached(&mut self) -> Option<SessionId> {
+        let session = self.attached.take()?;
         let id = session.id;
         self.leave_extension_command(None);
         self.leave_mcp(None);
@@ -2341,9 +2689,14 @@ impl Worker {
             self.private_scope = None;
             self.client = None;
         }
+        Some(id)
     }
 
     async fn refresh(&mut self) -> Result<(), TuiError> {
+        // An attach waiting at the trust question shows nothing yet.
+        if self.trust.holds_attach() {
+            return self.poll_trust().await;
+        }
         if let Some(id) = self.pending_attach {
             return self.attach(id).await;
         }
@@ -2356,7 +2709,9 @@ impl Worker {
             // The client drops an open import question, so closing the
             // transfer connection discards any file it staged.
             self.staged_import = None;
-            self.forget_attached();
+            if let Some(id) = self.forget_attached() {
+                self.forget_trust(id).await;
+            }
             self.emit(Update::Session(session)).await;
             return self.picker().await;
         }
@@ -2436,6 +2791,8 @@ impl Worker {
         self.refresh_gpu_wait().await;
         self.retry_summaries().await;
         self.refresh_mailbox(session.id).await;
+        // `/reload`'s question reads the folder again while it waits.
+        self.poll_trust().await?;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;
@@ -2521,20 +2878,25 @@ impl Worker {
             _ => Err(TuiError::Message("unexpected sessions response".into())),
         }
     }
+    /// Opens the most recent root chat in `cwd`, or creates one there, with
+    /// the launch prompt.
     async fn continue_at(&mut self, cwd: PathBuf) -> Result<(), TuiError> {
         let cwd = std::fs::canonicalize(cwd)?;
         let mut before = None;
         loop {
             let page = self.sessions(before).await?;
             if page.is_empty() {
-                return self.handle(Action::New { cwd, prompt: None }).await;
+                let prompt = self.launch_prompt.take();
+                return self.handle(Action::New { cwd, prompt }).await;
             }
             if let Some(session) = page.iter().find(|session| {
                 !session.archived
                     && session.parent_id.is_none()
                     && std::path::Path::new(&session.cwd) == cwd
             }) {
-                return self.attach(session.id).await;
+                let id = session.id;
+                self.deferred_prompt = self.launch_prompt.take().map(|prompt| (id, prompt));
+                return self.attach(id).await;
             }
             before = page.last().map(|session| SessionCursor {
                 updated_at: session.updated_at,

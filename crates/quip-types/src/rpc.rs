@@ -619,12 +619,31 @@ pub enum RpcEvent {
     },
     Resync(Resync),
     /// The daemon connection was lost, or came back; events resume from the
-    /// journal cursor.
+    /// journal cursor. While it is lost, a record is written again when
+    /// what the daemon's user service does changes.
     ConnectionState {
         state: ConnectionState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         daemon_pid: Option<u32>,
+        /// While lost: what the user service that runs the daemon is doing,
+        /// as its records say. `None` when no service runs it, and on a
+        /// restore.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon: Option<DaemonActivity>,
+        /// The source revision an update installs, cut to 8 digits, while
+        /// `daemon` is `updating` and the revision is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
     },
+    /// What the live run waits for before its model request goes out, once
+    /// it has waited a moment, and `wait: null` when the wait ends.
+    RunWait {
+        run_id: RunId,
+        wait: Option<crate::TurnWait>,
+    },
+    /// A notice for the user, such as a one-time notice of a provider
+    /// transport that the live run's previews carry, written once per run
+    /// attempt at level `warning`.
     Notice {
         level: NoticeLevel,
         text: String,
@@ -721,6 +740,24 @@ pub enum ConnectionState {
     Lost,
     Restored,
     /// A state from a newer build. Never written.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
+/// What the user service that runs the daemon is doing while no daemon
+/// answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonActivity {
+    /// `quip update` is replacing the daemon's build.
+    Updating,
+    /// The service is stopping and starting the daemon.
+    Restarting,
+    /// The service is enabled, and its manager is starting the daemon.
+    Starting,
+    /// The service is installed but stopped: `quip start` starts it.
+    Stopped,
+    /// An activity from a newer build. Never written.
     #[serde(other, skip_serializing)]
     Unknown,
 }

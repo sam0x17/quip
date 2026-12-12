@@ -161,6 +161,8 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
         usage: TokenUsage::default(),
         truncated: false,
         settings_keys: Default::default(),
+        notices: Vec::new(),
+        wait: None,
         text_offset: Default::default(),
         thinking_offset: Default::default(),
     };
@@ -238,6 +240,8 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         usage: TokenUsage::default(),
         truncated: false,
         settings_keys: Default::default(),
+        notices: Vec::new(),
+        wait: None,
         text_offset: Default::default(),
         thinking_offset: Default::default(),
     }));
@@ -479,10 +483,15 @@ async fn a_reload_applies_in_order_once_both_halves_arrive_and_keeps_ctrl_o() {
     assert!(warning < status);
     // The box is gone and the editor is back.
     assert!(!rows.iter().any(|row| row.contains("Reloading keybindings")));
-    // The daemon's models are read again, and the chat's MCP servers
-    // connect again for the attention report.
+    // The daemon's models are read again, the chat's MCP servers connect
+    // again for the attention report, and the folder's trust is read for
+    // resources waiting for review.
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: crate::network::trust::Read::Reloaded }) if session_id == id
+    ));
     assert!(rx.try_recv().is_err());
 }
 
@@ -503,6 +512,7 @@ async fn reload_succeeds(
     finished(app, tx).await;
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(_))));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(_))));
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadTrust { .. })));
 }
 
 /// The daemon's live settings add their warnings after a successful reload:
@@ -803,6 +813,12 @@ async fn apply_saved_settings_reloads_as_reload_does() {
     );
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    // As after /reload, the folder's trust is read for resources waiting
+    // for review.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: crate::network::trust::Read::Reloaded }) if session_id == id
+    ));
     assert!(rx.try_recv().is_err());
 
     // While a response streams, the panel's message is followed by the
@@ -1265,8 +1281,8 @@ fn a_terminal_read_that_stopped_changes_nothing_of_the_terminal_s() {
     assert!(!app.query_colors);
 }
 
-/// The listing's rows from `[Theme conflicts]` on, for theme files loaded
-/// from `root` with `--theme` paths `cli`.
+/// The expanded listing's rows from `[Theme conflicts]` on, for theme files
+/// loaded from `root` with `--theme` paths `cli`.
 fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
     let options = Presentation {
         theme_paths: cli.to_vec(),
@@ -1275,6 +1291,7 @@ fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
     let load = client_load_with(root, None, &options, &[]);
     let mut app = attached();
     app.client_resources = load.resources;
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(200));
     let start = rows
         .iter()
@@ -1374,6 +1391,10 @@ fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
     reload_with(&mut app, &tx, client);
     answer(&mut app);
     assert!(app.poll_reload(&tx));
+    let count = " 1 problem loading themes · ctrl+o for details";
+    let rows = text(app.loaded_resources(200));
+    assert!(rows.iter().any(|row| row == count), "{rows:#?}");
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(200));
     let section = rows
         .iter()
@@ -1381,15 +1402,18 @@ fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
         .unwrap_or_else(|| panic!("{rows:#?}"));
     assert!(rows[section + 1].ends_with("themes/broken.json"));
 
-    // Once the file is fixed, the section goes.
+    // Once the file is fixed, the section and its count go.
     std::fs::remove_file(config.path().join("themes/broken.json")).unwrap();
     let client = client_load(config.path(), None);
     reload_with(&mut app, &tx, client);
     answer(&mut app);
     assert!(app.poll_reload(&tx));
-    assert!(
-        !text(app.loaded_resources(200))
-            .iter()
-            .any(|row| row == "[Theme conflicts]")
-    );
+    for expanded in [true, false] {
+        app.startup_expanded = expanded;
+        assert!(
+            !text(app.loaded_resources(200))
+                .iter()
+                .any(|row| row == "[Theme conflicts]" || row == count)
+        );
+    }
 }

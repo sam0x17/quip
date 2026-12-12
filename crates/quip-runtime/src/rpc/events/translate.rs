@@ -20,6 +20,15 @@
 //! stored content and `message_end`; a stream it finished takes no more
 //! previews. Records that come from a journal event carry its `seq`.
 //!
+//! While the live run waits before its model request, a `run_wait` record
+//! names each change of what it waits for, as its previews say, and
+//! `wait: null` when that ends before the reply streams.
+//!
+//! Each one-time notice of a provider transport that the run's previews
+//! carry, such as the Codex pipe's or the Claude session's first-use
+//! notice, is a `notice {level: "warning", text}` record, written once per
+//! run attempt however many previews carry it.
+//!
 //! A compaction this process started writes `compaction_start` and
 //! `compaction_end` with reason `manual`: the start when the job starts,
 //! the end with its checkpoint node, or when the job ends without one.
@@ -32,9 +41,9 @@ use crate::rpc::{
 use quip_types::{
     BranchId, ChatModel, ContentBlock, ConversationNode, DisplayProfile, Event, EventSequence,
     GoalId, GoalSlot, GoalStatusKind, JournalEvent, Message, ModelRetryStatus, NodeId, NodePayload,
-    QueuedInputKind, Role, Run, RunId, RunState, SessionId, ThinkingLevel, TimestampMs,
-    ToolInvocation, ToolState, TurnPhase, TurnPreview,
-    rpc::{RPC_AGENT_END_MESSAGES_BYTES, Resync, ResyncReason, RpcEvent},
+    QueuedInputKind, Role, Run, RunId, RunLease, RunState, SessionId, ThinkingLevel, TimestampMs,
+    ToolInvocation, ToolState, TurnPhase, TurnPreview, TurnWait,
+    rpc::{NoticeLevel, RPC_AGENT_END_MESSAGES_BYTES, Resync, ResyncReason, RpcEvent},
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -148,6 +157,9 @@ struct Agent {
     bytes: usize,
     omitted: usize,
     tools: HashMap<String, ToolTrack>,
+    /// What the last `run_wait` record said the run waits for. `agent_end`
+    /// ends a wait without one.
+    wait: Option<TurnWait>,
 }
 
 /// A turn between `turn_start` and `turn_end`.
@@ -219,6 +231,9 @@ pub(crate) struct Translator {
     seq: Option<EventSequence>,
     /// The journal cursor events continue from, for resync records.
     cursor: EventSequence,
+    /// The provider notices written for a run attempt, each once however
+    /// many of its previews carry it (CP §3.4).
+    notices: (Option<RunLease>, Vec<String>),
 }
 
 fn retry_scheduled(run: &Run) -> bool {
@@ -304,6 +319,7 @@ impl Translator {
             out: Vec::new(),
             seq: None,
             cursor,
+            notices: (None, Vec::new()),
         };
         if let Some(run) = run {
             translator.run = Some(RunTrack {
@@ -463,7 +479,23 @@ impl Translator {
     pub fn preview(&mut self, preview: &TurnPreview, cursor: EventSequence) -> Vec<Out> {
         self.seq = None;
         self.cursor = cursor;
-        if self.live_run() == Some(preview.lease.run_id) {
+        self.notices(preview);
+        if let Some(agent) = self
+            .agent
+            .as_mut()
+            .filter(|agent| agent.run_id == preview.lease.run_id)
+        {
+            // A wait a newer daemon names is not written: it has no name here.
+            let wait = preview.wait.filter(|wait| {
+                preview.phase == TurnPhase::WaitingForModel && *wait != TurnWait::Unknown
+            });
+            if agent.wait != wait {
+                agent.wait = wait;
+                self.quip(RpcEvent::RunWait {
+                    run_id: preview.lease.run_id,
+                    wait,
+                });
+            }
             match preview.phase {
                 TurnPhase::Compacting if !self.compacting => {
                     self.compacting = true;
@@ -474,6 +506,31 @@ impl Translator {
             }
         }
         std::mem::take(&mut self.out)
+    }
+
+    /// Writes `notice` for each provider notice of the preview's run attempt
+    /// not written yet. The daemon counts a notice as shown once this
+    /// process has the preview, so it is written even when the page that
+    /// brought the preview already ended the run.
+    fn notices(&mut self, preview: &TurnPreview) {
+        let (lease, shown) = &mut self.notices;
+        if *lease != Some(preview.lease) {
+            *lease = Some(preview.lease);
+            shown.clear();
+        }
+        let mut fresh = Vec::new();
+        for notice in &preview.notices {
+            if !shown.contains(notice) {
+                shown.push(notice.clone());
+                fresh.push(notice.clone());
+            }
+        }
+        for text in fresh {
+            self.quip(RpcEvent::Notice {
+                level: NoticeLevel::Warning,
+                text,
+            });
+        }
     }
 
     fn push(&mut self, family: Family, kind: &str, fields: Value) {
@@ -562,6 +619,7 @@ impl Translator {
             bytes: 0,
             omitted: 0,
             tools: HashMap::new(),
+            wait: None,
         });
         self.unsettled = true;
         self.retrying = false;

@@ -82,7 +82,7 @@ impl BackendModels {
         Self {
             provider: "OpenAI-compatible",
             models: external.models().map(str::to_owned).collect(),
-            profile: ExecutionConfig::external_profile(&external.model),
+            profile: ExecutionConfig::external_profile_for(&external.model, external.protocol),
             context_tokens: external.context_tokens,
             output_tokens: external.output_tokens,
             capacity_target: Some(CapacityTarget::external(external, host)),
@@ -761,6 +761,16 @@ impl ExternalChat {
             .codex(&self.environment, &settings, generation)
     }
 
+    /// Reads what the chat's resolutions wait on before a request for one
+    /// of its Codex models: the Codex login through the Codex pipe (CP
+    /// §3.1).
+    async fn prepare(&self) {
+        let (settings, generation) = self.settings();
+        self.providers
+            .prepare_codex(&self.environment, &settings, generation)
+            .await;
+    }
+
     /// Every credential value the chat's Claude Code and Codex
     /// configurations hold.
     fn credentials(&self) -> Arc<quip_agent::secrets::Credentials> {
@@ -903,6 +913,16 @@ impl ChatInference {
     pub(super) fn with_external(mut self, external: Option<ExternalChat>) -> Self {
         self.external = external;
         self
+    }
+
+    /// Reads what the chat's Codex resolution waits on before a request
+    /// for one of its Codex models: the login, through the user's Codex
+    /// daemon. Listing models and routing any other model never connect
+    /// to the daemon.
+    async fn prepare(&self) {
+        if let Some(external) = &self.external {
+            external.prepare().await;
+        }
     }
 
     fn view(&self) -> ChatView {
@@ -1330,7 +1350,17 @@ impl InferenceRouter for ChatInference {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_> {
         Box::pin(async move {
             let preferences = self.preferences(session).await?;
-            let view = self.view();
+            let mut view = self.view();
+            // Only a request for a Codex model reads the login through the
+            // user's Codex daemon (CP §3.1, §3.4).
+            let model = match preferences.model.as_deref() {
+                Some(saved) => saved,
+                None => &self.selection(&view, &preferences).0.id,
+            };
+            if model.starts_with(CODEX_PREFIX) {
+                self.prepare().await;
+                view = self.view();
+            }
             if let Some(reason) = view.unavailable(&preferences) {
                 return Ok(Routing::Blocked(reason));
             }
@@ -1396,6 +1426,7 @@ impl InferenceRouter for ChatInference {
                         larger_policies: Vec::new(),
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
+                        notices: Vec::new(),
                     }
                 }
             };
@@ -1562,6 +1593,8 @@ impl Supervisor {
         let external = self
             .external_chat(journal, session_id, ephemeral.as_ref())
             .await;
+        // Listing reads nothing through the Codex daemon: a Codex model's
+        // first request does (CP §3.1, §3.4).
         let models = self.chat_inference(journal).with_external(external);
         let mut preferences = models.preferences(session_id).await.map_err(store_error)?;
         if let Some(update) = update {
@@ -2409,6 +2442,131 @@ mod tests {
         assert_eq!(choices.effective(Some(2_097_152)), 1_048_576);
     }
 
+    /// A journal over an in-memory store with one chat, which `route`
+    /// reads its preferences from.
+    async fn journal_with_chat() -> (JournalHandle, SessionId) {
+        let (sender, mut jobs) = tokio::sync::mpsc::channel::<crate::journal::Job>(8);
+        std::thread::spawn(move || {
+            let mut store = quip_store::Store::in_memory().unwrap();
+            while let Some(job) = jobs.blocking_recv() {
+                job(&mut store);
+            }
+        });
+        let journal = JournalHandle::new(sender);
+        let session = SessionId::new();
+        journal
+            .call(move |store| {
+                store.execute(
+                    &CommandRequest::new(Command::CreateSession {
+                        id: session,
+                        branch_id: BranchId::new(),
+                        parent_id: None,
+                        cwd: "/project".into(),
+                        name: "Codex".into(),
+                        environment: None,
+                        tools: None,
+                    }),
+                    1,
+                )
+            })
+            .await
+            .unwrap();
+        (journal, session)
+    }
+
+    /// Listing a chat's models and routing its local model never connect
+    /// to the user's Codex daemon; only a request for a Codex model reads
+    /// the login through it (CP §3.1, §3.4). The daemon's socket looks
+    /// present, but under the temporary home nothing answers, so a read
+    /// fails before any connect and says so.
+    #[tokio::test]
+    async fn only_a_request_for_a_codex_model_reads_the_login_through_the_daemon() {
+        use quip_models::wire::codex_pipe::DaemonPresence;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let catalog = root.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            serde_json::json!({"models": [{
+                "slug": "gpt-5.5", "display_name": "GPT-5.5", "context_window": 272_000,
+                "visibility": "list", "priority": 1, "supported_in_api": true,
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!("model_catalog_json = {catalog:?}\nmodel = \"gpt-5.5\"\n"),
+        )
+        .unwrap();
+        let providers = Arc::new(ExternalProviders::with_state(&root.path().join("state")));
+        providers.fake_codex_daemon(Some(DaemonPresence::Running), None);
+        let mut settings = ProvidersSettings::default();
+        settings.codex.enabled = crate::settings::ProviderEnabled::On;
+        let external = ExternalChat {
+            providers,
+            environment: ChatEnvironment::stored(
+                EnvironmentId::new(),
+                root.path().to_owned(),
+                vec![
+                    ("CODEX_HOME".into(), home.clone().into()),
+                    ("PATH".into(), "/nonexistent".into()),
+                ],
+            ),
+            settings: ProvidersSource::Fixed(Arc::new(settings)),
+        };
+        let (journal, session) = journal_with_chat().await;
+        let inference = ChatInference {
+            journal: journal.clone(),
+            ..inference(vec![chat_model("qwen", "oMLX", true)])
+        }
+        .with_external(Some(external.clone()));
+        let login = || {
+            let status = external.codex().status();
+            (
+                status.code,
+                status.transport.map(|transport| transport.kind),
+            )
+        };
+        let waiting = (String::new(), Some("codex_login".to_owned()));
+
+        // The listing names the Codex model, read from files only.
+        let state = inference.state(session, ChatModelPreferences::default());
+        assert!(
+            state.models.iter().any(|model| model.id == "codex/gpt-5.5"),
+            "{:?}",
+            state.models
+        );
+        assert_eq!(login(), waiting);
+        // The local model routes without a look at the daemon.
+        match inference.route(session, None, false).await.unwrap() {
+            Routing::Ready(route) => assert_eq!(route.provider.model(), "qwen"),
+            Routing::Blocked(reason) => panic!("{reason}"),
+        }
+        assert_eq!(login(), waiting);
+
+        // A request for the Codex model reads the login first.
+        journal
+            .call(move |store| {
+                store.set_chat_model_preferences(
+                    session,
+                    ChatModelPreferences {
+                        model: Some("codex/gpt-5.5".into()),
+                        ..ChatModelPreferences::default()
+                    },
+                    2,
+                )
+            })
+            .await
+            .unwrap();
+        let Routing::Blocked(reason) = inference.route(session, None, false).await.unwrap() else {
+            panic!("no daemon answers");
+        };
+        assert!(reason.contains("codex.pipe_daemon_not_running"), "{reason}");
+        assert_eq!(login(), ("codex.pipe_daemon_not_running".into(), None));
+    }
+
     /// A managed chat sees the capacity of the engine generation that is
     /// running, or that ran last: a measurement saved between launches
     /// changes its ceilings at the next launch, without a daemon restart.
@@ -2495,6 +2653,7 @@ mod tests {
                 cwd: "/".into(),
                 name: "generation test".into(),
                 environment: None,
+                tools: None,
             };
             journal
                 .call(move |store| {

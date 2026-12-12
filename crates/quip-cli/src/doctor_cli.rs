@@ -19,6 +19,7 @@ use quip_runtime::{
         SystemCommandRunner,
     },
     settings::AgentsRead,
+    trust::TrustStore,
 };
 use quip_runtime::{
     providers::ProcessSpawner,
@@ -207,6 +208,7 @@ pub(crate) async fn run(
     check_goals(&mut report, status.as_ref());
     check_providers(&mut report, paths).await;
     environments::check(&mut report, paths).await;
+    check_trust(&mut report, paths);
 
     report.write(json, io::stdout().lock())?;
     if report
@@ -649,6 +651,7 @@ async fn check_claude(
             return;
         }
     };
+    claude.set_session_state(provider_cli::session_state(paths));
     let (checks, _) =
         provider_cli::claude_checks(&mut claude, spawner, provider_cli::Mode::Doctor).await;
     record_checks(
@@ -682,6 +685,7 @@ async fn check_codex(
             return;
         }
     };
+    codex.set_pipe_state(provider_cli::pipe_state(paths));
     let (checks, _) =
         provider_cli::codex_checks(&mut codex, spawner, provider_cli::Mode::Doctor).await;
     record_checks(
@@ -789,6 +793,22 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
             ),
         ),
         AgentsRead::Missing => {}
+    }
+    check_tool_settings(report, store);
+}
+
+/// A `[tools]` table a running daemon cannot read, which holds turns as
+/// agent tables that cannot be read do. A file a newer Quip saved keeps the
+/// table last in force instead, which `check_agent_settings` reports.
+fn check_tool_settings(report: &mut Report, store: &SettingsStore) {
+    if let Err(keys) = store.load_tools() {
+        report.record(
+            "tool_settings",
+            Status::Failed,
+            format!(
+                "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
+            ),
+        );
     }
 }
 
@@ -1138,6 +1158,37 @@ fn check_goals(report: &mut Report, daemon: Option<&LifecycleStatus>) {
     );
 }
 
+/// The saved project trust decisions: none, how many of each kind, or why
+/// the store cannot be used.
+fn check_trust(report: &mut Report, paths: &RuntimePaths) {
+    let snapshot = TrustStore::new(&paths.state).snapshot();
+    let file = &snapshot.file;
+    let (status, detail) = match &snapshot.problem {
+        Some(problem) => (Status::Failed, crate::trust_cli::invalid_store(problem)),
+        None if file.records.is_empty() && file.sessions.is_empty() => (
+            Status::Ok,
+            "No project trust decisions are saved.".to_owned(),
+        ),
+        None => {
+            let explicit = file
+                .records
+                .values()
+                .filter(|record| record.is_explicit())
+                .count();
+            (
+                Status::Ok,
+                format!(
+                    "Saved project trust decisions: {} for folders ({explicit} chosen, {} following a parent folder) and {} for single chats.",
+                    file.records.len(),
+                    file.records.len() - explicit,
+                    file.sessions.len(),
+                ),
+            )
+        }
+    };
+    report.record("project_trust", status, detail);
+}
+
 /// Up to four paths, then a count of the rest.
 fn summarize(paths: &[String]) -> String {
     let mut shown = paths.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
@@ -1283,6 +1334,11 @@ mod tests {
     }
 
     fn agent_settings_check(text: &str) -> Option<(Status, String)> {
+        settings_check(text, "agent_settings")
+    }
+
+    /// The check `name` that a saved file holding `text` gives.
+    fn settings_check(text: &str, name: &str) -> Option<(Status, String)> {
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config");
         let store = SettingsStore::open(&config).unwrap();
@@ -1301,8 +1357,35 @@ mod tests {
         report
             .checks
             .iter()
-            .find(|check| check.name == "agent_settings")
+            .find(|check| check.name == name)
             .map(|check| (check.status, check.detail.clone()))
+    }
+
+    #[test]
+    fn doctor_reports_a_tools_table_the_daemon_holds_turns_for() {
+        let text = "schema_version = 1\nrevision = 1\n\n[execution]\nmode = \"journal_only\"\n\n[tools]\ndefault = [\"sk-not-shown\"]\n";
+        let (status, detail) = settings_check(text, "tool_settings").unwrap();
+        assert!(status == Status::Failed, "{detail}");
+        assert_eq!(
+            detail,
+            "Waiting for settings.toml (tools.default is invalid). Turns, goal attempts and child turns wait until it is fixed."
+        );
+        // The agent permissions' notice about a file read in part names the
+        // refused list by key too.
+        let (status, detail) = settings_check(text, "agent_settings").unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert!(detail.contains("tools.default"), "{detail}");
+        assert!(!detail.contains("sk-not-shown"), "{detail}");
+        // A table that reads is not reported.
+        let unknown = text.replace("revision = 1\n", "revision = 1\nfuture = 1\n");
+        let unknown = unknown.replace("default = [\"sk-not-shown\"]", "exclude = [\"bash\"]");
+        assert!(settings_check(&unknown, "tool_settings").is_none());
+        assert!(settings_check(&unknown, "agent_settings").is_some());
+        // A newer Quip's table holds nothing: the daemon keeps the one last
+        // in force until it restarts.
+        let newer = "schema_version = 2\nrevision = 1\n\n[tools]\nallow = [\"read\"]\n";
+        assert!(settings_check(newer, "tool_settings").is_none());
+        assert!(settings_check(newer, "agent_settings").is_some());
     }
 
     #[test]

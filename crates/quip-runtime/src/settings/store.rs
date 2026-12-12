@@ -554,14 +554,24 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
 /// gone, and keeps their comments at the end. A build without such a table
 /// refuses it even when it is empty. `along` limits this to the tables on
 /// that key path. A table the merge keeps, such as `[agents]` or `[skills]`,
-/// stays even when empty.
+/// stays even when empty, and so does an empty `[tools]` with a comment on
+/// it; one without a comment goes, as a build before `[tools]` refuses it.
 fn without_empty_tables(
     document: String,
     along: Option<&[toml_edit::Key]>,
 ) -> SettingsResult<String> {
     let settings = Settings::from_toml(&document)?;
-    let written = settings_for_merge(&settings)?;
+    let mut written = settings_for_merge(&settings)?;
     let mut pruned = parse_document(&document)?;
+    if settings.tools.is_default()
+        && let Some((key, item)) = pruned.as_table().get_key_value("tools")
+    {
+        let mut comments = String::new();
+        keep_comments(key, item, &mut comments);
+        if comments.is_empty() {
+            written.remove("tools");
+        }
+    }
     let mut comments = String::new();
     drop_empty_tables(
         pruned.as_table_mut(),
@@ -658,6 +668,7 @@ pub(super) fn settings_for_merge(settings: &Settings) -> SettingsResult<Document
     )?;
     insert_table(&mut document, &["mcp"], &settings.mcp)?;
     insert_table(&mut document, &["extensions"], &settings.extensions)?;
+    insert_table(&mut document, &["tools"], &settings.tools)?;
     insert_table(&mut document, &["context"], &settings.context)?;
     insert_table(&mut document, &["thinking"], &settings.thinking)?;
     insert_table(

@@ -48,6 +48,10 @@ pub(super) struct TranscriptView {
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
     /// The document rows that hold the transcript.
     pub transcript: std::ops::Range<usize>,
+    /// The document rows of the loaded-resources listing below the startup
+    /// header, collapsed or expanded, its blank rows included. A click on
+    /// one of them that holds text expands or collapses it, as Ctrl+O does.
+    pub listing: std::ops::Range<usize>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
     /// The fullscreen frame's width, which the transcript was drawn at.
@@ -214,6 +218,15 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        // Before any chat is shown, the trust question is the whole screen.
+        if self.trust_startup() {
+            return Surface {
+                document: Vec::new(),
+                prompts: Vec::new(),
+                dock: self.trust_startup_rows(width),
+                cursor: None,
+            };
+        }
         if self.startup_surface() {
             return Surface {
                 document: Vec::new(),
@@ -233,6 +246,18 @@ impl App {
             };
         }
 
+        // The trust dialogs take the editor's place before any other dock.
+        if let Some(rows) = self.trust_rows(width) {
+            let mut dock = vec![Line::raw("")];
+            dock.extend(rows);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some(target) = &self.delete_dialog {
             let mut dock = vec![Line::raw(""), rule(width, role("border")), Line::raw("")];
             dock.extend(
@@ -305,10 +330,7 @@ impl App {
         }
         let open_chat = self.session.as_ref().map(|session| super::probe::OpenChat {
             name: &session.name,
-            used: self
-                .usage
-                .as_ref()
-                .map_or(0, |usage| prompt_tokens(usage) + usage.output),
+            used: self.context_used(),
             ceiling: self
                 .models
                 .state()
@@ -410,9 +432,13 @@ impl App {
         // The upstream status indicator: manual compaction, a retry's backoff, then
         // automatic compaction or plain work.
         let progress = self
-            .compaction
-            .as_ref()
-            .map(|state| ("accent", Cow::Borrowed(state.progress())))
+            .connection_progress()
+            .map(|(spinner, message)| (spinner, Cow::Owned(message)))
+            .or_else(|| {
+                self.compaction
+                    .as_ref()
+                    .map(|state| ("accent", Cow::Borrowed(state.progress())))
+            })
             .or_else(|| {
                 self.retry_progress()
                     .map(|message| ("warning", Cow::Owned(message)))
@@ -437,7 +463,10 @@ impl App {
                             preview.settings_keys.as_deref().unwrap_or_default()
                         )),
                     ),
-                    _ => ("accent", Cow::Borrowed("Working")),
+                    _ => match self.wait_progress() {
+                        Some(message) => ("accent", Cow::Owned(message)),
+                        None => ("accent", Cow::Borrowed("Working")),
+                    },
                 })
             });
         if let Some((spinner, message)) = progress {
@@ -505,12 +534,14 @@ impl App {
     fn document(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
         let mut lines = header(
             width,
-            self.tools,
+            self.startup_expanded,
             self.logo_frame,
             self.preferences.quiet_startup,
         );
+        let listing = lines.len();
         lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
+        self.view.listing = listing..offset;
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
         self.transcript.set_live(self.is_working() && !self.older);
@@ -644,12 +675,20 @@ impl App {
         (lines, prompts)
     }
 
+    /// The context the chat's last saved request used, its prompt and
+    /// reply, or 0 before any.
+    pub(super) fn context_used(&self) -> u64 {
+        self.usage
+            .as_ref()
+            .map_or(0, |usage| prompt_tokens(usage) + usage.output)
+    }
+
     /// Whether the logo is on screen when the first row shown is
     /// `first_visible`. Fullscreen animates any part of it on screen. Regular
     /// mode animates it only while all of it is on screen: a frame that
     /// changed a row in scrollback would take a full reprint.
     fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
-        let limit = match (self.fullscreen, wide_logo(width, self.tools)) {
+        let limit = match (self.fullscreen, wide_logo(width, self.startup_expanded)) {
             (true, true) => 5,
             (true, false) => 3,
             (false, _) => 1,
@@ -666,6 +705,7 @@ impl App {
             && !self.mcp.is_open()
             && self.login.dialog.is_none()
             && self.directory_prompt.is_none()
+            && !self.trust_open()
             && width >= 7
             && first_visible < limit
     }
@@ -688,7 +728,12 @@ impl App {
         // the terminal's scrollback, could change it.
         if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
             self.logo_frame = 0;
-            let rows = header(width, self.tools, 0, self.preferences.quiet_startup);
+            let rows = header(
+                width,
+                self.startup_expanded,
+                0,
+                self.preferences.quiet_startup,
+            );
             for (line, row) in surface.document.iter_mut().zip(rows) {
                 *line = row;
             }
@@ -704,10 +749,13 @@ impl App {
         compose(self.dock_only(), surface)
     }
 
-    /// Whether the surface is its dock alone: the standalone picker, or the
-    /// startup surface of a missing directory's question.
+    /// Whether the surface is its dock alone: the standalone picker, the
+    /// startup surface of a missing directory's question, or the trust
+    /// question before any chat is shown.
     fn dock_only(&self) -> bool {
-        (self.screen == Screen::Picker && self.session.is_none()) || self.startup_surface()
+        (self.screen == Screen::Picker && self.session.is_none())
+            || self.startup_surface()
+            || self.trust_startup()
     }
 
     /// Record that the terminal shows the regular-mode document from row
@@ -790,6 +838,9 @@ impl App {
         }
         if let Some(probe) = self.probe.footer() {
             cwd.push_str(&format!(" • {probe}"));
+        }
+        if let Some(notice) = &self.service_notice {
+            cwd.push_str(&format!(" • {notice}"));
         }
 
         let mut parts = Vec::new();
@@ -1510,16 +1561,14 @@ fn header(
             ]));
         }
     } else {
-        for (index, (key, text)) in [
+        let hints: [(&str, &str); HINTS] = [
             ("escape", "interrupt"),
             ("ctrl+c/ctrl+d", "clear/exit"),
             ("/", "commands"),
             ("!", "bash"),
             ("ctrl+o", "more"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        for (index, (key, text)) in hints.into_iter().enumerate() {
             if index != 0 {
                 first.push(Span::styled(" · ", role("muted")));
             }
@@ -1539,14 +1588,33 @@ fn header(
     }
     lines.push(Line::raw(""));
     add_header_logo(&mut lines, width, expanded, frame);
+    if !expanded {
+        // Hints that do not fit beside the logo are left out, the last
+        // first, rather than cut off; the first always shows.
+        let row = &mut lines[2];
+        let mut shown = HINTS;
+        while shown > 1 && row.width() > usize::from(width) {
+            row.spans.truncate(row.spans.len() - 3);
+            shown -= 1;
+        }
+    }
+    // The intro wraps at its spaces, as the reference agent's `Text` does.
     lines.extend(
-        wrap_preview(intro, width.saturating_sub(1))
-            .into_iter()
-            .map(|line| pad_line(line, role("dim"))),
+        super::listing::wrap(
+            &[Span::raw(intro)],
+            usize::from(width.saturating_sub(1).max(1)),
+            Style::default(),
+        )
+        .into_iter()
+        .map(|line| pad_line(line, role("dim"))),
     );
     lines.push(Line::raw(""));
     lines
 }
+
+/// The collapsed header's key hints: a key and its text, after a dot
+/// unless it is the first.
+const HINTS: usize = 5;
 
 fn wide_logo(width: u16, expanded: bool) -> bool {
     width >= 96 || (expanded && width >= 64)
@@ -1714,6 +1782,52 @@ mod header_tests {
         }
     }
 
+    /// On a narrow screen the intro wraps at its spaces, and the hints that
+    /// do not fit beside the logo are left out whole, the last first.
+    #[test]
+    fn a_narrow_header_wraps_its_intro_at_spaces_and_drops_whole_hints() {
+        let shown = |width| rows(&header(width, false, 0, QuietStartup::Off));
+        let narrow = shown(80);
+        assert!(
+            narrow.iter().any(|row| row
+                == " ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash"),
+            "{narrow:#?}"
+        );
+        let intro = narrow
+            .iter()
+            .position(|row| row.starts_with(" Quip can explain"))
+            .unwrap();
+        assert_eq!(
+            narrow[intro..intro + 2],
+            [
+                " Quip can explain its own features and look up its docs. Ask it how to use or",
+                " extend Quip.",
+            ]
+        );
+        for width in [20, 40, 60, 80, 100, 120] {
+            let lines = header(width, false, 0, QuietStartup::Off);
+            // The hint row never runs past the screen while a hint can go.
+            assert!(
+                lines[2].width() <= usize::from(width) || width < 40,
+                "{width}"
+            );
+            let text: String = rows(&lines).join("\n");
+            for word in ["Quip", "features", "extend"] {
+                assert!(text.contains(word), "{width}: {text}");
+            }
+        }
+        assert!(
+            shown(120)
+                .iter()
+                .any(|row| row.ends_with("! bash · ctrl+o more"))
+        );
+        assert!(
+            shown(20)
+                .iter()
+                .any(|row| row.ends_with("escape interrupt"))
+        );
+    }
+
     #[test]
     fn quiet_startup_trims_the_header_or_drops_it() {
         let off = quiet_rows(QuietStartup::Off, false);
@@ -1748,13 +1862,13 @@ mod header_tests {
     }
 
     #[test]
-    fn a_quiet_startup_lists_only_the_diagnostics_below_the_header_without_ctrl_o() {
+    fn a_quiet_startup_lists_only_the_diagnostics_below_the_header() {
         let mut app = crate::app::tests::attached();
         app.status.clear();
         app.resources = resources();
         app.extension_issues = vec!["Extension broken: extension could not start".into()];
         // A full startup lists the resources too, below the header.
-        app.tools = true;
+        app.startup_expanded = true;
         let header_rows = quiet_rows(QuietStartup::Off, true);
         let (document, _) = app.document(100);
         let listed = rows(&document[header_rows.len()..]);
@@ -1766,7 +1880,15 @@ mod header_tests {
         ] {
             assert!(listed.iter().any(|row| row == label), "{label} {listed:?}");
         }
-        let diagnostics = [
+        // Collapsed, each diagnostic section is a row of counts, the last
+        // naming the key that expands them; expanded, it shows in full. An
+        // older daemon's warnings, like these, may be about templates too.
+        let collapsed = [
+            " 1 problem loading extensions",
+            " 1 problem loading prompts, context files or settings · ctrl+o for details",
+            "",
+        ];
+        let expanded_diagnostics = [
             "[Extension issues]",
             "  Extension broken: extension could not start",
             "",
@@ -1777,18 +1899,35 @@ mod header_tests {
         for quiet in [QuietStartup::Header, QuietStartup::On] {
             app.preferences.quiet_startup = quiet;
             for expanded in [false, true] {
-                app.tools = expanded;
+                app.startup_expanded = expanded;
                 let header_rows = quiet_rows(quiet, expanded);
                 let (document, _) = app.document(100);
                 let shown = rows(&document);
                 assert_eq!(shown[..header_rows.len()], header_rows[..], "{quiet:?}");
+                let diagnostics: &[&str] = if expanded {
+                    &expanded_diagnostics
+                } else {
+                    &collapsed
+                };
                 assert_eq!(
                     shown[header_rows.len()..],
-                    diagnostics,
+                    *diagnostics,
                     "{quiet:?} {expanded}"
                 );
             }
         }
+        // Without a quiet startup the count of what loaded comes first.
+        app.preferences.quiet_startup = QuietStartup::Off;
+        app.startup_expanded = false;
+        let header_rows = quiet_rows(QuietStartup::Off, false);
+        let (document, _) = app.document(100);
+        assert_eq!(
+            rows(&document)[header_rows.len()..],
+            [" Loaded 1 prompt, 1 context file"]
+                .into_iter()
+                .chain(collapsed)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

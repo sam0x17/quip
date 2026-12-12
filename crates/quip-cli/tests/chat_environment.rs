@@ -244,10 +244,25 @@ fn tool_output(request: &Value) -> String {
         .iter()
         .filter(|message| message["role"] == "tool")
         .map(|message| match &message["content"] {
-            Value::String(text) => text.clone(),
+            Value::String(text) => unwrap_untrusted(text.clone()),
             other => other.to_string(),
         })
         .collect()
+}
+
+/// The data inside `<untrusted-ID …>` and `</untrusted-ID>`, which enclose
+/// every tool result under the default `[security]` settings with one newline
+/// after the header and one before the footer.
+fn unwrap_untrusted(text: String) -> String {
+    let Some(rest) = text.strip_prefix("<untrusted-") else {
+        return text;
+    };
+    let id = &rest[..rest.find([' ', '>']).expect("delimiter header")];
+    let footer = format!("\n</untrusted-{id}>");
+    let (_, body) = rest.split_once('\n').expect("delimiter header line");
+    body.strip_suffix(&footer)
+        .unwrap_or_else(|| panic!("unclosed delimiter: {text}"))
+        .to_owned()
 }
 
 /// The chat and branch ids from `quip session new`'s receipt.

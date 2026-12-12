@@ -319,6 +319,7 @@ impl Harness {
                 cwd: self.cwd.to_str().unwrap().into(),
                 name: "probe fixture".into(),
                 environment: Some(environment),
+                tools: None,
             }))),
         )
         .await

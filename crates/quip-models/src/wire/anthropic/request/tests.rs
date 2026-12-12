@@ -375,6 +375,44 @@ fn cache_breakpoints_mark_the_last_tool_the_system_block_and_the_request() {
     }
 }
 
+/// The API answers a tool with a top-level `oneOf`, `anyOf` or `allOf` with
+/// a 400 ("input_schema does not support oneOf, allOf, or anyOf at the top
+/// level"), which every request with Quip's `read` met on the live gate.
+#[test]
+fn no_tool_reaches_the_api_with_a_top_level_combinator() {
+    let mut request = simple();
+    request.tools = vec![ToolDefinition {
+        name: "read".into(),
+        description: "Read a file.".into(),
+        parameters: json!({"type": "object", "properties": {
+            "path": {"type": "string"}, "blob": {"type": "object"}},
+            "oneOf": [{"required": ["path"], "not": {"required": ["blob"]}},
+                      {"required": ["blob"], "not": {"required": ["path"]}}]}),
+    }];
+    for options in [
+        Options::default(),
+        Options {
+            cache: None,
+            ..Options::default()
+        },
+    ] {
+        let built = build_with(&request, &options);
+        let tool = &built.body["tools"][0];
+        for key in super::super::tools::TOP_LEVEL_COMBINATORS {
+            assert!(tool["input_schema"].get(key).is_none(), "{tool}");
+        }
+        assert_eq!(
+            tool["description"],
+            "Input constraint: Provide parameters for exactly one of: (path) or (blob).\n\n\
+             Read a file."
+        );
+        assert_eq!(
+            tool["input_schema"]["properties"],
+            json!({"path": {"type": "string"}, "blob": {"type": "object"}})
+        );
+    }
+}
+
 #[test]
 fn user_betas_follow_quips_without_duplicates() {
     let built = build_with(
@@ -465,6 +503,7 @@ fn tool_results_merge_lead_their_message_and_mark_errors() {
                     media_type: "image/png".into(),
                     bytes: vec![1, 2, 3],
                 }],
+                image_frame: None,
             },
         ]),
         &Options::default(),
@@ -479,6 +518,42 @@ fn tool_results_merge_lead_their_message_and_mark_errors() {
                           "media_type": "image/png", "data": "AQID"}}]},
             {"type": "text", "text": "queued while the tools ran"},
         ]})
+    );
+}
+
+#[test]
+fn an_error_inside_an_untrusted_data_wrapper_is_still_marked() {
+    let wrapped = |text: &str| {
+        format!("<untrusted-abcdefghij source=\"read\" ref=\"x\">\n{text}\n</untrusted-abcdefghij>")
+    };
+    let built = build_with(
+        &request(vec![
+            RequestMessage::user("go"),
+            assistant(vec![AssistantPart::tool_call(call("call_1", "read"))]),
+            RequestMessage::tool("call_1", wrapped("Tool reported an error:\nno such file")),
+        ]),
+        &Options::default(),
+    );
+    assert_eq!(
+        built.body["messages"][2]["content"][0]["is_error"],
+        json!(true)
+    );
+    // Only data that starts with the prefix marks the result.
+    let quoted = build_with(
+        &request(vec![
+            RequestMessage::user("go"),
+            assistant(vec![AssistantPart::tool_call(call("call_1", "read"))]),
+            RequestMessage::tool(
+                "call_1",
+                wrapped("notes\nTool reported an error: quoted from a file"),
+            ),
+        ]),
+        &Options::default(),
+    );
+    assert!(
+        quoted.body["messages"][2]["content"][0]
+            .get("is_error")
+            .is_none()
     );
 }
 

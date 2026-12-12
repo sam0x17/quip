@@ -23,6 +23,7 @@ fn create(store: &mut Store, parent: Option<SessionId>, name: &str) -> Session {
             cwd: "/synthetic/project with spaces/🦀".into(),
             name: name.into(),
             environment: Some(EnvironmentId::new()),
+            tools: None,
         },
     ) {
         CommandResult::Session(session) => session,
@@ -130,6 +131,7 @@ fn receipts_precede_cas_and_reject_command_id_reuse() {
         cwd: "/project".into(),
         name: "original".into(),
         environment: None,
+        tools: None,
     });
     let initial = store.execute(&request, 1).unwrap();
     let session = match &initial.result {

@@ -14,8 +14,10 @@ pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
 pub use mcp::{McpServerSettings, McpSettings};
 pub use providers::{
-    CacheTtlSetting, ClaudeProviderSettings, CodexProviderSettings, MINIMUM_CLAUDE_CONTEXT,
-    ProviderEnabled, ProvidersSettings, ReasoningSummarySetting, ThinkingDisplaySetting,
+    CacheTtlSetting, ClaudeProviderSettings, ClaudeSessionAudit, ClaudeSessionEnabled,
+    ClaudeSessionSettings, ClaudeSettingSources, ClaudeTransportSetting, CodexPipeSettings,
+    CodexProviderSettings, CodexTransportSetting, MINIMUM_CLAUDE_CONTEXT, ProviderEnabled,
+    ProvidersSettings, ReasoningSummarySetting, ServiceTierSetting, ThinkingDisplaySetting,
 };
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
@@ -25,7 +27,8 @@ pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, Agen
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
+    ContextPreferences, GoalPreferences, ImagePreferences, SecurityPreferences,
+    ThinkingPreferences, ToolSettings, UiPreferences, UntrustedContent,
 };
 use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -117,6 +120,10 @@ pub struct Settings {
     pub mcp: McpSettings,
     #[serde(default, skip_serializing_if = "ExtensionsSettings::is_empty")]
     pub extensions: ExtensionsSettings,
+    /// The tools every chat starts from and those no chat may use, read at
+    /// each tool check.
+    #[serde(default, skip_serializing_if = "ToolSettings::is_default")]
+    pub tools: ToolSettings,
     #[serde(default, skip_serializing_if = "ContextPreferences::is_default")]
     pub context: ContextPreferences,
     #[serde(default, skip_serializing_if = "ThinkingPreferences::is_default")]
@@ -130,6 +137,9 @@ pub struct Settings {
     /// `[providers]`: external providers whose models chats can use.
     #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
     pub providers: ProvidersSettings,
+    /// Prompt-injection defenses; written only when not the default.
+    #[serde(default, skip_serializing_if = "SecurityPreferences::is_default")]
+    pub security: SecurityPreferences,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,12 +182,14 @@ impl Default for Settings {
             model_storage: ModelStorage::default(),
             mcp: McpSettings::default(),
             extensions: ExtensionsSettings::default(),
+            tools: ToolSettings::default(),
             context: ContextPreferences::default(),
             thinking: ThinkingPreferences::default(),
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
             providers: ProvidersSettings::default(),
+            security: SecurityPreferences::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -553,6 +565,11 @@ fn is_false(value: &bool) -> bool {
 pub struct ExternalQwenSettings {
     pub endpoint: String,
     pub tokenizer_endpoint: Option<String>,
+    /// The wire format: `"openai"` (the default) or `"llama_cpp"`, which
+    /// sends the managed llama.cpp backend's reasoning fields so an external
+    /// llama.cpp server sees the requests Quip ships on Linux.
+    #[serde(skip_serializing_if = "ExternalProtocol::is_openai")]
+    pub protocol: ExternalProtocol,
     pub model: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub additional_models: Vec<String>,
@@ -569,6 +586,7 @@ impl Default for ExternalQwenSettings {
         Self {
             endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
             tokenizer_endpoint: None,
+            protocol: ExternalProtocol::OpenAi,
             model: "local-qwen4".into(),
             additional_models: Vec::new(),
             context_tokens: 1_048_576,
@@ -578,6 +596,22 @@ impl Default for ExternalQwenSettings {
             max_active_runs: 64,
             replay_thinking: true,
         }
+    }
+}
+
+/// The wire format of an external Qwen endpoint.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ExternalProtocol {
+    #[default]
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "llama_cpp")]
+    LlamaCpp,
+}
+
+impl ExternalProtocol {
+    fn is_openai(&self) -> bool {
+        *self == Self::OpenAi
     }
 }
 
@@ -684,8 +718,9 @@ pub struct SkillPreferences {
     /// Written only when off.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub project: bool,
-    /// The skills shipped with Quip (`conversation-transfer`). Written only
-    /// when turned off, so older releases still read the file.
+    /// The skills shipped with Quip (`conversation-transfer` and
+    /// `theme-authoring`). Written only when turned off, so older releases
+    /// still read the file.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub builtin: bool,
     pub additional_dirs: Vec<PathBuf>,
@@ -863,6 +898,7 @@ impl Settings {
         self.capacity.validate()?;
         self.mcp.validate()?;
         self.extensions.validate()?;
+        self.tools.validate().map_err(SettingsError::Invalid)?;
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
@@ -1059,7 +1095,9 @@ impl Settings {
         replay_thinking: bool,
     ) {
         config.custom_system_prompt = self.system_prompt.clone();
+        config.security = self.security;
         config.agents = self.agents;
+        config.tools = self.tools.clone();
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;

@@ -108,14 +108,16 @@ impl Executor {
 const MAX_MESSAGE_BYTES: usize = quip_store::MAX_RECORD_BYTES / 2;
 
 /// Bound an assistant message for the journal. Long text and thinking move
-/// into blobs. When the message is still too large, its seals are dropped,
-/// largest first, until it fits: each block keeps its readable text and
-/// loses only the opaque reasoning, so the response is kept and the turn
-/// continues. Only content without seals, in practice tool arguments, can
-/// make the message too large to keep.
+/// into blobs. When the message is still too large, its item tags' replay
+/// records are dropped, largest first, then its seals, largest first,
+/// until it fits: each block keeps its readable text and its parsed call,
+/// losing only the Codex pipe's copy of the item as received, which Quip
+/// then replays in its own form, and the opaque reasoning, so the response
+/// is kept and the turn continues. Only content without either, in
+/// practice tool arguments, can make the message too large to keep.
 fn bound_message(blobs: &BlobStore, message: &mut Message) -> Result<(), ExecutorError> {
     message.content = bound_content(blobs, std::mem::take(&mut message.content))?;
-    fit_seals(message, MAX_MESSAGE_BYTES);
+    shed_replays_and_seals(message, MAX_MESSAGE_BYTES);
     if serialized_size(&message, MAX_MESSAGE_BYTES).is_none() {
         return Err(ExecutorError::Invariant(
             "assistant tool arguments exceed journal record capacity; no calls executed".into(),
@@ -124,9 +126,9 @@ fn bound_message(blobs: &BlobStore, message: &mut Message) -> Result<(), Executo
     Ok(())
 }
 
-/// Drop seals, largest first, until `message` serializes in at most `limit`
-/// bytes or has no seal left.
-fn fit_seals(message: &mut Message, limit: usize) {
+/// Drop replay records, then seals, each largest first, until `message`
+/// serializes in at most `limit` bytes or has neither left.
+fn shed_replays_and_seals(message: &mut Message, limit: usize) {
     if serialized_size(&message, limit).is_some() {
         return;
     }
@@ -135,20 +137,62 @@ fn fit_seals(message: &mut Message, limit: usize) {
     else {
         return;
     };
-    let mut sealed = message
+    let replays = message
+        .content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| Some((replay_bytes(block.item()?)?, index)))
+        .collect::<Vec<_>>();
+    let seals = message
         .content
         .iter()
         .enumerate()
         .filter_map(|(index, block)| Some((sealed_bytes(block.seal()?), index)))
         .collect::<Vec<_>>();
-    // Stable, so equal seals go in block order.
-    sealed.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
-    for (bytes, index) in sealed {
-        if excess == 0 {
-            break;
+    for (mut found, take) in [
+        (replays, take_replay as fn(&mut ContentBlock)),
+        (seals, take_seal),
+    ] {
+        // Stable, so equal sizes go in block order.
+        found.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        for (bytes, index) in found {
+            if excess == 0 {
+                return;
+            }
+            take(&mut message.content[index]);
+            excess = excess.saturating_sub(bytes);
         }
-        take_seal(&mut message.content[index]);
-        excess = excess.saturating_sub(bytes);
+    }
+}
+
+/// Bytes a tag's replay record adds to its block's JSON, when it has one:
+/// the tag's own bytes less those of the tag without it, or, when nothing
+/// else is left in the tag, which then goes too, `,"item":` and the tag.
+fn replay_bytes(tag: &ItemTag) -> Option<usize> {
+    tag.replay.as_ref()?;
+    let size = |tag: &ItemTag| serialized_size(tag, usize::MAX).unwrap_or(usize::MAX);
+    let without = ItemTag {
+        replay: None,
+        ..tag.clone()
+    };
+    Some(if without.clone().boxed().is_none() {
+        size(tag).saturating_add(8)
+    } else {
+        size(tag).saturating_sub(size(&without))
+    })
+}
+
+fn take_replay(block: &mut ContentBlock) {
+    if let ContentBlock::Text { item, .. }
+    | ContentBlock::TextBlob { item, .. }
+    | ContentBlock::ToolCall { item, .. } = block
+        && let Some(tag) = item.take()
+    {
+        *item = ItemTag {
+            replay: None,
+            ..*tag
+        }
+        .boxed();
     }
 }
 
@@ -298,6 +342,7 @@ mod tests {
         let item = ItemTag {
             id: Some("msg_1".into()),
             phase: Some("final_answer".into()),
+            replay: None,
         }
         .boxed();
         let short = ContentBlock::Text {
@@ -470,6 +515,96 @@ mod tests {
         for message in [single, several, at_seal_limit, fits] {
             let node = serde_json::to_vec(&NodePayload::Message(message)).unwrap();
             assert!(node.len() < quip_store::MAX_RECORD_BYTES);
+        }
+    }
+
+    fn replayed_call(call_id: &str, raw_bytes: usize, id: Option<&str>) -> ContentBlock {
+        ContentBlock::ToolCall {
+            call_id: call_id.into(),
+            name: "write".into(),
+            arguments: serde_json::json!({"n": 1}),
+            item: ItemTag {
+                id: id.map(str::to_owned),
+                phase: None,
+                replay: Some(Box::new(ItemReplay {
+                    endpoint: "3f9c0a61d2b84e07".into(),
+                    model: "gpt-6.2-sol".into(),
+                    raw: format!("\"{}\"", "x".repeat(raw_bytes)),
+                })),
+            }
+            .boxed(),
+        }
+    }
+
+    fn kept_replays(message: &Message) -> Vec<bool> {
+        message
+            .content
+            .iter()
+            .map(|block| block.item().is_some_and(|tag| tag.replay.is_some()))
+            .collect()
+    }
+
+    /// Replay records count toward the bound, and go before any seal,
+    /// largest first, and only as many as needed: the calls keep their
+    /// parsed arguments, and a tag left empty goes with its record.
+    #[test]
+    fn replay_records_are_dropped_before_seals_until_the_message_fits() {
+        let blobs = BlobStore::in_memory();
+        const KIB: usize = 60 * 1024;
+        let calls = |count: usize| {
+            (0..count)
+                .map(|n| replayed_call(&format!("call_{n}"), KIB, (n % 2 == 0).then_some("fc_1")))
+                .collect::<Vec<_>>()
+        };
+        // Replays alone too large: some go, the seal stays.
+        let mut content = vec![sealed_thinking("plan", 64)];
+        content.extend(calls(9));
+        let mut message = assistant(content);
+        bound_message(&blobs, &mut message).unwrap();
+        let kept = kept_replays(&message);
+        assert!(kept.iter().any(|kept| *kept), "{kept:?}");
+        assert!(kept.iter().skip(1).any(|kept| !*kept), "{kept:?}");
+        assert_eq!(kept_seals(&message)[0], 64);
+        assert!(serialized_size(&message, usize::MAX).unwrap() <= MAX_MESSAGE_BYTES);
+        for block in &message.content[1..] {
+            let ContentBlock::ToolCall {
+                arguments, item, ..
+            } = block
+            else {
+                panic!("a call expected");
+            };
+            assert_eq!(arguments, &serde_json::json!({"n": 1}));
+            // An id survives its record; a tag that held only the record goes.
+            if let Some(tag) = item {
+                assert!(tag.id.is_some() || tag.replay.is_some());
+            }
+        }
+
+        // Every replay record gone and still too large: then the seals go.
+        let seal = 200 * 1024;
+        let mut content = vec![
+            sealed_thinking("a", seal),
+            sealed_thinking("b", seal),
+            sealed_thinking("c", seal),
+        ];
+        content.extend(calls(2));
+        let mut message = assistant(content);
+        bound_message(&blobs, &mut message).unwrap();
+        assert_eq!(kept_replays(&message), [false; 5]);
+        assert_eq!(kept_seals(&message), [0, seal, seal, 0, 0]);
+
+        // The bytes counted for a record are exactly those it adds.
+        for id in [Some("fc_1"), None] {
+            let block = replayed_call("call_x", 100, id);
+            let before = serialized_size(&block, usize::MAX).unwrap();
+            let counted = replay_bytes(block.item().unwrap()).unwrap();
+            let mut taken = block.clone();
+            take_replay(&mut taken);
+            assert_eq!(
+                serialized_size(&taken, usize::MAX).unwrap(),
+                before - counted
+            );
+            assert_eq!(taken.item().is_some(), id.is_some());
         }
     }
 

@@ -29,7 +29,11 @@ impl Fixture {
         self.directory.path()
     }
     fn skill(&self, directory: &str, name: &str) -> PathBuf {
-        self.raw(directory, &format!("---\nname: {name}\ndescription: >\n  Useful editing\n  instructions.\n---\nBODY_ONLY_SENTINEL\n"))
+        self.variant(directory, name, "BODY_ONLY_SENTINEL")
+    }
+    /// A skill named `name` with `body`, so two copies of a name can differ.
+    fn variant(&self, directory: &str, name: &str, body: &str) -> PathBuf {
+        self.raw(directory, &format!("---\nname: {name}\ndescription: >\n  Useful editing\n  instructions.\n---\n{body}\n"))
     }
     fn raw(&self, directory: &str, text: &str) -> PathBuf {
         let path = self.root().join(directory).join("SKILL.md");
@@ -155,8 +159,8 @@ fn discovery_does_not_decode_or_require_a_bounded_body() {
 fn precedence_is_explicit_then_codex_then_claude() {
     let fixture = Fixture::new();
     let codex = fixture.skill(".codex/skills/second", "writing");
-    let override_path = fixture.skill("custom/override", "writing");
-    let first = fixture.skill(".claude/skills/first", "writing");
+    let override_path = fixture.variant("custom/override", "writing", "OVERRIDE");
+    let first = fixture.variant(".claude/skills/first", "writing", "CLAUDE");
     let catalog = fixture.catalog();
     assert_eq!(catalog.skills[0].path, fs::canonicalize(&codex).unwrap());
     assert_eq!(catalog.diagnostics.len(), 1);
@@ -182,6 +186,210 @@ fn precedence_is_explicit_then_codex_then_claude() {
     );
     assert_eq!(catalog.skills[0].source, SkillSource::Additional);
     assert_eq!(catalog.diagnostics.len(), 2);
+}
+
+/// The same skill kept for Codex and for Claude, whether copied or linked,
+/// loads once from the earlier root without a warning. A copy whose text
+/// differs, even by one byte at the same length, is still a collision.
+#[test]
+fn identical_copies_of_a_skill_are_not_collisions() {
+    let fixture = Fixture::new();
+    let copied = fixture.skill(".codex/skills/copied", "copied");
+    fixture.skill(".claude/skills/copied", "copied");
+    // The same file through a linked directory and through a linked file.
+    let linked = fixture.skill(".codex/skills/linked", "linked");
+    let file = fixture.skill(".codex/skills/file", "file");
+    let claude = fixture.root().join(".claude/skills");
+    fs::create_dir_all(claude.join("file")).unwrap();
+    symlink(linked.parent().unwrap(), claude.join("linked")).unwrap();
+    symlink(&file, claude.join("file/SKILL.md")).unwrap();
+    let kept = fixture.variant(".codex/skills/edited", "edited", "BODY_ONLY_SENTINEL");
+    let edited = fixture.variant(".claude/skills/edited", "edited", "BODY_ONLY_SENTINEX");
+    assert_eq!(
+        fs::metadata(&kept).unwrap().len(),
+        fs::metadata(&edited).unwrap().len()
+    );
+
+    let catalog = fixture.catalog();
+    let loaded: Vec<_> = catalog
+        .skills
+        .iter()
+        .map(|skill| (skill.name.as_str(), skill.origin().to_owned()))
+        .collect();
+    assert_eq!(
+        loaded,
+        [
+            ("copied", copied),
+            ("edited", kept.clone()),
+            ("file", file),
+            ("linked", linked),
+        ]
+    );
+    let diagnostics: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.collision.clone()))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [(
+            edited,
+            Some(SkillCollision {
+                name: "edited".into(),
+                winner: kept,
+            })
+        )]
+    );
+}
+
+/// The names of the skills whose later copies `catalog` reports.
+fn collided(catalog: &SkillCatalog) -> Vec<&str> {
+    catalog
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| diagnostic.collision.as_ref())
+        .map(|collision| collision.name.as_str())
+        .collect()
+}
+
+/// A copy is one only with the same files beside its `SKILL.md`, by name,
+/// kind and size, hidden files aside, and from the same plugin: the skill's
+/// references resolve against its directory and plugin.
+#[test]
+fn a_copy_needs_the_same_files_beside_it_and_the_same_plugin() {
+    let fixture = Fixture::new();
+    let file = |path: &str, text: &str| {
+        let path = fixture.root().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    for root in [".codex", ".claude"] {
+        for name in ["same", "extra", "resized", "review"] {
+            fixture.skill(&format!("{root}/skills/{name}"), name);
+            file(
+                &format!("{root}/skills/{name}/scripts/run.sh"),
+                "echo run\n",
+            );
+        }
+    }
+    // Hidden files are not compared.
+    file(".claude/skills/same/.DS_Store", "finder");
+    file(".claude/skills/same/scripts/.cache", "cache");
+    file(".codex/skills/same/.git/HEAD", "ref: refs/heads/main\n");
+    // A file only one copy has, or one of another size, is a difference.
+    file(".claude/skills/extra/templates/page.html", "<p>\n");
+    file(".claude/skills/resized/scripts/run.sh", "echo run twice\n");
+    // The same skill from a plugin is another skill: its references can
+    // name the plugin's root.
+    fixture.skill("plugin-active/skills/review", "review");
+    file("plugin-active/skills/review/scripts/run.sh", "echo run\n");
+    fixture.plugins(serde_json::json!({"active@example": true}));
+
+    let catalog = fixture.catalog();
+    assert_eq!(catalog.skills.len(), 4);
+    assert!(
+        catalog.skills.iter().all(|skill| skill
+            .path
+            .starts_with(fs::canonicalize(fixture.root().join(".codex")).unwrap())),
+        "{:?}",
+        catalog.skills
+    );
+    // The Claude copy of `review` matches; the plugin's does not.
+    let reported: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.path.strip_prefix(fixture.root()).unwrap())
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            Path::new(".claude/skills/extra/SKILL.md"),
+            Path::new(".claude/skills/resized/SKILL.md"),
+            Path::new("plugin-active/skills/review/SKILL.md"),
+        ]
+    );
+    assert_eq!(collided(&catalog), ["extra", "resized", "review"]);
+}
+
+/// Comparing copies reads at most eight skill files' worth of bytes in one
+/// discovery, never a file over the skill byte limit, and lists at most the
+/// entry limit's directory entries; a copy past any of them is reported as
+/// before. A copy that matches after one that differs is not.
+#[test]
+fn copies_past_the_comparison_budget_or_the_size_limit_are_still_reported() {
+    let fixture = Fixture::new();
+    // Each comparison reads two 180-byte files of the 1,600 bytes eight
+    // 200-byte files allow, so the fifth pair finds too few left.
+    let sized = |directory: &str, name: &str, length: usize| {
+        let mut text = format!("---\nname: {name}\ndescription: A sized skill\n---\n");
+        text.push_str(&"x".repeat(length - text.len() - 1));
+        text.push('\n');
+        let path = fixture.raw(directory, &text);
+        assert_eq!(fs::metadata(&path).unwrap().len(), length as u64);
+        path
+    };
+    for root in [".codex", ".claude"] {
+        for name in ["a", "b", "c", "d", "e"] {
+            sized(&format!("{root}/skills/{name}"), name, 180);
+        }
+        sized(&format!("{root}/skills/large"), "large", 250);
+    }
+    let limits = DiscoveryLimits {
+        max_skill_bytes: 200,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(catalog.skills.len(), 6);
+    assert_eq!(collided(&catalog), ["e", "large"]);
+
+    // Listing the two directories takes 24 of the entry limit's 16.
+    let fixture = Fixture::new();
+    for root in [".codex", ".claude"] {
+        fixture.skill(&format!("{root}/skills/many"), "many");
+        for index in 0..10 {
+            let script = fixture
+                .root()
+                .join(format!("{root}/skills/many/scripts/{index}.sh"));
+            fs::create_dir_all(script.parent().unwrap()).unwrap();
+            fs::write(script, "echo\n").unwrap();
+        }
+    }
+    assert!(fixture.catalog().diagnostics.is_empty());
+    let limits = DiscoveryLimits {
+        max_entries: 16,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(catalog.skills.len(), 1);
+    assert_eq!(collided(&catalog), ["many"]);
+
+    // The first copy loads; a later one that differs is reported, and one
+    // after it that matches the first is not.
+    let fixture = Fixture::new();
+    let first = fixture.skill("custom/writing", "writing");
+    let second = fixture.variant(".codex/skills/writing", "writing", "DIFFERENT");
+    fixture.skill(".claude/skills/writing", "writing");
+    let settings = SkillSettings {
+        additional_dirs: vec![PathBuf::from("~/custom")],
+        ..SkillSettings::default()
+    };
+    let catalog = discover(&fixture.paths, &settings, &DiscoveryLimits::default()).unwrap();
+    assert_eq!(catalog.skills[0].origin(), first);
+    let diagnostics: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.collision.clone()))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [(
+            second,
+            Some(SkillCollision {
+                name: "writing".into(),
+                winner: first,
+            })
+        )]
+    );
 }
 
 #[test]
@@ -573,6 +781,251 @@ fn invalid_yaml_is_reported_without_body_or_parser_excerpts() {
     );
 }
 
+/// Frontmatter the YAML parser refuses names the line of `SKILL.md` where
+/// the problem is and the reason in plain words, with the usual fix, but
+/// never the value there. The skill still does not load.
+#[test]
+fn invalid_yaml_names_the_line_and_the_reason() {
+    let fixture = Fixture::new();
+    let cases = [
+        (
+            "colon",
+            "name: colon\ndescription: Use this when: SECRET_VALUE",
+            "invalid YAML frontmatter at line 3: a value contains ': '; quote the value",
+        ),
+        (
+            "double-quoted",
+            "description: \"Use\" for SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: text follows a closing quote; \
+             quote the whole value with the other kind of quote",
+        ),
+        (
+            "single-quoted",
+            "description: 'it's SECRET_VALUE'",
+            "invalid YAML frontmatter at line 2: text follows a closing quote; \
+             quote the whole value with the other kind of quote",
+        ),
+        // The parser notices a line without a colon at the next line.
+        (
+            "continued",
+            "description: first line\nsecond SECRET_VALUE line\n\n# note\nname: continued",
+            "invalid YAML frontmatter at line 3: a line is not 'key: value'; \
+             indent it to continue the value above",
+        ),
+        // And a tab where the value starts.
+        (
+            "tab",
+            "description: words\n\tmore: SECRET_VALUE",
+            "invalid YAML frontmatter at line 3: a tab indents a line; indent with spaces",
+        ),
+        // Under another key than the name or description, which must not be
+        // lists.
+        (
+            "bracket",
+            "description: d\ntags: [WIP] SECRET_VALUE",
+            "invalid YAML frontmatter at line 3: a line does not fit the keys above it; \
+             check its indentation, and quote a value that starts with [ or {",
+        ),
+        // A list that never closes is found at the end of the YAML.
+        (
+            "unclosed-list",
+            "description: d\ntags: [SECRET_VALUE\n",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
+             closes; quote the value",
+        ),
+        // Or at the next key, which is still not where the problem is.
+        (
+            "unclosed-list-then-key",
+            "description: d\ntags: [SECRET_VALUE, b\nname: x",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
+             closes; quote the value",
+        ),
+        (
+            "unclosed-mapping-then-key",
+            "description: d\ntags: {a: SECRET_VALUE\nname: x",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
+             closes; quote the value",
+        ),
+        // A bracket in quotes or a comment closes nothing, and the comment
+        // and blank line before the next key change how the parser says it.
+        (
+            "unclosed-list-then-comment",
+            "description: d\ntags: [a, 'it''s ]', \"SECRET]\" # b]\n\n# note\nname: x",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
+             closes; quote the value",
+        ),
+        // Inside a list that closes, text after an item, a key that spans
+        // lines and a line that is not indented.
+        (
+            "closed-list",
+            "description: d\ntags: [a, {b: c} SECRET_VALUE]",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { and is not a \
+             valid list or mapping; quote the value",
+        ),
+        (
+            "colon-in-list",
+            "description: d\ntags: [a, b\n  SECRET: VALUE]",
+            "invalid YAML frontmatter at line 4: a value contains ': '; quote the value",
+        ),
+        (
+            "list-not-indented",
+            "description: d\ntags: [a,\nSECRET_VALUE]",
+            "invalid YAML frontmatter at line 4: a line is indented inconsistently",
+        ),
+        (
+            "reserved",
+            "description: @SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: a value starts with a character YAML \
+             reserves; quote the value",
+        ),
+        (
+            "sequence-entry",
+            "name: x\ndescription: - SECRET_VALUE",
+            "invalid YAML frontmatter at line 3: a value starts with a character YAML \
+             reserves; quote the value",
+        ),
+        (
+            "mapping-key",
+            "description: ? SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: a value starts with a character YAML \
+             reserves; quote the value",
+        ),
+        (
+            "unclosed-quote",
+            "description: \"SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: a quoted value has no closing quote",
+        ),
+        (
+            "block",
+            "description: | SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: text follows | or > on its line; start \
+             the text on the next line, indented",
+        ),
+        (
+            "escape",
+            "description: \"\\q SECRET_VALUE\"",
+            "invalid YAML frontmatter at line 2: a double-quoted value has an unknown \\ \
+             escape; use single quotes",
+        ),
+    ];
+    for (name, header, _) in cases {
+        fixture.raw(
+            &format!(".codex/skills/{name}"),
+            &format!("---\n{header}\n---\nSECRET_BODY"),
+        );
+    }
+    // A byte order mark and CRLF line ends count as the parser counts them.
+    fixture.raw(
+        ".claude/skills/crlf",
+        "\u{feff}---\r\nname: crlf\r\n\r\ndescription: a: SECRET_VALUE\r\n---\r\nSECRET_BODY",
+    );
+    // A Markdown file other than `SKILL.md` that is not a skill is still
+    // passed over without a diagnostic.
+    let guide = fixture.root().join(".agents/skills/topic/guide.md");
+    fs::create_dir_all(guide.parent().unwrap()).unwrap();
+    fs::write(&guide, "---\ndescription: a: b\n---\nbody").unwrap();
+    let catalog = fixture.catalog();
+    assert!(catalog.skills.is_empty(), "{:?}", catalog.skills);
+    let message = |path: &Path| {
+        let found: Vec<&str> = catalog
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.path == path)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(found.len(), 1, "{path:?}: {:?}", catalog.diagnostics);
+        found[0].to_owned()
+    };
+    for (name, _, expected) in cases {
+        let path = fixture.paths.codex.join(format!("skills/{name}/SKILL.md"));
+        assert_eq!(message(&path), expected, "{name}");
+    }
+    assert_eq!(
+        message(&fixture.paths.claude.join("skills/crlf/SKILL.md")),
+        "invalid YAML frontmatter at line 4: a value contains ': '; quote the value"
+    );
+    assert_eq!(catalog.diagnostics.len(), cases.len() + 1);
+    let json = serde_json::to_string(&catalog).unwrap();
+    assert!(!json.contains("SECRET"), "{json}");
+}
+
+/// A link in a skill root whose target is gone, to a skill directory or in
+/// place of a `SKILL.md`, is reported as a broken link, with where it leads:
+/// the end of a chain of links, and a relative target from the link's
+/// folder. Other filesystem errors name what discovery was doing in plain
+/// words.
+#[test]
+fn broken_links_say_where_they_lead() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let codex = fixture.paths.codex.join("skills");
+    let claude = fixture.paths.claude.join("skills");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&claude).unwrap();
+    fixture.skill(".codex/skills/kept", "kept");
+    symlink(root.join("deleted/gone"), codex.join("gone")).unwrap();
+    symlink("../../old/moved", claude.join("moved")).unwrap();
+    symlink(root.join("hop"), codex.join("chain")).unwrap();
+    symlink(root.join("nowhere"), root.join("hop")).unwrap();
+    fs::create_dir_all(codex.join("half")).unwrap();
+    symlink(root.join("missing.md"), codex.join("half/SKILL.md")).unwrap();
+    // Listed only by a user who may read it.
+    let locked = codex.join("locked");
+    fs::create_dir_all(locked.join("inner")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o300)).unwrap();
+    let unreadable = fs::read_dir(&locked).is_err();
+
+    let catalog = fixture.catalog();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        ["kept"]
+    );
+    let broken = |target: &Path| {
+        format!(
+            "broken link: {} does not exist; remove the link or restore its target",
+            target.display()
+        )
+    };
+    let canonical = fs::canonicalize(root).unwrap();
+    let mut expected = vec![
+        (codex.join("chain"), broken(&root.join("nowhere"))),
+        (codex.join("gone"), broken(&root.join("deleted/gone"))),
+        (
+            codex.join("half/SKILL.md"),
+            broken(&root.join("missing.md")),
+        ),
+    ];
+    if unreadable {
+        expected.push((
+            locked.clone(),
+            "could not list this folder: permission denied".into(),
+        ));
+    }
+    expected.push((claude.join("moved"), broken(&canonical.join("old/moved"))));
+    let actual: Vec<(PathBuf, String)> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.message.clone()))
+        .collect();
+    assert_eq!(actual, expected);
+    // No message names a bare filesystem operation.
+    assert!(
+        actual
+            .iter()
+            .all(|(_, message)| !message.contains("filesystem operation"))
+    );
+    assert_eq!(
+        SkillError::Io(std::io::ErrorKind::NotFound).to_string(),
+        "could not read the skill files: not found"
+    );
+}
+
 #[test]
 fn deep_yaml_and_large_unterminated_headers_are_bounded() {
     let fixture = Fixture::new();
@@ -906,13 +1359,24 @@ fn diagnostics_are_bounded_and_relative_config_paths_are_rejected() {
 
 mod builtin {
     use super::*;
-    use quip_tools::skills::{BUILTIN_SKILLS, builtin_root, materialize_builtin};
+    use quip_tools::skills::{BUILTIN_SKILLS, BuiltinSkill, builtin_root, materialize_builtin};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    /// The built-in skill these tests follow. The others are written and
+    /// offered beside it.
     const NAME: &str = "conversation-transfer";
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn markdown() -> &'static str {
+        BuiltinSkill::named(NAME).unwrap().markdown
+    }
+
+    /// Every built-in skill's name, in the order they are written.
+    fn all() -> Vec<&'static str> {
+        BUILTIN_SKILLS.iter().map(|skill| skill.name).collect()
     }
 
     /// A fixture whose state directory holds the materialized built-in skills.
@@ -921,7 +1385,7 @@ mod builtin {
         let state = fixture.root().join("state");
         fs::create_dir(&state).unwrap();
         let materialized = materialize_builtin(&state).unwrap();
-        assert_eq!(materialized.written, [NAME]);
+        assert_eq!(materialized.written, all());
         fixture.paths = fixture.paths.clone().with_builtin(&materialized.root);
         (fixture, state)
     }
@@ -933,8 +1397,10 @@ mod builtin {
         let catalog = fixture.catalog();
         assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
         let names: Vec<_> = catalog.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["first", NAME], "the built-in root comes last");
-        let builtin = &catalog.skills[1];
+        let mut expected = vec!["first"];
+        expected.extend(all());
+        assert_eq!(names, expected, "the built-in root comes last");
+        let builtin = catalog.skills.iter().find(|s| s.name == NAME).unwrap();
         assert_eq!(builtin.source, SkillSource::Builtin);
         assert_eq!(
             builtin.path,
@@ -944,7 +1410,7 @@ mod builtin {
         assert_eq!(json["source"]["kind"], "builtin");
         assert!(catalog.model_index().any(|skill| skill.name == NAME));
         let loaded = catalog.load(NAME, Invocation::Model).unwrap();
-        assert_eq!(loaded.markdown, BUILTIN_SKILLS[0].markdown);
+        assert_eq!(loaded.markdown, markdown());
 
         // Any user root wins, and replacing the built-in is not a warning.
         for user in [".codex/skills", ".claude/skills", "custom"] {
@@ -956,9 +1422,11 @@ mod builtin {
             };
             let catalog = discover(&fixture.paths, &settings, &DiscoveryLimits::default()).unwrap();
             assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
-            assert_eq!(catalog.skills.len(), 1);
-            assert_eq!(catalog.skills[0].path, fs::canonicalize(path).unwrap());
-            assert_ne!(catalog.skills[0].source, SkillSource::Builtin);
+            let named: Vec<_> = catalog.skills.iter().filter(|s| s.name == NAME).collect();
+            assert_eq!(named.len(), 1);
+            assert_eq!(named[0].path, fs::canonicalize(path).unwrap());
+            assert_ne!(named[0].source, SkillSource::Builtin);
+            assert_eq!(catalog.skills.len(), BUILTIN_SKILLS.len());
             let loaded = catalog.load(NAME, Invocation::Model).unwrap();
             assert!(loaded.markdown.ends_with("BODY_ONLY_SENTINEL\n"));
         }
@@ -978,7 +1446,9 @@ mod builtin {
             ..SkillSettings::default()
         };
         let catalog = discover(&fixture.paths, &disabled, &DiscoveryLimits::default()).unwrap();
-        assert!(catalog.skills.is_empty());
+        let names: Vec<_> = catalog.skills.iter().map(|s| s.name.as_str()).collect();
+        let others: Vec<_> = all().into_iter().filter(|name| *name != NAME).collect();
+        assert_eq!(names, others, "only the disabled skill is hidden");
         // Without a materialized root there is nothing to find.
         assert!(
             discover(
@@ -1012,7 +1482,7 @@ mod builtin {
                 .root
                 .ends_with(format!("skills/builtin/{}", env!("CARGO_PKG_VERSION")))
         );
-        assert_eq!(first.written, [NAME]);
+        assert_eq!(first.written, all());
         for folder in ["skills", "skills/builtin"] {
             assert_eq!(mode(&state.join(folder)), 0o700, "{folder}");
         }
@@ -1020,15 +1490,25 @@ mod builtin {
         assert_eq!(mode(&first.root.join(NAME)), 0o700);
         let file = first.root.join(NAME).join("SKILL.md");
         assert_eq!(mode(&file), 0o644);
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            BUILTIN_SKILLS[0].markdown
-        );
-        let leftovers: Vec<_> = fs::read_dir(first.root.join(NAME))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(leftovers, ["SKILL.md"], "no temporary file is left behind");
+        assert_eq!(fs::read_to_string(&file).unwrap(), markdown());
+        for skill in BUILTIN_SKILLS {
+            let folder = first.root.join(skill.name);
+            assert_eq!(mode(&folder), 0o700, "{}", skill.name);
+            let mut listed: Vec<_> = fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            listed.sort();
+            let mut shipped: Vec<_> = skill.files.iter().map(|file| file.name).collect();
+            shipped.push("SKILL.md");
+            shipped.sort();
+            assert_eq!(listed, shipped, "no temporary file is left behind");
+            for file in skill.files {
+                let path = folder.join(file.name);
+                assert_eq!(fs::read_to_string(&path).unwrap(), file.contents);
+                assert_eq!(mode(&path), 0o644, "{}", path.display());
+            }
+        }
 
         // The same bytes are left alone.
         let inode = fs::metadata(&file).unwrap().ino();
@@ -1051,10 +1531,7 @@ mod builtin {
         )
         .unwrap();
         assert_eq!(materialize_builtin(&state).unwrap().written, [NAME]);
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            BUILTIN_SKILLS[0].markdown
-        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), markdown());
         assert_ne!(fs::metadata(&file).unwrap().ino(), inode);
 
         // A symlink in the file's place is replaced; its target is untouched.

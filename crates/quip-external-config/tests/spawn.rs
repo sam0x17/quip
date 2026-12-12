@@ -33,6 +33,22 @@ struct Sandbox {
     root: tempfile::TempDir,
 }
 
+/// Runs a fake CLI the sandbox just wrote, again after a short wait while
+/// Linux reports it busy. Another test's fork can hold the script's write
+/// descriptor until that child execs, so a script written moments before can
+/// fail with `ExecutableFileBusy`, as the crate's own spawner allows for.
+fn retrying_busy<T>(mut run: impl FnMut() -> std::io::Result<T>) -> T {
+    for attempt in 1..=20u64 {
+        match run() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    run().unwrap()
+}
+
 impl Sandbox {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -314,15 +330,13 @@ fn the_fakes_refuse_other_invocations_and_non_empty_homes() {
     let home = sandbox.root.path().join("busy-home");
     std::fs::create_dir(&home).unwrap();
     let run = |program: &str, variable: &str, home: &Path, arguments: &[&str]| {
-        Command::new(sandbox.root.path().join("bin").join(program))
+        let mut command = Command::new(sandbox.root.path().join("bin").join(program));
+        command
             .args(arguments)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env(variable, home)
-            .output()
-            .unwrap()
-            .status
-            .code()
+            .env(variable, home);
+        retrying_busy(|| command.output()).status.code()
     };
     assert_eq!(
         run("claude", "CLAUDE_CONFIG_DIR", &home, &["--version"]),
@@ -444,7 +458,7 @@ fn the_fake_claude_answers_auth_status_from_fixtures_only() {
         for (name, value) in extra {
             command.env(name, value);
         }
-        command.output().unwrap()
+        retrying_busy(|| command.output())
     };
     let output = run(
         &["auth", "status", "--json"],
@@ -505,13 +519,13 @@ fn the_fake_claude_answers_auth_status_from_fixtures_only() {
         &["setup-token"],
         &["--version", "--debug"],
     ] {
-        let status = Command::new(sandbox.root.path().join("bin/claude"))
+        let mut command = Command::new(sandbox.root.path().join("bin/claude"));
+        command
             .args(arguments)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("CLAUDE_CONFIG_DIR", &empty)
-            .status()
-            .unwrap();
+            .env("CLAUDE_CONFIG_DIR", &empty);
+        let status = retrying_busy(|| command.status());
         assert_eq!(status.code(), Some(97), "{arguments:?}");
     }
     let logged = sandbox.invocations();

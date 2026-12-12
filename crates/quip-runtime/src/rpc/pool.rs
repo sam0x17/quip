@@ -175,7 +175,7 @@ impl Binding {
 }
 
 pub(crate) struct Pool {
-    paths: RuntimePaths,
+    pub paths: RuntimePaths,
     tuning: RpcTuning,
     pub binding: Binding,
     control: Arc<tokio::sync::Mutex<Option<Client>>>,
@@ -560,6 +560,7 @@ mod tests {
                 cwd: "/".into(),
                 name: String::new(),
                 environment: None,
+                tools: None,
             })),
             environment: InlineEnvironment(String::new()),
         }

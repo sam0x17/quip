@@ -19,9 +19,11 @@ impl Executor {
         existing: Option<&ToolInvocation>,
         (cancellation, stop): (Cancellation, &Cancellation),
         answer: Option<AnswerTools>,
+        neutralised: Option<&'static [&'static str]>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
+        let mut dispatch_span = perf::span(perf::Kind::ToolDispatch);
         let active_skills = if name == "load_skill" {
             self.active_skills(branch.id).await?
         } else {
@@ -94,9 +96,22 @@ impl Executor {
                 .await?;
             return Ok(None);
         }
-        loop {
+        // The chat's saved tool flags are read before each check here, so a
+        // selection narrowed while the call was held applies to it, and
+        // never after the start: a failed read leaves the call prepared, to
+        // be decided again, and the worker's check below reuses the last
+        // read, so nothing after the start can fail on a journal read. The
+        // settings are sampled again at each check.
+        let chain = loop {
+            let chain = match self.tool_flag_chain(branch.session_id).await {
+                Ok(chain) => chain,
+                Err(ExecutorError::Invariant(reason)) => {
+                    return self.block(lease, reason).await.map(Some);
+                }
+                Err(error) => return Err(error),
+            };
             let Some(decided) = self
-                .check_before_start(&name, &arguments, &cancellation)
+                .check_before_start(&name, &arguments, &self.tool_filter(&chain), &cancellation)
                 .await?
             else {
                 return self
@@ -105,23 +120,28 @@ impl Executor {
                     .map(Some);
             };
             match decided {
-                Dispatch::Run => break,
+                Dispatch::Run => break chain,
                 Dispatch::Refuse(result) => {
                     self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
                         .await?;
                     return Ok(None);
                 }
                 // Nothing has started, so a boundary pause ends the wait.
+                // The wait is not dispatch work: it lies outside the span,
+                // as a model request's wait for the settings does, and the
+                // dispatch goes on in a new span.
                 Dispatch::Hold { keys, .. } => {
+                    dispatch_span.finish();
                     if let Some(outcome) = self
                         .hold(lease, keys, (&cancellation, Some(stop), None), progress)
                         .await?
                     {
                         return Ok(Some(outcome));
                     }
+                    dispatch_span = perf::span(perf::Kind::ToolDispatch);
                 }
             }
-        }
+        };
         let Some(started) = self
             .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
             .await?
@@ -139,7 +159,17 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        dispatch_span.finish();
         progress.tool(&tool.call_id, &name, &arguments);
+        // The model saw the spellings its request neutralised and may copy
+        // them into its arguments; the tool gets the raw text. A route that
+        // neutralised nothing restores nothing, so a Claude or Codex argument
+        // keeps a zero-width space it really holds. The journal keeps the
+        // arguments as generated.
+        let mut arguments = arguments;
+        if let Some(tokens) = neutralised {
+            quip_models::control_tokens::restore_json(&mut arguments, tokens);
+        }
         let mut context = self.tool_context.clone();
         context.artifacts = Arc::new(StoredArtifacts(self.blobs.clone()));
         context.process_observer = Arc::new(JournalObserver {
@@ -152,11 +182,13 @@ impl Executor {
         let worker_cancellation = cancellation.child_token();
         let guard = ToolDropGuard(worker_cancellation.clone());
         let handle = tokio::runtime::Handle::current();
+        let handoff = perf::Handoff::current();
         // The worker owns the journal through effect cleanup AND settlement.
         // Dropping its caller cancels the token; the worker still records its
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
-            handle.block_on(async move {
+            handle.block_on(handoff.scope(move || async move {
+                let execute_span = perf::span(perf::Kind::ToolExecute);
                 // Again, for a change in the moment since the check above.
                 // An answer run's own limits come first, as they did there.
                 let refused = if let Some(tools) = answer
@@ -164,7 +196,7 @@ impl Executor {
                 {
                     Some(answer_run_refusal(answer_refusal(tools)))
                 } else {
-                    match owner.dispatch_check(&name, &arguments) {
+                    match owner.dispatch_check(&name, &arguments, &owner.tool_filter(&chain)) {
                         Dispatch::Run => None,
                         Dispatch::Refuse(result) => Some(result),
                         Dispatch::Hold { capability, keys } => Some(permission_refusal(
@@ -207,11 +239,14 @@ impl Executor {
                         .execute(&name, arguments, &context, worker_cancellation)
                         .await
                 };
+                execute_span.end(result.is_ok());
+                let settle_span = perf::span(perf::Kind::ToolSettle);
                 let outcome = owner
                     .finish_tool(lease, &mut worker_branch, tool, result)
                     .await;
+                settle_span.end(outcome.is_ok());
                 (worker_branch, outcome)
-            })
+            }))
         });
         let (updated, outcome) = worker
             .await

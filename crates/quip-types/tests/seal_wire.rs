@@ -290,6 +290,7 @@ fn tag(id: &str, phase: Option<&str>) -> Option<Box<ItemTag>> {
     ItemTag {
         id: Some(id.into()),
         phase: phase.map(str::to_owned),
+        replay: None,
     }
     .boxed()
 }
@@ -412,4 +413,54 @@ fn a_tag_this_build_cannot_read_loads_as_none() {
         "item": {"id": "fc_1", "status": "completed"}}))
     .unwrap();
     assert_eq!(block.item(), tag("fc_1", None).as_deref());
+}
+
+/// A Codex pipe's replay record (CP §6.3) round-trips inside the tag; one
+/// this build can't read, or over the cap, loads as none and keeps the
+/// tag's id and phase.
+#[test]
+fn replay_records_round_trip_and_load_leniently() {
+    let replay = ItemReplay {
+        endpoint: "0123456789abcdef".into(),
+        model: "gpt-test".into(),
+        raw: "\"{\\\"path\\\": \\\"a\\\"}\"".into(),
+    };
+    let block = ContentBlock::ToolCall {
+        call_id: "call_1".into(),
+        name: "read".into(),
+        arguments: json!({"path": "a"}),
+        item: ItemTag {
+            id: Some("fc_1".into()),
+            phase: None,
+            replay: Some(Box::new(replay.clone())),
+        }
+        .boxed(),
+    };
+    let value = serde_json::to_value(&block).unwrap();
+    assert_eq!(
+        value["item"]["replay"],
+        json!({"endpoint": "0123456789abcdef", "model": "gpt-test",
+               "raw": "\"{\\\"path\\\": \\\"a\\\"}\""})
+    );
+    let back: ContentBlock = serde_json::from_value(value).unwrap();
+    assert_eq!(back, block);
+    assert_eq!(
+        back.item().unwrap().byte_length(),
+        "fc_1".len() + replay.byte_length()
+    );
+    for bad in [
+        json!("raw"),
+        json!({"endpoint": 1}),
+        json!({"endpoint": "e", "model": "m", "raw": "x".repeat(MAX_ITEM_REPLAY_BYTES + 1)}),
+    ] {
+        let block: ContentBlock = serde_json::from_value(json!({
+            "type": "text", "text": "kept",
+            "item": {"id": "msg_1", "phase": "commentary", "replay": bad.clone()}}))
+        .unwrap();
+        assert_eq!(
+            block.item(),
+            tag("msg_1", Some("commentary")).as_deref(),
+            "{bad}"
+        );
+    }
 }

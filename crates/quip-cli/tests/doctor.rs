@@ -63,6 +63,60 @@ fn doctor_reports_fresh_state_without_initializing_it() {
 }
 
 #[test]
+fn doctor_counts_the_saved_project_trust_decisions_and_reports_an_unusable_store() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    let report = |code| {
+        let output = doctor(&paths);
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let fresh = report(0);
+    assert_eq!(diagnostic(&fresh, "project_trust"), "ok");
+    assert_eq!(
+        detail(&fresh, "project_trust"),
+        "No project trust decisions are saved."
+    );
+
+    let app = root.path().join("projects/app");
+    std::fs::create_dir_all(app.join(".quip")).unwrap();
+    std::fs::write(
+        app.join(".quip/mcp.json"),
+        r#"{"mcpServers":{"notes":{"command":"/bin/sh","args":["server.sh"]}}}"#,
+    )
+    .unwrap();
+    let allowed = command(&paths)
+        .args(["trust", "allow", "--parent", "--yes"])
+        .arg(&app)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(allowed.status.success(), "{allowed:?}");
+    let saved = report(0);
+    assert_eq!(diagnostic(&saved, "project_trust"), "ok");
+    assert_eq!(
+        detail(&saved, "project_trust"),
+        "Saved project trust decisions: 2 for folders (1 chosen, 1 following a parent folder) and 0 for single chats."
+    );
+
+    let store = std::fs::canonicalize(&paths.state)
+        .unwrap()
+        .join("trust/projects.json");
+    std::fs::write(&store, "not a store").unwrap();
+    let invalid = report(1);
+    assert_eq!(diagnostic(&invalid, "project_trust"), "failed");
+    let shown = detail(&invalid, "project_trust");
+    assert!(
+        shown.starts_with(&format!(
+            "trust store is invalid; move it aside: {}: ",
+            store.display()
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("not a store"), "{shown}");
+}
+
+#[test]
 fn doctor_reports_invalid_settings_without_copying_them_into_the_report() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
@@ -543,7 +597,9 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
 /// `quip --version` and the doctor name the build's commit the same way:
 /// the release, then the Git commit shortened to 12 characters, a
 /// packager's `QUIP_BUILD_COMMIT`, or `unknown` for a build outside a Git
-/// checkout (`build_identity`'s tests cover that case).
+/// checkout (`build_identity`'s tests cover that case). A test build with
+/// fault points adds ` (fault-injection)` to `--version` only, which the
+/// fault plan tests check.
 #[test]
 fn version_and_doctor_name_the_same_build_commit() {
     let build = quip_runtime::build_identity();
@@ -553,9 +609,14 @@ fn version_and_doctor_name_the_same_build_commit() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let suffix = if quip_types::fault::ENABLED {
+        " (fault-injection)"
+    } else {
+        ""
+    };
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("quip {expected}\n")
+        format!("quip {expected}{suffix}\n")
     );
 
     let root = tempfile::tempdir_in("/tmp").unwrap();
