@@ -451,6 +451,12 @@ pub async fn apply_model_and_name(
 /// Gives an existing chat the selection `tools` asks for, or keeps its own
 /// without tool flags, and adds the warning that change or that saved
 /// selection calls for to `warnings`.
+///
+/// The warning for a replaced selection goes to `warnings` before the
+/// change is sent, and comes out again only when the daemon refuses it. A
+/// change whose reply never comes, because the connection dropped or the
+/// caller gave up waiting, may have been made, and a caller that tries
+/// again then finds the new selection saved and nothing left to replace.
 async fn apply_tools(
     client: &mut Client,
     session_id: SessionId,
@@ -485,18 +491,20 @@ async fn apply_tools(
             expected_revision: record.revision,
             flags: flags.clone(),
         });
-        match client
+        let warned = !saved.is_default();
+        if warned {
+            warnings.push(replaced_tools_warning(saved, flags));
+        }
+        let result = client
             .request(ClientAction::Execute(Box::new(command)))
-            .await
-        {
+            .await;
+        // A refusal made no change, so it replaced nothing.
+        if warned && matches!(result, Err(RuntimeError::Remote(_))) {
+            warnings.pop();
+        }
+        match result {
             Err(error) if !retried && conflict(&error) => retried = true,
-            Err(error) => return Err(error),
-            Ok(_) => {
-                if !saved.is_default() {
-                    warnings.push(replaced_tools_warning(saved, flags));
-                }
-                return Ok(());
-            }
+            result => return result.map(drop),
         }
     }
 }

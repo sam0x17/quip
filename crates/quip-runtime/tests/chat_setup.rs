@@ -608,6 +608,60 @@ async fn a_replacement_warning_survives_a_later_failure() {
     }
 }
 
+/// A replacement whose reply never comes may have been made, and a caller
+/// that selects the chat again then finds the new selection saved and
+/// nothing to replace, so the warning stays with the error. One the daemon
+/// refuses made no change and has no warning.
+#[tokio::test]
+async fn a_replacement_without_a_reply_keeps_its_warning_and_a_refused_one_has_none() {
+    let id = SessionId::new();
+    let saved = tool_flags(None, &["foo"]);
+    let flags = ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    };
+    let setup = tools_setup(Some(flags));
+    let replaced = vec![Diagnostic::warning(
+        "Saved tool selection for this chat replaced: --exclude-tools foo \u{2192} --no-tools",
+    )];
+    for refused in [false, true] {
+        let mut replies = vec![saved_tools(id, 1, saved.clone())];
+        // Without a refusal, the daemon closes the connection instead of
+        // answering the write.
+        if refused {
+            replies.push(Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "fixture refusal",
+            )));
+        }
+        let mut warnings = Vec::new();
+        scripted(replies, async |client| {
+            let error = chat_setup::apply(
+                client,
+                id,
+                &setup,
+                false,
+                ChatOrigin::Existing,
+                &mut warnings,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                matches!(&error, RuntimeError::Remote(error) if error.code == ErrorCode::InvalidRequest),
+                refused,
+                "{error}"
+            );
+        })
+        .await;
+        let expected = if refused {
+            Vec::new()
+        } else {
+            replaced.clone()
+        };
+        assert_eq!(warnings, expected, "refused: {refused}");
+    }
+}
+
 const UNKNOWN_FIELD: &str = "serialization error: unknown field `future_field`";
 
 /// The daemon's refusal to read a selection it cannot decode.
