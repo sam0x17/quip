@@ -30,7 +30,8 @@ journal format or the library APIs.
   in `/settings` on the Model row.
 - `/model` installs curated models through the Quip service. Enter on an
   Available row, or `/model install ID`, opens **Install model** with the
-  model's ID, repository and commit, what is left to download and what is
+  model's ID, repository and commit, its license (`Apache-2.0` for both
+  Qwen4 models, as the catalog records), what is left to download and what is
   already here, the free disk space after the install (or how much more it
   needs), and on Linux the one quantization offered. **Install** starts a
   job and shows **Downloading model** with the job's message, a 40-cell bar,
@@ -570,6 +571,15 @@ journal format or the library APIs.
 
 ### Changed
 
+- Managed oMLX lets a curated model run the tokenizer code its repository
+  ships only while each file the catalog reviewed for it is a regular file
+  whose length and SHA-256 match the model's pinned snapshot, checked again
+  at every engine start and probe; before, every model was trusted. A file
+  changed on disk keeps the engine from starting, and `quip doctor`, the
+  daemon and `quip engine start` say `qwen4-standard's reviewed tokenizer
+  code changed on disk; run quip model download qwen4-standard to repair
+  it`. That command now downloads the changed file again even though the
+  model's verification receipt still matches.
 - Settings that lack a required field, such as a stdio MCP server without
   `cwd`, now name it: ``invalid settings: `cwd` is required but missing``.
 - A saved GPU choice none of whose GPUs can run the model, after a GPU was
