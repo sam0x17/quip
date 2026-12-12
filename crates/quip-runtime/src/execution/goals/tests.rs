@@ -1132,3 +1132,56 @@ fn a_no_progress_block_names_the_last_model_failure() {
         "MissingCompletionEvidence"
     );
 }
+
+/// An attempt that a transient model failure ended is charged as one
+/// without progress even when the settings refused one of its calls: the
+/// backend stopped it, not the permission.
+#[test]
+fn a_transient_failure_is_charged_even_after_a_settings_refusal() {
+    let mut fixture = Fixture::new();
+    let run = fixture.claim();
+    let id = ToolInvocationId::new();
+    fixture.execute(Command::PrepareTool {
+        lease: run.lease(),
+        id,
+        call_id: id.to_string(),
+        name: "write".into(),
+        arguments: serde_json::json!({"path": "notes.txt", "content": "draft"}),
+        effect: EffectKind::Mutating,
+    });
+    fixture.execute(Command::SettleTool {
+        lease: run.lease(),
+        id,
+        outcome: ToolOutcome {
+            content: vec![ContentBlock::text("Refused.")],
+            is_error: true,
+            structured_content: serde_json::json!({
+                "permission_denied": {"capability": "file_write", "source": "settings"},
+                "not_started": true,
+            }),
+        },
+    });
+    fixture.fail(
+        run.lease(),
+        0,
+        Some(TransientCause::ServerError),
+        "Service Unavailable",
+    );
+    let blocked = settle(
+        &mut fixture.store,
+        &fixture.blobs,
+        fixture.goal,
+        run.lease(),
+        true,
+        settings(AgentPermissions::RESEARCH),
+    )
+    .unwrap();
+    assert!(!blocked, "a transient failure never blocks on a permission");
+    let view = fixture.view();
+    assert_eq!(view.record.checkpoint.status, GoalStatusKind::Waiting);
+    assert_eq!(view.work_items[0].consecutive_unchanged, 1);
+    assert_eq!(
+        view.work_items[0].last_failure.as_deref(),
+        Some("Service Unavailable")
+    );
+}
